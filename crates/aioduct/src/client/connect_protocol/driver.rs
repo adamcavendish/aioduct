@@ -466,7 +466,7 @@ impl<R, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
     pub(in crate::client) fn begin_connection_observation(
         &self,
     ) -> Option<ConnectionObservationOwner> {
-        ConnectionObservationOwner::new(&*self.observer)
+        ConnectionObservationOwner::new_with_precision(&*self.observer, self.timing_precision)
     }
 }
 

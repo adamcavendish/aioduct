@@ -611,16 +611,10 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 } else if let Some(resolved) = alias_h3_resolution.take() {
                     resolved
                 } else {
-                    let report_dns = connection_observation.as_ref().filter(|observation| {
-                        observation
-                            .interest()
-                            .contains(observer::Interest::CONNECTION_ESTABLISHMENT)
-                    });
-                    if let Some(observation) = report_dns {
-                        observation.emit(&observer::ConnectionObservationEvent::PhaseStarted {
-                            phase: observer::ConnectionEstablishmentPhase::Dns,
-                            at: observer::Instant::now(),
-                        });
+                    if let Some(observation) = connection_observation.as_ref() {
+                        observation.emit_establishment_phase_started(
+                            observer::ConnectionEstablishmentPhase::Dns,
+                        );
                     }
                     let mut dns_acquisition = attempt_observer.and_then(|observer| {
                         observer.acquisition_scope(observer::ConnectionAcquisitionPhase::Dns)
@@ -635,12 +629,11 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         acquisition.result(&resolved);
                     }
                     if resolved.is_ok()
-                        && let Some(observation) = report_dns
+                        && let Some(observation) = connection_observation.as_ref()
                     {
-                        observation.emit(&observer::ConnectionObservationEvent::PhaseCompleted {
-                            phase: observer::ConnectionEstablishmentPhase::Dns,
-                            at: observer::Instant::now(),
-                        });
+                        observation.emit_establishment_phase_completed(
+                            observer::ConnectionEstablishmentPhase::Dns,
+                        );
                     }
                     resolved
                 };

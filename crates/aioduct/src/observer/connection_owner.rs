@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread;
 
 use super::{
-    ConnectAttempt, ConnectionEstablishmentPhase, ConnectionObservation,
-    ConnectionObservationEvent, Instant, Interest, Observer,
+    ConnectAttempt, ConnectionAssociation, ConnectionEstablishmentPhase, ConnectionObservation,
+    ConnectionObservationEvent, Instant, Interest, Observer, TimingPrecision,
 };
 use crate::AioductError;
 
@@ -83,7 +83,7 @@ impl ConnectAttemptObserver for ConnectionObservationOwner {
         if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
             self.emit(&ConnectionObservationEvent::ConnectAttemptStarted {
                 attempt,
-                at: Instant::now(),
+                at: self.now(),
             });
         }
     }
@@ -92,7 +92,7 @@ impl ConnectAttemptObserver for ConnectionObservationOwner {
         if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
             self.emit(&ConnectionObservationEvent::ConnectAttemptSucceeded {
                 attempt,
-                at: Instant::now(),
+                at: self.now(),
             });
         }
     }
@@ -101,7 +101,7 @@ impl ConnectAttemptObserver for ConnectionObservationOwner {
         if self.connect_attempts_enabled() {
             self.emit(&ConnectionObservationEvent::ConnectAttemptSelected {
                 attempt,
-                at: Instant::now(),
+                at: self.now(),
             });
         }
     }
@@ -111,7 +111,7 @@ impl ConnectAttemptObserver for ConnectionObservationOwner {
             self.emit(&ConnectionObservationEvent::ConnectAttemptFailed {
                 attempt,
                 error,
-                at: Instant::now(),
+                at: self.now(),
             });
         }
     }
@@ -120,7 +120,7 @@ impl ConnectAttemptObserver for ConnectionObservationOwner {
         if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
             self.emit(&ConnectionObservationEvent::ConnectAttemptCancelled {
                 attempt,
-                at: Instant::now(),
+                at: self.now(),
             });
         }
     }
@@ -248,6 +248,7 @@ fn notify(observation: &dyn ConnectionObservation, terminal: Terminal) {
 
 struct Inner {
     interest: Interest,
+    precision: TimingPrecision,
     observation: Box<dyn ConnectionObservation>,
     // Only multi-producer lifecycle subscribers pay for admission.
     state: Option<parking_lot::Mutex<State>>,
@@ -258,7 +259,15 @@ struct Inner {
 pub(crate) struct ConnectionObservationOwner(Arc<Inner>);
 
 impl ConnectionObservationOwner {
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn new<O: Observer>(observer: &O) -> Option<Self> {
+        Self::new_with_precision(observer, observer.timing_precision())
+    }
+
+    pub(crate) fn new_with_precision<O: Observer>(
+        observer: &O,
+        precision: TimingPrecision,
+    ) -> Option<Self> {
         let (interest, observation) = observer.begin_connection();
         if !interest.intersects(Interest::CONNECTION_LIFECYCLE | Interest::CONNECTION_ESTABLISHMENT)
         {
@@ -266,6 +275,7 @@ impl ConnectionObservationOwner {
         }
         Some(Self(Arc::new(Inner {
             interest,
+            precision,
             observation: Box::new(observation),
             establishment: AtomicU8::new(0),
             state: interest
@@ -278,7 +288,17 @@ impl ConnectionObservationOwner {
         self.0.interest
     }
 
-    pub(crate) fn emit(&self, event: &ConnectionObservationEvent<'_>) {
+    #[inline]
+    pub(crate) fn precision(&self) -> TimingPrecision {
+        self.0.precision
+    }
+
+    #[inline]
+    pub(crate) fn now(&self) -> Instant {
+        self.0.precision.now()
+    }
+
+    pub(super) fn emit(&self, event: &ConnectionObservationEvent<'_>) {
         if !admit_establishment(&self.0.establishment, event) {
             return;
         }
@@ -300,11 +320,23 @@ impl ConnectionObservationOwner {
             .then(|| EstablishmentScope(self.clone()))
     }
 
+    pub(crate) fn emit_established(
+        &self,
+        connection: ConnectionAssociation,
+        version: http::Version,
+    ) {
+        self.emit(&ConnectionObservationEvent::Established {
+            connection,
+            version,
+            at: self.now(),
+        });
+    }
+
     pub(crate) fn emit_establishment_phase_started(&self, phase: ConnectionEstablishmentPhase) {
         if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
             self.emit(&ConnectionObservationEvent::PhaseStarted {
                 phase,
-                at: Instant::now(),
+                at: self.now(),
             });
         }
     }
@@ -313,7 +345,7 @@ impl ConnectionObservationOwner {
         if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
             self.emit(&ConnectionObservationEvent::PhaseCompleted {
                 phase,
-                at: Instant::now(),
+                at: self.now(),
             });
         }
     }
@@ -322,7 +354,7 @@ impl ConnectionObservationOwner {
         if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT) {
             self.emit(&ConnectionObservationEvent::EstablishmentFailed {
                 error,
-                at: Instant::now(),
+                at: self.now(),
             });
         }
     }
@@ -331,19 +363,18 @@ impl ConnectionObservationOwner {
         if self.interest().contains(Interest::CONNECTION_ESTABLISHMENT)
             && self.0.establishment.load(Ordering::Relaxed) == 0
         {
-            self.emit(&ConnectionObservationEvent::EstablishmentCancelled { at: Instant::now() });
+            self.emit(&ConnectionObservationEvent::EstablishmentCancelled { at: self.now() });
         }
     }
 
     pub(crate) fn closed(&self, error: Option<AioductError>) {
-        self.closed_at(error, Instant::now());
-    }
-
-    pub(super) fn closed_at(&self, error: Option<AioductError>, at: Instant) {
         let Some(state) = &self.0.state else {
             return;
         };
-        let mut incoming = Some(Terminal::Closed { error, at });
+        let mut incoming = Some(Terminal::Closed {
+            error,
+            at: self.now(),
+        });
         let ready = state.lock().end(&mut incoming);
         // Both rejected errors and terminal callbacks stay outside the lock.
         if let Some(terminal) = ready {
@@ -351,11 +382,11 @@ impl ConnectionObservationOwner {
         }
     }
 
-    pub(super) fn detached_at(&self, at: Instant) {
+    pub(super) fn detached(&self) {
         let Some(state) = &self.0.state else {
             return;
         };
-        let mut incoming = Some(Terminal::Detached { at });
+        let mut incoming = Some(Terminal::Detached { at: self.now() });
         let ready = state.lock().end(&mut incoming);
         if let Some(terminal) = ready {
             notify(&*self.0.observation, terminal);
@@ -368,7 +399,7 @@ impl ConnectionObservationOwner {
             receiver: self.clone(),
             reusable,
             revision,
-            at: Instant::now(),
+            at: self.now(),
         })
     }
 }

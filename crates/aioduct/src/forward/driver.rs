@@ -195,8 +195,9 @@ where
     let mut observation = if observation_disabled {
         None
     } else {
-        RequestObservationHandle::new(
+        RequestObservationHandle::new_with_precision(
             &*client.observer,
+            client.timing_precision,
             RequestInfo {
                 method: &request_method,
                 initial_uri: &full_uri,

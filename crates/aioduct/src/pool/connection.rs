@@ -49,12 +49,6 @@ impl ConnectionMetrics {
             .is_some_and(|owner| owner.interest().intersects(interest))
     }
 
-    fn emit(&self, event: &crate::observer::ConnectionObservationEvent<'_>) {
-        if let Some(owner) = self.observation.as_ref() {
-            owner.emit(event);
-        }
-    }
-
     fn observe_established(&mut self, version: http::Version) {
         if !self.interested_in(
             crate::observer::Interest::CONNECTION_LIFECYCLE
@@ -63,17 +57,14 @@ impl ConnectionMetrics {
             return;
         }
         let connection = self.association();
-        self.emit(&crate::observer::ConnectionObservationEvent::Established {
-            connection,
-            version,
-            at: crate::observer::Instant::now(),
-        });
-        if let Some(owner) = &self.observation
-            && !owner
+        if let Some(owner) = self.observation.as_ref() {
+            owner.emit_established(connection, version);
+            if !owner
                 .interest()
                 .contains(crate::observer::Interest::CONNECTION_LIFECYCLE)
-        {
-            self.observation.take();
+            {
+                self.observation.take();
+            }
         }
     }
 

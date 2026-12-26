@@ -647,16 +647,29 @@ impl ConnectionRecord {
     }
 }
 
-struct RecordingRequestObs(Arc<Mutex<RequestRecord>>);
+fn precision_from_bits(bits: u32) -> super::TimingPrecision {
+    if bits & (1 << 31) != 0 {
+        super::TimingPrecision::Precise
+    } else {
+        super::TimingPrecision::Coarse
+    }
+}
+
+struct RecordingRequestObs {
+    record: Arc<Mutex<RequestRecord>>,
+    expected_precision: super::TimingPrecision,
+}
 
 impl RequestObservation for RecordingRequestObs {
-    fn on_request_start(&self, _event: &RequestStart<'_>) {
-        let mut rec = self.0.lock();
+    fn on_request_start(&self, event: &RequestStart<'_>) {
+        assert_eq!(event.at.precision(), self.expected_precision);
+        let mut rec = self.record.lock();
         rec.starts = rec.starts.saturating_add(1);
     }
 
     fn on_response_headers(&self, event: &ResponseHeaders) {
-        let mut rec = self.0.lock();
+        assert_eq!(event.at.precision(), self.expected_precision);
+        let mut rec = self.record.lock();
         rec.headers = rec.headers.saturating_add(1);
         if event.response.version.is_some() || event.response.source != ResponseSource::Transport {
             rec.headers_all_transport_unknown_version = false;
@@ -664,6 +677,7 @@ impl RequestObservation for RecordingRequestObs {
     }
 
     fn on_request_finish(&self, event: &RequestFinish<'_>) {
+        assert_eq!(event.at.precision(), self.expected_precision);
         let kind = match event.reason {
             RequestFinishReason::Ended => FinishKind::Ended,
             RequestFinishReason::Failed { .. } => FinishKind::Failed,
@@ -671,7 +685,7 @@ impl RequestObservation for RecordingRequestObs {
             RequestFinishReason::ExecutionAbandoned => FinishKind::ExecutionAbandoned,
             RequestFinishReason::HandedOff => FinishKind::HandedOff,
         };
-        self.0.lock().finishes.push((
+        self.record.lock().finishes.push((
             kind,
             event.response,
             event.attempt_count,
@@ -680,48 +694,61 @@ impl RequestObservation for RecordingRequestObs {
     }
 
     fn on_attempt(&self, event: &AttemptEvent<'_>) {
-        let mut rec = self.0.lock();
+        let mut rec = self.record.lock();
         rec.attempt_events = rec.attempt_events.saturating_add(1);
         match event {
-            AttemptEvent::RateLimit { state, .. } => match state {
-                RateLimitState::Started => {
-                    rec.attempt_rate_limit_started += 1;
+            AttemptEvent::RateLimit { state, at, .. } => {
+                assert_eq!(at.precision(), self.expected_precision);
+                match state {
+                    RateLimitState::Started => {
+                        rec.attempt_rate_limit_started += 1;
+                    }
+                    RateLimitState::Admitted | RateLimitState::Cancelled => {
+                        rec.attempt_rate_limit_ended += 1;
+                    }
                 }
-                RateLimitState::Admitted | RateLimitState::Cancelled => {
-                    rec.attempt_rate_limit_ended += 1;
+            }
+            AttemptEvent::Backoff { state, at, .. } => {
+                assert_eq!(at.precision(), self.expected_precision);
+                match state {
+                    super::BackoffState::Started => {
+                        rec.attempt_backoff_started += 1;
+                    }
+                    super::BackoffState::Completed | super::BackoffState::Cancelled => {
+                        rec.attempt_backoff_ended += 1;
+                    }
                 }
-            },
-            AttemptEvent::Backoff { state, .. } => match state {
-                super::BackoffState::Started => {
-                    rec.attempt_backoff_started += 1;
-                }
-                super::BackoffState::Completed | super::BackoffState::Cancelled => {
-                    rec.attempt_backoff_ended += 1;
-                }
-            },
-            AttemptEvent::CleanupStarted { .. } => {
+            }
+            AttemptEvent::CleanupStarted { at, .. } => {
+                assert_eq!(at.precision(), self.expected_precision);
                 rec.attempt_cleanup_started += 1;
             }
-            AttemptEvent::Cleanup { .. } => {
+            AttemptEvent::Cleanup { at, .. } => {
+                assert_eq!(at.precision(), self.expected_precision);
                 rec.attempt_cleanup_ended += 1;
             }
-            AttemptEvent::Failed { attempt, .. } => {
+            AttemptEvent::Failed { attempt, at, .. } => {
+                assert_eq!(at.precision(), self.expected_precision);
                 rec.attempt_failed_seen.push(*attempt);
             }
-            AttemptEvent::Started { .. }
-            | AttemptEvent::ResponseDisposition { .. }
-            | AttemptEvent::RetryScheduled { .. } => {}
+            AttemptEvent::Started { at, .. }
+            | AttemptEvent::ResponseDisposition { at, .. }
+            | AttemptEvent::RetryScheduled { at, .. } => {
+                assert_eq!(at.precision(), self.expected_precision);
+            }
         }
     }
 
     fn on_connection_acquisition(&self, event: &ConnectionAcquisitionEvent<'_>) {
-        let mut rec = self.0.lock();
+        let mut rec = self.record.lock();
         rec.acq_events = rec.acq_events.saturating_add(1);
         match event {
-            ConnectionAcquisitionEvent::PhaseStarted { attempt, phase, .. } => {
+            ConnectionAcquisitionEvent::PhaseStarted { attempt, phase, at } => {
+                assert_eq!(at.precision(), self.expected_precision);
                 rec.acq_phases_open.push((*attempt, *phase));
             }
-            ConnectionAcquisitionEvent::PhaseCompleted { attempt, phase, .. } => {
+            ConnectionAcquisitionEvent::PhaseCompleted { attempt, phase, at } => {
+                assert_eq!(at.precision(), self.expected_precision);
                 if let Some(pos) = rec
                     .acq_phases_open
                     .iter()
@@ -731,7 +758,10 @@ impl RequestObservation for RecordingRequestObs {
                 }
                 rec.acq_phase_events.push((*attempt, *phase, 1));
             }
-            ConnectionAcquisitionEvent::Failed { attempt, phase, .. } => {
+            ConnectionAcquisitionEvent::Failed {
+                attempt, phase, at, ..
+            } => {
+                assert_eq!(at.precision(), self.expected_precision);
                 if let Some(pos) = rec
                     .acq_phases_open
                     .iter()
@@ -741,7 +771,8 @@ impl RequestObservation for RecordingRequestObs {
                 }
                 rec.acq_phase_events.push((*attempt, *phase, 2));
             }
-            ConnectionAcquisitionEvent::Cancelled { attempt, phase, .. } => {
+            ConnectionAcquisitionEvent::Cancelled { attempt, phase, at } => {
+                assert_eq!(at.precision(), self.expected_precision);
                 if let Some(pos) = rec
                     .acq_phases_open
                     .iter()
@@ -751,31 +782,39 @@ impl RequestObservation for RecordingRequestObs {
                 }
                 rec.acq_phase_events.push((*attempt, *phase, 3));
             }
-            ConnectionAcquisitionEvent::DialLinked { attempt, dial, .. } => {
+            ConnectionAcquisitionEvent::DialLinked { attempt, dial, at } => {
+                assert_eq!(at.precision(), self.expected_precision);
                 rec.acq_dial_links.push((*attempt, *dial));
             }
-            ConnectionAcquisitionEvent::PoolLookup { .. }
-            | ConnectionAcquisitionEvent::PhaseSkipped { .. }
-            | ConnectionAcquisitionEvent::ConnectionAcquired { .. } => {}
+            ConnectionAcquisitionEvent::PoolLookup { at, .. }
+            | ConnectionAcquisitionEvent::ConnectionAcquired { at, .. } => {
+                assert_eq!(at.precision(), self.expected_precision);
+            }
+            ConnectionAcquisitionEvent::PhaseSkipped { .. } => {}
         }
     }
 
-    fn on_request_body(&self, _event: &RequestBodyEvent<'_>) {
-        self.0.lock().request_body_events += 1;
+    fn on_request_body(&self, event: &RequestBodyEvent<'_>) {
+        let at = match *event {
+            RequestBodyEvent::Ended { at, .. } | RequestBodyEvent::Failed { at, .. } => at,
+        };
+        assert_eq!(at.precision(), self.expected_precision);
+        self.record.lock().request_body_events += 1;
     }
 
     fn on_response_body(&self, event: &ResponseBodyEvent<'_>) {
-        let kind = match event {
-            ResponseBodyEvent::Ended { .. } => ResponseBodyKind::Ended,
-            ResponseBodyEvent::Failed { .. } => ResponseBodyKind::Failed,
-            ResponseBodyEvent::Abandoned { .. } => ResponseBodyKind::Abandoned,
-            ResponseBodyEvent::HandedOff { .. } => ResponseBodyKind::HandedOff,
+        let (kind, at) = match *event {
+            ResponseBodyEvent::Ended { at } => (ResponseBodyKind::Ended, at),
+            ResponseBodyEvent::Failed { at, .. } => (ResponseBodyKind::Failed, at),
+            ResponseBodyEvent::Abandoned { at } => (ResponseBodyKind::Abandoned, at),
+            ResponseBodyEvent::HandedOff { at } => (ResponseBodyKind::HandedOff, at),
         };
-        self.0.lock().response_body_events.push(kind);
+        assert_eq!(at.precision(), self.expected_precision);
+        self.record.lock().response_body_events.push(kind);
     }
 
     fn on_response_sse(&self, event: ResponseSseEvent<'_>) {
-        let mut rec = self.0.lock();
+        let mut rec = self.record.lock();
         match event {
             ResponseSseEvent::Started => {
                 rec.sse_started += 1;
@@ -798,74 +837,102 @@ impl RequestObservation for RecordingRequestObs {
         }
     }
 
-    fn on_response_channel_handoff(&self, _event: &ResponseChannelHandoffEvent<'_>) {
-        self.0.lock().channel_handoff_events += 1;
+    fn on_response_channel_handoff(&self, event: &ResponseChannelHandoffEvent<'_>) {
+        let at = match *event {
+            ResponseChannelHandoffEvent::ChannelHandoffStarted { at, .. }
+            | ResponseChannelHandoffEvent::ResponseChannelHandoff { at, .. }
+            | ResponseChannelHandoffEvent::ChannelHandoffFailed { at, .. }
+            | ResponseChannelHandoffEvent::ChannelHandoffCancelled { at, .. } => at,
+        };
+        assert_eq!(at.precision(), self.expected_precision);
+        self.record.lock().channel_handoff_events += 1;
     }
 
     fn on_channel_io(&self, _event: &ChannelIoEvent<'_>) {
-        self.0.lock().channel_io_events += 1;
+        self.record.lock().channel_io_events += 1;
     }
 }
 
-struct RecordingConnectionObs(Arc<Mutex<ConnectionRecord>>);
+struct RecordingConnectionObs {
+    record: Arc<Mutex<ConnectionRecord>>,
+    expected_precision: super::TimingPrecision,
+}
 
 impl ConnectionObservation for RecordingConnectionObs {
     fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
-        let mut rec = self.0.lock();
+        let mut rec = self.record.lock();
         let after_terminal = rec.lifecycle_terminals() > 0;
         if after_terminal {
             rec.events_after_lifecycle_terminal += 1;
         }
-        match event {
-            ConnectionObservationEvent::DialLinked { dial, .. } => {
-                rec.dial_links.push(*dial);
+        let at = match *event {
+            ConnectionObservationEvent::DialLinked { dial, at } => {
+                rec.dial_links.push(dial);
+                at
             }
-            ConnectionObservationEvent::ConnectAttemptStarted { .. } => {
+            ConnectionObservationEvent::ConnectAttemptStarted { at, .. } => {
                 rec.connect_started += 1;
+                at
             }
-            ConnectionObservationEvent::ConnectAttemptSucceeded { .. } => {
+            ConnectionObservationEvent::ConnectAttemptSucceeded { at, .. } => {
                 rec.connect_succeeded += 1;
+                at
             }
-            ConnectionObservationEvent::ConnectAttemptSelected { .. } => {
+            ConnectionObservationEvent::ConnectAttemptSelected { at, .. } => {
                 rec.connect_selected += 1;
+                at
             }
-            ConnectionObservationEvent::ConnectAttemptFailed { .. } => {
+            ConnectionObservationEvent::ConnectAttemptFailed { at, .. } => {
                 rec.connect_failed += 1;
+                at
             }
-            ConnectionObservationEvent::ConnectAttemptCancelled { .. } => {
+            ConnectionObservationEvent::ConnectAttemptCancelled { at, .. } => {
                 rec.connect_cancelled += 1;
+                at
             }
-            ConnectionObservationEvent::PhaseStarted { .. } => {
+            ConnectionObservationEvent::PhaseStarted { at, .. } => {
                 rec.phase_started += 1;
+                at
             }
-            ConnectionObservationEvent::PhaseCompleted { .. } => {
+            ConnectionObservationEvent::PhaseCompleted { at, .. } => {
                 rec.phase_completed += 1;
+                at
             }
-            ConnectionObservationEvent::Established { .. } => {
+            ConnectionObservationEvent::Established { at, .. } => {
                 rec.established += 1;
+                at
             }
-            ConnectionObservationEvent::EstablishmentFailed { .. } => {
+            ConnectionObservationEvent::EstablishmentFailed { at, .. } => {
                 rec.establishment_failed += 1;
+                at
             }
-            ConnectionObservationEvent::EstablishmentCancelled { .. } => {
+            ConnectionObservationEvent::EstablishmentCancelled { at } => {
                 rec.establishment_cancelled += 1;
+                at
             }
             ConnectionObservationEvent::PoolEligibilityChanged {
-                reusable, revision, ..
+                reusable,
+                revision,
+                at,
             } => {
-                rec.eligibility_changes.push((*reusable, *revision));
+                rec.eligibility_changes.push((reusable, revision));
+                at
             }
-            ConnectionObservationEvent::Closed { .. } => {
+            ConnectionObservationEvent::Closed { at, .. } => {
                 rec.closed += 1;
+                at
             }
-            ConnectionObservationEvent::Detached { .. } => {
+            ConnectionObservationEvent::Detached { at } => {
                 rec.detached += 1;
+                at
             }
-        }
+        };
+        assert_eq!(at.precision(), self.expected_precision);
     }
 }
 
 struct RecordingObserver {
+    precision: super::TimingPrecision,
     req_interest: Interest,
     conn_interest: Interest,
     req_record: Arc<Mutex<RequestRecord>>,
@@ -877,6 +944,10 @@ impl Observer for RecordingObserver {
     type Observation = RecordingRequestObs;
     type ConnectionObservation = RecordingConnectionObs;
 
+    fn timing_precision(&self) -> super::TimingPrecision {
+        self.precision
+    }
+
     fn begin(
         &self,
         _request: RequestInfo<'_>,
@@ -884,14 +955,20 @@ impl Observer for RecordingObserver {
     ) -> (Interest, Self::Observation) {
         (
             self.req_interest,
-            RecordingRequestObs(self.req_record.clone()),
+            RecordingRequestObs {
+                record: self.req_record.clone(),
+                expected_precision: self.precision,
+            },
         )
     }
 
     fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
         (
             self.conn_interest,
-            RecordingConnectionObs(self.conn_record.clone()),
+            RecordingConnectionObs {
+                record: self.conn_record.clone(),
+                expected_precision: self.precision,
+            },
         )
     }
 }
@@ -1009,6 +1086,7 @@ pub fn run_continuation_sequence(
     let req_record = Arc::new(Mutex::new(RequestRecord::new()));
     let conn_record = Arc::new(Mutex::new(ConnectionRecord::default()));
     let provider = RecordingObserver {
+        precision: precision_from_bits(raw_interest),
         req_interest: raw,
         conn_interest: Interest::EMPTY,
         req_record: req_record.clone(),
@@ -1248,6 +1326,7 @@ pub fn run_continuation_sequence(
                     let link_conn_interest = interest_from_bits(*conn_interest_bits);
                     let link_conn_rec = Arc::new(Mutex::new(ConnectionRecord::default()));
                     let link_provider = RecordingObserver {
+                        precision: precision_from_bits(*conn_interest_bits),
                         req_interest: Interest::EMPTY,
                         conn_interest: link_conn_interest,
                         req_record: Arc::new(Mutex::new(RequestRecord::new())),
@@ -1450,6 +1529,7 @@ pub fn run_connection_owner_sequence(raw_interest: u32, ops: &[FuzzConnectionOp]
     let req_record = Arc::new(Mutex::new(RequestRecord::new()));
     let conn_record = Arc::new(Mutex::new(ConnectionRecord::default()));
     let provider = RecordingObserver {
+        precision: precision_from_bits(raw_interest),
         req_interest: Interest::EMPTY,
         conn_interest: interest,
         req_record,
@@ -1509,11 +1589,10 @@ pub fn run_connection_owner_sequence(raw_interest: u32, ops: &[FuzzConnectionOp]
                 owner.establishment_failed(&err);
             }
             FuzzConnectionOp::EmitEstablished { version_kind } => {
-                owner.emit(&ConnectionObservationEvent::Established {
-                    connection: ConnectionAssociation::allocate(),
-                    version: make_version(*version_kind),
-                    at: super::Instant::now(),
-                });
+                owner.emit_established(
+                    ConnectionAssociation::allocate(),
+                    make_version(*version_kind),
+                );
             }
             FuzzConnectionOp::EmitPhaseStarted { phase } => {
                 owner.emit_establishment_phase_started(make_establishment_phase(*phase));
@@ -1587,7 +1666,7 @@ pub fn run_connection_owner_sequence(raw_interest: u32, ops: &[FuzzConnectionOp]
                 }
             }
             FuzzConnectionOp::Detached => {
-                owner.detached_at(super::Instant::now());
+                owner.detached();
                 if interest.contains(Interest::CONNECTION_LIFECYCLE) {
                     lifecycle_ended = true;
                 }
@@ -1600,6 +1679,7 @@ pub fn run_connection_owner_sequence(raw_interest: u32, ops: &[FuzzConnectionOp]
             } => {
                 let t_rec = Arc::new(Mutex::new(ConnectionRecord::default()));
                 let t_provider = RecordingObserver {
+                    precision: precision_from_bits(raw_interest),
                     req_interest: Interest::EMPTY,
                     conn_interest: interest,
                     req_record: Arc::new(Mutex::new(RequestRecord::new())),
@@ -1737,6 +1817,7 @@ pub fn run_host_observation_sequence(
     let req_record = Arc::new(Mutex::new(RequestRecord::new()));
     let conn_record = Arc::new(Mutex::new(ConnectionRecord::default()));
     let provider = RecordingObserver {
+        precision: precision_from_bits(raw_interest),
         req_interest: raw,
         conn_interest: Interest::EMPTY,
         req_record: req_record.clone(),

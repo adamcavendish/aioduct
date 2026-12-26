@@ -5,7 +5,7 @@ use crate::{
     body::BodyObserver,
     observer::{
         ChannelDetachReason, ChannelHandoffInfo, ChannelHandoffMode, ChannelIoEvent,
-        ChannelIoOperation, ConnectionAssociation, Instant, Interest, ResponseChannelHandoffEvent,
+        ChannelIoOperation, ConnectionAssociation, Interest, ResponseChannelHandoffEvent,
     },
 };
 
@@ -156,7 +156,7 @@ impl Handoff {
             handoff.receiver.on_response_channel_handoff(
                 &ResponseChannelHandoffEvent::ChannelHandoffStarted {
                     info: handoff.metadata.info(),
-                    at: Instant::now(),
+                    at: handoff.receiver.timing_precision().now(),
                 },
             );
         }
@@ -175,7 +175,7 @@ impl Handoff {
                 &ResponseChannelHandoffEvent::ChannelHandoffFailed {
                     info: self.metadata.info(),
                     error,
-                    at: Instant::now(),
+                    at: self.receiver.timing_precision().now(),
                 },
             );
         }
@@ -193,7 +193,7 @@ impl Handoff {
                 &ResponseChannelHandoffEvent::ResponseChannelHandoff {
                     info: self.metadata.info(),
                     connection,
-                    at: Instant::now(),
+                    at: self.receiver.timing_precision().now(),
                 },
             );
         }
@@ -215,7 +215,7 @@ impl Drop for Handoff {
             self.receiver.on_response_channel_handoff(
                 &ResponseChannelHandoffEvent::ChannelHandoffCancelled {
                     info: self.metadata.info(),
-                    at: Instant::now(),
+                    at: self.receiver.timing_precision().now(),
                 },
             );
         }

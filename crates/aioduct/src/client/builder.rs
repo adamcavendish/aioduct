@@ -647,6 +647,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             .map(|config| Discovery::new::<R>(config, M::drive_endpoint_plan))
             .map(Arc::new);
         let has_discovery = discovery.is_some();
+        let timing_precision = self.observer.timing_precision();
 
         Ok(HttpEngine {
             core: HttpEngineCore {
@@ -714,6 +715,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             h1_returns: Default::default(),
             connector: self.connector,
             observer: Arc::new(self.observer),
+            timing_precision,
             #[cfg(feature = "tower")]
             tower_connector: self.tower_connector,
             _phantom: PhantomData,

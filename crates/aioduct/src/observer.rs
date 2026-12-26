@@ -69,10 +69,156 @@ mod original_data;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use original_data::OriginalDataBody;
 
-#[cfg(not(feature = "precise-timing"))]
-pub use coarsetime::Instant;
-#[cfg(feature = "precise-timing")]
-pub use std::time::Instant;
+/// Monotonic clock precision selected by an [`Observer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum TimingPrecision {
+    /// Low-overhead OS coarse monotonic clock (default).
+    #[default]
+    Coarse,
+    /// Full-resolution [`std::time::Instant`] monotonic clock.
+    Precise,
+}
+
+impl TimingPrecision {
+    /// Sample the current observation timestamp at this precision.
+    #[inline]
+    pub fn now(self) -> Instant {
+        Instant::now_with(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum InstantRepr {
+    Coarse(crate::clock::CoarseInstant),
+    Precise(std::time::Instant),
+}
+
+/// Monotonic observation timestamp carrying either [`TimingPrecision::Coarse`]
+/// or [`TimingPrecision::Precise`] provenance.
+///
+/// Duration helpers always return [`std::time::Duration`]. Ordering and checked
+/// differences across mismatched precisions return `None` because coarse and
+/// precise OS clocks may originate from distinct epochs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Instant(InstantRepr);
+
+impl PartialOrd for Instant {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        match (self.0, other.0) {
+            (InstantRepr::Coarse(a), InstantRepr::Coarse(b)) => a.partial_cmp(&b),
+            (InstantRepr::Precise(a), InstantRepr::Precise(b)) => Some(a.cmp(&b)),
+            _ => None,
+        }
+    }
+}
+
+impl Instant {
+    /// Sample the current coarse monotonic timestamp (the default observation
+    /// precision).
+    ///
+    /// [`Observer`] implementations that record their own reference timestamp
+    /// (for example, inside [`Observer::begin`]) should prefer
+    /// `self.timing_precision().now()` — or capture `RequestStart::at` — so
+    /// subtracted timestamps always share the observer's precision rather than
+    /// silently saturating to [`Duration::ZERO`](std::time::Duration::ZERO)
+    /// when [`TimingPrecision::Precise`] is selected.
+    #[inline]
+    pub fn now() -> Self {
+        Self::now_with(TimingPrecision::Coarse)
+    }
+
+    /// Sample the current observation timestamp at the requested `precision`.
+    #[inline]
+    pub fn now_with(precision: TimingPrecision) -> Self {
+        match precision {
+            TimingPrecision::Coarse => {
+                Self(InstantRepr::Coarse(crate::clock::CoarseInstant::now()))
+            }
+            TimingPrecision::Precise => Self(InstantRepr::Precise(crate::clock::precise_now())),
+        }
+    }
+
+    /// Return the clock precision that produced this timestamp.
+    #[inline]
+    pub const fn precision(self) -> TimingPrecision {
+        match self.0 {
+            InstantRepr::Coarse(_) => TimingPrecision::Coarse,
+            InstantRepr::Precise(_) => TimingPrecision::Precise,
+        }
+    }
+
+    /// Return the underlying [`std::time::Instant`] when this timestamp was
+    /// sampled with [`TimingPrecision::Precise`].
+    #[inline]
+    pub const fn as_precise(self) -> Option<std::time::Instant> {
+        match self.0 {
+            InstantRepr::Precise(instant) => Some(instant),
+            InstantRepr::Coarse(_) => None,
+        }
+    }
+
+    /// Return the elapsed duration since `self` on the same clock precision.
+    #[inline]
+    pub fn elapsed(self) -> std::time::Duration {
+        match self.0 {
+            InstantRepr::Coarse(start) => start.elapsed(),
+            InstantRepr::Precise(start) => {
+                crate::clock::precise_now().saturating_duration_since(start)
+            }
+        }
+    }
+
+    /// Return the non-negative duration elapsed from `earlier` to `self`, or
+    /// `None` if `self` precedes `earlier` or the two timestamps use different
+    /// precisions.
+    #[inline]
+    pub fn checked_duration_since(self, earlier: Self) -> Option<std::time::Duration> {
+        match (self.0, earlier.0) {
+            (InstantRepr::Coarse(later), InstantRepr::Coarse(earlier)) => {
+                later.checked_duration_since(earlier)
+            }
+            (InstantRepr::Precise(later), InstantRepr::Precise(earlier)) => {
+                later.checked_duration_since(earlier)
+            }
+            _ => None,
+        }
+    }
+
+    /// Return the duration elapsed from `earlier` to `self`, saturating to
+    /// [`Duration::ZERO`](std::time::Duration::ZERO) when `self` precedes
+    /// `earlier` or the two timestamps use different precisions.
+    #[inline]
+    pub fn saturating_duration_since(self, earlier: Self) -> std::time::Duration {
+        match (self.0, earlier.0) {
+            (InstantRepr::Coarse(later), InstantRepr::Coarse(earlier)) => {
+                later.saturating_duration_since(earlier)
+            }
+            (InstantRepr::Precise(later), InstantRepr::Precise(earlier)) => {
+                later.saturating_duration_since(earlier)
+            }
+            _ => std::time::Duration::ZERO,
+        }
+    }
+
+    /// Return the duration elapsed from `earlier` to `self`, saturating to
+    /// [`Duration::ZERO`](std::time::Duration::ZERO) when `self` precedes
+    /// `earlier` or the two timestamps use different precisions.
+    #[inline]
+    pub fn duration_since(self, earlier: Self) -> std::time::Duration {
+        self.saturating_duration_since(earlier)
+    }
+}
+
+impl std::ops::Sub for Instant {
+    type Output = std::time::Duration;
+
+    #[inline]
+    fn sub(self, rhs: Self) -> Self::Output {
+        self.saturating_duration_since(rhs)
+    }
+}
 
 // ── 0.3 request-level observer contract ─────────────────────────────────────
 
@@ -988,6 +1134,17 @@ pub trait Observer: Send + Sync + 'static {
     /// layer. It is independent of `type Observation` and of request disable.
     type ConnectionObservation: ConnectionObservation;
 
+    /// Select the monotonic clock precision used for all observation
+    /// timestamps emitted by this observer.
+    ///
+    /// Defaults to [`TimingPrecision::Coarse`]. Client builders read this once
+    /// when constructing an engine or WASI client so every request and
+    /// connection event emitted for that client shares one consistent clock
+    /// precision.
+    fn timing_precision(&self) -> TimingPrecision {
+        TimingPrecision::Coarse
+    }
+
     /// Create the request observation and choose the facts to collect.
     ///
     /// Called before cache lookup, once across retries and redirects. An absent
@@ -1054,3 +1211,118 @@ pub(crate) use continuation::{
 #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
 #[doc(hidden)]
 pub(crate) mod fuzz_harness;
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{Instant, NoopObserver, Observer, TimingPrecision};
+
+    #[test]
+    fn timing_precision_defaults_to_coarse() {
+        assert_eq!(TimingPrecision::default(), TimingPrecision::Coarse);
+        assert_eq!(NoopObserver.timing_precision(), TimingPrecision::Coarse);
+        assert_eq!(Instant::now().precision(), TimingPrecision::Coarse);
+        assert!(Instant::now().as_precise().is_none());
+
+        let precise = Instant::now_with(TimingPrecision::Precise);
+        assert_eq!(precise.precision(), TimingPrecision::Precise);
+        assert!(precise.as_precise().is_some());
+        assert_eq!(
+            TimingPrecision::Precise.now().precision(),
+            TimingPrecision::Precise
+        );
+        assert_eq!(
+            TimingPrecision::Coarse.now().precision(),
+            TimingPrecision::Coarse
+        );
+    }
+
+    #[test]
+    fn instant_same_and_cross_precision_arithmetic() {
+        let coarse_a = Instant::now_with(TimingPrecision::Coarse);
+        let coarse_b = Instant::now_with(TimingPrecision::Coarse);
+        let precise_a = Instant::now_with(TimingPrecision::Precise);
+        let precise_b = Instant::now_with(TimingPrecision::Precise);
+
+        assert!(coarse_b >= coarse_a);
+        assert!(coarse_b.checked_duration_since(coarse_a).is_some());
+        assert_eq!(coarse_a.saturating_duration_since(coarse_a), Duration::ZERO);
+        assert_eq!(coarse_a.duration_since(coarse_a), Duration::ZERO);
+        assert_eq!(coarse_a - coarse_a, Duration::ZERO);
+
+        assert!(precise_b >= precise_a);
+        assert!(precise_b.checked_duration_since(precise_a).is_some());
+        assert_eq!(
+            precise_a.saturating_duration_since(precise_a),
+            Duration::ZERO
+        );
+        assert_eq!(precise_a - precise_a, Duration::ZERO);
+
+        // Cross-precision comparisons and checked differences return `None`;
+        // saturating helpers return `Duration::ZERO` and equality is `false`.
+        assert_ne!(coarse_a, precise_a);
+        assert_eq!(coarse_a.partial_cmp(&precise_a), None);
+        assert_eq!(precise_a.partial_cmp(&coarse_a), None);
+        assert_eq!(coarse_b.checked_duration_since(precise_a), None);
+        assert_eq!(precise_b.checked_duration_since(coarse_a), None);
+        assert_eq!(
+            coarse_b.saturating_duration_since(precise_a),
+            Duration::ZERO
+        );
+        assert_eq!(precise_b.duration_since(coarse_a), Duration::ZERO);
+        assert_eq!(precise_b - coarse_a, Duration::ZERO);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn instant_advances_deterministically_under_fake_runtime_for_both_precisions() {
+        use crate::runtime::RuntimeCompletion;
+        use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+
+        fn check<R: RuntimeCompletion>(rt: &crate::runtime::fake::FakeHandle) {
+            let coarse_start = TimingPrecision::Coarse.now();
+            let precise_start = TimingPrecision::Precise.now();
+            assert_eq!(coarse_start.precision(), TimingPrecision::Coarse);
+            assert_eq!(precise_start.precision(), TimingPrecision::Precise);
+            assert_eq!(precise_start.as_precise(), Some(R::now()));
+
+            rt.advance(Duration::from_millis(125));
+
+            let coarse_end = TimingPrecision::Coarse.now();
+            let precise_end = TimingPrecision::Precise.now();
+            assert!(coarse_start < coarse_end);
+            assert!(precise_start < precise_end);
+            assert_eq!(precise_end.as_precise(), Some(R::now()));
+            assert_eq!(
+                coarse_end.checked_duration_since(coarse_start),
+                Some(Duration::from_millis(125))
+            );
+            assert_eq!(coarse_start.checked_duration_since(coarse_end), None);
+            assert_eq!(
+                coarse_start.saturating_duration_since(coarse_end),
+                Duration::ZERO
+            );
+            assert_eq!(coarse_start - coarse_end, Duration::ZERO);
+            assert_eq!(coarse_start.elapsed(), Duration::from_millis(125));
+            assert_eq!(
+                precise_end.checked_duration_since(precise_start),
+                Some(Duration::from_millis(125))
+            );
+            assert_eq!(precise_start.checked_duration_since(precise_end), None);
+            assert_eq!(
+                precise_start.saturating_duration_since(precise_end),
+                Duration::ZERO
+            );
+            assert_eq!(precise_start - precise_end, Duration::ZERO);
+            assert_eq!(precise_start.elapsed(), Duration::from_millis(125));
+            assert_eq!(precise_end - precise_start, Duration::from_millis(125));
+            assert_eq!(coarse_end - coarse_start, Duration::from_millis(125));
+            assert_eq!(precise_end.checked_duration_since(coarse_start), None);
+            assert_eq!(coarse_end.checked_duration_since(precise_start), None);
+        }
+
+        FakeRuntime::enter(check::<FakeRuntime>);
+        FakeLocalRuntime::enter(check::<FakeLocalRuntime>);
+    }
+}

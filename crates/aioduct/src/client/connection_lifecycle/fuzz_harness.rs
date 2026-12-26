@@ -688,6 +688,7 @@ fn make_send_engine(no_reuse: bool) -> HttpEngine<FuzzSendRuntime, (), NoopObser
         h1_returns: SendH1Returns::default(),
         connector: (),
         observer: Arc::new(NoopObserver),
+        timing_precision: crate::observer::TimingPrecision::Coarse,
         #[cfg(feature = "tower")]
         tower_connector: None,
         _phantom: std::marker::PhantomData,
@@ -701,6 +702,7 @@ fn make_local_engine(no_reuse: bool) -> HttpEngine<FuzzLocalRuntime, (), NoopObs
         h1_returns: LocalH1Returns::default(),
         connector: (),
         observer: Arc::new(NoopObserver),
+        timing_precision: crate::observer::TimingPrecision::Coarse,
         #[cfg(feature = "tower")]
         tower_connector: None,
         _phantom: std::marker::PhantomData,

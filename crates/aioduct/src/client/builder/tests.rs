@@ -1743,3 +1743,240 @@ fn request_upgrade_uses_engine_entropy_deterministically_and_fails_closed_across
     run::<FakeRuntime, SendMode>();
     run::<FakeLocalRuntime, LocalMode>();
 }
+
+#[test]
+fn engine_builder_caches_observer_timing_precision_once_and_propagates_to_observations() {
+    use std::sync::Mutex;
+
+    use crate::observer::{
+        AttemptEvent, ConnectionObservation, ConnectionObservationEvent, RequestFinish,
+        RequestObservation, RequestStart, TimingPrecision,
+    };
+
+    #[derive(Clone)]
+    struct CountingPrecisionObserver {
+        precision: TimingPrecision,
+        precision_calls: Arc<AtomicUsize>,
+        conn_precisions: Arc<Mutex<Vec<TimingPrecision>>>,
+        req_precisions: Arc<Mutex<Vec<TimingPrecision>>>,
+    }
+
+    impl Observer for CountingPrecisionObserver {
+        type Context = ();
+        type Observation = Self;
+        type ConnectionObservation = Self;
+
+        fn timing_precision(&self) -> TimingPrecision {
+            self.precision_calls.fetch_add(1, Ordering::SeqCst);
+            self.precision
+        }
+
+        fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self) {
+            (
+                Interest::REQUEST_START | Interest::ATTEMPT | Interest::REQUEST_FINISH,
+                self.clone(),
+            )
+        }
+
+        fn begin_connection(&self) -> (Interest, Self) {
+            (
+                Interest::CONNECTION_ESTABLISHMENT | Interest::CONNECTION_LIFECYCLE,
+                self.clone(),
+            )
+        }
+    }
+
+    impl RequestObservation for CountingPrecisionObserver {
+        fn on_request_start(&self, event: &RequestStart<'_>) {
+            self.req_precisions
+                .lock()
+                .unwrap()
+                .push(event.at.precision());
+        }
+        fn on_attempt(&self, event: &AttemptEvent<'_>) {
+            let at = match *event {
+                AttemptEvent::Started { at, .. }
+                | AttemptEvent::RateLimit { at, .. }
+                | AttemptEvent::ResponseDisposition { at, .. }
+                | AttemptEvent::Failed { at, .. }
+                | AttemptEvent::RetryScheduled { at, .. }
+                | AttemptEvent::Backoff { at, .. }
+                | AttemptEvent::CleanupStarted { at, .. }
+                | AttemptEvent::Cleanup { at, .. } => at,
+            };
+            self.req_precisions.lock().unwrap().push(at.precision());
+        }
+        fn on_request_finish(&self, event: &RequestFinish<'_>) {
+            self.req_precisions
+                .lock()
+                .unwrap()
+                .push(event.at.precision());
+        }
+    }
+
+    impl ConnectionObservation for CountingPrecisionObserver {
+        fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
+            let at = match *event {
+                ConnectionObservationEvent::DialLinked { at, .. }
+                | ConnectionObservationEvent::PhaseStarted { at, .. }
+                | ConnectionObservationEvent::PhaseCompleted { at, .. }
+                | ConnectionObservationEvent::ConnectAttemptStarted { at, .. }
+                | ConnectionObservationEvent::ConnectAttemptSucceeded { at, .. }
+                | ConnectionObservationEvent::ConnectAttemptFailed { at, .. }
+                | ConnectionObservationEvent::ConnectAttemptCancelled { at, .. }
+                | ConnectionObservationEvent::ConnectAttemptSelected { at, .. }
+                | ConnectionObservationEvent::Established { at, .. }
+                | ConnectionObservationEvent::EstablishmentFailed { at, .. }
+                | ConnectionObservationEvent::EstablishmentCancelled { at }
+                | ConnectionObservationEvent::PoolEligibilityChanged { at, .. }
+                | ConnectionObservationEvent::Closed { at, .. }
+                | ConnectionObservationEvent::Detached { at } => at,
+            };
+            self.conn_precisions.lock().unwrap().push(at.precision());
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct FailingConnector;
+
+    impl ConnectorSend for FailingConnector {
+        type Stream = NoopStream;
+        async fn connect(&self, _: SocketAddr, _: TransportLifetime) -> io::Result<Self::Stream> {
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "synthetic dial failure",
+            ))
+        }
+    }
+
+    impl ConnectorLocal for FailingConnector {
+        type Stream = NoopStream;
+        async fn connect(&self, _: SocketAddr, _: TransportLifetime) -> io::Result<Self::Stream> {
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "synthetic dial failure",
+            ))
+        }
+    }
+
+    type ForwardResult<M> =
+        Result<crate::response::Response<crate::response::ResponseBody<M>>, AioductError>;
+    type BoxedForwardFuture<'a, M> = Pin<Box<dyn Future<Output = ForwardResult<M>> + 'a>>;
+
+    trait TestForwardMode<R: RuntimeCompletion>: crate::mode::ExecutionMode + Sized {
+        fn send_forward(
+            engine: &HttpEngine<R, FailingConnector, CountingPrecisionObserver, Self>,
+            req: http::Request<http_body_util::Empty<bytes::Bytes>>,
+        ) -> BoxedForwardFuture<'_, Self>;
+    }
+
+    impl TestForwardMode<FakeRuntime> for SendMode {
+        fn send_forward(
+            engine: &HttpEngine<FakeRuntime, FailingConnector, CountingPrecisionObserver, Self>,
+            req: http::Request<http_body_util::Empty<bytes::Bytes>>,
+        ) -> BoxedForwardFuture<'_, Self> {
+            Box::pin(engine.forward(req).upstream("http://example.com").send())
+        }
+    }
+
+    impl TestForwardMode<FakeLocalRuntime> for LocalMode {
+        fn send_forward(
+            engine: &HttpEngine<
+                FakeLocalRuntime,
+                FailingConnector,
+                CountingPrecisionObserver,
+                Self,
+            >,
+            req: http::Request<http_body_util::Empty<bytes::Bytes>>,
+        ) -> BoxedForwardFuture<'_, Self> {
+            Box::pin(engine.forward(req).upstream("http://example.com").send())
+        }
+    }
+
+    fn run<R, M>()
+    where
+        R: RuntimeCompletion,
+        M: BuildEngineMode<R>
+            + EngineMode<R, FailingConnector, CountingPrecisionObserver>
+            + TestForwardMode<R>
+            + crate::request::RequestMode<R, FailingConnector, CountingPrecisionObserver>,
+    {
+        for precision in [TimingPrecision::Coarse, TimingPrecision::Precise] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let conn_precisions = Arc::new(Mutex::new(Vec::new()));
+            let req_precisions = Arc::new(Mutex::new(Vec::new()));
+            let observer = CountingPrecisionObserver {
+                precision,
+                precision_calls: calls.clone(),
+                conn_precisions: conn_precisions.clone(),
+                req_precisions: req_precisions.clone(),
+            };
+
+            let engine =
+                HttpEngineBuilder::<R, FailingConnector, NoopObserver, M>::new(FailingConnector)
+                    .resolve("example.com", SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)))
+                    .observer(observer)
+                    .build_inner()
+                    .expect("build engine");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "timing_precision() must be queried once at build time"
+            );
+            assert_eq!(engine.timing_precision, precision);
+
+            let cloned = engine.clone();
+            assert_eq!(cloned.timing_precision, precision);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            let owner = cloned.begin_connection_observation().unwrap();
+            owner.emit_established(
+                crate::observer::ConnectionAssociation::allocate(),
+                http::Version::HTTP_11,
+            );
+            owner.closed(None);
+
+            // Drive both `RequestBuilder::send()` and `HttpEngine::forward().send()`
+            // so request, attempt, forward, and real dispatch connection events
+            // all originate from the engine's cached precision without
+            // re-querying `timing_precision()`.
+            FakeRuntime::enter(|rt| {
+                let err = rt
+                    .block_on(cloned.get("http://example.com/").expect("valid uri").send())
+                    .unwrap_err();
+                assert!(err.is_connect());
+
+                let fwd_req = http::Request::builder()
+                    .method(http::Method::GET)
+                    .uri("/forward")
+                    .header(http::header::HOST, "example.com")
+                    .body(http_body_util::Empty::<bytes::Bytes>::new())
+                    .expect("valid forward request");
+                let fwd_err = rt.block_on(M::send_forward(&cloned, fwd_req)).unwrap_err();
+                assert!(
+                    fwd_err.is_connect(),
+                    "expected forward connect error, got: {fwd_err:?}"
+                );
+            });
+
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            let conn = conn_precisions.lock().unwrap();
+            assert!(
+                conn.len() >= 6,
+                "expected manual + real dispatch connection events; got {}",
+                conn.len()
+            );
+            assert!(conn.iter().all(|&p| p == precision));
+            let req = req_precisions.lock().unwrap();
+            assert!(
+                req.len() >= 6,
+                "expected start, attempt, and finish events across both request and forward; got {}",
+                req.len()
+            );
+            assert!(req.iter().all(|&p| p == precision));
+        }
+    }
+
+    run::<FakeRuntime, SendMode>();
+    run::<FakeLocalRuntime, LocalMode>();
+}

@@ -255,7 +255,7 @@ pub use observer::{
     RateLimitState, RequestBodyEvent, RequestFinish, RequestFinishReason, RequestInfo,
     RequestObservation, RequestStart, ResponseBodyEvent, ResponseChannelHandoffEvent,
     ResponseDisposition, ResponseHeaders, ResponseInfo, ResponseSource, ResponseSseEvent,
-    RetryReason, SseStatisticsSnapshot, TransportKind,
+    RetryReason, SseStatisticsSnapshot, TimingPrecision, TransportKind,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use pool::{PoolHostStats, PoolStats};

@@ -361,15 +361,10 @@ mod transport_impl {
             }
         };
 
-        if let Some(observation) = observation.as_ref()
-            && observation
-                .interest()
-                .contains(crate::observer::Interest::CONNECTION_ESTABLISHMENT)
-        {
-            observation.emit(&crate::observer::ConnectionObservationEvent::PhaseStarted {
-                phase: crate::observer::ConnectionEstablishmentPhase::QuicConnect,
-                at: crate::observer::Instant::now(),
-            });
+        if let Some(observation) = observation.as_ref() {
+            observation.emit_establishment_phase_started(
+                crate::observer::ConnectionEstablishmentPhase::QuicConnect,
+            );
         }
         let server_name = target.server_name;
         let connected = if member.is_some() {
@@ -461,16 +456,9 @@ mod transport_impl {
             }
         };
         on_quic_complete();
-        if let Some(observation) = observation.as_ref()
-            && observation
-                .interest()
-                .contains(crate::observer::Interest::CONNECTION_ESTABLISHMENT)
-        {
-            observation.emit(
-                &crate::observer::ConnectionObservationEvent::PhaseCompleted {
-                    phase: crate::observer::ConnectionEstablishmentPhase::QuicConnect,
-                    at: crate::observer::Instant::now(),
-                },
+        if let Some(observation) = observation.as_ref() {
+            observation.emit_establishment_phase_completed(
+                crate::observer::ConnectionEstablishmentPhase::QuicConnect,
             );
         }
         let peer_chain = if retain_peer_chain {

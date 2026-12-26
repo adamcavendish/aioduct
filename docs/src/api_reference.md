@@ -849,6 +849,33 @@ completion, error, abandonment, or successful channel handoff, not merely
 receipt of headers. Callbacks are synchronous, receive `&self`, and run outside
 aioduct's internal locks. Exporting and fan-out are the implementation's job.
 
+### Observation timing precision
+
+Observation events carry opaque `observer::Instant` timestamps whose duration
+helpers (`elapsed`, `checked_duration_since`, `saturating_duration_since`,
+`duration_since`, and `-`) always return `std::time::Duration`.
+
+- By default, `Observer::timing_precision(&self)` returns
+  `TimingPrecision::Coarse`, sampling the OS coarse monotonic clock
+  (`CLOCK_MONOTONIC_COARSE`, `CLOCK_UPTIME_RAW_APPROX`, `CLOCK_MONOTONIC_FAST`,
+  `GetTickCount64`, or WASI monotonic time) with minimal overhead.
+- Override `Observer::timing_precision(&self)` to return
+  `TimingPrecision::Precise` when sub-millisecond observation resolution is
+  needed. `HttpEngineBuilder::build` and `WasiClientBuilder::build` query
+  `timing_precision()` once at build time so every request, attempt,
+  connection, transport, channel-handoff, and WASI guest event emitted for that
+  client shares one consistent clock precision.
+- Comparing or subtracting timestamps sampled at different precisions returns
+  `None` (`partial_cmp`, `checked_duration_since`) or `Duration::ZERO`
+  (`saturating_duration_since`, `duration_since`, `-`), because coarse and
+  precise OS clocks may have distinct epochs. Inspect provenance with
+  `Instant::precision()`, extract the underlying `std::time::Instant` when
+  precise via `Instant::as_precise()`, and sample matching observer-side
+  timestamps with `self.timing_precision().now()` (or `Instant::now_with(...)`).
+- Protocol deadlines, timeouts, retries, HTTP caching, connection pooling, and
+  standalone `RateLimiter` / `BandwidthLimiter` pacing always use precise
+  monotonic timing independently of `Observer::timing_precision()`.
+
 **Implementation status:** native Send/Local requests expose the request start,
 selected headers, typed attempt and acquisition facts, upload/body terminal
 facts, independent channel handoff/I/O, connection establishment/lifecycle,

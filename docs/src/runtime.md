@@ -562,11 +562,13 @@ let client = TokioClient::new();
 
 - `TokioRuntime` creates a current-thread runtime for `block_on`, rejects
   blocking use from inside an active Tokio runtime, and implements
-  `RuntimePoll` with `tokio::spawn` plus `tokio::time::Instant::now().into_std()`,
-  `tokio::time::sleep`, and `tokio::time::sleep_until` (staying synchronized
-  with `tokio::time::pause()` and `tokio::time::advance()`), while
-  `system_time()` delegates to `std::time::SystemTime::now()` and does not
-  freeze under `tokio::time::pause()`.
+  `RuntimePoll` with `tokio::spawn` plus `tokio::time::Instant::now().into_std()`
+  and bounded-segment `tokio::time::sleep_until` waits (staying synchronized
+  with `tokio::time::pause()` and `tokio::time::advance()`, and slicing long
+  sleeps into 24-day segments so unbounded or near-`Instant::MAX` waits never
+  overflow Tokio's timer wheel, trigger Tokio's 30-year `safe_delay` cap, or
+  busy-spin), while `system_time()` delegates to `std::time::SystemTime::now()`
+  and does not freeze under `tokio::time::pause()`.
 - `tokio_rt::TcpConnector` implements `ConnectorSend` using `tokio::net::TcpStream`. Sets `TCP_NODELAY` by default.
 - The `TokioIo` adapter bridges tokio's `AsyncRead`/`AsyncWrite` to hyper's `rt::Read`/`rt::Write`.
 
@@ -582,7 +584,9 @@ let client = SmolClient::new();
 
 - `SmolRuntime` implements `RuntimeCompletion` and `RuntimePoll` using
   `smol::block_on`, `smol::spawn`, `std::time::Instant::now`,
-  `std::time::SystemTime::now`, and `async_io::Timer::{after, at}`.
+  `std::time::SystemTime::now`, and bounded-segment `async_io::Timer` sleeps
+  (capped at 24 days per OS wait so multi-decade delays stay below Linux
+  `epoll`/`poll`, Windows IOCP `INFINITE`, and BSD/macOS `kevent` ceilings).
 - `smol_rt::TcpConnector` implements `ConnectorSend` using `smol::net::TcpStream`.
 - The `SmolIo` adapter bridges `futures_io::AsyncRead`/`AsyncWrite` to hyper's traits.
 
@@ -605,8 +609,9 @@ Compio is a completion-based I/O runtime (io_uring on Linux, IOCP on Windows) wi
 
 - `CompioRuntime` creates a `compio_runtime::Runtime` for `block_on`, uses
   `compio_runtime::spawn` for local tasks, pairs `std::time::Instant::now`
-  with `async_io::Timer::{after, at}` for the monotonic clock and sleep
-  contract, and delegates `system_time()` to `std::time::SystemTime::now()`.
+  with bounded-segment `async_io::Timer` sleeps (capped at 24 days per OS wait)
+  for the monotonic clock and sleep contract, and delegates `system_time()` to
+  `std::time::SystemTime::now()`.
 - `compio_rt::TcpConnector` implements `ConnectorLocal`. Streams are `!Send` since they are bound to the completion ring of the current thread.
 
 **Important**: compio futures are `!Send` (they cannot be sent between threads). The `CompioClient` type alias uses `HttpEngine<..., LocalMode>`, which does not require `Send` bounds on futures or streams. This is safe because compio's thread-per-core model guarantees futures never cross thread boundaries.
@@ -635,6 +640,6 @@ To add a new poll-based runtime:
 
 For a thread-local runtime, implement `RuntimeCompletion` (with `type Mode = LocalMode`) and `RuntimeLocal` instead, with a `ConnectorLocal` implementation.
 
-> **Clock-domain boundary**: Request/connect/read/write/pool/DNS deadlines, HTTP/2 keep-alive PING and BDP timers, Happy Eyeballs timers, connection pool expiration/reaping, runtime-driven rate/bandwidth limiting, TLS handshake duration tracking, and monotonic protocol caches (`H2cProbeCache`, `AltSvcCache`, `HstsStore`, and `HttpCache` monotonic `response_delay`, `resident_time`, `stale-*` windows, and `Age` accounting) all run on `RuntimeCompletion::now` / `sleep` / `sleep_until`. Shared `HttpCache` entries age on their writing clock instance without implicit cross-client migration; when an entry's originating clock is destroyed or inaccessible (for example, a dropped or distinct `current_thread` Tokio runtime), the cache disables `stale-if-error` and revalidates if conditional validators are present or treats the lookup as a miss. Calendar-time HTTP semantics (`Date` / `Expires` comparisons, `Retry-After` HTTP-dates, `Alt-Svc` response age, `Last-Modified` clock-skew validation, and engine-attached `CookieJar` expiration) run on `RuntimeCompletion::system_time`. Standalone `CookieJar` methods and `Response::cookies()` / `WasiResponse::cookies()` sample `std::time::SystemTime::now()` at their public entry points.
+> **Clock-domain boundary**: Request/connect/read/write/pool/DNS deadlines, HTTP/2 keep-alive PING and BDP timers, Happy Eyeballs timers, connection pool expiration/reaping, runtime-driven rate/bandwidth limiting, TLS handshake duration tracking, and monotonic protocol caches (`H2cProbeCache`, `AltSvcCache`, `HstsStore`, and `HttpCache` monotonic `response_delay`, `resident_time`, `stale-*` windows, and `Age` accounting) all run on precise `RuntimeCompletion::now` / `sleep` / `sleep_until` timing (and standalone `RateLimiter` / `BandwidthLimiter` APIs sample a precise OS monotonic clock directly). By contrast, observability timestamps (`observer::Instant`) default to low-overhead OS coarse monotonic time via `Observer::timing_precision()` (`TimingPrecision::Coarse`) with per-observer opt-in to `TimingPrecision::Precise`. Shared `HttpCache` entries age on their writing clock instance without implicit cross-client migration; when an entry's originating clock is destroyed or inaccessible (for example, a dropped or distinct `current_thread` Tokio runtime), the cache disables `stale-if-error` and revalidates if conditional validators are present or treats the lookup as a miss. Calendar-time HTTP semantics (`Date` / `Expires` comparisons, `Retry-After` HTTP-dates, `Alt-Svc` response age, `Last-Modified` clock-skew validation, and engine-attached `CookieJar` expiration) run on `RuntimeCompletion::system_time`. Standalone `CookieJar` methods and `Response::cookies()` / `WasiResponse::cookies()` sample `std::time::SystemTime::now()` at their public entry points.
 
 See `src/runtime/tokio_rt.rs` for a reference `RuntimePoll` + `ConnectorSend` implementation.

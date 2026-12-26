@@ -189,6 +189,7 @@ fn wasi_internal_error_message(message: Option<&str>) -> String {
 pub struct WasiClient<O = NoopObserver> {
     default_headers: HeaderMap,
     observer: Rc<O>,
+    timing_precision: crate::observer::TimingPrecision,
 }
 
 /// Builder for configuring a [`WasiClient`].
@@ -262,9 +263,11 @@ impl<O> WasiClientBuilder<O> {
         if let Some(error) = self.builder_error.take() {
             return Err(error);
         }
+        let timing_precision = self.observer.timing_precision();
         Ok(WasiClient {
             default_headers: self.default_headers,
             observer: Rc::new(self.observer),
+            timing_precision,
         })
     }
 }
@@ -367,6 +370,7 @@ impl<O> Clone for WasiClient<O> {
         Self {
             default_headers: self.default_headers.clone(),
             observer: self.observer.clone(),
+            timing_precision: self.timing_precision,
         }
     }
 }
@@ -645,8 +649,9 @@ impl<'a, O: Observer> WasiRequestBuilder<'a, O> {
             return Err(error);
         }
         let observation = (!self.observation_disabled).then(|| {
-            HostRequestObservation::begin(
+            HostRequestObservation::begin_with_precision(
                 self.client.observer.as_ref(),
+                self.client.timing_precision,
                 &self.method,
                 &self.uri,
                 self.observation_context.take(),
@@ -3014,6 +3019,88 @@ mod tests {
             let wrapped = AioductError::from(err.clone());
             assert_eq!(wrapped.wasi(), Some(err));
             assert!(wrapped.source().is_none());
+        }
+    }
+
+    #[test]
+    fn wasi_client_builder_caches_observer_timing_precision_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use crate::observer::{
+            Interest, NoopConnectionObservation, RequestFinish, RequestInfo, RequestObservation,
+            RequestStart, TimingPrecision,
+        };
+
+        #[derive(Clone)]
+        struct CountingPrecisionObserver {
+            precision: TimingPrecision,
+            calls: Arc<AtomicUsize>,
+            seen: Arc<Mutex<Vec<TimingPrecision>>>,
+        }
+
+        impl Observer for CountingPrecisionObserver {
+            type Context = ();
+            type Observation = Self;
+            type ConnectionObservation = NoopConnectionObservation;
+
+            fn timing_precision(&self) -> TimingPrecision {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.precision
+            }
+
+            fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self::Observation) {
+                (
+                    Interest::REQUEST_START | Interest::REQUEST_FINISH,
+                    self.clone(),
+                )
+            }
+
+            fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+                (Interest::EMPTY, NoopConnectionObservation)
+            }
+        }
+
+        impl RequestObservation for CountingPrecisionObserver {
+            fn on_request_start(&self, event: &RequestStart<'_>) {
+                self.seen.lock().unwrap().push(event.at.precision());
+            }
+
+            fn on_request_finish(&self, event: &RequestFinish<'_>) {
+                self.seen.lock().unwrap().push(event.at.precision());
+            }
+        }
+
+        for precision in [TimingPrecision::Coarse, TimingPrecision::Precise] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let client = WasiClient::builder()
+                .observer(CountingPrecisionObserver {
+                    precision,
+                    calls: Arc::clone(&calls),
+                    seen: Arc::clone(&seen),
+                })
+                .build()
+                .expect("build WasiClient");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(client.timing_precision, precision);
+
+            let cloned = client.clone();
+            assert_eq!(cloned.timing_precision, precision);
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            // A request rejected by `prepare_wasi_request` (forbidden hop-by-hop
+            // header) exercises `WasiRequestBuilder::send` -> `HostRequestObservation`
+            // end-to-end without invoking host WASI HTTP ABI imports.
+            let err = cloned
+                .get("https://example.com/")
+                .expect("valid uri")
+                .header(http::header::CONNECTION, HeaderValue::from_static("close"))
+                .send()
+                .unwrap_err();
+            assert!(matches!(err, AioductError::InvalidHeader(_)));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(*seen.lock().unwrap(), vec![precision, precision]);
         }
     }
 }

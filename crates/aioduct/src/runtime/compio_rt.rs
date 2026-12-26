@@ -42,11 +42,15 @@ impl RuntimeCompletion for CompioRuntime {
     }
 
     fn sleep(duration: Duration) -> Self::Sleep {
-        CompioSleep::new(async_io::Timer::after(duration))
+        CompioSleep {
+            inner: super::time::SegmentedAsyncIoSleep::after(duration),
+        }
     }
 
     fn sleep_until(deadline: Instant) -> Self::Sleep {
-        CompioSleep::new(async_io::Timer::at(deadline))
+        CompioSleep {
+            inner: super::time::SegmentedAsyncIoSleep::until(deadline),
+        }
     }
 
     fn default_resolver() -> Option<Arc<dyn Resolve>> {
@@ -365,30 +369,18 @@ impl Write for CompioTcpStream {
     }
 }
 
-pin_project! {
-    /// Compio-backed sleep future using async_io::Timer.
-    ///
-    /// Uses async_io's timer because compio_runtime's `TimerFuture` is `!Send`.
-    pub struct CompioSleep {
-        #[pin]
-        inner: async_io::Timer,
-    }
-}
-
-impl CompioSleep {
-    pub(crate) fn new(inner: async_io::Timer) -> Self {
-        Self { inner }
-    }
+/// Compio-backed sleep future using bounded-segment `async_io::Timer` waits so
+/// far-future and `Duration::MAX` deadlines never hit OS `kevent`/`epoll`/
+/// `IOCP` timeout ceilings.
+pub struct CompioSleep {
+    inner: super::time::SegmentedAsyncIoSleep,
 }
 
 impl Future for CompioSleep {
     type Output = ();
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.project().inner.poll(cx) {
-            Poll::Ready(_instant) => Poll::Ready(()),
-            Poll::Pending => Poll::Pending,
-        }
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.inner.poll_sleep(cx)
     }
 }
 
@@ -774,12 +766,33 @@ mod tests {
 
     #[test]
     fn compio_sleep_new_completes() {
+        use std::pin::pin;
+        use std::task::{Context, Waker};
+
+        use crate::runtime::RuntimeCompletion;
+        use crate::runtime::fake::FakeClock;
+
         compio_runtime::Runtime::new().unwrap().block_on(async {
-            let timer = async_io::Timer::after(Duration::from_millis(5));
-            let sleep = CompioSleep::new(timer);
+            let sleep = CompioRuntime::sleep(Duration::from_millis(5));
             let start = std::time::Instant::now();
             sleep.await;
             assert!(start.elapsed() >= Duration::from_millis(5));
+
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut max_rel = pin!(CompioRuntime::sleep(Duration::MAX));
+            assert!(max_rel.as_mut().poll(&mut cx).is_pending());
+
+            if let Some(hundred_years) =
+                std::time::Instant::now().checked_add(Duration::from_secs(3_000_000_000))
+            {
+                let mut far_abs = pin!(CompioRuntime::sleep_until(hundred_years));
+                assert!(far_abs.as_mut().poll(&mut cx).is_pending());
+            }
+
+            let clock = FakeClock::new();
+            clock.advance(Duration::MAX);
+            let mut max_abs = pin!(CompioRuntime::sleep_until(clock.now()));
+            assert!(max_abs.as_mut().poll(&mut cx).is_pending());
         });
     }
 

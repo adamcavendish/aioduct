@@ -55,26 +55,24 @@ impl RuntimeCompletion for TokioRuntime {
     }
 
     fn sleep(duration: Duration) -> Self::Sleep {
+        let timeline = crate::core::time::Timeline::new(Self::now());
+        let end = crate::core::time::MonoTime::ZERO
+            .checked_add(duration)
+            .unwrap_or(crate::core::time::MonoTime::MAX);
         TokioSleep {
-            inner: tokio::time::sleep(duration),
+            timeline,
+            end,
+            inner: None,
         }
     }
 
     fn sleep_until(deadline: Instant) -> Self::Sleep {
-        // Tokio's `TimeSource::deadline_to_tick` unconditionally adds
-        // `Duration::from_nanos(999_999)` on poll, which panics if `deadline`
-        // is within 999_999 ns of host `Instant::MAX`. Clamp away from that
-        // upper boundary so near-MAX deadlines never panic; all reachable
-        // deadlines pass through unchanged.
-        let safe_deadline = if deadline.checked_add(Duration::from_millis(1)).is_some() {
-            deadline
-        } else {
-            deadline
-                .checked_sub(Duration::from_millis(1))
-                .unwrap_or(deadline)
-        };
+        let timeline = crate::core::time::Timeline::new(Self::now());
+        let end = timeline.at(deadline);
         TokioSleep {
-            inner: tokio::time::sleep_until(tokio::time::Instant::from_std(safe_deadline)),
+            timeline,
+            end,
+            inner: None,
         }
     }
 
@@ -310,13 +308,42 @@ impl Resolve for DefaultResolver {
     }
 }
 
-// -- TokioSleep: bridges hyper::rt::Sleep to tokio::time::Sleep --
+// -- TokioSleep: bridges RuntimeCompletion::Sleep to bounded-segment tokio::time::Sleep --
+
+fn safe_tokio_deadline(now: Instant, segment: Duration) -> Option<Instant> {
+    // Tokio's `TimeSource::deadline_to_tick` rounds up by up to `999_999 ns`
+    // while `TimeSource::now` truncates `clock.now()` down by up to `999_999 ns`.
+    // Under paused Tokio auto-advance (`clock.advance(Duration::from_millis(when - now_tick))`),
+    // `inner.base += duration` can therefore overshoot `target` by up to
+    // `1_999_998 ns` (< 2 ms). Requiring at least `2 ms` of headroom above
+    // `target` (with `target > now`) guarantees neither `deadline_to_tick` nor
+    // paused-clock auto-advance can overflow host `Instant::MAX`.
+    const HEADROOM: Duration = Duration::from_millis(2);
+    if let Some(target) = now.checked_add(segment)
+        && target.checked_add(HEADROOM).is_some()
+    {
+        return Some(target);
+    }
+    let mut step = segment;
+    while step > HEADROOM {
+        step /= 2;
+        if let Some(target) = now.checked_add(step)
+            && target.checked_add(HEADROOM).is_some()
+        {
+            return Some(target);
+        }
+    }
+    None
+}
 
 pin_project! {
-    /// Tokio-backed sleep future.
+    /// Tokio-backed sleep future using bounded segments so far-future and
+    /// `Duration::MAX` waits never panic or hit OS IOCP/epoll/kqueue ceilings.
     pub struct TokioSleep {
+        timeline: crate::core::time::Timeline,
+        end: crate::core::time::MonoTime,
         #[pin]
-        inner: tokio::time::Sleep,
+        inner: Option<tokio::time::Sleep>,
     }
 }
 
@@ -324,7 +351,42 @@ impl Future for TokioSleep {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.project().inner.poll(cx)
+        let mut this = self.project();
+        let mut rearmed = false;
+        loop {
+            let now = TokioRuntime::now();
+            let now_mono = this.timeline.at(now);
+            if now_mono >= *this.end {
+                this.inner.set(None);
+                return Poll::Ready(());
+            }
+            if this.inner.is_none() {
+                let segment = this
+                    .end
+                    .saturating_duration_since(now_mono)
+                    .min(crate::runtime::time::MAX_SLEEP_SEGMENT);
+                let Some(target) = safe_tokio_deadline(now, segment) else {
+                    return Poll::Pending;
+                };
+                this.inner.set(Some(tokio::time::sleep_until(
+                    tokio::time::Instant::from_std(target),
+                )));
+            }
+            if let Some(sleep) = this.inner.as_mut().as_pin_mut() {
+                if sleep.poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                this.inner.set(None);
+                if rearmed {
+                    if this.timeline.at(TokioRuntime::now()) >= *this.end {
+                        return Poll::Ready(());
+                    }
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                rearmed = true;
+            }
+        }
     }
 }
 
@@ -470,7 +532,9 @@ mod tests {
             deadline + Duration::from_secs(10)
         );
 
-        // Near-`Instant::MAX` deadlines and `Duration::MAX` must never panic on poll.
+        // Near-`Instant::MAX` deadlines and `Duration::MAX` must never panic on
+        // poll, and `sleep(Duration::MAX)` must not complete early at Tokio's
+        // 30-year `safe_delay` cap.
         let clock = FakeClock::new();
         clock.advance(Duration::MAX);
         let max_instant = clock.now();
@@ -478,8 +542,33 @@ mod tests {
             max_instant
         ));
         assert!(far.as_mut().poll(&mut cx).is_pending());
+
+        // Multi-segment sleep beyond `MAX_SLEEP_SEGMENT` completes at exact target.
+        let before_long = <TokioRuntime as RuntimeCompletion>::now();
+        let long_dur = crate::runtime::time::MAX_SLEEP_SEGMENT + Duration::from_secs(7);
+        <TokioRuntime as RuntimeCompletion>::sleep(long_dur).await;
+        assert_eq!(
+            <TokioRuntime as RuntimeCompletion>::now(),
+            before_long + long_dur
+        );
+
         let mut max_rel = pin!(<TokioRuntime as RuntimeCompletion>::sleep(Duration::MAX));
         assert!(max_rel.as_mut().poll(&mut cx).is_pending());
+        tokio::time::advance(Duration::from_secs(31 * 365 * 86_400)).await;
+        assert!(max_rel.as_mut().poll(&mut cx).is_pending());
+
+        // `safe_tokio_deadline` returns `None` cleanly when `now` is within 2ms
+        // of host `Instant::MAX` (no panic, no backward-clamp spin).
+        assert_eq!(
+            super::safe_tokio_deadline(max_instant, Duration::from_secs(1)),
+            None
+        );
+        if let Some(within_headroom) = max_instant.checked_sub(Duration::from_millis(2)) {
+            assert_eq!(
+                super::safe_tokio_deadline(within_headroom, Duration::from_millis(1)),
+                None
+            );
+        }
     }
 
     #[tokio::test]

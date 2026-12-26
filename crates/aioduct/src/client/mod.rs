@@ -317,6 +317,7 @@ pub struct HttpEngine<R, C, O = crate::observer::NoopObserver, M: ExecutionMode 
     h1_returns: M::H1Returns,
     pub(crate) connector: C,
     pub(crate) observer: Arc<O>,
+    pub(crate) timing_precision: crate::observer::TimingPrecision,
     #[cfg(feature = "tower")]
     pub(crate) tower_connector: Option<M::TowerConnectorSlot>,
     pub(crate) _phantom: PhantomData<R>,
@@ -330,6 +331,7 @@ impl<R, C: Clone, O, M: ExecutionMode> Clone for HttpEngine<R, C, O, M> {
             h1_returns: self.h1_returns.clone(),
             connector: self.connector.clone(),
             observer: self.observer.clone(),
+            timing_precision: self.timing_precision,
             #[cfg(feature = "tower")]
             tower_connector: self.tower_connector.clone(),
             _phantom: PhantomData,

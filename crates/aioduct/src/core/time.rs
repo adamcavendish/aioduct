@@ -37,19 +37,42 @@ const MONO_ZERO_HIGH: NonZeroU32 = NonZeroU32::MIN.saturating_add((1u32 << 31) -
 /// 64-bit, and WASI targets while accommodating both an external instant up to
 /// `Duration::MAX` before the origin and an additional `Duration::MAX` budget
 /// (for example a saturated `Retry-After` delay) on either side of zero.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct MonoTime {
     // Field order is load-bearing for derived `Ord` (high word first).
     high: NonZeroU32,
     low: u64,
 }
 
+impl std::fmt::Debug for MonoTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if *self >= Self::ZERO {
+            let delta = self.saturating_duration_since(Self::ZERO);
+            write!(f, "MonoTime(+{delta:?})")
+        } else {
+            let delta = Self::ZERO.saturating_duration_since(*self);
+            write!(f, "MonoTime(-{delta:?})")
+        }
+    }
+}
+
 impl MonoTime {
     /// Logical origin of a timeline. Earlier instants remain representable.
-    #[allow(dead_code)]
     pub(crate) const ZERO: Self = Self {
         high: MONO_ZERO_HIGH,
         low: 0,
+    };
+
+    /// Minimum representable monotonic point (`2^64` raw nanos).
+    pub(crate) const MIN: Self = Self {
+        high: NonZeroU32::MIN,
+        low: 0,
+    };
+
+    /// Maximum representable monotonic point (`2^96 - 1` raw nanos).
+    pub(crate) const MAX: Self = Self {
+        high: NonZeroU32::MAX,
+        low: u64::MAX,
     };
 
     #[inline]
@@ -69,7 +92,6 @@ impl MonoTime {
     /// Return `self + duration`, or `None` if the 96-bit monotonic range would
     /// overflow.
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn checked_add(self, duration: Duration) -> Option<Self> {
         Self::from_raw_nanos(self.raw_nanos().checked_add(duration.as_nanos())?)
     }
@@ -77,7 +99,6 @@ impl MonoTime {
     /// Return `self - duration`, or `None` if the 96-bit monotonic range would
     /// underflow below the minimum representable point (`2^64`).
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn checked_sub(self, duration: Duration) -> Option<Self> {
         Self::from_raw_nanos(self.raw_nanos().checked_sub(duration.as_nanos())?)
     }
@@ -85,7 +106,6 @@ impl MonoTime {
     /// Return the non-negative duration elapsed from `earlier` to `self`, or
     /// `None` if `self < earlier` or the span exceeds [`Duration::MAX`].
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn checked_duration_since(self, earlier: Self) -> Option<Duration> {
         let diff = self.raw_nanos().checked_sub(earlier.raw_nanos())?;
         if let Ok(short) = u64::try_from(diff) {
@@ -100,7 +120,6 @@ impl MonoTime {
     /// [`Duration::ZERO`] when `self < earlier` and [`Duration::MAX`] if the
     /// positive span exceeds [`Duration::MAX`].
     #[inline]
-    #[allow(dead_code)]
     pub(crate) fn saturating_duration_since(self, earlier: Self) -> Duration {
         self.checked_duration_since(earlier).unwrap_or_else(|| {
             if self < earlier {
@@ -120,8 +139,19 @@ impl MonoTime {
 /// the epoch is represented as `(-1, 750_000_000)`). Because [`Duration`]
 /// restricts `subsec_nanos` to `< 10^9`, `Option<UnixTime>` uses the niche and
 /// matches `UnixTime`'s size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct UnixTime(Duration);
+
+impl std::fmt::Debug for UnixTime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (secs, nanos) = self.parts();
+        if nanos == 0 {
+            write!(f, "UnixTime({secs}s)")
+        } else {
+            write!(f, "UnixTime({secs}s+{nanos:09}ns)")
+        }
+    }
+}
 
 impl UnixTime {
     /// `1970-01-01T00:00:00Z`.
@@ -156,7 +186,6 @@ impl UnixTime {
     /// Return `(seconds, nanos)` with floored signed seconds and subsecond
     /// nanoseconds in `0..1_000_000_000` (`self == seconds + nanos / 1e9`).
     #[inline]
-    #[allow(dead_code)]
     pub(crate) const fn parts(self) -> (i64, u32) {
         (
             (self.0.as_secs() ^ UNIX_EPOCH_OFFSET_SECS) as i64,
@@ -249,12 +278,10 @@ impl UnixTime {
 /// must only pass [`Instant`] values sampled from the same runtime clock that
 /// produced `origin`.
 #[derive(Clone, Copy, Debug)]
-#[allow(dead_code)]
 pub(crate) struct Timeline {
     origin: Instant,
 }
 
-#[allow(dead_code)]
 impl Timeline {
     /// Anchor a new timeline at `origin`, which maps to [`MonoTime::ZERO`].
     #[inline]
@@ -264,6 +291,7 @@ impl Timeline {
 
     /// Return the platform [`Instant`] anchored at [`MonoTime::ZERO`].
     #[inline]
+    #[allow(dead_code)]
     pub(crate) const fn origin(self) -> Instant {
         self.origin
     }
@@ -273,13 +301,17 @@ impl Timeline {
     /// Instants earlier than `self.origin` map below [`MonoTime::ZERO`] without
     /// clamping. Branching on `Ord` first avoids Windows' QPC tolerance in
     /// `Instant::checked_duration_since`, which would otherwise clamp instants
-    /// within ~100 ns before `origin` to [`MonoTime::ZERO`].
+    /// within ~100 ns before `origin` to [`MonoTime::ZERO`]. Because
+    /// [`MonoTime::ZERO`] sits at `2^95` with more than `2 * Duration::MAX`
+    /// headroom on both sides, every platform `Instant` maps infallibly.
     #[inline]
-    pub(crate) fn at(self, instant: Instant) -> Option<MonoTime> {
+    pub(crate) fn at(self, instant: Instant) -> MonoTime {
         if instant >= self.origin {
-            MonoTime::ZERO.checked_add(instant.checked_duration_since(self.origin)?)
+            let delta = instant.saturating_duration_since(self.origin);
+            MonoTime::ZERO.checked_add(delta).unwrap_or(MonoTime::MAX)
         } else {
-            MonoTime::ZERO.checked_sub(self.origin.checked_duration_since(instant)?)
+            let delta = self.origin.saturating_duration_since(instant);
+            MonoTime::ZERO.checked_sub(delta).unwrap_or(MonoTime::MIN)
         }
     }
 
@@ -435,8 +467,13 @@ mod tests {
         let origin = Instant::now();
         let timeline = Timeline::new(origin);
         assert_eq!(timeline.origin(), origin);
-        assert_eq!(timeline.at(origin), Some(MonoTime::ZERO));
+        assert_eq!(timeline.at(origin), MonoTime::ZERO);
         assert_eq!(timeline.to_instant(MonoTime::ZERO), Some(origin));
+        assert_eq!(format!("{:?}", MonoTime::ZERO), "MonoTime(+0ns)");
+        assert_eq!(
+            format!("{:?}", UnixTime::from_secs(1_700_000_000)),
+            "UnixTime(1700000000s)"
+        );
 
         for delta in [
             Duration::from_nanos(1),
@@ -445,12 +482,12 @@ mod tests {
             Duration::new(1u64 << 63, 1),
         ] {
             if let Some(future) = origin.checked_add(delta) {
-                let point = timeline.at(future).unwrap();
+                let point = timeline.at(future);
                 assert_eq!(point.checked_duration_since(MonoTime::ZERO), Some(delta));
                 assert_eq!(timeline.to_instant(point), Some(future));
             }
             if let Some(past) = origin.checked_sub(delta) {
-                let point = timeline.at(past).unwrap();
+                let point = timeline.at(past);
                 assert!(point < MonoTime::ZERO);
                 assert_eq!(MonoTime::ZERO.checked_duration_since(point), Some(delta));
                 assert_eq!(timeline.to_instant(point), Some(past));
@@ -472,7 +509,7 @@ mod tests {
             let past = shifted_origin
                 .checked_sub(delta)
                 .expect("shifted origin guarantees headroom for past delta");
-            let point = shifted.at(past).unwrap();
+            let point = shifted.at(past);
             assert!(point < MonoTime::ZERO);
             assert_eq!(MonoTime::ZERO.checked_duration_since(point), Some(delta));
             assert_eq!(shifted.to_instant(point), Some(past));

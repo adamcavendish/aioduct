@@ -972,8 +972,12 @@ fn enter_context<T>(f: impl FnOnce(&FakeHandle) -> T) -> T {
     }
 
     let ctx = Rc::new(FakeContext::new());
-    let clock_for_hook = ctx.clock.clone();
-    let clock_hook = crate::clock::install_test_clock(Arc::new(move || clock_for_hook.now_nanos()));
+    let clock_for_nanos = ctx.clock.clone();
+    let clock_for_instant = ctx.clock.clone();
+    let clock_hook = crate::clock::install_test_clock_with_instant(
+        Arc::new(move || clock_for_nanos.now_nanos()),
+        Arc::new(move || clock_for_instant.now()),
+    );
     let entropy_for_hook = ctx.clock.clone();
     let entropy_hook = crate::entropy::install_test_entropy(Arc::new(move |dest| {
         entropy_for_hook.fill_entropy(dest)
@@ -1018,7 +1022,7 @@ pub(crate) struct FakeRuntime;
 impl FakeRuntime {
     /// Enter a thread-scoped deterministic virtual-clock and executor context.
     ///
-    /// Automatically hooks [`crate::clock::Instant`],
+    /// Automatically hooks [`crate::observer::Instant`],
     /// [`crate::clock::monotonic_nanos`], and [`crate::entropy::fill_os_random`]
     /// to this context's [`FakeClock`], and restores any enclosing context on
     /// exit or panic unwind.
@@ -1409,11 +1413,25 @@ mod tests {
             assert_eq!(crate::clock::monotonic_nanos(), 10_000_000_000);
             assert_eq!(outer.spawned_count(), 0);
 
-            let inst = crate::clock::Instant::now();
+            let coarse =
+                crate::observer::Instant::now_with(crate::observer::TimingPrecision::Coarse);
+            let precise =
+                crate::observer::Instant::now_with(crate::observer::TimingPrecision::Precise);
             outer.advance_to(outer.now() + Duration::from_millis(25));
-            assert_eq!(inst.elapsed(), Duration::from_millis(25));
-            let later = crate::clock::Instant::now();
-            assert_eq!(later.duration_since(inst), Duration::from_millis(25));
+            assert_eq!(coarse.elapsed(), Duration::from_millis(25));
+            assert_eq!(precise.elapsed(), Duration::from_millis(25));
+            let later_coarse =
+                crate::observer::Instant::now_with(crate::observer::TimingPrecision::Coarse);
+            let later_precise =
+                crate::observer::Instant::now_with(crate::observer::TimingPrecision::Precise);
+            assert_eq!(
+                later_coarse.duration_since(coarse),
+                Duration::from_millis(25)
+            );
+            assert_eq!(
+                later_precise.duration_since(precise),
+                Duration::from_millis(25)
+            );
         });
     }
 

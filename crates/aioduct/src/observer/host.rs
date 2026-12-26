@@ -15,7 +15,7 @@ use http::{Method, StatusCode, Uri};
 use super::{
     Instant, Interest, Observer, RequestFinish, RequestFinishReason, RequestInfo,
     RequestObservation, RequestStart, ResponseBodyEvent, ResponseHeaders, ResponseInfo,
-    ResponseSource, ResponseSseEvent, SseStatisticsSnapshot,
+    ResponseSource, ResponseSseEvent, SseStatisticsSnapshot, TimingPrecision,
 };
 use crate::error::AioductError;
 
@@ -26,6 +26,7 @@ pub(crate) struct HostRequestObservation {
 struct HostObservationInner {
     observation: Box<dyn RequestObservation>,
     interest: Interest,
+    precision: TimingPrecision,
     response: Cell<Option<ResponseInfo>>,
     attempt_count: Cell<u64>,
     body_finished: Cell<bool>,
@@ -35,9 +36,30 @@ struct HostObservationInner {
     statistics: RefCell<Option<SseStatisticsSnapshot>>,
 }
 
+impl HostObservationInner {
+    #[inline]
+    fn now(&self) -> Instant {
+        self.precision.now()
+    }
+}
+
 impl HostRequestObservation {
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn begin<O>(
         observer: &O,
+        method: &Method,
+        uri: &Uri,
+        context: Option<O::Context>,
+    ) -> Option<Self>
+    where
+        O: Observer,
+    {
+        Self::begin_with_precision(observer, observer.timing_precision(), method, uri, context)
+    }
+
+    pub(crate) fn begin_with_precision<O>(
+        observer: &O,
+        precision: TimingPrecision,
         method: &Method,
         uri: &Uri,
         context: Option<O::Context>,
@@ -60,6 +82,7 @@ impl HostRequestObservation {
         let inner = Rc::new(HostObservationInner {
             observation: Box::new(observation),
             interest,
+            precision,
             response: Cell::new(None),
             attempt_count: Cell::new(0),
             body_finished: Cell::new(false),
@@ -76,7 +99,7 @@ impl HostRequestObservation {
             inner.observation.on_request_start(&RequestStart {
                 method,
                 initial_uri: uri,
-                at: Instant::now(),
+                at: inner.now(),
             });
         }
         Some(Self { inner })
@@ -106,7 +129,7 @@ impl HostRequestObservation {
                 .observation
                 .on_response_headers(&ResponseHeaders {
                     response,
-                    at: Instant::now(),
+                    at: self.inner.now(),
                 });
         }
     }
@@ -127,7 +150,9 @@ impl HostRequestObservation {
         if self.inner.interest.contains(Interest::RESPONSE_BODY) {
             self.inner
                 .observation
-                .on_response_body(&ResponseBodyEvent::Ended { at: Instant::now() });
+                .on_response_body(&ResponseBodyEvent::Ended {
+                    at: self.inner.now(),
+                });
         }
         if emit_finish {
             self.emit_finish(RequestFinishReason::Ended);
@@ -144,7 +169,7 @@ impl HostRequestObservation {
                 .observation
                 .on_response_body(&ResponseBodyEvent::Failed {
                     error,
-                    at: Instant::now(),
+                    at: self.inner.now(),
                 });
         }
         if emit_finish {
@@ -161,7 +186,9 @@ impl HostRequestObservation {
             if self.inner.interest.contains(Interest::RESPONSE_BODY) {
                 self.inner
                     .observation
-                    .on_response_body(&ResponseBodyEvent::Abandoned { at: Instant::now() });
+                    .on_response_body(&ResponseBodyEvent::Abandoned {
+                        at: self.inner.now(),
+                    });
             }
             if emit_finish {
                 self.emit_finish(RequestFinishReason::ConsumerAbandoned);
@@ -286,7 +313,7 @@ impl HostRequestObservation {
                 response,
                 attempt_count: self.inner.attempt_count.get(),
                 original_data_bytes: None,
-                at: Instant::now(),
+                at: self.inner.now(),
             });
         }
     }
@@ -724,5 +751,96 @@ mod tests {
             Some("headers panicked")
         );
         assert_eq!(double_records.abandoned.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn host_observation_propagates_configured_timing_precision() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct HostPrecisionRecorder {
+            precision: TimingPrecision,
+            seen: Arc<Mutex<Vec<TimingPrecision>>>,
+        }
+
+        impl Observer for HostPrecisionRecorder {
+            type Context = ();
+            type Observation = Self;
+            type ConnectionObservation = NoopConnectionObservation;
+
+            fn timing_precision(&self) -> TimingPrecision {
+                self.precision
+            }
+
+            fn begin(&self, _: RequestInfo<'_>, _: Option<()>) -> (Interest, Self) {
+                (
+                    Interest::REQUEST_START
+                        | Interest::RESPONSE_HEADERS
+                        | Interest::RESPONSE_BODY
+                        | Interest::REQUEST_FINISH,
+                    self.clone(),
+                )
+            }
+
+            fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+                (Interest::EMPTY, NoopConnectionObservation)
+            }
+        }
+
+        impl RequestObservation for HostPrecisionRecorder {
+            fn on_request_start(&self, event: &RequestStart<'_>) {
+                self.seen.lock().unwrap().push(event.at.precision());
+            }
+            fn on_response_headers(&self, event: &ResponseHeaders) {
+                self.seen.lock().unwrap().push(event.at.precision());
+            }
+            fn on_response_body(&self, event: &ResponseBodyEvent<'_>) {
+                let at = match *event {
+                    ResponseBodyEvent::Ended { at }
+                    | ResponseBodyEvent::Failed { at, .. }
+                    | ResponseBodyEvent::Abandoned { at }
+                    | ResponseBodyEvent::HandedOff { at } => at,
+                };
+                self.seen.lock().unwrap().push(at.precision());
+            }
+            fn on_request_finish(&self, event: &RequestFinish<'_>) {
+                self.seen.lock().unwrap().push(event.at.precision());
+            }
+        }
+
+        let method = Method::GET;
+        let uri: Uri = "https://example.com/data".parse().unwrap();
+
+        for precision in [TimingPrecision::Coarse, TimingPrecision::Precise] {
+            // Exercise `begin` (which delegates to `observer.timing_precision()`),
+            // as well as `body_ended`, `body_failed`, and `body_abandoned`.
+            let recorder = HostPrecisionRecorder {
+                precision,
+                seen: Arc::new(Mutex::new(Vec::new())),
+            };
+            let obs = HostRequestObservation::begin(&recorder, &method, &uri, None).unwrap();
+            obs.attempt_started();
+            obs.observe_headers(StatusCode::OK);
+            obs.body_ended();
+            assert_eq!(*recorder.seen.lock().unwrap(), vec![precision; 4]);
+
+            recorder.seen.lock().unwrap().clear();
+            let obs = HostRequestObservation::begin_with_precision(
+                &recorder, precision, &method, &uri, None,
+            )
+            .unwrap();
+            obs.observe_headers(StatusCode::OK);
+            obs.body_failed(&AioductError::Timeout);
+            assert_eq!(*recorder.seen.lock().unwrap(), vec![precision; 4]);
+
+            recorder.seen.lock().unwrap().clear();
+            let obs = HostRequestObservation::begin_with_precision(
+                &recorder, precision, &method, &uri, None,
+            )
+            .unwrap();
+            obs.observe_headers(StatusCode::OK);
+            obs.body_abandoned();
+            assert_eq!(*recorder.seen.lock().unwrap(), vec![precision; 4]);
+        }
     }
 }
