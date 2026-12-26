@@ -292,10 +292,16 @@ pub(crate) fn encode_request_headers(
         (None, None)
     };
 
+    let header_filter = OutgoingHeaderFilter {
+        is_connect,
+        emit_te_trailers,
+        nominated_connection_headers: &nominated_connection_headers,
+    };
+
     // Pre-validate every emitted regular header and check peer
     // SETTINGS_MAX_HEADER_LIST_SIZE before calling `encoder.begin_block(out)`.
     for (name, value) in request.headers() {
-        if !should_emit_request_header(name, emit_te_trailers, &nominated_connection_headers) {
+        if !header_filter.allows(name) {
             continue;
         }
         validate_outgoing_regular_field(name, value)?;
@@ -379,10 +385,12 @@ pub(crate) fn encode_request_headers(
     }
 
     // 3. Regular request headers: strip hop-by-hop connection headers (and any
-    //    headers nominated in `Connection`), keep `te: trailers`, and preserve
-    //    explicit validated `Host` headers (e.g. forwarded/signed requests).
+    //    headers nominated in `Connection`), omit validated `Content-Length: 0`
+    //    on `CONNECT` (RFC 9110 §9.3.6 / §8.6), keep `te: trailers`, and
+    //    preserve explicit validated `Host` headers (e.g. forwarded/signed
+    //    requests).
     for (name, value) in request.headers() {
-        if !should_emit_request_header(name, emit_te_trailers, &nominated_connection_headers) {
+        if !header_filter.allows(name) {
             continue;
         }
         let indexing = request_field_indexing(name, value);
@@ -842,19 +850,30 @@ enum AsteriskPath {
     Allow,
 }
 
-fn should_emit_request_header(
-    name: &HeaderName,
+struct OutgoingHeaderFilter<'a> {
+    is_connect: bool,
     emit_te_trailers: bool,
-    nominated_connection_headers: &[&str],
-) -> bool {
-    if name == TE {
-        return emit_te_trailers;
+    nominated_connection_headers: &'a [&'a str],
+}
+
+impl OutgoingHeaderFilter<'_> {
+    fn allows(&self, name: &HeaderName) -> bool {
+        if self.is_connect && name == CONTENT_LENGTH {
+            // RFC 9110 §9.3.6 & §8.6: `CONNECT` requests have no content; a
+            // surviving single `Content-Length: 0` was validated above and is
+            // stripped so tunnel `DATA` frames never conflict with it on the wire.
+            return false;
+        }
+        if name == TE {
+            return self.emit_te_trailers;
+        }
+        let name_str = name.as_str();
+        !(is_connection_specific_field(name_str)
+            || self
+                .nominated_connection_headers
+                .iter()
+                .any(|nominated| name_str.eq_ignore_ascii_case(nominated)))
     }
-    let name_str = name.as_str();
-    !(is_connection_specific_field(name_str)
-        || nominated_connection_headers
-            .iter()
-            .any(|nominated| name_str.eq_ignore_ascii_case(nominated)))
 }
 
 fn validate_outgoing_regular_field(

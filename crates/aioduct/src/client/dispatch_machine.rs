@@ -735,7 +735,7 @@ fn classify_pooled_send_error<B: 'static, M: ExecutionMode>(
             })
         }
         (PooledSendOutcome::Failed(error), saved_request)
-            if HttpEngineCore::is_h2_proven_unprocessed(conn, &error) =>
+            if HttpEngineCore::is_h2_proven_unprocessed(conn) =>
         {
             if HttpEngineCore::is_h2_goaway(conn, &error) {
                 conn.retire_multiplex_transport();
@@ -841,7 +841,7 @@ fn classify_fresh_send_error<B: 'static, M: ExecutionMode>(
     error: AioductError,
     saved_request: Option<ReplayableRequestHead>,
 ) -> Result<FreshSendDecision<M>, AioductError> {
-    if HttpEngineCore::is_h2_proven_unprocessed(pooled, &error) {
+    if HttpEngineCore::is_h2_proven_unprocessed(pooled) {
         if HttpEngineCore::is_h2_goaway(pooled, &error) {
             pooled.retire_multiplex_transport();
         }

@@ -652,10 +652,12 @@ fn classify_h2_pre_header_retry(
                 reason_code,
                 ..
             } => {
-                // RFC 9113 §8.7: only remote REFUSED_STREAM guarantees zero
+                // RFC 9113 §8.7: only remote REFUSED_STREAM prior to any
+                // response headers (`proven_unprocessed`) guarantees zero
                 // server processing; other single-stream resets stay Terminal.
                 if *origin == PeerOrigin::Remote
                     && *reason_code == HttpProtocolError::H2_REFUSED_STREAM
+                    && proven_unprocessed
                 {
                     RetryDisposition::Retryable
                 } else {

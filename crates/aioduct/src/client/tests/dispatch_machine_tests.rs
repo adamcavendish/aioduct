@@ -1780,15 +1780,19 @@ async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_c
 
     // Send 1: pooled REFUSED_STREAM -> RecoverH2(ProvenUnprocessed), connection stays pooled.
     let err1 = match &mut shared_conn.conn {
-        crate::pool::HttpConnection::H2(sender) => sender
+        crate::pool::HttpConnection::H2(sender) => match sender
             .send_request(
                 make_send_request(Method::POST, "https://refused.example/submit")
                     .map(H2Body::untracked),
             )
             .await
-            .err()
-            .map(crate::h2_transport::H2SendOutcome::into_error)
-            .expect("server must reset stream with REFUSED_STREAM"),
+        {
+            Err(crate::h2_transport::H2SendOutcome::ProvenUnprocessed(err)) => {
+                shared_conn.h2_stream_proven_unprocessed = true;
+                err
+            }
+            other => panic!("expected ProvenUnprocessed REFUSED_STREAM, got {other:?}"),
+        },
         _ => panic!("expected H2"),
     };
     let saved_post = ReplayableRequestHead::capture(&make_send_request(
@@ -1836,16 +1840,21 @@ async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_c
     );
 
     // Send 2: fresh REFUSED_STREAM -> RecoverH2(ProvenUnprocessed), connection stays pooled.
+    shared_conn.h2_stream_proven_unprocessed = false;
     let err2 = match &mut shared_conn.conn {
-        crate::pool::HttpConnection::H2(sender) => sender
+        crate::pool::HttpConnection::H2(sender) => match sender
             .send_request(
                 make_send_request(Method::POST, "https://refused.example/submit")
                     .map(H2Body::untracked),
             )
             .await
-            .err()
-            .map(crate::h2_transport::H2SendOutcome::into_error)
-            .expect("server must reset second stream with REFUSED_STREAM"),
+        {
+            Err(crate::h2_transport::H2SendOutcome::ProvenUnprocessed(err)) => {
+                shared_conn.h2_stream_proven_unprocessed = true;
+                err
+            }
+            other => panic!("expected ProvenUnprocessed REFUSED_STREAM, got {other:?}"),
+        },
         _ => panic!("expected H2"),
     };
     let saved_post2 = ReplayableRequestHead::capture(&make_send_request(

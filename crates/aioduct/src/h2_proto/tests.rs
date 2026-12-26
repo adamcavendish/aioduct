@@ -6711,3 +6711,168 @@ fn decoded_response_cookie_headers_concatenate_with_semicolon_space() {
     assert!(cookies[0].is_sensitive());
     assert_eq!(decoded.headers.get_all(SET_COOKIE).iter().count(), 2);
 }
+
+#[test]
+fn outgoing_connect_strips_zero_content_length_from_wire() {
+    // Both standard CONNECT and RFC 8441 Extended CONNECT accept a single
+    // explicit `Content-Length: 0` without emitting `content-length` on the
+    // wire (RFC 9110 §9.3.6 / §8.6), while still allowing tunnel DATA frames.
+    let t0 = Instant::now();
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[(0x08, 1)]), t0);
+    let _ = drain_events(&mut conn);
+    let _ = take_outgoing(&mut conn);
+
+    let connect_req = Request::builder()
+        .method(Method::CONNECT)
+        .uri("proxy.example:443")
+        .version(Version::HTTP_2)
+        .header(CONTENT_LENGTH, "0")
+        .body(())
+        .unwrap();
+    let sid1 = conn
+        .open_stream(&connect_req, false, None)
+        .expect("single Content-Length: 0 on CONNECT must succeed");
+
+    let mut ext_connect_req = Request::builder()
+        .method(Method::CONNECT)
+        .uri("https://ws.example/chat")
+        .version(Version::HTTP_2)
+        .header(CONTENT_LENGTH, "0")
+        .body(())
+        .unwrap();
+    ext_connect_req
+        .extensions_mut()
+        .insert(Protocol::from_static("websocket"));
+    let sid3 = conn
+        .open_stream(&ext_connect_req, false, None)
+        .expect("single Content-Length: 0 on Extended CONNECT must succeed");
+
+    let wire = take_outgoing(&mut conn);
+    let frames = parse_wire_frames(&wire);
+    let mut decoder = Decoder::default();
+    let mut saw_streams = Vec::new();
+    for (hdr, payload) in frames {
+        if hdr.frame_type == frame::TYPE_HEADERS {
+            saw_streams.push(hdr.stream_id);
+            let mut decoded_names = Vec::new();
+            decoder
+                .decode(&payload, 16_384, |field| {
+                    decoded_names.push(field.name.to_vec());
+                })
+                .expect("client CONNECT HEADERS block must decode cleanly");
+            assert!(
+                !decoded_names.iter().any(|n| n == b"content-length"),
+                "CONNECT HEADERS for stream {} must not emit content-length on the wire: {:?}",
+                hdr.stream_id,
+                decoded_names
+            );
+        }
+    }
+    assert_eq!(saw_streams, vec![sid1, sid3]);
+
+    // Tunnel DATA frames still queue cleanly with no Content-Length mismatch.
+    let mut h200 = Vec::new();
+    let mut enc = Encoder::default();
+    enc.begin_block(&mut h200);
+    enc.encode_field(b":status", b"200", Indexing::Without, &mut h200);
+    let mut resp = BytesMut::new();
+    frame::encode_headers_block(sid1, &h200, false, 16_384, &mut resp);
+    conn.feed_bytes(&resp, t0);
+    let _ = drain_events(&mut conn);
+    conn.queue_data(sid1, Bytes::from_static(b"tunnel-bytes"), false)
+        .expect("CONNECT tunnel DATA must not conflict with stripped Content-Length: 0");
+}
+
+#[test]
+fn recently_reset_skips_end_stream_violations_and_keeps_closed_state_after_late_end_stream() {
+    let t0 = Instant::now();
+    let get = Request::builder()
+        .method(Method::GET)
+        .uri("https://reset-end-stream.example/")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+
+    // 1. Stream reset caused by a malformed frame carrying `END_STREAM=true`
+    //    (e.g. `100 Continue` with `END_STREAM`) must NOT enter `recently_reset`,
+    //    so any subsequent DATA fails immediately with connection STREAM_CLOSED.
+    let mut conn = ClientConnection::new(LocalSettings::default(), t0);
+    conn.feed_bytes(&server_settings_frame(&[]), t0);
+    let sid = conn.open_stream(&get, true, Some(0)).unwrap();
+    let _ = drain_events(&mut conn);
+
+    let mut enc = Encoder::default();
+    let mut h100 = Vec::new();
+    enc.begin_block(&mut h100);
+    enc.encode_field(b":status", b"100", Indexing::Without, &mut h100);
+    let mut bad_100 = BytesMut::new();
+    frame::encode_headers_block(sid, &h100, true, 16_384, &mut bad_100);
+    conn.feed_bytes(&bad_100, t0);
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::StreamFailed {
+            stream_id,
+            fault: StreamFault::Protocol {
+                reason: Reason::ProtocolError,
+                ..
+            }
+        } if *stream_id == sid
+    )));
+
+    let mut illegal_data = BytesMut::new();
+    frame::encode_data(sid, b"x", false, &mut illegal_data);
+    conn.feed_bytes(&illegal_data, t0);
+    assert!(conn.is_terminated());
+    assert!(drain_events(&mut conn).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::StreamClosed,
+                ..
+            })
+        }
+    )));
+
+    // 2. Locally reset stream receiving an in-flight `HEADERS(END_STREAM=true)`
+    //    transitions its `recently_reset` record to `RemoteStreamState::Closed`
+    //    instead of evicting it: a subsequent in-flight `WINDOW_UPDATE` is still
+    //    tolerated, while a subsequent `DATA` frame fails with `STREAM_CLOSED`.
+    let mut conn2 = ClientConnection::new(LocalSettings::default(), t0);
+    conn2.feed_bytes(&server_settings_frame(&[]), t0);
+    let sid2 = conn2.open_stream(&get, true, Some(0)).unwrap();
+    let _ = drain_events(&mut conn2);
+    conn2.reset_stream(sid2, Reason::Cancel, t0);
+    let _ = drain_events(&mut conn2);
+
+    let mut enc2 = Encoder::default();
+    let mut h200 = Vec::new();
+    enc2.begin_block(&mut h200);
+    enc2.encode_field(b":status", b"200", Indexing::Without, &mut h200);
+    let mut late_end_headers = BytesMut::new();
+    frame::encode_headers_block(sid2, &h200, true, 16_384, &mut late_end_headers);
+    conn2.feed_bytes(&late_end_headers, t0);
+    assert!(!conn2.is_terminated());
+
+    let mut late_wu = BytesMut::new();
+    frame::encode_window_update(sid2, 512, &mut late_wu);
+    conn2.feed_bytes(&late_wu, t0);
+    assert!(
+        !conn2.is_terminated(),
+        "in-flight WINDOW_UPDATE immediately after late END_STREAM on locally reset stream must be tolerated"
+    );
+
+    let mut late_data_after_end = BytesMut::new();
+    frame::encode_data(sid2, b"x", false, &mut late_data_after_end);
+    conn2.feed_bytes(&late_data_after_end, t0);
+    assert!(conn2.is_terminated());
+    assert!(drain_events(&mut conn2).iter().any(|e| matches!(
+        e,
+        ClientEvent::ConnectionTerminated {
+            fault: Some(ConnectionFault::LocalProtocol {
+                reason: Reason::StreamClosed,
+                ..
+            })
+        }
+    )));
+}

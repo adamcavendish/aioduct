@@ -162,6 +162,18 @@ pub(crate) enum ControlCommand {
     GracefulShutdown,
 }
 
+/// How [`H2Control::terminate_admission`] updates `ControlState::terminal_error`.
+pub(super) enum TerminalErrorUpdate {
+    /// Leave any existing `terminal_error` untouched.
+    Keep,
+    /// Overwrite `terminal_error` with an authoritative protocol fault.
+    Set(AioductError),
+    /// Clear any speculative transport error after an authoritative clean
+    /// remote `GOAWAY(NO_ERROR)` close so `observe_closed(None)` and
+    /// `rejection_error()` (`Http2GoAway`) remain intact.
+    Clear,
+}
+
 struct ControlState {
     admission: AdmissionPhase,
     preface: PrefaceState,
@@ -514,12 +526,14 @@ impl H2Control {
     /// `admission = TransportClosing`) under a single lock acquisition before
     /// notifying waiters.
     ///
-    /// An authoritative protocol fault (`error.is_some()`) supersedes an
-    /// earlier transport write error so buffered peer `GOAWAY` or protocol
-    /// errors are not masked by `BrokenPipe`.
+    /// [`TerminalErrorUpdate::Set`] overwrites an earlier transport write error
+    /// with an authoritative protocol fault (so buffered peer `GOAWAY` or
+    /// protocol errors are not masked by `BrokenPipe`), while
+    /// [`TerminalErrorUpdate::Clear`] clears a speculative write error after an
+    /// authoritative clean remote `GOAWAY(NO_ERROR)` close.
     pub(super) fn terminate_admission(
         &self,
-        error: Option<AioductError>,
+        error: TerminalErrorUpdate,
         observed_at: Instant,
         invalid_preface: Option<PrefaceState>,
         connect_protocol: Option<PeerConnectProtocolState>,
@@ -536,8 +550,14 @@ impl H2Control {
                 guard.connect_protocol = state;
                 notify_connect_protocol = true;
             }
-            if let Some(err) = error {
-                guard.terminal_error = Some(err);
+            match error {
+                TerminalErrorUpdate::Keep => {}
+                TerminalErrorUpdate::Set(err) => {
+                    guard.terminal_error = Some(err);
+                }
+                TerminalErrorUpdate::Clear => {
+                    guard.terminal_error = None;
+                }
             }
             if guard.terminal_error_at.is_none() {
                 guard.terminal_error_at = Some(observed_at);
@@ -832,7 +852,7 @@ pub(crate) struct SubmittedRequest<B> {
 }
 
 struct SubmitQueueInner<B> {
-    closed_error: Option<AioductError>,
+    closed: bool,
     queue: VecDeque<SubmittedRequest<B>>,
 }
 
@@ -848,7 +868,7 @@ impl<B> H2SubmitQueue<B> {
     pub(crate) fn new() -> Self {
         Self {
             inner: Mutex::new(SubmitQueueInner {
-                closed_error: None,
+                closed: false,
                 queue: VecDeque::new(),
             }),
         }
@@ -857,8 +877,9 @@ impl<B> H2SubmitQueue<B> {
     /// Atomically check pre-submit admission and enqueue `req`.
     ///
     /// If the driver has already closed admission (e.g. write/read error,
-    /// GOAWAY, or shutdown), returns `Err((req, error))` synchronously without
-    /// enqueuing.
+    /// GOAWAY, or shutdown), returns `Err((req, error))` synchronously using
+    /// `control.rejection_error()` so authoritative protocol terminations are
+    /// never masked by an earlier write error.
     pub(crate) fn try_submit(
         &self,
         req: SubmittedRequest<B>,
@@ -866,13 +887,9 @@ impl<B> H2SubmitQueue<B> {
     ) -> Result<(), Box<(SubmittedRequest<B>, AioductError)>> {
         {
             let mut guard = self.inner.lock();
-            if let Some(err) = &guard.closed_error {
-                return Err(Box::new((req, err.clone())));
-            }
-            if !control.is_accepting() {
-                let err = control.rejection_error();
-                guard.closed_error = Some(err.clone());
-                return Err(Box::new((req, err)));
+            if guard.closed || !control.is_accepting() {
+                guard.closed = true;
+                return Err(Box::new((req, control.rejection_error())));
             }
             guard.queue.push_back(req);
         }
@@ -885,11 +902,9 @@ impl<B> H2SubmitQueue<B> {
         out.append(&mut guard.queue);
     }
 
-    pub(crate) fn close_and_drain(&self, error: AioductError) -> Vec<SubmittedRequest<B>> {
+    pub(crate) fn close_and_drain(&self) -> Vec<SubmittedRequest<B>> {
         let mut guard = self.inner.lock();
-        if guard.closed_error.is_none() {
-            guard.closed_error = Some(error);
-        }
+        guard.closed = true;
         guard.queue.drain(..).collect()
     }
 

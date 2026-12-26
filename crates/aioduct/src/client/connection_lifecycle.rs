@@ -1,12 +1,13 @@
 use http::Uri;
 
-use crate::error::AioductError;
+use crate::error::{AioductError, HttpProtocolError};
+use crate::h2_transport::H2SendOutcome;
 use crate::mode::{ExecutionMode, SendMode};
 use crate::observer::{
     AttemptObserver, ConnectionAcquisitionPhase, ConnectionAcquisitionResource, PhaseSkipReason,
     PoolLookupResult, RetryReason,
 };
-use crate::pool::{HttpConnection, PoolKey, PooledConnection};
+use crate::pool::{H2Body, HttpConnection, PoolKey, PooledConnection};
 use crate::response::{Response, ResponseBody};
 
 use super::replay::ReplayReason;
@@ -552,7 +553,7 @@ impl<B: 'static> HttpEngineCore<B> {
         conn: &PooledConnection<B>,
         err: &AioductError,
     ) -> Option<ReplayReason> {
-        if Self::is_h2_proven_unprocessed(conn, err) {
+        if Self::is_h2_proven_unprocessed(conn) {
             return Some(ReplayReason::ProvenUnprocessed);
         }
         if Self::is_h2_goaway(conn, err) {
@@ -585,19 +586,12 @@ impl<B: 'static> HttpEngineCore<B> {
                 && sender.control().remote_goaway().is_some())
     }
 
-    pub(super) fn is_h2_refusal(conn: &PooledConnection<B>, error: &AioductError) -> bool {
-        matches!(conn.conn, HttpConnection::H2(_))
-            && error
-                .http_protocol()
-                .is_some_and(crate::HttpProtocolError::is_remote_h2_refused_stream)
-    }
-
-    pub(super) fn is_h2_proven_unprocessed(
-        conn: &PooledConnection<B>,
-        error: &AioductError,
-    ) -> bool {
-        Self::is_h2_refusal(conn, error)
-            || (matches!(conn.conn, HttpConnection::H2(_)) && conn.h2_stream_proven_unprocessed)
+    /// Returns `true` only when `h2_transport` proved the stream never began
+    /// peer processing (e.g. `RST_STREAM(REFUSED_STREAM)` prior to any `1xx`
+    /// interim response, `GOAWAY` with `stream_id > last_stream_id`, or
+    /// pre-open stream-ID exhaustion).
+    pub(super) fn is_h2_proven_unprocessed(conn: &PooledConnection<B>) -> bool {
+        matches!(conn.conn, HttpConnection::H2(_)) && conn.h2_stream_proven_unprocessed
     }
 
     pub(super) fn should_evict_after_send_failure(
@@ -694,16 +688,7 @@ impl<B: 'static> HttpEngineCore<B> {
                 let opened = match sender.send_request(request).await {
                     Ok(opened) => opened,
                     Err(outcome) => {
-                        match &outcome {
-                            crate::h2_transport::H2SendOutcome::ProvenUnprocessed(_) => {
-                                conn.h2_stream_proven_unprocessed = true;
-                            }
-                            crate::h2_transport::H2SendOutcome::StreamRejected(_) => {
-                                Self::complete_h2_lease(&mut conn.active_stream_permit);
-                            }
-                            _ => {}
-                        }
-                        return Err(outcome.into_error());
+                        return Err(Self::record_h2_send_failure(conn, outcome).into_error());
                     }
                 };
                 let (parts, ()) = opened.response.into_parts();
@@ -768,6 +753,60 @@ impl<B: 'static> HttpEngineCore<B> {
             .is_some_and(crate::HttpProtocolError::is_remote_h2_goaway)
         {
             conn.h2_stream_proven_unprocessed = true;
+        }
+    }
+
+    /// Translate an `h2_transport` send failure into a [`PooledSendOutcome`],
+    /// recording transport-proven unprocessed evidence and applying the
+    /// pool's `H2Lease` completion policy in one place for both fresh and
+    /// pooled HTTP/2 dispatches.
+    fn record_h2_send_failure(
+        conn: &mut PooledConnection<B>,
+        outcome: H2SendOutcome<H2Body<B>>,
+    ) -> PooledSendOutcome<B> {
+        match outcome {
+            H2SendOutcome::PreSubmitRejected { error, request } => {
+                Self::complete_unsent_h2_lease(conn, &error);
+                PooledSendOutcome::PreSubmitRejected {
+                    error,
+                    request: Box::new(request.map(H2Body::into_inner)),
+                }
+            }
+            H2SendOutcome::Recovered { error, request } => {
+                Self::complete_unsent_h2_lease(conn, &error);
+                PooledSendOutcome::Recovered {
+                    error,
+                    request: Box::new(request.map(H2Body::into_inner)),
+                }
+            }
+            H2SendOutcome::ProvenUnprocessed(error) => {
+                conn.h2_stream_proven_unprocessed = true;
+                // Peer `RST_STREAM(REFUSED_STREAM)` intentionally leaves
+                // `H2Lease` uncompleted (`Release::Abandoned`) so an idle
+                // refusing connection generation retires onto a fresh
+                // connection/member while sibling streams keep running and
+                // FIFO waiters retain priority. For `GOAWAY` and pre-open
+                // stream-ID exhaustion the connection is already closing, so
+                // completing the lease keeps `PoolStats::in_flight_requests`
+                // accurate while sibling streams drain.
+                let is_peer_refusal = error
+                    .http_protocol()
+                    .is_some_and(HttpProtocolError::is_remote_h2_refused_stream);
+                if !is_peer_refusal {
+                    Self::complete_h2_lease(&mut conn.active_stream_permit);
+                }
+                PooledSendOutcome::Failed(error)
+            }
+            H2SendOutcome::StreamRejected(error) => {
+                Self::complete_h2_lease(&mut conn.active_stream_permit);
+                PooledSendOutcome::Failed(error)
+            }
+            H2SendOutcome::Failed(error) => {
+                // Leave `H2Lease` uncompleted (`Release::Abandoned`) so fatal
+                // or unexpected peer stream resets retire the connection once
+                // sibling streams drain.
+                PooledSendOutcome::Failed(error)
+            }
         }
     }
 
@@ -868,34 +907,7 @@ impl<B: 'static> HttpEngineCore<B> {
                         );
                         Ok((response, opened.upgrade))
                     }
-                    Err(crate::h2_transport::H2SendOutcome::PreSubmitRejected {
-                        error,
-                        request,
-                    }) => {
-                        Self::complete_unsent_h2_lease(conn, &error);
-                        Err(PooledSendOutcome::PreSubmitRejected {
-                            error,
-                            request: Box::new(request.map(crate::pool::H2Body::into_inner)),
-                        })
-                    }
-                    Err(crate::h2_transport::H2SendOutcome::Recovered { error, request }) => {
-                        Self::complete_unsent_h2_lease(conn, &error);
-                        Err(PooledSendOutcome::Recovered {
-                            error,
-                            request: Box::new(request.map(crate::pool::H2Body::into_inner)),
-                        })
-                    }
-                    Err(crate::h2_transport::H2SendOutcome::ProvenUnprocessed(error)) => {
-                        conn.h2_stream_proven_unprocessed = true;
-                        Err(PooledSendOutcome::Failed(error))
-                    }
-                    Err(crate::h2_transport::H2SendOutcome::StreamRejected(error)) => {
-                        Self::complete_h2_lease(&mut conn.active_stream_permit);
-                        Err(PooledSendOutcome::Failed(error))
-                    }
-                    Err(crate::h2_transport::H2SendOutcome::Failed(error)) => {
-                        Err(PooledSendOutcome::Failed(error))
-                    }
+                    Err(outcome) => Err(Self::record_h2_send_failure(conn, outcome)),
                 }
             }
             #[cfg(all(feature = "http3", feature = "rustls"))]

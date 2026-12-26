@@ -462,8 +462,13 @@ impl Drop for Exchange {
     }
 }
 
-/// An unsubmitted reservation returns directly. Once submitted, losing the
-/// caller cannot certify reset or destruction of Hyper's response helper.
+/// Tracks a pooled HTTP/2 exchange reservation through `h2_transport`.
+///
+/// An unsubmitted reservation returns credit directly (`Release::Reusable`).
+/// Once submitted, dropping `H2Lease` without [`Self::complete`] records
+/// `Release::Abandoned` (keeping the slot charged until the connection retires
+/// on idle — used both for mid-flight cancellation and for the pool's peer
+/// `RST_STREAM` retirement policy).
 pub(crate) struct H2Lease {
     exchange: Arc<Exchange>,
     submitted: bool,
@@ -507,7 +512,9 @@ impl Drop for H2Lease {
 }
 
 pin_project_lite::pin_project! {
-    /// Hyper receives this envelope and returns the original B on exact recovery.
+    /// Request body envelope passed into `h2_transport` that retains `Exchange`
+    /// ownership through socket flush and returns the original `B` on exact
+    /// pre-submit recovery.
     pub(crate) struct H2Body<B> {
         #[pin]
         inner: B,

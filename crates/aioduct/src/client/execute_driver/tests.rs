@@ -3014,3 +3014,211 @@ fn execute_preserves_pre_pending_await_retry_after_receipt_on_fresh_and_pooled_h
     FakeRuntime::enter(|rt| run::<FakeRuntime, SendMode>(rt, StreamingBody::new));
     FakeLocalRuntime::enter(|rt| run::<FakeLocalRuntime, LocalMode>(rt, StreamingBody::local));
 }
+
+#[test]
+fn execute_single_post_after_1xx_refused_stream_is_not_replayed_in_both_modes() {
+    // 100 Continue HEADERS on stream 1 (END_HEADERS=0x04, no END_STREAM):
+    // HPACK literal without indexing: `:status` (static index 8) = "100".
+    const H2_100_CONTINUE_HEADERS_1: &[u8] = &[
+        0, 0, 5, 1, 4, 0, 0, 0, 1, // len=5, type=HEADERS(1), flags=END_HEADERS(4), sid=1
+        0x08, 0x03, b'1', b'0', b'0',
+    ];
+
+    fn run<R, M>(rt: &FakeHandle)
+    where
+        R: RuntimeCompletion<Mode = M>,
+        M: ExecuteDriverMode<R, ScriptedHttpConnector, NoopObserver>
+            + EngineMode<R, ScriptedHttpConnector>,
+    {
+        let uri = Uri::from_static("http://192.0.2.73:8080/submit");
+        let forced: SocketAddr = "192.0.2.73:8080".parse().unwrap();
+        let connector = ScriptedHttpConnector::new([
+            vec![
+                ReadStep::Bytes(Bytes::from_static(H2_SERVER_SETTINGS)),
+                ReadStep::WaitForH2StreamHeaders(1),
+                ReadStep::Bytes(Bytes::from_static(H2_100_CONTINUE_HEADERS_1)),
+                ReadStep::Bytes(Bytes::from_static(H2_RST_REFUSED_STREAM_1)),
+                ReadStep::Pending,
+            ],
+            // Second connection must never be dialed for a post-1xx POST reset.
+            vec![
+                ReadStep::Bytes(Bytes::from_static(H2_SERVER_SETTINGS)),
+                ReadStep::WaitForH2StreamHeaders(1),
+                ReadStep::Bytes(Bytes::from_static(H2_OK_200_HEADERS)),
+                ReadStep::Pending,
+            ],
+        ]);
+        let engine = build_test_engine(HttpEngineBuilder::<R, _, _, M>::new(connector.clone()));
+        let body_bytes = Bytes::from_static(b"non-idempotent-payload");
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/submit")
+            .header(http::header::HOST, "192.0.2.73:8080")
+            .body(M::full_body(body_bytes.clone()))
+            .unwrap();
+        let (handle, _events) = make_observation_with(Interest::ATTEMPT);
+        let counter = handle.attempt_counter().unwrap();
+        let observer = handle.attempt_observer().unwrap();
+        attach_attempt_extensions(&mut req, Some(&counter), Some(&observer));
+
+        let err = rt
+            .block_on(engine.execute_single(
+                req,
+                ExecuteSingleContext {
+                    original_uri: &uri,
+                    protocol_hint: ProtocolHint::H2c,
+                    replay_body: Some(body_bytes),
+                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    write_timeout: None,
+                    first_byte_timeout: None,
+                    force_addr: Some(forced),
+                    sign_stale_retries: false,
+                    body_replayability: BodyReplayability::Replayable,
+                    attempt_observer: Some(&observer),
+                    retry_peers: None,
+                    capture_retry_after_receipt: false,
+                },
+            ))
+            .expect_err("POST reset with REFUSED_STREAM after 100 Continue must not be replayed");
+
+        assert!(
+            err.http_protocol()
+                .is_some_and(crate::HttpProtocolError::is_remote_h2_refused_stream),
+            "expected remote REFUSED_STREAM error, got {err:?}"
+        );
+        assert_eq!(
+            counter.current(),
+            1,
+            "post-1xx REFUSED_STREAM must not trigger a replay attempt"
+        );
+        assert_eq!(connector.dial_count(), 1);
+
+        drop(engine);
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_timers(), 0);
+        assert_eq!(rt.pending_tasks(), 0);
+    }
+
+    FakeRuntime::enter(run::<FakeRuntime, SendMode>);
+    FakeLocalRuntime::enter(run::<FakeLocalRuntime, LocalMode>);
+}
+
+#[test]
+fn pooled_goaway_unprocessed_stream_releases_in_flight_charge_during_sibling_drain() {
+    // Stream 1 response headers without END_STREAM (keeps sibling stream 1 open),
+    // followed by GOAWAY(last_stream_id=1, NO_ERROR) rejecting stream 3 as
+    // `ProvenUnprocessed(Http2GoAway)`.
+    const H2_OK_200_HEADERS_OPEN_1: &[u8] = &[0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88];
+    const H2_GOAWAY_LAST_1_NO_ERROR: &[u8] = &[
+        0, 0, 8, 7, 0, 0, 0, 0, 0, // len=8, type=GOAWAY(7), stream=0
+        0, 0, 0, 1, // last_stream_id=1 (stream 1 accepted, stream 3 unprocessed)
+        0, 0, 0, 0, // error_code=NO_ERROR(0)
+    ];
+
+    fn run<R, M>(rt: &FakeHandle)
+    where
+        R: RuntimeCompletion<Mode = M>,
+        M: ExecuteDriverMode<R, ScriptedHttpConnector, NoopObserver>
+            + EngineMode<R, ScriptedHttpConnector>,
+    {
+        let uri = Uri::from_static("http://192.0.2.74:8080/stream");
+        let forced: SocketAddr = "192.0.2.74:8080".parse().unwrap();
+        let connector = ScriptedHttpConnector::new([
+            vec![
+                ReadStep::Bytes(Bytes::from_static(H2_SERVER_SETTINGS)),
+                ReadStep::WaitForH2StreamHeaders(1),
+                ReadStep::Bytes(Bytes::from_static(H2_OK_200_HEADERS_OPEN_1)),
+                ReadStep::WaitForH2StreamHeaders(3),
+                ReadStep::Bytes(Bytes::from_static(H2_GOAWAY_LAST_1_NO_ERROR)),
+                ReadStep::Pending,
+            ],
+            // Second connection handles the replayed stream 3 request cleanly.
+            vec![
+                ReadStep::Bytes(Bytes::from_static(H2_SERVER_SETTINGS)),
+                ReadStep::WaitForH2StreamHeaders(1),
+                ReadStep::Bytes(Bytes::from_static(H2_OK_200_HEADERS)),
+                ReadStep::Pending,
+            ],
+        ]);
+        let engine = build_test_engine(
+            HttpEngineBuilder::<R, _, _, M>::new(connector.clone())
+                .pool_max_connections_per_key(2)
+                .pool_max_in_flight_requests_per_connection(8),
+        );
+
+        let make_req = || {
+            Request::builder()
+                .method(Method::GET)
+                .uri("/stream")
+                .header(http::header::HOST, "192.0.2.74:8080")
+                .body(M::empty_body())
+                .unwrap()
+        };
+
+        // Stream 1 opens on conn 1 and stays live (body not yet ended).
+        let resp1 = rt
+            .block_on(engine.execute_single(
+                make_req(),
+                ExecuteSingleContext {
+                    original_uri: &uri,
+                    protocol_hint: ProtocolHint::H2c,
+                    replay_body: None,
+                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    write_timeout: None,
+                    first_byte_timeout: None,
+                    force_addr: Some(forced),
+                    sign_stale_retries: false,
+                    body_replayability: BodyReplayability::Empty,
+                    attempt_observer: None,
+                    retry_peers: None,
+                    capture_retry_after_receipt: false,
+                },
+            ))
+            .expect("sibling stream 1 should receive 200 headers");
+        assert_eq!(engine.pool_stats().in_flight_requests, 1);
+
+        // Stream 3 reuses conn 1, gets rejected by GOAWAY(last_stream_id=1),
+        // completes its H2Lease on conn 1, and replays cleanly on conn 2.
+        let resp2 = rt
+            .block_on(engine.execute_single(
+                make_req(),
+                ExecuteSingleContext {
+                    original_uri: &uri,
+                    protocol_hint: ProtocolHint::H2c,
+                    replay_body: None,
+                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    write_timeout: None,
+                    first_byte_timeout: None,
+                    force_addr: Some(forced),
+                    sign_stale_retries: false,
+                    body_replayability: BodyReplayability::Empty,
+                    attempt_observer: None,
+                    retry_peers: None,
+                    capture_retry_after_receipt: false,
+                },
+            ))
+            .expect("unprocessed GOAWAY stream should replay cleanly on conn 2");
+        assert!(rt.block_on(resp2.bytes()).unwrap().is_empty());
+
+        // Only sibling stream 1 remains in flight; conn 1's unprocessed GOAWAY
+        // lease must NOT leak `ExchangeBudget::charged` during drain.
+        assert_eq!(
+            engine.pool_stats().in_flight_requests,
+            1,
+            "unprocessed GOAWAY lease must not inflate in_flight_requests while sibling drains"
+        );
+        assert_eq!(connector.dial_count(), 2);
+
+        drop(resp1);
+        rt.run_until_stalled();
+        assert_eq!(engine.pool_stats().in_flight_requests, 0);
+
+        drop(engine);
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_timers(), 0);
+        assert_eq!(rt.pending_tasks(), 0);
+    }
+
+    FakeRuntime::enter(run::<FakeRuntime, SendMode>);
+    FakeLocalRuntime::enter(run::<FakeLocalRuntime, LocalMode>);
+}
