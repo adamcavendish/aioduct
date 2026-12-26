@@ -12,7 +12,8 @@ use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
-use http::{HeaderValue, Method, Request, StatusCode, Version};
+use futures_channel::oneshot;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Version};
 use http_body::{Body, Frame};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::rt::{Read, ReadBuf, ReadBufCursor, Write};
@@ -38,13 +39,13 @@ use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
 use crate::runtime::time::SleepUntil;
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
-use super::driver::H2Clock;
+use super::driver::{FixedH2Clock, FnNowH2Clock, H2Clock};
 use super::state::{
     AdmissionPhase, ControlCommand, DriverExit, H2Control, MetricsAttachOutcome, RecvReleaseSource,
-    RemoteGoAwayInfo, StreamChannel, TunnelFlushState,
+    RemoteGoAwayInfo, StreamChannel, TerminalErrorUpdate, TunnelFlushState,
 };
 use super::upgrade::H2UpgradeIo;
-use super::{H2SendOutcome, handshake};
+use super::{H2SendOutcome, handshake, handshake_with_clock_instance};
 
 // ── Fault-injecting in-memory duplex ─────────────────────────────────────────
 
@@ -1466,7 +1467,7 @@ fn upgrade_io_body_and_control_state_edge_cases() {
     ctrl.release_recv_capacity(1, 0, RecvReleaseSource::Consumed);
     FakeRuntime::enter(|rt| {
         ctrl.terminate_admission(
-            Some(AioductError::HttpProtocol(
+            TerminalErrorUpdate::Set(AioductError::HttpProtocol(
                 HttpProtocolError::Http2Protocol {
                     scope: Http2ErrorScope::Connection,
                     reason_code: Reason::ProtocolError.code(),
@@ -4079,6 +4080,569 @@ fn streaming_upload_violating_content_length_resets_only_that_stream() {
             rt.poll_until_stalled(ok_fut.as_mut()),
             Poll::Ready(Ok(opened)) if opened.response.status() == StatusCode::OK
         ));
+        drop(conn);
+        rt.run_until_stalled();
+    });
+}
+
+#[test]
+fn clean_remote_goaway_with_write_error_preserves_clean_close_and_proven_unprocessed() {
+    // 1. Peer sends GOAWAY(NO_ERROR) on an idle connection and closes the socket
+    //    so writing our reciprocal GOAWAY(0, NO_ERROR) hits BrokenPipe.
+    FakeRuntime::enter(|rt| {
+        let obs = RecordingConnObserver::default();
+        let (io, peer) = mock_duplex();
+        let (conn, mut driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        driver.set_metrics(make_metrics(&obs));
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        assert!(conn.is_ready());
+
+        peer.inject_write_error(io::ErrorKind::BrokenPipe);
+        peer.push_bytes(&goaway_wire(0, Reason::NoError));
+        rt.run_until_stalled();
+
+        let closed = obs.closed.lock().unwrap().clone();
+        assert_eq!(closed.len(), 1);
+        assert!(
+            closed[0].is_none(),
+            "clean remote GOAWAY(NO_ERROR) must report observe_closed(None) even if reciprocal GOAWAY write hits BrokenPipe, got {:?}",
+            closed[0]
+        );
+        assert!(
+            conn.control()
+                .rejection_error()
+                .http_protocol()
+                .is_some_and(HttpProtocolError::is_remote_h2_goaway),
+            "control.rejection_error must preserve Http2GoAway"
+        );
+
+        let req1 = Request::builder()
+            .method(Method::POST)
+            .uri("https://goaway-broken-pipe.example/a")
+            .version(Version::HTTP_2)
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let mut fut1 = pin!(conn.send_request(req1));
+        assert!(matches!(
+            rt.poll_until_stalled(fut1.as_mut()),
+            Poll::Ready(Err(H2SendOutcome::ProvenUnprocessed(err)))
+                if err.http_protocol().is_some_and(HttpProtocolError::is_remote_h2_goaway)
+        ));
+
+        let req2 = Request::builder()
+            .method(Method::POST)
+            .uri("https://goaway-broken-pipe.example/b")
+            .version(Version::HTTP_2)
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let mut fut2 = pin!(conn.try_send_request(req2));
+        assert!(matches!(
+            rt.poll_until_stalled(fut2.as_mut()),
+            Poll::Ready(Err(H2SendOutcome::PreSubmitRejected { error, .. }))
+                if error.http_protocol().is_some_and(HttpProtocolError::is_remote_h2_goaway)
+        ));
+    });
+
+    // 2. Write fails with BrokenPipe BEFORE the mandatory post-write read
+    //    decodes a buffered peer GOAWAY(NO_ERROR) on an idle connection.
+    FakeRuntime::enter(|rt| {
+        let obs = RecordingConnObserver::default();
+        let (io, peer) = mock_duplex();
+        let (conn, mut driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        driver.set_metrics(make_metrics(&obs));
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        assert!(conn.is_ready());
+
+        // Trigger a write (sending a PING ACK or queued request) while write
+        // returns BrokenPipe and a clean GOAWAY(0, NO_ERROR) is buffered to read.
+        peer.inject_write_error(io::ErrorKind::BrokenPipe);
+        peer.push_bytes(&goaway_wire(0, Reason::NoError));
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://goaway-after-broken-pipe.example/first")
+            .version(Version::HTTP_2)
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let mut fut = pin!(conn.send_request(req));
+        // Poll the request so write_outgoing runs first (BrokenPipe), followed
+        // by poll_read_incoming decoding GOAWAY(0, NO_ERROR) in the same pass.
+        assert!(matches!(
+            rt.poll_until_stalled(fut.as_mut()),
+            Poll::Ready(Err(H2SendOutcome::ProvenUnprocessed(err)))
+                if err.http_protocol().is_some_and(HttpProtocolError::is_remote_h2_goaway)
+        ));
+
+        let closed = obs.closed.lock().unwrap().clone();
+        assert_eq!(closed.len(), 1);
+        assert!(
+            closed[0].is_none(),
+            "buffered clean GOAWAY(NO_ERROR) superseding BrokenPipe must report observe_closed(None), got {:?}",
+            closed[0]
+        );
+    });
+}
+
+#[test]
+fn timerless_clocks_and_blackholed_remote_goaway_exit_without_terminal_flush_hang() {
+    // 1. FnNowH2Clock and FixedH2Clock exit immediately when terminal GOAWAY
+    //    cannot flush due to write Pending (must not hang on `std::future::pending()`).
+    FakeRuntime::enter(|rt| {
+        let (io_fn, peer_fn) = mock_duplex();
+        let (conn_fn, driver_fn) = handshake_with_clock_instance::<FnNowH2Clock, _, Empty<Bytes>>(
+            FnNowH2Clock::new(FakeRuntime::now),
+            io_fn,
+            LocalSettings::default(),
+        );
+        let mut driver_fn = pin!(driver_fn);
+        peer_fn.push_bytes(&settings_wire(&[]));
+        assert!(rt.poll_until_stalled(driver_fn.as_mut()).is_pending());
+        peer_fn.set_pause_writes(true);
+        drop(conn_fn);
+        assert!(
+            rt.poll_until_stalled(driver_fn.as_mut()).is_ready(),
+            "FnNowH2Clock must not hang on Pending terminal flush"
+        );
+
+        let (io_fixed, peer_fixed) = mock_duplex();
+        let (_conn_fixed, driver_fixed) =
+            handshake_with_clock_instance::<FixedH2Clock, _, Empty<Bytes>>(
+                FixedH2Clock(FakeRuntime::now()),
+                io_fixed,
+                LocalSettings::default(),
+            );
+        let mut driver_fixed = pin!(driver_fixed);
+        peer_fixed.push_bytes(&settings_wire(&[]));
+        assert!(rt.poll_until_stalled(driver_fixed.as_mut()).is_pending());
+        peer_fixed.set_pause_writes(true);
+        // Malformed frame triggers LocalProtocol + outgoing GOAWAY(PROTOCOL_ERROR).
+        peer_fixed.push_bytes(&[0, 0, 1, 0x06, 0, 0, 0, 0, 0, 0xaa]); // invalid 1-byte PING
+        assert!(
+            rt.poll_until_stalled(driver_fixed.as_mut()).is_ready(),
+            "FixedH2Clock must not hang on Pending LocalProtocol GOAWAY flush"
+        );
+    });
+
+    // 2. RuntimeH2Clock on blackholed socket receiving clean GOAWAY(NO_ERROR)
+    //    exits immediately without arming a 2s terminal-flush timer.
+    FakeRuntime::enter(|rt| {
+        let obs = RecordingConnObserver::default();
+        let (io, peer) = mock_duplex();
+        let (_conn, mut driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        driver.set_metrics(make_metrics(&obs));
+        let mut driver = pin!(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        assert!(rt.poll_until_stalled(driver.as_mut()).is_pending());
+        peer.set_pause_writes(true);
+        peer.push_bytes(&goaway_wire(0, Reason::NoError));
+        assert!(
+            rt.poll_until_stalled(driver.as_mut()).is_ready(),
+            "clean remote GOAWAY(NO_ERROR) on blackholed socket must exit immediately"
+        );
+        assert_eq!(rt.pending_timers(), 0);
+        let closed = obs.closed.lock().unwrap().clone();
+        assert_eq!(closed.len(), 1);
+        assert!(closed[0].is_none());
+    });
+}
+
+#[test]
+fn send_request_followed_by_drop_conn_drains_accepted_and_queued_requests() {
+    FakeRuntime::enter(|rt| {
+        let obs = RecordingConnObserver::default();
+        let (io, peer) = mock_duplex();
+        let (conn, mut driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        driver.set_metrics(make_metrics(&obs));
+        let driver_done = Arc::new(AtomicBool::new(false));
+        let driver_done_bg = Arc::clone(&driver_done);
+        FakeRuntime::spawn_send(async move {
+            driver.await;
+            driver_done_bg.store(true, Ordering::SeqCst);
+        });
+
+        // Advertise MAX_CONCURRENT_STREAMS = 1 so the second submitted request
+        // queues in `pending_open` behind the first.
+        peer.push_bytes(&settings_wire(&[(0x03, 1)]));
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        // Submit two requests and immediately drop the last `H2Connection` handle
+        // BEFORE `H2Driver::poll` runs again.
+        let req1 = Request::builder()
+            .method(Method::GET)
+            .uri("https://drop-conn-race.example/one")
+            .version(Version::HTTP_2)
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let req2 = Request::builder()
+            .method(Method::GET)
+            .uri("https://drop-conn-race.example/two")
+            .version(Version::HTTP_2)
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let mut fut1 = pin!(conn.send_request(req1));
+        let mut fut2 = pin!(conn.send_request(req2));
+        // Drop the last `H2Connection` before `H2Driver::poll` drains
+        // `submit_queue`, exercising both the `submit_queue` + `GracefulShutdown`
+        // race and `pending_open` drainage behind `MAX_CONCURRENT_STREAMS = 1`.
+        drop(conn);
+        assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
+        assert!(rt.poll_until_stalled(fut2.as_mut()).is_pending());
+
+        // Stream 1 is open; complete stream 1 so stream 3 opens from `pending_open`.
+        peer.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], true));
+        assert!(matches!(
+            rt.poll_until_stalled(fut1.as_mut()),
+            Poll::Ready(Ok(opened)) if opened.response.status() == StatusCode::OK
+        ));
+        assert!(
+            !driver_done.load(Ordering::SeqCst),
+            "driver must stay alive while second pre-drop request runs"
+        );
+
+        // Stream 3 opens and completes cleanly, after which local GOAWAY closes the driver.
+        peer.push_bytes(&response_headers_wire(3, StatusCode::ACCEPTED, &[], true));
+        assert!(matches!(
+            rt.poll_until_stalled(fut2.as_mut()),
+            Poll::Ready(Ok(opened)) if opened.response.status() == StatusCode::ACCEPTED
+        ));
+        rt.run_until_stalled();
+        assert!(driver_done.load(Ordering::SeqCst));
+        let frames = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            frames.iter().any(|(hdr, _)| hdr.frame_type == 0x07),
+            "expected local GOAWAY after both pre-drop requests completed"
+        );
+        let closed = obs.closed.lock().unwrap().clone();
+        assert_eq!(closed.len(), 1);
+        assert!(closed[0].is_none());
+    });
+}
+
+#[test]
+fn zero_data_and_trailers_only_uploads_retain_body_until_socket_flush() {
+    struct DropTrackedBody {
+        trailers: Option<HeaderMap>,
+        done: bool,
+        live: Arc<AtomicUsize>,
+    }
+
+    impl DropTrackedBody {
+        fn new(trailers: Option<HeaderMap>, live: Arc<AtomicUsize>) -> Self {
+            live.fetch_add(1, Ordering::SeqCst);
+            Self {
+                trailers,
+                done: false,
+                live,
+            }
+        }
+    }
+
+    impl Drop for DropTrackedBody {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Body for DropTrackedBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            if self.done {
+                return Poll::Ready(None);
+            }
+            self.done = true;
+            match self.trailers.take() {
+                Some(t) => Poll::Ready(Some(Ok(Frame::trailers(t)))),
+                None => Poll::Ready(None),
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            // Initially `false` (streaming body whose emptiness is only known
+            // when polled), matching `BoxBodySend` / `StreamingBody`.
+            self.done
+        }
+    }
+
+    for with_trailers in [false, true] {
+        FakeRuntime::enter(|rt| {
+            let (io, peer) = mock_duplex();
+            let (conn, driver) = handshake::<FakeRuntime, _, DropTrackedBody>(io, None);
+            FakeRuntime::spawn_send(driver);
+
+            peer.push_bytes(&settings_wire(&[]));
+            rt.run_until_stalled();
+            let _ = peer.take_client_bytes();
+
+            peer.set_pause_writes(true);
+            let live_bodies = Arc::new(AtomicUsize::new(0));
+            let trailers = with_trailers.then(|| {
+                let mut m = HeaderMap::new();
+                m.insert(
+                    HeaderName::from_static("x-digest"),
+                    HeaderValue::from_static("sha256=ok"),
+                );
+                m
+            });
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("https://zero-data-lease.example/upload")
+                .version(Version::HTTP_2)
+                .body(DropTrackedBody::new(trailers, Arc::clone(&live_bodies)))
+                .unwrap();
+            let mut fut = pin!(conn.send_request(req));
+            assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
+
+            // Body finished yielding `None` / `Frame::trailers`, but the
+            // outgoing `END_STREAM` / trailers frame has not flushed to the
+            // socket yet, so the body wrapper (`H2Body`) MUST remain live.
+            assert_eq!(
+                live_bodies.load(Ordering::SeqCst),
+                1,
+                "body (with_trailers={with_trailers}) dropped before END_STREAM flushed to socket"
+            );
+
+            peer.set_pause_writes(false);
+            rt.run_until_stalled();
+            assert_eq!(
+                live_bodies.load(Ordering::SeqCst),
+                0,
+                "body (with_trailers={with_trailers}) must release once END_STREAM flushes"
+            );
+
+            peer.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], true));
+            assert!(matches!(
+                rt.poll_until_stalled(fut.as_mut()),
+                Poll::Ready(Ok(opened)) if opened.response.status() == StatusCode::OK
+            ));
+            drop(conn);
+            rt.run_until_stalled();
+        });
+    }
+}
+
+#[test]
+fn submit_queue_returns_authoritative_goaway_after_earlier_write_error() {
+    FakeRuntime::enter(|rt| {
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        assert!(conn.is_ready());
+
+        // Inject BrokenPipe for the next write while buffering a peer
+        // GOAWAY(0, ENHANCE_YOUR_CALM) that the mandatory post-write read decodes.
+        peer.inject_write_error(io::ErrorKind::BrokenPipe);
+        peer.push_bytes(&goaway_wire(0, Reason::EnhanceYourCalm));
+
+        let req1 = Request::builder()
+            .method(Method::POST)
+            .uri("https://submit-queue-goaway.example/1")
+            .version(Version::HTTP_2)
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let mut fut1 = pin!(conn.send_request(req1));
+        assert!(matches!(
+            rt.poll_until_stalled(fut1.as_mut()),
+            Poll::Ready(Err(H2SendOutcome::ProvenUnprocessed(err)))
+                if err.http_protocol().is_some_and(HttpProtocolError::is_remote_h2_goaway)
+        ));
+
+        // Subsequent submissions must observe the authoritative `Http2GoAway`
+        // rather than a stale `BrokenPipe` cached in `H2SubmitQueue`.
+        let req2 = Request::builder()
+            .method(Method::POST)
+            .uri("https://submit-queue-goaway.example/2")
+            .version(Version::HTTP_2)
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let mut fut2 = pin!(conn.try_send_request(req2));
+        assert!(matches!(
+            rt.poll_until_stalled(fut2.as_mut()),
+            Poll::Ready(Err(H2SendOutcome::PreSubmitRejected { error, .. }))
+                if error.http_protocol().is_some_and(HttpProtocolError::is_remote_h2_goaway)
+        ));
+
+        let req3 = Request::builder()
+            .method(Method::POST)
+            .uri("https://submit-queue-goaway.example/3")
+            .version(Version::HTTP_2)
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let mut fut3 = pin!(conn.send_request(req3));
+        assert!(matches!(
+            rt.poll_until_stalled(fut3.as_mut()),
+            Poll::Ready(Err(H2SendOutcome::ProvenUnprocessed(error)))
+                if error.http_protocol().is_some_and(HttpProtocolError::is_remote_h2_goaway)
+        ));
+    });
+}
+
+#[test]
+fn retire_stream_samples_fresh_clock_for_bdp_probe_rtt() {
+    struct ManualEndBody {
+        end_rx: oneshot::Receiver<()>,
+        done: bool,
+    }
+
+    impl Body for ManualEndBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            if self.done {
+                return Poll::Ready(None);
+            }
+            match Pin::new(&mut self.end_rx).poll(cx) {
+                Poll::Ready(_) => {
+                    self.done = true;
+                    Poll::Ready(None)
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        }
+    }
+
+    FakeRuntime::enter(|rt| {
+        let cfg = Http2Config::new()
+            .adaptive_window(true)
+            .initial_stream_window_size(65_535)
+            .initial_connection_window_size(131_070);
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, ManualEndBody>(io, Some(&cfg));
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        // Advance past `BDP_MIN_INTERVAL` (100 ms) so a BDP probe is eligible.
+        rt.advance(Duration::from_millis(200));
+
+        // Open a streaming POST whose upload remains open while the server
+        // delivers an early complete response (> 65_535/3 bytes so BDP probes
+        // once the buffered sub-batch credit is reaped on stream retirement).
+        let (end_tx, end_rx) = oneshot::channel();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("https://bdp-retire-clock.example/upload")
+            .version(Version::HTTP_2)
+            .body(ManualEndBody {
+                end_rx,
+                done: false,
+            })
+            .unwrap();
+        let mut fut = pin!(conn.send_request(req));
+        assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
+
+        // Consume 16 KiB immediately (above `recv_release_batch = 16_383`,
+        // bringing `bytes_since_ping` to 16_384 < 21_845) and leave 8 KiB
+        // buffered in `pending_release` so `retire_stream` crosses the probe
+        // threshold once the upload finishes.
+        peer.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], false));
+        peer.push_bytes(&data_wire(1, &vec![b'a'; 16 * 1024], false));
+        peer.push_bytes(&data_wire(1, &vec![b'b'; 8 * 1024], false));
+        let Poll::Ready(Ok(mut opened)) = rt.poll_until_stalled(fut.as_mut()) else {
+            panic!("expected early 200 response");
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(Pin::new(&mut opened.body).poll_frame(&mut cx).is_ready()); // 16 KiB flushed
+        assert!(Pin::new(&mut opened.body).poll_frame(&mut cx).is_ready()); // 8 KiB buffered in pending_release
+        // Close remote side without consuming further data so `channel.is_remote_closed()`
+        // is true while 8 KiB remains buffered in `pending_release` (not yet polled to None).
+        peer.push_bytes(&data_wire(1, &[], true));
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        // Advance virtual clock by 10 seconds with NO incoming socket reads so
+        // `driver.last_proto_at` is 10 seconds stale.
+        rt.advance(Duration::from_secs(10));
+
+        // Finish the upload -> `try_release_finished_upload` calls `retire_stream(1)`,
+        // which reaps the 8 KiB `pending_release` (16 KiB + 8 KiB = 24 KiB >= 21_845 B)
+        // and emits a BDP `PING` stamped with fresh `clock.now()` (NOT 10s stale).
+        let _ = end_tx.send(());
+        rt.run_until_stalled();
+        let client_frames = parse_client_frames(&peer.take_client_bytes());
+        let ping_payload = client_frames
+            .iter()
+            .find_map(|(hdr, payload)| {
+                (hdr.frame_type == 0x06 && hdr.flags & 0x01 == 0 && payload.len() == 8)
+                    .then(|| <[u8; 8]>::try_from(payload.as_slice()).unwrap())
+            })
+            .expect("retire_stream reaping pending_release must trigger BDP PING");
+
+        // While `ping_payload` is still in flight (+10 ms), consume 48 KiB on
+        // stream 3. If `ping_sent_at` had been stamped with the 10 s stale
+        // `last_proto_at`, `record_data` would abandon the probe as stale
+        // (>= 5 s `BDP_STALE_PING_MIN`) and the subsequent ACK would be ignored.
+        // With fresh `clock.now()`, the probe stays active, measures 48 KiB
+        // across the 10 ms RTT, and grows `SETTINGS_INITIAL_WINDOW_SIZE` to 96 KiB.
+        rt.advance(Duration::from_millis(10));
+        let (end_tx2, end_rx2) = oneshot::channel();
+        let req2 = Request::builder()
+            .method(Method::POST)
+            .uri("https://bdp-retire-clock.example/burst")
+            .version(Version::HTTP_2)
+            .body(ManualEndBody {
+                end_rx: end_rx2,
+                done: false,
+            })
+            .unwrap();
+        let _ = end_tx2.send(());
+        let mut fut2 = pin!(conn.send_request(req2));
+        assert!(rt.poll_until_stalled(fut2.as_mut()).is_pending());
+        peer.push_bytes(&response_headers_wire(3, StatusCode::OK, &[], false));
+        for _ in 0..3 {
+            peer.push_bytes(&data_wire(3, &vec![b'z'; 16 * 1024], false));
+        }
+        peer.push_bytes(&data_wire(3, &[], true));
+        let Poll::Ready(Ok(mut opened2)) = rt.poll_until_stalled(fut2.as_mut()) else {
+            panic!("expected second 200 response");
+        };
+        while Pin::new(&mut opened2.body).poll_frame(&mut cx).is_ready() {
+            if opened2.body.is_end_stream() {
+                break;
+            }
+        }
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        let mut ping_ack = BytesMut::new();
+        frame::encode_ping(true, ping_payload, &mut ping_ack);
+        peer.push_bytes(&ping_ack);
+        rt.run_until_stalled();
+        let post_ack_frames = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            post_ack_frames
+                .iter()
+                .any(|(hdr, payload)| hdr.frame_type == 0x04
+                    && hdr.flags == 0
+                    && payload.as_chunks::<6>().0.iter().any(|chunk| {
+                        u16::from_be_bytes([chunk[0], chunk[1]]) == 0x04
+                            && u32::from_be_bytes([chunk[2], chunk[3], chunk[4], chunk[5]]) > 65_535
+                    })),
+            "BDP probe stamped with fresh clock must stay live and grow initial window on ACK (got frames: {post_ack_frames:?})"
+        );
+
+        drop(opened);
+        drop(opened2);
         drop(conn);
         rt.run_until_stalled();
     });

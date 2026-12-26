@@ -2370,7 +2370,7 @@ pub enum FuzzLifecycleOp {
         exhaust_budget: bool,
     },
     /// Exercise `is_stale_connection_error`, `stale_replay_reason`, `is_h2_goaway`,
-    /// `is_h2_refusal`, `should_evict_after_send_failure`, and `H2Control` GOAWAY state.
+    /// `is_h2_proven_unprocessed`, `should_evict_after_send_failure`, and `H2Control` GOAWAY state.
     ClassifyError {
         /// `true` for H2, `false` for H1.
         is_h2: bool,
@@ -2834,24 +2834,38 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                     expect_stale
                 );
                 if is_h2 {
-                    if let Some((conn, mut driver, _group)) = make_h2_conn(clock.now(), true) {
+                    if let Some((mut conn, mut driver, _group)) = make_h2_conn(clock.now(), true) {
                         let is_goaway = matches!(error, FuzzLifecycleErrorKind::H2Goaway);
                         let is_refusal = matches!(error, FuzzLifecycleErrorKind::H2Refused);
                         assert_eq!(
                             HttpEngineCore::<BoxBodySend>::is_h2_goaway(&conn, &err),
                             is_goaway
                         );
-                        assert_eq!(
-                            HttpEngineCore::<BoxBodySend>::is_h2_refusal(&conn, &err),
-                            is_refusal
-                        );
-                        let reason =
+                        // Without transport proof (`h2_stream_proven_unprocessed == false`),
+                        // even `REFUSED_STREAM` must not be treated as proven unprocessed
+                        // (e.g. a peer reset after a `1xx` interim response).
+                        assert!(!HttpEngineCore::<BoxBodySend>::is_h2_proven_unprocessed(
+                            &conn
+                        ));
+                        let reason_unproven =
                             HttpEngineCore::<BoxBodySend>::stale_replay_reason(&conn, &err);
-                        assert_eq!(reason.is_some(), expect_stale || is_goaway || is_refusal);
-                        let evict = HttpEngineCore::<BoxBodySend>::should_evict_after_send_failure(
-                            &conn, &err,
-                        );
-                        assert_eq!(evict, reason.is_some());
+                        assert_eq!(reason_unproven.is_some(), expect_stale || is_goaway);
+                        let evict_unproven =
+                            HttpEngineCore::<BoxBodySend>::should_evict_after_send_failure(
+                                &conn, &err,
+                            );
+                        assert_eq!(evict_unproven, reason_unproven.is_some());
+                        if is_refusal {
+                            conn.h2_stream_proven_unprocessed = true;
+                            assert!(HttpEngineCore::<BoxBodySend>::is_h2_proven_unprocessed(
+                                &conn
+                            ));
+                            assert_eq!(
+                                HttpEngineCore::<BoxBodySend>::stale_replay_reason(&conn, &err),
+                                Some(ReplayReason::ProvenUnprocessed)
+                            );
+                            conn.h2_stream_proven_unprocessed = false;
+                        }
                         if let crate::pool::HttpConnection::H2(sender) = &conn.conn {
                             if is_goaway {
                                 sender.control().mark_goaway(
@@ -2872,7 +2886,9 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                     make_h1_conn::<BoxBodySend>(clock.now(), false, &[])
                 {
                     assert!(!HttpEngineCore::<BoxBodySend>::is_h2_goaway(&conn, &err));
-                    assert!(!HttpEngineCore::<BoxBodySend>::is_h2_refusal(&conn, &err));
+                    assert!(!HttpEngineCore::<BoxBodySend>::is_h2_proven_unprocessed(
+                        &conn
+                    ));
                     assert!(
                         !HttpEngineCore::<BoxBodySend>::should_evict_after_send_failure(
                             &conn, &err

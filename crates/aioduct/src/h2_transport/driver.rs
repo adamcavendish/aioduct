@@ -34,8 +34,8 @@ use super::error::{
 };
 use super::state::{
     ControlCommand, DriverExit, H2Control, H2OpenedResponse, H2SubmitQueue, RecvReleaseSource,
-    RemoteGoAwayInfo, StreamChannel, StreamSubmitFailure, SubmittedRequest, TunnelFlushState,
-    recv_release_batch_for_windows,
+    RemoteGoAwayInfo, StreamChannel, StreamSubmitFailure, SubmittedRequest, TerminalErrorUpdate,
+    TunnelFlushState, recv_release_batch_for_windows,
 };
 use super::upgrade::H2UpgradeIo;
 
@@ -79,6 +79,11 @@ const TERMINAL_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 /// drivers (such as DoH's `DnsTransport`) without runtime-specific branching.
 pub(crate) trait H2Clock {
     type Sleep: Future<Output = ()> + Unpin;
+
+    /// Whether [`Self::sleep_until`] actually completes and wakes the task at
+    /// `deadline`. Timerless clocks (`FnNowH2Clock`, `FixedH2Clock`) set this
+    /// to `false` so bounded flush waits never stall on `Pending`.
+    const HAS_TIMER: bool = true;
 
     fn now(&self) -> Instant;
     fn sleep_until(&self, deadline: Instant) -> Self::Sleep;
@@ -130,6 +135,7 @@ impl FnNowH2Clock {
 #[cfg(any(test, feature = "__fuzz", feature = "doh"))]
 impl H2Clock for FnNowH2Clock {
     type Sleep = std::future::Pending<()>;
+    const HAS_TIMER: bool = false;
 
     #[inline]
     fn now(&self) -> Instant {
@@ -152,6 +158,7 @@ pub(crate) struct FixedH2Clock(pub(crate) Instant);
 #[cfg(any(test, feature = "__fuzz"))]
 impl H2Clock for FixedH2Clock {
     type Sleep = std::future::Pending<()>;
+    const HAS_TIMER: bool = false;
 
     #[inline]
     fn now(&self) -> Instant {
@@ -166,14 +173,29 @@ impl H2Clock for FixedH2Clock {
 
 struct ActiveUpload<B: Body> {
     body: Option<B>,
+    /// True once `body` has yielded `END_STREAM`, trailers, or `None` and must
+    /// not be polled again. When zero `Frame::data` chunks were ever yielded
+    /// (`retained_data` is `None`), `body` itself is retained until the final
+    /// `END_STREAM` / trailers frame flushes to the socket so wrappers such as
+    /// `H2Body` keep their `Arc<Exchange>` alive through wire flush.
+    body_done: bool,
     /// Retained empty handle to the last `B::Data` chunk (e.g. `UploadData`
     /// carrying `Arc<Exchange>`) kept alive until the stream's local side has
     /// been fully written out to the underlying socket.
     retained_data: Option<B::Data>,
     /// Monotonic `proto.outgoing_watermark()` recorded once `body` finished and
-    /// `proto` closed the local stream side; `retained_data` is released once
-    /// `bytes_flushed_out` reaches this watermark.
+    /// `proto` closed the local stream side; `retained_data` / `body` is
+    /// released once `bytes_flushed_out` reaches this watermark.
     flush_watermark: Option<u64>,
+}
+
+impl<B: Body> ActiveUpload<B> {
+    fn finish_body(&mut self) {
+        self.body_done = true;
+        if self.retained_data.is_some() {
+            self.body = None;
+        }
+    }
 }
 
 /// Replay classification for requests rejected before opening a wire stream.
@@ -312,7 +334,7 @@ where
     upload_ids_scratch: Vec<u32>,
     upload_rr_cursor: u32,
     keep_alive_sleep: Option<(Instant, C::Sleep)>,
-    terminal_flush_sleep: Option<C::Sleep>,
+    terminal_flush_sleep: Option<(Instant, C::Sleep)>,
     pending_preface_valid: Option<Instant>,
     pending_invalid_connect_protocol: bool,
     transport_error: Option<(AioductError, Instant)>,
@@ -324,6 +346,7 @@ where
     needs_flush: bool,
     read_ended: bool,
     has_tunnels: bool,
+    local_graceful_shutdown: bool,
     finished: bool,
     clock: C,
 }
@@ -379,6 +402,7 @@ where
             needs_flush: false,
             read_ended: false,
             has_tunnels: false,
+            local_graceful_shutdown: false,
             finished: false,
             clock,
         }
@@ -489,7 +513,7 @@ where
     }
 
     fn reject_unsent_requests(&mut self, error: &AioductError, disposition: UnsentDisposition) {
-        let queued = self.submit_queue.close_and_drain(error.clone());
+        let queued = self.submit_queue.close_and_drain();
         let pending: Vec<_> = self.pending_open.drain(..).collect();
         for submitted in pending.into_iter().chain(queued) {
             let failure = Self::make_submit_failure(
@@ -531,7 +555,10 @@ where
         if let Some(ch) = &stream.channel {
             let reaped = ch.retire_from_driver_and_reap();
             if reaped > 0 {
-                let now = self.last_proto_at.unwrap_or_else(|| self.clock.now());
+                // Sample a fresh monotonic timestamp rather than reusing
+                // `last_proto_at`, which may be seconds old when retiring on
+                // upload/tunnel completion without recent incoming reads.
+                let now = self.clock.now();
                 self.proto.finish_recv_capacity_batch(reaped, reaped, now);
             }
         }
@@ -546,18 +573,21 @@ where
             return;
         }
         let mut batch = RecvCapacityBatch::default();
-        let now = self.last_proto_at.unwrap_or_else(|| self.clock.now());
+        let mut now: Option<Instant> = None;
         for (&stream_id, stream) in &self.streams {
             if let Some(ch) = &stream.channel {
                 let bytes = ch.reap_pending_release();
                 if bytes > 0 {
+                    let ts = *now.get_or_insert_with(|| self.clock.now());
                     self.proto
                         .release_stream_recv_capacity_only(stream_id, bytes);
-                    batch.add(&mut self.proto, bytes, RecvReleaseSource::Consumed, now);
+                    batch.add(&mut self.proto, bytes, RecvReleaseSource::Consumed, ts);
                 }
             }
         }
-        batch.flush(&mut self.proto, now);
+        if let Some(ts) = now {
+            batch.flush(&mut self.proto, ts);
+        }
     }
 
     fn flush_command_batches(
@@ -640,9 +670,10 @@ where
                 }
                 ControlCommand::GracefulShutdown => {
                     self.flush_command_batches(&mut recv_batch, &mut pending_tunnel_flush, now);
-                    self.proto.begin_graceful_shutdown();
-                    let err = connection_closed_error();
-                    self.reject_unsent_requests(&err, UnsentDisposition::Ambiguous);
+                    // Defer `proto.begin_graceful_shutdown()` until any requests
+                    // already accepted into `submit_queue` / `pending_open`
+                    // before the last `H2Connection` dropped have opened.
+                    self.local_graceful_shutdown = true;
                 }
             }
         }
@@ -693,6 +724,7 @@ where
                     } else {
                         let upload = (!is_connect && !end_stream).then_some(ActiveUpload {
                             body: Some(body),
+                            body_done: false,
                             retained_data: None,
                             flush_watermark: None,
                         });
@@ -762,6 +794,19 @@ where
         progressed
     }
 
+    /// Begin protocol-level graceful shutdown once all requests accepted prior
+    /// to dropping the last `H2Connection` handle have drained out of
+    /// `submit_queue` and `pending_open`.
+    fn maybe_begin_local_graceful_shutdown(&mut self) -> bool {
+        if !self.local_graceful_shutdown || !self.pending_open.is_empty() {
+            return false;
+        }
+        self.local_graceful_shutdown = false;
+        let _ = self.submit_queue.close_and_drain();
+        self.proto.begin_graceful_shutdown();
+        true
+    }
+
     fn try_release_finished_upload(&mut self, stream_id: u32) -> bool {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return false;
@@ -769,7 +814,7 @@ where
         let Some(upload) = stream.upload.as_mut() else {
             return false;
         };
-        if upload.body.is_some()
+        if !upload.body_done
             || !self.proto.is_local_closed(stream_id)
             || self.proto.stream_send_buffered(stream_id) != 0
         {
@@ -829,11 +874,11 @@ where
                 progressed = true;
                 continue;
             }
-            if self
-                .streams
-                .get(&stream_id)
-                .is_none_or(|s| s.upload.as_ref().is_none_or(|u| u.body.is_none()))
-            {
+            if self.streams.get(&stream_id).is_none_or(|s| {
+                s.upload
+                    .as_ref()
+                    .is_none_or(|u| u.body_done || u.body.is_none())
+            }) {
                 continue;
             }
 
@@ -893,7 +938,7 @@ where
                             {
                                 upload.retained_data = Some(data);
                                 if end_stream {
-                                    upload.body = None;
+                                    upload.finish_body();
                                 }
                             }
                             if end_stream {
@@ -906,7 +951,7 @@ where
                                 if let Some(stream) = self.streams.get_mut(&stream_id)
                                     && let Some(upload) = stream.upload.as_mut()
                                 {
-                                    upload.body = None;
+                                    upload.finish_body();
                                 }
                                 if let Err(err) = self.proto.queue_trailers(stream_id, trailers) {
                                     self.fail_stream_from_upload_error(stream_id, err);
@@ -922,7 +967,7 @@ where
                         if let Some(stream) = self.streams.get_mut(&stream_id)
                             && let Some(upload) = stream.upload.as_mut()
                         {
-                            upload.body = None;
+                            upload.finish_body();
                         }
                         if let Err(err) = self.proto.queue_data(stream_id, Bytes::new(), true) {
                             self.fail_stream_from_upload_error(stream_id, err);
@@ -1071,7 +1116,14 @@ where
 
     fn on_write_error(&mut self, io_err: &io::Error) {
         self.write_failed = true;
-        self.record_io_error(io_err);
+        // Once the protocol state machine has already committed a terminal
+        // decision (e.g. clean `GOAWAY(NO_ERROR)` close or local graceful
+        // shutdown), a write error while flushing our final reciprocal `GOAWAY`
+        // onto a peer-closed socket must not overwrite the clean close or
+        // degrade `RemoteGoAway` into `BrokenPipe`.
+        if self.protocol_terminal.is_none() {
+            self.record_io_error(io_err);
+        }
     }
 
     fn poll_read_incoming(&mut self, cx: &mut Context<'_>) -> bool {
@@ -1317,17 +1369,32 @@ where
                     };
                     let connect_protocol = mem::take(&mut self.pending_invalid_connect_protocol)
                         .then_some(PeerConnectProtocolState::Invalid);
-                    let close_err = mapped
-                        .clone()
-                        .or_else(|| self.transport_error().cloned())
-                        .unwrap_or_else(connection_closed_error);
+                    let clean_remote_goaway =
+                        mapped.is_none() && self.control.remote_goaway().is_some();
+                    let error_update = match mapped.clone() {
+                        Some(err) => TerminalErrorUpdate::Set(err),
+                        None if clean_remote_goaway => TerminalErrorUpdate::Clear,
+                        None => TerminalErrorUpdate::Keep,
+                    };
                     self.control.terminate_admission(
-                        mapped,
+                        error_update,
                         observed_at,
                         invalid_preface,
                         connect_protocol,
                     );
-                    let disposition = if self.proto.is_stream_id_exhausted() {
+                    let close_err = if let Some(err) = mapped {
+                        err
+                    } else if clean_remote_goaway {
+                        self.control.rejection_error()
+                    } else if self.proto.is_stream_id_exhausted() {
+                        connection_closed_error()
+                    } else {
+                        self.transport_error()
+                            .cloned()
+                            .unwrap_or_else(connection_closed_error)
+                    };
+                    let disposition = if clean_remote_goaway || self.proto.is_stream_id_exhausted()
+                    {
                         UnsentDisposition::ProvenUnprocessed
                     } else {
                         UnsentDisposition::Ambiguous
@@ -1372,8 +1439,9 @@ where
         self.has_tunnels = remaining_tunnels;
     }
 
-    fn requires_immediate_exit(&self) -> bool {
+    fn requires_immediate_exit(&self, write_progressed: bool) -> bool {
         self.read_ended
+            || (self.control.remote_goaway().is_some() && !write_progressed)
             || matches!(
                 self.protocol_terminal,
                 Some(Some(
@@ -1385,14 +1453,18 @@ where
     }
 
     fn poll_terminal_flush_timed_out(&mut self, cx: &mut Context<'_>) -> bool {
-        if self.terminal_flush_sleep.is_none() {
-            let now = self.clock.now();
-            if let Some(deadline) = now.checked_add(TERMINAL_FLUSH_TIMEOUT) {
-                self.terminal_flush_sleep = Some(self.clock.sleep_until(deadline));
-            }
+        if !C::HAS_TIMER {
+            return true;
         }
-        if let Some(sleep) = self.terminal_flush_sleep.as_mut()
-            && Pin::new(sleep).poll(cx).is_ready()
+        let now = self.clock.now();
+        if self.terminal_flush_sleep.is_none() {
+            let Some(deadline) = now.checked_add(TERMINAL_FLUSH_TIMEOUT) else {
+                return true;
+            };
+            self.terminal_flush_sleep = Some((deadline, self.clock.sleep_until(deadline)));
+        }
+        if let Some((deadline, sleep)) = self.terminal_flush_sleep.as_mut()
+            && (now >= *deadline || Pin::new(sleep).poll(cx).is_ready())
         {
             self.terminal_flush_sleep = None;
             return true;
@@ -1423,15 +1495,15 @@ where
                 .set_connect_protocol(PeerConnectProtocolState::Invalid);
         }
 
-        let terminal_error = self
-            .protocol_terminal
-            .as_ref()
-            .and_then(|fault| fault.as_ref().map(map_connection_fault))
-            .or_else(|| self.transport_error().cloned());
+        let terminal_error = match self.protocol_terminal.as_ref() {
+            Some(Some(fault)) => Some(map_connection_fault(fault)),
+            Some(None) => None,
+            None => self.transport_error().cloned(),
+        };
 
         let close_err = terminal_error
             .clone()
-            .unwrap_or_else(connection_closed_error);
+            .unwrap_or_else(|| self.control.rejection_error());
         self.reject_unsent_requests(&close_err, UnsentDisposition::Ambiguous);
 
         for (_, mut stream) in self.streams.drain() {
@@ -1488,6 +1560,7 @@ where
             // the same `H2Control` mutex lock before draining commands.
             progressed |= this.process_commands(cx);
             progressed |= this.open_submitted_requests();
+            progressed |= this.maybe_begin_local_graceful_shutdown();
             progressed |= this.poll_uploads(cx);
             progressed |= this.poll_keep_alive(cx);
             progressed |= this.drain_proto_events();
@@ -1534,7 +1607,7 @@ where
             //    TERMINAL_FLUSH_TIMEOUT for final wire flush.
             if this.proto.is_terminated() {
                 let ready_to_exit = this.write_failed
-                    || this.requires_immediate_exit()
+                    || this.requires_immediate_exit(write_progressed)
                     || (!this.proto.has_outgoing_bytes() && !this.needs_flush)
                     || this.poll_terminal_flush_timed_out(cx);
                 if ready_to_exit {

@@ -444,6 +444,20 @@ enum RemoteStreamState {
     Closed,
 }
 
+impl RemoteStreamState {
+    const fn from_end_stream(end_stream: bool) -> Self {
+        if end_stream { Self::Closed } else { Self::Open }
+    }
+}
+
+impl ResetStreamRecord {
+    fn mark_remote_closed(&mut self) {
+        self.remote_state = RemoteStreamState::Closed;
+        self.remaining_data_budget = 0;
+        self.remaining_data_frames = 0;
+    }
+}
+
 /// Bounded TTL cache of locally-reset stream IDs for tolerating legitimate
 /// in-flight frames while defending against late `DATA` and HPACK `HEADERS`
 /// floods.
@@ -560,7 +574,7 @@ impl RecentlyResetStreams {
         rec.remaining_data_budget = next_budget;
         rec.remaining_data_frames -= 1;
         if end_stream {
-            self.entries.remove(pos);
+            rec.mark_remote_closed();
         }
         ResetStreamDisposition::Tolerated
     }
@@ -583,7 +597,7 @@ impl RecentlyResetStreams {
             return ResetStreamDisposition::Flooded;
         }
         if end_stream {
-            self.entries.remove(pos);
+            rec.mark_remote_closed();
         }
         ResetStreamDisposition::Tolerated
     }
@@ -1444,7 +1458,13 @@ impl ClientConnection {
                     self.fail_connection(ConnectionFault::LocalProtocol { reason, message });
                     false
                 } else if self.streams.contains_key(&stream_id) {
-                    self.fail_stream_with_rst(stream_id, reason, message, now);
+                    self.fail_stream_with_rst(
+                        stream_id,
+                        reason,
+                        message,
+                        RemoteStreamState::Open,
+                        now,
+                    );
                     true
                 } else {
                     self.charge_non_productive_frame("peer flooded malformed closed-stream frames")
@@ -1923,7 +1943,13 @@ impl ClientConnection {
 
         let (fully_closed, is_tunnel, window_unconstrained) = match stream_outcome {
             StreamDataOutcome::Reset { reason, message } => {
-                self.fail_stream_with_rst(stream_id, reason, message, now);
+                self.fail_stream_with_rst(
+                    stream_id,
+                    reason,
+                    message,
+                    RemoteStreamState::from_end_stream(end_stream),
+                    now,
+                );
                 if self.terminal.is_none()
                     && let Some(inc) = self.conn_recv_window.release(flow_controlled_len)
                 {
@@ -2151,10 +2177,12 @@ impl ClientConnection {
                     stream_id,
                     Reason::StreamClosed,
                     "HEADERS frame received after remote END_STREAM",
+                    RemoteStreamState::Closed,
                     now,
                 );
             }
             StreamRecvState::AwaitingHeaders => {
+                let frame_remote_state = RemoteStreamState::from_end_stream(end_stream);
                 let decoded = match decode_response_headers(
                     &mut self.hpack_decoder,
                     block,
@@ -2171,7 +2199,7 @@ impl ClientConnection {
                         return;
                     }
                     Err(HeaderBlockRejection::TooLarge) => {
-                        self.fail_stream_too_large(stream_id, now);
+                        self.fail_stream_too_large(stream_id, frame_remote_state, now);
                         return;
                     }
                     Err(HeaderBlockRejection::Malformed(msg)) => {
@@ -2179,7 +2207,13 @@ impl ClientConnection {
                         //# Malformed requests or responses that are
                         //# detected MUST be treated as a stream error (Section 5.4.2) of type
                         //# PROTOCOL_ERROR.
-                        self.fail_stream_with_rst(stream_id, Reason::ProtocolError, msg, now);
+                        self.fail_stream_with_rst(
+                            stream_id,
+                            Reason::ProtocolError,
+                            msg,
+                            frame_remote_state,
+                            now,
+                        );
                         return;
                     }
                 };
@@ -2193,6 +2227,7 @@ impl ClientConnection {
                             stream_id,
                             Reason::ProtocolError,
                             "1xx interim response must not set END_STREAM",
+                            RemoteStreamState::Closed,
                             now,
                         );
                         return;
@@ -2204,6 +2239,7 @@ impl ClientConnection {
                                 stream_id,
                                 Reason::EnhanceYourCalm,
                                 "peer sent excessive 1xx informational responses",
+                                RemoteStreamState::Open,
                                 now,
                             );
                         }
@@ -2221,6 +2257,7 @@ impl ClientConnection {
                         stream_id,
                         Reason::ProtocolError,
                         "response ended on HEADERS with non-zero Content-Length",
+                        RemoteStreamState::Closed,
                         now,
                     );
                     return;
@@ -2294,11 +2331,13 @@ impl ClientConnection {
                     stream_id,
                     Reason::ProtocolError,
                     "HEADERS frame is not permitted on an active CONNECT tunnel",
+                    RemoteStreamState::from_end_stream(end_stream),
                     now,
                 );
             }
             StreamRecvState::ReceivingBody => {
                 // RFC 9113 §8.1: a trailing HEADERS frame MUST carry END_STREAM.
+                let frame_remote_state = RemoteStreamState::from_end_stream(end_stream);
                 let trailers =
                     match decode_response_trailers(&mut self.hpack_decoder, block, max_list) {
                         Ok(t) => t,
@@ -2310,11 +2349,17 @@ impl ClientConnection {
                             return;
                         }
                         Err(HeaderBlockRejection::TooLarge) => {
-                            self.fail_stream_too_large(stream_id, now);
+                            self.fail_stream_too_large(stream_id, frame_remote_state, now);
                             return;
                         }
                         Err(HeaderBlockRejection::Malformed(msg)) => {
-                            self.fail_stream_with_rst(stream_id, Reason::ProtocolError, msg, now);
+                            self.fail_stream_with_rst(
+                                stream_id,
+                                Reason::ProtocolError,
+                                msg,
+                                frame_remote_state,
+                                now,
+                            );
                             return;
                         }
                     };
@@ -2329,6 +2374,7 @@ impl ClientConnection {
                         stream_id,
                         Reason::ProtocolError,
                         "trailing HEADERS frame must set END_STREAM",
+                        RemoteStreamState::Open,
                         now,
                     );
                     return;
@@ -2345,7 +2391,13 @@ impl ClientConnection {
                     } else {
                         "204/304 response must not contain trailers"
                     };
-                    self.fail_stream_with_rst(stream_id, Reason::ProtocolError, msg, now);
+                    self.fail_stream_with_rst(
+                        stream_id,
+                        Reason::ProtocolError,
+                        msg,
+                        RemoteStreamState::Closed,
+                        now,
+                    );
                     return;
                 }
 
@@ -2356,6 +2408,7 @@ impl ClientConnection {
                         stream_id,
                         Reason::ProtocolError,
                         "response ended on trailers before advertised Content-Length",
+                        RemoteStreamState::Closed,
                         now,
                     );
                     return;
@@ -2679,6 +2732,7 @@ impl ClientConnection {
                 stream_id,
                 Reason::FlowControlError,
                 "stream WINDOW_UPDATE overflowed 2^31-1",
+                RemoteStreamState::Open,
                 now,
             );
             return;
@@ -2894,6 +2948,7 @@ impl ClientConnection {
         stream_id: u32,
         reason: Reason,
         fault: StreamFault,
+        remote_state: RemoteStreamState,
         now: Instant,
     ) {
         if !self.streams.contains_key(&stream_id) || !self.charge_control_response() {
@@ -2902,7 +2957,9 @@ impl ClientConnection {
         if let Some(stream) = self.streams.remove(&stream_id) {
             frame::encode_rst_stream(stream_id, reason, &mut self.out_buf);
             self.record_control_response_watermark();
-            if stream.recv_state != StreamRecvState::Closed {
+            if remote_state != RemoteStreamState::Closed
+                && stream.recv_state != StreamRecvState::Closed
+            {
                 self.record_recently_reset(stream_id, &stream, now);
             }
             self.events
@@ -2911,11 +2968,17 @@ impl ClientConnection {
         }
     }
 
-    fn fail_stream_too_large(&mut self, stream_id: u32, now: Instant) {
+    fn fail_stream_too_large(
+        &mut self,
+        stream_id: u32,
+        remote_state: RemoteStreamState,
+        now: Instant,
+    ) {
         self.fail_stream_with_charged_rst(
             stream_id,
             Reason::Cancel,
             StreamFault::HeaderTooLarge,
+            remote_state,
             now,
         );
     }
@@ -2925,6 +2988,7 @@ impl ClientConnection {
         stream_id: u32,
         reason: Reason,
         message: impl Into<Cow<'static, str>>,
+        remote_state: RemoteStreamState,
         now: Instant,
     ) {
         self.fail_stream_with_charged_rst(
@@ -2934,6 +2998,7 @@ impl ClientConnection {
                 reason,
                 message: message.into(),
             },
+            remote_state,
             now,
         );
     }

@@ -49,7 +49,8 @@ use super::error::{
     preface_timeout_error, protocol_error, remote_goaway_error,
 };
 use super::state::{
-    AdmissionPhase, DriverExit, H2Control, H2OpenedResponse, MetricsAttachOutcome, RemoteGoAwayInfo,
+    AdmissionPhase, DriverExit, H2Control, H2OpenedResponse, MetricsAttachOutcome,
+    RemoteGoAwayInfo, TerminalErrorUpdate,
 };
 use super::upgrade::H2UpgradeIo;
 use super::{H2Connection, H2SendOutcome, handshake_with_clock};
@@ -1333,7 +1334,11 @@ pub fn run_control_lifecycle_sequence(ops: Vec<FuzzControlOp>) {
                     invalid_connect_protocol,
                 } => {
                     let now = clock.now();
-                    let err = with_error.then(connection_closed_error);
+                    let err = if with_error {
+                        TerminalErrorUpdate::Set(connection_closed_error())
+                    } else {
+                        TerminalErrorUpdate::Keep
+                    };
                     let preface = invalid_preface.then_some(PrefaceState::Invalid {
                         reason: Reason::ProtocolError,
                         observed_at: now,
