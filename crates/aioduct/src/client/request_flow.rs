@@ -411,8 +411,15 @@ impl<B> HttpEngineCore<B> {
         if let Some(ref hsts) = self.hsts
             && current_uri.scheme() == Some(&http::uri::Scheme::HTTPS)
             && let Some(authority) = current_uri.authority()
+            && resp
+                .headers()
+                .contains_key(http::header::STRICT_TRANSPORT_SECURITY)
         {
-            hsts.store_from_response(authority.host(), resp.headers());
+            hsts.store_from_response_with_clock(
+                authority.host(),
+                resp.headers(),
+                (self.capture_clock)(),
+            );
         }
 
         if !resp.status().is_redirection()
@@ -621,7 +628,7 @@ impl<B> HttpEngineCore<B> {
                 &request_headers,
                 request_time,
                 self.wall_now_unix(),
-                (self.capture_cache_clock)(),
+                (self.capture_clock)(),
             );
         }
         let cached_resp = boxed_response_from_bytes::<M>(status, headers, body_bytes);

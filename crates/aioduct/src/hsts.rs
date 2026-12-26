@@ -1,5 +1,3 @@
-#[cfg(not(target_arch = "wasm32"))]
-use std::any::TypeId;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -8,40 +6,40 @@ use std::time::{Duration, Instant};
 use http::HeaderMap;
 use http::header::HeaderValue;
 
+use crate::clock::{EntryClock, capture_system_clock};
 use crate::http_field::{directive, split_unquoted};
 
-#[cfg(not(target_arch = "wasm32"))]
-struct WallClock;
-
+#[derive(Default)]
 struct HstsState {
     entries: HashMap<String, HstsEntry>,
-    #[cfg(not(target_arch = "wasm32"))]
-    clock_id: TypeId,
-    now: fn() -> Instant,
 }
 
-impl Default for HstsState {
-    fn default() -> Self {
-        Self {
-            entries: HashMap::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            clock_id: TypeId::of::<WallClock>(),
-            now: Instant::now,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct HstsEntry {
     include_subdomains: bool,
     received: Instant,
     max_age: Duration,
+    clock: EntryClock,
 }
 
 impl HstsEntry {
-    fn remaining(&self, now: Instant) -> Duration {
-        self.max_age
-            .saturating_sub(now.saturating_duration_since(self.received))
+    /// Return the remaining lifetime on this entry's writing clock, or `None`
+    /// if that clock instance has been destroyed or is inaccessible from the
+    /// current context.
+    fn remaining(&self) -> Option<Duration> {
+        let now = self.clock.try_now()?;
+        Some(
+            self.max_age
+                .saturating_sub(now.saturating_duration_since(self.received)),
+        )
+    }
+
+    /// RFC 6797 fail-closed liveness: keep upgrading to HTTPS while the
+    /// entry's writing clock reports remaining `max_age > 0`, or when that
+    /// clock instance is no longer accessible (preventing silent downgrade to
+    /// cleartext HTTP).
+    fn is_active(&self) -> bool {
+        self.remaining().is_none_or(|rem| !rem.is_zero())
     }
 }
 
@@ -51,6 +49,26 @@ impl HstsEntry {
 /// hosts require HTTPS. Call [`should_upgrade`](Self::should_upgrade) before
 /// connecting to check whether an `http://` URL should be upgraded to
 /// `https://`.
+///
+/// # Clock Ownership and Shared Stores
+///
+/// Each stored entry records the monotonic clock instance that wrote it and
+/// ages on that clock without mutating the store when attached to another
+/// client:
+///
+/// - Clients on multi-thread Tokio, `BlockingTokioClient`, `smol`, `compio`,
+///   and standalone [`store_from_response`](Self::store_from_response) calls
+///   share the process-global OS monotonic clock.
+/// - Entries written under a `current_thread` Tokio runtime (which may pause
+///   time via `tokio::time::pause()`) are scoped to that runtime instance. If
+///   an entry's originating clock instance is destroyed or inaccessible,
+///   [`should_upgrade`](Self::should_upgrade) fails closed by continuing to
+///   upgrade to HTTPS until overwritten by a newer policy, cleared with
+///   `max-age=0`, removed via [`clear`](Self::clear), or evicted under
+///   capacity pressure.
+/// - Do **not** use `tokio::time::pause()` when sharing an `HstsStore` across
+///   multiple clients or runtimes; paused Tokio clocks are only supported for
+///   single-client, single-runtime tests.
 #[derive(Clone, Default)]
 pub struct HstsStore {
     inner: Arc<Mutex<HstsState>>,
@@ -68,40 +86,25 @@ impl HstsStore {
         Self::default()
     }
 
-    /// Bind this shared store and all its clones to runtime `R`'s monotonic
-    /// clock, re-anchoring any pre-existing entries to preserve their remaining
-    /// lifetimes across clock domains.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn bind_clock<R: crate::runtime::RuntimeCompletion>(&self) {
-        let clock_id = TypeId::of::<R>();
-        let Ok(mut state) = self.inner.lock() else {
-            return;
-        };
-        if state.clock_id == clock_id {
-            return;
-        }
-        if !state.entries.is_empty() {
-            let old_now = (state.now)();
-            let new_instant = R::now();
-            state.entries.retain(|_, entry| {
-                let remaining = entry.remaining(old_now);
-                if remaining.is_zero() {
-                    return false;
-                }
-                entry.received = new_instant;
-                entry.max_age = remaining;
-                true
-            });
-        }
-        state.clock_id = clock_id;
-        state.now = R::now;
-    }
-
     /// Process a `Strict-Transport-Security` header from a response.
     ///
     /// Per RFC 6797, HSTS headers must only be processed when received over
     /// a secure (HTTPS) connection. The caller must enforce this.
+    ///
+    /// Standalone calls record entries on the process-global OS monotonic
+    /// clock.
     pub fn store_from_response(&self, host: &str, headers: &HeaderMap) {
+        self.store_from_response_with_clock(host, headers, capture_system_clock());
+    }
+
+    /// Process a `Strict-Transport-Security` header using an explicit
+    /// `(received, EntryClock)` capture from the active runtime.
+    pub(crate) fn store_from_response_with_clock(
+        &self,
+        host: &str,
+        headers: &HeaderMap,
+        (now, clock): (Instant, EntryClock),
+    ) {
         let Some(host) = canonical_host(host) else {
             return;
         };
@@ -129,17 +132,24 @@ impl HstsStore {
             if max_age.is_zero() {
                 state.entries.remove(&host);
             } else {
-                let now = (state.now)();
                 if state.entries.len() >= 1024 && !state.entries.contains_key(&host) {
-                    state.entries.retain(|_, e| !e.remaining(now).is_zero());
+                    // First prune entries provably expired on their own live clocks.
+                    state.entries.retain(|_, e| e.is_active());
+                    // Under capacity pressure, prefer evicting entries whose
+                    // originating clock is no longer accessible before evicting
+                    // live entries with the shortest remaining lifetime.
                     if state.entries.len() >= 1024
-                        && let Some(oldest_key) = state
+                        && let Some(evict_key) = state
                             .entries
                             .iter()
-                            .min_by_key(|(_, e)| e.remaining(now))
+                            .min_by_key(|(_, e)| match e.remaining() {
+                                Some(rem) if rem.is_zero() => (0u8, Duration::ZERO),
+                                None => (1u8, Duration::ZERO),
+                                Some(rem) => (2u8, rem),
+                            })
                             .map(|(k, _)| k.clone())
                     {
-                        state.entries.remove(&oldest_key);
+                        state.entries.remove(&evict_key);
                     }
                 }
                 //= references/rfc/rfc6797.txt#section-8.1.1
@@ -151,6 +161,7 @@ impl HstsStore {
                         include_subdomains,
                         received: now,
                         max_age,
+                        clock,
                     },
                 );
             }
@@ -166,7 +177,6 @@ impl HstsStore {
             return false;
         };
 
-        let now = (state.now)();
         //= references/rfc/rfc6797.txt#section-8.2
         //# Compare the given domain name with the domain name of each of the
         //# UA's unexpired Known HSTS Hosts.  For each Known HSTS Host's
@@ -175,7 +185,7 @@ impl HstsStore {
         //# insensitive comparison beginning with the rightmost label, and
         //# continuing right-to-left.
         if let Some(entry) = state.entries.get(&host)
-            && !entry.remaining(now).is_zero()
+            && entry.is_active()
         {
             return true;
         }
@@ -191,7 +201,7 @@ impl HstsStore {
             domain = &domain[dot_pos + 1..];
             if let Some(entry) = state.entries.get(domain)
                 && entry.include_subdomains
-                && !entry.remaining(now).is_zero()
+                && entry.is_active()
             {
                 return true;
             }
@@ -774,69 +784,233 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn virtual_clock_controls_hsts_expiration_and_shared_handle_reanchoring() {
+    fn entry_clock_controls_hsts_expiration_and_fails_closed_after_scope_exit() {
+        use crate::clock::capture_runtime_clock;
         use crate::runtime::fake::FakeRuntime;
 
+        let store = HstsStore::new();
+        let client_clone = store.clone();
+
+        // Pre-populated standalone entry lives on `SystemMonotonic` and is
+        // unaffected by virtual time jumps in a separate `FakeRuntime` scope.
+        store.store_from_response("standalone.example", &hsts_headers("max-age=60"));
+
         FakeRuntime::enter(|rt| {
-            // 1. Pre-populated entries inserted on wall clock before `bind_clock`
-            //    survive a large virtual-time offset with preserved remaining TTL,
-            //    while already-expired entries are pruned during re-anchoring.
-            let store = HstsStore::new();
-            store.store_from_response("prepopulated.example", &hsts_headers("max-age=60"));
-            // Insert an already-expired wall-clock entry to verify pruning on re-anchor.
-            {
-                let mut state = store.inner.lock().unwrap();
-                let now = (state.now)();
-                state.entries.insert(
-                    "already-expired.example".to_owned(),
-                    HstsEntry {
-                        include_subdomains: false,
-                        received: now,
-                        max_age: Duration::ZERO,
-                    },
-                );
-            }
-
-            // Diverge virtual clock far ahead of wall clock before binding.
             rt.advance(Duration::from_secs(600));
+            assert!(store.should_upgrade("standalone.example"));
 
-            let client_clone = store.clone();
-            client_clone.bind_clock::<FakeRuntime>();
-            // Binding the same runtime a second time is an idempotent no-op.
-            client_clone.bind_clock::<FakeRuntime>();
-
-            assert!(!store.should_upgrade("already-expired.example"));
-            assert!(
-                !store
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .entries
-                    .contains_key("already-expired.example")
-            );
-            assert!(store.should_upgrade("prepopulated.example"));
-            assert!(client_clone.should_upgrade("prepopulated.example"));
-
-            // 2. Entries stored via either cloned handle share the bound virtual clock.
-            client_clone.store_from_response(
+            // Entry written on `FakeRuntime` ages strictly on that virtual clock.
+            client_clone.store_from_response_with_clock(
                 "example.com",
                 &hsts_headers("max-age=60; includeSubDomains"),
+                capture_runtime_clock::<FakeRuntime>(),
+            );
+            client_clone.store_from_response_with_clock(
+                "persist.example",
+                &hsts_headers("max-age=300"),
+                capture_runtime_clock::<FakeRuntime>(),
             );
             assert!(store.should_upgrade("example.com"));
             assert!(store.should_upgrade("sub.example.com"));
-            assert!(client_clone.should_upgrade("example.com"));
+            assert!(client_clone.should_upgrade("persist.example"));
 
             rt.advance(Duration::from_secs(58));
-            assert!(store.should_upgrade("prepopulated.example"));
             assert!(store.should_upgrade("example.com"));
             assert!(store.should_upgrade("sub.example.com"));
 
             rt.advance(Duration::from_secs(2));
-            assert!(!store.should_upgrade("prepopulated.example"));
-            assert!(!client_clone.should_upgrade("prepopulated.example"));
             assert!(!store.should_upgrade("example.com"));
             assert!(!store.should_upgrade("sub.example.com"));
-            assert!(!client_clone.should_upgrade("example.com"));
+            assert!(store.should_upgrade("persist.example"));
+            assert!(store.should_upgrade("standalone.example"));
+        });
+
+        // After `FakeRuntime::enter` exits, querying or mutating the shared
+        // store MUST NOT panic, and `persist.example` (whose writing virtual
+        // clock is now destroyed) fails closed by continuing to upgrade to
+        // HTTPS rather than silently downgrading to cleartext HTTP.
+        assert!(store.should_upgrade("persist.example"));
+        assert!(store.should_upgrade("standalone.example"));
+
+        // `max-age=0` still removes an entry even when its writing clock is gone.
+        store.store_from_response("persist.example", &hsts_headers("max-age=0"));
+        assert!(!store.should_upgrade("persist.example"));
+
+        // Re-storing under a dead clock can be replaced cleanly by a live entry.
+        store.store_from_response_with_clock(
+            "replaced.example",
+            &hsts_headers("max-age=60"),
+            (Instant::now(), EntryClock::unavailable()),
+        );
+        assert!(store.should_upgrade("replaced.example"));
+        FakeRuntime::enter(|rt| {
+            store.store_from_response_with_clock(
+                "replaced.example",
+                &hsts_headers("max-age=10"),
+                capture_runtime_clock::<FakeRuntime>(),
+            );
+            assert!(store.should_upgrade("replaced.example"));
+            rt.advance(Duration::from_secs(10));
+            assert!(!store.should_upgrade("replaced.example"));
+        });
+    }
+
+    #[test]
+    fn capacity_eviction_prefers_inaccessible_clock_entries_before_live_entries() {
+        let store = HstsStore::new();
+        let now = Instant::now();
+        store.store_from_response_with_clock(
+            "dead-clock.example",
+            &hsts_headers("max-age=999999"),
+            (now, EntryClock::unavailable()),
+        );
+        for i in 0..1023 {
+            store.store_from_response_with_clock(
+                &format!("live-{i}.example"),
+                &hsts_headers("max-age=3600"),
+                (now, EntryClock::system_monotonic()),
+            );
+        }
+        assert_eq!(store.inner.lock().unwrap().entries.len(), 1024);
+
+        // Inserting the 1025th entry evicts `dead-clock.example` first rather
+        // than evicting any active live-clock entry.
+        store.store_from_response_with_clock(
+            "newest.example",
+            &hsts_headers("max-age=3600"),
+            (now, EntryClock::system_monotonic()),
+        );
+        assert_eq!(store.inner.lock().unwrap().entries.len(), 1024);
+        assert!(!store.should_upgrade("dead-clock.example"));
+        assert!(store.should_upgrade("newest.example"));
+        assert!(store.should_upgrade("live-0.example"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn capacity_eviction_prunes_expired_live_entries_before_evicting_inaccessible_clock_entries() {
+        use crate::clock::capture_runtime_clock;
+        use crate::runtime::fake::FakeRuntime;
+
+        let store = HstsStore::new();
+        FakeRuntime::enter(|rt| {
+            let now = Instant::now();
+            store.store_from_response_with_clock(
+                "dead-clock.example",
+                &hsts_headers("max-age=999999"),
+                (now, EntryClock::unavailable()),
+            );
+            store.store_from_response_with_clock(
+                "expired-live.example",
+                &hsts_headers("max-age=5"),
+                capture_runtime_clock::<FakeRuntime>(),
+            );
+            for i in 0..1022 {
+                store.store_from_response_with_clock(
+                    &format!("live-{i}.example"),
+                    &hsts_headers("max-age=3600"),
+                    capture_runtime_clock::<FakeRuntime>(),
+                );
+            }
+            assert_eq!(store.inner.lock().unwrap().entries.len(), 1024);
+
+            // Advance so `expired-live.example` is provably expired while the
+            // other 1022 live entries remain active.
+            rt.advance(Duration::from_secs(10));
+            assert!(!store.should_upgrade("expired-live.example"));
+
+            // Inserting a 1025th entry prunes `expired-live.example` first and
+            // MUST preserve the fail-closed `dead-clock.example` entry.
+            store.store_from_response_with_clock(
+                "newest.example",
+                &hsts_headers("max-age=3600"),
+                capture_runtime_clock::<FakeRuntime>(),
+            );
+            assert_eq!(store.inner.lock().unwrap().entries.len(), 1024);
+            assert!(!store.should_upgrade("expired-live.example"));
+            assert!(store.should_upgrade("dead-clock.example"));
+            assert!(store.should_upgrade("newest.example"));
+        });
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn capacity_eviction_evicts_shortest_remaining_live_entry_when_all_clocks_live() {
+        use crate::clock::capture_runtime_clock;
+        use crate::runtime::fake::FakeRuntime;
+
+        let store = HstsStore::new();
+        FakeRuntime::enter(|rt| {
+            store.store_from_response_with_clock(
+                "shortest.example",
+                &hsts_headers("max-age=60"),
+                capture_runtime_clock::<FakeRuntime>(),
+            );
+            for i in 0..1023 {
+                store.store_from_response_with_clock(
+                    &format!("long-{i}.example"),
+                    &hsts_headers("max-age=3600"),
+                    capture_runtime_clock::<FakeRuntime>(),
+                );
+            }
+            assert_eq!(store.inner.lock().unwrap().entries.len(), 1024);
+
+            rt.advance(Duration::from_secs(10));
+            store.store_from_response_with_clock(
+                "newest.example",
+                &hsts_headers("max-age=3600"),
+                capture_runtime_clock::<FakeRuntime>(),
+            );
+            assert_eq!(store.inner.lock().unwrap().entries.len(), 1024);
+            assert!(!store.should_upgrade("shortest.example"));
+            assert!(store.should_upgrade("newest.example"));
+            assert!(store.should_upgrade("long-0.example"));
+        });
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), not(miri), feature = "tokio"))]
+    #[test]
+    fn current_thread_tokio_entry_fails_closed_outside_originating_runtime() {
+        use crate::clock::capture_runtime_clock;
+        use crate::runtime::TokioRuntime;
+
+        let store = HstsStore::new();
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+
+        rt1.block_on(async {
+            store.store_from_response_with_clock(
+                "paused.example",
+                &hsts_headers("max-age=30; includeSubDomains"),
+                capture_runtime_clock::<TokioRuntime>(),
+            );
+            assert!(store.should_upgrade("paused.example"));
+            assert!(store.should_upgrade("api.paused.example"));
+        });
+
+        // Distinct `current_thread` runtime `rt2` cannot verify `rt1`'s clock,
+        // so RFC 6797 fail-closed keeps upgrading to HTTPS even if `rt2` advances.
+        rt2.block_on(async {
+            tokio::time::advance(Duration::from_secs(600)).await;
+            assert!(store.should_upgrade("paused.example"));
+            assert!(store.should_upgrade("api.paused.example"));
+        });
+
+        // Back inside `rt1`, the entry still ages on `rt1`'s clock and expires at 30s.
+        rt1.block_on(async {
+            tokio::time::advance(Duration::from_secs(29)).await;
+            assert!(store.should_upgrade("paused.example"));
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(!store.should_upgrade("paused.example"));
+            assert!(!store.should_upgrade("api.paused.example"));
         });
     }
 }

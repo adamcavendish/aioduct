@@ -1,4 +1,3 @@
-#[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
 use std::future::Future;
 use std::marker::PhantomData;
 use std::time::Duration;
@@ -13,19 +12,19 @@ use crate::traits::{HttpClient, RequestBuilderExt, ResponseExt, SseResponseExt, 
 
 #[cfg(feature = "tokio")]
 thread_local! {
-    static TOKIO_BLOCKING_SEND_RUNTIME_ID: std::cell::Cell<Option<tokio::runtime::Id>> =
+    static TOKIO_BLOCKING_SESSION_RUNTIME_ID: std::cell::Cell<Option<tokio::runtime::Id>> =
         const { std::cell::Cell::new(None) };
 }
 
 #[cfg(feature = "tokio")]
-struct TokioBlockingSendGuard {
+struct TokioBlockingSessionGuard {
     previous: Option<tokio::runtime::Id>,
 }
 
 #[cfg(feature = "tokio")]
-impl TokioBlockingSendGuard {
+impl TokioBlockingSessionGuard {
     fn enter(runtime_id: tokio::runtime::Id) -> Self {
-        let previous = TOKIO_BLOCKING_SEND_RUNTIME_ID
+        let previous = TOKIO_BLOCKING_SESSION_RUNTIME_ID
             .try_with(|slot| slot.replace(Some(runtime_id)))
             .unwrap_or(None);
         Self { previous }
@@ -33,19 +32,31 @@ impl TokioBlockingSendGuard {
 }
 
 #[cfg(feature = "tokio")]
-impl Drop for TokioBlockingSendGuard {
+impl Drop for TokioBlockingSessionGuard {
     fn drop(&mut self) {
-        let _ = TOKIO_BLOCKING_SEND_RUNTIME_ID.try_with(|slot| slot.set(self.previous));
+        let _ = TOKIO_BLOCKING_SESSION_RUNTIME_ID.try_with(|slot| slot.set(self.previous));
     }
 }
 
 /// Returns `true` when `runtime_id` is the private, never-paused Tokio runtime
-/// actively executing [`BlockingRequestBuilder::send`] on the current thread.
+/// actively executing a `BlockingTokioClient` operation (`send`, body read, or
+/// SSE stream poll) on the current thread.
 #[cfg(feature = "tokio")]
-pub(crate) fn in_tokio_blocking_send(runtime_id: tokio::runtime::Id) -> bool {
-    TOKIO_BLOCKING_SEND_RUNTIME_ID
+pub(crate) fn in_tokio_blocking_session(runtime_id: tokio::runtime::Id) -> bool {
+    TOKIO_BLOCKING_SESSION_RUNTIME_ID
         .try_with(|slot| slot.get() == Some(runtime_id))
         .unwrap_or(false)
+}
+
+fn block_on_client_session<R: BlockingRuntime, F: Future>(
+    session: &R::Session,
+    future: F,
+) -> Result<F::Output, AioductError> {
+    #[cfg(feature = "tokio")]
+    let _tokio_blocking_session = (session as &dyn std::any::Any)
+        .downcast_ref::<crate::runtime::tokio_rt::TokioBlockingSession>()
+        .map(|session| TokioBlockingSessionGuard::enter(session.runtime_id()));
+    R::block_on_session(session, future)
 }
 
 /// A blocking HTTP client that wraps any async [`HttpClient`] implementor.
@@ -55,9 +66,9 @@ pub(crate) fn in_tokio_blocking_send(runtime_id: tokio::runtime::Id) -> bool {
 /// # Type aliases
 ///
 /// For convenience, use the pre-configured type aliases:
-/// - [`BlockingTokioClient`](crate::BlockingTokioClient)
-/// - [`BlockingSmolClient`](crate::BlockingSmolClient)
-/// - [`BlockingCompioClient`](crate::BlockingCompioClient)
+/// - `BlockingTokioClient` (requires `tokio` + `blocking`)
+/// - `BlockingSmolClient` (requires `smol` + `blocking`)
+/// - `BlockingCompioClient` (requires `compio` + `blocking`)
 pub struct BlockingClient<C: HttpClient, R: BlockingRuntime> {
     inner: C,
     session: R::Session,
@@ -97,7 +108,7 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingClient<C, R> {
 
     #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     pub(crate) fn drive_for_test<F: Future>(&self, future: F) -> F::Output {
-        R::block_on_session(&self.session, future).unwrap()
+        block_on_client_session::<R, _>(&self.session, future).unwrap()
     }
 
     /// Start a GET request.
@@ -265,11 +276,7 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingRequestBuilder<C, R> {
         self,
     ) -> Result<BlockingResponse<<C::RequestBuilder as RequestBuilderExt>::Response, R>, AioductError>
     {
-        #[cfg(feature = "tokio")]
-        let _tokio_blocking_send = (&self.session as &dyn std::any::Any)
-            .downcast_ref::<crate::runtime::tokio_rt::TokioBlockingSession>()
-            .map(|session| TokioBlockingSendGuard::enter(session.runtime_id()));
-        let resp = R::block_on_session(&self.session, self.inner.send())??;
+        let resp = block_on_client_session::<R, _>(&self.session, self.inner.send())??;
         Ok(BlockingResponse {
             inner: resp,
             session: self.session.clone(),
@@ -366,18 +373,18 @@ impl<Resp: ResponseExt, R: BlockingRuntime> BlockingResponse<Resp, R> {
 
     /// Consume the response body and return it as bytes.
     pub fn bytes(self) -> Result<Bytes, AioductError> {
-        R::block_on_session(&self.session, self.inner.bytes())?
+        block_on_client_session::<R, _>(&self.session, self.inner.bytes())?
     }
 
     /// Consume the response body and return it as a UTF-8 string.
     pub fn text(self) -> Result<String, AioductError> {
-        R::block_on_session(&self.session, self.inner.text())?
+        block_on_client_session::<R, _>(&self.session, self.inner.text())?
     }
 
     /// Consume the response body and deserialize it as JSON.
     #[cfg(feature = "json")]
     pub fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, AioductError> {
-        R::block_on_session(&self.session, self.inner.json())?
+        block_on_client_session::<R, _>(&self.session, self.inner.json())?
     }
 }
 
@@ -414,7 +421,7 @@ impl<S: SseStreamExt, R: BlockingRuntime> BlockingSseStream<S, R> {
     /// Returns the next SSE event, or `None` when the stream ends.
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Option<Result<crate::SseEvent, AioductError>> {
-        match R::block_on_session(&self.session, self.stream.next()) {
+        match block_on_client_session::<R, _>(&self.session, self.stream.next()) {
             Ok(event) => event,
             // Driver errors are not reclassified as body/parser errors and do
             // not synthesize an additional observation callback.
@@ -1175,6 +1182,199 @@ mod tests {
             let info: Info = resp.json().unwrap();
             assert_eq!(info.name, "compio");
             assert_eq!(info.version, 3);
+        }
+    }
+
+    #[cfg(all(feature = "tokio", not(miri)))]
+    #[test]
+    fn blocking_tokio_clients_share_bandwidth_rate_and_hsts_on_system_monotonic() {
+        use std::sync::{Arc, Barrier};
+
+        // 1. Two independent `BlockingTokioClient` instances sharing one
+        //    `TokioClient` (and therefore one `BandwidthLimiter` + `RateLimiter`
+        //    + `HstsStore`) must stay on `SystemMonotonic` across `send()` and
+        //    `bytes()`, making steady progress across refills without switching
+        //    `TokioInstance` clocks or starving.
+        let payload_drain = Bytes::from(vec![b'd'; 4_000]);
+        let payload_part = Bytes::from(vec![b'p'; 1_200]);
+        let drain_resp = payload_drain.clone();
+        let part_resp = payload_part.clone();
+        let addr = aioduct_test_server::h1::spawn_h1_server_with(move |req| {
+            let body = match req.uri().path() {
+                "/drain" => drain_resp.clone(),
+                "/ping" => Bytes::from_static(b"ok"),
+                _ => part_resp.clone(),
+            };
+            async move {
+                Ok(hyper::Response::builder()
+                    .body(http_body_util::Full::new(body))
+                    .unwrap())
+            }
+        });
+
+        // 1a. BandwidthLimiter: drain the 4 KiB burst, then run two barrier-
+        //     synchronized concurrent `BlockingTokioClient` downloads bounded
+        //     by `read_timeout` so any clock-switch livelock fails promptly.
+        let hsts = crate::HstsStore::new();
+        let bw_engine = crate::TokioClient::builder()
+            .max_download_speed(4_000)
+            .hsts(hsts.clone())
+            .build()
+            .unwrap();
+        let bw_limiter = bw_engine
+            .core
+            .bandwidth_limiter
+            .as_ref()
+            .expect("bandwidth limiter configured")
+            .clone();
+
+        let bw_client1 = crate::BlockingTokioClient::new(bw_engine.clone()).unwrap();
+        let bw_client2 = crate::BlockingTokioClient::new(bw_engine).unwrap();
+
+        let drained = bw_client1
+            .get(&format!("http://{addr}/drain"))
+            .unwrap()
+            .timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(5))
+            .send()
+            .unwrap()
+            .bytes()
+            .unwrap();
+        assert_eq!(drained, payload_drain);
+        assert!(bw_limiter.is_on_system_monotonic_clock());
+
+        let part_url = Arc::new(format!("http://{addr}/part"));
+        let bw_barrier = Arc::new(Barrier::new(2));
+        let (r1, r2) = std::thread::scope(|scope| {
+            let u1 = Arc::clone(&part_url);
+            let b1 = Arc::clone(&bw_barrier);
+            let h1 = scope.spawn(move || {
+                b1.wait();
+                bw_client1
+                    .get(&u1)
+                    .unwrap()
+                    .timeout(Duration::from_secs(5))
+                    .read_timeout(Duration::from_secs(5))
+                    .send()
+                    .unwrap()
+                    .bytes()
+                    .unwrap()
+            });
+            let u2 = Arc::clone(&part_url);
+            let b2 = Arc::clone(&bw_barrier);
+            let h2 = scope.spawn(move || {
+                b2.wait();
+                bw_client2
+                    .get(&u2)
+                    .unwrap()
+                    .timeout(Duration::from_secs(5))
+                    .read_timeout(Duration::from_secs(5))
+                    .send()
+                    .unwrap()
+                    .bytes()
+                    .unwrap()
+            });
+            (h1.join().unwrap(), h2.join().unwrap())
+        });
+        assert_eq!(r1, payload_part);
+        assert_eq!(r2, payload_part);
+        assert!(
+            bw_limiter.is_on_system_monotonic_clock(),
+            "shared BandwidthLimiter must remain on SystemMonotonic across BlockingTokioClient body reads"
+        );
+
+        // 1b. RateLimiter: exhaust the 1-token burst, then run 4 concurrent
+        //     requests (2 per client) behind a barrier across two distinct
+        //     `BlockingTokioClient` sessions, forcing 4 refills on
+        //     `SystemMonotonic`.
+        let rate_limiter = crate::RateLimiter::new(1, Duration::from_millis(40));
+        let rl_engine = crate::TokioClient::builder()
+            .rate_limiter(rate_limiter.clone())
+            .build()
+            .unwrap();
+        let rl_client1 = crate::BlockingTokioClient::new(rl_engine.clone()).unwrap();
+        let rl_client2 = crate::BlockingTokioClient::new(rl_engine).unwrap();
+
+        let ping_url = Arc::new(format!("http://{addr}/ping"));
+        // Consume the single initial burst token before starting the timed race.
+        assert_eq!(
+            rl_client1
+                .get(&ping_url)
+                .unwrap()
+                .timeout(Duration::from_secs(5))
+                .send()
+                .unwrap()
+                .bytes()
+                .unwrap(),
+            Bytes::from_static(b"ok")
+        );
+        assert!(rate_limiter.is_on_system_monotonic_clock());
+
+        let rl_barrier = Arc::new(Barrier::new(2));
+        let rl_start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            for client in [rl_client1, rl_client2] {
+                let u = Arc::clone(&ping_url);
+                let b = Arc::clone(&rl_barrier);
+                scope.spawn(move || {
+                    b.wait();
+                    for _ in 0..2 {
+                        let body = client
+                            .get(&u)
+                            .unwrap()
+                            .timeout(Duration::from_secs(5))
+                            .send()
+                            .unwrap()
+                            .bytes()
+                            .unwrap();
+                        assert_eq!(body, Bytes::from_static(b"ok"));
+                    }
+                });
+            }
+        });
+        // 4 requests after an empty 1-token / 40 ms bucket require 4 refill
+        // intervals (~160 ms); verify pacing wasn't bypassed and clock stayed
+        // on `SystemMonotonic`.
+        assert!(
+            rl_start.elapsed() >= Duration::from_millis(120),
+            "expected >= 120ms for 4 rate-limited refills across two BlockingTokioClients, got {:?}",
+            rl_start.elapsed()
+        );
+        assert!(
+            rate_limiter.is_on_system_monotonic_clock(),
+            "shared RateLimiter must remain on SystemMonotonic across BlockingTokioClient sessions"
+        );
+
+        // 2. Entry written inside a `BlockingTokioClient` session captures
+        //    `SystemMonotonic` (not `TokioInstance`), so dropping that blocking
+        //    client leaves HSTS expiration live rather than stuck fail-closed.
+        let writer = crate::BlockingTokioClient::new(crate::TokioClient::new()).unwrap();
+        let captured = writer.drive_for_test(async {
+            crate::clock::capture_runtime_clock::<crate::runtime::TokioRuntime>()
+        });
+        drop(writer);
+        let mut sts_headers = HeaderMap::new();
+        sts_headers.insert(
+            "strict-transport-security",
+            http::HeaderValue::from_static("max-age=1"),
+        );
+        // Backdate `received` by 2s on the captured `EntryClock`: a live
+        // `SystemMonotonic` clock observes expiration immediately, whereas a
+        // dropped `TokioInstance` would fail closed and return `true`.
+        let past = captured.0.checked_sub(Duration::from_secs(2));
+        if let Some(past) = past {
+            hsts.store_from_response_with_clock(
+                "blocking-expired.example",
+                &sts_headers,
+                (past, captured.1),
+            );
+            assert!(
+                !hsts.should_upgrade("blocking-expired.example"),
+                "entry written by dropped BlockingTokioClient must still expire on SystemMonotonic"
+            );
+        } else {
+            // Even on fresh boot uptime < 2s, `try_now()` must remain `Some`.
+            assert!(captured.1.try_now().is_some());
         }
     }
 }

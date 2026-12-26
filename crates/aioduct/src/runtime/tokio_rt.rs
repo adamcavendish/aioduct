@@ -27,6 +27,17 @@ use super::{
 /// outside a Tokio runtime context. [`RuntimeCompletion::system_time`]
 /// delegates to [`std::time::SystemTime::now()`] and does not freeze under
 /// `tokio::time::pause()`.
+///
+/// # Paused Tokio Time Limitation
+///
+/// `tokio::time::pause()` is only supported for single-client, single-runtime
+/// tests. Do **not** pause Tokio time when sharing mutable stores or limiters
+/// ([`HttpCache`](crate::HttpCache), [`HstsStore`](crate::HstsStore),
+/// [`RateLimiter`](crate::RateLimiter),
+/// [`BandwidthLimiter`](crate::BandwidthLimiter), or `DnsResolver`) across
+/// multiple clients or runtimes:
+/// paused `current_thread` runtimes own isolated virtual clocks that cannot be
+/// compared or synchronized across clients.
 pub struct TokioRuntime;
 
 #[derive(Clone)]

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant, SystemTime};
@@ -146,7 +146,10 @@ struct FakeEntropyState {
     reads: u64,
 }
 
+static NEXT_FAKE_CLOCK_ID: AtomicU64 = AtomicU64::new(1);
+
 struct FakeClockInner {
+    id: u64,
     origin: Instant,
     state: Mutex<FakeClockState>,
     entropy: Mutex<FakeEntropyState>,
@@ -217,6 +220,7 @@ impl FakeClock {
     pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(FakeClockInner {
+                id: NEXT_FAKE_CLOCK_ID.fetch_add(1, Ordering::Relaxed),
                 origin: Instant::now(),
                 state: Mutex::new(FakeClockState {
                     elapsed: Duration::ZERO,
@@ -619,6 +623,18 @@ pub(crate) fn try_capture_current_clock() -> Option<(Instant, FakeClockWeak)> {
             liveness: Arc::downgrade(&ctx.liveness),
         },
     ))
+}
+
+/// Capture the current active [`FakeRuntime`] / [`FakeLocalRuntime`] instant,
+/// its unique monotonic clock ID, and its elapsed nanosecond count, or return
+/// `None` when called outside an active scope.
+pub(crate) fn try_capture_current_clock_with_id() -> Option<(Instant, u64, u64)> {
+    let ctx = try_current_context()?;
+    let mut state = ctx.clock.inner.state.lock();
+    state.mono_reads = state.mono_reads.saturating_add(1);
+    let now = current_instant(ctx.clock.inner.origin, state.elapsed);
+    let nanos = u64::try_from(state.elapsed.as_nanos()).unwrap_or(u64::MAX);
+    Some((now, ctx.clock.inner.id, nanos))
 }
 
 struct FakeContext {
@@ -1408,7 +1424,7 @@ mod tests {
             }));
             assert!(inner_panic.is_err());
 
-            // Outer context and `clock.rs` hook are cleanly restored.
+            // Outer context and clock test hook are cleanly restored.
             assert_eq!(FakeRuntime::now(), outer_clock.now());
             assert_eq!(crate::clock::monotonic_nanos(), 10_000_000_000);
             assert_eq!(outer.spawned_count(), 0);

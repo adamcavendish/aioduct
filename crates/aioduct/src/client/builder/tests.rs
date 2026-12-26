@@ -904,7 +904,7 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
             assert!(engine.tower_connector.is_some());
 
             // Verify virtual clock binding across cache, HSTS, h2c probe cache, and Alt-Svc cache.
-            let (t0, entry_clock) = (engine.core.capture_cache_clock)();
+            let (t0, entry_clock) = (engine.core.capture_clock)();
             let cache_uri: Uri = "https://example.test/clock-check".parse().expect("uri");
             let mut cache_headers = HeaderMap::new();
             cache_headers.insert(
@@ -941,7 +941,11 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
                 STRICT_TRANSPORT_SECURITY,
                 HeaderValue::from_static("max-age=5"),
             );
-            hsts.store_from_response("example.test", &hsts_headers);
+            hsts.store_from_response_with_clock(
+                "example.test",
+                &hsts_headers,
+                (engine.core.capture_clock)(),
+            );
             assert!(hsts.should_upgrade("example.test"));
 
             let endpoint = H2cProbeKey::new(
