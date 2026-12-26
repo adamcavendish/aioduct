@@ -120,13 +120,33 @@ pub fn check_forward_request_headers_and_trailers(
     }
 
     // Connection-nominated headers (other than controlled exceptions) must be stripped.
+    // On HTTP/1.1 egress, `sanitize_request` legitimately regenerates controlled
+    // `Connection` options (`TE` and/or `upgrade` / `http2-settings`) after stripping
+    // all inbound `Connection` values.
+    let regenerated_h1_connection =
+        proto == HeaderProtocol::Http11 && (h1_upgrade_request || headers.contains_key(TE));
     for name in &nominated {
         let controlled = *name == TE
+            || (*name == CONNECTION && regenerated_h1_connection)
             || (h1_upgrade_request && (*name == UPGRADE || name.as_str() == "http2-settings"));
         if !controlled {
             assert!(
                 !headers.contains_key(name),
                 "Connection-nominated header `{name}` survived request sanitization: {headers:?}"
+            );
+        }
+    }
+    if headers.contains_key(CONNECTION) {
+        assert!(
+            regenerated_h1_connection,
+            "unexpected Connection header survived request sanitization: {headers:?}"
+        );
+        for opt in connection_options(&headers) {
+            let allowed = (opt == TE && headers.contains_key(TE))
+                || (h1_upgrade_request && (opt == UPGRADE || opt.as_str() == "http2-settings"));
+            assert!(
+                allowed,
+                "uncontrolled Connection option `{opt}` survived request sanitization: {headers:?}"
             );
         }
     }
