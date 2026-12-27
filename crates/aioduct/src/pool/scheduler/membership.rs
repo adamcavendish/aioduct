@@ -573,6 +573,7 @@ impl<B> MemberPublisher<B> {
                         route: ProxyRoute::DIRECT,
                         forced_addr: None,
                         endpoint: None,
+                        tcp_target: None,
                     };
                     effects.extend_notify(state.dial_capacity.remove(&capacity));
                     #[cfg(all(feature = "http3", feature = "rustls"))]

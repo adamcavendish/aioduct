@@ -5,9 +5,22 @@
 mod encrypted;
 #[cfg(all(
     any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "dns",
+    feature = "rustls"
+))]
+mod https_service_binding;
+#[cfg(all(
+    any(feature = "tokio", feature = "smol"),
+    feature = "dns",
+    feature = "http3",
+    feature = "rustls"
+))]
+mod https_service_binding_h3;
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
     feature = "dns"
 ))]
-mod mock_server;
+pub(crate) mod mock_server;
 #[cfg(all(
     any(feature = "tokio", feature = "smol", feature = "compio"),
     any(feature = "dot", feature = "doh")

@@ -1984,3 +1984,49 @@ fn engine_builder_caches_observer_timing_precision_once_and_propagates_to_observ
     run::<FakeRuntime, SendMode>();
     run::<FakeLocalRuntime, LocalMode>();
 }
+
+#[test]
+fn https_service_binding_defaults_enabled_and_preserves_toggle_across_observer_and_clone() {
+    let default_send =
+        HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .build()
+        .unwrap();
+    assert!(default_send.core.https_service_binding);
+    assert!(default_send.clone().core.https_service_binding);
+
+    let disabled_send =
+        HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .https_service_binding(false)
+        .observer(NoopObserver)
+        .build()
+        .unwrap();
+    assert!(!disabled_send.core.https_service_binding);
+    assert!(!disabled_send.clone().core.https_service_binding);
+
+    let default_local =
+        HttpEngineBuilder::<FakeLocalRuntime, LocalNoopConnector, NoopObserver, LocalMode>::new(
+            LocalNoopConnector {
+                tag: Rc::new(Cell::new(0)),
+            },
+        )
+        .build()
+        .unwrap();
+    assert!(default_local.core.https_service_binding);
+
+    let disabled_local =
+        HttpEngineBuilder::<FakeLocalRuntime, LocalNoopConnector, NoopObserver, LocalMode>::new(
+            LocalNoopConnector {
+                tag: Rc::new(Cell::new(0)),
+            },
+        )
+        .https_service_binding(false)
+        .observer(NoopObserver)
+        .build()
+        .unwrap();
+    assert!(!disabled_local.core.https_service_binding);
+    assert!(!disabled_local.clone().core.https_service_binding);
+}

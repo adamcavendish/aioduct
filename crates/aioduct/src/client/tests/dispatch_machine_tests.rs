@@ -68,6 +68,7 @@ fn empty_core_for<B: 'static>() -> HttpEngineCore<B> {
         #[cfg(unix)]
         unix_socket: None,
         https_only: false,
+        https_service_binding: true,
         referer: false,
         no_connection_reuse: false,
         tcp_fast_open: false,

@@ -14,8 +14,16 @@ use super::direct::{BalancedConnection, DirectRoute};
 use super::dispatch_common::{
     EstablishTcpContext, FreshSendContext, PooledDispatchContext, PooledDispatchStep,
 };
+#[cfg(feature = "rustls")]
+use super::dispatch_common::{
+    ServiceBindingDispatchState, TcpServiceBindingDispatchContext, TcpServiceBindingOutcome,
+};
 use super::dispatch_machine::{DispatchMode, DispatchRouteInput, DispatchRoutePlan};
 use super::execute_driver::DispatchRequestContext;
+#[cfg(feature = "rustls")]
+use super::resolve::ServiceBindingLookupOutcome;
+#[cfg(feature = "rustls")]
+use super::service_binding::{Http3Mode, client_alpn_support, plan_https_candidates};
 use super::{FreshConnectionRequired, HttpEngineLocal};
 
 // ── Local path (RuntimeLocal + ConnectorLocal) ────────────────────────────────────
@@ -63,10 +71,14 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
             },
         )?;
 
+        #[cfg(feature = "rustls")]
+        let is_https = plan.is_https();
         let DispatchRoutePlan {
             mut recovery,
             destination,
+            is_proxied,
             balanced,
+            effective_protocol,
             h2c_probe_key,
             proxy_plan,
             mut pool_key,
@@ -75,6 +87,8 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
             can_use_pooled_connection,
             ..
         } = plan;
+        #[cfg(not(feature = "rustls"))]
+        let _ = (is_proxied, effective_protocol);
         let authority = destination.authority();
 
         let direct = DirectRoute {
@@ -84,30 +98,124 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
             auto_h1_owner: None,
             observer: attempt_observer,
         };
+        let mut connection_deadline = timeouts.start_connection_for(recovery);
+        let mut fresh_after_pooled_recovery = false;
+        #[cfg(feature = "rustls")]
+        let mut pool_miss_recorded = false;
+        #[cfg(not(feature = "rustls"))]
+        let pool_miss_recorded = false;
+        #[cfg(feature = "rustls")]
+        let mut pool_lookup_observed = false;
+        #[cfg(not(feature = "rustls"))]
+        let pool_lookup_observed = false;
+
+        #[cfg(feature = "rustls")]
+        if self.core.is_https_service_binding_eligible(
+            is_https,
+            is_proxied,
+            balanced,
+            force_addr,
+            authority.host(),
+        ) {
+            let origin_port = destination.effective_port();
+            let sb_answer = match self
+                .core
+                .resolve_https_service_binding::<R>(
+                    authority.host(),
+                    origin_port,
+                    connection_deadline,
+                    attempt_observer,
+                )
+                .await?
+            {
+                ServiceBindingLookupOutcome::Answer(answer) => Some(answer),
+                ServiceBindingLookupOutcome::None => None,
+                ServiceBindingLookupOutcome::ConnectTimeoutFallbackEligible => {
+                    return Err(AioductError::ConnectTimeout);
+                }
+            };
+            if let Some(sb_answer) = sb_answer {
+                let alpn_support = client_alpn_support(
+                    effective_protocol,
+                    Http3Mode::Disabled,
+                    self.core.tls_alpn_protocols(),
+                );
+                let sb_candidates = plan_https_candidates(
+                    &sb_answer,
+                    origin_port,
+                    alpn_support,
+                    /* alias_prefers_quic */ false,
+                );
+                if !sb_candidates.is_empty() {
+                    let mut sb_state =
+                        ServiceBindingDispatchState::new(connection_deadline, recovery);
+                    let outcome = Box::pin(self.dispatch_tcp_service_binding_candidates(
+                        request,
+                        &sb_answer,
+                        &sb_candidates,
+                        &mut sb_state,
+                        TcpServiceBindingDispatchContext {
+                            base_pool_key: &pool_key,
+                            direct: &direct,
+                            can_use_pooled_connection,
+                            can_stale_retry,
+                            replay_policy,
+                            original_uri,
+                            replay_body,
+                            timeouts,
+                            write_timeout,
+                            first_byte_timeout,
+                            sign_stale_retries,
+                            attempt_observer,
+                            budget,
+                            retry_peers: retry_peers.as_deref_mut(),
+                            capture_retry_after_receipt,
+                        },
+                    ))
+                    .await?;
+                    connection_deadline = sb_state.connection_deadline;
+                    recovery = sb_state.recovery;
+                    fresh_after_pooled_recovery = sb_state.fresh_after_pooled_recovery;
+                    pool_miss_recorded = sb_state.pool_miss_recorded;
+                    pool_lookup_observed = sb_state.pool_lookup_observed;
+                    match outcome {
+                        TcpServiceBindingOutcome::Done(outcome) => return Ok(*outcome),
+                        TcpServiceBindingOutcome::FallbackToOrdinary(next_request) => {
+                            request = next_request;
+                        }
+                    }
+                }
+            }
+        }
+
+        let initial_reuse = can_use_pooled_connection && !fresh_after_pooled_recovery;
         let mut pooled_connection = if balanced {
             None
         } else {
-            observe_pool_lookup_start(can_use_pooled_connection, attempt_observer);
-            let pooled_connection = can_use_pooled_connection
+            let observe_lookup = !pool_lookup_observed;
+            if observe_lookup {
+                observe_pool_lookup_start(initial_reuse, attempt_observer);
+            }
+            let pooled_connection = initial_reuse
                 .then(|| self.core.pool.checkout(&pool_key))
                 .flatten();
-            observe_pool_lookup_result(
-                can_use_pooled_connection,
-                pooled_connection.is_some(),
-                attempt_observer,
-            );
+            if observe_lookup {
+                observe_pool_lookup_result(
+                    initial_reuse,
+                    pooled_connection.is_some(),
+                    attempt_observer,
+                );
+            }
             pooled_connection
         };
 
         let admit_tcp = self.core.pool.h1_wait_enabled(&pool_key) || pool_key.allows_tcp_h2();
-        let mut connection_deadline = timeouts.start_connection_for(recovery);
         let mut admitted_dial = None;
-        let mut fresh_after_pooled_recovery = false;
         // Keep discovery active until the sender has been published or consumed.
         let mut _activity;
         let balanced_fresh = loop {
+            let reuse = can_use_pooled_connection && !fresh_after_pooled_recovery;
             let conn = if balanced {
-                let reuse = can_use_pooled_connection && !fresh_after_pooled_recovery;
                 let (activity, connection) = self
                     .balanced_tcp(
                         &direct,
@@ -131,12 +239,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                 match self
                     .core
                     .pool
-                    .acquire_tcp::<R>(
-                        &pool_key,
-                        can_use_pooled_connection,
-                        &mut connection_deadline,
-                        attempt_observer,
-                    )
+                    .acquire_tcp::<R>(&pool_key, reuse, &mut connection_deadline, attempt_observer)
                     .await?
                 {
                     TcpAdmission::Reuse(conn) => conn,
@@ -167,6 +270,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                         can_stale_retry,
                         allow_h3_version_fallback: false,
                         h3_advertised: false,
+                        alt_svc_match_key: None,
                         auto_h1_owner: None,
                         recovery,
                         attempt_observer,
@@ -201,7 +305,9 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
 
         let mut active_reservation;
         let established = if let Some((connected, active)) = balanced_fresh {
-            self.core.pool.record_checkout_miss();
+            if !pool_miss_recorded {
+                self.core.pool.record_checkout_miss();
+            }
             active_reservation = *active;
             connected
         } else {
@@ -222,7 +328,9 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
             active_reservation = active;
             connection_deadline.check()?;
 
-            self.core.pool.record_checkout_miss();
+            if !pool_miss_recorded {
+                self.core.pool.record_checkout_miss();
+            }
 
             self.establish_direct_or_proxy_tcp(
                 &mut dials,

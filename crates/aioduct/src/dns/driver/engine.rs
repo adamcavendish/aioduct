@@ -18,6 +18,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -33,14 +34,15 @@ use super::transport::{DnsTransport, FramedDnsQuery, UDP_RECV_BUF_LEN};
 use crate::AioductError;
 use crate::dns::DnsError;
 use crate::dns::addr_select::SourceAddressInfo;
-use crate::dns::config::NameServer;
 #[cfg(feature = "doh")]
 use crate::dns::config::ValidatedDohEndpoint;
 #[cfg(feature = "dot")]
 use crate::dns::config::ValidatedTlsServerName;
+use crate::dns::config::{CurrentSystemConfig, NameServer};
 use crate::dns::machine::exchange::{QueryTransport, QueryTransportKind};
 use crate::dns::machine::lookup::{
     ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupResult, RouteProbeId,
+    is_resolve_pre_query_protected, is_service_binding_pre_query_protected,
 };
 use crate::dns::resolver::DnsResolverState;
 use crate::endpoint_discovery::service_binding::{ServiceBindingAnswer, ServiceBindingQuery};
@@ -61,8 +63,17 @@ const MAX_CONSECUTIVE_ROUTE_PROBES: usize = 16;
 pub(super) async fn run_resolve<T: DnsTransport>(
     state: Arc<DnsResolverState>,
     request: ResolveRequest,
+    protected_dns: Option<Arc<AtomicBool>>,
 ) -> Result<Vec<SocketAddr>, AioductError> {
-    match drive_lookup_machine::<T>(state, DriverMode::Resolve(request), None).await {
+    match drive_lookup_machine_inner::<T>(
+        state,
+        DriverMode::Resolve(request),
+        None,
+        GetrandomDnsRng::new(),
+        protected_dns,
+    )
+    .await
+    {
         LookupResult::Addresses(result) => result,
         _ => Err(AioductError::Internal {
             message: "DNS lookup completed without address result",
@@ -75,8 +86,17 @@ pub(super) async fn run_resolve<T: DnsTransport>(
 pub(super) async fn run_service_binding<T: DnsTransport>(
     state: Arc<DnsResolverState>,
     query: ServiceBindingQuery,
+    protected_dns: Option<Arc<AtomicBool>>,
 ) -> Result<ServiceBindingAnswer, AioductError> {
-    match drive_lookup_machine::<T>(state, DriverMode::ServiceBinding(query), None).await {
+    match drive_lookup_machine_inner::<T>(
+        state,
+        DriverMode::ServiceBinding(query),
+        None,
+        GetrandomDnsRng::new(),
+        protected_dns,
+    )
+    .await
+    {
         LookupResult::ServiceBinding(result) => result,
         _ => Err(AioductError::Internal {
             message: "DNS lookup completed without service-binding result",
@@ -800,15 +820,56 @@ async fn drive_lookup_machine<T: DnsTransport>(
     mode: DriverMode,
     answer_sink: Option<InlineSink<Result<EndpointAnswer, AioductError>>>,
 ) -> LookupResult {
-    drive_lookup_machine_with_rng::<T>(state, mode, answer_sink, GetrandomDnsRng::new()).await
+    drive_lookup_machine_inner::<T>(state, mode, answer_sink, GetrandomDnsRng::new(), None).await
 }
 
+#[cfg(test)]
 async fn drive_lookup_machine_with_rng<T: DnsTransport>(
+    state: Arc<DnsResolverState>,
+    mode: DriverMode,
+    answer_sink: Option<InlineSink<Result<EndpointAnswer, AioductError>>>,
+    rng: GetrandomDnsRng,
+) -> LookupResult {
+    drive_lookup_machine_inner::<T>(state, mode, answer_sink, rng, None).await
+}
+
+fn latch_snapshot_protection(
+    current: &CurrentSystemConfig,
+    mode: &DriverMode,
+    protected_dns: Option<&AtomicBool>,
+) {
+    let Some(flag) = protected_dns else {
+        return;
+    };
+    let protected = match mode {
+        DriverMode::Resolve(req) => {
+            is_resolve_pre_query_protected(req, &current.snapshot, &current.view)
+        }
+        DriverMode::ServiceBinding(query) => {
+            is_service_binding_pre_query_protected(query, &current.snapshot, &current.view)
+        }
+        DriverMode::Endpoints(_) => false,
+    };
+    if protected {
+        flag.store(true, Ordering::Release);
+    }
+}
+
+async fn drive_lookup_machine_inner<T: DnsTransport>(
     state: Arc<DnsResolverState>,
     mode: DriverMode,
     mut answer_sink: Option<InlineSink<Result<EndpointAnswer, AioductError>>>,
     mut rng: GetrandomDnsRng,
+    protected_dns: Option<Arc<AtomicBool>>,
 ) -> LookupResult {
+    // Latch route-scoped pre-query cryptographic protection up front so an
+    // outer deadline expiring before or during `reload_if_needed` still fails
+    // closed per RFC 9460 §3.1 without false positives from unrelated
+    // split-DNS routes.
+    let initial = state.system_config.current();
+    latch_snapshot_protection(&initial, &mode, protected_dns.as_deref());
+    drop(initial);
+
     let overall_deadline = mode.deadline();
     let kind = mode.kind();
 
@@ -830,6 +891,10 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
         }
         None => state.system_config.reload_if_needed(T::now).await,
     };
+
+    latch_snapshot_protection(&current, &mode, protected_dns.as_deref());
+    let trust_ad = current.snapshot.config.trust_ad();
+    let route_snapshot = Arc::clone(&current.snapshot);
 
     let mut machine = match mode {
         DriverMode::Resolve(request) => {
@@ -871,6 +936,27 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
                     packet,
                     deadline,
                 } => {
+                    if let Some(flag) = &protected_dns {
+                        let encrypted = matches!(
+                            transport,
+                            QueryTransport::DoT { .. }
+                                | QueryTransport::DoH { .. }
+                                | QueryTransport::DoQ { .. }
+                        );
+                        let route_protected = !trust_ad
+                            && !encrypted
+                            && crate::dns::wire::Name::decode_wire_uncompressed(
+                                &packet,
+                                12,
+                                packet.len(),
+                            )
+                            .is_ok_and(|(qname, _)| {
+                                route_snapshot.config.is_qname_route_protected(&qname)
+                            });
+                        if trust_ad || encrypted || route_protected {
+                            flag.store(true, Ordering::Release);
+                        }
+                    }
                     in_flight.push(InFlightExchange {
                         id,
                         fut: Box::pin(run_exchange_step::<T>(ExchangeStep::Start {
@@ -3942,7 +4028,7 @@ pub(crate) mod fuzz_harness {
             let req = ResolveRequest::new("fuzz-target.test.", port)
                 .with_address_family(family)
                 .with_deadline(deadline);
-            let mut fut = Box::pin(run_resolve::<FuzzDnsTransport>(state, req));
+            let mut fut = Box::pin(run_resolve::<FuzzDnsTransport>(state, req, None));
             let mut outcome = None;
             for _ in 0..MAX_POLL_STEPS {
                 match fut.as_mut().poll(&mut cx) {

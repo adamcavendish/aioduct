@@ -48,6 +48,46 @@ impl DnsResolverState {
         self.cache
             .with_cache(|cache| self.tracker.with_tracker(|tracker| f(cache, tracker)))
     }
+
+    /// Return `true` when `request` will initially route over cryptographically
+    /// protected DNS (`trust_ad`, DoT, DoH, or DoQ) per RFC 9460 §3.1.
+    #[cfg(feature = "rustls")]
+    pub(crate) fn is_resolve_pre_query_protected(&self, request: &ResolveRequest) -> bool {
+        let current = self.system_config.current();
+        super::machine::lookup::is_resolve_pre_query_protected(
+            request,
+            &current.snapshot,
+            &current.view,
+        )
+    }
+
+    /// Return `true` when `query` will initially route over cryptographically
+    /// protected DNS (`trust_ad`, DoT, DoH, or DoQ) per RFC 9460 §3.1.
+    #[cfg(feature = "rustls")]
+    pub(crate) fn is_service_binding_pre_query_protected(
+        &self,
+        query: &ServiceBindingQuery,
+    ) -> bool {
+        let current = self.system_config.current();
+        super::machine::lookup::is_service_binding_pre_query_protected(
+            query,
+            &current.snapshot,
+            &current.view,
+        )
+    }
+
+    /// Return `true` when ordinary non-SVCB resolution of `origin_host` tries
+    /// `dns_target` as its first lookup candidate.
+    #[cfg(feature = "rustls")]
+    pub(crate) fn origin_resolves_directly(&self, origin_host: &str, dns_target: &str) -> bool {
+        let current = self.system_config.current();
+        super::machine::lookup::origin_resolves_directly(
+            origin_host,
+            dns_target,
+            &current.snapshot,
+            &current.view,
+        )
+    }
 }
 
 /// Runtime-agnostic Sans-IO DNS stub resolver supporting UDP, automatic TCP
@@ -227,6 +267,39 @@ impl Resolve for DnsResolver {
 
     fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
         ServiceBindingPlan::sans_io(Arc::clone(&self.state), query)
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __supports_service_binding(&self, _token: crate::runtime::ResolveInternalToken) -> bool {
+        true
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __is_resolve_pre_query_protected(
+        &self,
+        request: &ResolveRequest,
+        _token: crate::runtime::ResolveInternalToken,
+    ) -> Option<bool> {
+        Some(self.state.is_resolve_pre_query_protected(request))
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __is_service_binding_pre_query_protected(
+        &self,
+        query: &ServiceBindingQuery,
+        _token: crate::runtime::ResolveInternalToken,
+    ) -> Option<bool> {
+        Some(self.state.is_service_binding_pre_query_protected(query))
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __origin_resolves_directly(
+        &self,
+        origin_host: &str,
+        dns_target: &str,
+        _token: crate::runtime::ResolveInternalToken,
+    ) -> bool {
+        self.state.origin_resolves_directly(origin_host, dns_target)
     }
 }
 

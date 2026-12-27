@@ -57,6 +57,7 @@ struct CapacityKey {
     route: ProxyRoute,
     forced_addr: Option<SocketAddr>,
     endpoint: Option<(String, u16)>,
+    tcp_target: Option<(String, u16)>,
 }
 
 impl CapacityKey {
@@ -65,6 +66,7 @@ impl CapacityKey {
             && self.route == key.proxy_route
             && self.forced_addr == key.forced_addr
             && self.endpoint == key.h3_endpoint
+            && self.tcp_target == key.tcp_target
     }
 }
 
@@ -75,6 +77,7 @@ impl From<&PoolKey> for CapacityKey {
             route: key.proxy_route.clone(),
             forced_addr: key.forced_addr,
             endpoint: key.h3_endpoint.clone(),
+            tcp_target: key.tcp_target.clone(),
         }
     }
 }

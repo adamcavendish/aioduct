@@ -220,12 +220,17 @@ impl PoolHost {
         }
     }
 
-    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[cfg(any(feature = "rustls", test, feature = "__fuzz"))]
     fn matches_canonical_str(&self, canonical: &str) -> bool {
         match self {
             Self::Ip(ip) => canonical.parse::<IpAddr>().ok() == Some(*ip),
-            Self::Inline { len, buf } => canonical.as_bytes() == &buf[..usize::from(*len)],
-            Self::Heap(host) => canonical == &**host,
+            Self::Inline { len, buf } => {
+                let host = std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or_default();
+                canonical == host || canonical == strip_single_trailing_dot(host)
+            }
+            Self::Heap(host) => {
+                canonical == &**host || canonical == strip_single_trailing_dot(host)
+            }
         }
     }
 }
@@ -341,15 +346,31 @@ impl PoolOrigin {
     }
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
-fn canonical_host(host: &str) -> String {
+#[cfg(any(feature = "rustls", test, feature = "__fuzz"))]
+fn strip_single_trailing_dot(host: &str) -> &str {
+    match host.strip_suffix('.') {
+        Some(trimmed) if !trimmed.is_empty() && !trimmed.ends_with('.') => {
+            let trailing_backslashes = trimmed.bytes().rev().take_while(|&b| b == b'\\').count();
+            if trailing_backslashes.is_multiple_of(2) {
+                trimmed
+            } else {
+                host
+            }
+        }
+        _ => host,
+    }
+}
+
+#[cfg(any(feature = "rustls", test, feature = "__fuzz"))]
+pub(crate) fn canonical_host(host: &str) -> String {
     let literal = host
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
-    literal
-        .parse::<IpAddr>()
-        .map_or_else(|_| host.to_ascii_lowercase(), |ip| ip.to_string())
+    literal.parse::<IpAddr>().map_or_else(
+        |_| strip_single_trailing_dot(host).to_ascii_lowercase(),
+        |ip| ip.to_string(),
+    )
 }
 
 /// Connection pool key identifying a connection's origin, protocol, route,
@@ -364,8 +385,15 @@ pub(crate) struct PoolKey {
     /// Per-request transport override. Forced connections must not satisfy
     /// ordinary checkouts or requests targeting another endpoint.
     pub(crate) forced_addr: Option<SocketAddr>,
-    /// Effective HTTP/3 transport endpoint, including an Alt-Svc override.
+    /// Effective HTTP/3 transport endpoint, including an Alt-Svc or HTTPS
+    /// service-binding override.
     pub(crate) h3_endpoint: Option<(String, u16)>,
+    /// Effective TCP/TLS target endpoint when an RFC 9460 `HTTPS` service
+    /// binding redirects the transport host or port away from `origin`.
+    ///
+    /// `None` when dialing the origin host and port directly, preserving reuse
+    /// and capacity identity with ordinary TCP/TLS connections.
+    pub(crate) tcp_target: Option<(String, u16)>,
 }
 
 impl Hash for PoolKey {
@@ -384,7 +412,8 @@ impl Hash for PoolKey {
         let proto_bits: u64 = self.protocol as u64;
         let flags: u64 = u64::from(!matches!(self.proxy_route, ProxyRoute::Direct))
             | (u64::from(self.forced_addr.is_some()) << 1)
-            | (u64::from(self.h3_endpoint.is_some()) << 2);
+            | (u64::from(self.h3_endpoint.is_some()) << 2)
+            | (u64::from(self.tcp_target.is_some()) << 3);
         let header = (scheme_tag << 40) | (port_bits << 16) | (proto_bits << 8) | flags;
         state.write_u64(header);
         if scheme_tag == 0 {
@@ -400,6 +429,9 @@ impl Hash for PoolKey {
         if let Some(endpoint) = &self.h3_endpoint {
             endpoint.hash(state);
         }
+        if let Some(target) = &self.tcp_target {
+            target.hash(state);
+        }
     }
 }
 
@@ -412,6 +444,7 @@ impl std::fmt::Debug for PoolKey {
             .field("proxy_route", &self.proxy_route)
             .field("forced_addr", &self.forced_addr)
             .field("h3_endpoint", &self.h3_endpoint)
+            .field("tcp_target", &self.tcp_target)
             .finish()
     }
 }
@@ -429,9 +462,44 @@ impl PoolKey {
             .map_or((None, self.origin.port.unwrap_or(443)), |(host, port)| {
                 (host.as_deref(), *port)
             });
-        let key_host = host.map_or_else(|| self.origin.host.as_cow().into_owned(), canonical_host);
+        let key_host = host.map_or_else(
+            || canonical_host(&self.origin.host.as_cow()),
+            canonical_host,
+        );
         self.h3_endpoint = Some((key_host, port));
+        self.tcp_target = None;
         (host.unwrap_or_else(|| authority.host()), port)
+    }
+
+    /// Record an RFC 9460 TCP/TLS target override when `(host, port)` differs
+    /// from the origin authority; clears `tcp_target` when it matches `origin`
+    /// so pooling and capacity limits stay unified with ordinary connections.
+    #[cfg(any(feature = "rustls", test, feature = "__fuzz"))]
+    pub(crate) fn select_tcp_target(&mut self, host: &str, port: u16) {
+        let key_host = canonical_host(host);
+        let origin_port = self
+            .origin
+            .port
+            .or_else(|| match self.origin.scheme.as_str() {
+                "https" => Some(443),
+                "http" => Some(80),
+                _ => None,
+            });
+        let same_as_origin =
+            origin_port == Some(port) && self.origin.host.matches_canonical_str(&key_host);
+        self.h3_endpoint = None;
+        self.tcp_target = if same_as_origin {
+            None
+        } else {
+            Some((key_host, port))
+        };
+    }
+
+    /// Derive the automatic-route sibling key for HTTP/1.1 fallback reuse.
+    pub(crate) fn auto_h1_owner(&self) -> Self {
+        let mut owner = self.clone();
+        owner.protocol = ProtocolHint::Auto;
+        owner
     }
 
     // Negotiated H2 is compatible across protocol hints, but an H1 sender
@@ -520,6 +588,7 @@ impl PoolKey {
             proxy_route: ProxyRoute::DIRECT,
             forced_addr: None,
             h3_endpoint: None,
+            tcp_target: None,
         }
     }
 
@@ -532,6 +601,7 @@ impl PoolKey {
             proxy_route: ProxyRoute::DIRECT,
             forced_addr: None,
             h3_endpoint: None,
+            tcp_target: None,
         }
     }
 
@@ -548,6 +618,7 @@ impl PoolKey {
             proxy_route,
             forced_addr: None,
             h3_endpoint: None,
+            tcp_target: None,
         }
     }
 }
@@ -2060,6 +2131,37 @@ mod tests_sync {
         let mut k_h3 = k_http_a.clone();
         k_h3.h3_endpoint = Some(("alt.example".to_owned(), 443));
         assert_ne!(k_http_a, k_h3);
+
+        let mut k_tcp_target = k_http_a.clone();
+        k_tcp_target.tcp_target = Some(("edge.example".to_owned(), 8443));
+        assert_ne!(k_http_a, k_tcp_target);
+        let mut k_tcp_target_same = k_http_b.clone();
+        k_tcp_target_same.tcp_target = Some(("edge.example".to_owned(), 8443));
+        assert_eq!(k_tcp_target, k_tcp_target_same);
+        assert_eq!(key_hash(&k_tcp_target), key_hash(&k_tcp_target_same));
+        let mut k_tcp_target_other_port = k_tcp_target.clone();
+        k_tcp_target_other_port.tcp_target = Some(("edge.example".to_owned(), 9443));
+        assert_ne!(k_tcp_target, k_tcp_target_other_port);
+
+        // Verify distinct `tcp_target` values also segregate physical capacity
+        // slots in `CapacityKey` (a cap of 1 on origin does not block an
+        // alternate service-binding TCP target, and vice versa).
+        let cap_pool = ConnectionPool::<BoxBodySend>::new()
+            .without_reaper()
+            .with_max_active_per_host(NonZeroUsize::new(1));
+        let _origin_slot = cap_pool
+            .reserve_tcp(&k_http_a)
+            .expect("origin slot available");
+        let _edge_slot = cap_pool
+            .reserve_tcp(&k_tcp_target)
+            .expect("distinct tcp_target must have its own physical capacity domain");
+        let _other_port_slot = cap_pool
+            .reserve_tcp(&k_tcp_target_other_port)
+            .expect("distinct tcp_target port must have its own physical capacity domain");
+        assert!(
+            cap_pool.reserve_tcp(&k_tcp_target_same).is_err(),
+            "same tcp_target must share the physical capacity cap of 1"
+        );
 
         for hint in [
             ProtocolHint::Auto,

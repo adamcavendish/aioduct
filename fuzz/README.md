@@ -308,12 +308,16 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
 - `fuzz_client_dispatch_machine`: fuzzes internal Sans-IO
   `aioduct::client::dispatch_machine` (`DispatchRoutePlan`,
   `DirectConnectMachine`, `classify_pooled_send_result`,
-  `classify_fresh_send_result`, `capture_fresh_replay_head`) with arbitrary
-  URIs, protocol hints, proxy/direct modes, recovery deadlines, adaptive h2c
-  redial faults, and pooled/fresh send outcomes verifying Local/proxied/HTTP
-  HTTP/3 rejection, fail-closed expired recovery deadlines, TLS enforcement on
-  HTTPS origins, zero leaked `H2cProbeCache` probe tokens, and coalesced `421`
-  `RejectedAlias` attachment.
+  `classify_fresh_send_result`, `capture_fresh_replay_head`) and
+  `aioduct::client::service_binding` (`fuzz_service_binding_plan`: RFC 9460
+  `HTTPS` candidate planning, ALPN intersection, `Alt-Svc` consistency
+  reconciliation, Additional/hint address selection, and protected-DNS error
+  classification) with arbitrary URIs, protocol hints, proxy/direct modes,
+  recovery deadlines, adaptive h2c redial faults, and pooled/fresh send
+  outcomes verifying Local/proxied/HTTP HTTP/3 rejection, fail-closed expired
+  recovery deadlines, TLS enforcement on HTTPS origins, zero leaked
+  `H2cProbeCache` probe tokens, coalesced `421` `RejectedAlias` attachment,
+  and bounded/deduplicated RFC 9460 service-binding plans.
 - `fuzz_happy_eyeballs`: fuzzes internal Sans-IO `aioduct::happy_eyeballs`
   (`interleave`, `race_candidates`, `race`, `race_while`, `AttemptStart`,
   `PendingTcp`, `Attempt`, `Admission`, and supervised `DialTicket` disposal)

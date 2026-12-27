@@ -273,6 +273,17 @@ impl NameServer {
         matches!(self.protocol, NameServerProtocol::DoH { .. })
     }
 
+    /// Return `true` if this server uses a cryptographically protected DNS
+    /// transport (DoT, DoH, or DoQ) per RFC 9460 §3.1.
+    pub(crate) fn is_encrypted(&self) -> bool {
+        matches!(
+            self.protocol,
+            NameServerProtocol::DoT { .. }
+                | NameServerProtocol::DoH { .. }
+                | NameServerProtocol::DoQ { .. }
+        )
+    }
+
     /// Return the configured TLS server name when this server uses
     /// DNS-over-TLS (RFC 7858).
     ///
@@ -800,6 +811,22 @@ impl DnsConfig {
             }
         }
         best
+    }
+
+    /// Return `true` when DNS queries for wire QNAME `name` use cryptographically
+    /// protected DNS (`trust_ad`, or an encrypted DoT/DoH/DoQ server on the
+    /// matching split-DNS route or fallback global name server list) per
+    /// RFC 9460 §3.1.
+    #[cfg(feature = "dns")]
+    pub(crate) fn is_qname_route_protected(&self, name: &Name) -> bool {
+        if self.options.trust_ad {
+            return true;
+        }
+        let servers = match self.route_for_name(name) {
+            Some(route) => route.name_servers.as_slice(),
+            None => self.name_servers.as_slice(),
+        };
+        servers.iter().any(NameServer::is_encrypted)
     }
 
     /// Returns the most specific matching split-DNS [`DomainRoute`] for `host`,

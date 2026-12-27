@@ -202,6 +202,7 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: Executi
     #[cfg(unix)]
     unix_socket: Option<PathBuf>,
     https_only: bool,
+    https_service_binding: bool,
     referer: bool,
     accept_encoding: crate::decompress::AcceptEncoding,
     default_headers: HeaderMap,
@@ -293,6 +294,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilder<R, C, crate::observer::NoopObserv
             #[cfg(unix)]
             unix_socket: None,
             https_only: false,
+            https_service_binding: true,
             referer: false,
             accept_encoding: crate::decompress::AcceptEncoding::default(),
             default_headers,
@@ -532,6 +534,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             #[cfg(unix)]
             unix_socket: self.unix_socket,
             https_only: self.https_only,
+            https_service_binding: self.https_service_binding,
             referer: self.referer,
             accept_encoding: self.accept_encoding,
             default_headers: self.default_headers,
@@ -671,6 +674,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
                 #[cfg(unix)]
                 unix_socket: self.unix_socket,
                 https_only: self.https_only,
+                https_service_binding: self.https_service_binding,
                 referer: self.referer,
                 no_connection_reuse: self.no_connection_reuse,
                 tcp_fast_open: self.tcp_fast_open,

@@ -78,6 +78,7 @@ All methods return `Result<RequestBuilder<'_, R, C, O, M>>` — the URL is parse
 | `max_redirects(usize)`  | 10          | Maximum redirect hops (0 = disabled) |
 | `referer(bool)`         | false       | Set `Referer` header on redirects    |
 | `https_only(bool)`      | false       | Reject non-HTTPS URLs                |
+| `https_service_binding(bool)` | true  | Consult RFC 9460 `HTTPS` DNS service-binding records on direct `https://` requests when the configured resolver supports them |
 | `pool_idle_timeout(Duration)` | 90s  | Idle connection lifetime             |
 | `pool_max_lifetime(Duration)` | None | Maximum connection age before reuse stops |
 | `pool_max_idle_connections_per_key(usize)` | 10 | Idle connections per lookup key (0 disables idle retention)      |

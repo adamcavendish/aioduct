@@ -67,6 +67,39 @@ result. With probing disabled, neither origin is probed.
 - The client default does not affect `forward()`. Use the separate
   [forwarding option](request_forwarding.md#adaptive-h2c) for an upstream.
 
+## HTTPS Service Binding (RFC 9460)
+
+On direct `https://` requests with a resolver supporting `HTTPS` (`TYPE65`)
+service-binding queries (such as `DnsResolver`), native Tokio, smol, compio,
+and blocking clients consume `HTTPS` records by default
+(`https_service_binding(true)`):
+
+- **Warm pool preference (RFC 9460 §5.1)**: Before dialing, dispatch scans the
+  planned candidates in priority order for an already-open pooled connection
+  matching the candidate's transport and effective `(TargetName, port)`.
+- **Three-tier address resolution**: For each candidate, dispatch tries
+  Additional-section 1-RTT glue first, then authoritative `A`/`AAAA` lookups
+  for `TargetName` (ignoring IP hints whenever authoritative `A`/`AAAA`
+  records exist, even if filtered out by `AddressFamily`, per RFC 9460 §7.3),
+  and finally randomized `ipv6hint`/`ipv4hint` fallback.
+- **Origin identity preservation (RFC 9460 §9.4)**: TLS SNI, certificate
+  verification, and HTTP `Host` / `:authority` always remain anchored to the
+  request URI origin, never the SVCB `TargetName`. Disabling TLS SNI
+  (`tls_sni(false)`) disables `HTTPS` service-binding queries.
+- **Fail-closed protected DNS (RFC 9460 §3.1)**: When DNS responses are
+  cryptographically protected (DoT, DoH, or DNSSEC `trust_ad`), `SERVFAIL`,
+  transport, authentication, or timeout failures abort the attempt instead of
+  silently downgrading to plaintext `A`/`AAAA`. Plaintext UDP/TCP `TYPE65`
+  errors fall back under SVCB-optional semantics.
+- **`Alt-Svc` consistency (RFC 9460 §9.3)**: Cached `Alt-Svc: h3` routes query
+  the alt-authority's `HTTPS` record first, applying any compatible `TargetName`
+  and `port` or rejecting the `Alt-Svc` route when the alt-authority's `HTTPS`
+  ServiceMode records do not advertise `h3`.
+- **Bypass and opt-out**: Proxied requests (RFC 9460 §3.2), Unix sockets,
+  client-side load balancing, `force_addr`, IP-literal hosts, and `http://`
+  requests bypass `HTTPS` service-binding resolution. Set
+  `.https_service_binding(false)` on the client builder to opt out globally.
+
 ## Replay Safety
 
 Body replayability and request replay eligibility are different properties:

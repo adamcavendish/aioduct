@@ -2,7 +2,8 @@
 
 use aioduct::__fuzz::client_dispatch_machine::{
     FuzzDirectStepFault, FuzzDispatchBody, FuzzDispatchProtocolHint, FuzzPooledOutcome,
-    check_dispatch_route_plan, check_send_classification_invariants, run_direct_connect_sequence,
+    check_dispatch_route_plan, check_send_classification_invariants, fuzz_service_binding_plan,
+    run_direct_connect_sequence,
 };
 use arbitrary::Unstructured;
 use http::{Method, Uri, Version};
@@ -125,4 +126,6 @@ fuzz_target!(|data: &[u8]| {
         u.arbitrary().unwrap_or(true),
         u.arbitrary().unwrap_or(true),
     );
+
+    fuzz_service_binding_plan(data);
 });
