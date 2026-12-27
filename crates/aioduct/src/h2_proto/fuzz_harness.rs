@@ -1724,7 +1724,7 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
                     headers: headers.clone(),
                 };
                 if let Some(req) = build_fuzz_request(&spec) {
-                    let res = conn.open_stream(&req, *end_stream, *exact_body_len);
+                    let res = conn.open_stream(&req, *end_stream, *exact_body_len, now);
                     match res {
                         Ok(stream_id) => {
                             assert!(stream_id > 0 && stream_id <= MAX_STREAM_ID);

@@ -2591,7 +2591,9 @@ fn poll_uploads_caps_empty_data_frames_per_pass_and_honors_small_send_buf() {
             .version(Version::HTTP_2)
             .body(())
             .unwrap();
-        let sid = proto.open_stream(&req_head, false, None).unwrap();
+        let sid = proto
+            .open_stream(&req_head, false, None, MonoTime::ZERO)
+            .unwrap();
         // Queue 4 KiB while out_buf is not drained: flush_outgoing_data must stop
         // once out_buf reaches 1024 bytes rather than draining all 4 KiB into out_buf.
         proto.send_data(sid, Bytes::from(vec![b'a'; 1024]), false);
@@ -4575,7 +4577,7 @@ fn retire_stream_samples_fresh_clock_for_bdp_probe_rtt() {
         let _ = peer.take_client_bytes();
 
         // Advance virtual clock by 10 seconds with NO incoming socket reads so
-        // `driver.last_proto_at` is 10 seconds stale.
+        // any cached read timestamp would be 10 seconds stale.
         rt.advance(Duration::from_secs(10));
 
         // Finish the upload -> `try_release_finished_upload` calls `retire_stream(1)`,
@@ -4593,8 +4595,8 @@ fn retire_stream_samples_fresh_clock_for_bdp_probe_rtt() {
             .expect("retire_stream reaping pending_release must trigger BDP PING");
 
         // While `ping_payload` is still in flight (+10 ms), consume 48 KiB on
-        // stream 3. If `ping_sent_at` had been stamped with the 10 s stale
-        // `last_proto_at`, `record_data` would abandon the probe as stale
+        // stream 3. If `ping_sent_at` had been stamped with a 10 s stale
+        // read timestamp, `record_data` would abandon the probe as stale
         // (>= 5 s `BDP_STALE_PING_MIN`) and the subsequent ACK would be ignored.
         // With fresh `clock.now()`, the probe stays active, measures 48 KiB
         // across the 10 ms RTT, and grows `SETTINGS_INITIAL_WINDOW_SIZE` to 96 KiB.
@@ -5614,5 +5616,171 @@ fn tunnel_io_fuzz_harness_covers_split_reads_backpressure_permit_and_zero_eof() 
             FuzzTunnelOp::Shutdown,
             FuzzTunnelOp::DropTunnel,
         ],
+    });
+}
+
+#[test]
+fn driver_keep_alive_idle_reuse_avoids_zero_ms_ping_and_preface_uses_fresh_close_timestamp() {
+    // 1. Driver with `keep_alive_while_idle == false` sits idle longer than
+    //    `keep_alive_interval`, then opens a request: no immediate 0 ms PING is
+    //    written on the wire; the first keep-alive PING fires after a full
+    //    `keep_alive_interval` from stream open, and times out after
+    //    `keep_alive_timeout`.
+    FakeRuntime::enter(|rt| {
+        let cfg = Http2Config::new()
+            .keep_alive_interval(Some(Duration::from_secs(10)))
+            .keep_alive_timeout(Duration::from_secs(5))
+            .keep_alive_while_idle(false);
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, Some(&cfg));
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer.take_client_bytes();
+
+        // Sit idle well past keep_alive_interval without any PING or timer.
+        rt.advance_and_drive(Duration::from_secs(25));
+        assert!(peer.take_client_bytes().is_empty());
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("https://example.com/idle-reuse")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut resp_fut = pin!(conn.send_request(req));
+        assert!(rt.poll_until_stalled(resp_fut.as_mut()).is_pending());
+
+        // Inspect all frames sent on stream open: only HEADERS, zero PING.
+        let sent_on_open = peer.take_client_bytes();
+        let mut slice = sent_on_open.as_slice();
+        let mut saw_headers = false;
+        let mut saw_ping = false;
+        while slice.len() >= 9 {
+            let hdr = FrameHeader::parse(slice[..9].try_into().unwrap());
+            match hdr.frame_type {
+                frame::TYPE_HEADERS => saw_headers = true,
+                frame::TYPE_PING => saw_ping = true,
+                _ => {}
+            }
+            slice = &slice[9 + hdr.length as usize..];
+        }
+        assert!(saw_headers, "expected HEADERS frame on open");
+        assert!(
+            !saw_ping,
+            "opening a stream after long idle must not immediately emit a 0 ms PING"
+        );
+
+        // At +9s: still no keep-alive PING.
+        rt.advance_and_drive(Duration::from_secs(9));
+        assert!(peer.take_client_bytes().is_empty());
+
+        // At +10s: keep-alive PING fires on the wire.
+        rt.advance_and_drive(Duration::from_secs(1));
+        let ping_bytes = peer.take_client_bytes();
+        assert!(
+            ping_bytes.len() >= 17 && ping_bytes[3] == frame::TYPE_PING && ping_bytes[4] == 0,
+            "expected keep-alive PING frame at +10s, got {ping_bytes:?}"
+        );
+
+        // At +15s (5s timeout with no PING ACK): request fails with timeout.
+        rt.advance_and_drive(Duration::from_secs(5));
+        let err = match rt.poll_until_stalled(resp_fut.as_mut()) {
+            Poll::Ready(Err(H2SendOutcome::Failed(err))) => err,
+            other => panic!("expected keep-alive timeout error, got {other:?}"),
+        };
+        assert!(err.is_timeout(), "expected timeout, got {err:?}");
+        drop(conn);
+    });
+
+    // 2. Partial preface read at t0 followed by silent stall past probe
+    //    deadline and later local shutdown (with no new read) must NOT stamp
+    //    the stale t0 read timestamp onto driver termination.
+    FakeRuntime::enter(|rt| {
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        let control = Arc::clone(conn.control());
+        FakeRuntime::spawn_send(driver);
+
+        // Peer sends 1 byte of an incomplete frame header at t0, then goes silent.
+        peer.push_bytes(&[0]);
+        rt.run_until_stalled();
+
+        let mut preface_fut =
+            pin!(control.wait_preface_within::<FakeRuntime>(Duration::from_millis(200)));
+        assert!(rt.poll_until_stalled(preface_fut.as_mut()).is_pending());
+
+        // Advance past the 200 ms probe deadline before closing locally without
+        // polling `preface_fut`, so driver termination runs at t0 + 300 ms.
+        rt.advance(Duration::from_millis(300));
+        control.request_graceful_shutdown();
+        drop(conn);
+        rt.run_until_stalled();
+
+        let err = match rt.poll_until_stalled(preface_fut.as_mut()) {
+            Poll::Ready(Err(err)) => err,
+            other => panic!("expected preface timeout error, got {other:?}"),
+        };
+        assert!(
+            err.is_timeout(),
+            "stale read timestamp must not classify post-deadline shutdown as pre-deadline close: {err:?}"
+        );
+        assert!(matches!(
+            err.http_protocol(),
+            Some(HttpProtocolError::Timeout {
+                version: Some(HttpProtocolVersion::Http2),
+                ..
+            })
+        ));
+    });
+
+    // 3. Post-deadline `request_graceful_shutdown()` waking `wait_preface_within`
+    //    BEFORE `H2Driver` runs (`terminal_error_at == None`) must still return
+    //    preface timeout rather than `Http2Closed`, while pre-deadline shutdown
+    //    still classifies as `Http2Closed`.
+    FakeRuntime::enter(|rt| {
+        let (io, _peer) = mock_duplex();
+        let (conn, _driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        let control = Arc::clone(conn.control());
+        // Intentionally do not spawn `_driver`, leaving `terminal_error_at == None`.
+        let mut preface_fut =
+            pin!(control.wait_preface_within::<FakeRuntime>(Duration::from_millis(200)));
+        assert!(rt.poll_until_stalled(preface_fut.as_mut()).is_pending());
+
+        rt.advance(Duration::from_millis(250));
+        control.request_graceful_shutdown();
+        let err = match rt.poll_until_stalled(preface_fut.as_mut()) {
+            Poll::Ready(Err(err)) => err,
+            other => panic!("expected preface timeout error, got {other:?}"),
+        };
+        assert!(
+            err.is_timeout(),
+            "post-deadline LocalShutdown with terminal_error_at == None must report timeout, got {err:?}"
+        );
+        drop(conn);
+
+        let (io2, _peer2) = mock_duplex();
+        let (conn2, _driver2) = handshake::<FakeRuntime, _, Empty<Bytes>>(io2, None);
+        let control2 = Arc::clone(conn2.control());
+        let mut preface_fut2 =
+            pin!(control2.wait_preface_within::<FakeRuntime>(Duration::from_millis(200)));
+        assert!(rt.poll_until_stalled(preface_fut2.as_mut()).is_pending());
+
+        rt.advance(Duration::from_millis(50));
+        control2.request_graceful_shutdown();
+        let err2 = match rt.poll_until_stalled(preface_fut2.as_mut()) {
+            Poll::Ready(Err(err)) => err,
+            other => panic!("expected ConnectionClosed error, got {other:?}"),
+        };
+        assert!(
+            !err2.is_timeout()
+                && matches!(
+                    err2.http_protocol(),
+                    Some(HttpProtocolError::ConnectionClosed { .. })
+                ),
+            "pre-deadline LocalShutdown must report ConnectionClosed, got {err2:?}"
+        );
+        drop(conn2);
     });
 }

@@ -5,9 +5,6 @@ use super::matching::{default_cookie_path, domain_matches};
 use super::{Cookie, SameSite};
 use crate::core::time::UnixTime;
 
-/// Latest four-digit RFC 6265 cookie date (`9999-12-31T23:59:59Z`).
-const MAX_COOKIE_EXPIRES: UnixTime = UnixTime::from_secs(253_402_300_799);
-
 /// Trim RFC 5234 / RFC 6265 `WSP` (`SP` / `HTAB`) from both ends.
 fn trim_wsp(s: &str) -> &str {
     s.trim_matches([' ', '\t'])
@@ -194,11 +191,15 @@ pub(crate) fn parse_set_cookie_at(
     //#         attribute in the cookie-attribute-list with an attribute-name
     //#         of "Expires".
     if let Some(seconds) = max_age {
-        // Bound the lifetime to the latest four-digit cookie date on overflow.
-        expires_at = Some(
+        // RFC 6265 §5.2.2: `delta-seconds <= 0` maps to the earliest
+        // representable date; positive values advance monotonically and
+        // saturate at `UnixTime::MAX` on overflow.
+        expires_at = Some(if seconds == 0 {
+            UnixTime::MIN
+        } else {
             now.checked_add(Duration::from_secs(seconds))
-                .unwrap_or(MAX_COOKIE_EXPIRES),
-        );
+                .unwrap_or(UnixTime::MAX)
+        });
     }
     let expired = expires_at.is_some_and(|date| date <= now);
     if expired {

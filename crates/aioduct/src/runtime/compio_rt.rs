@@ -778,8 +778,8 @@ mod tests {
         use crate::runtime::fake::FakeClock;
 
         compio_runtime::Runtime::new().unwrap().block_on(async {
-            let sleep = CompioRuntime::sleep(Duration::from_millis(5));
             let start = std::time::Instant::now();
+            let sleep = CompioRuntime::sleep(Duration::from_millis(5));
             sleep.await;
             assert!(start.elapsed() >= Duration::from_millis(5));
 

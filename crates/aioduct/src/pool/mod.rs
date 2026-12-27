@@ -1155,6 +1155,7 @@ impl<B: 'static> ConnectionPool<B> {
     pub(crate) fn with_idle_timeout(self, idle_timeout: Duration) -> Self {
         if let Ok(mut inner) = self.inner.lock() {
             inner.idle_timeout = idle_timeout;
+            inner.physical.set_idle_timeout(idle_timeout);
         }
         self
     }
@@ -1163,6 +1164,7 @@ impl<B: 'static> ConnectionPool<B> {
     pub(crate) fn with_max_lifetime(self, max_lifetime: Duration) -> Self {
         if let Ok(mut inner) = self.inner.lock() {
             inner.max_lifetime = Some(max_lifetime);
+            inner.physical.set_max_lifetime(Some(max_lifetime));
         }
         self
     }
@@ -1722,6 +1724,7 @@ impl<B: 'static> ConnectionPool<B> {
         }
     }
 
+    #[cfg(any(all(test, feature = "tokio"), feature = "__fuzz"))]
     fn prune_expired(
         inner: &mut PoolInner<B>,
         counters: &PoolCounters,
@@ -1774,22 +1777,31 @@ impl<B: 'static> ConnectionPool<B> {
                     changed.await;
                     continue;
                 };
-                if R::now() < end {
+                let mut now = R::now();
+                if now < end {
                     race_deadline(SleepUntil::<R>::new(end), changed).await;
-                    if R::now() < end {
+                    now = R::now();
+                    if now < end {
                         continue;
                     }
                 }
                 let Some(inner) = inner.upgrade() else { return };
                 let mut retired = Vec::new();
                 let mut effects = Effects::default();
-                let now = R::now();
                 if sweep.is_some_and(|at| at <= now) {
                     let Ok(mut guard) = inner.lock() else { return };
                     last_sweep = Some(now);
-                    Self::prune_expired(&mut guard, &counters, &mut retired);
-                    let next = guard.physical.expire_handoffs(now, &mut effects);
-                    guard.next_expiry = guard.next_expiry.into_iter().chain(next).min();
+                    let policy = guard.cache_policy();
+                    let inner = &mut *guard;
+                    let mut meta = CacheMetadata::new(policy, &counters, &mut inner.san_index);
+                    inner.next_expiry = None;
+                    inner.physical.reap_expired(
+                        now,
+                        &mut meta,
+                        &mut inner.next_expiry,
+                        &mut retired,
+                        &mut effects,
+                    );
                 } else if watch_waiters {
                     let physical = inner
                         .lock()

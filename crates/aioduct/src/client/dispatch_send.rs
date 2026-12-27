@@ -61,6 +61,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             budget: stale_replay_budget,
             mut retry_peers,
             capture_retry_after_receipt,
+            capture_cache_request_time,
         } = context;
         let fresh_connection_required = request
             .extensions()
@@ -232,6 +233,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     budget: stale_replay_budget,
                     retry_peers: retry_peers.as_deref_mut(),
                     capture_retry_after_receipt,
+                    capture_cache_request_time,
                     alias_tls: sb_alias_tls,
                     excluded: excluded.as_deref(),
                 },
@@ -608,6 +610,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         budget: stale_replay_budget,
                         retry_peers: retry_peers.as_deref_mut(),
                         capture_retry_after_receipt,
+                        capture_cache_request_time,
                     },
                 )
                 .await?
@@ -857,6 +860,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                             retry_peers: retry_peers.as_deref_mut(),
                             recovery,
                             capture_retry_after_receipt,
+                            capture_cache_request_time,
                         },
                     )
                     .await;
@@ -897,6 +901,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         budget: stale_replay_budget,
                         retry_peers: retry_peers.as_deref_mut(),
                         capture_retry_after_receipt,
+                        capture_cache_request_time,
                         alias_tls: sb_alias_tls,
                         excluded: excluded.as_deref(),
                     },
@@ -970,6 +975,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         budget: stale_replay_budget,
                         retry_peers: None,
                         capture_retry_after_receipt,
+                        capture_cache_request_time,
                     },
                 )
                 .await?
@@ -1125,6 +1131,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 budget: stale_replay_budget,
                 retry_peers,
                 capture_retry_after_receipt,
+                capture_cache_request_time,
             },
         )
         .await

@@ -246,9 +246,14 @@ impl ExchangeBudget {
     }
 
     // Sample the charge, admission state and spare capacity under one lock.
+    #[cfg(any(all(test, feature = "tokio"), feature = "__fuzz"))]
     pub(super) fn inventory(&self) -> (usize, bool, bool) {
+        self.inventory_at((self.now)())
+    }
+
+    pub(super) fn inventory_at(&self, now: Instant) -> (usize, bool, bool) {
         let state = self.state.lock();
-        let accepting = self.eligible(&state);
+        let accepting = self.eligible_at(&state, Some(now));
         let spare = accepting
             && state.charged < self.limit.get()
             && (state.live != 0 || self.handoff_only.is_none());
@@ -257,6 +262,10 @@ impl ExchangeBudget {
 
     pub(super) fn accepting(&self) -> bool {
         self.eligible(&self.state.lock())
+    }
+
+    pub(super) fn accepting_at(&self, now: Instant) -> bool {
+        self.eligible_at(&self.state.lock(), Some(now))
     }
 
     fn eligible(&self, state: &Counts) -> bool {

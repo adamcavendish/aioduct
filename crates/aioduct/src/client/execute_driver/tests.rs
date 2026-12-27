@@ -22,7 +22,8 @@ use crate::body::{BoxBodyLocal, BoxBodySend, RequestBody, StreamingBody, box_sen
 use crate::cache::HttpCache;
 use crate::client::replay::FinalizedRequestState;
 use crate::client::{
-    BodyReplayability, ExecuteInput, HttpEngine, HttpEngineBuilder, RetryAfterReceivedAt,
+    BodyReplayability, CacheRequestTime, ExecuteInput, HttpEngine, HttpEngineBuilder,
+    RetryAfterReceivedAt,
 };
 use crate::error::AioductError;
 use crate::message_signatures::{
@@ -968,6 +969,7 @@ fn unified_execute_driver_preserves_send_and_accepts_local_modes() {
                 attempt_observer: observer,
                 retry_peers: None,
                 capture_retry_after_receipt: false,
+                capture_cache_request_time: false,
             },
         ));
         assert_send(engine.rebuild_request(
@@ -995,6 +997,7 @@ fn unified_execute_driver_preserves_send_and_accepts_local_modes() {
                 budget,
                 retry_peers: None,
                 capture_retry_after_receipt: false,
+                capture_cache_request_time: false,
             },
         ));
     }
@@ -1027,6 +1030,7 @@ fn unified_execute_driver_preserves_send_and_accepts_local_modes() {
                 attempt_observer: observer,
                 retry_peers: None,
                 capture_retry_after_receipt: false,
+                capture_cache_request_time: false,
             },
         ));
         assert_future(engine.rebuild_request(
@@ -1054,6 +1058,7 @@ fn unified_execute_driver_preserves_send_and_accepts_local_modes() {
                 budget,
                 retry_peers: None,
                 capture_retry_after_receipt: false,
+                capture_cache_request_time: false,
             },
         ));
     }
@@ -1847,6 +1852,7 @@ fn execute_single_first_byte_timeout_fires_for_empty_body_in_both_modes() {
                     attempt_observer: Some(&observer),
                     retry_peers: None,
                     capture_retry_after_receipt: false,
+                    capture_cache_request_time: false,
                 },
             ));
             assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
@@ -1916,6 +1922,7 @@ fn execute_single_first_byte_timeout_waits_for_upload_completion_in_both_modes()
                     attempt_observer: Some(&observer),
                     retry_peers: None,
                     capture_retry_after_receipt: false,
+                    capture_cache_request_time: false,
                 },
             ));
             assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
@@ -2006,6 +2013,7 @@ fn execute_single_rate_limits_before_first_byte_and_cancels_in_both_modes() {
                     attempt_observer: Some(&observer),
                     retry_peers: None,
                     capture_retry_after_receipt: false,
+                    capture_cache_request_time: false,
                 },
             ));
             assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
@@ -2065,6 +2073,7 @@ fn execute_single_rate_limits_before_first_byte_and_cancels_in_both_modes() {
                     attempt_observer: Some(&observer),
                     retry_peers: None,
                     capture_retry_after_receipt: false,
+                    capture_cache_request_time: false,
                 },
             ));
             assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
@@ -2440,6 +2449,7 @@ fn execute_single_retries_exact_h2_return_in_both_modes() {
                     attempt_observer: Some(&observer),
                     retry_peers: None,
                     capture_retry_after_receipt: false,
+                    capture_cache_request_time: false,
                 },
             ))
             .expect("H2 exact return should retry onto fresh connection");
@@ -2524,6 +2534,7 @@ fn execute_single_fresh_h2_refused_stream_clears_first_byte_in_both_modes() {
                     attempt_observer: Some(&observer),
                     retry_peers: None,
                     capture_retry_after_receipt: false,
+                    capture_cache_request_time: false,
                 },
             ))
             .expect("fresh H2 ProvenUnprocessed recovery should clear FirstByte and succeed");
@@ -2603,6 +2614,7 @@ fn execute_single_h2_goaway_keeps_first_byte_during_rebuild_in_both_modes() {
                     attempt_observer: Some(&observer),
                     retry_peers: None,
                     capture_retry_after_receipt: false,
+                    capture_cache_request_time: false,
                 },
             ));
             assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
@@ -2693,6 +2705,7 @@ fn execute_single_h2_goaway_unprocessed_clears_first_byte_in_both_modes() {
                     attempt_observer: Some(&observer),
                     retry_peers: None,
                     capture_retry_after_receipt: false,
+                    capture_cache_request_time: false,
                 },
             ));
             assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
@@ -3077,6 +3090,7 @@ fn execute_single_post_after_1xx_refused_stream_is_not_replayed_in_both_modes() 
                     attempt_observer: Some(&observer),
                     retry_peers: None,
                     capture_retry_after_receipt: false,
+                    capture_cache_request_time: false,
                 },
             ))
             .expect_err("POST reset with REFUSED_STREAM after 100 Continue must not be replayed");
@@ -3172,6 +3186,7 @@ fn pooled_goaway_unprocessed_stream_releases_in_flight_charge_during_sibling_dra
                     attempt_observer: None,
                     retry_peers: None,
                     capture_retry_after_receipt: false,
+                    capture_cache_request_time: false,
                 },
             ))
             .expect("sibling stream 1 should receive 200 headers");
@@ -3195,6 +3210,7 @@ fn pooled_goaway_unprocessed_stream_releases_in_flight_charge_during_sibling_dra
                     attempt_observer: None,
                     retry_peers: None,
                     capture_retry_after_receipt: false,
+                    capture_cache_request_time: false,
                 },
             ))
             .expect("unprocessed GOAWAY stream should replay cleanly on conn 2");
@@ -3213,6 +3229,366 @@ fn pooled_goaway_unprocessed_stream_releases_in_flight_charge_during_sibling_dra
         rt.run_until_stalled();
         assert_eq!(engine.pool_stats().in_flight_requests, 0);
 
+        drop(engine);
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_timers(), 0);
+        assert_eq!(rt.pending_tasks(), 0);
+    }
+
+    FakeRuntime::enter(run::<FakeRuntime, SendMode>);
+    FakeLocalRuntime::enter(run::<FakeLocalRuntime, LocalMode>);
+}
+
+#[test]
+fn cache_request_time_excludes_rate_limit_dial_and_stale_retry_waits_across_send_and_local() {
+    struct ScriptedH1State {
+        responses: VecDeque<Option<&'static [u8]>>,
+        pending_reply: Option<&'static [u8]>,
+        current: Bytes,
+        eof: bool,
+        write_buf: Vec<u8>,
+        read_waker: Option<Waker>,
+    }
+
+    #[derive(Clone)]
+    struct ScriptedH1Stream(Arc<Mutex<ScriptedH1State>>);
+
+    impl ScriptedH1Stream {
+        fn new(responses: Vec<Option<&'static [u8]>>) -> Self {
+            Self(Arc::new(Mutex::new(ScriptedH1State {
+                responses: responses.into(),
+                pending_reply: None,
+                current: Bytes::new(),
+                eof: false,
+                write_buf: Vec::new(),
+                read_waker: None,
+            })))
+        }
+
+        /// Release the staged wire response after a simulated server RTT so
+        /// pre-send `CacheRequestTime` differs from post-receipt `R::now()`.
+        fn release_reply(&self) {
+            let waker = {
+                let mut state = self.0.lock().unwrap();
+                let resp = state
+                    .pending_reply
+                    .take()
+                    .expect("request headers should have been written before release_reply");
+                state.current = Bytes::from_static(resp);
+                state.read_waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+    }
+
+    impl Read for ScriptedH1Stream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            mut buf: ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut state = self.0.lock().unwrap();
+            if !state.current.is_empty() {
+                let n = state.current.len().min(buf.remaining());
+                let chunk = state.current.split_to(n);
+                buf.put_slice(&chunk);
+                return Poll::Ready(Ok(()));
+            }
+            if state.eof {
+                return Poll::Ready(Ok(()));
+            }
+            state.read_waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    impl Write for ScriptedH1Stream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let waker = {
+                let mut state = self.0.lock().unwrap();
+                state.write_buf.extend_from_slice(buf);
+                if let Some(pos) = state.write_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    state.write_buf.drain(..pos + 4);
+                    match state.responses.pop_front() {
+                        Some(Some(resp)) => {
+                            state.pending_reply = Some(resp);
+                            None
+                        }
+                        Some(None) | None => {
+                            state.eof = true;
+                            state.read_waker.take()
+                        }
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl SocketConfig for ScriptedH1Stream {
+        fn set_keepalive(
+            &self,
+            _time: Duration,
+            _interval: Option<Duration>,
+            _retries: Option<u32>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct DelayedDialConnector<R: RuntimeCompletion> {
+        dial_delay: Duration,
+        streams: Arc<Mutex<VecDeque<ScriptedH1Stream>>>,
+        dials: Arc<AtomicUsize>,
+        _runtime: PhantomData<fn() -> R>,
+    }
+
+    impl<R: RuntimeCompletion> Clone for DelayedDialConnector<R> {
+        fn clone(&self) -> Self {
+            Self {
+                dial_delay: self.dial_delay,
+                streams: Arc::clone(&self.streams),
+                dials: Arc::clone(&self.dials),
+                _runtime: PhantomData,
+            }
+        }
+    }
+
+    impl<R: RuntimeCompletion> DelayedDialConnector<R> {
+        fn connect_impl(
+            &self,
+            lifetime: TransportLifetime,
+        ) -> impl Future<Output = io::Result<TcpTransport<ScriptedH1Stream>>> + use<R> {
+            let delay = self.dial_delay;
+            let streams = Arc::clone(&self.streams);
+            let dials = Arc::clone(&self.dials);
+            async move {
+                if !delay.is_zero() {
+                    R::sleep(delay).await;
+                }
+                dials.fetch_add(1, Ordering::Relaxed);
+                let stream = streams
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .expect("scripted H1 stream");
+                TcpTransport::connected(Ok(stream), lifetime)
+            }
+        }
+    }
+
+    impl<R: RuntimePoll> ConnectorSend for DelayedDialConnector<R> {
+        type Stream = TcpTransport<ScriptedH1Stream>;
+
+        fn connect(
+            &self,
+            _addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> impl Future<Output = io::Result<Self::Stream>> + Send {
+            self.connect_impl(lifetime)
+        }
+    }
+
+    impl<R: RuntimeLocal> ConnectorLocal for DelayedDialConnector<R> {
+        type Stream = TcpTransport<ScriptedH1Stream>;
+
+        fn connect(
+            &self,
+            _addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> impl Future<Output = io::Result<Self::Stream>> {
+            self.connect_impl(lifetime)
+        }
+    }
+
+    fn run<R, M>(rt: &FakeHandle)
+    where
+        R: RuntimeCompletion,
+        DelayedDialConnector<R>: Clone,
+        M: ExecuteDriverMode<R, DelayedDialConnector<R>, NoopObserver>
+            + EngineMode<R, DelayedDialConnector<R>, NoopObserver>,
+    {
+        const OK_200_KA: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nCache-Control: max-age=60\r\nETag: \"v1\"\r\nConnection: keep-alive\r\n\r\nbody";
+        const NOT_MODIFIED_304_KA: &[u8] =
+            b"HTTP/1.1 304 Not Modified\r\nCache-Control: max-age=60\r\nETag: \"v1\"\r\nConnection: keep-alive\r\n\r\n";
+
+        let uri = Uri::from_static("http://cache-delay.test/item");
+        let forced: SocketAddr = "192.0.2.91:80".parse().unwrap();
+        let cache = HttpCache::new();
+        // Rate limiter with 1 token per 8s: burn the initial token so each
+        // cached request must wait 8s in rate-limit admission before dispatch.
+        let limiter = RateLimiter::new(1, Duration::from_secs(8));
+        rt.block_on(limiter.acquire::<R>());
+
+        // Conn 1: serves 200 keep-alive after a simulated 2s wire RTT, then
+        // returns EOF on pooled reuse to force a stale-connection retry + 12s
+        // fresh dial on Conn 2.
+        let stream1 = ScriptedH1Stream::new(vec![Some(OK_200_KA), None]);
+        // Conn 2: serves 304 keep-alive after the stale-retry dial + 2s RTT,
+        // then serves a second 304 on pooled reuse (`dispatch_pooled_connection`).
+        let stream2 =
+            ScriptedH1Stream::new(vec![Some(NOT_MODIFIED_304_KA), Some(NOT_MODIFIED_304_KA)]);
+        let streams = Arc::new(Mutex::new(VecDeque::from([
+            stream1.clone(),
+            stream2.clone(),
+        ])));
+        let dials = Arc::new(AtomicUsize::new(0));
+        let connector = DelayedDialConnector::<R> {
+            dial_delay: Duration::from_secs(12),
+            streams,
+            dials: Arc::clone(&dials),
+            _runtime: PhantomData,
+        };
+        let engine = HttpEngineBuilder::<R, _, _, M>::new(connector)
+            .cache(cache.clone())
+            .rate_limiter(limiter)
+            .pool_idle_timeout(Duration::from_secs(300))
+            .build()
+            .unwrap();
+
+        let make_input = || ExecuteInput::<M> {
+            method: Method::GET,
+            original_uri: uri.clone(),
+            headers: HeaderMap::new(),
+            body: None,
+            version: None,
+            timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+            read_timeout: None,
+            no_decompression: false,
+            bypass_cache: false,
+            force_addr: Some(forced),
+            protocol_hint: ProtocolHint::Http1,
+            automatic_content_digest: false,
+            original_fragment: None,
+            finalized_request: None,
+            retry_peers: None,
+        };
+
+        // 1. 200 OK after 8s rate-limit wait + 12s slow dial + 2s wire RTT.
+        let t_start = R::now();
+        let pending1 = {
+            let mut fut1 = pin!(engine.execute(make_input(), None, None, None));
+            assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
+            rt.advance_and_drive(Duration::from_secs(8)); // rate limiter admits
+            assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
+            rt.advance_and_drive(Duration::from_secs(12)); // dial completes & wire send runs
+            assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
+            // Advance 2s while waiting for server response so pre-send capture
+            // is strictly distinguishable from post-receipt `R::now()`.
+            rt.advance_and_drive(Duration::from_secs(2));
+            stream1.release_reply();
+            let Poll::Ready(Ok(pending1)) = rt.poll_until_stalled(fut1.as_mut()) else {
+                panic!("expected 200 OK after rate-limit + dial + wire RTT");
+            };
+            pending1
+        };
+        let t_wire1 = t_start + Duration::from_secs(20);
+        assert_eq!(R::now(), t_wire1 + Duration::from_secs(2));
+        assert!(
+            pending1
+                .response
+                .extensions()
+                .get::<CacheRequestTime>()
+                .is_none(),
+            "CacheRequestTime must never leak onto PendingResponse"
+        );
+        let processing1 = pending1.processing.expect("cache enabled");
+        assert_eq!(
+            processing1.request_time, t_wire1,
+            "200 request_time must anchor at winning wire send (excluding 8s rate-limit + 12s dial and before 2s wire RTT)"
+        );
+        let (final_resp, _) = rt
+            .block_on(
+                engine
+                    .core
+                    .finalize_response::<R, M>(pending1.response, *processing1, None),
+            )
+            .unwrap();
+        assert_eq!(rt.block_on(final_resp.bytes()).unwrap().as_ref(), b"body");
+        // Drive H1 keep-alive return to pool.
+        rt.run_until_stalled();
+
+        // 2. Expire cache entry (+65s), then revalidate via 304 after 8s
+        //    rate-limit wait + stale pooled EOF on conn 1 + 12s retry dial on
+        //    conn 2 + 2s wire RTT -> revalidated Age must be 2, NOT 0 or 22!
+        rt.advance_and_drive(Duration::from_secs(65));
+        // Burn the token that refilled during the 65s sleep so request 2 also waits 8s.
+        rt.block_on(engine.core.rate_limiter.as_ref().unwrap().acquire::<R>());
+
+        let pending2 = {
+            let mut fut2 = pin!(engine.execute(make_input(), None, None, None));
+            assert!(rt.poll_until_stalled(fut2.as_mut()).is_pending());
+            rt.advance_and_drive(Duration::from_secs(8)); // rate limiter admits, tries pooled conn 1 -> EOF -> starts conn 2 dial
+            assert!(rt.poll_until_stalled(fut2.as_mut()).is_pending());
+            rt.advance_and_drive(Duration::from_secs(12)); // conn 2 dial completes & winning 304 send runs
+            assert!(rt.poll_until_stalled(fut2.as_mut()).is_pending());
+            rt.advance_and_drive(Duration::from_secs(2)); // 2s wire RTT
+            stream2.release_reply();
+            let Poll::Ready(Ok(pending2)) = rt.poll_until_stalled(fut2.as_mut()) else {
+                panic!(
+                    "expected 304 revalidation after rate-limit + stale retry + dial + wire RTT"
+                );
+            };
+            pending2
+        };
+        assert_eq!(pending2.source, ResponseSource::CacheRevalidated);
+        assert_eq!(
+            pending2.headers()[http::header::AGE],
+            "2",
+            "304 revalidated Age must reflect 2s wire RTT while excluding 8s rate-limit, stale pooled attempt, and 12s retry dial"
+        );
+        assert_eq!(dials.load(Ordering::Relaxed), 2);
+        assert_eq!(engine.pool_stats().stale_reuse_retries, 1);
+        // Drive Conn 2 keep-alive return back into the pool.
+        drop(pending2);
+        rt.run_until_stalled();
+
+        // 3. Expire cache entry again (+65s), then revalidate via pooled hit on
+        //    Conn 2 (`dispatch_pooled_connection`) after 8s rate-limit wait +
+        //    2s wire RTT -> Age must reflect only the 2s wire RTT with zero new dials.
+        rt.advance_and_drive(Duration::from_secs(65));
+        rt.block_on(engine.core.rate_limiter.as_ref().unwrap().acquire::<R>());
+
+        let pending3 = {
+            let mut fut3 = pin!(engine.execute(make_input(), None, None, None));
+            assert!(rt.poll_until_stalled(fut3.as_mut()).is_pending());
+            rt.advance_and_drive(Duration::from_secs(8)); // rate limiter admits & dispatches on pooled conn 2
+            assert!(rt.poll_until_stalled(fut3.as_mut()).is_pending());
+            rt.advance_and_drive(Duration::from_secs(2)); // 2s wire RTT
+            stream2.release_reply();
+            let Poll::Ready(Ok(pending3)) = rt.poll_until_stalled(fut3.as_mut()) else {
+                panic!("expected 304 revalidation on pooled Conn 2");
+            };
+            pending3
+        };
+        assert_eq!(pending3.source, ResponseSource::CacheRevalidated);
+        assert_eq!(
+            pending3.headers()[http::header::AGE],
+            "2",
+            "pooled 304 revalidated Age must reflect 2s wire RTT while excluding 8s rate-limit wait"
+        );
+        assert_eq!(dials.load(Ordering::Relaxed), 2);
+
+        drop(pending3);
         drop(engine);
         rt.run_until_stalled();
         assert_eq!(rt.pending_timers(), 0);

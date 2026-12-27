@@ -37,6 +37,14 @@ impl<T> Scheduler<T> {
         self.lock_state().limits.idle = limit;
     }
 
+    pub(in crate::pool) fn set_idle_timeout(&self, timeout: Duration) {
+        self.lock_state().limits.idle_timeout = timeout;
+    }
+
+    pub(in crate::pool) fn set_max_lifetime(&self, lifetime: Option<Duration>) {
+        self.lock_state().limits.lifetime = lifetime;
+    }
+
     pub(crate) fn set_connection_limit(&self, limit: Option<NonZeroUsize>) {
         self.lock_state().limits.connections = limit.map_or(0, NonZeroUsize::get);
     }

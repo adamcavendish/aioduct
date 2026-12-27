@@ -48,24 +48,19 @@ impl WasiHttpHost {
         // Retain the ten-minute defaults previously applied by its P2 handler.
         let default_timeout = Duration::from_secs(600);
         let now = self.transport.clock_now();
-        let connect_timeout = self
-            .policy
-            .cap_with_deadline(config.connect_timeout.unwrap_or(default_timeout), now)?;
-        let first_byte_timeout = self
-            .policy
-            .cap_with_deadline(config.first_byte_timeout.unwrap_or(default_timeout), now)?;
-        let read_timeout = self
-            .policy
-            .cap_with_deadline(config.between_bytes_timeout.unwrap_or(default_timeout), now)?;
-
         let total_timeout = self.policy.deadline_remaining(now)?;
+        let cap = |guest: Option<Duration>| {
+            let requested = guest.unwrap_or(default_timeout);
+            total_timeout.map_or(requested, |remaining| requested.min(remaining))
+        };
         let options = HostForwardOptions {
             upstream: self.policy.origin_uri.clone(),
+            deadline: self.policy.deadline,
             timeout: total_timeout,
-            connect_timeout,
-            first_byte_timeout,
+            connect_timeout: cap(config.connect_timeout),
+            first_byte_timeout: cap(config.first_byte_timeout),
             write_timeout: total_timeout,
-            read_timeout,
+            read_timeout: cap(config.between_bytes_timeout),
         };
 
         let response = self
@@ -76,6 +71,10 @@ impl WasiHttpHost {
                 self.policy
                     .map_forward_error(error, &body_error_slot, self.transport.clock_now())
             })?;
+        // Recheck the host deadline after receiving response headers so a
+        // response arriving at or after `deadline` (including empty bodies or
+        // channel handoffs) never bypasses host deadline enforcement.
+        self.policy.deadline_remaining(self.transport.clock_now())?;
         self.policy
             .check_response_header_limit(response.response.headers())?;
 

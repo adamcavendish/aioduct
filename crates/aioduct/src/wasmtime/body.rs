@@ -722,6 +722,21 @@ where
                 if result.is_none() || matches!(result, Some(Err(_))) {
                     this.timer.set(None);
                 }
+                if matches!(
+                    result,
+                    Some(Err(ErrorCode::HttpResponseTimeout
+                        | ErrorCode::ConnectionReadTimeout
+                        | ErrorCode::ConnectionWriteTimeout
+                        | ErrorCode::ConnectionTimeout))
+                ) && R::now() >= *this.deadline
+                {
+                    notify_rejection_once(
+                        this.rejection_observer,
+                        this.rejected,
+                        RejectionReason::Deadline,
+                    );
+                    return Poll::Ready(Some(Err(ErrorCode::HttpResponseTimeout)));
+                }
                 Poll::Ready(result)
             }
             Poll::Pending => {

@@ -396,6 +396,7 @@ pub(in crate::client) struct PooledServiceBindingContext<'a> {
     pub(in crate::client) budget: &'a mut StaleReplayBudget,
     pub(in crate::client) retry_peers: Option<&'a mut RetryPeers>,
     pub(in crate::client) capture_retry_after_receipt: bool,
+    pub(in crate::client) capture_cache_request_time: bool,
 }
 
 /// Outcome of driving one checked-out service-binding connection (including any
@@ -426,6 +427,7 @@ pub(in crate::client) struct TcpServiceBindingDispatchContext<'a> {
     pub(in crate::client) budget: &'a mut StaleReplayBudget,
     pub(in crate::client) retry_peers: Option<&'a mut RetryPeers>,
     pub(in crate::client) capture_retry_after_receipt: bool,
+    pub(in crate::client) capture_cache_request_time: bool,
 }
 
 /// Failure payload returned when a single TLS-over-TCP candidate cannot be
@@ -466,6 +468,7 @@ pub(in crate::client) struct SingleTcpCandidateContext<'a> {
     pub(in crate::client) budget: &'a mut StaleReplayBudget,
     pub(in crate::client) retry_peers: Option<&'a mut RetryPeers>,
     pub(in crate::client) capture_retry_after_receipt: bool,
+    pub(in crate::client) capture_cache_request_time: bool,
 }
 
 /// Outcome of executing TCP-only RFC 9460 service-binding candidates.
@@ -759,6 +762,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             budget,
             mut retry_peers,
             capture_retry_after_receipt,
+            capture_cache_request_time,
         } = context;
 
         loop {
@@ -793,6 +797,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                         budget,
                         retry_peers: retry_peers.as_deref_mut(),
                         capture_retry_after_receipt,
+                        capture_cache_request_time,
                     },
                 )
                 .await?
@@ -880,6 +885,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             budget,
             mut retry_peers,
             capture_retry_after_receipt,
+            capture_cache_request_time,
         } = context;
 
         let origin_host = direct.destination.authority().host();
@@ -926,6 +932,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                                 budget,
                                 retry_peers,
                                 capture_retry_after_receipt,
+                                capture_cache_request_time,
                             },
                         )
                         .await?;
@@ -957,6 +964,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                                 budget,
                                 retry_peers: retry_peers.as_deref_mut(),
                                 capture_retry_after_receipt,
+                                capture_cache_request_time,
                             },
                         )
                         .await?
@@ -1030,6 +1038,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             budget,
             mut retry_peers,
             capture_retry_after_receipt,
+            capture_cache_request_time,
         } = context;
 
         let origin_host = direct.destination.authority().host();
@@ -1087,6 +1096,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                         budget,
                         retry_peers: retry_peers.as_deref_mut(),
                         capture_retry_after_receipt,
+                        capture_cache_request_time,
                     },
                 )
                 .await?
@@ -1137,6 +1147,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                         budget,
                         retry_peers: retry_peers.as_deref_mut(),
                         capture_retry_after_receipt,
+                        capture_cache_request_time,
                     },
                 )
                 .await?

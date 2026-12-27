@@ -199,7 +199,7 @@ async fn wasmtime_body_wrapper_preserves_host_deadline_mapping() {
     let observed = reasons.clone();
     let policy = ExactOriginPolicy::new("http://example.com")
         .expect("policy should build")
-        .deadline(Instant::now() + Duration::from_millis(10))
+        .deadline(Instant::now() + Duration::from_millis(150))
         .on_rejection(move |reason| {
             observed.lock().expect("observer lock").push(reason);
         });

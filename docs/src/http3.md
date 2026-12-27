@@ -641,8 +641,12 @@ Use `Http3Config` with `HttpEngineBuilder::http3_config(...)` to tune QUIC
 flow-control windows, idle timeout, keep-alive interval, initial RTT, and MTU
 settings for high-BDP or intra-datacenter links. When unset, aioduct keeps
 Quinn's default transport parameters with a 15-second keep-alive interval.
-Invalid bounds are validated lazily by `Http3Config::validate()` and
-`HttpEngineBuilder::build()`, returning `AioductError::InvalidConfig` or
+QUIC encodes `max_idle_timeout` in whole milliseconds (RFC 9000 §18.2), so
+`Some(Duration::ZERO)` returns `AioductError::ZeroLimit`, and values below
+1 millisecond or above `2^62 - 1` milliseconds return
+`AioductError::InvalidConfig` rather than silently truncating to an infinite
+idle timeout. Invalid bounds are validated lazily by `Http3Config::validate()`
+and `HttpEngineBuilder::build()`, returning `AioductError::InvalidConfig` or
 `AioductError::ZeroLimit`.
 
 ```rust,no_run

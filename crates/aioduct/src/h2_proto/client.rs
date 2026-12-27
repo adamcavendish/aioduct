@@ -198,10 +198,11 @@ pub(crate) enum ClientEvent {
     PrefaceConfirmed { observed_at: MonoTime },
     /// Extended CONNECT capability changed (`Disabled`, `Enabled`, or `Invalid`).
     ConnectProtocolChanged(PeerConnectProtocolState),
-    /// Remote peer sent a `GOAWAY` frame; no new streams may be opened.
+    /// Remote peer sent a `GOAWAY` frame at `observed_at`; no new streams may be opened.
     RemoteGoAway {
         last_stream_id: u32,
         error_code: u32,
+        observed_at: MonoTime,
     },
     /// Stream received final HTTP response headers.
     ResponseHeaders {
@@ -382,9 +383,14 @@ struct KeepAliveState {
 
 impl KeepAliveState {
     fn new(local: &LocalSettings, now: MonoTime) -> Self {
+        let timeout = if local.keep_alive_timeout.is_zero() {
+            LocalSettings::default().keep_alive_timeout
+        } else {
+            local.keep_alive_timeout
+        };
         Self {
-            interval: local.keep_alive_interval,
-            timeout: local.keep_alive_timeout,
+            interval: local.keep_alive_interval.filter(|d| !d.is_zero()),
+            timeout,
             while_idle: local.keep_alive_while_idle,
             last_activity: now,
             in_flight: None,
@@ -394,6 +400,17 @@ impl KeepAliveState {
 
     fn record_read(&mut self, now: MonoTime) {
         self.last_activity = now;
+    }
+
+    fn on_stream_opened(&mut self, was_idle: bool, now: MonoTime) {
+        // When keep-alive is paused while idle (`!while_idle`), re-anchor the
+        // idle-interval clock on the `0 -> 1` active-stream transition so a
+        // connection reused after a long idle period waits a full interval
+        // instead of firing an immediate 0 ms PING. Never postpone an already
+        // in-flight PING or active-stream interval (`!was_idle`).
+        if was_idle && !self.while_idle && self.in_flight.is_none() {
+            self.last_activity = now;
+        }
     }
 
     fn on_ping_ack(&mut self, payload: [u8; 8], now: MonoTime) -> bool {
@@ -1083,6 +1100,7 @@ impl ClientConnection {
         request: &Request<()>,
         end_stream: bool,
         exact_body_len: Option<u64>,
+        now: MonoTime,
     ) -> Result<u32, OpenStreamRejection> {
         if !self.is_accepting_streams() {
             return Err(OpenStreamRejection::AdmissionClosed);
@@ -1173,7 +1191,9 @@ impl ClientConnection {
             response_status: None,
             interim_responses: 0,
         };
+        let was_idle = self.streams.is_empty();
         self.streams.insert(stream_id, stream);
+        self.keep_alive.on_stream_opened(was_idle, now);
         Ok(stream_id)
     }
 
@@ -1919,6 +1939,7 @@ impl ClientConnection {
                 last_stream_id,
                 error_code,
                 Bytes::copy_from_slice(debug_data),
+                now,
             ),
             BorrowedFrame::WindowUpdate {
                 stream_id,
@@ -2880,7 +2901,13 @@ impl ClientConnection {
         self.record_control_response_watermark();
     }
 
-    fn handle_goaway(&mut self, last_stream_id: u32, error_code: u32, debug_data: Bytes) {
+    fn handle_goaway(
+        &mut self,
+        last_stream_id: u32,
+        error_code: u32,
+        debug_data: Bytes,
+        now: MonoTime,
+    ) {
         //= references/rfc/rfc9113.txt#section-6.8
         //# Endpoints MUST NOT increase the
         //# value they send in the last stream identifier, since the peers might
@@ -2912,6 +2939,7 @@ impl ClientConnection {
         self.events.push_back(ClientEvent::RemoteGoAway {
             last_stream_id,
             error_code,
+            observed_at: now,
         });
 
         //= references/rfc/rfc9113.txt#section-6.8

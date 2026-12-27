@@ -48,6 +48,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
             budget,
             mut retry_peers,
             capture_retry_after_receipt,
+            capture_cache_request_time,
         } = context;
         let fresh_connection_required = request
             .extensions()
@@ -170,6 +171,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                             budget,
                             retry_peers: retry_peers.as_deref_mut(),
                             capture_retry_after_receipt,
+                            capture_cache_request_time,
                         },
                     ))
                     .await?;
@@ -277,6 +279,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                         budget,
                         retry_peers: retry_peers.as_deref_mut(),
                         capture_retry_after_receipt,
+                        capture_cache_request_time,
                     },
                 )
                 .await?
@@ -362,6 +365,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R,
                 budget,
                 retry_peers,
                 capture_retry_after_receipt,
+                capture_cache_request_time,
             },
         )
         .await
