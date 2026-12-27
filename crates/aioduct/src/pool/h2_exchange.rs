@@ -1562,6 +1562,51 @@ pub(crate) mod fuzz_harness {
     }
 }
 
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) struct FuzzH2PermitProbe {
+    budget: Arc<ExchangeBudget>,
+}
+
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+impl FuzzH2PermitProbe {
+    pub(crate) fn live(&self) -> usize {
+        self.budget.state.lock().live
+    }
+
+    pub(crate) fn charged(&self) -> usize {
+        self.budget.state.lock().charged
+    }
+
+    pub(crate) fn accepting(&self) -> bool {
+        self.budget.state.lock().accepting
+    }
+}
+
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) fn fuzz_h2_permit(
+    control: Arc<H2Control>,
+    submitted: bool,
+) -> (ActiveStreamPermit, FuzzH2PermitProbe) {
+    let group = TaskGroup::default();
+    let (budget, mut permit) = ExchangeBudget::new(
+        http::Version::HTTP_2,
+        Instant::now,
+        group,
+        Some(H2BudgetHandle {
+            control,
+            keep_alive: None,
+        }),
+        NonZeroUsize::MIN,
+        None,
+        Duration::from_secs(60),
+        None,
+    );
+    if submitted && let ActiveStreamPermit::H2(lease) = &mut permit {
+        lease.submitted = true;
+    }
+    (permit, FuzzH2PermitProbe { budget })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;

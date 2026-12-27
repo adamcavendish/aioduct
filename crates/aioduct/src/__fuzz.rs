@@ -231,8 +231,9 @@ pub mod h2_proto_hpack {
 pub mod h2_transport_lifecycle {
     pub use crate::h2_transport::fuzz_harness::{
         FuzzBodySpec, FuzzControlOp, FuzzDriverOp, FuzzDriverScenario, FuzzErrorSpec,
-        FuzzInvariantSpec, FuzzMethod, run_control_lifecycle_sequence, run_dekker_and_lease_checks,
-        run_driver_lifecycle_sequence, run_error_and_debug_invariants,
+        FuzzInvariantSpec, FuzzMethod, FuzzTunnelOp, FuzzTunnelScenario,
+        run_control_lifecycle_sequence, run_dekker_and_lease_checks, run_driver_lifecycle_sequence,
+        run_error_and_debug_invariants, run_tunnel_io_sequence,
     };
 }
 

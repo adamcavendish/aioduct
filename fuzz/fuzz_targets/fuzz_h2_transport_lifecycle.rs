@@ -2,8 +2,9 @@
 
 use aioduct::__fuzz::h2_transport_lifecycle::{
     FuzzBodySpec, FuzzControlOp, FuzzDriverOp, FuzzDriverScenario, FuzzErrorSpec,
-    FuzzInvariantSpec, FuzzMethod, run_control_lifecycle_sequence, run_dekker_and_lease_checks,
-    run_driver_lifecycle_sequence, run_error_and_debug_invariants,
+    FuzzInvariantSpec, FuzzMethod, FuzzTunnelOp, FuzzTunnelScenario,
+    run_control_lifecycle_sequence, run_dekker_and_lease_checks, run_driver_lifecycle_sequence,
+    run_error_and_debug_invariants, run_tunnel_io_sequence,
 };
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
@@ -235,9 +236,86 @@ fn gen_driver_op(u: &mut Unstructured<'_>) -> FuzzDriverOp {
     }
 }
 
+fn gen_tunnel_op(u: &mut Unstructured<'_>) -> FuzzTunnelOp {
+    match u.int_in_range(0..=19).unwrap_or(0) {
+        0..=2 => FuzzTunnelOp::Read {
+            cap: match u.int_in_range(0..=4).unwrap_or(1) {
+                0 => 0,
+                1 => 1,
+                2 => u.int_in_range(2..=16).unwrap_or(5),
+                3 => u.int_in_range(17..=128).unwrap_or(64),
+                _ => u.int_in_range(129..=512).unwrap_or(256),
+            },
+        },
+        3..=5 => FuzzTunnelOp::Write {
+            data: if u.int_in_range(0..=5).unwrap_or(1) == 0 {
+                Vec::new()
+            } else {
+                gen_bytes(u, MAX_BYTES_SLICE)
+            },
+        },
+        6 => FuzzTunnelOp::Flush,
+        7 => FuzzTunnelOp::Shutdown,
+        8..=10 => FuzzTunnelOp::PeerSendData {
+            payload: gen_bytes(u, MAX_BYTES_SLICE),
+            fill_len: u.arbitrary::<bool>().unwrap_or(false).then(|| {
+                match u.int_in_range(0..=3).unwrap_or(0) {
+                    0 => 0,
+                    1 => 16,
+                    2 => 512,
+                    _ => u.int_in_range(1..=4_096).unwrap_or(256),
+                }
+            }),
+            end_stream: u.arbitrary().unwrap_or(false),
+        },
+        11 => FuzzTunnelOp::PeerSendWindowUpdate {
+            stream_zero: u.arbitrary().unwrap_or(false),
+            increment: match u.int_in_range(0..=3).unwrap_or(1) {
+                0 => 0,
+                1 => 16,
+                2 => 0x7fff_ffff,
+                _ => u.int_in_range(1..=65_535).unwrap_or(1_024),
+            },
+        },
+        12 => FuzzTunnelOp::PeerSendRstStream {
+            reason: u.arbitrary().unwrap_or(0),
+        },
+        13 => FuzzTunnelOp::PeerSendGoAway {
+            last_stream_id: u.int_in_range(0..=4).unwrap_or(0),
+            reason: u.arbitrary().unwrap_or(0),
+        },
+        14 => match u.int_in_range(0..=3).unwrap_or(0) {
+            0 => FuzzTunnelOp::PeerCloseEof,
+            1 => FuzzTunnelOp::PeerReadError {
+                kind: u.arbitrary().unwrap_or(0),
+            },
+            2 => FuzzTunnelOp::PeerWriteError {
+                kind: u
+                    .arbitrary::<bool>()
+                    .unwrap_or(false)
+                    .then(|| u.arbitrary().unwrap_or(0)),
+            },
+            _ => FuzzTunnelOp::PeerFlushError {
+                kind: u
+                    .arbitrary::<bool>()
+                    .unwrap_or(false)
+                    .then(|| u.arbitrary().unwrap_or(0)),
+            },
+        },
+        15 => match u.int_in_range(0..=1).unwrap_or(0) {
+            0 => FuzzTunnelOp::PeerPauseWrites(u.arbitrary().unwrap_or(false)),
+            _ => FuzzTunnelOp::PeerPauseFlush(u.arbitrary().unwrap_or(false)),
+        },
+        16..=18 => FuzzTunnelOp::StepDriver {
+            max_polls: u.int_in_range(1..=6).unwrap_or(2),
+        },
+        _ => FuzzTunnelOp::DropTunnel,
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     let mut u = Unstructured::new(data);
-    let track = u.int_in_range(0..=3).unwrap_or(2);
+    let track = u.int_in_range(0..=4).unwrap_or(2);
     match track {
         0 => {
             let spec = FuzzErrorSpec {
@@ -326,7 +404,7 @@ fuzz_target!(|data: &[u8]| {
                 ops,
             });
         }
-        _ => {
+        3 => {
             let spec = FuzzInvariantSpec {
                 local_mode: u.arbitrary().unwrap_or(false),
                 dekker_point: u.arbitrary().unwrap_or(0),
@@ -337,6 +415,71 @@ fuzz_target!(|data: &[u8]| {
                 payload: gen_bytes(&mut u, 64),
             };
             run_dekker_and_lease_checks(spec);
+        }
+        _ => {
+            let local_mode = u.arbitrary().unwrap_or(false);
+            let extended_connect = u.arbitrary().unwrap_or(false);
+            let attach_permit = u.arbitrary().unwrap_or(true);
+            let permit_submitted = u.arbitrary().unwrap_or(true);
+            let read_chunk_cap = match u.int_in_range(0..=3).unwrap_or(0) {
+                0 => 0,
+                1 => 1,
+                2 => 7,
+                _ => u.int_in_range(1..=64).unwrap_or(16),
+            };
+            let write_chunk_cap = match u.int_in_range(0..=3).unwrap_or(0) {
+                0 => 0,
+                1 => 1,
+                2 => 9,
+                _ => u.int_in_range(1..=64).unwrap_or(16),
+            };
+            let max_send_buf_size = match u.int_in_range(0..=3).unwrap_or(0) {
+                0 => 0,
+                1 => 8,
+                2 => 64,
+                _ => u.int_in_range(1..=32_768).unwrap_or(16_384),
+            };
+            let initial_stream_window_size = match u.int_in_range(0..=3).unwrap_or(0) {
+                0 => 0,
+                1 => 1_024,
+                2 => 8_192,
+                _ => u.int_in_range(1_024..=131_072).unwrap_or(16_384),
+            };
+            let initial_connection_window_size = match u.int_in_range(0..=2).unwrap_or(0) {
+                0 => 0,
+                1 => 65_535,
+                _ => u.int_in_range(65_535..=262_144).unwrap_or(65_535),
+            };
+            let peer_initial_window_size = u.arbitrary::<bool>().unwrap_or(false).then(|| {
+                match u.int_in_range(0..=4).unwrap_or(1) {
+                    0 => 0,
+                    1 => 1,
+                    2 => 16,
+                    3 => 256,
+                    _ => u.int_in_range(0..=65_535).unwrap_or(4_096),
+                }
+            });
+            let count = u.int_in_range(0..=48).unwrap_or(12);
+            let mut ops = Vec::with_capacity(count);
+            for _ in 0..count {
+                if u.is_empty() {
+                    break;
+                }
+                ops.push(gen_tunnel_op(&mut u));
+            }
+            run_tunnel_io_sequence(FuzzTunnelScenario {
+                local_mode,
+                extended_connect,
+                attach_permit,
+                permit_submitted,
+                read_chunk_cap,
+                write_chunk_cap,
+                max_send_buf_size,
+                initial_stream_window_size,
+                initial_connection_window_size,
+                peer_initial_window_size,
+                ops,
+            });
         }
     }
 });

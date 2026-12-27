@@ -5523,3 +5523,96 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
         rt.run_until_stalled();
     });
 }
+
+#[cfg(feature = "__fuzz")]
+#[test]
+fn tunnel_io_fuzz_harness_covers_split_reads_backpressure_permit_and_zero_eof() {
+    use super::fuzz_harness::{FuzzTunnelOp, FuzzTunnelScenario, run_tunnel_io_sequence};
+
+    // Clean CONNECT tunnel with 0-cap read, split read_buf drain, empty write,
+    // send-buffer backpressure, flush, shutdown, and submitted H2 permit.
+    run_tunnel_io_sequence(FuzzTunnelScenario {
+        local_mode: false,
+        extended_connect: false,
+        attach_permit: true,
+        permit_submitted: true,
+        read_chunk_cap: 7,
+        write_chunk_cap: 5,
+        max_send_buf_size: 4,
+        initial_stream_window_size: 1_024,
+        initial_connection_window_size: 65_535,
+        peer_initial_window_size: Some(64),
+        ops: vec![
+            FuzzTunnelOp::PeerSendData {
+                payload: b"hello-tunnel!".to_vec(),
+                fill_len: None,
+                end_stream: false,
+            },
+            FuzzTunnelOp::StepDriver { max_polls: 4 },
+            FuzzTunnelOp::Read { cap: 0 },
+            FuzzTunnelOp::Read { cap: 4 },
+            FuzzTunnelOp::Read { cap: 4 },
+            FuzzTunnelOp::Read { cap: 16 },
+            FuzzTunnelOp::PeerSendData {
+                payload: Vec::new(),
+                fill_len: Some(0),
+                end_stream: true,
+            },
+            FuzzTunnelOp::StepDriver { max_polls: 4 },
+            FuzzTunnelOp::Read { cap: 16 },
+            FuzzTunnelOp::Read { cap: 16 },
+            FuzzTunnelOp::Write { data: Vec::new() },
+            FuzzTunnelOp::Write {
+                data: b"abcdef".to_vec(),
+            },
+            FuzzTunnelOp::Write {
+                data: b"xy".to_vec(),
+            },
+            FuzzTunnelOp::Flush,
+            FuzzTunnelOp::StepDriver { max_polls: 6 },
+            FuzzTunnelOp::Write {
+                data: b"ef".to_vec(),
+            },
+            FuzzTunnelOp::Flush,
+            FuzzTunnelOp::StepDriver { max_polls: 6 },
+            FuzzTunnelOp::Shutdown,
+            FuzzTunnelOp::StepDriver { max_polls: 6 },
+            FuzzTunnelOp::Shutdown,
+        ],
+    });
+
+    // Extended CONNECT tunnel dropped with unread buffered bytes and unsubmitted
+    // vs submitted permit paths under LocalMode.
+    run_tunnel_io_sequence(FuzzTunnelScenario {
+        local_mode: true,
+        extended_connect: true,
+        attach_permit: true,
+        permit_submitted: true,
+        read_chunk_cap: 0,
+        write_chunk_cap: 0,
+        max_send_buf_size: 16,
+        initial_stream_window_size: 1_024,
+        initial_connection_window_size: 65_535,
+        peer_initial_window_size: Some(0),
+        ops: vec![
+            FuzzTunnelOp::PeerSendData {
+                payload: b"unread-tail".to_vec(),
+                fill_len: None,
+                end_stream: false,
+            },
+            FuzzTunnelOp::StepDriver { max_polls: 4 },
+            FuzzTunnelOp::Read { cap: 3 },
+            FuzzTunnelOp::Write {
+                data: b"blocked".to_vec(),
+            },
+            FuzzTunnelOp::PeerWriteError { kind: Some(0) },
+            FuzzTunnelOp::StepDriver { max_polls: 4 },
+            FuzzTunnelOp::Write {
+                data: b"after-err".to_vec(),
+            },
+            FuzzTunnelOp::Flush,
+            FuzzTunnelOp::Shutdown,
+            FuzzTunnelOp::DropTunnel,
+        ],
+    });
+}

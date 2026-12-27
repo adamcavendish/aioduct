@@ -10,6 +10,8 @@ mod h2_exchange;
 mod tcp_wait;
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
 pub(crate) use h2_exchange::H3Lease;
+#[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+pub(crate) use h2_exchange::fuzz_h2_permit;
 #[cfg(feature = "__fuzz")]
 pub(crate) use h2_exchange::fuzz_harness as h2_exchange_fuzz_harness;
 use h2_exchange::{ExchangeBudget, H2BudgetHandle};
