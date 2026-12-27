@@ -24,7 +24,7 @@ use crate::dns::config::{
 use crate::dns::servers::{ServerTracker, add_duration_clamped};
 use crate::dns::wire::{
     DEFAULT_EDNS_UDP_PAYLOAD_SIZE, DnsClass, Message, Name, OptRecord, QueryOptions, Rcode,
-    RecordType, WireMode, build_query, decode_message, encode_message,
+    RecordType, WireMode, build_query, decode_message_resilient, encode_message,
     validate_response_matches_query,
 };
 use crate::dns::{DnsError, DnsResponseMismatchKind};
@@ -544,7 +544,7 @@ impl ExchangeMachine {
             return None;
         }
 
-        let mut response = match decode_message(packet, self.config.wire_mode) {
+        let mut response = match decode_message_resilient(packet, self.config.wire_mode) {
             Ok(msg) => msg,
             Err(wire_err) => {
                 if attempt.transport.is_datagram() {
@@ -960,7 +960,7 @@ mod tests {
 
     use super::*;
     use crate::dns::servers::DEFAULT_EDNS0_DISABLE_DURATION;
-    use crate::dns::wire::{Opcode, Rdata, Record, SoaRecord};
+    use crate::dns::wire::{Opcode, Rdata, Record, SoaRecord, decode_message};
 
     fn ns_udp(addr: &str) -> NameServer {
         NameServer::udp(addr.parse().unwrap()).unwrap()

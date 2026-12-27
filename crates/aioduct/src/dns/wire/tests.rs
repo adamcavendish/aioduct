@@ -3085,4 +3085,48 @@ fn svcb_https_compression_class_alias_compatibility_and_encode_validation() {
         addl_dec.additionals[0].rdata.as_svcb().unwrap().alpn(),
         Some([b"h3".to_vec()].as_slice())
     );
+
+    // 7. Resilient decoding turns malformed IN SVCB/HTTPS RDATA into
+    //    `Rdata::MalformedSvcb`, while `encode_message` refuses to re-encode it.
+    for rtype in [RecordType::Svcb, RecordType::Https] {
+        let mut raw_msg = Message {
+            header: Header {
+                id: 0x9463,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: false,
+                tc: false,
+                rd: true,
+                ra: true,
+                z: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qdcount: 1,
+                ancount: 1,
+                nscount: 0,
+                arcount: 0,
+            },
+            questions: vec![Question::new(qname.clone(), rtype, DnsClass::In)],
+            answers: vec![Record::new(
+                qname.clone(),
+                DnsClass::In,
+                60,
+                Rdata::Unknown {
+                    rtype,
+                    data: vec![0x00, 0x01], // truncated SVCB header (missing TargetName)
+                },
+            )],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+            edns: None,
+        };
+        let wire = encode_message(&raw_msg, WireMode::Unicast).unwrap();
+        assert!(decode_message(&wire, WireMode::Unicast).is_err());
+        let resilient = decode_message_resilient(&wire, WireMode::Unicast).unwrap();
+        assert_eq!(resilient.answers[0].rdata, Rdata::MalformedSvcb { rtype });
+        assert_eq!(resilient.answers[0].rtype(), rtype);
+        raw_msg.answers[0].rdata = Rdata::MalformedSvcb { rtype };
+        assert!(encode_message(&raw_msg, WireMode::Unicast).is_err());
+    }
 }

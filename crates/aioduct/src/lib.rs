@@ -326,8 +326,9 @@ pub use runtime::{
     BlockingRuntime, ConnectorLocal, ConnectorSend, EndpointAnswer, EndpointAnswers,
     EndpointFamilies, EndpointOutcome, EndpointPlan, EndpointPlanStream, EndpointQuery,
     EndpointScope, EndpointSelection, EndpointView, FallbackResolver, Resolve, ResolvePlan,
-    ResolvePlanFuture, ResolveRequest, RuntimeCompletion, RuntimeLocal, RuntimePoll, SocketConfig,
-    StaticResolver, TransportLifetime,
+    ResolvePlanFuture, ResolveRequest, RuntimeCompletion, RuntimeLocal, RuntimePoll,
+    ServiceBindingAnswer, ServiceBindingPlan, ServiceBindingPlanFuture, ServiceBindingQuery,
+    ServiceBindingScheme, ServiceEndpoint, SocketConfig, StaticResolver, TransportLifetime,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use sse::{SseNext, SseStream};

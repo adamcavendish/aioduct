@@ -5,9 +5,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use aioduct::__fuzz::dns_machine::{
     FuzzAddressFamily, FuzzDomainRouteSpec, FuzzEndpointSelection, FuzzExchangeAnswer,
     FuzzExchangeStep, FuzzExchangeStepKind, FuzzLookupOrder, FuzzLookupReply, FuzzPreCacheSpec,
-    FuzzRcode, FuzzServerHealth, FuzzServerProtocol, FuzzServerSpec, StructuredExchangeInput,
-    StructuredLookupInput, check_raw_exchange_and_lookup, check_structured_exchange,
-    check_structured_lookup,
+    FuzzRcode, FuzzServerHealth, FuzzServerProtocol, FuzzServerSpec, FuzzServiceBindingScenario,
+    StructuredExchangeInput, StructuredLookupInput, StructuredServiceBindingInput,
+    check_raw_exchange_and_lookup, check_structured_exchange, check_structured_lookup,
+    check_structured_service_binding,
 };
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
@@ -32,6 +33,7 @@ fuzz_target!(|data: &[u8]| {
 
     fuzz_structured_exchange(data);
     fuzz_structured_lookup(data);
+    fuzz_structured_service_binding(data);
 });
 
 fn split_scenario_prefix(data: &[u8]) -> Option<(&str, &[u8])> {
@@ -551,6 +553,40 @@ fn run_named_scenario(tag: &str, tail: &[u8]) {
             ];
             assert_eq!(check_structured_lookup(lu), Ok(()));
         }
+        "svcb-alias" => {
+            for (use_https, port, hops, add, loop_back, scenario) in [
+                (true, 443, 0, false, false, FuzzServiceBindingScenario::AliasChain),
+                (true, 8443, 1, true, false, FuzzServiceBindingScenario::AliasChain),
+                (false, 53, 8, false, false, FuzzServiceBindingScenario::AliasChain),
+                (true, 443, 9, false, false, FuzzServiceBindingScenario::AliasChain),
+                (true, 443, 2, false, true, FuzzServiceBindingScenario::AliasChain),
+                (true, 443, 3, false, false, FuzzServiceBindingScenario::MixedCnameAndAlias),
+                (true, 443, 0, false, false, FuzzServiceBindingScenario::MixedAliasAndService),
+                (true, 443, 0, false, false, FuzzServiceBindingScenario::AliasDotUnavailable),
+                (true, 443, 0, true, false, FuzzServiceBindingScenario::NegativeCache),
+                (true, 443, 0, false, false, FuzzServiceBindingScenario::NegativeCache),
+                (true, 443, 0, true, false, FuzzServiceBindingScenario::MalformedAdditionalFallback),
+                (true, 443, 0, true, false, FuzzServiceBindingScenario::SplitDnsRoute),
+                (true, 443, 0, false, false, FuzzServiceBindingScenario::MalformedAnswerRejection),
+            ] {
+                assert_eq!(
+                    check_structured_service_binding(StructuredServiceBindingInput {
+                        seed,
+                        use_https,
+                        port,
+                        alias_hops: hops,
+                        include_additionals: add,
+                        loop_back,
+                        trust_ad: add,
+                        no_aaaa: false,
+                        cache_max_entries: 16,
+                        stale_grace_secs: 30,
+                        scenario,
+                    }),
+                    Ok(())
+                );
+            }
+        }
         _ => {}
     }
 }
@@ -628,6 +664,60 @@ fn fuzz_structured_lookup(data: &[u8]) {
     assert!(
         res.is_ok(),
         "structured LookupMachine invariant failed: {res:?}"
+    );
+}
+
+fn fuzz_structured_service_binding(data: &[u8]) {
+    let mut u = Unstructured::new(data);
+    let Ok(seed) = u.arbitrary::<u64>() else {
+        return;
+    };
+    let Ok(use_https) = u.arbitrary::<bool>() else {
+        return;
+    };
+    let Ok(port) = u.arbitrary::<u16>() else {
+        return;
+    };
+    let Ok(hops) = u.int_in_range(0u8..=12) else {
+        return;
+    };
+    let Ok(include_additionals) = u.arbitrary::<bool>() else {
+        return;
+    };
+    let Ok(loop_back) = u.arbitrary::<bool>() else {
+        return;
+    };
+    let Ok(trust_ad) = u.arbitrary::<bool>() else {
+        return;
+    };
+    let Ok(no_aaaa) = u.arbitrary::<bool>() else {
+        return;
+    };
+    let Ok(cache_max_entries) = u.int_in_range(1usize..=32) else {
+        return;
+    };
+    let Ok(stale_grace_secs) = u.int_in_range(0u64..=60) else {
+        return;
+    };
+    let Ok(raw_scenario) = u.int_in_range(0u8..=7) else {
+        return;
+    };
+    let res = check_structured_service_binding(StructuredServiceBindingInput {
+        seed,
+        use_https,
+        port,
+        alias_hops: hops,
+        include_additionals,
+        loop_back,
+        trust_ad,
+        no_aaaa,
+        cache_max_entries,
+        stale_grace_secs,
+        scenario: FuzzServiceBindingScenario::from_u8(raw_scenario),
+    });
+    assert!(
+        res.is_ok(),
+        "structured ServiceBinding LookupMachine invariant failed: {res:?}"
     );
 }
 

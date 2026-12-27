@@ -75,7 +75,7 @@ pub(super) struct StepContext<'a, R: DnsRng + ?Sized> {
 }
 
 impl<R: DnsRng + ?Sized> StepContext<'_, R> {
-    fn alloc_exchange_id(&mut self) -> ExchangeId {
+    pub(super) fn alloc_exchange_id(&mut self) -> ExchangeId {
         let id = ExchangeId(*self.next_exchange_id);
         *self.next_exchange_id = self.next_exchange_id.saturating_add(1);
         id
@@ -365,7 +365,7 @@ impl FamilyTask {
         let meta = CacheEntryMeta {
             responder: response.server.addr,
             trust_negative_responses: response.server.trust_negative_responses,
-            authenticated_data: response.message.header.ad,
+            authenticated_data: ctx.dns_config.options.trust_ad && response.message.header.ad,
         };
         let rcode = response.message.rcode();
         let mut probe_owner = self.current_owner.clone();
@@ -452,17 +452,9 @@ impl FamilyTask {
                 now,
             );
             // RFC 1034 §3.6.2: an owner with a CNAME cannot coexist with
-            // stale cached A/AAAA RRsets under the same scope.
-            ctx.cache.invalidate(&CacheKey::new(
-                hop.owner.clone(),
-                RecordType::A,
-                response_scope.clone(),
-            ));
-            ctx.cache.invalidate(&CacheKey::new(
-                hop.owner,
-                RecordType::Aaaa,
-                response_scope.clone(),
-            ));
+            // stale cached A/AAAA/SVCB/HTTPS RRsets under the same scope.
+            ctx.cache
+                .invalidate_non_cname_for_owner(&hop.owner, &response_scope);
             self.commit_cname_advance(hop.next_owner, link_valid_until);
         }
 
@@ -495,9 +487,10 @@ impl FamilyTask {
         let soa = select_negative_soa(&response.message.authorities, &self.current_owner);
         match rcode {
             Rcode::NoError => {
-                if advanced_in_packet && soa.is_none() {
-                    // Split CNAME reply without an authoritative enclosing SOA
-                    // for the terminal target: chase the target explicitly.
+                if advanced_in_packet && (soa.is_none() || !meta.trust_negative_responses) {
+                    // Split CNAME reply without a trusted enclosing SOA for the
+                    // terminal target: chase the target explicitly so normal
+                    // untrusted-negative failover runs on the target.
                     return ResponseStep::Continue;
                 }
                 //= references/rfc/rfc2308.txt#section-2.2
@@ -514,6 +507,13 @@ impl FamilyTask {
                 ))
             }
             Rcode::NxDomain => {
+                // RFC 2308 §2.1 + RFC 2181 §5.4.1: an authoritative trusted
+                // NXDOMAIN proves `current_owner` does not exist; evict any
+                // lower-rank Additional entries for `(current_owner, scope)`.
+                if meta.trust_negative_responses {
+                    ctx.cache
+                        .invalidate_additional_for_owner(&self.current_owner, &response_scope);
+                }
                 //= references/rfc/rfc2308.txt#section-2.1
                 //# Where no CNAME records appear, the NXDOMAIN response refers to the
                 //# name in the label of the RR in the question section.
@@ -566,6 +566,9 @@ impl FamilyTask {
         //# chains or loops; CNAME chains should be followed and CNAME loops
         //# signalled as an error.
         let next_owner = target.to_lowercase();
+        if next_owner.is_root() {
+            return Err(inconsistent_response_error());
+        }
         if next_owner == *probe_owner
             || self.visited_aliases.contains(&next_owner)
             || staged_hops.iter().any(|hop| hop.owner == next_owner)
@@ -607,6 +610,11 @@ impl FamilyTask {
         //# This is required so that the response may be cached.
         let Some(soa_record) = soa else {
             cache.invalidate(&key);
+            cache.invalidate(&CacheKey::new(
+                self.current_owner.clone(),
+                RecordType::Cname,
+                scope,
+            ));
             return FamilySettlement::UnverifiedNegative(missing_soa_error());
         };
 
@@ -640,7 +648,10 @@ impl FamilyTask {
                     Duration::from_secs(u64::from(ttl_secs)).min(cache.config().max_negative_ttl);
                 add_duration_clamped(now, effective)
             }
-            CacheInsertOutcome::NotCachedInvalidSoa | CacheInsertOutcome::RejectedEmptyRrset => {
+            CacheInsertOutcome::NotCachedInvalidSoa
+            | CacheInsertOutcome::RejectedEmptyRrset
+            | CacheInsertOutcome::RejectedLowerRank
+            | CacheInsertOutcome::NotCachedCapacityFull => {
                 return FamilySettlement::UnverifiedNegative(missing_soa_error());
             }
         };
@@ -731,7 +742,7 @@ fn lookup_stale_from<R: DnsRng + ?Sized>(
     let mut visited = prior_visited.to_vec();
 
     loop {
-        if is_onion(&owner) {
+        if owner.is_root() || is_onion(&owner) {
             return None;
         }
         if is_localhost(&owner) {
@@ -763,25 +774,29 @@ fn lookup_stale_from<R: DnsRng + ?Sized>(
             return None;
         }
         let next = target.to_lowercase();
-        if next == owner || visited.contains(&next) {
+        if next.is_root() || next == owner || visited.contains(&next) {
             return None;
         }
         visited.push(mem::replace(&mut owner, next));
     }
 }
 
-fn lookup_fresh_or_stale(cache: &mut DnsCache, key: &CacheKey, now: Instant) -> Option<CacheEntry> {
+pub(super) fn lookup_fresh_or_stale(
+    cache: &mut DnsCache,
+    key: &CacheKey,
+    now: Instant,
+) -> Option<CacheEntry> {
     if let Some(entry) = cache.lookup(key, now) {
         return Some(entry.clone());
     }
     cache.lookup_stale(key, now).cloned()
 }
 
-fn resolve_route(
+pub(super) fn resolve_route(
     config: &DnsConfig,
     owner: &Name,
 ) -> (CacheScope, Vec<NameServer>, Option<Duration>) {
-    if let Some(route) = config.route_for(&owner.to_fqdn()) {
+    if let Some(route) = config.route_for_name(owner) {
         (
             CacheScope::from_route(route),
             route.name_servers.clone(),
@@ -792,13 +807,13 @@ fn resolve_route(
     }
 }
 
-fn route_scope_for(config: &DnsConfig, owner: &Name) -> CacheScope {
+pub(super) fn route_scope_for(config: &DnsConfig, owner: &Name) -> CacheScope {
     config
-        .route_for(&owner.to_fqdn())
+        .route_for_name(owner)
         .map_or(CacheScope::Global, CacheScope::from_route)
 }
 
-fn is_dnssec_record_type(rtype: RecordType) -> bool {
+pub(super) fn is_dnssec_record_type(rtype: RecordType) -> bool {
     matches!(
         rtype,
         RecordType::Rrsig
@@ -866,7 +881,7 @@ fn extract_owner_step(
     Ok(OwnerStep::None)
 }
 
-fn extract_cached_cname_target(
+pub(super) fn extract_cached_cname_target(
     records: &[Record],
     owner: &Name,
 ) -> Result<Option<Name>, AioductError> {
@@ -894,7 +909,7 @@ fn extract_socket_addrs(records: &[Record], qtype: RecordType, port: u16) -> Vec
     addrs
 }
 
-fn cache_positive_and_valid_until(
+pub(super) fn cache_positive_and_valid_until(
     cache: &mut DnsCache,
     owner: &Name,
     rtype: RecordType,
@@ -920,6 +935,8 @@ fn cache_positive_and_valid_until(
         CacheInsertOutcome::Disabled
         | CacheInsertOutcome::NotCachedClockOverflow
         | CacheInsertOutcome::RejectedEmptyRrset
+        | CacheInsertOutcome::RejectedLowerRank
+        | CacheInsertOutcome::NotCachedCapacityFull
         | CacheInsertOutcome::NotCachedInvalidSoa => {
             let cfg = cache.config();
             let effective = Duration::from_secs(u64::from(min_ttl_secs))
@@ -938,15 +955,15 @@ fn cname_depth_error() -> AioductError {
     .into()
 }
 
-fn cname_loop_error() -> AioductError {
+pub(super) fn cname_loop_error() -> AioductError {
     io::Error::new(io::ErrorKind::InvalidData, "DNS CNAME loop").into()
 }
 
-fn conflicting_cname_error() -> AioductError {
+pub(super) fn conflicting_cname_error() -> AioductError {
     io::Error::new(io::ErrorKind::InvalidData, "conflicting DNS CNAME records").into()
 }
 
-fn inconsistent_response_error() -> AioductError {
+pub(super) fn inconsistent_response_error() -> AioductError {
     io::Error::new(
         io::ErrorKind::InvalidData,
         "inconsistent DNS answer records for response code",

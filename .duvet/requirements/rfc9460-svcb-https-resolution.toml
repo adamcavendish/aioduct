@@ -1,0 +1,145 @@
+# Curated RFC 9460 (SVCB / HTTPS resolution, Port Prefix Naming, AliasMode
+# chaining, Additional-section caching, RFC 2181 §5.4.1 trust isolation,
+# ServiceMode sorting/shuffling, compatibility) and RFC 9461 (DNS SVCB naming)
+# requirements tracked by Duvet.
+# References point directly to vendored canonical RFC texts in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.2"
+level = "MUST"
+quote = '''
+If any RRs are malformed, the client MUST reject the entire RRset and
+fall back to non-SVCB connection establishment.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.3"
+quote = '''
+When querying the SVCB RR, a service is translated into a QNAME by
+prepending the service name with a label indicating the scheme,
+prefixed with an underscore, resulting in a domain name like
+"_examplescheme.api.example.com.".
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.4.1"
+level = "MUST"
+quote = '''
+Within a SVCB RRset, all RRs SHOULD have the same mode.  If an RRset
+contains a record in AliasMode, the recipient MUST ignore any
+ServiceMode records in the set.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.4.1"
+level = "SHOULD"
+quote = '''
+A smaller SvcPriority indicates that the domain owner recommends the
+use of this record over ServiceMode RRs with a larger SvcPriority
+value.
+
+When receiving an RRset containing multiple SVCB records with the
+same SvcPriority value, clients SHOULD apply a random shuffle within
+a priority level to the records before using them, to ensure uniform
+load balancing.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.4.2"
+level = "SHOULD"
+quote = '''
+SVCB RRsets SHOULD only have a single RR in AliasMode.  If multiple
+AliasMode RRs are present, clients or recursive resolvers SHOULD pick
+one at random.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.4.2"
+level = "MUST"
+quote = '''
+To avoid unbounded alias chains, clients and recursive resolvers MUST
+impose a limit on the total number of SVCB aliases they will follow
+for each resolution request.  This limit MUST NOT be zero, i.e.,
+implementations MUST be able to follow at least one AliasMode record.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-2.5.1"
+level = "MAY"
+quote = '''
+For AliasMode SVCB RRs, a TargetName of "." indicates that the
+service is not available or does not exist.  This indication is
+advisory: clients encountering this indication MAY ignore it and
+attempt to connect without the use of SVCB.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-3.1"
+level = "MUST"
+quote = '''
+If the client is unable to complete SVCB resolution due to its chain
+length limit, the client MUST fall back to the authority endpoint, as
+if the service's SVCB record did not exist.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-4.3"
+level = "SHOULD"
+quote = '''
+According to Section 5.4.1 of [RFC2181], "Unauthenticated RRs
+received and cached from ... the additional data section ... should
+not be cached in such a way that they would ever be returned as
+answers to a received query.  They may be returned as additional
+information where appropriate."
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-5"
+level = "SHOULD"
+quote = '''
+Responses in the Additional section of a SVCB response SHOULD be
+placed in cache before performing any follow-up queries.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-6"
+level = "MUST"
+quote = '''
+When following an AliasMode record (Section 2.4.2) of RR type $T, the
+follow-up query to the TargetName MUST also be for type $T.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-8"
+quote = '''
+A ServiceMode RR is considered "compatible" by a client if the client
+recognizes all the mandatory keys and their values indicate that
+successful connection establishment is possible.  Incompatible RRs
+are ignored (see step 5 of the procedure defined in Section 3).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-9"
+level = "MUST"
+quote = '''
+To enable special handling for HTTP use cases, the HTTPS RR type is
+defined as a SVCB-compatible RR type, specific to the "https" and
+"http" schemes.  Clients MUST NOT perform SVCB queries or accept SVCB
+responses for "https" or "http" schemes.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-9.1"
+quote = '''
+The HTTPS RR uses Port Prefix Naming (Section 2.3), with one
+modification: if the scheme is "https" and the port is 443, then the
+client's original QNAME is equal to the service name (i.e., the
+origin's hostname), without any prefix labels.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9461.txt#section-3"
+quote = '''
+SVCB record names (i.e., QNAMEs) for DNS services are formed using
+Port Prefix Naming (Section 2.3 of [SVCB]), with a scheme of "dns".
+'''

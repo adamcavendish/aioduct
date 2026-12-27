@@ -252,6 +252,16 @@ pub(crate) enum Rdata {
     Svcb(SvcbRecord),
     /// HTTP-specific SVCB-compatible RR (`TYPE65`, RFC 9460 §9).
     Https(SvcbRecord),
+    /// Syntactically framed `IN`-class `SVCB` (`64`) or `HTTPS` (`65`) RR whose
+    /// RDATA violated RFC 9460 §2.2 / §2.4.3 validation when decoded via
+    /// [`super::decode_message_resilient`].
+    ///
+    /// Allows clients to reject an Answer SVCB/HTTPS RRset per RFC 9460 §2.2
+    /// and ignore malformed Additional SVCB/HTTPS records per RFC 9460 §4.2
+    /// without dropping the entire DNS message.
+    MalformedSvcb {
+        rtype: RecordType,
+    },
     /// Uninterpreted opaque RDATA preserving exact wire bytes (RFC 3597 §3).
     Unknown {
         rtype: RecordType,
@@ -268,6 +278,7 @@ impl Rdata {
             Self::Soa(_) => RecordType::Soa,
             Self::Svcb(_) => RecordType::Svcb,
             Self::Https(_) => RecordType::Https,
+            Self::MalformedSvcb { rtype } => *rtype,
             Self::Unknown { rtype, .. } => *rtype,
         }
     }

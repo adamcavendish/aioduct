@@ -10,6 +10,7 @@ use std::time::Duration;
 use super::addr_select::AddressSelectionPolicy;
 use super::cache::DEFAULT_MAX_ENTRIES;
 use super::hosts::HostsTable;
+use super::wire::Name;
 use crate::AioductError;
 use crate::endpoint_discovery::types::EndpointView;
 
@@ -779,13 +780,36 @@ impl DnsConfig {
         &self.address_selection_policy
     }
 
+    /// Returns the most specific matching split-DNS [`DomainRoute`] for wire
+    /// domain [`Name`] `host`, matching whole wire labels ASCII
+    /// case-insensitively without lossy string escaping or heap allocation
+    /// (RFC 2181 §11).
+    pub(crate) fn route_for_name(&self, host: &Name) -> Option<&DomainRoute> {
+        if host.is_root() {
+            return None;
+        }
+        let host_labels = host.label_count();
+        let mut best: Option<&DomainRoute> = None;
+
+        for route in &self.domain_routes {
+            if !wire_name_matches_domain_route(host, host_labels, &route.domain) {
+                continue;
+            }
+            if best.is_none_or(|current| should_prefer_route(route, current)) {
+                best = Some(route);
+            }
+        }
+        best
+    }
+
     /// Returns the most specific matching split-DNS [`DomainRoute`] for `host`,
     /// if any.
     ///
     /// Specificity is determined by the longest matching domain suffix, breaking
     /// ties by lowest `search_order` (with explicit values preceding `None`),
     /// then by declaration order.
-    pub(crate) fn route_for(&self, host: &str) -> Option<&DomainRoute> {
+    #[cfg(test)]
+    fn route_for(&self, host: &str) -> Option<&DomainRoute> {
         let canonical = canonicalize_domain_cow(host)?;
         let mut best: Option<&DomainRoute> = None;
 
@@ -793,20 +817,7 @@ impl DnsConfig {
             if !domain_matches_suffix(&canonical, &route.domain) {
                 continue;
             }
-            let replace = match best {
-                None => true,
-                Some(current) => {
-                    let route_len = route.domain.len();
-                    let current_len = current.domain.len();
-                    if route_len != current_len {
-                        route_len > current_len
-                    } else {
-                        route.search_order.unwrap_or(u32::MAX)
-                            < current.search_order.unwrap_or(u32::MAX)
-                    }
-                }
-            };
-            if replace {
+            if best.is_none_or(|current| should_prefer_route(route, current)) {
                 best = Some(route);
             }
         }
@@ -948,6 +959,31 @@ fn domain_matches_suffix(canonical_host: &str, canonical_suffix: &str) -> bool {
     canonical_host
         .strip_suffix(canonical_suffix)
         .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn wire_name_matches_domain_route(host: &Name, host_labels: usize, domain: &str) -> bool {
+    let domain = domain.strip_suffix('.').unwrap_or(domain);
+    if domain.is_empty() {
+        return false;
+    }
+    let route_labels = domain.split('.').count();
+    if host_labels < route_labels {
+        return false;
+    }
+    host.labels()
+        .skip(host_labels - route_labels)
+        .zip(domain.split('.'))
+        .all(|(host_label, route_label)| host_label.eq_ignore_ascii_case(route_label.as_bytes()))
+}
+
+fn should_prefer_route(candidate: &DomainRoute, current: &DomainRoute) -> bool {
+    let candidate_len = candidate.domain.len();
+    let current_len = current.domain.len();
+    if candidate_len != current_len {
+        candidate_len > current_len
+    } else {
+        candidate.search_order.unwrap_or(u32::MAX) < current.search_order.unwrap_or(u32::MAX)
+    }
 }
 
 /// Validates an ASCII DNS hostname against RFC 1035 / `rustls-pki-types`
@@ -1549,6 +1585,69 @@ mod tests {
         assert_eq!(broad_match.name_servers, vec![ns_udp("10.0.0.1:53")]);
 
         assert!(cfg.route_for("unrelated.org").is_none());
+
+        // Wire-Name routing matches exact labels with identical precedence.
+        let wire_root = Name::root();
+        assert!(cfg.route_for_name(&wire_root).is_none());
+        let wire_corp = Name::from_ascii("svc.CORP.example.com.").unwrap();
+        assert_eq!(
+            cfg.route_for_name(&wire_corp).unwrap().name_servers,
+            vec![ns_udp("10.0.0.3:53")]
+        );
+        let wire_broad = Name::from_ascii("www.example.com.").unwrap();
+        assert_eq!(
+            cfg.route_for_name(&wire_broad).unwrap().name_servers,
+            vec![ns_udp("10.0.0.1:53")]
+        );
+        let wire_other = Name::from_ascii("unrelated.org.").unwrap();
+        assert!(cfg.route_for_name(&wire_other).is_none());
+
+        // RFC 2181 §11: a wire label containing a literal dot (`a.corp`) must
+        // NOT falsely match the multi-label suffix `corp.example.com`, while
+        // still matching the exact parent labels `example.com`.
+        let wire_escaped = Name::from_labels([
+            b"a.corp".as_slice(),
+            b"example".as_slice(),
+            b"com".as_slice(),
+        ])
+        .unwrap();
+        assert_eq!(
+            cfg.route_for_name(&wire_escaped).unwrap().name_servers,
+            vec![ns_udp("10.0.0.1:53")]
+        );
+
+        // Single-label TLD routes and trailing-dot routes match wire labels cleanly.
+        let edge_cfg = DnsConfig {
+            domain_routes: vec![
+                DomainRoute {
+                    domain: "internal".to_owned(),
+                    name_servers: vec![ns_udp("10.0.0.4:53")],
+                    search_order: None,
+                    timeout: None,
+                },
+                DomainRoute {
+                    domain: "trailing.example.com.".to_owned(),
+                    name_servers: vec![ns_udp("10.0.0.5:53")],
+                    search_order: None,
+                    timeout: None,
+                },
+            ],
+            ..DnsConfig::default()
+        };
+        assert_eq!(
+            edge_cfg
+                .route_for_name(&Name::from_ascii("svc.INTERNAL.").unwrap())
+                .unwrap()
+                .name_servers,
+            vec![ns_udp("10.0.0.4:53")]
+        );
+        assert_eq!(
+            edge_cfg
+                .route_for_name(&Name::from_ascii("api.trailing.example.com.").unwrap())
+                .unwrap()
+                .name_servers,
+            vec![ns_udp("10.0.0.5:53")]
+        );
     }
 
     #[test]

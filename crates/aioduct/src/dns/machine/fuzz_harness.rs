@@ -12,7 +12,7 @@ use super::exchange::{
 };
 use super::lookup::{
     ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupMachineConfig, LookupResult,
-    MAX_CNAME_HOPS, RouteProbeId,
+    MAX_CNAME_HOPS, MAX_SVCB_CHAIN_HOPS, RouteProbeId,
 };
 use crate::AddressFamily;
 use crate::dns::addr_select::{AddressSelectionPolicy, SourceAddressInfo, SourceMobility};
@@ -28,11 +28,15 @@ use crate::dns::config::{
 use crate::dns::hosts::HostsTable;
 use crate::dns::servers::{ServerTracker, add_duration_clamped};
 use crate::dns::wire::{
-    DnsClass, Message, Name, Opcode, OptRecord, Question, Rcode, Rdata, Record, RecordType,
-    SoaRecord, TcpFrameDecode, WireMode, decode_message, decode_tcp_frame, effective_ttl,
-    encode_message, encode_message_compressed, validate_response_matches_query,
+    DnsClass, Header, Message, Name, Opcode, OptRecord, Question, Rcode, Rdata, Record, RecordType,
+    SoaRecord, SvcParam, SvcbRecord, TcpFrameDecode, WireMode, decode_message,
+    decode_message_resilient, decode_tcp_frame, effective_ttl, encode_message,
+    encode_message_compressed, validate_response_matches_query,
 };
 use crate::dns::{DnsError, DnsResponseMismatchKind};
+use crate::endpoint_discovery::service_binding::{
+    ServiceBindingAnswer, ServiceBindingQuery, ServiceEndpoint,
+};
 use crate::endpoint_discovery::types::{
     EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointQuery, EndpointScope,
     EndpointSelection, EndpointView, ResolveRequest,
@@ -454,7 +458,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                             data
                         };
 
-                        let expected_valid = decode_message(payload, WireMode::Unicast)
+                        let expected_valid = decode_message_resilient(payload, WireMode::Unicast)
                             .ok()
                             .is_some_and(|msg| {
                                 response_matches_for_mode(
@@ -714,8 +718,992 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                 }
             }
         }
+
+        // 3. Raw ServiceBinding LookupMachine fuzzing (HTTPS + generic SVCB).
+        for query in [
+            ServiceBindingQuery::https(host, 443)
+                .with_deadline(Some(add_duration_clamped(base_now, Duration::from_secs(2)))),
+            ServiceBindingQuery::https(host, 8443)
+                .with_deadline(Some(add_duration_clamped(base_now, Duration::from_secs(2)))),
+            ServiceBindingQuery::svcb("dns", host)
+                .with_default_port(53)
+                .with_port(9953)
+                .with_deadline(Some(add_duration_clamped(base_now, Duration::from_secs(2)))),
+        ] {
+            let max_entries = 8;
+            let mut cache = DnsCache::new(DnsCacheConfig::default().with_max_entries(max_entries));
+            let mut tracker = ServerTracker::new();
+            let mut rng = SeededDnsRng::new(derive_seed(data, 500 + idx as u64));
+            let mut machine = LookupMachine::new_service_binding(
+                query,
+                current.clone(),
+                LookupMachineConfig::default(),
+            );
+            machine.start(&mut cache, &mut tracker, &mut rng, base_now);
+
+            let mut now = base_now;
+            let mut in_flight: BTreeMap<ExchangeId, (SocketAddr, QueryTransportKind, Instant)> =
+                BTreeMap::new();
+            let mut finish_count = 0usize;
+            let mut steps = 0usize;
+
+            loop {
+                steps += 1;
+                if steps > MAX_LOOKUP_STEPS {
+                    return Err("raw ServiceBinding LookupMachine exceeded step bound".to_owned());
+                }
+
+                while let Some(action) = machine.poll_action() {
+                    match action {
+                        LookupAction::SendQuery {
+                            id,
+                            server,
+                            transport,
+                            packet,
+                            deadline: q_deadline,
+                        } => {
+                            let wire_q =
+                                decode_message(&packet, WireMode::Unicast).map_err(|err| {
+                                    format!("raw ServiceBinding emitted invalid query: {err}")
+                                })?;
+                            if let Some(q) = wire_q.questions.first()
+                                && (is_onion_name(&q.qname) || is_localhost_name(&q.qname))
+                            {
+                                return Err(format!(
+                                    "raw ServiceBinding leaked special-use name onto wire: {}",
+                                    q.qname.to_fqdn()
+                                ));
+                            }
+                            in_flight.insert(id, (server.addr, transport.kind(), q_deadline));
+                        }
+                        LookupAction::CancelExchange { id } => {
+                            in_flight.remove(&id);
+                        }
+                        LookupAction::ProbeRoutes { .. }
+                        | LookupAction::CancelRouteProbe { .. }
+                        | LookupAction::EmitAnswer(_) => {
+                            return Err(
+                                "raw ServiceBinding emitted unexpected address/endpoint action"
+                                    .to_owned(),
+                            );
+                        }
+                        LookupAction::Finish(LookupResult::ServiceBinding(res)) => {
+                            if !in_flight.is_empty() {
+                                return Err(
+                                    "raw ServiceBinding emitted Finish with active exchanges"
+                                        .to_owned(),
+                                );
+                            }
+                            if let Ok(ans) = &res {
+                                verify_service_binding_answer(ans, false, false)?;
+                            }
+                            if let Ok(parsed_host) = Name::from_ascii(host)
+                                && is_onion_name(&parsed_host)
+                                && res.is_ok()
+                            {
+                                return Err(format!(
+                                    "raw ServiceBinding unexpectedly succeeded for .onion host {host:?}"
+                                ));
+                            }
+                            finish_count += 1;
+                        }
+                        LookupAction::Finish(other) => {
+                            return Err(format!(
+                                "raw ServiceBinding emitted wrong Finish variant: {other:?}"
+                            ));
+                        }
+                    }
+                }
+
+                if machine.is_complete() {
+                    if finish_count != 1 {
+                        return Err(format!(
+                            "raw ServiceBinding completed with finish_count={finish_count}"
+                        ));
+                    }
+                    if cache.len() > max_entries {
+                        return Err(format!(
+                            "raw ServiceBinding exceeded cache capacity: {} > {max_entries}",
+                            cache.len()
+                        ));
+                    }
+                    break;
+                }
+
+                if let Some((&id, &(addr, transport, q_deadline))) = in_flight.iter().next() {
+                    machine.handle_event(
+                        LookupEvent::ExchangeResponse {
+                            id,
+                            from: addr,
+                            transport,
+                            packet: data,
+                            now,
+                        },
+                        &mut cache,
+                        &mut tracker,
+                        &mut rng,
+                    );
+                    if machine.is_exchange_active(id) {
+                        now = q_deadline.max(now);
+                        machine.handle_event(
+                            LookupEvent::ExchangeTimeout { id, now },
+                            &mut cache,
+                            &mut tracker,
+                            &mut rng,
+                        );
+                    }
+                    in_flight.remove(&id);
+                } else if let Some(next_dl) = machine.next_deadline() {
+                    now = next_dl.max(now);
+                    machine.handle_event(
+                        LookupEvent::DeadlineExpired { now },
+                        &mut cache,
+                        &mut tracker,
+                        &mut rng,
+                    );
+                } else {
+                    return Err(
+                        "raw ServiceBinding stalled with no active exchanges or deadline"
+                            .to_owned(),
+                    );
+                }
+            }
+        }
     }
 
+    Ok(())
+}
+
+/// Structured scenario selector for [`check_structured_service_binding`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuzzServiceBindingScenario {
+    /// Pure AliasMode chain ending in ServiceMode (with optional Additional glue).
+    AliasChain,
+    /// Interleaved CNAME + AliasMode chain (including pure CNAME loop check).
+    MixedCnameAndAlias,
+    /// Mixed AliasMode + ServiceMode RRset (AliasMode precedence per RFC 9460 §2.4.1).
+    MixedAliasAndService,
+    /// AliasMode with `TargetName = "."` (RFC 9460 §2.5.1 `service_unavailable`).
+    AliasDotUnavailable,
+    /// Authoritative negative caching (`NXDOMAIN` / `NODATA` with SOA).
+    NegativeCache,
+    /// Malformed Additional-section SVCB ignored in favor of Answer-section follow-up.
+    MalformedAdditionalFallback,
+    /// Split-DNS `DomainRoute` boundary crossing (`corp.internal.` -> global).
+    SplitDnsRoute,
+    /// Malformed Answer-section SVCB whole-RRset rejection (RFC 9460 §2.2).
+    MalformedAnswerRejection,
+}
+
+impl FuzzServiceBindingScenario {
+    /// Map a raw byte to a [`FuzzServiceBindingScenario`].
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw % 8 {
+            0 => Self::AliasChain,
+            1 => Self::MixedCnameAndAlias,
+            2 => Self::MixedAliasAndService,
+            3 => Self::AliasDotUnavailable,
+            4 => Self::NegativeCache,
+            5 => Self::MalformedAdditionalFallback,
+            6 => Self::SplitDnsRoute,
+            _ => Self::MalformedAnswerRejection,
+        }
+    }
+}
+
+/// Structure-aware input for [`check_structured_service_binding`].
+#[derive(Clone, Debug)]
+pub struct StructuredServiceBindingInput {
+    pub seed: u64,
+    pub use_https: bool,
+    pub port: u16,
+    pub alias_hops: u8,
+    pub include_additionals: bool,
+    pub loop_back: bool,
+    pub trust_ad: bool,
+    pub no_aaaa: bool,
+    pub cache_max_entries: usize,
+    pub stale_grace_secs: u64,
+    pub scenario: FuzzServiceBindingScenario,
+}
+
+/// Structure-aware fuzz harness for RFC 9460 SVCB / HTTPS service-binding
+/// resolution (AliasMode chains, CNAME+AliasMode mixing, mixed Alias+Service
+/// RRsets, AliasMode `.`, negative caching, malformed Additional/Answer SVCB,
+/// split-DNS route crossing, Additional-section glue, and RFC 2181 isolation).
+pub fn check_structured_service_binding(
+    input: StructuredServiceBindingInput,
+) -> Result<(), String> {
+    let StructuredServiceBindingInput {
+        seed,
+        use_https,
+        port,
+        alias_hops,
+        include_additionals,
+        loop_back,
+        trust_ad,
+        no_aaaa,
+        cache_max_entries,
+        stale_grace_secs,
+        scenario,
+    } = input;
+    let base_now = Instant::now();
+    let global_server = NameServer::udp(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53)),
+        53,
+    ))
+    .map_err(|err| format!("server build failed: {err}"))?;
+    let route_server = NameServer::udp(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53)),
+        53,
+    ))
+    .map_err(|err| format!("route server build failed: {err}"))?;
+
+    let domain_routes = if scenario == FuzzServiceBindingScenario::SplitDnsRoute {
+        vec![DomainRoute {
+            domain: "corp.internal".to_owned(),
+            name_servers: vec![route_server],
+            search_order: None,
+            timeout: None,
+        }]
+    } else {
+        Vec::new()
+    };
+
+    let dns_config = DnsConfig {
+        name_servers: vec![global_server],
+        domain_routes,
+        options: LookupOptions {
+            attempts: 1,
+            timeout: Duration::from_millis(500),
+            trust_ad,
+            no_aaaa,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let current = CurrentSystemConfig {
+        snapshot: Arc::new(SystemConfigSnapshot {
+            config: dns_config,
+            hosts: HostsTable::default(),
+        }),
+        view: EndpointView::new(),
+        generation: 1,
+    };
+
+    let host = if scenario == FuzzServiceBindingScenario::SplitDnsRoute {
+        "svc.corp.internal."
+    } else {
+        "svc.example.test."
+    };
+    let make_query = || {
+        if use_https {
+            ServiceBindingQuery::https(host, port)
+        } else {
+            ServiceBindingQuery::svcb("dns", host)
+                .with_default_port(53)
+                .with_port(port)
+        }
+        .with_deadline(Some(add_duration_clamped(base_now, Duration::from_secs(5))))
+    };
+
+    let max_entries = cache_max_entries.clamp(1, 64);
+    let mut cache = DnsCache::new(
+        DnsCacheConfig::default()
+            .with_max_entries(max_entries)
+            .with_stale_grace(Duration::from_secs(stale_grace_secs.min(60))),
+    );
+    let mut tracker = ServerTracker::new();
+    let mut rng = SeededDnsRng::new(seed);
+    let expected_qtype = if use_https {
+        RecordType::Https
+    } else {
+        RecordType::Svcb
+    };
+    let make_rdata = |rec: SvcbRecord| {
+        if use_https {
+            Rdata::Https(rec)
+        } else {
+            Rdata::Svcb(rec)
+        }
+    };
+
+    let hops = usize::from(alias_hops.min((MAX_SVCB_CHAIN_HOPS + 3) as u8));
+
+    // Run 2 passes against the same cache to verify cold resolution and warm
+    // cache hit / RFC 2181 isolation invariants.
+    for pass in 0..2 {
+        let mut machine = LookupMachine::new_service_binding(
+            make_query(),
+            current.clone(),
+            LookupMachineConfig::default(),
+        );
+        machine.start(&mut cache, &mut tracker, &mut rng, base_now);
+
+        let mut step = 0usize;
+        let mut query_count = 0usize;
+
+        loop {
+            step += 1;
+            if step > MAX_LOOKUP_STEPS {
+                return Err("structured service-binding exceeded step bound".to_owned());
+            }
+            let mut active = None;
+            let mut finished = None;
+            while let Some(action) = machine.poll_action() {
+                match action {
+                    LookupAction::SendQuery {
+                        id,
+                        server,
+                        transport,
+                        packet,
+                        ..
+                    } => {
+                        active = Some((id, server.addr, transport.kind(), packet));
+                    }
+                    LookupAction::Finish(LookupResult::ServiceBinding(res)) => {
+                        finished = Some(res);
+                    }
+                    LookupAction::CancelExchange { .. } => {}
+                    other => {
+                        return Err(format!("unexpected service-binding action: {other:?}"));
+                    }
+                }
+            }
+            if let Some(res) = finished {
+                if !machine.is_complete() {
+                    return Err(
+                        "structured service-binding emitted Finish before is_complete()".to_owned(),
+                    );
+                }
+                // Pure CNAME self-loop before any AliasMode hop MUST fail
+                // closed with a CNAME loop error rather than empty fallback.
+                if scenario == FuzzServiceBindingScenario::MixedCnameAndAlias
+                    && hops == 1
+                    && loop_back
+                {
+                    if res.is_ok() {
+                        return Err(format!(
+                            "expected pure CNAME loop error on {scenario:?} hops=1 loop_back=true, got {res:?}"
+                        ));
+                    }
+                    break;
+                }
+                let ans = res.map_err(|err| format!("unexpected service-binding error: {err}"))?;
+                verify_service_binding_answer(&ans, trust_ad, no_aaaa)?;
+                if cache.len() > max_entries {
+                    return Err(format!(
+                        "structured service-binding exceeded cache capacity: {} > {max_entries}",
+                        cache.len()
+                    ));
+                }
+
+                match scenario {
+                    FuzzServiceBindingScenario::AliasChain
+                    | FuzzServiceBindingScenario::MixedCnameAndAlias => {
+                        if hops > MAX_SVCB_CHAIN_HOPS || (loop_back && hops > 0) {
+                            if !ans.is_empty() {
+                                return Err(format!(
+                                    "expected empty fallback on chain limit/loop (scenario={scenario:?}), got {ans:?}"
+                                ));
+                            }
+                        } else {
+                            if ans.endpoints.is_empty() {
+                                return Err(format!(
+                                    "expected ServiceMode endpoints for scenario={scenario:?} hops={hops}, got {ans:?}"
+                                ));
+                            }
+                            if scenario == FuzzServiceBindingScenario::AliasChain && hops > 0 {
+                                let expected_alias = format!("hop-{hops}.example.test.");
+                                if ans.alias_target.as_deref() != Some(expected_alias.as_str()) {
+                                    return Err(format!(
+                                        "expected alias_target={expected_alias:?}, got {:?}",
+                                        ans.alias_target
+                                    ));
+                                }
+                                if include_additionals {
+                                    let expected_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+                                    if ans.additional_addresses_for(&expected_alias)
+                                        != [expected_ip]
+                                    {
+                                        return Err(format!(
+                                            "expected Additional address {expected_ip} for {expected_alias}, got {:?}",
+                                            ans.additional_addresses
+                                        ));
+                                    }
+                                    let alias_name = Name::from_ascii(&expected_alias)
+                                        .map_err(|err| format!("alias name parse failed: {err}"))?;
+                                    if cache
+                                        .lookup(
+                                            &CacheKey::global(alias_name, RecordType::A),
+                                            base_now,
+                                        )
+                                        .is_some()
+                                    {
+                                        return Err(
+                                            "RFC 2181 violation: Additional-rank A record leaked into Answer-rank cache.lookup"
+                                                .to_owned(),
+                                        );
+                                    }
+                                }
+                            } else if scenario == FuzzServiceBindingScenario::AliasChain
+                                && hops == 0
+                                && ans.alias_target.is_some()
+                            {
+                                return Err(format!(
+                                    "expected alias_target=None when hops=0, got {:?}",
+                                    ans.alias_target
+                                ));
+                            }
+                        }
+                    }
+                    FuzzServiceBindingScenario::MixedAliasAndService => {
+                        // Mixed AliasMode + ServiceMode: per RFC 9460 §2.4.1,
+                        // recipient MUST ignore ServiceMode records and follow
+                        // the AliasMode target (`alias-target.example.test.`).
+                        if ans.endpoints.len() != 1
+                            || ans.alias_target.as_deref() != Some("alias-target.example.test.")
+                            || ans.endpoints.first().and_then(|ep| ep.port) != Some(443)
+                        {
+                            return Err(format!(
+                                "mixed Alias+Service violated RFC 9460 §2.4.1: {ans:?}"
+                            ));
+                        }
+                    }
+                    FuzzServiceBindingScenario::AliasDotUnavailable => {
+                        // AliasMode "." -> RFC 9460 §2.5.1 advisory service_unavailable.
+                        if !ans.service_unavailable
+                            || !ans.endpoints.is_empty()
+                            || ans.alias_target.is_some()
+                            || !ans.additional_addresses.is_empty()
+                        {
+                            return Err(format!(
+                                "expected service_unavailable answer for AliasMode '.', got {ans:?}"
+                            ));
+                        }
+                    }
+                    FuzzServiceBindingScenario::NegativeCache => {
+                        // Negative NXDOMAIN/NODATA -> empty (warm cache hit on pass 2).
+                        if !ans.is_empty() {
+                            return Err(format!(
+                                "expected empty answer for scenario={scenario:?}, got {ans:?}"
+                            ));
+                        }
+                        if pass == 1 && query_count != 0 {
+                            return Err(format!(
+                                "expected warm negative cache hit on pass 2, sent {query_count} queries"
+                            ));
+                        }
+                    }
+                    FuzzServiceBindingScenario::MalformedAdditionalFallback => {
+                        // Malformed Additional SVCB ignored -> falls back to Answer query -> valid ServiceMode.
+                        if ans.endpoints.len() != 1
+                            || ans.alias_target.as_deref() != Some("fallback-target.example.test.")
+                        {
+                            return Err(format!("malformed Additional fallback failed: {ans:?}"));
+                        }
+                    }
+                    FuzzServiceBindingScenario::SplitDnsRoute => {
+                        // Split-DNS crossing `corp.internal.` -> `global-target.example.test.`.
+                        if ans.endpoints.len() != 1
+                            || ans.alias_target.as_deref() != Some("global-target.example.test.")
+                            || ans.endpoints.first().and_then(|ep| ep.port) != Some(443)
+                            || (pass == 0 && query_count != 2)
+                        {
+                            return Err(format!(
+                                "split-DNS crossing failed (pass={pass}, queries={query_count}): {ans:?}"
+                            ));
+                        }
+                    }
+                    FuzzServiceBindingScenario::MalformedAnswerRejection => {
+                        // Malformed Answer SVCB -> empty.
+                        if !ans.is_empty() {
+                            return Err(format!(
+                                "expected empty answer for scenario={scenario:?}, got {ans:?}"
+                            ));
+                        }
+                    }
+                }
+                break;
+            }
+            let Some((id, from, transport, packet)) = active else {
+                return Err("structured service-binding stalled".to_owned());
+            };
+            let qmsg = decode_message(&packet, WireMode::Unicast)
+                .map_err(|err| format!("invalid outbound query: {err}"))?;
+            let q = qmsg
+                .questions
+                .first()
+                .ok_or_else(|| "outbound service-binding query missing question".to_owned())?;
+            if q.qtype != expected_qtype {
+                return Err(format!(
+                    "QTYPE drifted during service-binding resolution: expected {expected_qtype:?}, got {:?}",
+                    q.qtype
+                ));
+            }
+
+            let mut rcode = Rcode::NoError;
+            let mut answers = Vec::new();
+            let mut authorities = Vec::new();
+            let mut additionals = Vec::new();
+            let mut raw_wire_override: Option<Vec<u8>> = None;
+
+            match scenario {
+                FuzzServiceBindingScenario::AliasChain => {
+                    let cur_hop = parse_indexed_hop_qname(&q.qname, "hop-").unwrap_or(0);
+                    if cur_hop < hops {
+                        let next_target = if loop_back && cur_hop + 1 == hops {
+                            q.qname.clone()
+                        } else {
+                            Name::from_ascii(&format!("hop-{}.example.test.", cur_hop + 1))
+                                .map_err(|err| format!("hop name failed: {err}"))?
+                        };
+                        answers.push(Record::new(
+                            q.qname.clone(),
+                            DnsClass::In,
+                            60,
+                            make_rdata(SvcbRecord::alias(next_target.clone())),
+                        ));
+                        if include_additionals && cur_hop + 1 == hops && !loop_back {
+                            additionals.push(Record::new(
+                                next_target.clone(),
+                                DnsClass::In,
+                                60,
+                                make_rdata(SvcbRecord {
+                                    priority: 1,
+                                    target_name: Name::root(),
+                                    params: vec![SvcParam::Port(8443)],
+                                }),
+                            ));
+                            additionals.push(Record::new(
+                                next_target,
+                                DnsClass::In,
+                                60,
+                                Rdata::A(Ipv4Addr::new(192, 0, 2, 10)),
+                            ));
+                        }
+                    } else {
+                        let target_b = Name::from_ascii("b.example.test.")
+                            .map_err(|err| format!("target name failed: {err}"))?;
+                        answers.push(Record::new(
+                            q.qname.clone(),
+                            DnsClass::In,
+                            60,
+                            make_rdata(SvcbRecord {
+                                priority: 2,
+                                target_name: target_b,
+                                params: Vec::new(),
+                            }),
+                        ));
+                        answers.push(Record::new(
+                            q.qname.clone(),
+                            DnsClass::In,
+                            60,
+                            make_rdata(SvcbRecord {
+                                priority: 1,
+                                target_name: Name::root(),
+                                params: vec![SvcParam::Alpn(vec![b"h3".to_vec()])],
+                            }),
+                        ));
+                        if include_additionals && hops > 0 {
+                            additionals.push(Record::new(
+                                q.qname.clone(),
+                                DnsClass::In,
+                                60,
+                                Rdata::A(Ipv4Addr::new(192, 0, 2, 10)),
+                            ));
+                        }
+                    }
+                }
+                FuzzServiceBindingScenario::MixedCnameAndAlias => {
+                    // Alternating CNAME and AliasMode hops sharing MAX_SVCB_CHAIN_HOPS.
+                    let cur_hop = parse_indexed_hop_qname(&q.qname, "mix-").unwrap_or(0);
+                    if cur_hop < hops {
+                        let next_target = if loop_back && cur_hop + 1 == hops {
+                            q.qname.clone()
+                        } else {
+                            Name::from_ascii(&format!("mix-{}.example.test.", cur_hop + 1))
+                                .map_err(|err| format!("mix hop name failed: {err}"))?
+                        };
+                        let rdata = if cur_hop % 2 == 0 {
+                            Rdata::Cname(next_target)
+                        } else {
+                            make_rdata(SvcbRecord::alias(next_target))
+                        };
+                        answers.push(Record::new(q.qname.clone(), DnsClass::In, 60, rdata));
+                    } else {
+                        answers.push(Record::new(
+                            q.qname.clone(),
+                            DnsClass::In,
+                            60,
+                            make_rdata(SvcbRecord {
+                                priority: 1,
+                                target_name: Name::root(),
+                                params: vec![SvcParam::Alpn(vec![b"h2".to_vec()])],
+                            }),
+                        ));
+                    }
+                }
+                FuzzServiceBindingScenario::MixedAliasAndService => {
+                    // Mixed AliasMode + ServiceMode in one RRset: per RFC 9460 §2.4.1
+                    // recipient MUST ignore ServiceMode and follow AliasMode.
+                    let alias_target = Name::from_ascii("alias-target.example.test.")
+                        .map_err(|err| format!("name failed: {err}"))?;
+                    if q.qname.to_lowercase() != alias_target {
+                        answers.push(Record::new(
+                            q.qname.clone(),
+                            DnsClass::In,
+                            60,
+                            make_rdata(SvcbRecord::alias(alias_target)),
+                        ));
+                        answers.push(Record::new(
+                            q.qname.clone(),
+                            DnsClass::In,
+                            60,
+                            make_rdata(SvcbRecord {
+                                priority: 1,
+                                target_name: Name::root(),
+                                params: vec![SvcParam::Port(9999)],
+                            }),
+                        ));
+                    } else {
+                        answers.push(Record::new(
+                            q.qname.clone(),
+                            DnsClass::In,
+                            60,
+                            make_rdata(SvcbRecord {
+                                priority: 1,
+                                target_name: Name::root(),
+                                params: vec![SvcParam::Port(443)],
+                            }),
+                        ));
+                    }
+                }
+                FuzzServiceBindingScenario::AliasDotUnavailable => {
+                    // AliasMode "." -> no service available.
+                    answers.push(Record::new(
+                        q.qname.clone(),
+                        DnsClass::In,
+                        60,
+                        make_rdata(SvcbRecord::alias(Name::root())),
+                    ));
+                }
+                FuzzServiceBindingScenario::NegativeCache => {
+                    // Negative NXDOMAIN/NODATA with enclosing SOA.
+                    rcode = if include_additionals {
+                        Rcode::NxDomain
+                    } else {
+                        Rcode::NoError
+                    };
+                    let zone = enclosing_zone_for(&q.qname)?;
+                    authorities.push(make_soa_record(zone, DnsClass::In, 60, 60)?);
+                }
+                FuzzServiceBindingScenario::MalformedAdditionalFallback => {
+                    let target = Name::from_ascii("fallback-target.example.test.")
+                        .map_err(|err| format!("target name failed: {err}"))?;
+                    if q.qname.to_lowercase() != target {
+                        // Answer AliasMode + malformed Additional SVCB (truncated 1-byte RDATA).
+                        let mut hdr = Header::new_query(qmsg.header.id);
+                        hdr.qr = true;
+                        hdr.rd = true;
+                        hdr.opcode = Opcode::Query;
+                        hdr.ra = true;
+                        hdr.rcode = Rcode::NoError;
+                        let base = Message {
+                            header: hdr,
+                            questions: qmsg.questions.clone(),
+                            answers: vec![Record::new(
+                                q.qname.clone(),
+                                DnsClass::In,
+                                60,
+                                make_rdata(SvcbRecord::alias(target.clone())),
+                            )],
+                            authorities: Vec::new(),
+                            additionals: vec![Record::new(
+                                target,
+                                DnsClass::In,
+                                60,
+                                Rdata::Unknown {
+                                    rtype: expected_qtype,
+                                    data: vec![0x00],
+                                },
+                            )],
+                            edns: None,
+                        };
+                        raw_wire_override = Some(
+                            encode_message(&base, WireMode::Unicast)
+                                .map_err(|err| format!("encode malformed add failed: {err}"))?,
+                        );
+                    } else {
+                        answers.push(Record::new(
+                            q.qname.clone(),
+                            DnsClass::In,
+                            60,
+                            make_rdata(SvcbRecord {
+                                priority: 1,
+                                target_name: Name::root(),
+                                params: vec![SvcParam::Port(8443)],
+                            }),
+                        ));
+                    }
+                }
+                FuzzServiceBindingScenario::SplitDnsRoute => {
+                    let global_target = Name::from_ascii("global-target.example.test.")
+                        .map_err(|err| format!("global target name failed: {err}"))?;
+                    if q.qname.to_lowercase() != global_target {
+                        if from != SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53)), 53)
+                        {
+                            return Err(format!(
+                                "split-DNS initial query went to wrong server {from}"
+                            ));
+                        }
+                        answers.push(Record::new(
+                            q.qname.clone(),
+                            DnsClass::In,
+                            60,
+                            make_rdata(SvcbRecord::alias(global_target.clone())),
+                        ));
+                        if include_additionals {
+                            // Cross-route Additional MUST be ignored and queried authoritatively on global server.
+                            additionals.push(Record::new(
+                                global_target,
+                                DnsClass::In,
+                                60,
+                                make_rdata(SvcbRecord {
+                                    priority: 1,
+                                    target_name: Name::root(),
+                                    params: vec![SvcParam::Port(9999)],
+                                }),
+                            ));
+                        }
+                    } else {
+                        if from != SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53)), 53) {
+                            return Err(format!(
+                                "split-DNS global target query went to wrong server {from}"
+                            ));
+                        }
+                        answers.push(Record::new(
+                            q.qname.clone(),
+                            DnsClass::In,
+                            60,
+                            make_rdata(SvcbRecord {
+                                priority: 1,
+                                target_name: Name::root(),
+                                params: vec![SvcParam::Port(443)],
+                            }),
+                        ));
+                    }
+                }
+                FuzzServiceBindingScenario::MalformedAnswerRejection => {
+                    // Malformed Answer SVCB RRset -> RFC 9460 §2.2
+                    // rejects entire RRset cleanly.
+                    let mut hdr = Header::new_query(qmsg.header.id);
+                    hdr.qr = true;
+                    hdr.rd = true;
+                    hdr.opcode = Opcode::Query;
+                    hdr.ra = true;
+                    hdr.rcode = Rcode::NoError;
+                    let base = Message {
+                        header: hdr,
+                        questions: qmsg.questions.clone(),
+                        answers: vec![Record::new(
+                            q.qname.clone(),
+                            DnsClass::In,
+                            60,
+                            Rdata::Unknown {
+                                rtype: expected_qtype,
+                                data: vec![0x00, 0x01],
+                            },
+                        )],
+                        authorities: Vec::new(),
+                        additionals: Vec::new(),
+                        edns: None,
+                    };
+                    raw_wire_override = Some(
+                        encode_message(&base, WireMode::Unicast)
+                            .map_err(|err| format!("encode malformed ans failed: {err}"))?,
+                    );
+                }
+            }
+            query_count += 1;
+
+            let wire = if let Some(raw) = raw_wire_override {
+                raw
+            } else {
+                let mut hdr = Header::new_query(qmsg.header.id);
+                hdr.qr = true;
+                hdr.rd = true;
+                hdr.opcode = Opcode::Query;
+                hdr.ra = true;
+                hdr.rcode = rcode;
+                let reply = Message {
+                    header: hdr,
+                    questions: qmsg.questions.clone(),
+                    answers,
+                    authorities,
+                    additionals,
+                    edns: None,
+                };
+                encode_message(&reply, WireMode::Unicast)
+                    .map_err(|err| format!("encode reply failed: {err}"))?
+            };
+            machine.handle_event(
+                LookupEvent::ExchangeResponse {
+                    id,
+                    from,
+                    transport,
+                    packet: &wire,
+                    now: base_now,
+                },
+                &mut cache,
+                &mut tracker,
+                &mut rng,
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_indexed_hop_qname(qname: &Name, prefix: &str) -> Option<usize> {
+    let first = qname.labels().next()?;
+    let (head, tail) = first.split_at_checked(prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix.as_bytes()) {
+        return None;
+    }
+    std::str::from_utf8(tail).ok()?.parse::<usize>().ok()
+}
+
+fn has_unescaped_top_label(fqdn: &str, top_label: &str) -> bool {
+    let Some(without_dot) = fqdn.strip_suffix('.') else {
+        return false;
+    };
+    let Some(prefix) = without_dot.strip_suffix(top_label) else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return true;
+    }
+    let Some(before_dot) = prefix.strip_suffix('.') else {
+        return false;
+    };
+    let backslashes = before_dot
+        .as_bytes()
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    backslashes % 2 == 0
+}
+
+fn verify_service_binding_answer(
+    ans: &ServiceBindingAnswer,
+    trust_ad: bool,
+    no_aaaa: bool,
+) -> Result<(), String> {
+    if !trust_ad && ans.authenticated_data {
+        return Err("authenticated_data must be false when trust_ad is disabled".to_owned());
+    }
+    if ans.service_unavailable
+        && (!ans.endpoints.is_empty()
+            || ans.alias_target.is_some()
+            || !ans.additional_addresses.is_empty())
+    {
+        return Err(format!(
+            "service_unavailable answer must have empty endpoints/alias/additionals: {ans:?}"
+        ));
+    }
+    if let Some(alias) = &ans.alias_target
+        && (alias == "."
+            || !alias.ends_with('.')
+            || alias != &alias.to_ascii_lowercase()
+            || has_unescaped_top_label(alias, "onion"))
+    {
+        return Err(format!("invalid alias_target invariant: {alias:?}"));
+    }
+    for ep in &ans.endpoints {
+        if ep.priority == 0 {
+            return Err(format!(
+                "ServiceMode endpoint carried AliasMode priority 0: {ep:?}"
+            ));
+        }
+        if ep.target == "."
+            || !ep.target.ends_with('.')
+            || ep.target != ep.target.to_ascii_lowercase()
+            || has_unescaped_top_label(&ep.target, "onion")
+        {
+            return Err(format!(
+                "ServiceMode endpoint target must be a lowercase non-root non-.onion FQDN: {:?}",
+                ep.target
+            ));
+        }
+        if ep.no_default_alpn && ep.alpn.is_empty() {
+            return Err(format!(
+                "self-inconsistent endpoint: no_default_alpn without alpn: {ep:?}"
+            ));
+        }
+        for win in ep.mandatory.windows(2) {
+            if let [a, b] = win
+                && a >= b
+            {
+                return Err(format!("mandatory keys not strictly ascending: {ep:?}"));
+            }
+        }
+        for &key in &ep.mandatory {
+            if key == ServiceEndpoint::KEY_MANDATORY || key == 65_535 || !ep.has_param(key) {
+                return Err(format!("invalid mandatory key {key} on endpoint: {ep:?}"));
+            }
+        }
+        for win in ep.unknown_params.windows(2) {
+            if let [(a, _), (b, _)] = win
+                && a >= b
+            {
+                return Err(format!("unknown_params not strictly ascending: {ep:?}"));
+            }
+        }
+        for &(key, _) in &ep.unknown_params {
+            if !(8..=65_534).contains(&key) {
+                return Err(format!("unknown_param key {key} out of range: {ep:?}"));
+            }
+        }
+    }
+    for win in ans.endpoints.windows(2) {
+        if let [prev, next] = win
+            && prev.priority > next.priority
+        {
+            return Err("ServiceMode endpoints not sorted by ascending priority".to_owned());
+        }
+    }
+    for (target, ips) in &ans.additional_addresses {
+        if target == "."
+            || !target.ends_with('.')
+            || *target != target.to_ascii_lowercase()
+            || has_unescaped_top_label(target, "onion")
+            || has_unescaped_top_label(target, "localhost")
+        {
+            return Err(format!("invalid additional_addresses key: {target:?}"));
+        }
+        let referenced = ans.endpoints.iter().any(|ep| ep.target == *target)
+            || ans.alias_target.as_deref() == Some(target.as_str());
+        if !referenced {
+            return Err(format!(
+                "unreferenced target {target:?} in additional_addresses"
+            ));
+        }
+        if ips.is_empty() {
+            return Err(format!("empty IP list in additional_addresses[{target:?}]"));
+        }
+        for (i, ip) in ips.iter().enumerate() {
+            if no_aaaa && ip.is_ipv6() {
+                return Err(format!("IPv6 address {ip} leaked under no_aaaa=true"));
+            }
+            if ips.get(..i).is_some_and(|prefix| prefix.contains(ip)) {
+                return Err(format!(
+                    "duplicate IP {ip} in additional_addresses[{target:?}]"
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1064,7 +2052,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                     if let Some(next) = res {
                         if !*forged_ip
                             && !*wrong_transport
-                            && let Ok(msg) = decode_message(wire, WireMode::Unicast)
+                            && let Ok(msg) = decode_message_resilient(wire, WireMode::Unicast)
                             && response_matches_for_mode(
                                 &cur.query,
                                 &msg,
@@ -3169,6 +4157,11 @@ fn verify_lookup_result(
                 return Err("Pinned selection with mismatched view succeeded".to_owned());
             }
         }
+        LookupResult::ServiceBinding(_) => {
+            return Err(
+                "unexpected LookupResult::ServiceBinding in address/endpoint check".to_owned(),
+            );
+        }
     }
 
     // `.onion.` host must always fail (unless overridden by a non-onion pinned/refresh same-view FQDN).
@@ -3181,8 +4174,12 @@ fn verify_lookup_result(
         && is_onion_name(&name)
     {
         let succeeded = match result {
-            LookupResult::Addresses(Ok(_)) | LookupResult::Endpoints(Ok(())) => true,
-            LookupResult::Addresses(Err(_)) | LookupResult::Endpoints(Err(_)) => false,
+            LookupResult::Addresses(Ok(_))
+            | LookupResult::Endpoints(Ok(()))
+            | LookupResult::ServiceBinding(Ok(_)) => true,
+            LookupResult::Addresses(Err(_))
+            | LookupResult::Endpoints(Err(_))
+            | LookupResult::ServiceBinding(Err(_)) => false,
         };
         if succeeded || !emitted_answers.is_empty() {
             return Err(format!(".onion host {host:?} unexpectedly succeeded"));
@@ -3300,7 +4297,7 @@ fn make_soa_record(zone: Name, class: DnsClass, ttl: u32, minimum: u32) -> Resul
 
 fn route_scope(config: &DnsConfig, owner: &Name) -> CacheScope {
     config
-        .route_for(&owner.to_fqdn())
+        .route_for_name(owner)
         .map_or(CacheScope::Global, CacheScope::from_route)
 }
 
@@ -3490,5 +4487,166 @@ mod tests {
 
         check_structured_exchange(input)
             .expect("DoH structured exchange should accept case-variant QNAME when use_0x20=true");
+    }
+
+    #[test]
+    fn structured_and_raw_service_binding_fuzz_scenarios_pass_oracles() {
+        for cache_max_entries in [1, 2, 16] {
+            for (use_https, port, hops, add, loop_back, scenario) in [
+                (
+                    true,
+                    443,
+                    0,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::AliasChain,
+                ),
+                (
+                    true,
+                    8443,
+                    1,
+                    true,
+                    false,
+                    FuzzServiceBindingScenario::AliasChain,
+                ),
+                (
+                    false,
+                    53,
+                    8,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::AliasChain,
+                ),
+                (
+                    true,
+                    443,
+                    9,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::AliasChain,
+                ),
+                (
+                    true,
+                    443,
+                    2,
+                    true,
+                    false,
+                    FuzzServiceBindingScenario::AliasChain,
+                ),
+                (
+                    true,
+                    443,
+                    2,
+                    false,
+                    true,
+                    FuzzServiceBindingScenario::AliasChain,
+                ),
+                (
+                    true,
+                    443,
+                    3,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::MixedCnameAndAlias,
+                ),
+                (
+                    true,
+                    443,
+                    1,
+                    false,
+                    true,
+                    FuzzServiceBindingScenario::MixedCnameAndAlias,
+                ),
+                (
+                    true,
+                    443,
+                    2,
+                    false,
+                    true,
+                    FuzzServiceBindingScenario::MixedCnameAndAlias,
+                ),
+                (
+                    true,
+                    443,
+                    0,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::MixedAliasAndService,
+                ),
+                (
+                    true,
+                    443,
+                    0,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::AliasDotUnavailable,
+                ),
+                (
+                    true,
+                    443,
+                    0,
+                    true,
+                    false,
+                    FuzzServiceBindingScenario::NegativeCache,
+                ),
+                (
+                    true,
+                    443,
+                    0,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::NegativeCache,
+                ),
+                (
+                    true,
+                    443,
+                    0,
+                    true,
+                    false,
+                    FuzzServiceBindingScenario::MalformedAdditionalFallback,
+                ),
+                (
+                    true,
+                    443,
+                    0,
+                    true,
+                    false,
+                    FuzzServiceBindingScenario::SplitDnsRoute,
+                ),
+                (
+                    true,
+                    443,
+                    0,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::MalformedAnswerRejection,
+                ),
+            ] {
+                check_structured_service_binding(StructuredServiceBindingInput {
+                    seed: 0x9460_0002,
+                    use_https,
+                    port,
+                    alias_hops: hops,
+                    include_additionals: add,
+                    loop_back,
+                    trust_ad: add,
+                    no_aaaa: false,
+                    cache_max_entries,
+                    stale_grace_secs: 30,
+                    scenario,
+                })
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "cache_max_entries={cache_max_entries} scenario={scenario:?} use_https={use_https} hops={hops} add={add} loop_back={loop_back} failed: {err}"
+                    )
+                });
+            }
+        }
+        assert!(has_unescaped_top_label("foo.onion.", "onion"));
+        assert!(!has_unescaped_top_label("foo\\.onion.", "onion"));
+        assert!(has_unescaped_top_label("foo\\\\.onion.", "onion"));
+        assert!(!has_unescaped_top_label("foo\\.localhost.", "localhost"));
+        check_raw_exchange_and_lookup(b"@svcb-alias\n\x00\x01\x02\x03")
+            .expect("raw service-binding fuzz harness should succeed");
     }
 }

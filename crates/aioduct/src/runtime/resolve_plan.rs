@@ -31,6 +31,19 @@ pub(crate) type LocalResolveFuture =
 pub(crate) type LocalEndpointAnswers =
     Pin<Box<dyn Stream<Item = Result<EndpointAnswer, AioductError>> + 'static>>;
 
+/// Boxed `Send` future used for service-binding resolution in
+/// [`SendMode`](crate::mode::SendMode).
+pub(crate) type SendServiceBindingFuture =
+    Pin<Box<dyn Future<Output = Result<ServiceBindingAnswer, AioductError>> + Send + 'static>>;
+
+/// Boxed `!Send` future used for service-binding resolution in
+/// [`LocalMode`](crate::mode::LocalMode).
+pub(crate) type LocalServiceBindingFuture =
+    Pin<Box<dyn Future<Output = Result<ServiceBindingAnswer, AioductError>> + 'static>>;
+
+pub use crate::endpoint_discovery::service_binding::{
+    ServiceBindingAnswer, ServiceBindingQuery, ServiceBindingScheme, ServiceEndpoint,
+};
 pub use crate::endpoint_discovery::types::ResolveRequest;
 
 /// Execution plan produced by [`Resolve::resolve`].
@@ -263,60 +276,57 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
 
             match this.state {
                 ResolveState::Plan(_) => {
-                    let ResolveState::Plan(kind) = mem::replace(this.state, ResolveState::Done)
-                    else {
-                        return Poll::Ready(Err(AioductError::Timeout));
-                    };
-                    match kind {
-                        ResolvePlanKind::Ready(result) => {
-                            if let Some(outcome) = this.finish_branch(result) {
-                                return Poll::Ready(outcome);
-                            }
-                        }
-                        ResolvePlanKind::Async(future) => {
-                            *this.state = ResolveState::Future(R::Mode::lift_send_resolve(future));
-                        }
-                        #[cfg(feature = "dns")]
-                        ResolvePlanKind::SansIo { state, mut request } => {
-                            if let Some(outer) = *this.deadline {
-                                request.deadline =
-                                    Some(request.deadline.map_or(outer, |inner| inner.min(outer)));
-                            }
-                            *this.state = ResolveState::Future(
-                                crate::dns::driver::drive_resolve::<R>(state, request),
-                            );
-                        }
-                        ResolvePlanKind::Delegate { resolver, request } => {
-                            let next = resolver.resolve(request).kind;
-                            *this.state = ResolveState::Plan(next);
-                        }
-                        ResolvePlanKind::WithDeadline { deadline, inner } => {
-                            let narrowed = match *this.deadline {
-                                Some(current) if current <= deadline => current,
-                                _ => {
-                                    this.timer.set(None);
-                                    deadline
+                    if let ResolveState::Plan(kind) = mem::replace(this.state, ResolveState::Done) {
+                        match kind {
+                            ResolvePlanKind::Ready(result) => {
+                                if let Some(outcome) = this.finish_branch(result) {
+                                    return Poll::Ready(outcome);
                                 }
-                            };
-                            *this.deadline = Some(narrowed);
-                            *this.state = ResolveState::Plan(*inner);
-                        }
-                        ResolvePlanKind::Fallback {
-                            primary,
-                            fallback,
-                            request,
-                        } => {
-                            let family = request.address_family;
-                            this.fallbacks.push(PendingFallback {
-                                resolver: fallback,
-                                request: request.clone(),
-                                restore_deadline: *this.deadline,
-                            });
-                            *this.filter_family = Some(family);
-                            *this.state = ResolveState::Plan(ResolvePlanKind::Delegate {
-                                resolver: primary,
-                                request,
-                            });
+                            }
+                            ResolvePlanKind::Async(future) => {
+                                *this.state =
+                                    ResolveState::Future(R::Mode::lift_send_resolve(future));
+                            }
+                            #[cfg(feature = "dns")]
+                            ResolvePlanKind::SansIo { state, mut request } => {
+                                request.deadline =
+                                    narrow_deadline(request.deadline, *this.deadline);
+                                *this.state = ResolveState::Future(
+                                    crate::dns::driver::drive_resolve::<R>(state, request),
+                                );
+                            }
+                            ResolvePlanKind::Delegate {
+                                resolver,
+                                mut request,
+                            } => {
+                                request.deadline =
+                                    narrow_deadline(request.deadline, *this.deadline);
+                                let next = resolver.resolve(request).kind;
+                                *this.state = ResolveState::Plan(next);
+                            }
+                            ResolvePlanKind::WithDeadline { deadline, inner } => {
+                                narrow_outer_deadline(this.deadline, this.timer.as_mut(), deadline);
+                                *this.state = ResolveState::Plan(*inner);
+                            }
+                            ResolvePlanKind::Fallback {
+                                primary,
+                                fallback,
+                                mut request,
+                            } => {
+                                request.deadline =
+                                    narrow_deadline(request.deadline, *this.deadline);
+                                let family = request.address_family;
+                                this.fallbacks.push(PendingFallback {
+                                    resolver: fallback,
+                                    request: request.clone(),
+                                    restore_deadline: *this.deadline,
+                                });
+                                *this.filter_family = Some(family);
+                                *this.state = ResolveState::Plan(ResolvePlanKind::Delegate {
+                                    resolver: primary,
+                                    request,
+                                });
+                            }
                         }
                     }
                 }
@@ -335,18 +345,11 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
                         }
                     }
                     Poll::Pending => {
-                        if let Some(end) = *this.deadline {
-                            if this.timer.is_none() {
-                                this.timer.set(Some(SleepUntil::new(end)));
+                        if poll_active_timer(*this.deadline, this.timer.as_mut(), cx) {
+                            if let Some(outcome) = this.expire_or_fallback() {
+                                return Poll::Ready(outcome);
                             }
-                            if let Some(timer) = this.timer.as_mut().as_pin_mut()
-                                && timer.poll(cx).is_ready()
-                            {
-                                if let Some(outcome) = this.expire_or_fallback() {
-                                    return Poll::Ready(outcome);
-                                }
-                                continue;
-                            }
+                            continue;
                         }
                         return Poll::Pending;
                     }
@@ -357,6 +360,363 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
             }
         }
     }
+}
+
+/// Execution plan produced by [`Resolve::resolve_service_binding`].
+///
+/// Custom resolvers return [`ServiceBindingPlan::ready`],
+/// [`ServiceBindingPlan::from_future`], or [`ServiceBindingPlan::unsupported`].
+/// Built-in combinators and runtime-agnostic DNS backends preserve plan
+/// structure so any [`RuntimeCompletion`] runtime (`tokio`, `smol`, `compio`,
+/// or a custom runtime) can drive the plan via [`ServiceBindingPlan::drive`]
+/// without splitting [`Resolve`] into separate `Send` and `Local` traits.
+#[must_use = "a ServiceBindingPlan does nothing until driven with `.drive::<R>()`"]
+pub struct ServiceBindingPlan {
+    kind: ServiceBindingPlanKind,
+}
+
+enum ServiceBindingPlanKind {
+    Ready(Result<ServiceBindingAnswer, AioductError>),
+    Async(SendServiceBindingFuture),
+    #[cfg(feature = "dns")]
+    SansIo {
+        state: Arc<crate::dns::resolver::DnsResolverState>,
+        query: ServiceBindingQuery,
+    },
+    Delegate {
+        resolver: Arc<dyn Resolve>,
+        query: ServiceBindingQuery,
+    },
+    WithDeadline {
+        deadline: Instant,
+        inner: Box<ServiceBindingPlanKind>,
+    },
+    Fallback {
+        primary: Arc<dyn Resolve>,
+        fallback: Arc<dyn Resolve>,
+        query: ServiceBindingQuery,
+    },
+}
+
+impl ServiceBindingPlan {
+    /// Create an already-completed service-binding plan.
+    pub fn ready(result: Result<ServiceBindingAnswer, AioductError>) -> Self {
+        Self {
+            kind: ServiceBindingPlanKind::Ready(result),
+        }
+    }
+
+    /// Create a service-binding plan backed by a `Send` future.
+    pub fn from_future<F>(future: F) -> Self
+    where
+        F: Future<Output = Result<ServiceBindingAnswer, AioductError>> + Send + 'static,
+    {
+        Self {
+            kind: ServiceBindingPlanKind::Async(Box::pin(future)),
+        }
+    }
+
+    /// Create a plan that yields [`AioductError::Unsupported`].
+    pub fn unsupported() -> Self {
+        Self::ready(Err(AioductError::Unsupported(
+            "resolver does not support SVCB/HTTPS service-binding queries".to_owned(),
+        )))
+    }
+
+    /// Bound execution of this plan by an absolute monotonic deadline.
+    pub fn with_deadline(self, deadline: Option<Instant>) -> Self {
+        match deadline {
+            Some(deadline) => Self {
+                kind: ServiceBindingPlanKind::WithDeadline {
+                    deadline,
+                    inner: Box::new(self.kind),
+                },
+            },
+            None => self,
+        }
+    }
+
+    #[cfg(feature = "dns")]
+    pub(crate) fn sans_io(
+        state: Arc<crate::dns::resolver::DnsResolverState>,
+        query: ServiceBindingQuery,
+    ) -> Self {
+        let deadline = query.deadline;
+        Self {
+            kind: ServiceBindingPlanKind::SansIo { state, query },
+        }
+        .with_deadline(deadline)
+    }
+
+    pub(super) fn delegate(resolver: Arc<dyn Resolve>, query: ServiceBindingQuery) -> Self {
+        let deadline = query.deadline;
+        Self {
+            kind: ServiceBindingPlanKind::Delegate { resolver, query },
+        }
+        .with_deadline(deadline)
+    }
+
+    pub(super) fn fallback(
+        primary: Arc<dyn Resolve>,
+        fallback: Arc<dyn Resolve>,
+        query: ServiceBindingQuery,
+    ) -> Self {
+        let deadline = query.deadline;
+        Self {
+            kind: ServiceBindingPlanKind::Fallback {
+                primary,
+                fallback,
+                query,
+            },
+        }
+        .with_deadline(deadline)
+    }
+
+    /// Drive this plan to completion on runtime `R`.
+    ///
+    /// The returned [`ServiceBindingPlanFuture`] implements `Send` whenever
+    /// `R::Mode` is [`SendMode`](crate::mode::SendMode) and `R::Sleep` is
+    /// `Send` (such as `TokioRuntime` and `SmolRuntime`), and is `!Send` when
+    /// `R::Mode` is [`LocalMode`](crate::mode::LocalMode) (such as
+    /// `CompioRuntime`).
+    pub fn drive<R: RuntimeCompletion>(self) -> ServiceBindingPlanFuture<R> {
+        ServiceBindingPlanFuture {
+            deadline: None,
+            timer: None,
+            fallbacks: Vec::new(),
+            preserved_error: None,
+            state: ServiceBindingState::Plan(self.kind),
+        }
+    }
+}
+
+struct PendingServiceBindingFallback {
+    resolver: Arc<dyn Resolve>,
+    query: ServiceBindingQuery,
+    restore_deadline: Option<Instant>,
+}
+
+enum ServiceBindingState<M: ExecutionMode> {
+    Plan(ServiceBindingPlanKind),
+    Future(M::ServiceBindingFuture),
+    Done,
+}
+
+pin_project! {
+    /// Future produced by [`ServiceBindingPlan::drive`].
+    ///
+    /// Implements `Send` whenever `R::Mode` is [`SendMode`](crate::mode::SendMode)
+    /// and `R::Sleep` is `Send`, and is `!Send` when `R::Mode` is
+    /// [`LocalMode`](crate::mode::LocalMode).
+    #[project = ServiceBindingPlanFutureProj]
+    #[must_use = "futures do nothing unless you `.await` or poll them"]
+    pub struct ServiceBindingPlanFuture<R: RuntimeCompletion> {
+        deadline: Option<Instant>,
+        #[pin]
+        timer: Option<SleepUntil<R>>,
+        fallbacks: Vec<PendingServiceBindingFallback>,
+        preserved_error: Option<AioductError>,
+        state: ServiceBindingState<R::Mode>,
+    }
+}
+
+impl<R: RuntimeCompletion> ServiceBindingPlanFutureProj<'_, R> {
+    fn expire_or_fallback(&mut self) -> Option<Result<ServiceBindingAnswer, AioductError>> {
+        let now = R::now();
+        while let Some(pending) = self.fallbacks.pop() {
+            if pending.restore_deadline.is_none_or(|outer| now < outer) {
+                *self.preserved_error = Some(AioductError::Timeout);
+                *self.deadline = pending.restore_deadline;
+                self.timer.set(None);
+                *self.state = ServiceBindingState::Plan(ServiceBindingPlanKind::Delegate {
+                    resolver: pending.resolver,
+                    query: pending.query,
+                });
+                return None;
+            }
+        }
+        *self.deadline = None;
+        self.timer.set(None);
+        *self.preserved_error = None;
+        *self.state = ServiceBindingState::Done;
+        Some(Err(AioductError::Timeout))
+    }
+
+    fn finish_branch(
+        &mut self,
+        result: Result<ServiceBindingAnswer, AioductError>,
+    ) -> Option<Result<ServiceBindingAnswer, AioductError>> {
+        match result {
+            Ok(answer) => {
+                self.fallbacks.clear();
+                *self.deadline = None;
+                self.timer.set(None);
+                *self.preserved_error = None;
+                *self.state = ServiceBindingState::Done;
+                Some(Ok(answer))
+            }
+            Err(err) => {
+                if let Some(pending) = self.fallbacks.pop() {
+                    let now = R::now();
+                    if pending.restore_deadline.is_some_and(|outer| now >= outer) {
+                        return self.expire_or_fallback();
+                    }
+                    if !matches!(err, AioductError::Unsupported(_)) {
+                        *self.preserved_error = Some(err);
+                    }
+                    *self.deadline = pending.restore_deadline;
+                    self.timer.set(None);
+                    *self.state = ServiceBindingState::Plan(ServiceBindingPlanKind::Delegate {
+                        resolver: pending.resolver,
+                        query: pending.query,
+                    });
+                    return None;
+                }
+                *self.deadline = None;
+                self.timer.set(None);
+                *self.state = ServiceBindingState::Done;
+                let final_err = match (err, self.preserved_error.take()) {
+                    (AioductError::Unsupported(_), Some(prior)) => prior,
+                    (err, _) => err,
+                };
+                Some(Err(final_err))
+            }
+        }
+    }
+}
+
+impl<R: RuntimeCompletion> Future for ServiceBindingPlanFuture<R> {
+    type Output = Result<ServiceBindingAnswer, AioductError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+        loop {
+            if let Some(end) = *this.deadline
+                && R::now() >= end
+            {
+                if let Some(outcome) = this.expire_or_fallback() {
+                    return Poll::Ready(outcome);
+                }
+                continue;
+            }
+
+            match this.state {
+                ServiceBindingState::Plan(_) => {
+                    if let ServiceBindingState::Plan(kind) =
+                        mem::replace(this.state, ServiceBindingState::Done)
+                    {
+                        match kind {
+                            ServiceBindingPlanKind::Ready(result) => {
+                                if let Some(outcome) = this.finish_branch(result) {
+                                    return Poll::Ready(outcome);
+                                }
+                            }
+                            ServiceBindingPlanKind::Async(future) => {
+                                *this.state = ServiceBindingState::Future(
+                                    R::Mode::lift_send_service_binding(future),
+                                );
+                            }
+                            #[cfg(feature = "dns")]
+                            ServiceBindingPlanKind::SansIo { state, mut query } => {
+                                query.deadline = narrow_deadline(query.deadline, *this.deadline);
+                                *this.state = ServiceBindingState::Future(
+                                    crate::dns::driver::drive_service_binding::<R>(state, query),
+                                );
+                            }
+                            ServiceBindingPlanKind::Delegate {
+                                resolver,
+                                mut query,
+                            } => {
+                                query.deadline = narrow_deadline(query.deadline, *this.deadline);
+                                let next = resolver.resolve_service_binding(query).kind;
+                                *this.state = ServiceBindingState::Plan(next);
+                            }
+                            ServiceBindingPlanKind::WithDeadline { deadline, inner } => {
+                                narrow_outer_deadline(this.deadline, this.timer.as_mut(), deadline);
+                                *this.state = ServiceBindingState::Plan(*inner);
+                            }
+                            ServiceBindingPlanKind::Fallback {
+                                primary,
+                                fallback,
+                                mut query,
+                            } => {
+                                query.deadline = narrow_deadline(query.deadline, *this.deadline);
+                                this.fallbacks.push(PendingServiceBindingFallback {
+                                    resolver: fallback,
+                                    query: query.clone(),
+                                    restore_deadline: *this.deadline,
+                                });
+                                *this.state =
+                                    ServiceBindingState::Plan(ServiceBindingPlanKind::Delegate {
+                                        resolver: primary,
+                                        query,
+                                    });
+                            }
+                        }
+                    }
+                }
+                ServiceBindingState::Future(future) => match Pin::new(future).poll(cx) {
+                    Poll::Ready(result) => {
+                        if let Some(end) = *this.deadline
+                            && R::now() >= end
+                        {
+                            if let Some(outcome) = this.expire_or_fallback() {
+                                return Poll::Ready(outcome);
+                            }
+                            continue;
+                        }
+                        if let Some(outcome) = this.finish_branch(result) {
+                            return Poll::Ready(outcome);
+                        }
+                    }
+                    Poll::Pending => {
+                        if poll_active_timer(*this.deadline, this.timer.as_mut(), cx) {
+                            if let Some(outcome) = this.expire_or_fallback() {
+                                return Poll::Ready(outcome);
+                            }
+                            continue;
+                        }
+                        return Poll::Pending;
+                    }
+                },
+                ServiceBindingState::Done => {
+                    return Poll::Ready(Err(AioductError::Timeout));
+                }
+            }
+        }
+    }
+}
+
+fn narrow_outer_deadline<R: RuntimeCompletion>(
+    deadline: &mut Option<Instant>,
+    mut timer: Pin<&mut Option<SleepUntil<R>>>,
+    inner_deadline: Instant,
+) {
+    let narrowed = match *deadline {
+        Some(current) if current <= inner_deadline => current,
+        _ => {
+            timer.set(None);
+            inner_deadline
+        }
+    };
+    *deadline = Some(narrowed);
+}
+
+fn poll_active_timer<R: RuntimeCompletion>(
+    deadline: Option<Instant>,
+    mut timer: Pin<&mut Option<SleepUntil<R>>>,
+    cx: &mut Context<'_>,
+) -> bool {
+    let Some(end) = deadline else {
+        return false;
+    };
+    if timer.is_none() {
+        timer.set(Some(SleepUntil::new(end)));
+    }
+    timer
+        .as_mut()
+        .as_pin_mut()
+        .is_some_and(|sleep| sleep.poll(cx).is_ready())
 }
 
 /// Execution plan produced by [`Resolve::resolve_endpoints`].

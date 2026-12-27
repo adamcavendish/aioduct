@@ -13,6 +13,8 @@ pub(crate) const TYPE_CNAME: u16 = 5;
 pub(crate) const TYPE_SOA: u16 = 6;
 pub(crate) const TYPE_AAAA: u16 = 28;
 pub(crate) const TYPE_OPT: u16 = 41;
+pub(crate) const TYPE_SVCB: u16 = 64;
+pub(crate) const TYPE_HTTPS: u16 = 65;
 
 pub(crate) const RCODE_NOERROR: u16 = 0;
 pub(crate) const RCODE_FORMERR: u16 = 1;
@@ -64,6 +66,76 @@ pub(crate) enum MockRecord {
         ttl: u32,
         minimum: u32,
     },
+    Svcb {
+        name: String,
+        ttl: u32,
+        rtype: u16,
+        priority: u16,
+        target: String,
+        params_wire: Vec<u8>,
+    },
+}
+
+impl MockRecord {
+    pub(crate) fn https_alias(name: &str, ttl: u32, target: &str) -> Self {
+        Self::Svcb {
+            name: name.to_owned(),
+            ttl,
+            rtype: TYPE_HTTPS,
+            priority: 0,
+            target: target.to_owned(),
+            params_wire: Vec::new(),
+        }
+    }
+
+    pub(crate) fn https_service(
+        name: &str,
+        ttl: u32,
+        priority: u16,
+        target: &str,
+        params_wire: Vec<u8>,
+    ) -> Self {
+        Self::Svcb {
+            name: name.to_owned(),
+            ttl,
+            rtype: TYPE_HTTPS,
+            priority,
+            target: target.to_owned(),
+            params_wire,
+        }
+    }
+
+    pub(crate) fn svcb_service(
+        name: &str,
+        ttl: u32,
+        priority: u16,
+        target: &str,
+        params_wire: Vec<u8>,
+    ) -> Self {
+        Self::Svcb {
+            name: name.to_owned(),
+            ttl,
+            rtype: TYPE_SVCB,
+            priority,
+            target: target.to_owned(),
+            params_wire,
+        }
+    }
+}
+
+pub(crate) fn encode_svc_param_wire(key: u16, value: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&key.to_be_bytes());
+    out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+    out.extend_from_slice(value);
+}
+
+pub(crate) fn encode_alpn_param_value(protocols: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for proto in protocols {
+        out.push(proto.len() as u8);
+        out.extend_from_slice(proto);
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -102,6 +174,7 @@ pub(crate) struct MockReply {
     pub(crate) tc: bool,
     pub(crate) answers: Vec<MockRecord>,
     pub(crate) authorities: Vec<MockRecord>,
+    pub(crate) additionals: Vec<MockRecord>,
     pub(crate) gate: Option<ReplyGate>,
     pub(crate) drop_silently: bool,
     pub(crate) spoof_before_reply: Option<Ipv4Addr>,
@@ -115,6 +188,7 @@ impl MockReply {
             tc: false,
             answers,
             authorities: Vec::new(),
+            additionals: Vec::new(),
             gate: None,
             drop_silently: false,
             spoof_before_reply: None,
@@ -132,6 +206,7 @@ impl MockReply {
                 ttl,
                 minimum: ttl,
             }],
+            additionals: Vec::new(),
             gate: None,
             drop_silently: false,
             spoof_before_reply: None,
@@ -149,6 +224,7 @@ impl MockReply {
                 ttl,
                 minimum: ttl,
             }],
+            additionals: Vec::new(),
             gate: None,
             drop_silently: false,
             spoof_before_reply: None,
@@ -162,6 +238,7 @@ impl MockReply {
             tc: false,
             answers: Vec::new(),
             authorities: Vec::new(),
+            additionals: Vec::new(),
             gate: None,
             drop_silently: false,
             spoof_before_reply: None,
@@ -175,6 +252,7 @@ impl MockReply {
             tc: false,
             answers: Vec::new(),
             authorities: Vec::new(),
+            additionals: Vec::new(),
             gate: None,
             drop_silently: false,
             spoof_before_reply: None,
@@ -188,6 +266,7 @@ impl MockReply {
             tc: true,
             answers: Vec::new(),
             authorities: Vec::new(),
+            additionals: Vec::new(),
             gate: None,
             drop_silently: false,
             spoof_before_reply: None,
@@ -201,11 +280,17 @@ impl MockReply {
             tc: false,
             answers: Vec::new(),
             authorities: Vec::new(),
+            additionals: Vec::new(),
             gate: None,
             drop_silently: true,
             spoof_before_reply: None,
             tcp_delivery: TcpDelivery::SingleWrite,
         }
+    }
+
+    pub(crate) fn with_additionals(mut self, additionals: Vec<MockRecord>) -> Self {
+        self.additionals = additionals;
+        self
     }
 
     pub(crate) fn with_gate(mut self, gate: ReplyGate) -> Self {
@@ -256,7 +341,8 @@ impl MockReply {
         out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
         out.extend_from_slice(&(self.answers.len() as u16).to_be_bytes());
         out.extend_from_slice(&(self.authorities.len() as u16).to_be_bytes());
-        out.extend_from_slice(&u16::from(include_opt).to_be_bytes());
+        let arcount = self.additionals.len() + usize::from(include_opt);
+        out.extend_from_slice(&(arcount as u16).to_be_bytes());
 
         // Question section (preserving exact 0x20 case)
         encode_wire_name(qname, &mut out);
@@ -267,6 +353,9 @@ impl MockReply {
             encode_record(rr, &mut out);
         }
         for rr in &self.authorities {
+            encode_record(rr, &mut out);
+        }
+        for rr in &self.additionals {
             encode_record(rr, &mut out);
         }
         if include_opt {
@@ -772,6 +861,25 @@ fn encode_record(rr: &MockRecord, out: &mut Vec<u8>) {
             rdata.extend_from_slice(&60u32.to_be_bytes()); // retry
             rdata.extend_from_slice(&600u32.to_be_bytes()); // expire
             rdata.extend_from_slice(&minimum.to_be_bytes()); // minimum
+            out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(&rdata);
+        }
+        MockRecord::Svcb {
+            name,
+            ttl,
+            rtype,
+            priority,
+            target,
+            params_wire,
+        } => {
+            encode_wire_name(name, out);
+            out.extend_from_slice(&rtype.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes()); // IN
+            out.extend_from_slice(&ttl.to_be_bytes());
+            let mut rdata = Vec::new();
+            rdata.extend_from_slice(&priority.to_be_bytes());
+            encode_wire_name(target, &mut rdata);
+            rdata.extend_from_slice(params_wire);
             out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
             out.extend_from_slice(&rdata);
         }

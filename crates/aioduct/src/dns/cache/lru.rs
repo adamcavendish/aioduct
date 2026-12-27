@@ -156,6 +156,26 @@ where
         self.remove_by_index(tail_idx)
     }
 
+    /// Evicts and returns the least-recently-used entry satisfying `predicate`,
+    /// leaving all non-matching entries in their existing relative LRU order.
+    pub(super) fn remove_lru_matching(
+        &mut self,
+        mut predicate: impl FnMut(&K, &V) -> bool,
+    ) -> Option<(K, V)> {
+        let mut cursor = self.tail;
+        while let Some(idx) = cursor {
+            let (prev, matched) = match self.slots.get(idx) {
+                Some(Slot::Occupied(slot)) => (slot.prev, predicate(&slot.key, &slot.value)),
+                _ => break,
+            };
+            if matched {
+                return self.remove_by_index(idx);
+            }
+            cursor = prev;
+        }
+        None
+    }
+
     /// Removes all entries for which `predicate(&key, &value)` returns `false`,
     /// preserving the relative LRU order of retained entries. Returns the
     /// number of removed entries.

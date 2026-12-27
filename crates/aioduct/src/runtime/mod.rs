@@ -23,8 +23,13 @@ pub use endpoint_resolution::{
 pub use fallback_resolver::FallbackResolver;
 pub use resolve_plan::{
     EndpointPlan, EndpointPlanStream, ResolvePlan, ResolvePlanFuture, ResolveRequest,
+    ServiceBindingAnswer, ServiceBindingPlan, ServiceBindingPlanFuture, ServiceBindingQuery,
+    ServiceBindingScheme, ServiceEndpoint,
 };
-pub(crate) use resolve_plan::{LocalEndpointAnswers, LocalResolveFuture, SendResolveFuture};
+pub(crate) use resolve_plan::{
+    LocalEndpointAnswers, LocalResolveFuture, LocalServiceBindingFuture, SendResolveFuture,
+    SendServiceBindingFuture,
+};
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 pub use system_resolver::SystemResolver;
 pub use traits::{
@@ -51,9 +56,9 @@ use crate::AioductError;
 ///
 /// Built-in combinators ([`StaticResolver`], [`FallbackResolver`]) and the
 /// built-in Sans-IO DNS resolver (`DnsResolver`) preserve plan structure inside
-/// [`ResolvePlan`] and [`EndpointPlan`], allowing both `Send` (`tokio`, `smol`)
-/// and completion-based (`compio`) engines to drive resolution natively without
-/// a separate local resolver trait.
+/// [`ResolvePlan`], [`EndpointPlan`], and [`ServiceBindingPlan`], allowing both
+/// `Send` (`tokio`, `smol`) and completion-based (`compio`) engines to drive
+/// resolution natively without a separate local resolver trait.
 pub trait Resolve: Send + Sync + 'static {
     /// Plan an ordinary hostname lookup for `request`.
     ///
@@ -85,6 +90,18 @@ pub trait Resolve: Send + Sync + 'static {
     ///   `Ok(EndpointAnswer { outcome: EndpointOutcome::Failed(_), .. })`.
     fn resolve_endpoints(&self, _query: EndpointQuery) -> EndpointPlan {
         EndpointPlan::unsupported()
+    }
+
+    /// Plan an RFC 9460 SVCB or HTTPS service-binding lookup for `query`.
+    ///
+    /// Implementations that do not support SVCB / HTTPS queries (such as OS
+    /// `getaddrinfo`-backed resolvers) yield [`AioductError::Unsupported`]
+    /// here by default. Built-in `DnsResolver` and combinators
+    /// ([`StaticResolver`], [`FallbackResolver`]) preserve plan structure
+    /// across all [`RuntimeCompletion`] runtimes via
+    /// [`ServiceBindingPlan::drive`].
+    fn resolve_service_binding(&self, _query: ServiceBindingQuery) -> ServiceBindingPlan {
+        ServiceBindingPlan::unsupported()
     }
 }
 
@@ -128,6 +145,20 @@ impl StaticResolver {
     pub fn add(&mut self, host: String, addrs: Vec<SocketAddr>) {
         self.overrides.insert(host, addrs);
     }
+
+    fn has_override_for_dns_host(&self, host: &str) -> bool {
+        let target = host.strip_suffix('.').unwrap_or(host);
+        if target.is_empty() {
+            return false;
+        }
+        if self.overrides.contains_key(host) {
+            return true;
+        }
+        self.overrides.keys().any(|key| {
+            let key_norm = key.strip_suffix('.').unwrap_or(key);
+            !key_norm.is_empty() && key_norm.eq_ignore_ascii_case(target)
+        })
+    }
 }
 
 impl Resolve for StaticResolver {
@@ -163,6 +194,21 @@ impl Resolve for StaticResolver {
             query.host, query.port
         ));
         EndpointPlan::from_stream(stream::iter([Err(error)])).with_deadline(deadline)
+    }
+
+    fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
+        let deadline = query.deadline;
+        if let Err(err) = query.scheme.validate() {
+            return ServiceBindingPlan::ready(Err(err)).with_deadline(deadline);
+        }
+        if self.has_override_for_dns_host(&query.host) {
+            return ServiceBindingPlan::ready(Ok(ServiceBindingAnswer::empty()))
+                .with_deadline(deadline);
+        }
+        if let Some(ref fallback) = self.fallback {
+            return ServiceBindingPlan::delegate(fallback.clone(), query);
+        }
+        ServiceBindingPlan::unsupported().with_deadline(deadline)
     }
 }
 
@@ -321,17 +367,24 @@ mod plan_tests {
             assert_send::<ResolvePlanFuture<R>>();
             assert_send::<EndpointPlanStream<R>>();
             assert_unpin::<EndpointPlanStream<R>>();
+            assert_send::<ServiceBindingPlanFuture<R>>();
         }
 
         assert_send::<ResolvePlan>();
         assert_send::<EndpointPlan>();
+        assert_send::<ServiceBindingPlan>();
         assert_send_sync::<ResolveRequest>();
+        assert_send_sync::<ServiceBindingQuery>();
+        assert_send_sync::<ServiceBindingAnswer>();
         assert_unpin::<ResolvePlanFuture<LocalOnlyRuntime>>();
         assert_unpin::<EndpointPlanStream<LocalOnlyRuntime>>();
+        assert_unpin::<ServiceBindingPlanFuture<LocalOnlyRuntime>>();
         assert_send::<ResolvePlanFuture<TestRuntime>>();
         assert_unpin::<ResolvePlanFuture<TestRuntime>>();
         assert_send::<EndpointPlanStream<TestRuntime>>();
         assert_unpin::<EndpointPlanStream<TestRuntime>>();
+        assert_send::<ServiceBindingPlanFuture<TestRuntime>>();
+        assert_unpin::<ServiceBindingPlanFuture<TestRuntime>>();
 
         #[cfg(feature = "tokio")]
         {
@@ -339,6 +392,7 @@ mod plan_tests {
             assert_send::<ResolvePlanFuture<TokioRuntime>>();
             assert_send::<EndpointPlanStream<TokioRuntime>>();
             assert_unpin::<EndpointPlanStream<TokioRuntime>>();
+            assert_send::<ServiceBindingPlanFuture<TokioRuntime>>();
         }
         #[cfg(feature = "smol")]
         {
@@ -347,11 +401,14 @@ mod plan_tests {
             assert_unpin::<ResolvePlanFuture<SmolRuntime>>();
             assert_send::<EndpointPlanStream<SmolRuntime>>();
             assert_unpin::<EndpointPlanStream<SmolRuntime>>();
+            assert_send::<ServiceBindingPlanFuture<SmolRuntime>>();
+            assert_unpin::<ServiceBindingPlanFuture<SmolRuntime>>();
         }
         #[cfg(feature = "compio")]
         {
             assert_unpin::<ResolvePlanFuture<CompioRuntime>>();
             assert_unpin::<EndpointPlanStream<CompioRuntime>>();
+            assert_unpin::<ServiceBindingPlanFuture<CompioRuntime>>();
         }
     }
 
@@ -393,6 +450,13 @@ mod plan_tests {
                 .poll_next(&mut cx)
                 .is_pending()
         );
+
+        let mut binding_fut = std::pin::pin!(
+            ServiceBindingPlan::from_future(std::future::pending())
+                .with_deadline(Some(Instant::now() + Duration::from_secs(5)))
+                .drive::<EarlyWakeRuntime>()
+        );
+        assert!(binding_fut.as_mut().poll(&mut cx).is_pending());
     }
 
     #[test]
@@ -466,6 +530,394 @@ mod plan_tests {
     #[test]
     fn resolve_plan_and_endpoint_plan_drive_on_compio() {
         assert_drives_plans::<CompioRuntime>("local.example", "10.0.0.6:8080".parse().unwrap());
+    }
+
+    #[test]
+    fn service_binding_plan_and_combinators_work_across_send_and_local_modes() {
+        struct BindingResolver {
+            answer: Result<ServiceBindingAnswer, AioductError>,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl Resolve for BindingResolver {
+            fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                ResolvePlan::ready(Ok(Vec::new()))
+            }
+
+            fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let res = self.answer.clone();
+                ServiceBindingPlan::from_future(async move { res }).with_deadline(query.deadline)
+            }
+        }
+
+        struct DefaultOnlyResolver;
+        impl Resolve for DefaultOnlyResolver {
+            fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                ResolvePlan::ready(Ok(Vec::new()))
+            }
+        }
+
+        let mut ep = ServiceEndpoint::new(1, "cdn.example.test.");
+        ep.alpn = vec![b"h3".to_vec()];
+        ep.mandatory = vec![ServiceEndpoint::KEY_ALPN];
+        assert!(ep.is_compatible(&[ServiceEndpoint::KEY_ALPN], &[]));
+
+        fn drive_suite<R: RuntimeCompletion>() {
+            let mut ep = ServiceEndpoint::new(1, "cdn.example.test.");
+            ep.alpn = vec![b"h3".to_vec()];
+            let mut ok_ans = ServiceBindingAnswer::empty();
+            ok_ans.endpoints.push(ep);
+
+            R::block_on(async {
+                // Smoke-check dummy `Resolve::resolve` stubs on helper resolvers.
+                assert!(
+                    DefaultOnlyResolver
+                        .resolve(ResolveRequest::new("stub.test", 443))
+                        .drive::<R>()
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(
+                    BindingResolver {
+                        answer: Ok(ok_ans.clone()),
+                        calls: Arc::new(AtomicUsize::new(0)),
+                    }
+                    .resolve(ResolveRequest::new("stub.test", 443))
+                    .drive::<R>()
+                    .await
+                    .unwrap()
+                    .is_empty()
+                );
+                // 1. Default Resolve impl yields Unsupported.
+                let err = DefaultOnlyResolver
+                    .resolve_service_binding(ServiceBindingQuery::https("example.test", 443))
+                    .drive::<R>()
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, AioductError::Unsupported(_)));
+
+                // 2. FallbackResolver: Unsupported primary falls back to supporting secondary.
+                let secondary_calls = Arc::new(AtomicUsize::new(0));
+                let fb1 = FallbackResolver::new(
+                    DefaultOnlyResolver,
+                    BindingResolver {
+                        answer: Ok(ok_ans.clone()),
+                        calls: Arc::clone(&secondary_calls),
+                    },
+                );
+                let got = fb1
+                    .resolve_service_binding(ServiceBindingQuery::https("example.test", 443))
+                    .drive::<R>()
+                    .await
+                    .unwrap();
+                assert_eq!(got, ok_ans);
+                assert_eq!(secondary_calls.load(Ordering::SeqCst), 1);
+
+                // 3. FallbackResolver: Ok(empty) from primary does NOT invoke fallback.
+                let unused_calls = Arc::new(AtomicUsize::new(0));
+                let fb2 = FallbackResolver::new(
+                    BindingResolver {
+                        answer: Ok(ServiceBindingAnswer::empty()),
+                        calls: Arc::new(AtomicUsize::new(0)),
+                    },
+                    BindingResolver {
+                        answer: Ok(ok_ans.clone()),
+                        calls: Arc::clone(&unused_calls),
+                    },
+                );
+                let empty_got = fb2
+                    .resolve_service_binding(ServiceBindingQuery::https("plain.example.test", 443))
+                    .drive::<R>()
+                    .await
+                    .unwrap();
+                assert!(empty_got.is_empty());
+                assert_eq!(unused_calls.load(Ordering::SeqCst), 0);
+
+                // 4. FallbackResolver: real error from primary is preserved if fallback is Unsupported.
+                let fb3 = FallbackResolver::new(
+                    BindingResolver {
+                        answer: Err(io::Error::new(io::ErrorKind::TimedOut, "upstream timeout").into()),
+                        calls: Arc::new(AtomicUsize::new(0)),
+                    },
+                    DefaultOnlyResolver,
+                );
+                let preserved = fb3
+                    .resolve_service_binding(ServiceBindingQuery::https("fail.example.test", 443))
+                    .drive::<R>()
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(preserved, AioductError::Io(ref io) if io.kind() == io::ErrorKind::TimedOut),
+                    "expected primary timeout error to be preserved over Unsupported fallback, got {preserved:?}"
+                );
+
+                // 5. StaticResolver: override returns Ok(empty) without calling fallback
+                //    (matching ASCII case-insensitively with optional trailing dot);
+                //    unmatched host delegates to fallback; no fallback yields Unsupported.
+                let fb_calls = Arc::new(AtomicUsize::new(0));
+                let mut sr = StaticResolver::with_fallback(BindingResolver {
+                    answer: Ok(ok_ans.clone()),
+                    calls: Arc::clone(&fb_calls),
+                });
+                sr.add(
+                    "pinned.example.test".into(),
+                    vec!["127.0.0.1:443".parse().unwrap()],
+                );
+                for variant in [
+                    "pinned.example.test",
+                    "pinned.example.test.",
+                    "PINNED.EXAMPLE.TEST.",
+                ] {
+                    let pinned = sr
+                        .resolve_service_binding(ServiceBindingQuery::https(variant, 443))
+                        .drive::<R>()
+                        .await
+                        .unwrap();
+                    assert!(pinned.is_empty());
+                }
+                assert_eq!(fb_calls.load(Ordering::SeqCst), 0);
+
+                let delegated = sr
+                    .resolve_service_binding(ServiceBindingQuery::https("other.example.test", 443))
+                    .drive::<R>()
+                    .await
+                    .unwrap();
+                assert_eq!(delegated, ok_ans);
+                assert_eq!(fb_calls.load(Ordering::SeqCst), 1);
+
+                let bare_static = StaticResolver::new(None);
+                assert!(matches!(
+                    bare_static
+                        .resolve_service_binding(ServiceBindingQuery::https("miss.example.test", 443))
+                        .drive::<R>()
+                        .await,
+                    Err(AioductError::Unsupported(_))
+                ));
+
+                // 5b. StaticResolver never conflates "" with "." and validates
+                //     RFC 9460 §9 scheme rules even when a static override matches.
+                let static_addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+                let mut dot_static = StaticResolver::new(None);
+                dot_static.add(".".to_owned(), vec![static_addr]);
+                dot_static.add("pinned.example.test".to_owned(), vec![static_addr]);
+                assert!(matches!(
+                    dot_static
+                        .resolve_service_binding(ServiceBindingQuery::https("", 443))
+                        .drive::<R>()
+                        .await,
+                    Err(AioductError::Unsupported(_))
+                ));
+                assert!(matches!(
+                    dot_static
+                        .resolve_service_binding(ServiceBindingQuery::https(".", 443))
+                        .drive::<R>()
+                        .await,
+                    Err(AioductError::Unsupported(_))
+                ));
+                assert!(matches!(
+                    dot_static
+                        .resolve_service_binding(ServiceBindingQuery::svcb(
+                            "https",
+                            "pinned.example.test",
+                        ))
+                        .drive::<R>()
+                        .await,
+                    Err(AioductError::InvalidConfig {
+                        field: "service_binding.scheme",
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    dot_static
+                        .resolve_service_binding(ServiceBindingQuery::svcb(
+                            "",
+                            "pinned.example.test",
+                        ))
+                        .drive::<R>()
+                        .await,
+                    Err(AioductError::InvalidConfig {
+                        field: "service_binding.scheme",
+                        ..
+                    })
+                ));
+
+                // 6. Expired deadline yields Timeout, nested WithDeadline narrows
+                //    in both directions, ClientResolver returns Unsupported, and
+                //    Fallback with expired outer deadline times out cleanly.
+                let expired = ServiceBindingPlan::from_future(std::future::pending())
+                    .with_deadline(Some(R::now()))
+                    .drive::<R>()
+                    .await;
+                assert!(matches!(expired, Err(AioductError::Timeout)));
+
+                let far = R::now() + Duration::from_secs(60);
+                let near = R::now() + Duration::from_millis(20);
+                let narrowed_inner = ServiceBindingPlan::from_future(std::future::pending())
+                    .with_deadline(Some(near))
+                    .with_deadline(Some(far))
+                    .drive::<R>()
+                    .await;
+                assert!(matches!(narrowed_inner, Err(AioductError::Timeout)));
+
+                let narrowed_outer = ServiceBindingPlan::from_future(std::future::pending())
+                    .with_deadline(Some(far))
+                    .with_deadline(Some(R::now()))
+                    .drive::<R>()
+                    .await;
+                assert!(matches!(narrowed_outer, Err(AioductError::Timeout)));
+
+                #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+                {
+                    let client_res = crate::runtime::system_resolver::for_client(Arc::new(
+                        crate::runtime::system_resolver::SystemResolver,
+                    ));
+                    assert!(matches!(
+                        client_res
+                            .resolve_service_binding(ServiceBindingQuery::https(
+                                "sys.example.test",
+                                443
+                            ))
+                            .drive::<R>()
+                            .await,
+                        Err(AioductError::Unsupported(_))
+                    ));
+                }
+
+                // Fallback where outer deadline has already elapsed when branch A fails.
+                let expired_fb = FallbackResolver::new(
+                    BindingResolver {
+                        answer: Err(AioductError::Unsupported("not supported".to_owned())),
+                        calls: Arc::new(AtomicUsize::new(0)),
+                    },
+                    BindingResolver {
+                        answer: Ok(ServiceBindingAnswer::empty()),
+                        calls: Arc::new(AtomicUsize::new(0)),
+                    },
+                )
+                .resolve_service_binding(
+                    ServiceBindingQuery::https("late.example.test", 443)
+                        .with_deadline(Some(R::now())),
+                )
+                .drive::<R>()
+                .await;
+                assert!(matches!(expired_fb, Err(AioductError::Timeout)));
+
+                // 7. Nested FallbackResolver preserves inner-deadline Timeout on branch B
+                //    even after branch A failed and a trailing branch returns Unsupported.
+                struct InnerTimeoutResolver {
+                    deadline: Instant,
+                }
+                impl Resolve for InnerTimeoutResolver {
+                    fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                        ResolvePlan::ready(Ok(Vec::new()))
+                    }
+
+                    fn resolve_service_binding(&self, _query: ServiceBindingQuery) -> ServiceBindingPlan {
+                        ServiceBindingPlan::from_future(std::future::pending())
+                            .with_deadline(Some(self.deadline))
+                    }
+                }
+
+                let inner_to = InnerTimeoutResolver { deadline: R::now() };
+                assert!(
+                    inner_to
+                        .resolve(ResolveRequest::new("stub.test", 443))
+                        .drive::<R>()
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                let nested = FallbackResolver::new(
+                    FallbackResolver::new(
+                        BindingResolver {
+                            answer: Err(io::Error::new(
+                                io::ErrorKind::ConnectionRefused,
+                                "branch a refused",
+                            )
+                            .into()),
+                            calls: Arc::new(AtomicUsize::new(0)),
+                        },
+                        inner_to,
+                    ),
+                    DefaultOnlyResolver,
+                );
+                let nested_err = nested
+                    .resolve_service_binding(ServiceBindingQuery::https("nested.example.test", 443))
+                    .drive::<R>()
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(nested_err, AioductError::Timeout),
+                    "inner-deadline Timeout on branch B must not be masked by earlier branch A error: {nested_err:?}"
+                );
+
+                // 8. Outer `.with_deadline(...)` narrows `query.deadline` across Delegate & Fallback.
+                struct DeadlineCaptureResolver {
+                    observed: Arc<std::sync::Mutex<Option<Instant>>>,
+                }
+                impl Resolve for DeadlineCaptureResolver {
+                    fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                        ResolvePlan::ready(Ok(Vec::new()))
+                    }
+
+                    fn resolve_service_binding(
+                        &self,
+                        query: ServiceBindingQuery,
+                    ) -> ServiceBindingPlan {
+                        *self.observed.lock().unwrap() = query.deadline;
+                        ServiceBindingPlan::ready(Ok(ServiceBindingAnswer::empty()))
+                    }
+                }
+                let observed = Arc::new(std::sync::Mutex::new(None));
+                let outer_dl = R::now() + Duration::from_secs(3);
+                let capture_res = DeadlineCaptureResolver {
+                    observed: Arc::clone(&observed),
+                };
+                assert!(
+                    capture_res
+                        .resolve(ResolveRequest::new("stub.test", 443))
+                        .drive::<R>()
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                let chained = FallbackResolver::new(
+                    DefaultOnlyResolver,
+                    StaticResolver::with_fallback(capture_res),
+                );
+                let _ = chained
+                    .resolve_service_binding(ServiceBindingQuery::https("narrow.example.test", 443))
+                    .with_deadline(Some(outer_dl))
+                    .drive::<R>()
+                    .await
+                    .unwrap();
+                assert_eq!(*observed.lock().unwrap(), Some(outer_dl));
+
+                // 9. FallbackResolver recovers when branch A's inner deadline fires
+                //    during Poll::Pending while the outer deadline is still open.
+                let fallback_after_inner_timeout = FallbackResolver::new(
+                    InnerTimeoutResolver {
+                        deadline: R::now() + Duration::from_millis(10),
+                    },
+                    BindingResolver {
+                        answer: Ok(ok_ans.clone()),
+                        calls: Arc::new(AtomicUsize::new(0)),
+                    },
+                )
+                .resolve_service_binding(ServiceBindingQuery::https("fb-timer.example.test", 443))
+                .with_deadline(Some(R::now() + Duration::from_secs(5)))
+                .drive::<R>()
+                .await
+                .unwrap();
+                assert_eq!(fallback_after_inner_timeout, ok_ans);
+            })
+            .unwrap();
+        }
+
+        drive_suite::<TestRuntime>();
+        drive_suite::<LocalOnlyRuntime>();
     }
 }
 

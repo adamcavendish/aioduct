@@ -271,6 +271,44 @@ pub(crate) struct NegativeEntryInput<'a> {
     pub(crate) meta: CacheEntryMeta,
 }
 
+/// All cached RR types tracked across CNAME / `NXDOMAIN` exclusivity checks.
+const ALL_CACHED_RECORD_TYPES: [RecordType; 5] = [
+    RecordType::A,
+    RecordType::Aaaa,
+    RecordType::Cname,
+    RecordType::Svcb,
+    RecordType::Https,
+];
+
+/// Non-`CNAME` cached RR types mutually exclusive with `CNAME` (RFC 1034 §3.6.2).
+const NON_CNAME_RECORD_TYPES: [RecordType; 4] = [
+    RecordType::A,
+    RecordType::Aaaa,
+    RecordType::Svcb,
+    RecordType::Https,
+];
+
+/// RFC 2181 §5.4.1 trustworthiness rank of a cached positive DNS RRset.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum CacheRank {
+    /// Derived from a DNS Answer section (highest trust; eligible for direct
+    /// queries and always supersedes [`Self::Additional`]).
+    #[default]
+    Answer,
+    /// Derived opportunistically from a DNS Additional section for a specific
+    /// initiating query name (`referred_by`, canonical ASCII lowercase).
+    ///
+    /// Lower trust per RFC 2181 §5.4.1 / RFC 9460 §4.3: never overwrites or
+    /// evicts retained Answer-rank or negative entries, never returned by
+    /// [`DnsCache::lookup`], [`DnsCache::lookup_stale`], or [`DnsCache::peek`],
+    /// and isolated to lookups originating from the same `referred_by` name.
+    Additional {
+        /// Canonical lowercase QNAME that initiated the lookup whose response
+        /// carried this Additional-section record.
+        referred_by: Name,
+    },
+}
+
 /// Outcome of attempting to insert a positive or negative entry into
 /// [`DnsCache`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,6 +323,14 @@ pub(crate) enum CacheInsertOutcome {
     /// Positive insert was rejected because the RRset was empty; callers must
     /// use [`DnsCache::insert_negative`] for negative answers.
     RejectedEmptyRrset,
+    /// Additional-section insert was skipped because a retained higher-rank
+    /// (`Answer` or `Negative`) entry already exists for the key (RFC 2181
+    /// §5.4.1).
+    RejectedLowerRank,
+    /// Additional-section insert was skipped because the cache is at capacity
+    /// with retained Answer-rank entries, which lower-rank Additional records
+    /// may not evict.
+    NotCachedCapacityFull,
     /// Computed effective TTL was zero, so the entry was not cached and any
     /// prior entry for the key was removed.
     NotCachedZeroTtl,
@@ -308,6 +354,8 @@ impl CacheInsertOutcome {
             Self::Cached { valid_until } => Some(valid_until),
             Self::Disabled
             | Self::RejectedEmptyRrset
+            | Self::RejectedLowerRank
+            | Self::NotCachedCapacityFull
             | Self::NotCachedZeroTtl
             | Self::NotCachedInvalidSoa
             | Self::NotCachedClockOverflow => None,
@@ -338,6 +386,8 @@ pub(crate) struct CachedPositive {
     /// Whether the upstream response carried the DNSSEC Authenticated Data
     /// (`AD`) bit.
     pub(crate) authenticated_data: bool,
+    /// RFC 2181 §5.4.1 trustworthiness rank (`Answer` vs `Additional`).
+    pub(crate) rank: CacheRank,
     /// Monotonic instant when this entry was cached.
     pub(crate) inserted_at: Instant,
     /// Exclusive monotonic expiration instant (fresh strictly while
@@ -422,9 +472,36 @@ impl CacheEntry {
     }
 
     /// Returns `true` if this entry should still be retained in cache at `now`
-    /// (either fresh or within `stale_grace`).
+    /// (fresh, or an Answer-rank / negative entry within `stale_grace`).
+    ///
+    /// Expired [`CacheRank::Additional`] entries are never eligible for
+    /// RFC 8767 serve-stale and are evicted immediately upon expiry.
     pub(crate) fn is_retained(&self, now: Instant, stale_grace: Duration) -> bool {
-        self.is_fresh(now) || self.is_within_stale_grace(now, stale_grace)
+        self.is_fresh(now)
+            || (self.is_answer_rank() && self.is_within_stale_grace(now, stale_grace))
+    }
+
+    /// Returns `true` when this entry is an Answer-rank positive RRset or a
+    /// negative Answer/Authority entry (excluding lower-rank Additional data).
+    fn is_answer_rank(&self) -> bool {
+        match self {
+            Self::Positive(entry) => matches!(entry.rank, CacheRank::Answer),
+            Self::Negative(_) => true,
+        }
+    }
+
+    /// Returns `true` when this entry is visible to a lookup initiated for
+    /// canonical lowercase `origin`: always `true` for Answer-rank and Negative
+    /// entries, and `true` for [`CacheRank::Additional`] only when
+    /// `referred_by == origin` (preventing cross-domain Additional poisoning).
+    fn is_visible_to_origin(&self, origin: &Name) -> bool {
+        match self {
+            Self::Positive(entry) => match &entry.rank {
+                CacheRank::Answer => true,
+                CacheRank::Additional { referred_by } => referred_by == origin,
+            },
+            Self::Negative(_) => true,
+        }
     }
 
     /// Returns the monotonic instant when this entry was cached.
@@ -496,6 +573,26 @@ pub(crate) struct DnsCache {
     config: DnsCacheConfig,
     generation: u64,
     lru: BoundedLru<CacheKey, CacheEntry>,
+    /// Exact count of currently stored [`CacheRank::Additional`] entries,
+    /// enabling O(1) capacity checks and Answer-before-Additional eviction
+    /// priority without scanning the LRU when no Additional entries exist.
+    additional_entries: usize,
+    /// Last monotonic timestamp at which [`Self::purge_expired`] completed a
+    /// full sweep, turning repeated purges at the same timestamp into O(1).
+    last_purge_at: Option<Instant>,
+}
+
+/// Freshness window used by [`DnsCache::check_answer_rank_conflict`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictWindow {
+    /// Reject conflicts against fresh (`now < valid_until`) Answer-rank entries
+    /// only (used when evaluating whether an incoming Additional RR can be
+    /// accepted for the current transaction).
+    FreshOnly,
+    /// Reject conflicts against retained (fresh or stale-grace) Answer-rank and
+    /// negative entries (used when deciding whether an Additional RR may write
+    /// into a cache slot).
+    RetainedSlots,
 }
 
 impl Default for DnsCache {
@@ -519,6 +616,8 @@ impl DnsCache {
             config: normalized,
             generation,
             lru: BoundedLru::new(normalized.max_entries),
+            additional_entries: 0,
+            last_purge_at: None,
         }
     }
 
@@ -558,35 +657,137 @@ impl DnsCache {
         self.lru.is_empty()
     }
 
+    /// Returns the number of currently stored [`CacheRank::Additional`] entries.
+    #[cfg(test)]
+    pub(crate) const fn additional_len(&self) -> usize {
+        self.additional_entries
+    }
+
     /// Removes all entries while preserving `config` and `generation`.
     pub(crate) fn clear(&mut self) {
         self.lru.clear();
+        self.additional_entries = 0;
+        self.last_purge_at = None;
+    }
+
+    fn store_entry(&mut self, key: CacheKey, entry: CacheEntry) {
+        if self
+            .last_purge_at
+            .is_some_and(|last| entry.valid_until() <= last)
+        {
+            self.last_purge_at = None;
+        }
+        if let Some(idx) = self.lru.index_of(&key) {
+            if let Some(existing) = self.lru.get_by_index(idx)
+                && !existing.is_answer_rank()
+            {
+                self.additional_entries = self.additional_entries.saturating_sub(1);
+            }
+        } else if self.lru.len() >= self.config.max_entries {
+            // RFC 2181 §5.4.1 priority order: when at capacity, always evict a
+            // lower-rank Additional entry before ever evicting an Answer-rank
+            // or negative entry.
+            if !self.remove_oldest_additional() {
+                let _ = self.lru.pop_lru();
+            }
+        }
+        let is_answer = entry.is_answer_rank();
+        if self.lru.insert(key, entry) && !is_answer {
+            self.additional_entries += 1;
+        }
+    }
+
+    fn remove_key(&mut self, key: &CacheKey) -> Option<CacheEntry> {
+        let removed = self.lru.remove(key);
+        if removed.as_ref().is_some_and(|e| !e.is_answer_rank()) {
+            self.additional_entries = self.additional_entries.saturating_sub(1);
+        }
+        removed
+    }
+
+    fn remove_index(&mut self, idx: usize) -> Option<(CacheKey, CacheEntry)> {
+        let removed = self.lru.remove_by_index(idx);
+        if removed.as_ref().is_some_and(|(_, e)| !e.is_answer_rank()) {
+            self.additional_entries = self.additional_entries.saturating_sub(1);
+        }
+        removed
+    }
+
+    fn remove_oldest_additional(&mut self) -> bool {
+        if self.additional_entries == 0 {
+            return false;
+        }
+        let removed = self
+            .lru
+            .remove_lru_matching(|_, entry| !entry.is_answer_rank())
+            .is_some();
+        self.additional_entries = self.additional_entries.saturating_sub(usize::from(removed));
+        removed
     }
 
     /// Removes the entry for `key`, if present, returning `true` if an entry
     /// was evicted.
     pub(crate) fn invalidate(&mut self, key: &CacheKey) -> bool {
-        self.lru.remove(key).is_some()
+        self.remove_key(key).is_some()
+    }
+
+    /// Removes all non-`CNAME` cached entries (`A`, `AAAA`, `SVCB`, `HTTPS`)
+    /// at `(name, scope)` (used when an Answer-rank `CNAME` supersedes prior
+    /// data per RFC 1034 §3.6.2 and RFC 8767 §7).
+    pub(crate) fn invalidate_non_cname_for_owner(&mut self, name: &Name, scope: &CacheScope) {
+        for rtype in NON_CNAME_RECORD_TYPES {
+            let key = CacheKey::new(name.clone(), rtype, scope.clone());
+            self.remove_key(&key);
+        }
     }
 
     /// Evicts all entries whose freshness and serve-stale grace window have
     /// elapsed at `now`, preserving the relative LRU order of remaining
     /// entries. Returns the number of evicted entries.
     pub(crate) fn purge_expired(&mut self, now: Instant) -> usize {
+        if self.last_purge_at == Some(now) {
+            return 0;
+        }
         let stale_grace = self.config.stale_grace;
-        self.lru
-            .retain(|_, entry| entry.is_retained(now, stale_grace))
+        let mut removed_additional = 0usize;
+        let removed = self.lru.retain(|_, entry| {
+            let keep = entry.is_retained(now, stale_grace);
+            if !keep && !entry.is_answer_rank() {
+                removed_additional += 1;
+            }
+            keep
+        });
+        self.additional_entries = self.additional_entries.saturating_sub(removed_additional);
+        self.last_purge_at = Some(now);
+        removed
     }
 
-    /// Looks up a fresh (`now < valid_until`) entry for `key`.
+    /// Looks up a fresh (`now < valid_until`) Answer-rank entry for `key`.
     ///
-    /// - Fresh hits are promoted to MRU and returned.
+    /// - Fresh Answer-rank (and negative) hits are promoted to MRU and
+    ///   returned.
+    /// - Lower-rank [`CacheRank::Additional`] entries are never returned here
+    ///   (RFC 2181 §5.4.1 / RFC 9460 §4.3), preserving them intact while
+    ///   retained for same-origin [`Self::lookup_for_origin`].
     /// - Expired entries (`now >= valid_until`) are never returned: if they lie
     ///   within `stale_grace`, they are retained without LRU promotion for
     ///   [`Self::lookup_stale`]; otherwise they are evicted immediately.
     pub(crate) fn lookup(&mut self, key: &CacheKey, now: Instant) -> Option<&CacheEntry> {
         let idx = self.lru.index_of(key)?;
         let entry = self.lru.get_by_index(idx)?;
+
+        if !entry.is_answer_rank() {
+            //= references/rfc/rfc9460.txt#section-4.3
+            //# According to Section 5.4.1 of [RFC2181], "Unauthenticated RRs
+            //# received and cached from ... the additional data section ... should
+            //# not be cached in such a way that they would ever be returned as
+            //# answers to a received query.  They may be returned as additional
+            //# information where appropriate."
+            if !entry.is_retained(now, self.config.stale_grace) {
+                self.remove_index(idx);
+            }
+            return None;
+        }
 
         //= references/rfc/rfc2308.txt#section-5
         //# This TTL decrements in a similar manner to a normal cached answer and
@@ -598,22 +799,90 @@ impl DnsCache {
         }
 
         if !entry.is_within_stale_grace(now, self.config.stale_grace) {
-            self.lru.remove_by_index(idx);
+            self.remove_index(idx);
         }
         None
     }
 
-    /// Looks up an expired entry inside the RFC 8767 serve-stale grace window
-    /// `[valid_until, valid_until + stale_grace)` when `stale_grace > 0`.
+    /// Looks up a fresh (`now < valid_until`) entry for `key` visible to
+    /// canonical lowercase initiating query `origin`: accepts any fresh
+    /// Answer-rank or Negative entry, plus a fresh [`CacheRank::Additional`]
+    /// entry only if it was referred by `origin` (RFC 2181 §5.4.1, RFC 9460
+    /// §§4.3, 5).
+    pub(crate) fn lookup_for_origin(
+        &mut self,
+        key: &CacheKey,
+        origin: &Name,
+        now: Instant,
+    ) -> Option<&CacheEntry> {
+        let idx = self.lru.index_of(key)?;
+        let entry = self.lru.get_by_index(idx)?;
+
+        if !entry.is_fresh(now) {
+            if !entry.is_retained(now, self.config.stale_grace) {
+                self.remove_index(idx);
+            }
+            return None;
+        }
+        if !entry.is_visible_to_origin(origin) {
+            return None;
+        }
+
+        self.lru.promote(idx);
+        self.lru.get_by_index(idx)
+    }
+
+    /// Non-mutating lookup returning a fresh (`now < valid_until`) entry for
+    /// `key` visible to canonical lowercase initiating query `origin` without
+    /// altering LRU recency or evicting expired entries (used during atomic
+    /// staged cached-Additional chain validation).
+    pub(crate) fn peek_for_origin(
+        &self,
+        key: &CacheKey,
+        origin: &Name,
+        now: Instant,
+    ) -> Option<&CacheEntry> {
+        let idx = self.lru.index_of(key)?;
+        let entry = self.lru.get_by_index(idx)?;
+        (entry.is_fresh(now) && entry.is_visible_to_origin(origin)).then_some(entry)
+    }
+
+    /// Test-only helper returning any fresh entry regardless of origin so tests
+    /// can assert complete absence of poisoned Additional entries.
+    #[cfg(test)]
+    pub(crate) fn lookup_any_fresh(&mut self, key: &CacheKey, now: Instant) -> Option<&CacheEntry> {
+        let idx = self.lru.index_of(key)?;
+        let entry = self.lru.get_by_index(idx)?;
+        if entry.is_fresh(now) {
+            self.lru.promote(idx);
+            return self.lru.get_by_index(idx);
+        }
+        if !entry.is_retained(now, self.config.stale_grace) {
+            self.remove_index(idx);
+        }
+        None
+    }
+
+    /// Looks up an expired Answer-rank entry inside the RFC 8767 serve-stale
+    /// grace window `[valid_until, valid_until + stale_grace)` when
+    /// `stale_grace > 0`.
     ///
     /// - Fresh entries (`now < valid_until`) return `None` without eviction
     ///   (callers should consult [`Self::lookup`] for fresh answers).
+    /// - Lower-rank [`CacheRank::Additional`] entries are never served as stale
+    ///   answers.
     /// - Expired entries inside `stale_grace` are promoted to MRU and returned.
     /// - Expired entries past `valid_until + stale_grace` (or any expired entry
     ///   when `stale_grace == Duration::ZERO`) are evicted immediately.
     pub(crate) fn lookup_stale(&mut self, key: &CacheKey, now: Instant) -> Option<&CacheEntry> {
         let idx = self.lru.index_of(key)?;
         let entry = self.lru.get_by_index(idx)?;
+        if !entry.is_answer_rank() {
+            if !entry.is_retained(now, self.config.stale_grace) {
+                self.remove_index(idx);
+            }
+            return None;
+        }
         if entry.is_fresh(now) {
             return None;
         }
@@ -627,16 +896,16 @@ impl DnsCache {
             return self.lru.get_by_index(idx);
         }
 
-        self.lru.remove_by_index(idx);
+        self.remove_index(idx);
         None
     }
 
-    /// Non-mutating lookup returning a fresh (`now < valid_until`) entry
-    /// without altering LRU recency or evicting expired entries.
+    /// Non-mutating lookup returning a fresh (`now < valid_until`) Answer-rank
+    /// entry without altering LRU recency or evicting expired entries.
     pub(crate) fn peek(&self, key: &CacheKey, now: Instant) -> Option<&CacheEntry> {
         let idx = self.lru.index_of(key)?;
         let entry = self.lru.get_by_index(idx)?;
-        entry.is_fresh(now).then_some(entry)
+        (entry.is_answer_rank() && entry.is_fresh(now)).then_some(entry)
     }
 
     /// Inserts a validated positive RRset for `key` at `now`.
@@ -654,7 +923,256 @@ impl DnsCache {
     pub(crate) fn insert_positive(
         &mut self,
         key: CacheKey,
+        input: PositiveEntryInput,
+        now: Instant,
+    ) -> CacheInsertOutcome {
+        self.insert_positive_with_rank(key, input, CacheRank::Answer, now)
+    }
+
+    /// Opportunistically inserts a validated Additional-section positive RRset
+    /// (RFC 9460 §5) under [`CacheRank::Additional`] tagged with the canonical
+    /// lowercase `referred_by` initiating query name.
+    ///
+    /// Enforces RFC 2181 §5.4.1 trustworthiness ordering and RFC 1034 §3.6.2
+    /// CNAME exclusivity:
+    /// - Never inherits DNSSEC `AD` from an outer response (RFC 4035 §3.2.3).
+    /// - Never overwrites or removes a retained higher-rank (`Answer` or
+    ///   `Negative`) entry for `key`.
+    /// - Never violates CNAME exclusivity against retained Answer-rank entries
+    ///   at the same `(name, scope)`.
+    /// - Never evicts a retained Answer-rank entry when the cache is full.
+    pub(crate) fn insert_additional_positive(
+        &mut self,
+        key: CacheKey,
         mut input: PositiveEntryInput,
+        referred_by: &Name,
+        now: Instant,
+    ) -> CacheInsertOutcome {
+        // RFC 4035 §3.2.3 / RFC 9460 §4.3: the outer AD bit only attests to
+        // Answer and Authority sections; unvalidated Additional records must
+        // never be marked DNSSEC-authenticated.
+        input.meta.authenticated_data = false;
+        self.insert_positive_with_rank(
+            key,
+            input,
+            CacheRank::Additional {
+                referred_by: referred_by.to_lowercase(),
+            },
+            now,
+        )
+    }
+
+    /// Evicts any lower-rank [`CacheRank::Additional`] entries stored for
+    /// `(name, scope)` across `A`, `AAAA`, `CNAME`, `SVCB`, and `HTTPS`
+    /// (for example when an authoritative Answer-rank `NXDOMAIN` arrives for
+    /// `name`), leaving Answer-rank entries untouched.
+    pub(crate) fn invalidate_additional_for_owner(&mut self, name: &Name, scope: &CacheScope) {
+        if self.additional_entries == 0 {
+            return;
+        }
+        for rtype in ALL_CACHED_RECORD_TYPES {
+            let key = CacheKey::new(name.clone(), rtype, scope.clone());
+            if let Some(idx) = self.lru.index_of(&key)
+                && let Some(existing) = self.lru.get_by_index(idx)
+                && !existing.is_answer_rank()
+            {
+                self.remove_index(idx);
+            }
+        }
+    }
+
+    /// Returns `true` if `DnsCache` currently holds any **fresh** trusted
+    /// Answer-rank `NXDOMAIN` entry at `(name, scope)` across `A`, `AAAA`,
+    /// `CNAME`, `SVCB`, or `HTTPS` (RFC 2308 §2.1).
+    pub(crate) fn has_fresh_answer_rank_nxdomain_for_owner(
+        &self,
+        name: &Name,
+        scope: &CacheScope,
+        now: Instant,
+    ) -> bool {
+        for check_type in ALL_CACHED_RECORD_TYPES {
+            let check_key = CacheKey::new(name.clone(), check_type, scope.clone());
+            if self.has_fresh_answer_rank_nxdomain(&check_key, now) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if `DnsCache` currently holds a **fresh** Answer-rank
+    /// entry that conflicts with accepting a lower-rank Additional-section
+    /// record for `key` (RFC 2181 §5.4.1, RFC 1034 §3.6.2, RFC 2308 §2.1).
+    pub(crate) fn has_fresh_answer_rank_conflict(&self, key: &CacheKey, now: Instant) -> bool {
+        self.check_answer_rank_conflict(key, now, ConflictWindow::FreshOnly)
+    }
+
+    /// Returns `true` if `DnsCache` currently holds a **retained** (fresh or
+    /// stale-grace) Answer-rank or negative entry that prevents caching a
+    /// lower-rank Additional-section record for `key` (RFC 2181 §5.4.1,
+    /// RFC 1034 §3.6.2, RFC 2308 §2.1, RFC 8767 §7).
+    pub(crate) fn additional_conflicts_with_answer_rank(
+        &self,
+        key: &CacheKey,
+        now: Instant,
+    ) -> bool {
+        self.check_answer_rank_conflict(key, now, ConflictWindow::RetainedSlots)
+    }
+
+    /// Checks same-key Answer-rank protection (for any [`RecordType`]) and
+    /// cross-type conflicts over `ALL_CACHED_RECORD_TYPES` for `key`.
+    fn check_answer_rank_conflict(
+        &self,
+        key: &CacheKey,
+        now: Instant,
+        window: ConflictWindow,
+    ) -> bool {
+        let stale_grace = self.config.stale_grace;
+
+        // 1. Check the exact same key directly first so Answer-rank protection
+        //    applies uniformly even to record types outside
+        //    `ALL_CACHED_RECORD_TYPES` (such as `TXT` or `SRV`).
+        if let Some(existing) = self
+            .lru
+            .index_of(key)
+            .and_then(|i| self.lru.get_by_index(i))
+            && existing.is_answer_rank()
+        {
+            let blocks = match window {
+                ConflictWindow::RetainedSlots => existing.is_retained(now, stale_grace),
+                ConflictWindow::FreshOnly => match existing {
+                    CacheEntry::Positive(_) => existing.is_fresh(now),
+                    CacheEntry::Negative(neg) => neg.trust_negative_responses && neg.is_fresh(now),
+                },
+            };
+            if blocks {
+                return true;
+            }
+        }
+
+        let target_is_cname = key.rtype() == RecordType::Cname;
+
+        // 2. Check cross-type NXDOMAIN and CNAME exclusivity across all cached
+        //    query types at `(name, scope)`.
+        for check_type in ALL_CACHED_RECORD_TYPES {
+            if check_type == key.rtype() {
+                continue;
+            }
+            let probe = CacheKey::new(key.name().clone(), check_type, key.scope().clone());
+            let Some(existing) = self
+                .lru
+                .index_of(&probe)
+                .and_then(|i| self.lru.get_by_index(i))
+            else {
+                continue;
+            };
+            if !existing.is_answer_rank() {
+                continue;
+            }
+
+            // Cross-type trusted fresh NXDOMAIN applies to all record types at
+            // `(name, scope)` (RFC 2308 §2.1).
+            if matches!(
+                existing,
+                CacheEntry::Negative(neg)
+                    if neg.kind == NegativeKind::NxDomain
+                        && neg.trust_negative_responses
+                        && neg.is_fresh(now)
+            ) {
+                return true;
+            }
+
+            // CNAME vs non-CNAME exclusivity (RFC 1034 §3.6.2, RFC 8767 §7).
+            if target_is_cname {
+                let conflicts = match existing {
+                    CacheEntry::Positive(_) => match window {
+                        ConflictWindow::RetainedSlots => existing.is_retained(now, stale_grace),
+                        ConflictWindow::FreshOnly => existing.is_fresh(now),
+                    },
+                    CacheEntry::Negative(neg) => neg.trust_negative_responses && neg.is_fresh(now),
+                };
+                if conflicts {
+                    return true;
+                }
+            } else if check_type == RecordType::Cname && matches!(existing, CacheEntry::Positive(_))
+            {
+                let conflicts = match window {
+                    ConflictWindow::RetainedSlots => existing.is_retained(now, stale_grace),
+                    ConflictWindow::FreshOnly => existing.is_fresh(now),
+                };
+                if conflicts {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn has_fresh_answer_rank_nxdomain(&self, key: &CacheKey, now: Instant) -> bool {
+        self.lru
+            .index_of(key)
+            .and_then(|idx| self.lru.get_by_index(idx))
+            .is_some_and(|existing| {
+                matches!(
+                    existing,
+                    CacheEntry::Negative(neg)
+                        if neg.kind == NegativeKind::NxDomain
+                            && neg.trust_negative_responses
+                            && neg.is_fresh(now)
+                )
+            })
+    }
+
+    fn invalidate_lower_rank_conflicts(&mut self, key: &CacheKey) {
+        if self.additional_entries == 0 {
+            return;
+        }
+        let conflicting: &[RecordType] = if key.rtype() == RecordType::Cname {
+            &NON_CNAME_RECORD_TYPES
+        } else {
+            &[RecordType::Cname]
+        };
+        for &other_type in conflicting {
+            let other_key = CacheKey::new(key.name().clone(), other_type, key.scope().clone());
+            if let Some(idx) = self.lru.index_of(&other_key)
+                && let Some(existing) = self.lru.get_by_index(idx)
+                && !existing.is_answer_rank()
+            {
+                self.remove_index(idx);
+            }
+        }
+    }
+
+    /// Evicts any lower-rank [`CacheRank::Additional`] entry stored for `key`
+    /// as well as conflicting lower-rank Additional entries (`CNAME` vs
+    /// non-`CNAME`) at `(key.name(), key.scope())`, leaving all Answer-rank and
+    /// negative entries untouched.
+    pub(crate) fn evict_additional_for_key_and_conflicts(&mut self, key: &CacheKey) {
+        if self.additional_entries == 0 {
+            return;
+        }
+        if let Some(idx) = self.lru.index_of(key)
+            && let Some(existing) = self.lru.get_by_index(idx)
+            && !existing.is_answer_rank()
+        {
+            self.remove_index(idx);
+        }
+        self.invalidate_lower_rank_conflicts(key);
+    }
+
+    fn evict_on_non_cacheable_positive(&mut self, key: &CacheKey, rank: &CacheRank) {
+        if matches!(rank, CacheRank::Answer) {
+            self.remove_key(key);
+            self.invalidate_lower_rank_conflicts(key);
+        } else {
+            self.evict_additional_for_key_and_conflicts(key);
+        }
+    }
+
+    fn insert_positive_with_rank(
+        &mut self,
+        key: CacheKey,
+        mut input: PositiveEntryInput,
+        rank: CacheRank,
         now: Instant,
     ) -> CacheInsertOutcome {
         if input.records.is_empty() {
@@ -662,6 +1180,11 @@ impl DnsCache {
         }
         if self.config.max_entries == 0 {
             return CacheInsertOutcome::Disabled;
+        }
+
+        let is_answer = matches!(rank, CacheRank::Answer);
+        if !is_answer && self.additional_conflicts_with_answer_rank(&key, now) {
+            return CacheInsertOutcome::RejectedLowerRank;
         }
 
         //= references/rfc/rfc2181.txt#section-5.2
@@ -692,14 +1215,32 @@ impl DnsCache {
         //# beyond the current transaction explicitly extends to it being
         //# unusable even for stale fallback, as it is not to be cached at all.
         if effective.is_zero() {
-            self.lru.remove(&key);
+            self.evict_on_non_cacheable_positive(&key, &rank);
             return CacheInsertOutcome::NotCachedZeroTtl;
         }
 
         let Some(valid_until) = now.checked_add(effective) else {
-            self.lru.remove(&key);
+            self.evict_on_non_cacheable_positive(&key, &rank);
             return CacheInsertOutcome::NotCachedClockOverflow;
         };
+
+        // Reclaim any lower-rank conflicting CNAME / non-CNAME entries at the
+        // same `(name, scope)` BEFORE checking capacity eviction so replacing
+        // a conflicting Additional entry never spuriously evicts an unrelated
+        // LRU slot (and Answer-rank inserts always evict lower-rank conflicts).
+        self.invalidate_lower_rank_conflicts(&key);
+
+        // Never let a lower-rank Additional insert evict a retained Answer-rank
+        // entry from a full cache.
+        if !is_answer
+            && self.lru.index_of(&key).is_none()
+            && self.lru.len() >= self.config.max_entries
+        {
+            self.purge_expired(now);
+            if self.lru.len() >= self.config.max_entries && !self.remove_oldest_additional() {
+                return CacheInsertOutcome::NotCachedCapacityFull;
+            }
+        }
 
         let uniform_ttl = effective.as_secs().min(u64::from(MAX_TTL)) as u32;
         for record in &mut input.records {
@@ -714,10 +1255,11 @@ impl DnsCache {
             responder: input.meta.responder,
             trust_negative_responses: input.meta.trust_negative_responses,
             authenticated_data: input.meta.authenticated_data,
+            rank,
             inserted_at: now,
             valid_until,
         });
-        self.lru.insert(key, entry);
+        self.store_entry(key, entry);
         CacheInsertOutcome::Cached { valid_until }
     }
 
@@ -733,7 +1275,8 @@ impl DnsCache {
     ///   (`min(soa.ttl, effective_ttl(soa.minimum))`), further bounded by
     ///   optional `chain_min_ttl` and clamped to `max_negative_ttl`.
     /// - If SOA validation fails or the computed TTL is zero, does not cache
-    ///   and removes any stale prior entry for `key`.
+    ///   and removes any stale prior entry for `key` (and, when trusted,
+    ///   invalidates contradicted lower-rank Additional entries).
     pub(crate) fn insert_negative(
         &mut self,
         key: CacheKey,
@@ -744,16 +1287,32 @@ impl DnsCache {
             return CacheInsertOutcome::Disabled;
         }
 
+        // RFC 2308 §2.1 + RFC 2181 §5.4.1 + RFC 1034 §3.6.2: a trusted
+        // authoritative NXDOMAIN supersedes all lower-rank Additional entries
+        // for `(name, scope)`, and a trusted NODATA supersedes any lower-rank
+        // Additional CNAME, even when the reply carries no cacheable SOA.
+        if input.meta.trust_negative_responses {
+            match input.kind {
+                NegativeKind::NxDomain => {
+                    self.invalidate_additional_for_owner(key.name(), key.scope());
+                }
+                NegativeKind::NoData if key.rtype() != RecordType::Cname => {
+                    self.invalidate_lower_rank_conflicts(&key);
+                }
+                NegativeKind::NoData => {}
+            }
+        }
+
         //= references/rfc/rfc2308.txt#section-5
         //# Negative responses without SOA records SHOULD NOT be cached as there
         //# is no way to prevent the negative responses looping forever between a
         //# pair of servers even with a short TTL.
         let Some(soa_record) = input.soa_record else {
-            self.lru.remove(&key);
+            self.remove_key(&key);
             return CacheInsertOutcome::NotCachedInvalidSoa;
         };
         if soa_record.class != DnsClass::In {
-            self.lru.remove(&key);
+            self.remove_key(&key);
             return CacheInsertOutcome::NotCachedInvalidSoa;
         }
 
@@ -765,9 +1324,10 @@ impl DnsCache {
         //# When the authoritative server creates this record its TTL
         //# is taken from the minimum of the SOA.MINIMUM field and SOA's TTL.
         let Some(mut neg_ttl_secs) = negative_ttl(soa_record, input.target_name) else {
-            self.lru.remove(&key);
+            self.remove_key(&key);
             return CacheInsertOutcome::NotCachedInvalidSoa;
         };
+
         if let Some(bound) = input.chain_min_ttl {
             neg_ttl_secs = neg_ttl_secs.min(effective_ttl(bound));
         }
@@ -776,12 +1336,12 @@ impl DnsCache {
             Duration::from_secs(u64::from(neg_ttl_secs)).min(self.config.max_negative_ttl);
 
         if effective.is_zero() {
-            self.lru.remove(&key);
+            self.remove_key(&key);
             return CacheInsertOutcome::NotCachedZeroTtl;
         }
 
         let Some(valid_until) = now.checked_add(effective) else {
-            self.lru.remove(&key);
+            self.remove_key(&key);
             return CacheInsertOutcome::NotCachedClockOverflow;
         };
 
@@ -794,7 +1354,7 @@ impl DnsCache {
             inserted_at: now,
             valid_until,
         });
-        self.lru.insert(key, entry);
+        self.store_entry(key, entry);
         CacheInsertOutcome::Cached { valid_until }
     }
 }

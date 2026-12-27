@@ -30,8 +30,8 @@ pub(crate) use header::{HEADER_LEN, Header, Opcode, Rcode, decode_header};
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use message::{
     DEFAULT_EDNS_UDP_PAYLOAD_SIZE, MAX_DNS_MESSAGE_LEN, MAX_MESSAGE_QUESTIONS, MAX_MESSAGE_RECORDS,
-    Message, QueryOptions, build_query, decode_message, encode_message, encode_message_compressed,
-    encode_query,
+    Message, QueryOptions, build_query, decode_message, decode_message_resilient, encode_message,
+    encode_message_compressed, encode_query,
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use name::{Labels, MAX_COMPRESSION_HOPS, MAX_LABEL_LEN, MAX_NAME_WIRE_LEN, Name};

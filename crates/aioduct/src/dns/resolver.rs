@@ -15,10 +15,14 @@ use super::machine::lookup::LookupMachineConfig;
 use super::servers::{ServerTracker, SharedServerTracker};
 use super::system_conf::reloader::SystemConfig;
 use crate::AioductError;
-use crate::runtime::{EndpointPlan, EndpointQuery, Resolve, ResolvePlan, ResolveRequest};
+use crate::runtime::{
+    EndpointPlan, EndpointQuery, Resolve, ResolvePlan, ResolveRequest, ServiceBindingPlan,
+    ServiceBindingQuery,
+};
 
 /// Shared synchronous state owned by [`DnsResolver`] and referenced by
-/// [`ResolvePlan`] / [`EndpointPlan`] while a lookup is driven on a runtime.
+/// [`ResolvePlan`], [`EndpointPlan`], and [`ServiceBindingPlan`] while a lookup
+/// is driven on a runtime.
 ///
 /// Always `Send + Sync + 'static`: holds no runtime handles; pooled TCP, DoT,
 /// and DoH connections live inside [`DnsConnPool`] scoped to the resolver and
@@ -48,15 +52,16 @@ impl DnsResolverState {
 
 /// Runtime-agnostic Sans-IO DNS stub resolver supporting UDP, automatic TCP
 /// fallback, optional DNS-over-TLS (`dot`) and DNS-over-HTTPS (`doh`),
-/// positive/negative caching, split-DNS routing, and streaming endpoint
-/// discovery.
+/// positive/negative caching, split-DNS routing, streaming endpoint discovery,
+/// and RFC 9460 SVCB / HTTPS service-binding resolution.
 ///
 /// `DnsResolver` holds no runtime handles and is always
 /// `Clone + Send + Sync + 'static`. Pooled TCP, DoT, and DoH connections are
 /// managed internally per resolver and calling runtime scope and torn down on
 /// resolver or runtime drop. The same resolver instance can be used on
 /// `TokioClient`, `SmolClient`, `CompioClient`, blocking clients, or driven
-/// directly via [`ResolvePlan::drive`] and [`EndpointPlan::drive`].
+/// directly via [`ResolvePlan::drive`], [`EndpointPlan::drive`], and
+/// [`ServiceBindingPlan::drive`].
 ///
 /// # Runtime Transport Selection and Connection Reuse
 ///
@@ -212,6 +217,10 @@ impl Resolve for DnsResolver {
 
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
         EndpointPlan::sans_io(Arc::clone(&self.state), query)
+    }
+
+    fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
+        ServiceBindingPlan::sans_io(Arc::clone(&self.state), query)
     }
 }
 

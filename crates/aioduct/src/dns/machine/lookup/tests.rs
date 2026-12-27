@@ -3745,3 +3745,30 @@ fn route_probe_edge_cases_hosts_fallback_concurrent_probes_and_malformed_sources
     );
     assert_eq!(deduped_v4, vec!["192.0.2.1:443".parse().unwrap()]);
 }
+
+#[test]
+fn family_cname_pointing_to_root_fails_inconsistent() {
+    let mut env = TestEnv::new(true);
+    let req = ResolveRequest::new("root-cname.example.test.", 443)
+        .with_address_family(AddressFamily::Ipv4Only);
+    let (mut m, acts) = env.start_resolve(req);
+    let q = take_single_query(acts);
+    let out = env.respond(
+        &mut m,
+        &q,
+        Rcode::NoError,
+        vec![Record::new(
+            name("root-cname.example.test."),
+            DnsClass::In,
+            60,
+            Rdata::Cname(Name::root()),
+        )],
+        vec![],
+    );
+    assert!(matches!(
+        out.as_slice(),
+        [LookupAction::Finish(LookupResult::Addresses(Err(
+            AioductError::Io(_)
+        )))]
+    ));
+}
