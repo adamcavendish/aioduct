@@ -283,7 +283,14 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     }
 
     #[cfg(target_os = "linux")]
-    /// Bind outgoing connections to a specific network interface (Linux only).
+    /// Bind outgoing TCP and HTTP/3 UDP connections to a specific network
+    /// interface via `SO_BINDTODEVICE` (Linux only).
+    ///
+    /// An empty name or a name containing interior NUL bytes fails
+    /// [`build`](Self::build) with [`crate::error::AioductError::InvalidConfig`].
+    /// Combining `.interface(...)` with `.h3_udp_socket_factory(...)` while
+    /// HTTP/3 is enabled fails [`build`](Self::build) with
+    /// [`crate::error::AioductError::Unsupported`].
     pub fn interface(mut self, name: impl Into<String>) -> Self {
         self.interface = Some(name.into());
         self
@@ -869,7 +876,18 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     }
 
     #[cfg(feature = "rustls")]
-    /// Set the TLS connector for HTTPS.
+    /// Set a custom TLS connector for HTTPS and HTTP/3.
+    ///
+    /// Combining `.tls(...)` with TLS builder modifiers
+    /// ([`min_tls_version`](Self::min_tls_version),
+    /// [`max_tls_version`](Self::max_tls_version),
+    /// [`add_root_certificates`](Self::add_root_certificates),
+    /// [`identity`](Self::identity), [`add_crls`](Self::add_crls), or
+    /// [`danger_accept_invalid_hostnames`](Self::danger_accept_invalid_hostnames))
+    /// fails [`build`](Self::build) with
+    /// [`crate::error::AioductError::InvalidConfig`] rather than silently
+    /// discarding the custom connector. [`tls_sni`](Self::tls_sni) updates
+    /// `enable_sni` in place on the custom connector.
     pub fn tls(mut self, connector: crate::tls::RustlsConnector) -> Self {
         self.tls = Some(Arc::new(connector));
         self
@@ -898,6 +916,11 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
 
     #[cfg(feature = "rustls")]
     /// Accept invalid TLS certificates (INSECURE — for testing/dev only).
+    ///
+    /// This installs a custom [`crate::tls::RustlsConnector`] via
+    /// [`tls`](Self::tls), so combining it with TLS builder modifiers fails
+    /// [`build`](Self::build) with
+    /// [`crate::error::AioductError::InvalidConfig`].
     pub fn danger_accept_invalid_certs(self) -> Self {
         self.tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
     }

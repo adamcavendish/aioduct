@@ -77,6 +77,13 @@ impl ConnectionMetrics {
         }
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) fn observe_establishment_failed(&self, error: &crate::error::AioductError) {
+        if let Some(owner) = self.observation.as_ref() {
+            owner.establishment_failed(error);
+        }
+    }
+
     pub(crate) fn reserve_eligibility(
         &self,
         reusable: bool,

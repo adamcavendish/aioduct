@@ -12,7 +12,6 @@ fn h3_client() -> HttpEngine<TokioRuntime, TcpConnector> {
     HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap()
@@ -223,4 +222,70 @@ async fn h3_response_trailers_fail_closed() {
     // The unsupported trailer abandoned the only live exchange.
     assert_eq!(counter.connections(), 2);
     assert_eq!(counter.requests(), 2);
+}
+
+#[tokio::test]
+async fn h3_default_max_field_section_size_rejects_oversized_response_headers_and_config_allows_them()
+ {
+    let oversized_value = "a".repeat(20 * 1024);
+    let server_value = oversized_value.clone();
+    let (addr, cert_der, _) =
+        aioduct_test_server::h3::h3_server_streaming(move |_request, mut stream| {
+            let value = server_value.clone();
+            async move {
+                while matches!(stream.recv_data().await, Ok(Some(_))) {}
+                let _ = stream
+                    .send_response(
+                        http::Response::builder()
+                            .status(http::StatusCode::OK)
+                            .header("x-large", value)
+                            .body(())
+                            .unwrap(),
+                    )
+                    .await;
+                let _ = stream.finish().await;
+            }
+        })
+        .await;
+
+    let ca = aioduct::tls::Certificate::from_der(cert_der.to_vec());
+    // Also verifies `.add_root_certificates(&[ca]).http3(true)` works without `.tls(...)`.
+    let default_client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .add_root_certificates(std::slice::from_ref(&ca))
+        .http3(true)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let err = default_client
+        .get(&format!("https://localhost:{}/oversized", addr.port()))
+        .unwrap()
+        .send()
+        .await
+        .expect_err("default 16 KiB max_field_section_size must reject 20 KiB response header");
+    assert!(
+        err.http_protocol().is_some(),
+        "expected HTTP/3 protocol rejection for oversized headers, got {err:?}"
+    );
+
+    let larger_client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .add_root_certificates(&[ca])
+        .http3(true)
+        .http3_config(aioduct::Http3Config::new().max_field_section_size(64 * 1024))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let resp = larger_client
+        .get(&format!("https://localhost:{}/oversized", addr.port()))
+        .unwrap()
+        .send()
+        .await
+        .expect("64 KiB max_field_section_size must accept 20 KiB response header");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(resp.version(), http::Version::HTTP_3);
+    assert_eq!(
+        resp.headers().get("x-large").unwrap().as_bytes(),
+        oversized_value.as_bytes()
+    );
 }

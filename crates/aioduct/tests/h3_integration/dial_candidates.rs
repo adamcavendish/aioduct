@@ -10,7 +10,6 @@ fn client(addrs: &[SocketAddr], limit: usize) -> HttpEngine<TokioRuntime, TcpCon
         .pool_max_connections_per_key(limit)
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .build()
         .unwrap()
 }

@@ -2,8 +2,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::error::AioductError;
 use crate::message_signatures::{
     AutomaticMessageSignature, MessageSignatureAsyncSigner, MessageSignatureConfig,
     MessageSignatureLocalAsyncSigner,
@@ -63,27 +61,33 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
     /// Enable or disable HTTP/3 as the default for direct HTTPS requests.
     ///
     /// Explicit HTTP/1.x and HTTP/2 requests still use TCP. The `upgrade()`
-    /// helper selects HTTP/1.1.
-    pub fn http3(mut self, enable: bool) -> Result<Self, AioductError> {
+    /// helper selects HTTP/1.1. HTTP/3 uses the builder's configured TLS
+    /// settings (defaulting to WebPKI roots, or custom TLS modifiers /
+    /// `.tls(...)`) when [`build`](Self::build) runs.
+    pub fn http3(mut self, enable: bool) -> Self {
         if enable {
-            self.enable_h3()?;
+            self.h3_enabled = true;
             self.prefer_h3 = true;
         } else {
             self.h3_enabled = false;
             self.prefer_h3 = false;
         }
-        Ok(self)
+        self
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     /// Enable automatic HTTP/3 upgrade via Alt-Svc headers.
-    pub fn alt_svc_h3(mut self, enable: bool) -> Result<Self, AioductError> {
+    ///
+    /// HTTP/3 uses the builder's configured TLS settings (defaulting to WebPKI
+    /// roots, or custom TLS modifiers / `.tls(...)`) when
+    /// [`build`](Self::build) runs.
+    pub fn alt_svc_h3(mut self, enable: bool) -> Self {
         if enable {
-            self.enable_h3()?;
+            self.h3_enabled = true;
         } else if !self.prefer_h3 {
             self.h3_enabled = false;
         }
-        Ok(self)
+        self
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -102,10 +106,11 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     /// Configure HTTP/3 (QUIC) transport parameters such as flow-control windows,
-    /// keep-alive interval, idle timeout, and MTU settings.
+    /// keep-alive interval, idle timeout, MTU settings, and `max_field_section_size`.
     ///
     /// Invalid values are validated when [`build`](Self::build) is called,
-    /// returning [`AioductError::InvalidConfig`] or [`AioductError::ZeroLimit`].
+    /// returning [`crate::error::AioductError::InvalidConfig`] or
+    /// [`crate::error::AioductError::ZeroLimit`].
     pub fn http3_config(mut self, config: crate::http3::Http3Config) -> Self {
         self.h3_config = Some(config);
         self
@@ -116,23 +121,16 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
     ///
     /// When set, aioduct delegates both shared and exclusive QUIC socket
     /// creation to `factory` instead of binding OS UDP sockets directly.
+    /// On Linux, combining a custom factory with `.interface(...)` while
+    /// HTTP/3 is enabled fails [`build`](Self::build) with
+    /// [`crate::error::AioductError::Unsupported`] because custom factories
+    /// cannot enforce `SO_BINDTODEVICE`.
     pub fn h3_udp_socket_factory(
         mut self,
         factory: Arc<dyn crate::h3_transport::H3UdpSocketFactory>,
     ) -> Self {
         self.h3_udp_socket_factory = Some(factory);
         self
-    }
-
-    #[cfg(all(feature = "http3", feature = "rustls"))]
-    fn enable_h3(&mut self) -> Result<(), AioductError> {
-        if self.tls.is_none() {
-            return Err(AioductError::Tls(
-                crate::tls::TlsError::ConnectorNotConfigured,
-            ));
-        }
-        self.h3_enabled = true;
-        Ok(())
     }
 }
 

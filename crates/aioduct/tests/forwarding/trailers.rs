@@ -681,7 +681,6 @@ async fn forward_request_trailers_to_h3_fail_closed() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .build()
         .unwrap();
     let request = Request::builder()
@@ -735,7 +734,6 @@ async fn forward_request_trailers_to_h3_fail_closed_when_response_races_them() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .build()
         .unwrap();
     let mut trailers = HeaderMap::new();
@@ -779,7 +777,6 @@ async fn forward_forbidden_only_request_trailer_to_h3_fails_closed_before_saniti
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .build()
         .unwrap();
     let request = Request::builder()
@@ -826,7 +823,6 @@ async fn forward_response_trailers_from_h3_fail_closed() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .build()
         .unwrap();
     let request = Request::builder()

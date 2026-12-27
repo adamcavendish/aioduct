@@ -50,6 +50,8 @@ pub use endpoint::H3UdpSocketFactory;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use endpoint::SharedEndpoints;
 #[cfg(all(feature = "http3", feature = "rustls"))]
+pub(crate) use endpoint::UdpBindOptions;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use handshake::finish_connect;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) use handshake::{HandshakeFailure, classify as handshake_failure, identity_failure};
@@ -130,18 +132,96 @@ mod transport_impl {
         observation: Option<ConnectionObservationOwner>,
     ) -> impl std::future::Future<Output = Result<PooledConnection<BoxBodySend>, AioductError>>
     {
-        connect_h3_with_group::<R>(
-            lifecycle::HandshakeGuard::new(quinn_conn),
-            observation,
-            TaskGroup::default(),
-        )
+        let handshake = lifecycle::HandshakeGuard::new(quinn_conn);
+        async move {
+            let prepared = prepare_h3_with_group::<R>(
+                handshake,
+                observation,
+                TaskGroup::default(),
+                crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+            )
+            .await?;
+            match prepared.activate::<R>()? {
+                Some(pooled) => Ok(pooled),
+                None => Err(lifecycle::connection_error(lifecycle::pool_retired())),
+            }
+        }
     }
 
-    async fn connect_h3_with_group<R: RuntimePoll>(
+    struct PreparedH3Connection {
+        pooled: PooledConnection<BoxBodySend>,
+        driver: h3::client::Connection<quinn_adapter::Connection, bytes::Bytes>,
+        admission: admission::Admission,
+        lifecycle: Arc<lifecycle::Lifecycle>,
+        driver_connection: endpoint::Connection,
+        handshake: lifecycle::HandshakeGuard,
+    }
+
+    impl PreparedH3Connection {
+        fn activate<R: RuntimePoll>(
+            self,
+        ) -> Result<Option<PooledConnection<BoxBodySend>>, AioductError> {
+            let Self {
+                mut pooled,
+                mut driver,
+                admission,
+                lifecycle,
+                driver_connection,
+                handshake,
+            } = self;
+            let quinn = lifecycle.quinn.clone();
+            let driver_task = lifecycle.tasks.track_with(|| {
+                // Only emit `Established` and arm `DriverOutcome` once the
+                // task slot is reserved in the group; a concurrent retirement
+                // before this point must drop `HandshakeGuard` cleanly with
+                // `H3_NO_ERROR` and zero `Established`/`Closed` callbacks.
+                pooled.observe_established();
+                let metrics = std::sync::Arc::clone(&pooled.metrics);
+                let outcome = lifecycle.driver(metrics, driver_connection);
+                async move {
+                    let result = lifecycle::until_quinn_ends(
+                        &quinn,
+                        poll_fn(|cx| {
+                            use h3::ConnectionState as _;
+                            admission.drive(|| {
+                                (
+                                    driver.poll_close(cx).map(error::from_h3_connection_error),
+                                    driver.is_closing(),
+                                )
+                            })
+                        }),
+                    )
+                    .await
+                    .unwrap_or_else(lifecycle::quinn_cause);
+                    outcome.finish(result);
+                    drop(driver);
+                }
+            });
+            let Some(driver_task) = driver_task else {
+                // Keep `handshake` armed so dropping it closes QUIC cleanly
+                // with `H3_NO_ERROR` instead of `H3_INTERNAL_ERROR`.
+                if lifecycle.tasks.retired_by_pool() {
+                    return Ok(None);
+                }
+                let error = lifecycle::connection_error(
+                    lifecycle.cause().unwrap_or_else(lifecycle::driver_lost),
+                );
+                pooled.metrics.observe_establishment_failed(&error);
+                return Err(error);
+            };
+            R::spawn_send(driver_task);
+            pooled.task_group = Some(lifecycle.tasks.clone());
+            handshake.disarm();
+            Ok(Some(pooled))
+        }
+    }
+
+    async fn prepare_h3_with_group<R: RuntimePoll>(
         handshake: lifecycle::HandshakeGuard,
         observation: Option<ConnectionObservationOwner>,
         tasks: TaskGroup,
-    ) -> Result<PooledConnection<BoxBodySend>, AioductError> {
+        max_field_section_size: u64,
+    ) -> Result<PreparedH3Connection, AioductError> {
         let lifecycle = Arc::new(lifecycle::Lifecycle::new(
             handshake.connection.driver.clone(),
             tasks,
@@ -150,8 +230,10 @@ mod transport_impl {
         let h3_conn = handshake.adapter::<R>();
         let request_streams = h3_conn.request_streams();
         let admission = request_streams.admission().clone();
-        let result = lifecycle::until_quinn_ends(&lifecycle.quinn, h3::client::new(h3_conn)).await;
-        let (mut driver, send_request) = result
+        let mut builder = h3::client::builder();
+        builder.max_field_section_size(max_field_section_size);
+        let result = lifecycle::until_quinn_ends(&lifecycle.quinn, builder.build(h3_conn)).await;
+        let (driver, send_request) = result
             .map(|inner| inner.map_err(error::from_h3_connection_error))
             .unwrap_or_else(|outcome| {
                 Err(lifecycle::setup_driver_cause(
@@ -168,41 +250,19 @@ mod transport_impl {
                 error
             })?;
 
-        let mut pooled = PooledConnection::new_h3_with_observation(
+        let pooled = PooledConnection::new_h3_with_observation(
             H3Connection::new(send_request, request_streams, lifecycle.clone()),
             observation,
             R::now(),
         );
-        pooled.observe_established();
-        let metrics = std::sync::Arc::clone(&pooled.metrics);
-        let outcome = lifecycle.driver(metrics, driver_connection);
-        let quinn = lifecycle.quinn.clone();
-        let driver = async move {
-            let result = lifecycle::until_quinn_ends(
-                &quinn,
-                poll_fn(|cx| {
-                    use h3::ConnectionState as _;
-                    admission.drive(|| {
-                        (
-                            driver.poll_close(cx).map(error::from_h3_connection_error),
-                            driver.is_closing(),
-                        )
-                    })
-                }),
-            )
-            .await
-            .unwrap_or_else(lifecycle::quinn_cause);
-            outcome.finish(result);
-            drop(driver);
-        };
-        let driver = lifecycle.tasks.track(driver).ok_or_else(|| {
-            lifecycle::connection_error(lifecycle.cause().unwrap_or_else(lifecycle::driver_lost))
-        })?;
-        R::spawn_send(driver);
-        pooled.task_group = Some(lifecycle.tasks.clone());
-        handshake.disarm();
-
-        Ok(pooled)
+        Ok(PreparedH3Connection {
+            pooled,
+            driver,
+            admission,
+            lifecycle,
+            driver_connection,
+            handshake,
+        })
     }
 
     #[derive(Clone)]
@@ -216,7 +276,10 @@ mod transport_impl {
         pub(super) runtime: Arc<dyn quinn::Runtime>,
         pub(super) client: quinn::ClientConfig,
         pub(super) local: Option<IpAddr>,
+        #[cfg(target_os = "linux")]
+        pub(crate) interface: Option<String>,
         pub(super) socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
+        pub(super) max_field_section_size: u64,
     }
 
     fn select_quinn_runtime<R: RuntimePoll>() -> Result<Arc<dyn quinn::Runtime>, AioductError> {
@@ -235,6 +298,13 @@ mod transport_impl {
     }
 
     impl Endpoints {
+        fn max_field_section_size(&self) -> u64 {
+            match self {
+                Self::Shared(shared) => shared.max_field_section_size,
+                Self::Exclusive(config) => config.max_field_section_size,
+            }
+        }
+
         fn families(&self) -> (bool, bool) {
             match self {
                 Self::Shared(shared) => (shared.ipv4.is_some(), shared.ipv6.is_some()),
@@ -261,25 +331,49 @@ mod transport_impl {
             local: Option<IpAddr>,
             finite: bool,
         ) -> Result<Self, AioductError> {
-            Self::new_with::<R>(tls, local, finite, None, None)
+            Self::new_with::<R>(tls, UdpBindOptions::from_local(local), finite, None, None)
         }
 
         pub(crate) fn new_with<R: RuntimePoll>(
             tls: Arc<rustls::ClientConfig>,
-            local: Option<IpAddr>,
+            mut bind: UdpBindOptions<'_>,
             finite: bool,
             h3_config: Option<&crate::http3::Http3Config>,
             socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
         ) -> Result<Self, AioductError> {
+            #[cfg(target_os = "linux")]
+            if let Some(iface) = bind.interface {
+                if iface.is_empty() || iface.as_bytes().contains(&0) {
+                    return Err(AioductError::InvalidConfig {
+                        field: "interface",
+                        message:
+                            "network interface name must be non-empty and must not contain NUL bytes"
+                                .to_owned(),
+                    });
+                }
+                if socket_factory.is_some() {
+                    return Err(AioductError::Unsupported(
+                        "HTTP/3 custom UDP socket factory cannot enforce Linux interface binding (SO_BINDTODEVICE)"
+                            .to_owned(),
+                    ));
+                }
+            }
+            let max_field_section_size = h3_config.map_or(
+                crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+                crate::http3::Http3Config::resolved_max_field_section_size,
+            );
             let client = quinn_client_config_with(tls, h3_config)?;
-            let local = local.map(|ip| ip.to_canonical());
+            bind.local = bind.local.map(|ip| ip.to_canonical());
             let runtime = select_quinn_runtime::<R>()?;
             if finite {
                 Ok(Self::Exclusive(ExclusiveConfig {
                     runtime,
                     client,
-                    local,
+                    local: bind.local,
+                    #[cfg(target_os = "linux")]
+                    interface: bind.interface.map(str::to_owned),
                     socket_factory,
+                    max_field_section_size,
                 }))
             } else {
                 #[cfg(feature = "tokio")]
@@ -294,8 +388,9 @@ mod transport_impl {
                 Ok(Self::Shared(Arc::new(SharedEndpoints::bind_with_factory(
                     runtime,
                     &client,
-                    local,
+                    bind,
                     socket_factory.as_ref(),
+                    max_field_section_size,
                 )?)))
             }
         }
@@ -479,11 +574,13 @@ mod transport_impl {
         // As for TCP handshakes, let the membership race borrow the pinned
         // setup future instead of moving its full state through each wrapper.
         let id = candidate.physical_id();
+        let max_field_section_size = endpoints.max_field_section_size();
         let result = {
-            let setup = pin!(connect_h3_with_group::<R>(
+            let setup = pin!(prepare_h3_with_group::<R>(
                 handshake,
                 observation,
-                candidate.group()
+                candidate.group(),
+                max_field_section_size,
             ));
             let mut setup = pin!(dials.while_current::<R, _>(id, target.deadline, setup));
             poll_fn(|cx| {
@@ -496,23 +593,38 @@ mod transport_impl {
             .await
         };
         if let Some(result) = result {
-            let mut pooled = result
+            let mut prepared = result
                 .inspect_err(|error| dials.quic_setup_failed(id, error))
                 .map_err(|error| error.with_remote_addr(addr))?;
             if route_lost() {
+                drop(prepared);
+                drop(candidate);
                 return Ok(None);
             }
             // Setup and observation callbacks may complete in one long poll.
             // Check again before claiming the first exchange or publishing a sender.
-            target
-                .deadline
-                .check()
-                .map_err(|error| error.with_remote_addr(addr))?;
-            pooled.peer_chain = peer_chain;
-            pooled.remote_addr = Some(addr);
+            if let Err(error) = target.deadline.check() {
+                let error = error.with_remote_addr(addr);
+                prepared.pooled.metrics.observe_establishment_failed(&error);
+                drop(prepared);
+                drop(candidate);
+                return Err(error);
+            }
+            prepared.pooled.peer_chain = peer_chain;
+            prepared.pooled.remote_addr = Some(addr);
             // Attaching claims the first exchange under the publication lock.
-            if candidate.attach(&mut pooled) {
-                return Ok(Some(H3Acquisition::Fresh(pooled)));
+            // Only activate the driver and emit `Established` after `attach()`
+            // succeeds so withdrawn or mismatched setups close cleanly with
+            // `H3_NO_ERROR` and never fabricate a `QuicDriver::Stopped` failure.
+            if candidate.attach(&mut prepared.pooled) {
+                match prepared.activate::<R>() {
+                    Ok(Some(pooled)) => return Ok(Some(H3Acquisition::Fresh(pooled))),
+                    Ok(None) => {}
+                    Err(error) => {
+                        dials.quic_setup_failed(id, &error);
+                        return Err(error.with_remote_addr(addr));
+                    }
+                }
             }
         } else {
             drop(candidate);
@@ -568,11 +680,17 @@ mod transport_impl {
         //= references/rfc/rfc9001.txt#section-8.1
         //# Unless another mechanism is used for agreeing on an application
         //# protocol, endpoints MUST use ALPN for this purpose.
-        if config.alpn_protocols.iter().any(|p| p == b"h3") {
+        if config.alpn_protocols.len() == 1
+            && config.alpn_protocols[0] == b"h3"
+            && !config.enable_early_data
+        {
             return config;
         }
         let mut config = (*config).clone();
-        config.alpn_protocols.insert(0, b"h3".to_vec());
+        config.alpn_protocols = vec![b"h3".to_vec()];
+        // Defense-in-depth: HTTP/3 0-RTT is unsupported until peer SETTINGS
+        // persistence and rejection handling exist (RFC 9114 §7.2.4).
+        config.enable_early_data = false;
         Arc::new(config)
     }
 
@@ -612,8 +730,17 @@ mod transport_impl {
 
     #[cfg(test)]
     mod tests {
-        use super::*;
         use std::sync::Arc;
+        #[cfg(feature = "tokio")]
+        use std::sync::Mutex;
+
+        #[cfg(feature = "tokio")]
+        use crate::observer::{
+            ConnectionObservation, ConnectionObservationEvent, Interest, NoopRequestObservation,
+            Observer, RequestInfo,
+        };
+
+        use super::*;
 
         fn make_rustls_config(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
             let mut config =
@@ -629,46 +756,42 @@ mod transport_impl {
         }
 
         #[test]
-        fn ensure_h3_alpn_adds_h3_when_missing() {
+        fn ensure_h3_alpn_restricts_quic_alpn_to_h3_only() {
             //= references/rfc/rfc9001.txt#section-8.1
             //= type=test
             //# Unless another mechanism is used for agreeing on an application
             //# protocol, endpoints MUST use ALPN for this purpose.
-            let config = make_rustls_config(&[b"h2", b"http/1.1"]);
-            let result = ensure_h3_alpn(config);
-            assert_eq!(result.alpn_protocols[0], b"h3");
-            assert_eq!(result.alpn_protocols[1], b"h2");
-            assert_eq!(result.alpn_protocols[2], b"http/1.1");
+            for input in [
+                &[b"h2".as_slice(), b"http/1.1".as_slice()][..],
+                &[b"h3".as_slice(), b"h2".as_slice()][..],
+                &[b"h2".as_slice(), b"h3".as_slice(), b"http/1.1".as_slice()][..],
+                &[][..],
+            ] {
+                let config = make_rustls_config(input);
+                let result = ensure_h3_alpn(config);
+                assert_eq!(result.alpn_protocols, vec![b"h3".to_vec()]);
+                assert!(!result.enable_early_data);
+            }
         }
 
         #[test]
-        fn ensure_h3_alpn_preserves_existing_h3() {
-            let config = make_rustls_config(&[b"h3", b"h2"]);
+        fn ensure_h3_alpn_reuses_arc_when_already_h3_only_and_no_early_data() {
+            let config = make_rustls_config(&[b"h3"]);
             let original_ptr = Arc::as_ptr(&config);
             let result = ensure_h3_alpn(config);
             assert_eq!(Arc::as_ptr(&result), original_ptr);
         }
 
         #[test]
-        fn ensure_h3_alpn_adds_h3_to_empty_list() {
-            let config = make_rustls_config(&[]);
+        fn ensure_h3_alpn_disables_early_data_on_custom_tls_config() {
+            let mut base = (*make_rustls_config(&[b"h3"])).clone();
+            base.enable_early_data = true;
+            let config = Arc::new(base);
+            let original_ptr = Arc::as_ptr(&config);
             let result = ensure_h3_alpn(config);
+            assert_ne!(Arc::as_ptr(&result), original_ptr);
             assert_eq!(result.alpn_protocols, vec![b"h3".to_vec()]);
-        }
-
-        #[test]
-        fn ensure_h3_alpn_does_not_duplicate() {
-            let config = make_rustls_config(&[b"h2", b"h3", b"http/1.1"]);
-            let result = ensure_h3_alpn(config);
-            assert_eq!(result.alpn_protocols.len(), 3);
-            assert!(result.alpn_protocols.contains(&b"h3".to_vec()));
-        }
-
-        #[test]
-        fn h3_alpn_is_first_in_list() {
-            let config = make_rustls_config(&[b"h2", b"http/1.1"]);
-            let result = ensure_h3_alpn(config);
-            assert_eq!(result.alpn_protocols[0], b"h3");
+            assert!(!result.enable_early_data);
         }
 
         #[test]
@@ -820,6 +943,190 @@ mod transport_impl {
                     );
                 }
             }
+        }
+
+        #[cfg(feature = "tokio")]
+        #[tokio::test]
+        async fn prepared_h3_connection_retired_or_cancelled_before_activate_closes_with_h3_no_error()
+         {
+            #[derive(Clone, Default)]
+            struct RecordingConnObs {
+                events: Arc<Mutex<Vec<&'static str>>>,
+            }
+
+            impl ConnectionObservation for RecordingConnObs {
+                fn on_connection(&self, event: &ConnectionObservationEvent<'_>) {
+                    let label = match event {
+                        ConnectionObservationEvent::EstablishmentFailed { .. } => "failed",
+                        ConnectionObservationEvent::Established { .. } => "established",
+                        ConnectionObservationEvent::Closed { .. } => "closed",
+                        _ => return,
+                    };
+                    self.events.lock().unwrap().push(label);
+                }
+            }
+
+            struct RecordingObserver(RecordingConnObs);
+
+            impl Observer for RecordingObserver {
+                type Context = ();
+                type Observation = NoopRequestObservation;
+                type ConnectionObservation = RecordingConnObs;
+
+                fn begin(
+                    &self,
+                    _: RequestInfo<'_>,
+                    _: Option<()>,
+                ) -> (Interest, Self::Observation) {
+                    (Interest::EMPTY, NoopRequestObservation)
+                }
+
+                fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+                    (
+                        Interest::CONNECTION_LIFECYCLE | Interest::CONNECTION_ESTABLISHMENT,
+                        self.0.clone(),
+                    )
+                }
+            }
+
+            let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+            for retired_by_pool in [true, false] {
+                let endpoint = super::super::test_peer::endpoint(runtime.clone(), 16, 16);
+                let addr = endpoint.local_addr().unwrap();
+                let connecting = endpoint.connect(addr, "localhost").unwrap();
+                let (client_conn, peer_conn) =
+                    tokio::join!(super::super::finish_connect(connecting), async {
+                        endpoint.accept().await.unwrap().await.unwrap()
+                    });
+                let client_conn = client_conn.unwrap();
+
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let observer = RecordingObserver(RecordingConnObs {
+                    events: Arc::clone(&events),
+                });
+                let observation = ConnectionObservationOwner::new(&observer);
+                let tasks = TaskGroup::default();
+                let prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime>(
+                    lifecycle::HandshakeGuard::new(client_conn),
+                    observation,
+                    tasks.clone(),
+                    crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+                )
+                .await
+                .unwrap();
+
+                // Before activate(), no Established or Closed event may be emitted.
+                assert!(events.lock().unwrap().is_empty());
+
+                if retired_by_pool {
+                    tasks.retire();
+                    let activated = prepared.activate::<crate::runtime::TokioRuntime>().unwrap();
+                    assert!(activated.is_none());
+                    assert!(
+                        events.lock().unwrap().is_empty(),
+                        "pool retirement before activate must emit neither Established nor Closed: {:?}",
+                        events.lock().unwrap()
+                    );
+                } else {
+                    tasks.close();
+                    let err = match prepared.activate::<crate::runtime::TokioRuntime>() {
+                        Ok(_) => panic!("cancelled group must fail activate"),
+                        Err(err) => err,
+                    };
+                    assert!(matches!(
+                        err.http_protocol(),
+                        Some(crate::HttpProtocolError::QuicDriver {
+                            kind: crate::QuicDriverErrorKind::Stopped,
+                            ..
+                        })
+                    ));
+                    assert_eq!(*events.lock().unwrap(), vec!["failed"]);
+                }
+
+                let peer_close =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), peer_conn.closed())
+                        .await
+                        .unwrap();
+                assert!(
+                    matches!(
+                        peer_close,
+                        quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                            error_code,
+                            ..
+                        }) if error_code.into_inner() == crate::HttpProtocolError::H3_NO_ERROR
+                    ),
+                    "expected clean H3_NO_ERROR (0x100) peer close, got {peer_close:?}"
+                );
+            }
+        }
+
+        #[cfg(feature = "tokio")]
+        #[tokio::test]
+        async fn scheduler_retirement_of_non_member_candidate_marks_pool_retired_and_rejects_attach()
+         {
+            let pool = crate::pool::ConnectionPool::<BoxBodySend>::new();
+            let key =
+                crate::pool::PoolKey::new(http::uri::Scheme::HTTPS, "localhost".parse().unwrap());
+            let (dials, _active) = pool.shared_h3_dials(&key);
+            let (candidate, _ticket, observe) =
+                dials.start::<crate::runtime::TokioRuntime>().await.unwrap();
+            tokio::spawn(observe.run());
+            let group = candidate.group();
+
+            // Retiring the physical slot through the pool scheduler must mark
+            // the candidate's TaskGroup as retired_by_pool() and prevent
+            // Candidate::attach() from succeeding even for non-members.
+            let physical_id = candidate.physical_id();
+            pool.retire_physical_for_test(physical_id);
+            drop(dials);
+            assert!(group.is_closing());
+            assert!(
+                group.retired_by_pool(),
+                "scheduler teardown must retire TaskGroup with CloseReason::PoolRetirement"
+            );
+
+            let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+            let endpoint = super::super::test_peer::endpoint(runtime, 16, 16);
+            let addr = endpoint.local_addr().unwrap();
+            let connecting = endpoint.connect(addr, "localhost").unwrap();
+            let (client_conn, peer_conn) =
+                tokio::join!(super::super::finish_connect(connecting), async {
+                    endpoint.accept().await.unwrap().await.unwrap()
+                });
+            let mut prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime>(
+                lifecycle::HandshakeGuard::new(client_conn.unwrap()),
+                None,
+                group,
+                crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !candidate.attach(&mut prepared.pooled),
+                "non-member Candidate::attach must reject a closing/retired candidate"
+            );
+            // Even if retirement races after attach, activate() returns Ok(None)
+            // because scheduler teardown uses TaskGroup::retire().
+            assert!(
+                prepared
+                    .activate::<crate::runtime::TokioRuntime>()
+                    .unwrap()
+                    .is_none()
+            );
+            let peer_close =
+                tokio::time::timeout(std::time::Duration::from_secs(5), peer_conn.closed())
+                    .await
+                    .unwrap();
+            assert!(
+                matches!(
+                    peer_close,
+                    quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                        error_code,
+                        ..
+                    }) if error_code.into_inner() == crate::HttpProtocolError::H3_NO_ERROR
+                ),
+                "expected clean H3_NO_ERROR (0x100) peer close, got {peer_close:?}"
+            );
         }
     }
 }

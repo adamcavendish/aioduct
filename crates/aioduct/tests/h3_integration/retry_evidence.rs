@@ -13,7 +13,6 @@ fn client() -> HttpEngine<TokioRuntime, TcpConnector> {
     HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap()

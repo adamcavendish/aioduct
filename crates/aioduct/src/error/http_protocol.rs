@@ -287,6 +287,17 @@ pub enum HttpProtocolError {
         message: String,
     },
 
+    /// Peer rejected an HTTP/3 request stream (`H3_REQUEST_REJECTED`) after
+    /// processing had already begun (for example, after sending an interim
+    /// `1xx` response), leaving replay safety ambiguous (RFC 9114 §4.1.1).
+    #[error("HTTP/3 stream rejected after interim response (code {code:#x}): {message}")]
+    Http3AmbiguousRejection {
+        /// RFC 9114 HTTP/3 application error code reported by the peer.
+        code: u64,
+        /// Diagnostic message describing the ambiguous rejection.
+        message: String,
+    },
+
     /// Peer sent an HTTP/3 `GOAWAY` frame (RFC 9114 §5.2).
     #[error("HTTP/3 connection closing (GOAWAY): {message}")]
     Http3GoAway {
@@ -635,6 +646,7 @@ impl HttpProtocolError {
                 ..
             }
             | Self::Http2Protocol { .. }
+            | Self::Http3AmbiguousRejection { .. }
             | Self::Http3Stream { .. }
             | Self::QuicConnect { .. }
             | Self::QuicTransport { .. }
@@ -660,6 +672,7 @@ impl HttpProtocolError {
         matches!(
             self,
             Self::Http3StreamReset { .. }
+                | Self::Http3AmbiguousRejection { .. }
                 | Self::Http3GoAway { .. }
                 | Self::Http3Connection { .. }
                 | Self::Http3Stream { .. }
@@ -856,6 +869,7 @@ impl HttpProtocolError {
             | Self::Http2GoAway { message, .. }
             | Self::Http2Protocol { message, .. }
             | Self::Http3StreamReset { message, .. }
+            | Self::Http3AmbiguousRejection { message, .. }
             | Self::Http3GoAway { message }
             | Self::Http3Connection { message, .. }
             | Self::Http3Stream { message }
@@ -1278,6 +1292,10 @@ mod tests {
                 code: HttpProtocolError::H3_REQUEST_REJECTED,
                 message: "rejected".to_owned(),
             },
+            HttpProtocolError::Http3AmbiguousRejection {
+                code: HttpProtocolError::H3_REQUEST_REJECTED,
+                message: "rejected".to_owned(),
+            },
             HttpProtocolError::Http3GoAway {
                 message: "goaway".to_owned(),
             },
@@ -1525,6 +1543,22 @@ mod tests {
         assert_eq!(h2_error_code_name(0x99), None);
 
         assert!(driver_io.is_h3_or_quic());
+        let ambiguous = HttpProtocolError::Http3AmbiguousRejection {
+            code: HttpProtocolError::H3_REQUEST_REJECTED,
+            message: "after 100 Continue".to_owned(),
+        };
+        assert!(ambiguous.is_h3_or_quic());
+        assert!(!ambiguous.is_retryable());
+        assert!(!ambiguous.is_h3_connection_unusable());
+        assert!(!ambiguous.is_h3_endpoint_failure());
+        assert!(!ambiguous.is_h3_eligible_opening_error());
+        assert_eq!(
+            ambiguous.with_operation_prefix("HTTP/3 receive failed"),
+            HttpProtocolError::Http3AmbiguousRejection {
+                code: HttpProtocolError::H3_REQUEST_REJECTED,
+                message: "HTTP/3 receive failed: after 100 Continue".to_owned(),
+            }
+        );
         assert!(HttpProtocolError::is_tls_certificate_alert(42));
         assert!(!HttpProtocolError::is_tls_certificate_alert(120));
 

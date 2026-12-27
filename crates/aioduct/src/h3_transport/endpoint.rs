@@ -47,9 +47,50 @@ pub trait H3UdpSocketFactory: Send + Sync + 'static {
     ) -> io::Result<Arc<dyn AsyncUdpSocket>>;
 }
 
-fn bind_udp(ip: IpAddr) -> io::Result<UdpSocket> {
+/// Local address and (on Linux) interface binding options for HTTP/3 UDP sockets.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct UdpBindOptions<'a> {
+    pub(crate) local: Option<IpAddr>,
+    #[cfg(target_os = "linux")]
+    pub(crate) interface: Option<&'a str>,
+    #[cfg(not(target_os = "linux"))]
+    _marker: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> UdpBindOptions<'a> {
+    pub(crate) fn from_local(local: Option<IpAddr>) -> Self {
+        Self {
+            local,
+            #[cfg(target_os = "linux")]
+            interface: None,
+            #[cfg(not(target_os = "linux"))]
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_interface(mut self, interface: Option<&'a str>) -> Self {
+        self.interface = interface;
+        self
+    }
+}
+
+fn bind_udp(
+    ip: IpAddr,
+    #[cfg(target_os = "linux")] interface: Option<&str>,
+) -> io::Result<UdpSocket> {
     let addr = SocketAddr::new(ip, 0);
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
+    #[cfg(target_os = "linux")]
+    if let Some(iface) = interface {
+        if iface.is_empty() || iface.as_bytes().contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "network interface name must be non-empty and must not contain NUL bytes",
+            ));
+        }
+        socket.bind_device(Some(iface.as_bytes()))?;
+    }
     if addr.is_ipv6() {
         // On Darwin a dual-stack ephemeral bind can overlap an existing IPv4
         // socket. Only a native IPv4 bind reliably receives its QUIC replies.
@@ -215,6 +256,7 @@ impl std::ops::Deref for Connection {
 pub(crate) struct SharedEndpoints {
     pub(super) ipv4: Option<ClientEndpoint>,
     pub(super) ipv6: Option<ClientEndpoint>,
+    pub(super) max_field_section_size: u64,
 }
 
 impl SharedEndpoints {
@@ -224,18 +266,31 @@ impl SharedEndpoints {
         config: &quinn::ClientConfig,
         local: Option<IpAddr>,
     ) -> io::Result<Self> {
-        Self::bind_with_factory(runtime, config, local, None)
+        Self::bind_with_factory(
+            runtime,
+            config,
+            UdpBindOptions::from_local(local),
+            None,
+            crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+        )
     }
 
     pub(super) fn bind_with_factory(
         runtime: Arc<dyn quinn::Runtime>,
         config: &quinn::ClientConfig,
-        local: Option<IpAddr>,
+        bind: UdpBindOptions<'_>,
         socket_factory: Option<&Arc<dyn H3UdpSocketFactory>>,
+        max_field_section_size: u64,
     ) -> io::Result<Self> {
         let (ipv4, ipv6) = match socket_factory {
-            Some(factory) => shared_sockets(local, |ip| factory.bind_shared(ip))?,
-            None => shared_sockets(local, |ip| runtime.wrap_udp_socket(bind_udp(ip)?))?,
+            Some(factory) => shared_sockets(bind.local, |ip| factory.bind_shared(ip))?,
+            None => shared_sockets(bind.local, |ip| {
+                runtime.wrap_udp_socket(bind_udp(
+                    ip,
+                    #[cfg(target_os = "linux")]
+                    bind.interface,
+                )?)
+            })?,
         };
         let endpoint = |socket: Arc<dyn AsyncUdpSocket>| -> io::Result<ClientEndpoint> {
             let mut endpoint = ClientEndpoint::new(None, socket, None, runtime.clone())?;
@@ -245,6 +300,7 @@ impl SharedEndpoints {
         Ok(Self {
             ipv4: ipv4.map(endpoint).transpose()?,
             ipv6: ipv6.map(endpoint).transpose()?,
+            max_field_section_size,
         })
     }
 
@@ -351,7 +407,14 @@ impl super::ExclusiveConfig {
         let (socket, mut receipt) = if let Some(factory) = self.socket_factory.clone() {
             run_bind(move || (factory.bind_exclusive(bind_ip, addr), receipt)).await?
         } else {
-            (self.runtime.wrap_udp_socket(bind_udp(bind_ip)?), receipt)
+            (
+                self.runtime.wrap_udp_socket(bind_udp(
+                    bind_ip,
+                    #[cfg(target_os = "linux")]
+                    self.interface.as_deref(),
+                )?),
+                receipt,
+            )
         };
         let endpoint = ExclusiveEndpoint::from_socket(self.runtime.clone(), &self.client, socket?)?;
         let (mut lifetime, returned) = receipt
@@ -473,7 +536,11 @@ impl ExclusiveEndpoint {
         local: Option<IpAddr>,
         remote: SocketAddr,
     ) -> io::Result<Self> {
-        let socket = runtime.wrap_udp_socket(bind_udp(local_bind_ip(local, remote))?)?;
+        let socket = runtime.wrap_udp_socket(bind_udp(
+            local_bind_ip(local, remote),
+            #[cfg(target_os = "linux")]
+            None,
+        )?)?;
         Self::from_socket(runtime, config, socket)
     }
 
@@ -556,7 +623,11 @@ mod tests {
                 ip: IpAddr,
                 _: SocketAddr,
             ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-                let socket = bind_udp(ip)?;
+                let socket = bind_udp(
+                    ip,
+                    #[cfg(target_os = "linux")]
+                    None,
+                )?;
                 self.started
                     .lock()
                     .take()
@@ -580,10 +651,13 @@ mod tests {
             runtime: Arc::new(quinn::TokioRuntime),
             client: super::super::quinn_client_config(tls.config().clone()).unwrap(),
             local: Some(Ipv4Addr::LOCALHOST.into()),
+            #[cfg(target_os = "linux")]
+            interface: None,
             socket_factory: Some(Arc::new(SlowBind {
                 started: Mutex::new(Some(started)),
                 resume: Mutex::new(wait),
             })),
+            max_field_section_size: crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
         };
         let (ticket, receipt) = DialTicket::new();
         let mut connect = Box::pin(config.connect::<TokioRuntime>(
@@ -613,7 +687,11 @@ mod tests {
         for v4_available in [false, true] {
             let bind = |ip: IpAddr| {
                 if ip.is_ipv4() == v4_available {
-                    bind_udp(Ipv4Addr::LOCALHOST.into())
+                    bind_udp(
+                        Ipv4Addr::LOCALHOST.into(),
+                        #[cfg(target_os = "linux")]
+                        None,
+                    )
                 } else {
                     Err(io::ErrorKind::AddrNotAvailable.into())
                 }
@@ -638,7 +716,11 @@ mod tests {
         );
         let exhausted = shared_sockets(None, |ip| {
             if ip.is_ipv4() {
-                bind_udp(ip)
+                bind_udp(
+                    ip,
+                    #[cfg(target_os = "linux")]
+                    None,
+                )
             } else {
                 Err(io::ErrorKind::AddrInUse.into())
             }
@@ -648,11 +730,35 @@ mod tests {
 
     #[test]
     fn native_ipv6_socket_is_v6_only() {
-        match bind_udp(Ipv6Addr::UNSPECIFIED.into()) {
+        match bind_udp(
+            Ipv6Addr::UNSPECIFIED.into(),
+            #[cfg(target_os = "linux")]
+            None,
+        ) {
             Ok(socket) => assert!(socket2::SockRef::from(&socket).only_v6().unwrap()),
             Err(error) if family_unavailable(&error) => {}
             Err(error) => panic!("binding IPv6 failed: {error}"),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_bind_udp_enforces_interface_binding() {
+        for invalid in ["", "\0lo", "lo\0"] {
+            let err = bind_udp(Ipv4Addr::LOCALHOST.into(), Some(invalid))
+                .expect_err("empty or NUL-containing interface name must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
+
+        let missing = bind_udp(Ipv4Addr::LOCALHOST.into(), Some("aioduct-no-such-if0"))
+            .expect_err("binding UDP socket to a nonexistent interface must fail");
+        assert!(
+            matches!(
+                missing.raw_os_error(),
+                Some(libc::ENODEV | libc::EPERM | libc::EACCES)
+            ),
+            "expected SO_BINDTODEVICE OS error, got {missing:?}"
+        );
     }
 
     #[tokio::test]

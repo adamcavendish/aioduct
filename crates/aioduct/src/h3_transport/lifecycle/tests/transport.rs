@@ -895,7 +895,6 @@ async fn single_slot_admits_waiter_after_quinn_driver_loss() {
         let mut client = crate::TokioClient::builder()
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
             .http3(true)
-            .unwrap()
             .pool_max_connections_per_key(1)
             .pool_connection_wait_timeout(Duration::from_secs(3))
             .build()
@@ -980,7 +979,10 @@ async fn candidate_handle_disposal<R: RuntimePoll>(
             runtime,
             client: config,
             local: Some(remote.ip()),
+            #[cfg(target_os = "linux")]
+            interface: None,
             socket_factory: None,
+            max_field_section_size: crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
         })
     } else {
         Endpoints::Shared(Arc::new(

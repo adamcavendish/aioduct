@@ -96,7 +96,16 @@ where
     if let (Err(error), Some(observer)) = (&execution, &attempt_observer) {
         observer.failed(observer.current_attempt(), error);
     }
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    let mut resp = execution?;
+    #[cfg(not(all(feature = "http3", feature = "rustls")))]
     let resp = execution?;
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    {
+        resp.extensions_mut()
+            .remove::<crate::client::ProxiedResponse>();
+        let _ = crate::alt_svc::RequestTime::take_delay(&mut resp);
+    }
 
     if let Some(observer) = response_observer.as_ref() {
         observer.observe_headers(ResponseInfo {

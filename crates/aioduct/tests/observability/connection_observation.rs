@@ -571,7 +571,6 @@ async fn quic_timeout_and_user_cancellation_are_observed_before_http3_setup() {
             .observer(TestObserver(records.clone()))
             .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
             .http3(true)
-            .unwrap()
             .connect_timeout(std::time::Duration::from_millis(80))
             .build()
             .unwrap();

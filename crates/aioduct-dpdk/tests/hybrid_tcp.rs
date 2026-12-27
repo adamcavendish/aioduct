@@ -751,7 +751,6 @@ async fn dpdk_worker_dual_exit_udp_h3_and_tcp_http1_on_same_queue() {
     let h3_client = TokioClient::builder()
         .tls(RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .http3_config(
             Http3Config::new()
                 .stream_receive_window(4 * 1024 * 1024)

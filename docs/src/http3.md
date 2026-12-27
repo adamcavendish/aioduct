@@ -46,11 +46,9 @@ provide `ClientSideLoadBalancingConfig`.
 
 ```rust,no_run
 use aioduct::{ClientSideLoadBalancingConfig, TokioClient};
-use aioduct::tls::RustlsConnector;
 
 let client = TokioClient::builder()
-    .tls(RustlsConnector::with_webpki_roots())
-    .alt_svc_h3(true)?
+    .alt_svc_h3(true)
     .client_side_load_balancing(ClientSideLoadBalancingConfig::default())
     .build()?;
 ```
@@ -215,11 +213,9 @@ Or via the builder:
 
 ```rust,no_run
 use aioduct::TokioClient;
-use aioduct::tls::RustlsConnector;
 
 let client = TokioClient::builder()
-    .tls(RustlsConnector::with_webpki_roots())
-    .http3(true)?
+    .http3(true)
     .build()?;
 ```
 
@@ -240,11 +236,9 @@ Or via the builder:
 
 ```rust,no_run
 use aioduct::TokioClient;
-use aioduct::tls::RustlsConnector;
 
 let client = TokioClient::builder()
-    .tls(RustlsConnector::with_webpki_roots())
-    .alt_svc_h3(true)?
+    .alt_svc_h3(true)
     .build()?;
 ```
 
@@ -256,7 +250,7 @@ the alt-authority's `HTTPS` records do not advertise `h3`. With `.http3(true)`,
 compatible `h3` `HTTPS` records redirect the QUIC target and port without ever
 downgrading to TCP.
 
-> **Important:** `.tls()` must be called before `.http3(true)` or `.alt_svc_h3(true)` when you provide a custom TLS connector because HTTP/3 reuses that rustls configuration to build the QUIC endpoint.
+> **Note:** HTTP/3 reuses the builder's configured TLS settings when `build()` runs — defaulting to WebPKI roots, or honoring TLS builder modifiers (`.add_root_certificates(...)`, `.identity(...)`, `.min_tls_version(...)`, etc.) or a custom `.tls(...)` connector. Combining `.tls(...)` with TLS builder modifiers fails `build()` with `AioductError::InvalidConfig`.
 
 ## Alt-Svc Protocol Upgrade
 
@@ -264,7 +258,7 @@ Requests using automatic protocol selection follow this sequence with
 `.alt_svc_h3(true)` or `with_alt_svc_h3()`.
 
 1. The first request to a new origin goes over TCP (HTTP/1.1 or HTTP/2 via ALPN).
-2. The client caches an `Alt-Svc` advertisement such as `h3=":443"; ma=86400` unless the response status is 421.
+2. The client caches an `Alt-Svc` advertisement such as `h3=":443"; ma=86400` on direct HTTPS responses unless the response status is 421. Responses received over a proxy never populate the `Alt-Svc` cache, and advertised targets that require a proxy (or fall outside `NO_PROXY`) are skipped rather than dialed directly over QUIC.
 3. Subsequent requests can use QUIC while an eligible HTTP/3 advertisement
    remains fresh. For load-balanced origins the service must match the
    original host and effective port.
@@ -465,12 +459,14 @@ connection. Once its last live exchange ends, the pool closes the connection
 and releases the physical slot after transport and driver disposal.
 [RFC 9114 §5.2](https://www.rfc-editor.org/rfc/rfc9114#section-5.2)
 
-Select TLS before enabling HTTP/3. The builder applies the final TLS, local
-address and pool settings at `build()`. When a wildcard family is unavailable,
-the uncapped client can use the other family. An explicit bind failure,
-failure of both families, or a resource or runtime setup error fails the
-build. A finite-cap client binds on admission and can report a bind error
-during the request.
+The builder applies the final TLS, local address, Linux interface, and pool
+settings at `build()`. When a wildcard family is unavailable, the uncapped
+client can use the other family. An explicit bind failure, failure of both
+families, or a resource or runtime setup error fails the build. A finite-cap
+client binds on admission and can report a bind error during the request.
+On Linux, `.interface(...)` binds QUIC UDP sockets with `SO_BINDTODEVICE`;
+combining `.interface(...)` with `.h3_udp_socket_factory(...)` fails `build()`
+with `AioductError::Unsupported`.
 
 ## 0-RTT (Early Data)
 
@@ -482,8 +478,7 @@ client construction with `AioductError::Unsupported`:
 use aioduct::TokioClient;
 
 let result = TokioClient::builder()
-    .tls(aioduct::tls::RustlsConnector::with_webpki_roots())
-    .http3(true)?
+    .http3(true)
     .h3_zero_rtt(true)
     .build();
 
@@ -638,15 +633,17 @@ private fork of the HTTP/3 protocol implementation.
 ## Transport Tuning and Custom UDP Sockets
 
 Use `Http3Config` with `HttpEngineBuilder::http3_config(...)` to tune QUIC
-flow-control windows, idle timeout, keep-alive interval, initial RTT, and MTU
-settings for high-BDP or intra-datacenter links. When unset, aioduct keeps
-Quinn's default transport parameters with a 15-second keep-alive interval.
-QUIC encodes `max_idle_timeout` in whole milliseconds (RFC 9000 §18.2), so
-`Some(Duration::ZERO)` returns `AioductError::ZeroLimit`, and values below
-1 millisecond or above `2^62 - 1` milliseconds return
-`AioductError::InvalidConfig` rather than silently truncating to an infinite
-idle timeout. Invalid bounds are validated lazily by `Http3Config::validate()`
-and `HttpEngineBuilder::build()`, returning `AioductError::InvalidConfig` or
+flow-control windows, idle timeout, keep-alive interval, initial RTT, MTU
+settings, and `max_field_section_size` (`SETTINGS_MAX_FIELD_SECTION_SIZE`,
+default 16 KiB) for high-BDP or intra-datacenter links. When unset, aioduct
+keeps Quinn's default transport parameters with a 15-second keep-alive interval
+and a 16 KiB received field-section limit. QUIC encodes `max_idle_timeout` in
+whole milliseconds (RFC 9000 §18.2), so `Some(Duration::ZERO)` returns
+`AioductError::ZeroLimit`, and values below 1 millisecond or above
+`2^62 - 1` milliseconds return `AioductError::InvalidConfig` rather than
+silently truncating to an infinite idle timeout. Invalid bounds are validated
+lazily by `Http3Config::validate()` and `HttpEngineBuilder::build()`, returning
+`AioductError::InvalidConfig` or
 `AioductError::ZeroLimit`.
 
 ```rust,no_run
@@ -660,8 +657,7 @@ let h3 = Http3Config::new()
     .initial_rtt(Duration::from_millis(1));
 
 let _client = TokioClient::builder()
-    .tls(aioduct::tls::RustlsConnector::with_webpki_roots())
-    .http3(true)?
+    .http3(true)
     .http3_config(h3)
     .build()?;
 # Ok::<(), aioduct::AioductError>(())

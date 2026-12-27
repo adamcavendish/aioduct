@@ -49,22 +49,39 @@ impl TaskGroup {
     /// Register before handing the future to a runtime. A rejected future is
     /// destroyed synchronously, outside the group lock.
     pub(crate) fn track<F: Future<Output = ()>>(&self, future: F) -> Option<GroupTask<F>> {
-        let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        if state.closing.is_some() {
-            drop(state);
-            drop(future);
-            return None;
-        }
-        let id = state.next_id();
-        let (cancel, cancelled) = oneshot::channel();
-        state.tasks.insert(id, Some(cancel));
+        self.track_with(|| future)
+    }
+
+    /// Register before constructing and handing a future to a runtime.
+    /// If the group is already closing, `make_future` is not called and is
+    /// dropped synchronously outside the group lock.
+    pub(crate) fn track_with<F: Future<Output = ()>>(
+        &self,
+        make_future: impl FnOnce() -> F,
+    ) -> Option<GroupTask<F>> {
+        let (cancelled, owner) = {
+            let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
+            if state.closing.is_some() {
+                drop(state);
+                drop(make_future);
+                return None;
+            }
+            let id = state.next_id();
+            let (cancel, cancelled) = oneshot::channel();
+            state.tasks.insert(id, Some(cancel));
+            (
+                cancelled,
+                TaskOwner {
+                    group: self.clone(),
+                    id,
+                },
+            )
+        };
+        let future = make_future();
         Some(GroupTask {
             future: Some(future),
             cancelled,
-            owner: Some(TaskOwner {
-                group: self.clone(),
-                id,
-            }),
+            owner: Some(owner),
         })
     }
 

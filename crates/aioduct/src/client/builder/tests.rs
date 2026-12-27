@@ -455,29 +455,6 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
     // SendMode HTTP/3 validation & precedence.
     #[cfg(all(feature = "http3", feature = "rustls"))]
     {
-        // http3(true) and alt_svc_h3(true) require explicit .tls(...) first.
-        let err = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
-            NoopSendConnector,
-        )
-        .http3(true)
-        .expect_err("http3(true) without tls must fail");
-        assert_eq!(
-            err.tls(),
-            Some(&crate::tls::TlsError::ConnectorNotConfigured),
-            "unexpected http3(true) error: {err:?}"
-        );
-
-        let err = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
-            NoopSendConnector,
-        )
-        .alt_svc_h3(true)
-        .expect_err("alt_svc_h3(true) without tls must fail");
-        assert_eq!(
-            err.tls(),
-            Some(&crate::tls::TlsError::ConnectorNotConfigured),
-            "unexpected alt_svc_h3(true) error: {err:?}"
-        );
-
         // Invalid Http3Config fails in build() with structured Result errors (no panic).
         let err = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
             NoopSendConnector,
@@ -572,6 +549,8 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
                 enabled: true,
                 tls: None,
                 local_address: None,
+                #[cfg(target_os = "linux")]
+                interface: None,
                 has_max_connections_per_key: false,
                 h3_config: None,
                 h3_udp_socket_factory: None,
@@ -641,12 +620,36 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
                 .tls(tls.clone())
                 .pool_max_connections_per_key(1)
                 .http3(true)
-                .expect("http3(true) with tls")
                 .http3_config(crate::http3::Http3Config::new().stream_receive_window(64 * 1024))
                 .build()
                 .expect("http3 build with finite pool");
             assert!(h3_preferred.core.h3_endpoint.is_some());
             assert!(h3_preferred.core.prefer_h3);
+
+            // http3(true) and alt_svc_h3(true) work without explicit .tls(...),
+            // defaulting to WebPKI roots or TLS builder modifiers at build().
+            let h3_default_tls =
+                HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
+                    NoopSendConnector,
+                )
+                .pool_max_connections_per_key(1)
+                .http3(true)
+                .min_tls_version(crate::tls::TlsVersion::Tls1_3)
+                .build()
+                .expect("http3(true) with default WebPKI TLS + min_tls_version");
+            assert!(h3_default_tls.core.h3_endpoint.is_some());
+            assert!(h3_default_tls.core.prefer_h3);
+
+            let alt_svc_default_tls =
+                HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
+                    NoopSendConnector,
+                )
+                .pool_max_connections_per_key(1)
+                .alt_svc_h3(true)
+                .build()
+                .expect("alt_svc_h3(true) with default WebPKI TLS");
+            assert!(alt_svc_default_tls.core.h3_endpoint.is_some());
+            assert!(!alt_svc_default_tls.core.prefer_h3);
 
             // alt_svc_h3(false) while prefer_h3 is true retains h3_enabled and prefer_h3.
             let h3_retain = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
@@ -655,9 +658,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
             .tls(tls.clone())
             .pool_max_connections_per_key(1)
             .http3(true)
-            .expect("http3(true)")
             .alt_svc_h3(false)
-            .expect("alt_svc_h3(false) with prefer_h3=true")
             .build()
             .expect("http3 retained build");
             assert!(h3_retain.core.h3_endpoint.is_some());
@@ -671,7 +672,6 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
                 .tls(tls.clone())
                 .pool_max_connections_per_key(1)
                 .alt_svc_h3(true)
-                .expect("alt_svc_h3(true) with tls")
                 .build()
                 .expect("alt_svc_h3 build with finite pool");
             assert!(h3_alt_svc.core.h3_endpoint.is_some());
@@ -684,9 +684,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
                 )
                 .tls(tls.clone())
                 .alt_svc_h3(true)
-                .expect("alt_svc_h3(true)")
                 .alt_svc_h3(false)
-                .expect("alt_svc_h3(false)")
                 .build()
                 .expect("alt_svc_h3 cleared build");
             assert!(h3_alt_cleared.core.h3_endpoint.is_none());
@@ -698,9 +696,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
             )
             .tls(tls.clone())
             .http3(true)
-            .expect("http3(true)")
             .http3(false)
-            .expect("http3(false)")
             .build()
             .expect("http3(false) build");
             assert!(h3_off.core.h3_endpoint.is_none());
@@ -718,7 +714,6 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
                 .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
                 .h3_udp_socket_factory(factory_ref)
                 .http3(true)
-                .expect("http3(true) with tls")
                 .build()
                 .expect_err("failing H3 UDP socket factory must propagate error");
                 assert!(
@@ -2060,4 +2055,177 @@ fn https_service_binding_defaults_enabled_and_preserves_toggle_across_observer_a
         .unwrap();
     assert!(!disabled_local.core.https_service_binding);
     assert!(!disabled_local.clone().core.https_service_binding);
+}
+
+#[cfg(feature = "rustls")]
+#[test]
+fn build_tls_rejects_combining_custom_tls_with_builder_modifiers() {
+    crate::tls::install_default_crypto_provider();
+    let custom = crate::tls::RustlsConnector::with_webpki_roots();
+    let dummy_cert = crate::tls::Certificate::from_der(vec![0x30, 0x00]);
+    let dummy_crl = crate::tls::CertificateRevocationList::from_der(vec![0x30, 0x00]);
+    let dummy_identity = crate::tls::Identity {
+        certs: vec![],
+        key: rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            vec![0x30, 0x00],
+        )),
+    };
+
+    type TestBuilder = HttpEngineBuilder<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>;
+    let cases: [(&str, TestBuilder); 7] = [
+        (
+            "min_tls_version",
+            HttpEngineBuilder::new(NoopSendConnector)
+                .tls(custom.clone())
+                .min_tls_version(crate::tls::TlsVersion::Tls1_3),
+        ),
+        (
+            "max_tls_version",
+            HttpEngineBuilder::new(NoopSendConnector)
+                .tls(custom.clone())
+                .max_tls_version(crate::tls::TlsVersion::Tls1_3),
+        ),
+        (
+            "add_root_certificates",
+            HttpEngineBuilder::new(NoopSendConnector)
+                .tls(custom.clone())
+                .add_root_certificates(&[dummy_cert]),
+        ),
+        (
+            "identity",
+            HttpEngineBuilder::new(NoopSendConnector)
+                .tls(custom.clone())
+                .identity(dummy_identity),
+        ),
+        (
+            "add_crls",
+            HttpEngineBuilder::new(NoopSendConnector)
+                .tls(custom.clone())
+                .add_crls([dummy_crl]),
+        ),
+        ("danger_accept_invalid_hostnames", {
+            let mut builder = HttpEngineBuilder::new(NoopSendConnector).tls(custom.clone());
+            builder.danger_accept_invalid_hostnames = true;
+            builder
+        }),
+        (
+            "danger_accept_invalid_certs + min_tls_version",
+            HttpEngineBuilder::new(NoopSendConnector)
+                .danger_accept_invalid_certs()
+                .min_tls_version(crate::tls::TlsVersion::Tls1_3),
+        ),
+    ];
+
+    for (label, builder) in cases {
+        let err = builder
+            .build()
+            .expect_err(&format!("{label} combined with .tls() must fail"));
+        assert!(
+            matches!(err, AioductError::InvalidConfig { field: "tls", .. }),
+            "expected InvalidConfig(field: \"tls\") for {label}, got {err:?}"
+        );
+    }
+
+    // `.tls(custom)` + `.tls_sni(false)` / `.tls_sni(true)` mutates the custom
+    // connector in place without discarding its roots/verifier.
+    let engine = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+        NoopSendConnector,
+    )
+    .tls(custom.clone())
+    .tls_sni(false)
+    .build()
+    .expect(".tls(custom).tls_sni(false) must succeed");
+    assert!(
+        !engine.core.tls.as_ref().expect("tls").config().enable_sni,
+        "tls_sni(false) must disable SNI on the custom connector"
+    );
+
+    let mut no_sni = custom;
+    no_sni.config_mut().enable_sni = false;
+    let reenabled =
+        HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .tls(no_sni)
+        .tls_sni(true)
+        .build()
+        .expect(".tls(custom_no_sni).tls_sni(true) must succeed");
+    assert!(
+        reenabled
+            .core
+            .tls
+            .as_ref()
+            .expect("tls")
+            .config()
+            .enable_sni,
+        "tls_sni(true) must re-enable SNI on a custom connector that had it disabled"
+    );
+}
+
+#[cfg(all(
+    target_os = "linux",
+    feature = "http3",
+    feature = "rustls",
+    any(feature = "tokio", feature = "smol")
+))]
+#[test]
+fn linux_h3_interface_propagates_and_rejects_invalid_or_factory_configs() {
+    fn check<R: crate::runtime::RuntimePoll>() {
+        for invalid in ["", "\0lo", "lo\0"] {
+            let err = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .interface(invalid)
+            .pool_max_connections_per_key(1)
+            .http3(true)
+            .build()
+            .expect_err("empty or NUL-containing interface name must fail build()");
+            assert!(
+                matches!(
+                    err,
+                    AioductError::InvalidConfig {
+                        field: "interface",
+                        ..
+                    }
+                ),
+                "expected InvalidConfig(field: \"interface\") for {invalid:?}, got {err:?}"
+            );
+        }
+
+        let factory = Arc::new(FailingH3SocketFactory::new());
+        let err = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .interface("lo")
+        .h3_udp_socket_factory(factory)
+        .pool_max_connections_per_key(1)
+        .http3(true)
+        .build()
+        .expect_err("interface + h3_udp_socket_factory must fail closed");
+        assert!(
+            matches!(err, AioductError::Unsupported(ref msg) if msg.contains("SO_BINDTODEVICE")),
+            "expected Unsupported SO_BINDTODEVICE error, got {err:?}"
+        );
+
+        let exclusive = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .interface("lo")
+        .pool_max_connections_per_key(1)
+        .http3(true)
+        .build()
+        .expect("exclusive H3 endpoint with interface must build");
+        match exclusive.core.h3_endpoint.as_ref() {
+            Some(crate::h3_transport::Endpoints::Exclusive(cfg)) => {
+                assert_eq!(cfg.interface.as_deref(), Some("lo"));
+            }
+            _ => panic!("expected Exclusive H3 endpoint"),
+        }
+    }
+
+    crate::tls::install_default_crypto_provider();
+    #[cfg(feature = "tokio")]
+    check::<crate::runtime::TokioRuntime>();
+    #[cfg(feature = "smol")]
+    check::<crate::runtime::SmolRuntime>();
 }

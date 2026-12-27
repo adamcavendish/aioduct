@@ -271,6 +271,7 @@ fn http_protocol_error_code(error: &crate::HttpProtocolError) -> ErrorCode {
         | HttpProtocolError::Http2GoAway { .. }
         | HttpProtocolError::Http2Protocol { .. }
         | HttpProtocolError::Http3StreamReset { .. }
+        | HttpProtocolError::Http3AmbiguousRejection { .. }
         | HttpProtocolError::Http3GoAway { .. }
         | HttpProtocolError::Http3Connection { .. }
         | HttpProtocolError::Http3Stream { .. }

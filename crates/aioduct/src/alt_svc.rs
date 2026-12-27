@@ -57,10 +57,20 @@ impl RequestTime {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn delay<B>(response: &crate::Response<B>) -> Duration {
         response
             .extensions()
             .get::<Self>()
+            .map_or(Duration::ZERO, |time| {
+                (time.now)().saturating_duration_since(time.started)
+            })
+    }
+
+    pub(crate) fn take_delay<B>(response: &mut crate::Response<B>) -> Duration {
+        response
+            .extensions_mut()
+            .remove::<Self>()
             .map_or(Duration::ZERO, |time| {
                 (time.now)().saturating_duration_since(time.started)
             })
@@ -160,6 +170,23 @@ impl AltSvcCache {
             .lookup_h3(origin, (self.now)(), |e| Some((e.host.clone(), e.port)))
     }
 
+    /// Snapshot live HTTP/3 alternatives under the cache lock, then evaluate
+    /// `accept` outside the lock so caller-provided policy callbacks (such as
+    /// `ProxySettings::custom`) never execute while holding the cache mutex.
+    pub(crate) fn lookup_h3_if(
+        &self,
+        origin: &PoolOrigin,
+        mut accept: impl FnMut(Option<&str>, u16) -> bool,
+    ) -> Option<(Option<String>, u16)> {
+        let candidates: Vec<(Option<String>, u16)> = {
+            let mut cache = self.inner.get()?.lock().ok()?;
+            cache.live_h3_candidates(origin, (self.now)())
+        };
+        candidates
+            .into_iter()
+            .find(|(host, port)| accept(host.as_deref(), *port))
+    }
+
     // The selected route belongs to this request. A reused connection
     // might have been opened directly or for another origin.
     //= references/rfc/rfc7838.txt#section-6
@@ -254,6 +281,42 @@ impl AltSvcCache {
             })
             .map_or(!advertised, |e| {
                 key.matches_h3_service(e.host.as_deref(), e.port)
+            })
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    /// Snapshot live HTTP/3 alternatives under the cache lock, then evaluate
+    /// `accept` outside the lock so caller-provided policy callbacks never run
+    /// while holding the cache mutex.
+    pub(crate) fn still_selects_if(
+        &self,
+        key: &PoolKey,
+        advertised: bool,
+        mut accept: impl FnMut(Option<&str>, u16) -> bool,
+    ) -> bool {
+        let candidates: Vec<(Option<String>, u16)> = {
+            let Some(cache) = self.inner.get().and_then(|cache| cache.lock().ok()) else {
+                return !advertised;
+            };
+            let now = (self.now)();
+            cache
+                .origins
+                .peek(&key.origin)
+                .map(|services| {
+                    services
+                        .entries
+                        .iter()
+                        .filter(|e| e.supports_h3() && !e.is_expired(now))
+                        .map(|e| (e.host.clone(), e.port))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        candidates
+            .into_iter()
+            .find(|(host, port)| accept(host.as_deref(), *port))
+            .map_or(!advertised, |(host, port)| {
+                key.matches_h3_service(host.as_deref(), port)
             })
     }
 }
@@ -353,11 +416,11 @@ impl Advertisements {
         Some(changed)
     }
 
-    fn lookup_h3<T>(
+    fn with_live_entries<T>(
         &mut self,
         origin: &PoolOrigin,
         now: Instant,
-        select: impl FnMut(&AltSvcEntry) -> Option<T>,
+        f: impl FnOnce(&VecDeque<AltSvcEntry>) -> T,
     ) -> Option<T> {
         let entries = &mut self.origins.peek_mut(origin)?.entries;
         let before = entries.len();
@@ -370,7 +433,33 @@ impl Advertisements {
             }
             shrink_sparse(entries);
         }
-        entries.iter().filter(|e| e.supports_h3()).find_map(select)
+        Some(f(entries))
+    }
+
+    fn lookup_h3<T>(
+        &mut self,
+        origin: &PoolOrigin,
+        now: Instant,
+        select: impl FnMut(&AltSvcEntry) -> Option<T>,
+    ) -> Option<T> {
+        self.with_live_entries(origin, now, |entries| {
+            entries.iter().filter(|e| e.supports_h3()).find_map(select)
+        })?
+    }
+
+    fn live_h3_candidates(
+        &mut self,
+        origin: &PoolOrigin,
+        now: Instant,
+    ) -> Vec<(Option<String>, u16)> {
+        self.with_live_entries(origin, now, |entries| {
+            entries
+                .iter()
+                .filter(|e| e.supports_h3())
+                .map(|e| (e.host.clone(), e.port))
+                .collect()
+        })
+        .unwrap_or_default()
     }
 }
 
@@ -1186,6 +1275,36 @@ mod tests {
             rt.advance(Duration::from_secs(1));
             assert!(!cache.still_selects(&key, true));
             assert_eq!(cache.lookup_h3(&origin), None);
+
+            // `lookup_h3_if` and `still_selects_if` skip rejected alternatives
+            // (for example, targets that require a proxy) without causing a
+            // direct origin route to look stale.
+            let multi = parse_alt_svc_headers_at(
+                [r#"h3="proxied.example:443"; ma=60, h3="direct.example:8443"; ma=60"#],
+                Duration::ZERO,
+                cache.now(),
+            )
+            .unwrap();
+            cache.insert(origin.clone(), multi);
+            assert_eq!(
+                cache.lookup_h3_if(&origin, |host, _| host != Some("proxied.example")),
+                Some((Some("direct.example".to_owned()), 8443))
+            );
+            assert_eq!(
+                cache.lookup_h3_if(&origin, |_, _| false),
+                None,
+                "all-rejected alternatives must return None"
+            );
+            let mut direct_origin_key = key.clone();
+            direct_origin_key.h3_endpoint = Some(("example.com".to_owned(), 443));
+            assert!(
+                cache.still_selects_if(&direct_origin_key, false, |_, _| false),
+                "a direct origin dial must remain current when every cached Alt-Svc is rejected"
+            );
+            assert!(
+                !cache.still_selects_if(&direct_origin_key, true, |_, _| false),
+                "an advertised dial must become stale when its Alt-Svc is rejected"
+            );
 
             // RequestTime::measure and RequestTime::delay follow the runtime clock.
             let response = rt

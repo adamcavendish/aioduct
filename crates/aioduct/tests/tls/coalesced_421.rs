@@ -55,7 +55,7 @@ impl Peer {
             .timeout(Duration::from_secs(5));
         #[cfg(feature = "http3")]
         if self.version == Version::HTTP_3 {
-            return builder.http3(true).unwrap();
+            return builder.http3(true);
         }
         builder
     }

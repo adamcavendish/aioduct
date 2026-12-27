@@ -587,11 +587,11 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 self.finish_prepare_digest_dispatch(retry, retry_request)
             }
             (Phase::WaitingDigestDispatch { hop }, ExecuteEvent::Dispatched(result)) => {
-                let resp = match result {
+                let mut resp = match result {
                     Ok(resp) => resp,
                     Err(error) => return Self::finish(Err(error)),
                 };
-                self.maybe_cache_alt_svc(&self.current_uri, &resp);
+                self.maybe_cache_alt_svc(&self.current_uri, &mut resp);
                 self.handle_post_execute(resp, hop)
             }
             (Phase::DrainingRedirect(state), ExecuteEvent::BodyDiscarded(_)) => {
@@ -622,20 +622,26 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
     }
 
     #[inline]
-    fn maybe_cache_alt_svc<RB>(&self, uri: &Uri, resp: &Response<RB>) {
+    fn maybe_cache_alt_svc<RB>(&self, uri: &Uri, resp: &mut Response<RB>) {
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        //= references/rfc/rfc7838.txt#section-6
-        //# An Alt-Svc header field in a 421 (Misdirected Request) response MUST
-        //# be ignored.
-        if self.cache_alt_svc_enabled
-            && self.core.h3_endpoint.is_some()
-            && resp.status() != StatusCode::MISDIRECTED_REQUEST
         {
-            self.core.cache_alt_svc(
-                uri,
-                resp.headers(),
-                crate::alt_svc::RequestTime::delay(resp),
-            );
+            // Strip internal markers unconditionally so they never leak on the
+            // returned Response, and ignore Alt-Svc on proxied hops.
+            let was_proxied = resp
+                .extensions_mut()
+                .remove::<crate::client::ProxiedResponse>()
+                .is_some();
+            let delay = crate::alt_svc::RequestTime::take_delay(resp);
+            //= references/rfc/rfc7838.txt#section-6
+            //# An Alt-Svc header field in a 421 (Misdirected Request) response MUST
+            //# be ignored.
+            if !was_proxied
+                && self.cache_alt_svc_enabled
+                && self.core.h3_endpoint.is_some()
+                && resp.status() != StatusCode::MISDIRECTED_REQUEST
+            {
+                self.core.cache_alt_svc(uri, resp.headers(), delay);
+            }
         }
         #[cfg(not(all(feature = "http3", feature = "rustls")))]
         let _ = (uri, resp);
@@ -1011,9 +1017,9 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         selected_protocol_hint: ProtocolHint,
     ) -> ExecuteAction<M> {
         let resp = match result {
-            Ok(resp) => {
+            Ok(mut resp) => {
                 // A redirect, retry, or cached representation may consume this response.
-                self.maybe_cache_alt_svc(&self.current_uri, &resp);
+                self.maybe_cache_alt_svc(&self.current_uri, &mut resp);
                 //= references/rfc/rfc5861.txt#section-4
                 //# The stale-if-error Cache-Control extension indicates that when an
                 //# error is encountered, a cached stale response MAY be used to satisfy

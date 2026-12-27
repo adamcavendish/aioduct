@@ -3079,6 +3079,8 @@ SPECIFICATION: references/rfc/rfc9114.txt
     TEXT[!MUST,implementation,test]:    identified by a domain name ([DNS-TERMS]), clients MUST send the
     TEXT[!MUST,implementation,test]:    Server Name Indication (SNI; [RFC6066]) TLS extension unless an
     TEXT[!MUST,implementation,test]:    alternative mechanism to indicate the target host is used.
+    TEXT[implementation,test]:    During connection establishment, HTTP/3 support is indicated by
+    TEXT[implementation,test]:    selecting the ALPN token "h3" in the TLS handshake.
 
   SECTION: [HTTP Message Framing](#section-4.1)
     TEXT[!MAY,implementation,test]:    A response MAY consist of multiple messages when and only when one or

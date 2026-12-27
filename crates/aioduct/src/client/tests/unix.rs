@@ -112,7 +112,6 @@ async fn unix_route_wins_over_an_advertised_or_already_pooled_h3_service() {
                 async move { Ok(vec![([127, 0, 0, 1], request.port).into()]) }
             })
             .alt_svc_h3(true)
-            .unwrap()
             .timeout(Duration::from_secs(3))
     };
     let engine = builder().build().unwrap();

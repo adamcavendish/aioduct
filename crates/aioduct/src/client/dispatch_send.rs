@@ -124,10 +124,23 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             || self.core.prefer_h3
             || request_allows_opportunistic_h3(request.method(), request.uri(), request.headers());
         #[cfg(all(feature = "http3", feature = "rustls"))]
+        let has_proxy_policy = self.core.proxy.is_some() || self.core.proxy_chain.is_some();
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let alt_svc_is_direct = |host: Option<&str>, port: u16| {
+            self.core
+                .alt_svc_target_is_direct(original_uri, authority.host(), host, port)
+        };
+        #[cfg(all(feature = "http3", feature = "rustls"))]
         let mut h3_alt_svc = if !direct_https || !opp_h3_allowed {
             None
         } else if !balanced {
-            self.core.alt_svc_cache.lookup_h3(&pool_key.origin)
+            if has_proxy_policy {
+                self.core
+                    .alt_svc_cache
+                    .lookup_h3_if(&pool_key.origin, alt_svc_is_direct)
+            } else {
+                self.core.alt_svc_cache.lookup_h3(&pool_key.origin)
+            }
         } else if effective_protocol == ProtocolHint::Auto && !self.core.prefer_h3 {
             self.core
                 .alt_svc_cache
@@ -407,6 +420,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     let lookup = resolve_alias(key, *deadline);
                     return alias::acquire::<R>(
                         &self.core,
+                        original_uri,
                         route,
                         bounded,
                         deadline,
@@ -691,7 +705,15 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 let bypass_failed_alternative = alternate && !used_alt_svc;
                 let route_is_current = |key: &PoolKey| {
                     bypass_failed_alternative
-                        || self.core.alt_svc_cache.still_selects(key, used_alt_svc)
+                        || if has_proxy_policy {
+                            self.core.alt_svc_cache.still_selects_if(
+                                key,
+                                used_alt_svc,
+                                alt_svc_is_direct,
+                            )
+                        } else {
+                            self.core.alt_svc_cache.still_selects(key, used_alt_svc)
+                        }
                 };
                 if first_h3_dial.is_some() && !route_is_current(&pool_key) {
                     return Ok(h3::reroute(
@@ -1135,5 +1157,208 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             },
         )
         .await
+    }
+}
+
+#[cfg(all(test, feature = "http3", feature = "rustls"))]
+mod tests {
+    use std::io;
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    use http::Uri;
+
+    use crate::proxy::{NoProxy, ProxyChain, ProxyConfig, ProxySettings};
+    use crate::proxy_credential::CredentialResolver;
+    use crate::runtime::fake::FakeRuntime;
+    use crate::runtime::{ConnectorSend, SocketConfig, TransportLifetime};
+
+    #[derive(Clone, Default)]
+    struct DummyConnector;
+
+    struct DummyStream;
+
+    impl SocketConfig for DummyStream {
+        fn set_keepalive(
+            &self,
+            _time: std::time::Duration,
+            _interval: Option<std::time::Duration>,
+            _retries: Option<u32>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl hyper::rt::Read for DummyStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl hyper::rt::Write for DummyStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl ConnectorSend for DummyConnector {
+        type Stream = DummyStream;
+
+        fn connect(
+            &self,
+            _addr: SocketAddr,
+            _lifetime: TransportLifetime,
+        ) -> impl std::future::Future<Output = io::Result<Self::Stream>> + Send {
+            std::future::ready(Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "dummy",
+            )))
+        }
+    }
+
+    struct CountingCreds(Arc<AtomicUsize>);
+
+    impl CredentialResolver for CountingCreds {
+        fn resolve(&self, _proxy_key: &str) -> Option<(String, String)> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Some(("user".to_owned(), "pass".to_owned()))
+        }
+    }
+
+    fn engine_with_proxy(
+        proxy: Option<ProxySettings>,
+        chain: Option<ProxyChain>,
+    ) -> crate::HttpEngine<FakeRuntime, DummyConnector> {
+        let mut builder = crate::HttpEngine::<FakeRuntime, DummyConnector>::builder_with_connector(
+            DummyConnector,
+        );
+        if let Some(proxy) = proxy {
+            builder = builder.proxy_settings(proxy);
+        }
+        if let Some(chain) = chain {
+            builder = builder.proxy_chain(chain);
+        }
+        builder.build().unwrap()
+    }
+
+    #[test]
+    fn alt_svc_target_is_direct_enforces_proxy_no_proxy_and_custom_path_rules() {
+        let root_uri: Uri = "https://origin.example/public".parse().unwrap();
+        let secret_uri: Uri = "https://origin.example/secret?x=1".parse().unwrap();
+        let direct = engine_with_proxy(None, None);
+        assert!(direct.core.alt_svc_target_is_direct(
+            &root_uri,
+            "origin.example",
+            Some("alt.example"),
+            8443
+        ));
+
+        let cred_calls = Arc::new(AtomicUsize::new(0));
+        let proxy = ProxyConfig::http("http://127.0.0.1:8080").unwrap();
+        let settings = ProxySettings::all(proxy.clone())
+            .no_proxy(NoProxy::new("origin.example:443,[::1]:443"))
+            .proxy_credential_resolver(CountingCreds(Arc::clone(&cred_calls)));
+        let proxied = engine_with_proxy(Some(settings), None);
+
+        // Origin host + bypassed port is direct.
+        assert!(
+            proxied
+                .core
+                .alt_svc_target_is_direct(&root_uri, "origin.example", None, 443)
+        );
+        // Port-scoped NO_PROXY must NOT allow direct QUIC to a different port.
+        assert!(
+            !proxied
+                .core
+                .alt_svc_target_is_direct(&root_uri, "origin.example", None, 8443)
+        );
+        // Host outside NO_PROXY must NOT bypass HTTPS_PROXY via Alt-Svc.
+        assert!(!proxied.core.alt_svc_target_is_direct(
+            &root_uri,
+            "origin.example",
+            Some("alt.example"),
+            443
+        ));
+        // Bare and bracketed IPv6 literals respect NO_PROXY port rules.
+        assert!(
+            proxied
+                .core
+                .alt_svc_target_is_direct(&root_uri, "[::1]", Some("::1"), 443)
+        );
+        assert!(
+            proxied
+                .core
+                .alt_svc_target_is_direct(&root_uri, "[::1]", Some("[::1]"), 443)
+        );
+        assert!(
+            !proxied
+                .core
+                .alt_svc_target_is_direct(&root_uri, "[::1]", Some("::1"), 8443)
+        );
+        // Malformed Alt-Svc host fails closed.
+        assert!(!proxied.core.alt_svc_target_is_direct(
+            &root_uri,
+            "origin.example",
+            Some("bad host /"),
+            443
+        ));
+
+        // Path-aware ProxySettings::custom must see the request's real path and query.
+        let path_proxy = ProxyConfig::http("http://127.0.0.1:8080").unwrap();
+        let custom_settings = ProxySettings::default().custom(move |uri| {
+            (uri.host() == Some("alt.example") && uri.path().starts_with("/secret"))
+                .then(|| path_proxy.clone())
+        });
+        let custom_engine = engine_with_proxy(Some(custom_settings), None);
+        assert!(custom_engine.core.alt_svc_target_is_direct(
+            &root_uri,
+            "origin.example",
+            Some("alt.example"),
+            443
+        ));
+        assert!(!custom_engine.core.alt_svc_target_is_direct(
+            &secret_uri,
+            "origin.example",
+            Some("alt.example"),
+            443
+        ));
+
+        // ProxyChain always proxies without invoking credential resolvers.
+        let chained = engine_with_proxy(
+            Some(
+                ProxySettings::default()
+                    .proxy_credential_resolver(CountingCreds(Arc::clone(&cred_calls))),
+            ),
+            Some(ProxyChain::new(vec![proxy])),
+        );
+        assert!(
+            !chained
+                .core
+                .alt_svc_target_is_direct(&root_uri, "origin.example", None, 443)
+        );
+        assert_eq!(
+            cred_calls.load(Ordering::SeqCst),
+            0,
+            "Alt-Svc directness checks must not trigger ProxyCredentialResolver side effects"
+        );
     }
 }

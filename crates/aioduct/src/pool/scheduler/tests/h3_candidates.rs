@@ -15,9 +15,14 @@ const INITIAL_RTT: Duration = Duration::from_millis(10);
 
 fn build_quinn_endpoint(tls: Arc<rustls::ClientConfig>, local: IpAddr) -> ClientEndpoint {
     let config = crate::Http3Config::new().initial_rtt(INITIAL_RTT);
-    let Endpoints::Shared(endpoints) =
-        Endpoints::new_with::<TokioRuntime>(tls, Some(local), false, Some(&config), None).unwrap()
-    else {
+    let Endpoints::Shared(endpoints) = Endpoints::new_with::<TokioRuntime>(
+        tls,
+        crate::h3_transport::UdpBindOptions::from_local(Some(local)),
+        false,
+        Some(&config),
+        None,
+    )
+    .unwrap() else {
         unreachable!()
     };
     endpoints.for_addr((local, 0).into()).unwrap().clone()

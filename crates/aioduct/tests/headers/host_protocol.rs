@@ -341,7 +341,6 @@ async fn h3_omits_automatic_host() {
             &cert,
         )))
         .http3(true)
-        .unwrap()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();

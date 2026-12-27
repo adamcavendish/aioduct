@@ -500,7 +500,7 @@ impl<T> Effects<T> {
             (entry.put)(entry.value, entry.key, entry.since);
         }
         for group in inner.close {
-            group.close();
+            group.retire();
         }
         drop(inner.dispose);
         drop(inner.discard_wakers);
@@ -1615,7 +1615,7 @@ impl<T> Drop for State<T> {
         for record in self.physical.values() {
             // A returned response or upgraded stream can outlive its client.
             if record.phase != Phase::Attached {
-                record.group.close();
+                record.group.retire();
             }
         }
         for waiter in mem::take(&mut self.waiters).into_values() {
@@ -2185,7 +2185,7 @@ impl<T> Completion<T> {
 
     fn report(&self, disposed: Disposed) {
         let Some(pool) = self.pool.upgrade() else {
-            self.group.close();
+            self.group.retire();
             return;
         };
         let mut effects = Effects::default();

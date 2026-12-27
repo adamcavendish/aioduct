@@ -44,6 +44,8 @@ pub(crate) struct H3BuildInputs<'a> {
     enabled: bool,
     tls: Option<&'a crate::tls::RustlsConnector>,
     local_address: Option<IpAddr>,
+    #[cfg(target_os = "linux")]
+    interface: Option<&'a str>,
     has_max_connections_per_key: bool,
     h3_config: Option<&'a crate::http3::Http3Config>,
     h3_udp_socket_factory: Option<Arc<dyn crate::h3_transport::H3UdpSocketFactory>>,
@@ -114,9 +116,12 @@ impl<R: RuntimePoll> BuildEngineMode<R> for SendMode {
         let tls = inputs
             .tls
             .ok_or_else(|| AioductError::Tls(crate::tls::TlsError::ConnectorNotConfigured))?;
+        let bind = crate::h3_transport::UdpBindOptions::from_local(inputs.local_address);
+        #[cfg(target_os = "linux")]
+        let bind = bind.with_interface(inputs.interface);
         Ok(Some(crate::h3_transport::Endpoints::new_with::<R>(
             tls.config().clone(),
-            inputs.local_address,
+            bind,
             inputs.has_max_connections_per_key,
             inputs.h3_config,
             inputs.h3_udp_socket_factory,
@@ -435,15 +440,23 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         let has_crls = !self.crls.is_empty();
         let needs_configured =
             has_crls || self.danger_accept_invalid_hostnames || !self.extra_root_certs.is_empty();
-        let needs_sni_update = self.tls_sni == Some(false);
+        let has_tls_modifiers = needs_configured || has_extra_config || has_version_constraints;
 
-        let mut connector = if self.tls.is_some()
-            && !has_version_constraints
-            && !has_extra_config
-            && !needs_configured
-        {
+        if self.tls.is_some() && has_tls_modifiers {
+            return Err(AioductError::InvalidConfig {
+                field: "tls",
+                message:
+                    "cannot combine a custom `.tls(...)` connector with TLS builder modifiers \
+                          (min_tls_version, max_tls_version, add_root_certificates, identity, \
+                          add_crls, danger_accept_invalid_hostnames); configure them on the custom \
+                          RustlsConnector or omit `.tls(...)`"
+                        .to_owned(),
+            });
+        }
+
+        let mut connector = if self.tls.is_some() {
             self.tls.take()
-        } else if needs_configured || has_extra_config || has_version_constraints {
+        } else if has_tls_modifiers {
             let versions: Vec<&'static rustls::SupportedProtocolVersion> =
                 if has_version_constraints {
                     TlsVersion::filter_versions(self.min_tls_version, self.max_tls_version)?
@@ -491,10 +504,10 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             Some(Arc::new(crate::tls::RustlsConnector::with_webpki_roots()))
         };
 
-        if needs_sni_update {
+        if let Some(enable_sni) = self.tls_sni {
             let c = connector
                 .get_or_insert_with(|| Arc::new(crate::tls::RustlsConnector::with_webpki_roots()));
-            Arc::make_mut(c).config_mut().enable_sni = false;
+            Arc::make_mut(c).config_mut().enable_sni = enable_sni;
         }
 
         Ok(connector)
@@ -610,6 +623,16 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         if let Some(error) = self.builder_error.take() {
             return Err(error);
         }
+        #[cfg(target_os = "linux")]
+        if let Some(iface) = &self.interface
+            && (iface.is_empty() || iface.as_bytes().contains(&0))
+        {
+            return Err(AioductError::InvalidConfig {
+                field: "interface",
+                message: "network interface name must be non-empty and must not contain NUL bytes"
+                    .to_owned(),
+            });
+        }
         if let Some(http2) = &self.http2 {
             http2.validate()?;
         }
@@ -636,6 +659,8 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             enabled: self.h3_enabled,
             tls: tls.as_deref(),
             local_address: self.local_address,
+            #[cfg(target_os = "linux")]
+            interface: self.interface.as_deref(),
             has_max_connections_per_key: self.pool_max_connections_per_key.is_some(),
             h3_config: self.h3_config.as_ref(),
             h3_udp_socket_factory: self.h3_udp_socket_factory,

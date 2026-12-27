@@ -27,7 +27,10 @@ pub(super) async fn finish_connect(
         Ok(Err(error)) => Err(connect_error(error, driver.outcome())),
         Ok(Ok(connection)) => match driver.outcome() {
             Some(exit) => Err(AioductError::HttpProtocol(from_driver_termination(&exit))),
-            None => Ok(connection),
+            None => {
+                verify_h3_alpn(&connection)?;
+                Ok(connection)
+            }
         },
         // A driver can exit after Quinn has already delivered a TLS alert.
         // Check once without waiting for work the driver can no longer do.
@@ -36,6 +39,42 @@ pub(super) async fn finish_connect(
             _ => Err(AioductError::HttpProtocol(from_driver_termination(&exit))),
         },
     }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+fn verify_h3_alpn(connection: &endpoint::Connection) -> Result<(), AioductError> {
+    //= references/rfc/rfc9114.txt#section-3.2
+    //# During connection establishment, HTTP/3 support is indicated by
+    //# selecting the ALPN token "h3" in the TLS handshake.
+    let negotiated = connection
+        .handshake_data()
+        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .and_then(|data| data.protocol);
+    if negotiated.as_deref() == Some(b"h3") {
+        return Ok(());
+    }
+    let message = match negotiated {
+        Some(protocol) => format!(
+            "QUIC handshake negotiated non-HTTP/3 ALPN {:?}",
+            String::from_utf8_lossy(&protocol)
+        ),
+        None => "QUIC handshake completed without negotiating HTTP/3 ALPN".to_owned(),
+    };
+    // RFC 9001 §8.1 prescribes closing with CRYPTO_ERROR(no_application_protocol)
+    // (0x0178) when ALPN negotiation fails; Quinn's public `Connection::close`
+    // only emits application-layer close frames, so fail closed with
+    // `H3_GENERAL_PROTOCOL_ERROR` (0x101).
+    connection.close(
+        quinn::VarInt::from_u32(HttpProtocolError::H3_GENERAL_PROTOCOL_ERROR as u32),
+        b"unexpected ALPN",
+    );
+    Err(AioductError::HttpProtocol(
+        HttpProtocolError::Http3Connection {
+            origin: crate::PeerOrigin::Local,
+            code: Some(HttpProtocolError::H3_GENERAL_PROTOCOL_ERROR),
+            message,
+        },
+    ))
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -389,5 +428,142 @@ mod tests {
                 reason: String::new(),
             }
         )));
+    }
+
+    #[cfg(feature = "tokio")]
+    async fn run_alpn_handshake(
+        server_alpn: Vec<Vec<u8>>,
+        client_alpn: Option<Vec<Vec<u8>>>,
+    ) -> (AioductError, Option<quinn::ConnectionError>) {
+        aioduct_test_server::tls::install_crypto_provider();
+        let cert = aioduct_test_server::tls::generate_self_signed(&["localhost"]);
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.cert_der.clone()).unwrap();
+        let provider = crate::tls::crypto_provider();
+
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
+            .unwrap();
+        server_tls.alpn_protocols = server_alpn;
+        let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
+        ));
+        let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+        let server_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let server = endpoint::ClientEndpoint::new(
+            Some(server_cfg),
+            runtime.wrap_udp_socket(server_sock).unwrap(),
+            None,
+            runtime.clone(),
+        )
+        .unwrap();
+
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let client_cfg = match client_alpn {
+            Some(alpns) => {
+                client_tls.alpn_protocols = alpns;
+                quinn::ClientConfig::new(Arc::new(
+                    quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+                ))
+            }
+            None => {
+                client_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                super::super::quinn_client_config(Arc::new(client_tls)).unwrap()
+            }
+        };
+
+        let client_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut client = endpoint::ClientEndpoint::new(
+            None,
+            runtime.wrap_udp_socket(client_sock).unwrap(),
+            None,
+            runtime,
+        )
+        .unwrap();
+        client.set_default_client_config(client_cfg);
+
+        let server_task = tokio::spawn(async move {
+            let incoming = server.accept().await?;
+            let conn = incoming.await.ok()?;
+            Some(conn.closed().await)
+        });
+
+        let connecting = client.connect(server_addr, "localhost").unwrap();
+        let err = finish_connect(connecting)
+            .await
+            .expect_err("non-h3 ALPN handshake must fail");
+        let peer_close = tokio::time::timeout(std::time::Duration::from_secs(5), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        (err, peer_close)
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn finish_connect_rejects_missing_or_non_h3_alpn_as_fatal_protocol_error() {
+        //= references/rfc/rfc9114.txt#section-3.2
+        //= type=test
+        //# During connection establishment, HTTP/3 support is indicated by
+        //# selecting the ALPN token "h3" in the TLS handshake.
+        for (server_alpn, client_alpn) in [
+            (vec![], Some(vec![])),
+            (vec![b"hq-29".to_vec()], Some(vec![b"hq-29".to_vec()])),
+        ] {
+            let (err, peer_close) = run_alpn_handshake(server_alpn, client_alpn).await;
+            assert!(
+                matches!(
+                    err.http_protocol(),
+                    Some(HttpProtocolError::Http3Connection {
+                        origin: PeerOrigin::Local,
+                        code: Some(HttpProtocolError::H3_GENERAL_PROTOCOL_ERROR),
+                        ..
+                    })
+                ),
+                "expected local H3_GENERAL_PROTOCOL_ERROR, got {err:?}"
+            );
+            assert_eq!(classify(&err), HandshakeFailure::Fatal);
+            assert!(
+                matches!(
+                    peer_close,
+                    Some(ConnectionError::ApplicationClosed(ApplicationClose {
+                        error_code,
+                        ..
+                    })) if error_code.into_inner() == HttpProtocolError::H3_GENERAL_PROTOCOL_ERROR
+                ),
+                "expected peer to observe H3_GENERAL_PROTOCOL_ERROR close, got {peer_close:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn quinn_client_config_never_negotiates_h2_or_missing_alpn_over_quic() {
+        for server_alpn in [vec![b"h2".to_vec()], vec![]] {
+            let (err, peer_close) = run_alpn_handshake(server_alpn, None).await;
+            assert_eq!(classify(&err), HandshakeFailure::Fatal);
+            assert!(
+                matches!(
+                    err.http_protocol(),
+                    Some(HttpProtocolError::QuicTransport {
+                        error_code: 0x0178,
+                        ..
+                    })
+                ),
+                "expected TLS ALPN no_application_protocol (0x0178) rejection, got {err:?}"
+            );
+            assert!(
+                peer_close.is_none(),
+                "server must not accept a QUIC connection without h3 ALPN: {peer_close:?}"
+            );
+        }
     }
 }
