@@ -1,9 +1,10 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use http::header::{CONTENT_LENGTH, COOKIE, SET_COOKIE};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, Version};
 
+use crate::core::time::MonoTime;
 use crate::error::AioductError;
 use crate::http2::{Http2Config, Protocol};
 
@@ -26,6 +27,10 @@ use super::settings::{
     SETTINGS_ENABLE_PUSH, SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS,
     SETTINGS_MAX_FRAME_SIZE, SETTINGS_MAX_HEADER_LIST_SIZE,
 };
+
+fn after(t: MonoTime, d: Duration) -> MonoTime {
+    t.checked_add(d).expect("test MonoTime offset")
+}
 
 fn encode_request_headers(
     encoder: &mut Encoder,
@@ -76,7 +81,7 @@ fn encode_response_block(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
 
 #[test]
 fn initial_handshake_writes_client_preface_settings_and_conn_window_update() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let conn = ClientConnection::new(LocalSettings::default(), now);
     assert_eq!(conn.preface_state(), PrefaceState::Pending);
     assert_eq!(
@@ -104,8 +109,8 @@ fn initial_handshake_writes_client_preface_settings_and_conn_window_update() {
 
 #[test]
 fn preface_accepts_valid_settings_and_records_observation_timestamp() {
-    let t0 = Instant::now();
-    let t1 = t0 + Duration::from_millis(42);
+    let t0 = MonoTime::ZERO;
+    let t1 = after(t0, Duration::from_millis(42));
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.advance_outgoing(conn.outgoing_bytes().len());
 
@@ -146,8 +151,8 @@ fn preface_accepts_valid_settings_and_records_observation_timestamp() {
 
 #[test]
 fn preface_rejections_and_consistent_connect_protocol_downgrade_across_one_or_two_frames() {
-    let t0 = Instant::now();
-    let t1 = t0 + Duration::from_millis(10);
+    let t0 = MonoTime::ZERO;
+    let t1 = after(t0, Duration::from_millis(10));
 
     // Non-SETTINGS first frame (HTTP/1.1 bytes) -> PROTOCOL_ERROR.
     //= references/rfc/rfc9113.txt#section-3.4
@@ -315,7 +320,7 @@ fn goaway_last_stream_id_distinguishes_processed_and_unprocessed_streams() {
     //# frame can treat the streams as though they had never been created at
     //# all, thereby allowing those streams to be retried later on a new
     //# connection.
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let _ = drain_events(&mut conn);
@@ -378,7 +383,7 @@ fn goaway_last_stream_id_distinguishes_processed_and_unprocessed_streams() {
 
 #[test]
 fn full_request_response_with_1xx_continuation_padded_data_and_trailers() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let _ = drain_events(&mut conn);
@@ -472,7 +477,7 @@ fn full_request_response_with_1xx_continuation_padded_data_and_trailers() {
 
 #[test]
 fn connect_and_extended_connect_accept_any_2xx_tunnel() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(
         &server_settings_frame(&[(SETTINGS_ENABLE_CONNECT_PROTOCOL, 1)]),
@@ -518,7 +523,7 @@ fn connect_and_extended_connect_accept_any_2xx_tunnel() {
 
 #[test]
 fn flow_control_negative_stream_window_and_window_update_overflow() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let _ = drain_events(&mut conn);
@@ -600,7 +605,7 @@ fn flow_control_negative_stream_window_and_window_update_overflow() {
 
 #[test]
 fn keep_alive_ping_interval_and_timeout_semantics() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let cfg = Http2Config::new()
         .keep_alive_interval(Some(Duration::from_secs(10)))
         .keep_alive_timeout(Duration::from_secs(5))
@@ -610,10 +615,13 @@ fn keep_alive_ping_interval_and_timeout_semantics() {
     conn.advance_outgoing(conn.outgoing_bytes().len());
     let _ = drain_events(&mut conn);
 
-    assert_eq!(conn.next_deadline(), Some(t0 + Duration::from_secs(10)));
+    assert_eq!(
+        conn.next_deadline(),
+        Some(after(t0, Duration::from_secs(10)))
+    );
 
     // Trigger keep-alive PING at t0 + 10s.
-    let t1 = t0 + Duration::from_secs(10);
+    let t1 = after(t0, Duration::from_secs(10));
     conn.handle_timeout(t1);
     assert_eq!(conn.outgoing_bytes().len(), 17);
     let hdr = FrameHeader::parse(conn.outgoing_bytes()[..9].try_into().unwrap());
@@ -627,18 +635,21 @@ fn keep_alive_ping_interval_and_timeout_semantics() {
     //= type=test
     //# An endpoint MUST NOT respond to PING frames containing
     //# this flag.
-    let t2 = t1 + Duration::from_secs(1);
+    let t2 = after(t1, Duration::from_secs(1));
     let mut ack = BytesMut::new();
     frame::encode_ping(true, payload, &mut ack);
     conn.feed_bytes(&ack, t2);
     assert!(!conn.is_terminated());
-    assert_eq!(conn.next_deadline(), Some(t2 + Duration::from_secs(10)));
+    assert_eq!(
+        conn.next_deadline(),
+        Some(after(t2, Duration::from_secs(10)))
+    );
 
     // Next PING goes unacknowledged for 5s -> KeepAliveTimeout.
-    let t3 = t2 + Duration::from_secs(10);
+    let t3 = after(t2, Duration::from_secs(10));
     conn.handle_timeout(t3);
     conn.advance_outgoing(conn.outgoing_bytes().len());
-    let t4 = t3 + Duration::from_secs(5);
+    let t4 = after(t3, Duration::from_secs(5));
     conn.handle_timeout(t4);
     assert!(conn.is_terminated());
     let events = drain_events(&mut conn);
@@ -652,7 +663,7 @@ fn keep_alive_ping_interval_and_timeout_semantics() {
 
 #[test]
 fn protocol_violations_enforce_rfc9113_rules() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
 
     // 1. PUSH_PROMISE rejected with PROTOCOL_ERROR.
     //= references/rfc/rfc9113.txt#section-6.5.2
@@ -771,7 +782,7 @@ fn protocol_violations_enforce_rfc9113_rules() {
 
 #[test]
 fn header_list_too_large_resets_only_offending_stream_and_keeps_hpack_synced() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     // b1 = (:status 200: 42) + (x-big: 57) + (x-tag: 39) = 138 > 90;
     // b3 = (:status 200: 42) + (x-tag: 39) = 81 <= 90.
     let cfg = Http2Config::new().max_header_list_size(90);
@@ -834,7 +845,7 @@ fn header_list_too_large_resets_only_offending_stream_and_keeps_hpack_synced() {
 
 #[test]
 fn request_trailers_and_sensitive_headers_encode_cleanly() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
 
@@ -860,7 +871,7 @@ fn request_trailers_and_sensitive_headers_encode_cleanly() {
 
 #[test]
 fn connection_window_update_resumes_blocked_streams() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     // Raise stream window above connection window (65,535) so connection window is the bottleneck.
     conn.feed_bytes(
@@ -907,7 +918,7 @@ fn connection_window_update_resumes_blocked_streams() {
 //# discretion for other reasons.
 #[test]
 fn rst_stream_no_error_after_complete_response_aborts_upload_without_failing_response() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let _ = drain_events(&mut conn);
@@ -953,7 +964,7 @@ fn rst_stream_no_error_after_complete_response_aborts_upload_without_failing_res
 
 #[test]
 fn clean_idle_peer_eof_terminates_cleanly() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let _ = drain_events(&mut conn);
@@ -970,7 +981,7 @@ fn clean_idle_peer_eof_terminates_cleanly() {
 
 #[test]
 fn duplicate_settings_header_table_size_preserves_minimum_and_failed_open_preserves_update() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     // Peer shrinks to 64 and raises to 256 within a single SETTINGS frame.
     conn.feed_bytes(
@@ -1022,7 +1033,7 @@ fn duplicate_settings_initial_window_size_intermediate_overflow_fails_connection
     //# An endpoint MUST treat a change to SETTINGS_INITIAL_WINDOW_SIZE that
     //# causes any flow-control window to exceed the maximum size as a
     //# connection error (Section 5.4.1) of type FLOW_CONTROL_ERROR.
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let _ = drain_events(&mut conn);
@@ -1069,7 +1080,7 @@ fn duplicate_settings_initial_window_size_intermediate_overflow_fails_connection
 
 #[test]
 fn bdp_adaptive_window_grows_existing_open_streams_recv_window() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let local = LocalSettings {
         initial_stream_window_size: 65_535,
         initial_connection_window_size: 1024 * 1024,
@@ -1095,7 +1106,7 @@ fn bdp_adaptive_window_grows_existing_open_streams_recv_window() {
     let block = encode_response_block(&[(b":status", b"200")]);
     frame::encode_headers_block(sid, &block, false, 16_384, &mut wire);
     // Feed 32 KiB after BDP_MIN_INTERVAL to trigger a BDP PING.
-    let t1 = t0 + Duration::from_millis(150);
+    let t1 = after(t0, Duration::from_millis(150));
     for _ in 0..2 {
         frame::encode_data(sid, &vec![b'a'; 16_384], false, &mut wire);
     }
@@ -1127,15 +1138,15 @@ fn bdp_adaptive_window_grows_existing_open_streams_recv_window() {
         frame::encode_data(sid, &vec![b'b'; 16_384], false, &mut wire2);
     }
     frame::encode_data(sid, &vec![b'b'; 16_383], false, &mut wire2);
-    conn.feed_bytes(&wire2, t1 + Duration::from_millis(5));
-    conn.release_recv_capacity(sid, 65_535, t1 + Duration::from_millis(5));
+    conn.feed_bytes(&wire2, after(t1, Duration::from_millis(5)));
+    conn.release_recv_capacity(sid, 65_535, after(t1, Duration::from_millis(5)));
     let _ = take_outgoing(&mut conn);
 
     // Now acknowledge the BDP PING -> client raises SETTINGS_INITIAL_WINDOW_SIZE
     // above 65,535 (to 131,070) and MUST grow open stream 1's recv_window too!
     let mut ping_ack = BytesMut::new();
     frame::encode_ping(true, ping_payload, &mut ping_ack);
-    conn.feed_bytes(&ping_ack, t1 + Duration::from_millis(20));
+    conn.feed_bytes(&ping_ack, after(t1, Duration::from_millis(20)));
     let settings_out = take_outgoing(&mut conn);
     assert!(!settings_out.is_empty());
 
@@ -1146,7 +1157,7 @@ fn bdp_adaptive_window_grows_existing_open_streams_recv_window() {
         frame::encode_data(sid, &vec![b'c'; 16_384], false, &mut big);
     }
     frame::encode_data(sid, &vec![b'c'; 4_096], true, &mut big);
-    conn.feed_bytes(&big, t1 + Duration::from_millis(25));
+    conn.feed_bytes(&big, after(t1, Duration::from_millis(25)));
     assert!(
         !conn.is_terminated(),
         "open stream recv_window must reflect local BDP SETTINGS_INITIAL_WINDOW_SIZE increase"
@@ -1155,7 +1166,7 @@ fn bdp_adaptive_window_grows_existing_open_streams_recv_window() {
 
 #[test]
 fn out_buf_high_water_exerts_backpressure_until_socket_drains() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(
         &server_settings_frame(&[(SETTINGS_INITIAL_WINDOW_SIZE, 2 * 1024 * 1024)]),
@@ -1202,7 +1213,7 @@ fn out_buf_high_water_exerts_backpressure_until_socket_drains() {
 //# and MUST be treated as a stream error (Section 5.4.2) if received.
 #[test]
 fn connect_tunnel_rejects_trailing_headers_and_keeps_hpack_synced() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let _ = drain_events(&mut conn);
@@ -1272,7 +1283,7 @@ fn connect_tunnel_rejects_trailing_headers_and_keeps_hpack_synced() {
 
 #[test]
 fn excessive_interim_1xx_and_ignored_frame_floods_are_rejected() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let _ = drain_events(&mut conn);
@@ -1327,7 +1338,7 @@ fn excessive_interim_1xx_and_ignored_frame_floods_are_rejected() {
 
 #[test]
 fn head_response_validates_content_length_and_connect_validates_all_content_lengths() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let _ = drain_events(&mut conn);
@@ -1429,7 +1440,7 @@ fn head_response_validates_content_length_and_connect_validates_all_content_leng
 
 #[test]
 fn stream_id_exhaustion_stops_admission_and_terminates_cleanly_after_last_stream() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let _ = drain_events(&mut conn);
@@ -1468,7 +1479,7 @@ fn stream_id_exhaustion_stops_admission_and_terminates_cleanly_after_last_stream
 
 #[test]
 fn goaway_debug_data_is_capped_against_per_stream_amplification() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let _ = drain_events(&mut conn);
@@ -2154,7 +2165,7 @@ fn flow_control_windows_and_bdp_estimator_edges() {
     // Re-calling initial_connection_increment once already at target returns None.
     assert_eq!(rw.initial_connection_increment(), None);
 
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut disabled = BdpEstimator::new(false, 65_535, t0);
     assert_eq!(
         disabled.on_ping_ack([0xBD, 0, 0, 0, 0, 0, 0, 1], t0),
@@ -2162,36 +2173,39 @@ fn flow_control_windows_and_bdp_estimator_edges() {
     );
 
     let mut bdp = BdpEstimator::new(true, 65_535, t0);
-    let t1 = t0 + Duration::from_millis(150);
+    let t1 = after(t0, Duration::from_millis(150));
     let ping1 = bdp.record_data(30_000, t1).expect("first BDP ping");
     // Mismatched PING payload ignored.
     assert_eq!(
-        bdp.on_ping_ack([0; 8], t1 + Duration::from_millis(10)),
+        bdp.on_ping_ack([0; 8], after(t1, Duration::from_millis(10))),
         BdpPingAck::NotMatched
     );
     // Zero bytes_since_ping -> MatchedNoChange even with non-zero RTT.
     assert_eq!(
-        bdp.on_ping_ack(ping1, t1 + Duration::from_millis(10)),
+        bdp.on_ping_ack(ping1, after(t1, Duration::from_millis(10))),
         BdpPingAck::MatchedNoChange
     );
 
     // Second RTT sample exercises EWMA smoothing (7*10ms + 20ms)/8 = 11.25ms
     // and scales throughput (100_000 / 20ms) by smoothed_rtt -> 56_250 * 2 = 112_500.
-    let t2 = t1 + Duration::from_millis(200);
+    let t2 = after(t1, Duration::from_millis(200));
     let ping2 = bdp.record_data(30_000, t2).expect("second BDP ping");
     assert_eq!(
-        bdp.record_data(100_000, t2 + Duration::from_millis(5)),
+        bdp.record_data(100_000, after(t2, Duration::from_millis(5))),
         None
     );
-    let grown = bdp.on_ping_ack(ping2, t2 + Duration::from_millis(20));
+    let grown = bdp.on_ping_ack(ping2, after(t2, Duration::from_millis(20)));
     assert_eq!(grown, BdpPingAck::WindowIncreased(112_500));
 
     // Third sample with small bytes_since_ping does not grow window -> MatchedNoChange.
-    let t3 = t2 + Duration::from_millis(200);
+    let t3 = after(t2, Duration::from_millis(200));
     let ping3 = bdp.record_data(80_000, t3).expect("third BDP ping");
-    assert_eq!(bdp.record_data(1_000, t3 + Duration::from_millis(5)), None);
     assert_eq!(
-        bdp.on_ping_ack(ping3, t3 + Duration::from_millis(20)),
+        bdp.record_data(1_000, after(t3, Duration::from_millis(5))),
+        None
+    );
+    assert_eq!(
+        bdp.on_ping_ack(ping3, after(t3, Duration::from_millis(20))),
         BdpPingAck::MatchedNoChange
     );
 }
@@ -2237,7 +2251,7 @@ fn settings_initial_wire_and_peer_settings_edges() {
 
 #[test]
 fn client_connection_protocol_violations_and_flow_control_paths() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mk_get = || {
         Request::builder()
             .method(Method::GET)
@@ -2549,7 +2563,7 @@ fn client_connection_protocol_violations_and_flow_control_paths() {
 
 #[test]
 fn client_connection_headers_trailers_continuation_and_flood_guards() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mk_get = || {
         Request::builder()
             .method(Method::GET)
@@ -2884,7 +2898,7 @@ fn client_connection_headers_trailers_continuation_and_flood_guards() {
 
 #[test]
 fn client_connection_adaptive_bdp_keepalive_and_reset_ttl_paths() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mk_get = || {
         Request::builder()
             .method(Method::GET)
@@ -2902,16 +2916,16 @@ fn client_connection_adaptive_bdp_keepalive_and_reset_ttl_paths() {
     let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&ka_cfg)), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     assert_eq!(conn.next_deadline(), None);
-    conn.handle_timeout(t0 + Duration::from_secs(20)); // idle + while_idle=false -> no-op
+    conn.handle_timeout(after(t0, Duration::from_secs(20))); // idle + while_idle=false -> no-op
 
     let _s1 = conn.open_stream(&mk_get(), true, None).unwrap();
     // Before interval elapses -> no ping yet.
-    conn.handle_timeout(t0 + Duration::from_secs(5));
+    conn.handle_timeout(after(t0, Duration::from_secs(5)));
     let _ = take_outgoing(&mut conn);
     // At interval -> sends PING; before timeout -> still alive.
-    conn.handle_timeout(t0 + Duration::from_secs(10));
+    conn.handle_timeout(after(t0, Duration::from_secs(10)));
     assert!(!conn.outgoing_bytes().is_empty());
-    conn.handle_timeout(t0 + Duration::from_secs(12));
+    conn.handle_timeout(after(t0, Duration::from_secs(12)));
     assert!(!conn.is_terminated());
 
     // 2. Adaptive BDP PING ACK grows both connection window and active stream receive window.
@@ -2931,7 +2945,7 @@ fn client_connection_adaptive_bdp_keepalive_and_reset_ttl_paths() {
     conn.feed_bytes(&wire, t0);
 
     // Receive enough DATA after BDP_MIN_INTERVAL to trigger a BDP PING.
-    let t1 = t0 + Duration::from_millis(150);
+    let t1 = after(t0, Duration::from_millis(150));
     let mut data_wire = BytesMut::new();
     frame::encode_data(s1, &[b'a'; 16_384], false, &mut data_wire);
     frame::encode_data(s1, &[b'b'; 16_384], false, &mut data_wire);
@@ -2959,13 +2973,13 @@ fn client_connection_adaptive_bdp_keepalive_and_reset_ttl_paths() {
     for _ in 0..3 {
         frame::encode_data(s1, &[b'c'; 16_384], false, &mut more_data);
     }
-    conn.feed_bytes(&more_data, t1 + Duration::from_millis(10));
-    conn.release_recv_capacity(s1, 3 * 16_384, t1 + Duration::from_millis(10));
+    conn.feed_bytes(&more_data, after(t1, Duration::from_millis(10)));
+    conn.release_recv_capacity(s1, 3 * 16_384, after(t1, Duration::from_millis(10)));
     let _ = take_outgoing(&mut conn);
 
     let mut ping_ack = BytesMut::new();
     frame::encode_ping(true, bdp_ping, &mut ping_ack);
-    conn.feed_bytes(&ping_ack, t1 + Duration::from_millis(25));
+    conn.feed_bytes(&ping_ack, after(t1, Duration::from_millis(25)));
     let growth_out = take_outgoing(&mut conn);
     assert!(
         !growth_out.is_empty(),
@@ -2985,17 +2999,17 @@ fn client_connection_adaptive_bdp_keepalive_and_reset_ttl_paths() {
     let s1 = conn.open_stream(&mk_get(), true, None).unwrap();
     let s3 = conn.open_stream(&mk_get(), true, None).unwrap();
     conn.reset_stream(s1, Reason::Cancel, t0);
-    conn.reset_stream(s3, Reason::Cancel, t0 + Duration::from_secs(1));
+    conn.reset_stream(s3, Reason::Cancel, after(t0, Duration::from_secs(1)));
     // After 35s TTL expires, DATA on s3 is no longer tolerated -> StreamClosed.
     let mut late = BytesMut::new();
     frame::encode_data(s3, b"expired", false, &mut late);
-    conn.feed_bytes(&late, t0 + Duration::from_secs(35));
+    conn.feed_bytes(&late, after(t0, Duration::from_secs(35)));
     assert!(conn.is_terminated());
 }
 
 #[test]
 fn ping_echo_and_conn_window_accounting_for_erroneous_stream_data() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let cfg = Http2Config::new()
         .initial_connection_window_size(65_535)
         .initial_stream_window_size(65_535);
@@ -3075,7 +3089,7 @@ fn parse_wire_headers(mut raw: &[u8]) -> Vec<FrameHeader> {
 
 #[test]
 fn malformed_priority_and_window_update_on_idle_or_closed_streams_never_amplify_out_buf() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mk_get = || {
         Request::builder()
             .method(Method::GET)
@@ -3211,7 +3225,7 @@ fn malformed_priority_and_window_update_on_idle_or_closed_streams_never_amplify_
 
 #[test]
 fn non_2xx_connect_and_extended_connect_close_local_half_without_leaking_stream() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let h407 = encode_response_block(&[(b":status", b"407")]);
 
     for (extended, end_stream_on_headers) in
@@ -3313,23 +3327,23 @@ fn recv_window_small_target_bdp_growth_and_stale_ping_recovery() {
     assert_eq!(rw.remaining(), 50_535);
 
     // 4. BdpEstimator: respects initial window below 65_535 and expires stale unacked ping.
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut bdp = BdpEstimator::new(true, 32_768, t0);
-    let t1 = t0 + Duration::from_millis(150);
+    let t1 = after(t0, Duration::from_millis(150));
     let ping1 = bdp.record_data(20_000, t1).expect("initial BDP ping");
     // Unacked ping expires after >= 5s and allows a fresh probe.
-    let t_stale = t1 + Duration::from_secs(6);
+    let t_stale = after(t1, Duration::from_secs(6));
     let ping2 = bdp
         .record_data(20_000, t_stale)
         .expect("fresh BDP ping after stale timeout");
     assert_ne!(ping1, ping2);
     assert_eq!(
-        bdp.on_ping_ack(ping1, t_stale + Duration::from_millis(10)),
+        bdp.on_ping_ack(ping1, after(t_stale, Duration::from_millis(10))),
         BdpPingAck::NotMatched
     );
-    let _ = bdp.record_data(40_000, t_stale + Duration::from_millis(5));
+    let _ = bdp.record_data(40_000, after(t_stale, Duration::from_millis(5)));
     assert_eq!(
-        bdp.on_ping_ack(ping2, t_stale + Duration::from_millis(15)),
+        bdp.on_ping_ack(ping2, after(t_stale, Duration::from_millis(15))),
         BdpPingAck::WindowIncreased(80_000)
     );
 
@@ -3374,12 +3388,12 @@ fn recv_window_small_target_bdp_growth_and_stale_ping_recovery() {
     for _ in 0..3 {
         frame::encode_data(sid, &[b'c'; 16_384], false, &mut d2);
     }
-    conn.feed_bytes(&d2, t1 + Duration::from_millis(10));
-    conn.release_recv_capacity(sid, 3 * 16_384, t1 + Duration::from_millis(10));
+    conn.feed_bytes(&d2, after(t1, Duration::from_millis(10)));
+    conn.release_recv_capacity(sid, 3 * 16_384, after(t1, Duration::from_millis(10)));
     let _ = take_outgoing(&mut conn);
     let mut ack = BytesMut::new();
     frame::encode_ping(true, bdp_ping, &mut ack);
-    conn.feed_bytes(&ack, t1 + Duration::from_millis(25));
+    conn.feed_bytes(&ack, after(t1, Duration::from_millis(25)));
     let growth_frames = parse_wire_headers(&take_outgoing(&mut conn));
     assert!(
         growth_frames
@@ -3412,7 +3426,7 @@ fn recv_window_small_target_bdp_growth_and_stale_ping_recovery() {
 
 #[test]
 fn connect_tunnel_rst_stream_no_error_after_remote_end_emits_stream_failed() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
 
@@ -3450,7 +3464,7 @@ fn connect_tunnel_rst_stream_no_error_after_remote_end_emits_stream_failed() {
 
 #[test]
 fn continuous_upload_with_interleaved_pings_retires_control_watermarks() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(
         &server_settings_frame(&[(SETTINGS_INITIAL_WINDOW_SIZE, 8 * 1024 * 1024)]),
@@ -3475,7 +3489,7 @@ fn continuous_upload_with_interleaved_pings_retires_control_watermarks() {
     // chunks so out_buf is NEVER empty, yet every PING ACK watermark is retired
     // cleanly without tripping the slow-read watermark limit.
     for i in 0u64..300 {
-        let now = t0 + Duration::from_millis(i * 50);
+        let now = after(t0, Duration::from_millis(i * 50));
         let mut ping = BytesMut::new();
         frame::encode_ping(false, i.to_be_bytes(), &mut ping);
         conn.feed_bytes(&ping, now);
@@ -3497,7 +3511,7 @@ fn continuous_upload_with_interleaved_pings_retires_control_watermarks() {
 
 #[test]
 fn flood_guards_block_interleaved_bypasses_duplicate_goaway_and_reset_stream_hpack_bomb() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mk_get = || {
         Request::builder()
             .method(Method::GET)
@@ -3779,7 +3793,7 @@ fn flood_guards_block_interleaved_bypasses_duplicate_goaway_and_reset_stream_hpa
         // 1 already charged by initial server SETTINGS ACK -> 256 total pending.
         let mut ping = BytesMut::new();
         frame::encode_ping(false, i.to_be_bytes(), &mut ping);
-        conn.feed_bytes(&ping, t0 + Duration::from_millis((i + 1) * 50));
+        conn.feed_bytes(&ping, after(t0, Duration::from_millis((i + 1) * 50)));
     }
     assert!(!conn.is_terminated());
     // 257th peer-triggered control response via malformed stream frame fails connection cleanly.
@@ -3792,7 +3806,7 @@ fn flood_guards_block_interleaved_bypasses_duplicate_goaway_and_reset_stream_hpa
     }
     .encode(&mut bad_frame);
     bad_frame.extend_from_slice(&[0; 4]);
-    conn.feed_bytes(&bad_frame, t0 + Duration::from_millis(256 * 50));
+    conn.feed_bytes(&bad_frame, after(t0, Duration::from_millis(256 * 50)));
     let events = drain_events(&mut conn);
     assert!(events.iter().any(|e| matches!(
         e,
@@ -4251,7 +4265,7 @@ fn outgoing_request_validation_sensitive_headers_host_consistency_and_peer_heade
     }
 
     // 3. Peer SETTINGS_MAX_HEADER_LIST_SIZE enforced on open_stream and send_trailers.
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(
         &server_settings_frame(&[(SETTINGS_MAX_HEADER_LIST_SIZE, 256)]),
@@ -4292,7 +4306,7 @@ fn outgoing_request_validation_sensitive_headers_host_consistency_and_peer_heade
 
 #[test]
 fn padded_final_data_head_204_304_trailers_and_half_closed_state_ordering() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
 
     // 1. Padded final DATA(END_STREAM=1) never emits stream-level WINDOW_UPDATE.
     let cfg = Http2Config::new()
@@ -4416,7 +4430,7 @@ fn padded_final_data_head_204_304_trailers_and_half_closed_state_ordering() {
 
 #[test]
 fn connect_stream_rejects_send_trailers() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let connect_req = Request::builder()
@@ -4436,7 +4450,7 @@ fn connect_stream_rejects_send_trailers() {
 
 #[test]
 fn window_update_guard_blocks_floods_and_allows_conformant_uploads() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let h200 = encode_response_block(&[(b":status", b"200")]);
     let get_req = Request::builder()
         .method(Method::GET)
@@ -4628,7 +4642,7 @@ fn window_update_guard_blocks_floods_and_allows_conformant_uploads() {
 
 #[test]
 fn goaway_processed_stream_and_truncated_eof_report_faults() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let h200 = encode_response_block(&[(b":status", b"200")]);
     let h103 = encode_response_block(&[(b":status", b"103")]);
     let get_req = Request::builder()
@@ -4694,7 +4708,7 @@ fn goaway_processed_stream_and_truncated_eof_report_faults() {
 
 #[test]
 fn idle_stream_data_priority_and_bdp_recv_window_edges() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let h200 = encode_response_block(&[(b":status", b"200")]);
     let get_req = Request::builder()
         .method(Method::GET)
@@ -4754,7 +4768,7 @@ fn idle_stream_data_priority_and_bdp_recv_window_edges() {
     frame::encode_headers_block(sid, &h200, false, 16_384, &mut resp);
     frame::encode_data(sid, &[b'a'; 16_384], false, &mut resp);
     frame::encode_data(sid, &[b'b'; 16_384], false, &mut resp);
-    let t1 = t0 + Duration::from_millis(200);
+    let t1 = after(t0, Duration::from_millis(200));
     conn.feed_bytes(&resp, t1);
     conn.release_recv_capacity(sid, 32_768, t1);
     let sent = take_outgoing(&mut conn);
@@ -4780,12 +4794,12 @@ fn idle_stream_data_priority_and_bdp_recv_window_edges() {
     for _ in 0..3 {
         frame::encode_data(sid, &[b'c'; 16_384], false, &mut burst);
     }
-    conn.feed_bytes(&burst, t1 + Duration::from_millis(25));
-    conn.release_recv_capacity(sid, 3 * 16_384, t1 + Duration::from_millis(25));
+    conn.feed_bytes(&burst, after(t1, Duration::from_millis(25)));
+    conn.release_recv_capacity(sid, 3 * 16_384, after(t1, Duration::from_millis(25)));
     let _ = take_outgoing(&mut conn);
     let mut ack = BytesMut::new();
     frame::encode_ping(true, ping_payload, &mut ack);
-    conn.feed_bytes(&ack, t1 + Duration::from_millis(50));
+    conn.feed_bytes(&ack, after(t1, Duration::from_millis(50)));
     let out_after = parse_wire_headers(&take_outgoing(&mut conn));
     assert!(
         out_after
@@ -4796,24 +4810,24 @@ fn idle_stream_data_priority_and_bdp_recv_window_edges() {
 
     // 4. BdpEstimator clamps tiny 1ns sample_rtt bursts and stops probing at MAX_ADAPTIVE_WINDOW.
     let mut bdp = BdpEstimator::new(true, 65_535, t0);
-    let t1 = t0 + Duration::from_millis(150);
+    let t1 = after(t0, Duration::from_millis(150));
     let p1 = bdp.record_data(30_000, t1).unwrap();
-    let _ = bdp.record_data(10_000, t1 + Duration::from_millis(50));
+    let _ = bdp.record_data(10_000, after(t1, Duration::from_millis(50)));
     assert_eq!(
-        bdp.on_ping_ack(p1, t1 + Duration::from_millis(100)),
+        bdp.on_ping_ack(p1, after(t1, Duration::from_millis(100))),
         BdpPingAck::MatchedNoChange
     );
-    let t2 = t1 + Duration::from_millis(300);
+    let t2 = after(t1, Duration::from_millis(300));
     let p2 = bdp.record_data(30_000, t2).unwrap();
     let _ = bdp.record_data(1_000, t2);
     // 1ns sample_rtt with 100ms smoothed_rtt is clamped to 4x -> 1_000 * 4 * 2 = 8_000 < 65_535.
     assert_eq!(
-        bdp.on_ping_ack(p2, t2 + Duration::from_nanos(1)),
+        bdp.on_ping_ack(p2, after(t2, Duration::from_nanos(1))),
         BdpPingAck::MatchedNoChange
     );
     let mut maxed = BdpEstimator::new(true, 16 * 1024 * 1024, t0);
     assert_eq!(
-        maxed.record_data(10 * 1024 * 1024, t0 + Duration::from_secs(1)),
+        maxed.record_data(10 * 1024 * 1024, after(t0, Duration::from_secs(1))),
         None
     );
 
@@ -5014,7 +5028,7 @@ fn parse_wire_frames(mut raw: &[u8]) -> Vec<(FrameHeader, Vec<u8>)> {
 
 #[test]
 fn queue_data_coalesces_adjacent_small_chunks_into_single_data_frame() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     let _ = take_outgoing(&mut conn);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
@@ -5076,7 +5090,7 @@ fn queue_data_coalesces_adjacent_small_chunks_into_single_data_frame() {
 
 #[test]
 fn idle_wire_buffers_shrink_after_large_burst() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let cfg = Http2Config::new()
         .initial_stream_window_size(1024 * 1024)
         .initial_connection_window_size(1024 * 1024)
@@ -5163,7 +5177,7 @@ fn idle_wire_buffers_shrink_after_large_burst() {
 
 #[test]
 fn direct_slice_fast_path_handles_padded_and_invalid_data_frames() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     let _ = take_outgoing(&mut conn);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
@@ -5231,7 +5245,7 @@ fn direct_slice_fast_path_handles_padded_and_invalid_data_frames() {
 
 #[test]
 fn shared_connection_recv_window_avoids_deadlock_with_paused_streams() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mk_get = |path: &str| {
         Request::builder()
             .method(Method::GET)
@@ -5387,31 +5401,31 @@ fn shared_connection_recv_window_avoids_deadlock_with_paused_streams() {
 
 #[test]
 fn bdp_estimator_resets_bytes_ignores_zero_rtt_and_tracks_consumption_with_headroom() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
 
     // 1. bytes_since_ping resets on matched ACK and on stale ping abandonment.
     let mut bdp = BdpEstimator::new(true, 65_535, t0);
-    let t1 = t0 + Duration::from_millis(150);
+    let t1 = after(t0, Duration::from_millis(150));
     let p1 = bdp.record_data(30_000, t1).expect("first BDP ping");
     assert_eq!(
-        bdp.record_data(100_000, t1 + Duration::from_millis(5)),
+        bdp.record_data(100_000, after(t1, Duration::from_millis(5))),
         None
     );
     assert_eq!(
-        bdp.on_ping_ack(p1, t1 + Duration::from_millis(20)),
+        bdp.on_ping_ack(p1, after(t1, Duration::from_millis(20))),
         BdpPingAck::WindowIncreased(200_000)
     );
     // Tiny post-ACK consumption must NOT inherit pre-ACK bytes_since_ping.
-    let t2 = t1 + Duration::from_millis(200);
+    let t2 = after(t1, Duration::from_millis(200));
     assert_eq!(bdp.record_data(1_000, t2), None);
 
     // Trigger second ping, accumulate bytes, expire stale after 6s, then feed tiny chunk.
     let p2 = bdp.record_data(80_000, t2).expect("second BDP ping");
     assert_eq!(
-        bdp.record_data(150_000, t2 + Duration::from_millis(10)),
+        bdp.record_data(150_000, after(t2, Duration::from_millis(10))),
         None
     );
-    let t_stale = t2 + Duration::from_secs(6);
+    let t_stale = after(t2, Duration::from_secs(6));
     assert_eq!(
         bdp.record_data(1_000, t_stale),
         None,
@@ -5421,7 +5435,7 @@ fn bdp_estimator_resets_bytes_ignores_zero_rtt_and_tracks_consumption_with_headr
 
     // 2. Zero sample_rtt must not poison smoothed_rtt (neither initial None nor existing Some).
     let mut bdp_zero = BdpEstimator::new(true, 65_535, t0);
-    let t1 = t0 + Duration::from_millis(150);
+    let t1 = after(t0, Duration::from_millis(150));
     let pz1 = bdp_zero
         .record_data(30_000, t1)
         .expect("ping before 0ns ack");
@@ -5429,31 +5443,31 @@ fn bdp_estimator_resets_bytes_ignores_zero_rtt_and_tracks_consumption_with_headr
     assert_eq!(bdp_zero.on_ping_ack(pz1, t1), BdpPingAck::MatchedNoChange);
 
     // Next non-zero RTT sample MUST still grow the window cleanly.
-    let t2 = t1 + Duration::from_millis(150);
+    let t2 = after(t1, Duration::from_millis(150));
     let pz2 = bdp_zero
         .record_data(30_000, t2)
         .expect("ping after 0ns ack");
-    let _ = bdp_zero.record_data(100_000, t2 + Duration::from_millis(5));
+    let _ = bdp_zero.record_data(100_000, after(t2, Duration::from_millis(5)));
     assert_eq!(
-        bdp_zero.on_ping_ack(pz2, t2 + Duration::from_millis(20)),
+        bdp_zero.on_ping_ack(pz2, after(t2, Duration::from_millis(20))),
         BdpPingAck::WindowIncreased(200_000)
     );
 
     // Existing non-zero smoothed_rtt (20ms) is preserved across a 0ns sample.
-    let t3 = t2 + Duration::from_millis(150);
+    let t3 = after(t2, Duration::from_millis(150));
     let pz3 = bdp_zero
         .record_data(80_000, t3)
         .expect("ping for 0ns preservation check");
     let _ = bdp_zero.record_data(200_000, t3);
     assert_eq!(bdp_zero.on_ping_ack(pz3, t3), BdpPingAck::MatchedNoChange);
-    let t4 = t3 + Duration::from_millis(150);
+    let t4 = after(t3, Duration::from_millis(150));
     let pz4 = bdp_zero
         .record_data(80_000, t4)
         .expect("ping after 0ns preservation");
-    let _ = bdp_zero.record_data(200_000, t4 + Duration::from_millis(10));
+    let _ = bdp_zero.record_data(200_000, after(t4, Duration::from_millis(10)));
     // With smoothed_rtt intact at 20ms and sample_rtt = 20ms, BDP*2 = 400_000.
     assert_eq!(
-        bdp_zero.on_ping_ack(pz4, t4 + Duration::from_millis(20)),
+        bdp_zero.on_ping_ack(pz4, after(t4, Duration::from_millis(20))),
         BdpPingAck::WindowIncreased(400_000)
     );
 
@@ -5483,7 +5497,7 @@ fn bdp_estimator_resets_bytes_ignores_zero_rtt_and_tracks_consumption_with_headr
     for _ in 0..3 {
         frame::encode_data(sid, &[b'x'; 16_384], false, &mut wire);
     }
-    let t1 = t0 + Duration::from_millis(200);
+    let t1 = after(t0, Duration::from_millis(200));
     conn.feed_bytes(&wire, t1);
     assert!(
         parse_wire_headers(&take_outgoing(&mut conn))
@@ -5522,13 +5536,13 @@ fn bdp_estimator_resets_bytes_ignores_zero_rtt_and_tracks_consumption_with_headr
     for _ in 0..3 {
         frame::encode_data(sid, &[b'y'; 16_384], false, &mut wire2);
     }
-    conn.feed_bytes(&wire2, t1 + Duration::from_millis(10));
-    conn.release_recv_capacity(sid, 49_152, t1 + Duration::from_millis(10));
+    conn.feed_bytes(&wire2, after(t1, Duration::from_millis(10)));
+    conn.release_recv_capacity(sid, 49_152, after(t1, Duration::from_millis(10)));
     let _ = take_outgoing(&mut conn);
 
     let mut ack = BytesMut::new();
     frame::encode_ping(true, ping_payload, &mut ack);
-    conn.feed_bytes(&ack, t1 + Duration::from_millis(25));
+    conn.feed_bytes(&ack, after(t1, Duration::from_millis(25)));
     let out_growth = take_outgoing(&mut conn);
 
     let mut conn_wu = 0u32;
@@ -5557,7 +5571,7 @@ fn bdp_estimator_resets_bytes_ignores_zero_rtt_and_tracks_consumption_with_headr
 
 #[test]
 fn outgoing_data_caps_frame_size_to_high_water_under_large_peer_max_frame_size() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     let _ = take_outgoing(&mut conn);
 
@@ -5624,7 +5638,7 @@ fn outgoing_data_caps_frame_size_to_high_water_under_large_peer_max_frame_size()
 
 #[test]
 fn small_peer_initial_window_and_recently_reset_window_updates_avoid_false_calm() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let post = Request::builder()
         .method(Method::POST)
         .uri("https://small-window.example/upload")
@@ -5784,7 +5798,7 @@ fn small_peer_initial_window_and_recently_reset_window_updates_avoid_false_calm(
 
 #[test]
 fn rst_stream_refused_stream_is_unprocessed_only_before_any_response_headers() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let _ = drain_events(&mut conn);
@@ -5842,7 +5856,7 @@ fn rst_stream_refused_stream_is_unprocessed_only_before_any_response_headers() {
 //# set is sent.
 #[test]
 fn half_closed_local_window_update_avoids_settings_desync_and_blocks_floods() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     // Pipeline GET (half-closed local immediately) BEFORE server's initial SETTINGS.
     let get = Request::builder()
@@ -5895,7 +5909,7 @@ fn half_closed_local_window_update_avoids_settings_desync_and_blocks_floods() {
 
 #[test]
 fn leaky_bucket_non_productive_and_tiny_data_flood_guards_resist_bypass_without_false_positives() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let get = Request::builder()
         .method(Method::GET)
         .uri("https://example.com/stream")
@@ -5963,7 +5977,7 @@ fn leaky_bucket_non_productive_and_tiny_data_flood_guards_resist_bypass_without_
     for i in 0u64..400 {
         let mut chunk = BytesMut::new();
         frame::encode_data(s1, b"data: hello\n\n   ", false, &mut chunk);
-        conn3.feed_bytes(&chunk, t0 + Duration::from_millis((i + 1) * 10));
+        conn3.feed_bytes(&chunk, after(t0, Duration::from_millis((i + 1) * 10)));
         assert!(!conn3.is_terminated(), "SSE event {i} must not fail");
     }
 
@@ -6011,7 +6025,7 @@ fn leaky_bucket_non_productive_and_tiny_data_flood_guards_resist_bypass_without_
 
 #[test]
 fn ping_and_settings_flood_guards_block_writable_socket_floods_and_oversized_settings() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
 
     // 1. Initial server SETTINGS frame with 65 entries (> 64) fails with ENHANCE_YOUR_CALM.
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
@@ -6078,7 +6092,7 @@ fn ping_and_settings_flood_guards_block_writable_socket_floods_and_oversized_set
     let _ = drain_events(&mut conn4);
     for i in 0u64..65 {
         let empty = server_settings_frame(&[]);
-        conn4.feed_bytes(&empty, t0 + Duration::from_millis((i + 1) * 50));
+        conn4.feed_bytes(&empty, after(t0, Duration::from_millis((i + 1) * 50)));
         let _ = take_outgoing(&mut conn4);
     }
     assert!(conn4.is_terminated());
@@ -6100,7 +6114,7 @@ fn ping_and_settings_flood_guards_block_writable_socket_floods_and_oversized_set
 //# creating new streams.
 #[test]
 fn extended_connect_open_stream_requires_peer_enable_connect_protocol_setting() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut req = Request::builder()
         .method(Method::CONNECT)
         .uri("https://example.com/ws")
@@ -6138,7 +6152,7 @@ fn extended_connect_open_stream_requires_peer_enable_connect_protocol_setting() 
 
 #[test]
 fn incoming_response_trailers_reject_forbidden_fields_while_preserving_hpack_sync() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let get = Request::builder()
@@ -6259,7 +6273,7 @@ fn incoming_response_trailers_reject_forbidden_fields_while_preserving_hpack_syn
 
 #[test]
 fn outgoing_request_content_length_validation_and_streaming_body_enforcement() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let _ = drain_events(&mut conn);
@@ -6423,7 +6437,7 @@ fn outgoing_request_content_length_validation_and_streaming_body_enforcement() {
 //# provided, a server MUST NOT generate content in a 205 response.
 #[test]
 fn response_content_length_rules_align_with_rfc_for_1xx_204_205_and_2xx_connect() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let get = Request::builder()
@@ -6686,7 +6700,7 @@ fn http1_origin_form_translation_derives_authority_from_host_header() {
 //# connection.
 #[test]
 fn clean_remote_goaway_emits_reciprocal_local_goaway() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let _ = take_outgoing(&mut conn);
@@ -6711,7 +6725,7 @@ fn clean_remote_goaway_emits_reciprocal_local_goaway() {
 
 #[test]
 fn half_closed_remote_reset_rejects_late_data_with_stream_closed() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let post = Request::builder()
         .method(Method::POST)
         .uri("https://example.com/upload")
@@ -6822,7 +6836,7 @@ fn outgoing_connect_strips_zero_content_length_from_wire() {
     // Both standard CONNECT and RFC 8441 Extended CONNECT accept a single
     // explicit `Content-Length: 0` without emitting `content-length` on the
     // wire (RFC 9110 §9.3.6 / §8.6), while still allowing tunnel DATA frames.
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[(0x08, 1)]), t0);
     let _ = drain_events(&mut conn);
@@ -6891,7 +6905,7 @@ fn outgoing_connect_strips_zero_content_length_from_wire() {
 
 #[test]
 fn recently_reset_skips_end_stream_violations_and_keeps_closed_state_after_late_end_stream() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let get = Request::builder()
         .method(Method::GET)
         .uri("https://reset-end-stream.example/")
@@ -6984,7 +6998,7 @@ fn recently_reset_skips_end_stream_violations_and_keeps_closed_state_after_late_
 
 #[test]
 fn contiguous_data_coalescing_empty_and_split_in_buf_preserves_events_and_errors() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let get = Request::builder()
         .method(Method::GET)
         .uri("https://example.com/coalesce")
@@ -7259,7 +7273,7 @@ fn contiguous_data_coalescing_empty_and_split_in_buf_preserves_events_and_errors
 
 #[test]
 fn send_queue_headroom_matches_can_queue_data_contract() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let post = Request::builder()
@@ -7310,4 +7324,163 @@ fn send_queue_headroom_matches_can_queue_data_contract() {
     let s2 = conn.open_stream(&post, true, Some(0)).unwrap();
     assert_eq!(conn.send_queue_headroom(s2), 0);
     assert!(!conn.can_queue_data(s2));
+}
+
+#[test]
+fn monotime_pre_zero_wide_spans_and_deadline_overflow() {
+    // 1. Pre-`ZERO` timeline crossing `MonoTime::ZERO`: preface timestamps,
+    //    keep-alive deadlines, recently-reset TTL expiry, and BDP RTT samples.
+    let pre_zero = MonoTime::ZERO
+        .checked_sub(Duration::from_secs(10))
+        .expect("pre-ZERO MonoTime");
+    let cfg = Http2Config::new()
+        .keep_alive_interval(Some(Duration::from_secs(15)))
+        .keep_alive_timeout(Duration::from_secs(5))
+        .keep_alive_while_idle(true)
+        .adaptive_window(true);
+    let mut conn = ClientConnection::new(LocalSettings::from_config(Some(&cfg)), pre_zero);
+    let _ = take_outgoing(&mut conn);
+
+    let t_preface = after(pre_zero, Duration::from_secs(2));
+    assert!(t_preface < MonoTime::ZERO);
+    conn.feed_bytes(&server_settings_frame(&[]), t_preface);
+    assert_eq!(
+        conn.preface_state(),
+        PrefaceState::Valid {
+            observed_at: t_preface
+        }
+    );
+    let _ = drain_events(&mut conn);
+    let _ = take_outgoing(&mut conn);
+
+    // Keep-alive deadline crosses `MonoTime::ZERO` cleanly (+7s past ZERO).
+    let expected_ka = after(t_preface, Duration::from_secs(15));
+    assert!(expected_ka > MonoTime::ZERO);
+    assert_eq!(conn.next_deadline(), Some(expected_ka));
+    conn.handle_timeout(expected_ka);
+    let out = take_outgoing(&mut conn);
+    let ping_hdr = FrameHeader::parse(out[..9].try_into().unwrap());
+    assert_eq!(ping_hdr.frame_type, TYPE_PING);
+    let mut ping_payload = [0u8; 8];
+    ping_payload.copy_from_slice(&out[9..17]);
+    assert_eq!(
+        conn.next_deadline(),
+        Some(after(expected_ka, Duration::from_secs(5)))
+    );
+
+    // ACK the PING to clear in-flight keep-alive.
+    let mut ack = BytesMut::new();
+    frame::encode_ping(true, ping_payload, &mut ack);
+    let t_ack = after(expected_ka, Duration::from_secs(1));
+    conn.feed_bytes(&ack, t_ack);
+    assert_eq!(
+        conn.next_deadline(),
+        Some(after(t_ack, Duration::from_secs(15)))
+    );
+
+    // Reset stream before ZERO, tolerate late DATA before +30s, expire after +30s.
+    let mut conn_rst = ClientConnection::new(LocalSettings::default(), pre_zero);
+    conn_rst.feed_bytes(&server_settings_frame(&[]), pre_zero);
+    let _ = drain_events(&mut conn_rst);
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("https://example.com/pre-zero-reset")
+        .version(Version::HTTP_2)
+        .body(())
+        .unwrap();
+    let sid = conn_rst.open_stream(&req, true, Some(0)).unwrap();
+    let _ = take_outgoing(&mut conn_rst);
+    conn_rst.reset_stream(sid, Reason::Cancel, pre_zero);
+    let _ = drain_events(&mut conn_rst);
+    let mut late = BytesMut::new();
+    frame::encode_data(sid, b"ok", false, &mut late);
+    conn_rst.feed_bytes(&late, after(pre_zero, Duration::from_secs(15)));
+    assert!(!conn_rst.is_terminated());
+    conn_rst.feed_bytes(&late, after(pre_zero, Duration::from_secs(31)));
+    assert!(conn_rst.is_terminated());
+
+    // BDP estimator started before `MonoTime::ZERO` crosses `ZERO` cleanly.
+    let mut bdp = BdpEstimator::new(true, 65_535, pre_zero);
+    let t_probe = after(pre_zero, Duration::from_secs(10));
+    assert_eq!(t_probe, MonoTime::ZERO);
+    let bdp_ping = bdp
+        .record_data(40_000, t_probe)
+        .expect("BDP probe across ZERO");
+    let _ = bdp.record_data(200_000, after(t_probe, Duration::from_millis(5)));
+    assert!(matches!(
+        bdp.on_ping_ack(bdp_ping, after(t_probe, Duration::from_millis(20))),
+        BdpPingAck::WindowIncreased(_)
+    ));
+
+    // 2. Wide span (`MonoTime::MIN` -> `MonoTime::MAX`, exceeding `Duration::MAX`):
+    //    RateBudget, RecentlyResetStreams, and BdpEstimator saturate cleanly.
+    let mut wide_conn = ClientConnection::new(LocalSettings::default(), MonoTime::MIN);
+    wide_conn.feed_bytes(&server_settings_frame(&[]), MonoTime::MIN);
+    let _ = drain_events(&mut wide_conn);
+    let wide_sid = wide_conn.open_stream(&req, true, Some(0)).unwrap();
+    wide_conn.reset_stream(wide_sid, Reason::Cancel, MonoTime::MIN);
+    let _ = drain_events(&mut wide_conn);
+    let mut ping_req = BytesMut::new();
+    frame::encode_ping(false, *b"widetime", &mut ping_req);
+    wide_conn.feed_bytes(&ping_req, MonoTime::MAX);
+    assert!(!wide_conn.is_terminated());
+    let mut wide_late = BytesMut::new();
+    frame::encode_data(wide_sid, b"expired", false, &mut wide_late);
+    wide_conn.feed_bytes(&wide_late, MonoTime::MAX);
+    assert!(wide_conn.is_terminated());
+
+    let mut wide_bdp = BdpEstimator::new(true, 65_535, MonoTime::MIN);
+    let t_wide_probe = after(MonoTime::MIN, Duration::from_secs(1));
+    let wide_ping = wide_bdp
+        .record_data(40_000, t_wide_probe)
+        .expect("BDP probe near MIN");
+    // Record bytes within the staleness window, then ACK at `MonoTime::MAX`
+    // (`saturating_duration_since` saturates cleanly to `Duration::MAX`).
+    assert_eq!(
+        wide_bdp.record_data(200_000, after(t_wide_probe, Duration::from_millis(5))),
+        None
+    );
+    assert!(matches!(
+        wide_bdp.on_ping_ack(wide_ping, MonoTime::MAX),
+        BdpPingAck::WindowIncreased(_)
+    ));
+
+    // Stale BDP probe across `MonoTime::MIN -> MonoTime::MAX` is abandoned cleanly.
+    let mut stale_wide_bdp = BdpEstimator::new(true, 65_535, MonoTime::MIN);
+    let stale_ping = stale_wide_bdp
+        .record_data(40_000, t_wide_probe)
+        .expect("initial BDP probe");
+    let replacement_ping = stale_wide_bdp
+        .record_data(40_000, MonoTime::MAX)
+        .expect("stale probe abandoned across MIN->MAX span");
+    assert_ne!(replacement_ping, stale_ping);
+    assert_eq!(
+        stale_wide_bdp.on_ping_ack(stale_ping, MonoTime::MAX),
+        BdpPingAck::NotMatched
+    );
+
+    // 3. `MonoTime::MAX` keep-alive deadline overflow (`checked_add == None`):
+    //    never wraps, never panics, and returns `None` because no representable
+    //    future `MonoTime` can ever satisfy `now - base >= duration`.
+    let mut max_conn = ClientConnection::new(LocalSettings::from_config(Some(&cfg)), MonoTime::MAX);
+    assert_eq!(max_conn.next_deadline(), None);
+    max_conn.handle_timeout(MonoTime::MAX);
+    assert!(!max_conn.is_terminated());
+
+    // In-flight keep-alive PING whose `sent_at + timeout` overflows `MonoTime::MAX`.
+    let near_max = MonoTime::MAX
+        .checked_sub(Duration::from_secs(2))
+        .expect("near MAX");
+    let start_before_max = near_max
+        .checked_sub(Duration::from_secs(20))
+        .expect("20s before near MAX");
+    let mut near_max_conn =
+        ClientConnection::new(LocalSettings::from_config(Some(&cfg)), start_before_max);
+    let _ = take_outgoing(&mut near_max_conn);
+    near_max_conn.handle_timeout(near_max);
+    assert!(!take_outgoing(&mut near_max_conn).is_empty());
+    // `near_max + 5s` exceeds `MonoTime::MAX` -> unreachable, returns `None`.
+    assert_eq!(near_max_conn.next_deadline(), None);
+    near_max_conn.handle_timeout(MonoTime::MAX);
+    assert!(!near_max_conn.is_terminated());
 }

@@ -19,6 +19,7 @@ use http_body_util::{BodyExt, Empty, Full};
 use hyper::rt::{Read, ReadBuf, ReadBufCursor, Write};
 use parking_lot::Mutex as FastMutex;
 
+use crate::core::time::MonoTime;
 use crate::error::{
     AioductError, Http2ErrorScope, HttpProtocolError, HttpProtocolVersion, PeerOrigin,
 };
@@ -36,7 +37,7 @@ use crate::observer::{
 };
 use crate::pool::connection::ConnectionMetrics;
 use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
-use crate::runtime::time::SleepUntil;
+use crate::runtime::time::{MAX_SLEEP_SEGMENT, SleepUntil};
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
 use super::driver::{FixedH2Clock, FnNowH2Clock, H2Clock, H2Driver, RuntimeH2Clock};
@@ -2581,7 +2582,7 @@ fn poll_uploads_caps_empty_data_frames_per_pass_and_honors_small_send_buf() {
             max_send_buf_size: 1024,
             ..Default::default()
         };
-        let mut proto = crate::h2_proto::client::ClientConnection::new(local, FakeRuntime::now());
+        let mut proto = crate::h2_proto::client::ClientConnection::new(local, MonoTime::ZERO);
         assert_eq!(proto.out_buf_data_high_water(), 1024);
         proto.advance_outgoing(proto.outgoing_bytes().len());
         let req_head = http::Request::builder()
@@ -5320,6 +5321,205 @@ fn rejected_prepopulated_streaming_and_tunnel_delivery_resets_before_conn_window
         // Reset stream 5 (local upload still open) and close gracefully.
         control.reset_stream(5, Reason::Cancel);
         control.request_graceful_shutdown();
+        rt.run_until_stalled();
+    });
+}
+
+#[test]
+fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation() {
+    struct RecordingClock {
+        armed: Arc<FastMutex<Vec<Instant>>>,
+    }
+
+    impl H2Clock for RecordingClock {
+        type Sleep = Pin<Box<SleepUntil<FakeRuntime>>>;
+
+        fn now(&self) -> Instant {
+            FakeRuntime::now()
+        }
+
+        fn sleep_until(&self, deadline: Instant) -> Self::Sleep {
+            self.armed.lock().push(deadline);
+            Box::pin(SleepUntil::<FakeRuntime>::new(deadline))
+        }
+    }
+
+    FakeRuntime::enter(|rt| {
+        // 1. Lossless `PrefaceState::Valid` timestamp round-trip across `Timeline`
+        //    plus `H2Driver::mono_to_instant` fallback on unreachable `MonoTime::MAX`.
+        rt.advance(Duration::from_millis(123));
+        let (io, peer) = mock_duplex();
+        let control = Arc::new(H2Control::new(65_535, 16_384));
+        let submit_queue = Arc::new(H2SubmitQueue::<Empty<Bytes>>::new());
+        let driver = H2Driver::new_with_clock(
+            RuntimeH2Clock::<FakeRuntime>::default(),
+            LocalSettings::default(),
+            io,
+            Arc::clone(&control),
+            Arc::clone(&submit_queue),
+        );
+        rt.advance(Duration::from_millis(47));
+        let expected_valid_at = FakeRuntime::now();
+        assert_eq!(
+            driver.mono_to_instant_for_test(MonoTime::MAX),
+            expected_valid_at
+        );
+        FakeRuntime::spawn_send(driver);
+
+        peer.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let observed = rt
+            .block_on(control.wait_preface_within::<FakeRuntime>(Duration::from_secs(1)))
+            .expect("valid preface timestamp");
+        assert_eq!(observed, expected_valid_at);
+        control.request_graceful_shutdown();
+        rt.run_until_stalled();
+
+        // 2a. Lossless `PrefaceState::Invalid` timestamp round-trip across `Timeline`:
+        //     arrival strictly before `deadline` (31 ms < 50 ms) reports PROTOCOL_ERROR.
+        let (io_bad, peer_bad) = mock_duplex();
+        let control_bad = Arc::new(H2Control::new(65_535, 16_384));
+        let submit_bad = Arc::new(H2SubmitQueue::<Empty<Bytes>>::new());
+        let driver_bad = H2Driver::new_with_clock(
+            RuntimeH2Clock::<FakeRuntime>::default(),
+            LocalSettings::default(),
+            io_bad,
+            Arc::clone(&control_bad),
+            submit_bad,
+        );
+        FakeRuntime::spawn_send(driver_bad);
+
+        let mut wait_fut =
+            pin!(control_bad.wait_preface_within::<FakeRuntime>(Duration::from_millis(50)));
+        assert!(rt.poll_until_stalled(wait_fut.as_mut()).is_pending());
+        rt.advance(Duration::from_millis(31));
+        peer_bad.push_bytes(b"HTTP/1.1 200 OK\r\n\r\n");
+        let err = match rt.poll_until_stalled(wait_fut.as_mut()) {
+            Poll::Ready(Err(err)) => err,
+            other => panic!("expected invalid preface error, got {other:?}"),
+        };
+        assert!(
+            !err.is_timeout()
+                && matches!(
+                    err.http_protocol(),
+                    Some(HttpProtocolError::Http2Protocol {
+                        scope: Http2ErrorScope::Connection,
+                        reason_code: 0x1,
+                        ..
+                    })
+                ),
+            "invalid preface arriving before deadline must report HTTP/2 PROTOCOL_ERROR, got {err:?}"
+        );
+        rt.run_until_stalled();
+
+        // 2b. Exact boundary (`observed_at == deadline` at 50 ms): strict `< deadline`
+        //     check via exact `Timeline` round-trip classifies as preface timeout.
+        let (io_edge, peer_edge) = mock_duplex();
+        let control_edge = Arc::new(H2Control::new(65_535, 16_384));
+        let submit_edge = Arc::new(H2SubmitQueue::<Empty<Bytes>>::new());
+        let driver_edge = H2Driver::new_with_clock(
+            RuntimeH2Clock::<FakeRuntime>::default(),
+            LocalSettings::default(),
+            io_edge,
+            Arc::clone(&control_edge),
+            submit_edge,
+        );
+        FakeRuntime::spawn_send(driver_edge);
+
+        let mut wait_edge =
+            pin!(control_edge.wait_preface_within::<FakeRuntime>(Duration::from_millis(50)));
+        assert!(rt.poll_until_stalled(wait_edge.as_mut()).is_pending());
+        rt.advance(Duration::from_millis(50));
+        peer_edge.push_bytes(b"HTTP/1.1 200 OK\r\n\r\n");
+        let edge_err = match rt.poll_until_stalled(wait_edge.as_mut()) {
+            Poll::Ready(Err(err)) => err,
+            other => panic!("expected timeout at exact deadline boundary, got {other:?}"),
+        };
+        assert!(
+            edge_err.is_timeout(),
+            "invalid preface arriving exactly at deadline must report timeout, got {edge_err:?}"
+        );
+        rt.run_until_stalled();
+
+        // 3. Far-future `keep_alive_interval = Some(Duration::MAX)` where
+        //    `Timeline::to_instant(deadline)` returns `None`: segments in
+        //    bounded `MAX_SLEEP_SEGMENT` chunks, never emits premature PINGs,
+        //    and parks cleanly without spinning when `FakeClock` clamps at `Instant::MAX`.
+        let armed = Arc::new(FastMutex::new(Vec::new()));
+        let cfg = Http2Config::new()
+            .keep_alive_interval(Some(Duration::MAX))
+            .keep_alive_timeout(Duration::from_secs(5))
+            .keep_alive_while_idle(true);
+        let (io_far, peer_far) = mock_duplex();
+        let start_far = FakeRuntime::now();
+        let (conn_far, driver_far) = handshake_with_clock_instance::<_, _, Empty<Bytes>>(
+            RecordingClock {
+                armed: Arc::clone(&armed),
+            },
+            io_far,
+            LocalSettings::from_config(Some(&cfg)),
+        );
+        FakeRuntime::spawn_send(driver_far);
+
+        peer_far.push_bytes(&settings_wire(&[]));
+        rt.run_until_stalled();
+        let _ = peer_far.take_client_bytes();
+
+        assert_eq!(
+            *armed.lock(),
+            vec![start_far + MAX_SLEEP_SEGMENT],
+            "far-future keep-alive must arm a bounded MAX_SLEEP_SEGMENT timer"
+        );
+
+        // Advance one full 24-day segment: wakes, emits zero PINGs, re-arms next 24-day segment.
+        rt.advance(MAX_SLEEP_SEGMENT);
+        rt.run_until_stalled();
+        let after_seg1 = parse_client_frames(&peer_far.take_client_bytes());
+        assert!(
+            !after_seg1
+                .iter()
+                .any(|(hdr, _)| hdr.frame_type == frame::TYPE_PING),
+            "far-future segmented wake must not emit premature PING: {after_seg1:?}"
+        );
+        assert_eq!(
+            *armed.lock(),
+            vec![
+                start_far + MAX_SLEEP_SEGMENT,
+                start_far + MAX_SLEEP_SEGMENT * 2
+            ],
+            "far-future keep-alive must re-arm the next bounded segment"
+        );
+
+        // Advance to host `Instant::MAX`: `now.checked_add(MAX_SLEEP_SEGMENT)` returns `None`,
+        // so `H2Driver` parks with `sleep: None` without panicking or spinning.
+        rt.advance(Duration::MAX);
+        rt.run_until_stalled();
+        let after_max = parse_client_frames(&peer_far.take_client_bytes());
+        assert!(
+            !after_max
+                .iter()
+                .any(|(hdr, _)| hdr.frame_type == frame::TYPE_PING),
+            "clamped Instant::MAX wake must not emit premature PING: {after_max:?}"
+        );
+        assert_eq!(armed.lock().len(), 2);
+
+        // Connection remains healthy and serves a normal GET while parked.
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("https://far-ka.example/ok")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap();
+        let mut req_fut = pin!(conn_far.send_request(req));
+        assert!(rt.poll_until_stalled(req_fut.as_mut()).is_pending());
+        peer_far.push_bytes(&response_headers_wire(1, StatusCode::OK, &[], true));
+        let opened = match rt.poll_until_stalled(req_fut.as_mut()) {
+            Poll::Ready(Ok(o)) => o,
+            other => panic!("expected 200 OK while keep-alive parked, got {other:?}"),
+        };
+        assert_eq!(opened.response.status(), StatusCode::OK);
+
+        drop(conn_far);
         rt.run_until_stalled();
     });
 }

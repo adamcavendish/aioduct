@@ -17,6 +17,7 @@ use bytes::{Buf, Bytes};
 use http_body::Body;
 use hyper::rt::{Read, ReadBuf, Write};
 
+use crate::core::time::{MonoTime, Timeline};
 use crate::entropy::non_crypto_random_bytes;
 use crate::error::{AioductError, HttpProtocolError};
 use crate::h2_proto::client::{
@@ -26,7 +27,7 @@ use crate::h2_proto::frame::Reason;
 use crate::h2_proto::settings::{LocalSettings, PeerConnectProtocolState};
 use crate::pool::connection::ConnectionMetrics;
 use crate::runtime::RuntimeCompletion;
-use crate::runtime::time::SleepUntil;
+use crate::runtime::time::{MAX_SLEEP_SEGMENT, SleepUntil};
 
 use super::body::H2RecvBody;
 use super::error::{
@@ -137,7 +138,20 @@ pub(crate) trait H2Clock {
     const HAS_TIMER: bool = true;
 
     fn now(&self) -> Instant;
+
+    /// Arm a monotonic timer resolving once `self.now() >= deadline`.
+    ///
+    /// Implementors with `HAS_TIMER == true` must handle arbitrary reachable
+    /// `Instant` deadlines (including spans exceeding [`MAX_SLEEP_SEGMENT`],
+    /// e.g. via [`SleepUntil`]) and early wakes; [`H2Driver`] segments
+    /// deadlines outside host `Instant` range in [`MAX_SLEEP_SEGMENT`] steps.
     fn sleep_until(&self, deadline: Instant) -> Self::Sleep;
+}
+
+#[inline]
+fn sample_clock<C: H2Clock>(clock: &C, timeline: Timeline) -> (Instant, MonoTime) {
+    let now = clock.now();
+    (now, timeline.at(now))
 }
 
 /// [`H2Clock`] backed by any [`RuntimeCompletion`] runtime.
@@ -334,7 +348,7 @@ impl RecvCapacityBatch {
         proto: &mut ClientConnection,
         bytes: u32,
         source: RecvReleaseSource,
-        now: Instant,
+        now: MonoTime,
     ) {
         if bytes == 0 {
             return;
@@ -348,13 +362,18 @@ impl RecvCapacityBatch {
         }
     }
 
-    fn flush(&mut self, proto: &mut ClientConnection, now: Instant) {
+    fn flush(&mut self, proto: &mut ClientConnection, now: MonoTime) {
         if self.total > 0 {
             proto.finish_recv_capacity_batch(self.total, self.consumed, now);
             self.total = 0;
             self.consumed = 0;
         }
     }
+}
+
+struct KeepAliveSleep<S> {
+    armed_for: MonoTime,
+    sleep: Option<S>,
 }
 
 struct ActiveStream<B: Body> {
@@ -385,7 +404,7 @@ where
     cmd_scratch: Vec<ControlCommand>,
     upload_ids_scratch: Vec<u32>,
     upload_rr_cursor: u32,
-    keep_alive_sleep: Option<(Instant, C::Sleep)>,
+    keep_alive_sleep: Option<KeepAliveSleep<C::Sleep>>,
     terminal_flush_sleep: Option<(Instant, C::Sleep)>,
     pending_preface_valid: Option<Instant>,
     pending_invalid_connect_protocol: bool,
@@ -400,6 +419,7 @@ where
     has_tunnels: bool,
     local_graceful_shutdown: bool,
     finished: bool,
+    timeline: Timeline,
     clock: C,
 }
 
@@ -428,8 +448,9 @@ where
         control: Arc<H2Control>,
         submit_queue: Arc<H2SubmitQueue<B>>,
     ) -> Self {
-        let now = clock.now();
-        let proto = ClientConnection::new(local, now);
+        let origin = clock.now();
+        let timeline = Timeline::new(origin);
+        let proto = ClientConnection::new(local, MonoTime::ZERO);
         Self {
             proto,
             io,
@@ -456,8 +477,31 @@ where
             has_tunnels: false,
             local_graceful_shutdown: false,
             finished: false,
+            timeline,
             clock,
         }
+    }
+
+    #[inline]
+    fn sample_time(&self) -> (Instant, MonoTime) {
+        sample_clock(&self.clock, self.timeline)
+    }
+
+    #[inline]
+    fn now_mono(&self) -> MonoTime {
+        self.timeline.at(self.clock.now())
+    }
+
+    #[inline]
+    fn mono_to_instant(&self, point: MonoTime) -> Instant {
+        self.timeline
+            .to_instant(point)
+            .unwrap_or_else(|| self.clock.now())
+    }
+
+    #[cfg(test)]
+    pub(super) fn mono_to_instant_for_test(&self, point: MonoTime) -> Instant {
+        self.mono_to_instant(point)
     }
 
     fn transport_error(&self) -> Option<&AioductError> {
@@ -610,7 +654,7 @@ where
                 // Sample a fresh monotonic timestamp rather than reusing
                 // `last_proto_at`, which may be seconds old when retiring on
                 // upload/tunnel completion without recent incoming reads.
-                let now = self.clock.now();
+                let now = self.now_mono();
                 self.proto.finish_recv_capacity_batch(reaped, reaped, now);
             }
         }
@@ -619,12 +663,12 @@ where
 
     /// Reap connection-level consumed credits released by already-ended
     /// streams without waking the driver on every short response.
-    fn reap_deferred_conn_consumed(&mut self, now: &mut Option<Instant>) -> bool {
+    fn reap_deferred_conn_consumed(&mut self, now: &mut Option<MonoTime>) -> bool {
         let mut total = self.control.take_deferred_conn_consumed();
         if total == 0 {
             return false;
         }
-        let ts = *now.get_or_insert_with(|| self.clock.now());
+        let ts = *now.get_or_insert_with(|| self.now_mono());
         while total > 0 {
             let chunk = total.min(u64::from(u32::MAX)) as u32;
             self.proto.finish_recv_capacity_batch(chunk, chunk, ts);
@@ -637,7 +681,7 @@ where
     /// active stream channels after `H2Driver` published `conn_window_low = true`
     /// (`SeqCst`) so sleeping consumers can never strand credit.
     fn reap_low_window_pending_releases(&mut self) {
-        let mut now: Option<Instant> = None;
+        let mut now: Option<MonoTime> = None;
         let _ = self.reap_deferred_conn_consumed(&mut now);
         if self.streams.is_empty() {
             return;
@@ -647,7 +691,7 @@ where
             if let Some(ch) = &stream.channel {
                 let bytes = ch.reap_pending_release();
                 if bytes > 0 {
-                    let ts = *now.get_or_insert_with(|| self.clock.now());
+                    let ts = *now.get_or_insert_with(|| self.now_mono());
                     self.proto
                         .release_stream_recv_capacity_only(stream_id, bytes);
                     batch.add(&mut self.proto, bytes, RecvReleaseSource::Consumed, ts);
@@ -663,7 +707,7 @@ where
         &mut self,
         recv_batch: &mut RecvCapacityBatch,
         pending_tunnel_flush: &mut bool,
-        now: Instant,
+        now: MonoTime,
     ) {
         recv_batch.flush(&mut self.proto, now);
         if *pending_tunnel_flush {
@@ -680,7 +724,7 @@ where
         if self.cmd_scratch.is_empty() {
             return false;
         }
-        let now = self.clock.now();
+        let now = self.now_mono();
         let mut commands = mem::take(&mut self.cmd_scratch);
         let mut iter = commands.drain(..).peekable();
         let mut pending_tunnel_flush = false;
@@ -788,7 +832,7 @@ where
                     responder.publish_stream_id(stream_id);
                     if responder.is_canceled() {
                         self.proto
-                            .reset_stream(stream_id, Reason::Cancel, self.clock.now());
+                            .reset_stream(stream_id, Reason::Cancel, self.now_mono());
                     } else {
                         let upload = (!is_connect && !end_stream).then_some(ActiveUpload {
                             body: Some(body),
@@ -1056,7 +1100,7 @@ where
     }
 
     fn fail_stream_from_upload_error(&mut self, stream_id: u32, error: AioductError) {
-        let now = self.clock.now();
+        let now = self.now_mono();
         self.proto.reset_stream_for_upload_error(stream_id, now);
         if let Some(mut stream) = self.retire_stream(stream_id) {
             stream.upload = None;
@@ -1087,17 +1131,36 @@ where
         let needs_reset = self
             .keep_alive_sleep
             .as_ref()
-            .is_none_or(|(armed, _)| deadline < *armed);
+            .is_none_or(|armed| deadline < armed.armed_for);
         if needs_reset {
-            self.keep_alive_sleep = Some((deadline, self.clock.sleep_until(deadline)));
+            let sleep = if let Some(exact) = self.timeline.to_instant(deadline) {
+                Some(self.clock.sleep_until(exact))
+            } else {
+                // Far-future `MonoTime` deadline exceeds the host platform's
+                // representable `Instant` range; wait in bounded
+                // `MAX_SLEEP_SEGMENT` chunks (or remain pending if the clock
+                // itself is already within one segment of host `Instant::MAX`).
+                let (now_inst, now_mono) = self.sample_time();
+                let segment = deadline
+                    .saturating_duration_since(now_mono)
+                    .min(MAX_SLEEP_SEGMENT);
+                now_inst
+                    .checked_add(segment)
+                    .map(|target| self.clock.sleep_until(target))
+            };
+            self.keep_alive_sleep = Some(KeepAliveSleep {
+                armed_for: deadline,
+                sleep,
+            });
         }
-        if let Some((_, sleep)) = self.keep_alive_sleep.as_mut()
+        if let Some(armed) = self.keep_alive_sleep.as_mut()
+            && let Some(sleep) = armed.sleep.as_mut()
             && Pin::new(sleep).poll(cx).is_ready()
         {
             self.keep_alive_sleep = None;
-            let now = self.clock.now();
-            self.last_proto_at = Some(now);
-            self.proto.handle_timeout(now);
+            let (now_inst, now_mono) = self.sample_time();
+            self.last_proto_at = Some(now_inst);
+            self.proto.handle_timeout(now_mono);
             return true;
         }
         false
@@ -1201,19 +1264,19 @@ where
                 Poll::Pending => break,
                 Poll::Ready(Ok(())) => {
                     progressed = true;
-                    let now = self.clock.now();
-                    self.last_proto_at = Some(now);
+                    let (now_inst, now_mono) = sample_clock(&self.clock, self.timeline);
+                    self.last_proto_at = Some(now_inst);
                     let filled = read_buf.filled();
                     if filled.is_empty() {
                         self.read_ended = true;
                         if self.eof_at.is_none() {
-                            self.eof_at = Some(now);
+                            self.eof_at = Some(now_inst);
                         }
-                        self.proto.feed_eof(now);
+                        self.proto.feed_eof(now_mono);
                         break;
                     }
                     let filled_len = filled.len();
-                    self.proto.feed_bytes(filled, now);
+                    self.proto.feed_bytes(filled, now_mono);
                     // A short read (< full scratch buffer) indicates the kernel
                     // socket buffer is already drained; break now so queued
                     // response events and control replies flush immediately
@@ -1242,7 +1305,7 @@ where
                     // Defer publishing `PrefaceState::Valid` until immediately
                     // readable frames and the post-read `SETTINGS ACK` write
                     // attempt have been processed without fatal error.
-                    self.pending_preface_valid = Some(observed_at);
+                    self.pending_preface_valid = Some(self.mono_to_instant(observed_at));
                 }
                 ClientEvent::ConnectProtocolChanged(state) => {
                     if state == PeerConnectProtocolState::Invalid {
@@ -1291,11 +1354,8 @@ where
                         });
                         if !delivered {
                             if !self.proto.is_local_closed(stream_id) {
-                                self.proto.reset_stream(
-                                    stream_id,
-                                    Reason::Cancel,
-                                    self.clock.now(),
-                                );
+                                self.proto
+                                    .reset_stream(stream_id, Reason::Cancel, self.now_mono());
                             }
                             let _ = self.retire_stream(stream_id);
                         }
@@ -1323,11 +1383,8 @@ where
                             && let Ok(opened) = rejected.as_mut()
                         {
                             if !self.proto.is_local_closed(stream_id) {
-                                self.proto.reset_stream(
-                                    stream_id,
-                                    Reason::Cancel,
-                                    self.clock.now(),
-                                );
+                                self.proto
+                                    .reset_stream(stream_id, Reason::Cancel, self.now_mono());
                             }
                             let unread = opened.reclaim_undelivered_bytes();
                             if unread > 0 {
@@ -1421,11 +1478,8 @@ where
                                 // Reset BEFORE releasing discarded receive capacity so
                                 // removing `stream_id` from `proto.streams` prevents any
                                 // spurious stream `WINDOW_UPDATE` ahead of `RST_STREAM`.
-                                self.proto.reset_stream(
-                                    stream_id,
-                                    Reason::Cancel,
-                                    self.clock.now(),
-                                );
+                                self.proto
+                                    .reset_stream(stream_id, Reason::Cancel, self.now_mono());
                                 if let Ok(opened) = rejected.as_mut() {
                                     let unread = opened.reclaim_undelivered_bytes();
                                     if unread > 0 {
@@ -1543,12 +1597,18 @@ where
                         .or_else(|| self.transport_error_at())
                         .unwrap_or_else(|| self.clock.now());
                     let invalid_preface = match self.proto.preface_state() {
-                        preface @ PrefaceState::Invalid {
+                        PrefaceState::Invalid {
+                            reason,
                             observed_at: inv_at,
-                            ..
+                            message,
                         } => {
-                            observed_at = inv_at;
-                            Some(preface)
+                            let inv_inst = self.mono_to_instant(inv_at);
+                            observed_at = inv_inst;
+                            Some(PrefaceState::Invalid {
+                                reason,
+                                observed_at: inv_inst,
+                                message,
+                            })
                         }
                         _ => None,
                     };

@@ -1,8 +1,9 @@
 //! RFC 9113 §6.9 HTTP/2 flow-control windows and BDP adaptive receive window.
 
 use std::mem;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::core::time::MonoTime;
 use crate::http2::Http2Config;
 
 use super::frame::Reason;
@@ -494,15 +495,15 @@ pub(crate) struct BdpEstimator {
     enabled: bool,
     current_window: u32,
     bytes_since_ping: usize,
-    ping_sent_at: Option<Instant>,
+    ping_sent_at: Option<MonoTime>,
     ping_payload: [u8; 8],
     next_seq: u64,
-    last_adjusted: Instant,
+    last_adjusted: MonoTime,
     smoothed_rtt: Option<Duration>,
 }
 
 impl BdpEstimator {
-    pub(crate) fn new(enabled: bool, initial_window: u32, now: Instant) -> Self {
+    pub(crate) fn new(enabled: bool, initial_window: u32, now: MonoTime) -> Self {
         Self {
             enabled,
             current_window: initial_window.max(BDP_MIN_WINDOW),
@@ -517,7 +518,7 @@ impl BdpEstimator {
 
     /// Record application-consumed `DATA` bytes; returns a BDP `PING` payload
     /// to send when a new RTT sample should be started.
-    pub(crate) fn record_data(&mut self, bytes: usize, now: Instant) -> Option<[u8; 8]> {
+    pub(crate) fn record_data(&mut self, bytes: usize, now: MonoTime) -> Option<[u8; 8]> {
         if !self.enabled || self.current_window >= MAX_ADAPTIVE_WINDOW {
             return None;
         }
@@ -557,7 +558,7 @@ impl BdpEstimator {
 
     /// Process a received `PING ACK` and report whether it matched an active
     /// BDP probe and whether the target receive window grew.
-    pub(crate) fn on_ping_ack(&mut self, payload: [u8; 8], now: Instant) -> BdpPingAck {
+    pub(crate) fn on_ping_ack(&mut self, payload: [u8; 8], now: MonoTime) -> BdpPingAck {
         if !self.enabled {
             return BdpPingAck::NotMatched;
         }

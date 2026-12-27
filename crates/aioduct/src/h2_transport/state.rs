@@ -187,7 +187,7 @@ pub(super) enum TerminalErrorUpdate {
 
 struct ControlState {
     admission: AdmissionPhase,
-    preface: PrefaceState,
+    preface: PrefaceState<Instant>,
     connect_protocol: PeerConnectProtocolState,
     remote_goaway: Option<RemoteGoAwayInfo>,
     terminal_error: Option<AioductError>,
@@ -532,7 +532,7 @@ impl H2Control {
         }
     }
 
-    pub(crate) fn set_preface(&self, preface: PrefaceState) {
+    pub(crate) fn set_preface(&self, preface: PrefaceState<Instant>) {
         {
             let mut guard = self.state.lock();
             guard.preface = preface;
@@ -580,7 +580,7 @@ impl H2Control {
         &self,
         error: TerminalErrorUpdate,
         observed_at: Instant,
-        invalid_preface: Option<PrefaceState>,
+        invalid_preface: Option<PrefaceState<Instant>>,
         connect_protocol: Option<PeerConnectProtocolState>,
     ) {
         let (notify_admission, notify_preface, notify_connect_protocol) = {
