@@ -1760,15 +1760,87 @@ mod tests {
         assert_eq!(port, 80);
         assert_eq!(consumed, 22);
     }
+
+    #[cfg(feature = "__fuzz")]
+    #[test]
+    fn async_socks5_fuzz_harness_edge_cases() {
+        use super::fuzz_harness::{FuzzSocks5AsyncSpec, FuzzSocks5Dns, run_socks5_async_handshake};
+
+        // Auth + Domain reply with 1-byte chunking, Pending triggers, and sentinel.
+        run_socks5_async_handshake(FuzzSocks5AsyncSpec {
+            host: "example.test".to_owned(),
+            port: 443,
+            dns: FuzzSocks5Dns::Remote,
+            resolved_addr: None,
+            auth: Some(("user".to_owned(), "secret".to_owned())),
+            server_replies: vec![
+                0x05, 0x02, 0x01, 0x00, 0x05, 0x00, 0x00, 0x03, 0x04, b'a', b'b', b'c', b'd', 0x01,
+                0xBB,
+            ],
+            append_tunnel_sentinel: true,
+            read_chunk_cap: 1,
+            write_chunk_cap: 1,
+            pending_read_mask: 0b1010_1010,
+            pending_write_mask: 0b0101_0101,
+            pending_flush: true,
+            write_zero_at: None,
+            write_err_at: None,
+            flush_err: None,
+            read_err_at: None,
+        });
+
+        // No-auth IPv6 reply + oversized auth rejected before sending auth frame.
+        run_socks5_async_handshake(FuzzSocks5AsyncSpec {
+            host: "example.test".to_owned(),
+            port: 80,
+            dns: FuzzSocks5Dns::Local,
+            resolved_addr: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+            auth: Some(("u".repeat(256), "p".to_owned())),
+            server_replies: vec![0x05, 0x02],
+            append_tunnel_sentinel: false,
+            read_chunk_cap: 0,
+            write_chunk_cap: 0,
+            pending_read_mask: 0,
+            pending_write_mask: 0,
+            pending_flush: false,
+            write_zero_at: None,
+            write_err_at: None,
+            flush_err: None,
+            read_err_at: None,
+        });
+
+        // WriteZero and mid-read error faults.
+        run_socks5_async_handshake(FuzzSocks5AsyncSpec {
+            host: "example.test".to_owned(),
+            port: 80,
+            dns: FuzzSocks5Dns::Remote,
+            resolved_addr: None,
+            auth: None,
+            server_replies: vec![0x05, 0x00, 0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80],
+            append_tunnel_sentinel: false,
+            read_chunk_cap: 1,
+            write_chunk_cap: 1,
+            pending_read_mask: 0,
+            pending_write_mask: 0,
+            pending_flush: false,
+            write_zero_at: Some(2),
+            write_err_at: None,
+            flush_err: None,
+            read_err_at: None,
+        });
+    }
 }
 
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub(crate) mod fuzz_harness {
+    use std::io;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::pin::{Pin, pin};
+    use std::task::{Context, Poll, Waker};
 
-    use crate::proxy::{ProxyError, ProxyProtocol};
+    use crate::proxy::{ProxyAuth, ProxyError, ProxyProtocol};
 
     use super::{
         ATYP_DOMAIN, ATYP_IPV4, ATYP_IPV6, Socks5AuthMethod, Socks5BoundAddress, Socks5Dns,
@@ -1776,7 +1848,7 @@ pub(crate) mod fuzz_harness {
         encode_username_password_request as encode_userpass, method_greeting as greeting,
         parse_connect_reply as parse_reply, parse_connect_reply_header as parse_reply_header,
         parse_method_selection_reply as parse_method,
-        parse_username_password_reply as parse_userpass_reply,
+        parse_username_password_reply as parse_userpass_reply, socks5_handshake_async,
     };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1915,5 +1987,255 @@ pub(crate) mod fuzz_harness {
         }
         let (addr, port, consumed) = parse_connect_reply(&data[offset..])?;
         Ok((method, addr, port, offset + consumed))
+    }
+
+    const TUNNEL_SENTINEL: &[u8] = b"TUNNEL";
+
+    /// Spec driving `socks5_handshake_async` over an adversarial chunked,
+    /// pending, and fault-injecting in-memory stream.
+    #[derive(Clone, Debug)]
+    pub struct FuzzSocks5AsyncSpec {
+        pub host: String,
+        pub port: u16,
+        pub dns: FuzzSocks5Dns,
+        pub resolved_addr: Option<IpAddr>,
+        pub auth: Option<(String, String)>,
+        pub server_replies: Vec<u8>,
+        pub append_tunnel_sentinel: bool,
+        pub read_chunk_cap: usize,
+        pub write_chunk_cap: usize,
+        pub pending_read_mask: u16,
+        pub pending_write_mask: u16,
+        pub pending_flush: bool,
+        pub write_zero_at: Option<usize>,
+        pub write_err_at: Option<(usize, io::ErrorKind)>,
+        pub flush_err: Option<io::ErrorKind>,
+        pub read_err_at: Option<(usize, io::ErrorKind)>,
+    }
+
+    struct FuzzAsyncStream {
+        read_bytes: Vec<u8>,
+        read_pos: usize,
+        read_chunk_cap: usize,
+        read_polls: usize,
+        pending_read_mask: u16,
+        read_err_at: Option<(usize, io::ErrorKind)>,
+        write_chunk_cap: usize,
+        write_polls: usize,
+        pending_write_mask: u16,
+        pending_flush: bool,
+        write_zero_at: Option<usize>,
+        write_err_at: Option<(usize, io::ErrorKind)>,
+        flush_err: Option<io::ErrorKind>,
+        written: Vec<u8>,
+    }
+
+    impl FuzzAsyncStream {
+        fn remaining_read(&self) -> &[u8] {
+            &self.read_bytes[self.read_pos..]
+        }
+    }
+
+    impl hyper::rt::Read for FuzzAsyncStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            mut buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            let step = this.read_polls;
+            this.read_polls += 1;
+            if step < 16 && (this.pending_read_mask & (1u16 << step)) != 0 {
+                this.pending_read_mask &= !(1u16 << step);
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if let Some((at, kind)) = this.read_err_at
+                && this.read_pos >= at
+            {
+                return Poll::Ready(Err(io::Error::new(kind, "fuzz read fault")));
+            }
+            let rem = &this.read_bytes[this.read_pos..];
+            if rem.is_empty() || buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let cap = if this.read_chunk_cap == 0 {
+                rem.len()
+            } else {
+                this.read_chunk_cap
+            };
+            let n = rem.len().min(buf.remaining()).min(cap);
+            buf.put_slice(&rem[..n]);
+            this.read_pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl hyper::rt::Write for FuzzAsyncStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let step = this.write_polls;
+            this.write_polls += 1;
+            if step < 16 && (this.pending_write_mask & (1u16 << step)) != 0 {
+                this.pending_write_mask &= !(1u16 << step);
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if let Some((at, kind)) = this.write_err_at
+                && this.written.len() >= at
+            {
+                return Poll::Ready(Err(io::Error::new(kind, "fuzz write fault")));
+            }
+            if let Some(at) = this.write_zero_at
+                && this.written.len() >= at
+            {
+                return Poll::Ready(Ok(0));
+            }
+            let cap = if this.write_chunk_cap == 0 {
+                buf.len()
+            } else {
+                this.write_chunk_cap
+            };
+            let n = buf.len().min(cap);
+            this.written.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.pending_flush {
+                this.pending_flush = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if let Some(kind) = this.flush_err {
+                return Poll::Ready(Err(io::Error::new(kind, "fuzz flush fault")));
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Execute `socks5_handshake_async` under adversarial framing and verify
+    /// outbound stage bytes, error classification parity, and zero over-read.
+    pub fn run_socks5_async_handshake(spec: FuzzSocks5AsyncSpec) {
+        let mut read_bytes = spec.server_replies.clone();
+        if spec.append_tunnel_sentinel {
+            read_bytes.extend_from_slice(TUNNEL_SENTINEL);
+        }
+        let expected_replies = read_bytes.clone();
+        let has_io_fault = spec.write_zero_at.is_some()
+            || spec.write_err_at.is_some()
+            || spec.flush_err.is_some()
+            || spec.read_err_at.is_some();
+
+        let auth = spec
+            .auth
+            .map(|(username, password)| ProxyAuth { username, password });
+        let expected_greeting = greeting(auth.is_some());
+        let expected_auth = auth
+            .as_ref()
+            .and_then(|a| encode_userpass(&a.username, &a.password).ok());
+        let expected_connect =
+            encode_connect(&spec.host, spec.port, spec.dns.into(), spec.resolved_addr).ok();
+
+        let mut stream = FuzzAsyncStream {
+            read_bytes,
+            read_pos: 0,
+            read_chunk_cap: spec.read_chunk_cap,
+            read_polls: 0,
+            pending_read_mask: spec.pending_read_mask,
+            read_err_at: spec.read_err_at,
+            write_chunk_cap: spec.write_chunk_cap,
+            write_polls: 0,
+            pending_write_mask: spec.pending_write_mask,
+            pending_flush: spec.pending_flush,
+            write_zero_at: spec.write_zero_at,
+            write_err_at: spec.write_err_at,
+            flush_err: spec.flush_err,
+            written: Vec::new(),
+        };
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let outcome = {
+            let mut fut = pin!(socks5_handshake_async(
+                &mut stream,
+                &spec.host,
+                spec.port,
+                auth.as_ref(),
+                spec.dns.into(),
+                spec.resolved_addr,
+            ));
+            let mut ready = None;
+            for _ in 0..8192 {
+                if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                    ready = Some(out);
+                    break;
+                }
+            }
+            let Some(out) = ready else {
+                assert!(
+                    ready.is_some(),
+                    "SOCKS5 async handshake exceeded 8192 polls without completing"
+                );
+                return;
+            };
+            out
+        };
+
+        let mut expected_wire = expected_greeting.to_vec();
+        let sync_full = parse_full_handshake_replies(&expected_replies, auth.is_some());
+        if let Ok((method, _, _, consumed)) = &sync_full {
+            if *method == FuzzSocks5AuthMethod::UsernamePassword
+                && let Some(auth_bytes) = &expected_auth
+            {
+                expected_wire.extend_from_slice(auth_bytes);
+            }
+            if let Some(connect_bytes) = &expected_connect {
+                expected_wire.extend_from_slice(connect_bytes);
+            }
+            if !has_io_fault
+                && (*method != FuzzSocks5AuthMethod::UsernamePassword || expected_auth.is_some())
+                && expected_connect.is_some()
+            {
+                assert!(
+                    outcome.is_ok(),
+                    "valid SOCKS5 async handshake unexpectedly failed: {outcome:?}"
+                );
+                assert_eq!(
+                    stream.written, expected_wire,
+                    "SOCKS5 async handshake wrote unexpected bytes"
+                );
+                assert_eq!(
+                    stream.read_pos, *consumed,
+                    "SOCKS5 async handshake consumed wrong number of bytes"
+                );
+                assert_eq!(
+                    stream.remaining_read(),
+                    &expected_replies[*consumed..],
+                    "SOCKS5 async handshake over-read trailing tunnel bytes"
+                );
+            }
+        } else if !has_io_fault {
+            assert!(
+                outcome.is_err(),
+                "invalid SOCKS5 server replies unexpectedly succeeded"
+            );
+        }
+
+        if outcome.is_ok() {
+            assert!(
+                stream.written.starts_with(expected_greeting),
+                "SOCKS5 async handshake did not start with method greeting"
+            );
+        }
     }
 }

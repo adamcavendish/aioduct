@@ -88,7 +88,8 @@ pub mod client_flow_and_auto_tune {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod connect_handshake {
     pub use crate::client::connect_handshake_fuzz_harness::{
-        MAX_CONNECT_RESPONSE_HEAD, MAX_CONNECT_RESPONSE_HEADERS, parse_connect_response,
+        FuzzConnectAsyncSpec, MAX_CONNECT_INFORMATIONAL_RESPONSES, MAX_CONNECT_RESPONSE_HEAD,
+        MAX_CONNECT_RESPONSE_HEADERS, parse_connect_response, run_connect_async_handshake,
     };
 }
 
@@ -410,18 +411,20 @@ pub mod retry_machine {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod socks4 {
     pub use crate::socks4::fuzz_harness::{
-        FuzzDecodedSocks4Request, FuzzSocks4ErrorKind, decode_socks4_request_roundtrip,
-        encode_socks4_request, encode_socks4a_request, parse_socks4_reply,
+        FuzzDecodedSocks4Request, FuzzSocks4AsyncSpec, FuzzSocks4ErrorKind,
+        decode_socks4_request_roundtrip, encode_socks4_request, encode_socks4a_request,
+        parse_socks4_reply, run_socks4_async_handshake,
     };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod socks5 {
     pub use crate::socks5::fuzz_harness::{
-        FuzzSocks5AuthMethod, FuzzSocks5BoundAddress, FuzzSocks5Dns, FuzzSocks5ErrorKind,
-        encode_connect_request, encode_username_password_request, method_greeting,
-        parse_connect_reply, parse_connect_reply_header, parse_full_handshake_replies,
-        parse_method_selection_reply, parse_username_password_reply,
+        FuzzSocks5AsyncSpec, FuzzSocks5AuthMethod, FuzzSocks5BoundAddress, FuzzSocks5Dns,
+        FuzzSocks5ErrorKind, encode_connect_request, encode_username_password_request,
+        method_greeting, parse_connect_reply, parse_connect_reply_header,
+        parse_full_handshake_replies, parse_method_selection_reply, parse_username_password_reply,
+        run_socks5_async_handshake,
     };
 }
 
