@@ -228,8 +228,32 @@ pub(crate) fn encode_message_compressed(
     encode_message_inner(message, mode, true)
 }
 
-/// Decode a DNS wire message from `bytes` under the specified [`WireMode`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SvcbDecodeMode {
+    Strict,
+    Resilient,
+}
+
+/// Decode a DNS wire message from `bytes` under the specified [`WireMode`],
+/// rejecting any malformed `SVCB` or `HTTPS` RDATA strictly.
 pub(crate) fn decode_message(bytes: &[u8], mode: WireMode) -> Result<Message, DnsError> {
+    decode_message_inner(bytes, mode, SvcbDecodeMode::Strict)
+}
+
+/// Decode a DNS wire message from `bytes` under the specified [`WireMode`],
+/// representing semantically malformed `IN`-class `SVCB`/`HTTPS` RDATA inside a
+/// validly framed RR as [`Rdata::MalformedSvcb`] so clients can reject Answer
+/// SVCB/HTTPS RRsets per RFC 9460 §2.2 and ignore malformed Additional
+/// SVCB/HTTPS records per RFC 9460 §4.2 without failing the entire DNS message.
+pub(crate) fn decode_message_resilient(bytes: &[u8], mode: WireMode) -> Result<Message, DnsError> {
+    decode_message_inner(bytes, mode, SvcbDecodeMode::Resilient)
+}
+
+fn decode_message_inner(
+    bytes: &[u8],
+    mode: WireMode,
+    svcb_mode: SvcbDecodeMode,
+) -> Result<Message, DnsError> {
     if bytes.len() > MAX_DNS_MESSAGE_LEN {
         return Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
             len: bytes.len(),
@@ -299,14 +323,16 @@ pub(crate) fn decode_message(bytes: &[u8], mode: WireMode) -> Result<Message, Dn
 
     let mut answers = Vec::with_capacity(ancount.min(64));
     for _ in 0..ancount {
-        let (record, next) = decode_non_opt_record(bytes, cursor, mode, DnsSection::Answer)?;
+        let (record, next) =
+            decode_non_opt_record(bytes, cursor, mode, DnsSection::Answer, svcb_mode)?;
         answers.push(record);
         cursor = next;
     }
 
     let mut authorities = Vec::with_capacity(nscount.min(64));
     for _ in 0..nscount {
-        let (record, next) = decode_non_opt_record(bytes, cursor, mode, DnsSection::Authority)?;
+        let (record, next) =
+            decode_non_opt_record(bytes, cursor, mode, DnsSection::Authority, svcb_mode)?;
         authorities.push(record);
         cursor = next;
     }
@@ -314,7 +340,7 @@ pub(crate) fn decode_message(bytes: &[u8], mode: WireMode) -> Result<Message, Dn
     let mut additionals = Vec::with_capacity(arcount.min(64));
     let mut edns: Option<OptRecord> = None;
     for _ in 0..arcount {
-        let (parsed, next) = decode_record(bytes, cursor, mode)
+        let (parsed, next) = decode_record(bytes, cursor, mode, svcb_mode)
             .map_err(|err| map_eof_to_section(err, DnsSection::Additional))?;
         match parsed {
             ParsedRecord::Standard(record) => additionals.push(record),
@@ -547,9 +573,10 @@ fn decode_non_opt_record(
     offset: usize,
     mode: WireMode,
     section: DnsSection,
+    svcb_mode: SvcbDecodeMode,
 ) -> Result<(Record, usize), DnsError> {
-    let (parsed, next) =
-        decode_record(packet, offset, mode).map_err(|err| map_eof_to_section(err, section))?;
+    let (parsed, next) = decode_record(packet, offset, mode, svcb_mode)
+        .map_err(|err| map_eof_to_section(err, section))?;
     match parsed {
         ParsedRecord::Standard(record) => Ok((record, next)),
         ParsedRecord::Opt(_) => Err(DnsError::Wire(DnsWireKind::OptOutsideAdditionalSection {
@@ -562,6 +589,7 @@ fn decode_record(
     packet: &[u8],
     offset: usize,
     mode: WireMode,
+    svcb_mode: SvcbDecodeMode,
 ) -> Result<(ParsedRecord, usize), DnsError> {
     let (name, after_name) = Name::decode_wire(packet, offset, packet.len())?;
     let rdata_start = after_name
@@ -591,7 +619,7 @@ fn decode_record(
     }
 
     let (class, cache_flush) = decode_class_word(raw_class, mode);
-    let rdata = decode_rdata(packet, rtype, class, rdata_start, rdata_end)?;
+    let rdata = decode_rdata(packet, rtype, class, rdata_start, rdata_end, svcb_mode)?;
     Ok((
         ParsedRecord::Standard(Record {
             name,
@@ -610,6 +638,7 @@ fn decode_rdata(
     class: DnsClass,
     rdata_start: usize,
     rdata_end: usize,
+    svcb_mode: SvcbDecodeMode,
 ) -> Result<Rdata, DnsError> {
     let slice = &packet[rdata_start..rdata_end];
     match (rtype, class) {
@@ -678,7 +707,13 @@ fn decode_rdata(
             //= references/rfc/rfc9460.txt#section-2.1
             //# The SVCB record is defined specifically within the Internet ("IN")
             //# Class ([RFC1035], Section 3.2.4).
-            decode_svcb_rdata(packet, RecordType::Svcb, rdata_start, rdata_end).map(Rdata::Svcb)
+            match decode_svcb_rdata(packet, RecordType::Svcb, rdata_start, rdata_end) {
+                Ok(svcb) => Ok(Rdata::Svcb(svcb)),
+                Err(_) if svcb_mode == SvcbDecodeMode::Resilient => Ok(Rdata::MalformedSvcb {
+                    rtype: RecordType::Svcb,
+                }),
+                Err(err) => Err(err),
+            }
         }
         (RecordType::Https, DnsClass::In) => {
             //= references/rfc/rfc9460.txt#section-6
@@ -696,7 +731,13 @@ fn decode_rdata(
             //# *  Recursive resolution process
             //#
             //# *  Relevant Class (i.e., Internet ("IN") [RFC1035])
-            decode_svcb_rdata(packet, RecordType::Https, rdata_start, rdata_end).map(Rdata::Https)
+            match decode_svcb_rdata(packet, RecordType::Https, rdata_start, rdata_end) {
+                Ok(svcb) => Ok(Rdata::Https(svcb)),
+                Err(_) if svcb_mode == SvcbDecodeMode::Resilient => Ok(Rdata::MalformedSvcb {
+                    rtype: RecordType::Https,
+                }),
+                Err(err) => Err(err),
+            }
         }
         _ => {
             //= references/rfc/rfc3597.txt#section-3
@@ -831,6 +872,13 @@ fn encode_record(
             // Never pass `compressor`: RFC 9460 §2.2 & RFC 3597 §4 require
             // TargetName to be encoded uncompressed.
             encode_svcb_rdata(svcb, out)?;
+        }
+        Rdata::MalformedSvcb { rtype } => {
+            return Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+                rtype: rtype.to_u16(),
+                expected: DnsRdataLengthExpectation::SvcbHeader,
+                actual: 0,
+            }));
         }
         Rdata::Unknown { data, .. } => {
             //= references/rfc/rfc3597.txt#section-4

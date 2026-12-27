@@ -20,7 +20,7 @@ use super::{EndpointPlan, EndpointQuery, Resolve, ResolvePlan, ResolveRequest, l
 use crate::AioductError;
 use crate::runtime::endpoint_resolution::system_list_answers;
 use crate::runtime::resolve_plan::EndpointStream;
-use crate::runtime::{EndpointAnswer, RuntimeCompletion};
+use crate::runtime::{EndpointAnswer, RuntimeCompletion, ServiceBindingPlan, ServiceBindingQuery};
 use pool::Pool;
 
 static POOL: LazyLock<Arc<Pool>> = LazyLock::new(|| Arc::new(Pool::default()));
@@ -68,6 +68,10 @@ impl Resolve for ClientResolver {
 
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
         EndpointPlan::client_scoped(self.client.clone(), self.inner.clone(), query)
+    }
+
+    fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
+        ServiceBindingPlan::delegate(self.inner.clone(), query)
     }
 }
 

@@ -211,14 +211,15 @@ macro_rules! dot_contract_mod {
             use aioduct::runtime::$runtime;
             use aioduct::{
                 AddressFamily, AioductError, EndpointOutcome, Resolve, ResolveRequest,
-                RuntimeCompletion, $client as Client,
+                RuntimeCompletion, ServiceBindingQuery, $client as Client,
             };
             use aioduct_test_server::h1::{H1Server, hello};
             use futures_util::StreamExt;
             use http::StatusCode;
 
             use super::super::super::super::mock_server::{
-                MockRecord, MockReply, ReplyGate, TYPE_A, TYPE_AAAA,
+                MockRecord, MockReply, ReplyGate, TYPE_A, TYPE_AAAA, TYPE_HTTPS,
+                encode_alpn_param_value, encode_svc_param_wire,
             };
             use super::super::super::super::mock_tls_server::{DotAlpnMode, MockDotServer};
             use super::super::super::{
@@ -254,6 +255,34 @@ macro_rules! dot_contract_mod {
                                 ip: Ipv4Addr::new(198, 51, 100, 20),
                             },
                         ]),
+                        ("svc.dot.test.", TYPE_HTTPS) => {
+                            let mut params = Vec::new();
+                            encode_svc_param_wire(
+                                1,
+                                &encode_alpn_param_value(&[b"h3", b"h2"]),
+                                &mut params,
+                            );
+                            let mut reply = MockReply::noerror(vec![MockRecord::https_alias(
+                                "svc.dot.test.",
+                                60,
+                                "edge.dot.test.",
+                            )]);
+                            reply.additionals = vec![
+                                MockRecord::https_service(
+                                    "edge.dot.test.",
+                                    60,
+                                    1,
+                                    ".",
+                                    params,
+                                ),
+                                MockRecord::A {
+                                    name: "edge.dot.test.".to_owned(),
+                                    ttl: 60,
+                                    ip: Ipv4Addr::new(192, 0, 2, 25),
+                                },
+                            ];
+                            reply
+                        }
                         _ => MockReply::nxdomain_with_soa("dot.test.", 30),
                     }
                 });
@@ -356,6 +385,24 @@ macro_rules! dot_contract_mod {
                         }
                     }
                     assert!(saw_nx);
+
+                    // HTTPS service binding over DoT (AliasMode + Additional ServiceMode + A glue).
+                    let binding = resolver
+                        .resolve_service_binding(ServiceBindingQuery::https("svc.dot.test.", 443))
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(binding.alias_target.as_deref(), Some("edge.dot.test."));
+                    assert_eq!(binding.endpoints.len(), 1);
+                    assert_eq!(binding.endpoints[0].target, "edge.dot.test.");
+                    assert_eq!(
+                        binding.endpoints[0].alpn,
+                        vec![b"h3".to_vec(), b"h2".to_vec()]
+                    );
+                    assert_eq!(
+                        binding.additional_addresses_for("edge.dot.test."),
+                        &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 25))]
+                    );
 
                     // Server that omits ALPN echo is accepted cleanly.
                     let no_alpn_addrs = no_alpn_resolver
@@ -977,14 +1024,15 @@ macro_rules! doh_contract_mod {
             use aioduct::runtime::$runtime;
             use aioduct::{
                 AddressFamily, AioductError, EndpointOutcome, Resolve, ResolveRequest,
-                RuntimeCompletion, $client as Client,
+                RuntimeCompletion, ServiceBindingQuery, $client as Client,
             };
             use aioduct_test_server::h1::{H1Server, hello};
             use futures_util::StreamExt;
             use http::{StatusCode, Version};
 
             use super::super::super::super::mock_server::{
-                MockRecord, MockReply, ReplyGate, TYPE_A, TYPE_AAAA,
+                MockRecord, MockReply, ReplyGate, TYPE_A, TYPE_AAAA, TYPE_HTTPS,
+                encode_alpn_param_value, encode_svc_param_wire,
             };
             use super::super::super::super::mock_tls_server::{
                 DohAlpnMode, DohServerHooks, MockDohReply, MockDohServer,
@@ -1036,6 +1084,28 @@ macro_rules! doh_contract_mod {
                                 ip: Ipv4Addr::new(203, 0, 113, 40),
                             }]))
                             .with_age("120")
+                        }
+                        ("svc.doh.test.", TYPE_HTTPS) => {
+                            let mut params = Vec::new();
+                            encode_svc_param_wire(
+                                1,
+                                &encode_alpn_param_value(&[b"h2"]),
+                                &mut params,
+                            );
+                            encode_svc_param_wire(3, &8443u16.to_be_bytes(), &mut params);
+                            let mut reply = MockReply::noerror(vec![MockRecord::https_service(
+                                "svc.doh.test.",
+                                100,
+                                1,
+                                ".",
+                                params,
+                            )]);
+                            reply.additionals = vec![MockRecord::A {
+                                name: "svc.doh.test.".to_owned(),
+                                ttl: 100,
+                                ip: Ipv4Addr::new(192, 0, 2, 45),
+                            }];
+                            MockDohReply::ok(reply).with_age("40")
                         }
                         _ => MockDohReply::ok(MockReply::nxdomain_with_soa("doh.test.", 30)),
                     },
@@ -1170,6 +1240,24 @@ macro_rules! doh_contract_mod {
                         }
                     }
                     assert!(saw_nx);
+
+                    // 4b. HTTPS service binding over DoH HTTP/2 verifies Age=40 subtracts from 100s TTL.
+                    let sb_before = Instant::now();
+                    let binding = h2_resolver
+                        .resolve_service_binding(ServiceBindingQuery::https("svc.doh.test.", 443))
+                        .drive::<$runtime>()
+                        .await
+                        .unwrap();
+                    let sb_after = Instant::now();
+                    assert_eq!(binding.endpoints.len(), 1);
+                    assert_eq!(binding.endpoints[0].target, "svc.doh.test.");
+                    assert_eq!(binding.endpoints[0].port, Some(8443));
+                    assert_eq!(binding.endpoints[0].alpn, vec![b"h2".to_vec()]);
+                    assert_eq!(
+                        binding.additional_addresses_for("svc.doh.test."),
+                        &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 45))]
+                    );
+                    assert_doh_age_ttl_oracle(binding.valid_until, sb_before, sb_after, 60);
 
                     // 5. HTTP/1.1 fallback when server negotiates `http/1.1` ALPN.
                     let h1_addrs = h1_resolver
@@ -2537,18 +2625,20 @@ mod blocking_encrypted {
 
 mod custom_runtime_encrypted {
     use std::future::Future;
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::marker::PhantomData;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::pin::Pin;
+    use std::rc::Rc;
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
     use aioduct::dns::{DnsConfig, DnsResolver, LookupSource, NameServer};
     use aioduct::{
         AddressFamily, AioductError, LocalMode, Resolve, ResolveRequest, RuntimeCompletion,
-        SendMode,
+        SendMode, ServiceBindingQuery,
     };
 
-    use super::super::mock_server::{MockRecord, MockReply, TYPE_A};
+    use super::super::mock_server::{MockRecord, MockReply, TYPE_A, TYPE_HTTPS};
     #[cfg(feature = "doh")]
     use super::super::mock_tls_server::{DohAlpnMode, MockDohReply, MockDohServer};
     #[cfg(feature = "dot")]
@@ -2595,11 +2685,24 @@ mod custom_runtime_encrypted {
         }
     }
 
+    struct LocalBoxSleep {
+        inner: Pin<Box<dyn Future<Output = ()>>>,
+        _not_send: PhantomData<Rc<()>>,
+    }
+
+    impl Future for LocalBoxSleep {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.inner.as_mut().poll(cx)
+        }
+    }
+
     struct CustomLocalRuntime;
 
     impl RuntimeCompletion for CustomLocalRuntime {
         type Mode = LocalMode;
-        type Sleep = BoxSleep;
+        type Sleep = LocalBoxSleep;
 
         fn now() -> Instant {
             Instant::now()
@@ -2610,15 +2713,21 @@ mod custom_runtime_encrypted {
         }
 
         fn sleep(duration: Duration) -> Self::Sleep {
-            BoxSleep(Box::pin(async move {
-                let _ = smol::Timer::after(duration).await;
-            }))
+            LocalBoxSleep {
+                inner: Box::pin(async move {
+                    let _ = smol::Timer::after(duration).await;
+                }),
+                _not_send: PhantomData,
+            }
         }
 
         fn sleep_until(deadline: Instant) -> Self::Sleep {
-            BoxSleep(Box::pin(async move {
-                let _ = smol::Timer::at(deadline).await;
-            }))
+            LocalBoxSleep {
+                inner: Box::pin(async move {
+                    let _ = smol::Timer::at(deadline).await;
+                }),
+                _not_send: PhantomData,
+            }
         }
 
         fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
@@ -2637,6 +2746,21 @@ mod custom_runtime_encrypted {
                         ttl: 30,
                         ip: Ipv4Addr::new(192, 0, 2, 160),
                     }]),
+                    ("dot.custom.test.", TYPE_HTTPS) => {
+                        let mut reply = MockReply::noerror(vec![MockRecord::https_service(
+                            "dot.custom.test.",
+                            30,
+                            1,
+                            ".",
+                            Vec::new(),
+                        )]);
+                        reply.additionals = vec![MockRecord::A {
+                            name: "dot.custom.test.".to_owned(),
+                            ttl: 30,
+                            ip: Ipv4Addr::new(192, 0, 2, 160),
+                        }];
+                        reply
+                    }
                     _ => MockReply::nxdomain_with_soa("custom.test.", 30),
                 }
             });
@@ -2700,6 +2824,30 @@ mod custom_runtime_encrypted {
                 assert_eq!(entry.sni.as_deref(), Some("custom.dot.test"));
                 assert_eq!(entry.alpn.as_deref(), Some(b"dot".as_slice()));
             }
+            let send_sb = CustomSendRuntime::block_on(
+                resolver
+                    .resolve_service_binding(ServiceBindingQuery::https("dot.custom.test.", 443))
+                    .drive::<CustomSendRuntime>(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(send_sb.endpoints.len(), 1);
+            assert_eq!(
+                send_sb.additional_addresses_for("dot.custom.test."),
+                &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 160))]
+            );
+            let local_sb = CustomLocalRuntime::block_on(
+                resolver
+                    .resolve_service_binding(ServiceBindingQuery::https("dot.custom.test.", 443))
+                    .drive::<CustomLocalRuntime>(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(local_sb.endpoints.len(), 1);
+            assert_eq!(
+                local_sb.additional_addresses_for("dot.custom.test."),
+                &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 160))]
+            );
 
             // Custom runtime DoT recovers transparently when a server closes an idle
             // connection after one query (stale reused socket 1-shot retry).
@@ -2760,6 +2908,21 @@ mod custom_runtime_encrypted {
                                 ttl: 30,
                                 ip: Ipv4Addr::new(192, 0, 2, 161),
                             }]))
+                        }
+                        ("doh.custom.test.", TYPE_HTTPS) => {
+                            let mut reply = MockReply::noerror(vec![MockRecord::https_service(
+                                "doh.custom.test.",
+                                30,
+                                1,
+                                ".",
+                                Vec::new(),
+                            )]);
+                            reply.additionals = vec![MockRecord::A {
+                                name: "doh.custom.test.".to_owned(),
+                                ttl: 30,
+                                ip: Ipv4Addr::new(192, 0, 2, 161),
+                            }];
+                            MockDohReply::ok(reply)
                         }
                         _ => MockDohReply::ok(MockReply::nxdomain_with_soa("custom.test.", 30)),
                     }
@@ -2826,6 +2989,36 @@ mod custom_runtime_encrypted {
                     assert_eq!(req.version, expected_version);
                     assert_eq!(req.sni.as_deref(), Some("custom.doh.test"));
                 }
+                let send_sb = CustomSendRuntime::block_on(
+                    resolver
+                        .resolve_service_binding(ServiceBindingQuery::https(
+                            "doh.custom.test.",
+                            443,
+                        ))
+                        .drive::<CustomSendRuntime>(),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(send_sb.endpoints.len(), 1);
+                assert_eq!(
+                    send_sb.additional_addresses_for("doh.custom.test."),
+                    &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 161))]
+                );
+                let local_sb = CustomLocalRuntime::block_on(
+                    resolver
+                        .resolve_service_binding(ServiceBindingQuery::https(
+                            "doh.custom.test.",
+                            443,
+                        ))
+                        .drive::<CustomLocalRuntime>(),
+                )
+                .unwrap()
+                .unwrap();
+                assert_eq!(local_sb.endpoints.len(), 1);
+                assert_eq!(
+                    local_sb.additional_addresses_for("doh.custom.test."),
+                    &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 161))]
+                );
             }
         }
     }

@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::dns::config::NameServer;
-use crate::dns::wire::{Rdata, SoaRecord};
+use crate::dns::wire::{Rdata, SoaRecord, SvcbRecord};
 
 fn name(s: &str) -> Name {
     Name::from_ascii(s).unwrap()
@@ -1567,4 +1567,1033 @@ fn shared_dns_cache_coordinates_operations_and_generation_sync() {
 
     shared.clear();
     assert!(shared.is_empty());
+}
+
+#[test]
+fn additional_rank_respects_rfc2181_trust_isolation_and_answer_supersession() {
+    let t0 = Instant::now();
+    let mut cache = DnsCache::new(
+        DnsCacheConfig::default()
+            .with_max_entries(16)
+            .with_stale_grace(Duration::from_secs(60)),
+    );
+    let key = CacheKey::global(name("glue.example.com."), RecordType::A);
+    let origin = name("origin.example.com.");
+    let other_origin = name("other.example.com.");
+    let m = meta("1.1.1.1:53", true, false);
+
+    // 1. Additional-rank entry is visible ONLY to same-origin `lookup_for_origin`,
+    //    never to `lookup`, `lookup_stale`, `peek`, or cross-origin lookups (RFC 2181 §5.4.1).
+    let add_out = cache.insert_additional_positive(
+        key.clone(),
+        positive_input(
+            vec![a_record(
+                "glue.example.com.",
+                30,
+                Ipv4Addr::new(192, 0, 2, 10),
+            )],
+            None,
+            m,
+        ),
+        &origin,
+        t0,
+    );
+    assert!(add_out.is_cached());
+    assert_eq!(cache.additional_len(), 1);
+    assert!(cache.lookup(&key, t0 + Duration::from_secs(5)).is_none());
+    assert!(cache.peek(&key, t0 + Duration::from_secs(5)).is_none());
+    assert!(
+        cache
+            .lookup_stale(&key, t0 + Duration::from_secs(5))
+            .is_none()
+    );
+    assert!(
+        cache
+            .lookup_for_origin(&key, &other_origin, t0 + Duration::from_secs(5))
+            .is_none(),
+        "cross-origin lookup must never see another domain's Additional-rank entry"
+    );
+    let found = cache
+        .lookup_for_origin(&key, &origin, t0 + Duration::from_secs(5))
+        .expect("Additional entry should be visible to same-origin lookup_for_origin");
+    assert!(matches!(
+        found,
+        CacheEntry::Positive(p)
+            if matches!(&p.rank, CacheRank::Additional { referred_by } if *referred_by == origin)
+    ));
+    // Past TTL (35s > 30s), Additional entry is not retained for stale fallback and is evicted.
+    assert!(
+        cache
+            .lookup_stale(&key, t0 + Duration::from_secs(35))
+            .is_none()
+    );
+    assert_eq!(cache.additional_len(), 0);
+    assert!(
+        cache
+            .lookup_for_origin(&key, &origin, t0 + Duration::from_secs(35))
+            .is_none()
+    );
+    // Re-insert fresh Additional entry to verify Answer-rank supersession.
+    assert!(
+        cache
+            .insert_additional_positive(
+                key.clone(),
+                positive_input(
+                    vec![a_record(
+                        "glue.example.com.",
+                        30,
+                        Ipv4Addr::new(192, 0, 2, 10)
+                    )],
+                    None,
+                    m,
+                ),
+                &origin,
+                t0,
+            )
+            .is_cached()
+    );
+
+    // 2. Answer-rank insert supersedes Additional-rank cleanly.
+    let ans_out = cache.insert_positive(
+        key.clone(),
+        positive_input(
+            vec![a_record(
+                "glue.example.com.",
+                60,
+                Ipv4Addr::new(192, 0, 2, 20),
+            )],
+            None,
+            m,
+        ),
+        t0,
+    );
+    assert!(ans_out.is_cached());
+    assert_eq!(cache.additional_len(), 0);
+    assert!(matches!(
+        cache.lookup(&key, t0 + Duration::from_secs(5)),
+        Some(CacheEntry::Positive(p)) if p.rank == CacheRank::Answer
+    ));
+
+    // 3. Lower-rank Additional insert MUST NOT overwrite retained Answer-rank
+    //    (fresh OR within stale_grace), nor remove it on TTL == 0.
+    let rej_fresh = cache.insert_additional_positive(
+        key.clone(),
+        positive_input(
+            vec![a_record(
+                "glue.example.com.",
+                300,
+                Ipv4Addr::new(6, 6, 6, 6),
+            )],
+            None,
+            m,
+        ),
+        &origin,
+        t0 + Duration::from_secs(5),
+    );
+    assert_eq!(rej_fresh, CacheInsertOutcome::RejectedLowerRank);
+
+    let rej_zero = cache.insert_additional_positive(
+        key.clone(),
+        positive_input(
+            vec![a_record("glue.example.com.", 0, Ipv4Addr::new(6, 6, 6, 6))],
+            None,
+            m,
+        ),
+        &origin,
+        t0 + Duration::from_secs(5),
+    );
+    assert_eq!(rej_zero, CacheInsertOutcome::RejectedLowerRank);
+
+    // Still protected while inside stale_grace (60s < 70s < 120s).
+    let rej_stale = cache.insert_additional_positive(
+        key.clone(),
+        positive_input(
+            vec![a_record(
+                "glue.example.com.",
+                300,
+                Ipv4Addr::new(6, 6, 6, 6),
+            )],
+            None,
+            m,
+        ),
+        &origin,
+        t0 + Duration::from_secs(70),
+    );
+    assert_eq!(rej_stale, CacheInsertOutcome::RejectedLowerRank);
+    assert!(
+        cache
+            .lookup_stale(&key, t0 + Duration::from_secs(70))
+            .is_some()
+    );
+
+    // 4. Negative Answer-rank entries (trusted AND untrusted) block Additional-rank overwrites.
+    let neg_key = CacheKey::global(name("absent.example.com."), RecordType::A);
+    let soa = soa_record("example.com.", DnsClass::In, 60, 60);
+    assert!(
+        cache
+            .insert_negative(
+                neg_key.clone(),
+                NegativeEntryInput {
+                    kind: NegativeKind::NoData,
+                    target_name: neg_key.name(),
+                    soa_record: Some(&soa),
+                    chain_min_ttl: None,
+                    meta: m,
+                },
+                t0,
+            )
+            .is_cached()
+    );
+    assert_eq!(
+        cache.insert_additional_positive(
+            neg_key,
+            positive_input(
+                vec![a_record(
+                    "absent.example.com.",
+                    60,
+                    Ipv4Addr::new(6, 6, 6, 6)
+                )],
+                None,
+                m,
+            ),
+            &origin,
+            t0 + Duration::from_secs(5),
+        ),
+        CacheInsertOutcome::RejectedLowerRank
+    );
+
+    let untrusted_neg_key = CacheKey::global(name("untrusted-neg.example.com."), RecordType::A);
+    let m_untrusted = meta("1.1.1.1:53", false, false);
+    assert!(
+        cache
+            .insert_negative(
+                untrusted_neg_key.clone(),
+                NegativeEntryInput {
+                    kind: NegativeKind::NoData,
+                    target_name: untrusted_neg_key.name(),
+                    soa_record: Some(&soa),
+                    chain_min_ttl: None,
+                    meta: m_untrusted,
+                },
+                t0,
+            )
+            .is_cached()
+    );
+    assert_eq!(
+        cache.insert_additional_positive(
+            untrusted_neg_key,
+            positive_input(
+                vec![a_record(
+                    "untrusted-neg.example.com.",
+                    60,
+                    Ipv4Addr::new(6, 6, 6, 6)
+                )],
+                None,
+                m,
+            ),
+            &origin,
+            t0 + Duration::from_secs(5),
+        ),
+        CacheInsertOutcome::RejectedLowerRank
+    );
+}
+
+#[test]
+fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_exclusivity() {
+    let t0 = Instant::now();
+    let origin = name("origin.example.com.");
+    let mut cache = DnsCache::new(
+        DnsCacheConfig::default()
+            .with_max_entries(2)
+            .with_stale_grace(Duration::from_secs(60)),
+    );
+    let m_ad = meta("1.1.1.1:53", true, true);
+
+    // 1. Additional-rank inserts force `authenticated_data == false` (RFC 4035 §3.2.3)
+    //    and are NEVER retained across `stale_grace` after expiry.
+    let add_key = CacheKey::global(name("add-ttl.example.com."), RecordType::A);
+    assert!(
+        cache
+            .insert_additional_positive(
+                add_key.clone(),
+                positive_input(
+                    vec![a_record(
+                        "add-ttl.example.com.",
+                        10,
+                        Ipv4Addr::new(192, 0, 2, 11),
+                    )],
+                    None,
+                    m_ad,
+                ),
+                &origin,
+                t0,
+            )
+            .is_cached()
+    );
+    match cache
+        .lookup_for_origin(&add_key, &origin, t0 + Duration::from_secs(5))
+        .expect("fresh Additional entry must be visible")
+    {
+        CacheEntry::Positive(pos) => {
+            assert_eq!(
+                pos.rank,
+                CacheRank::Additional {
+                    referred_by: origin.clone()
+                }
+            );
+            assert!(
+                !pos.authenticated_data,
+                "Additional-rank entry must never inherit outer AD=1"
+            );
+        }
+        CacheEntry::Negative(_) => panic!("expected positive Additional entry"),
+    }
+    // Exactly at expiry (`t0 + 10s`), Additional entry is NOT retained despite 60s stale_grace.
+    assert!(
+        cache
+            .lookup_for_origin(&add_key, &origin, t0 + Duration::from_secs(10))
+            .is_none()
+    );
+    assert!(
+        cache.is_empty(),
+        "expired Additional entry must be evicted immediately without stale_grace retention"
+    );
+    assert_eq!(cache.additional_len(), 0);
+
+    // `purge_expired` also evicts expired Additional while preserving in-grace Answer.
+    let ans_key1 = CacheKey::global(name("ans1.example.com."), RecordType::A);
+    assert!(
+        cache
+            .insert_positive(
+                ans_key1.clone(),
+                positive_input(
+                    vec![a_record(
+                        "ans1.example.com.",
+                        10,
+                        Ipv4Addr::new(192, 0, 2, 1),
+                    )],
+                    None,
+                    m_ad,
+                ),
+                t0,
+            )
+            .is_cached()
+    );
+    assert!(
+        cache
+            .insert_additional_positive(
+                add_key.clone(),
+                positive_input(
+                    vec![a_record(
+                        "add-ttl.example.com.",
+                        10,
+                        Ipv4Addr::new(192, 0, 2, 11),
+                    )],
+                    None,
+                    m_ad,
+                ),
+                &origin,
+                t0,
+            )
+            .is_cached()
+    );
+    assert_eq!(cache.purge_expired(t0 + Duration::from_secs(15)), 1);
+    // Repeated purge at the exact same timestamp is an O(1) no-op.
+    assert_eq!(cache.purge_expired(t0 + Duration::from_secs(15)), 0);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.additional_len(), 0);
+    assert!(
+        cache
+            .lookup_stale(&ans_key1, t0 + Duration::from_secs(15))
+            .is_some()
+    );
+
+    // 2. Full-cache protection: Additional inserts MUST NOT evict retained Answer-rank
+    //    entries (even stale-grace Answer-rank entries), but MAY evict another Additional slot.
+    let ans_key2 = CacheKey::global(name("ans2.example.com."), RecordType::A);
+    assert!(
+        cache
+            .insert_positive(
+                ans_key2.clone(),
+                positive_input(
+                    vec![a_record(
+                        "ans2.example.com.",
+                        60,
+                        Ipv4Addr::new(192, 0, 2, 2),
+                    )],
+                    None,
+                    m_ad,
+                ),
+                t0,
+            )
+            .is_cached()
+    );
+    assert_eq!(cache.len(), 2);
+    // Both slots are retained Answer-rank (`ans_key1` is in stale_grace at t0+15s, `ans_key2` fresh).
+    assert_eq!(
+        cache.insert_additional_positive(
+            CacheKey::global(name("evict-attempt.example.com."), RecordType::A),
+            positive_input(
+                vec![a_record(
+                    "evict-attempt.example.com.",
+                    60,
+                    Ipv4Addr::new(192, 0, 2, 99),
+                )],
+                None,
+                m_ad,
+            ),
+            &origin,
+            t0 + Duration::from_secs(15),
+        ),
+        CacheInsertOutcome::NotCachedCapacityFull
+    );
+    assert!(
+        cache
+            .lookup_stale(&ans_key1, t0 + Duration::from_secs(15))
+            .is_some()
+    );
+    assert!(
+        cache
+            .lookup(&ans_key2, t0 + Duration::from_secs(15))
+            .is_some()
+    );
+
+    // If one slot holds an Additional entry and the other holds an Answer entry, a new
+    // Additional insert evicts the Additional slot and preserves the Answer entry.
+    assert!(cache.invalidate(&ans_key1));
+    let add_slot1 = CacheKey::global(name("add-slot1.example.com."), RecordType::A);
+    let add_slot2 = CacheKey::global(name("add-slot2.example.com."), RecordType::A);
+    assert!(
+        cache
+            .insert_additional_positive(
+                add_slot1.clone(),
+                positive_input(
+                    vec![a_record(
+                        "add-slot1.example.com.",
+                        60,
+                        Ipv4Addr::new(192, 0, 2, 51),
+                    )],
+                    None,
+                    m_ad,
+                ),
+                &origin,
+                t0 + Duration::from_secs(16),
+            )
+            .is_cached()
+    );
+    assert!(
+        cache
+            .insert_additional_positive(
+                add_slot2.clone(),
+                positive_input(
+                    vec![a_record(
+                        "add-slot2.example.com.",
+                        60,
+                        Ipv4Addr::new(192, 0, 2, 52),
+                    )],
+                    None,
+                    m_ad,
+                ),
+                &origin,
+                t0 + Duration::from_secs(17),
+            )
+            .is_cached()
+    );
+    assert!(
+        cache
+            .lookup(&ans_key2, t0 + Duration::from_secs(17))
+            .is_some()
+    );
+    assert!(
+        cache
+            .lookup_for_origin(&add_slot1, &origin, t0 + Duration::from_secs(17))
+            .is_none()
+    );
+    assert!(
+        cache
+            .lookup_for_origin(&add_slot2, &origin, t0 + Duration::from_secs(17))
+            .is_some()
+    );
+
+    // Answer-rank insert into a full cache where an Additional entry is MRU
+    // and an Answer entry is LRU MUST evict the lower-rank Additional entry
+    // first rather than causing priority inversion.
+    let ans_key3 = CacheKey::global(name("ans3.example.com."), RecordType::A);
+    assert!(
+        cache
+            .insert_positive(
+                ans_key3.clone(),
+                positive_input(
+                    vec![a_record(
+                        "ans3.example.com.",
+                        60,
+                        Ipv4Addr::new(192, 0, 2, 3),
+                    )],
+                    None,
+                    m_ad,
+                ),
+                t0 + Duration::from_secs(18),
+            )
+            .is_cached()
+    );
+    assert_eq!(cache.additional_len(), 0);
+    assert!(
+        cache
+            .lookup(&ans_key2, t0 + Duration::from_secs(18))
+            .is_some(),
+        "Answer-rank insert must evict MRU Additional slot before LRU Answer slot"
+    );
+    assert!(
+        cache
+            .lookup_for_origin(&add_slot2, &origin, t0 + Duration::from_secs(18))
+            .is_none()
+    );
+
+    // 3. Cross-RRtype CNAME exclusivity (RFC 1034 §3.6.2 + RFC 2181 §5.4.1):
+    //    - Retained Answer-rank CNAME rejects Additional A/AAAA/SVCB/HTTPS at same owner.
+    //    - Retained Answer-rank A/AAAA/SVCB/HTTPS rejects Additional CNAME at same owner.
+    let mut cname_cache = DnsCache::new(DnsCacheConfig::default().with_max_entries(16));
+    let owner = name("alias.example.com.");
+    assert!(
+        cname_cache
+            .insert_positive(
+                CacheKey::global(owner.clone(), RecordType::Cname),
+                positive_input(
+                    vec![Record::new(
+                        owner.clone(),
+                        DnsClass::In,
+                        60,
+                        Rdata::Cname(name("target.example.com.")),
+                    )],
+                    None,
+                    m_ad,
+                ),
+                t0,
+            )
+            .is_cached()
+    );
+    assert_eq!(
+        cname_cache.insert_additional_positive(
+            CacheKey::global(owner.clone(), RecordType::A),
+            positive_input(
+                vec![a_record(
+                    "alias.example.com.",
+                    60,
+                    Ipv4Addr::new(192, 0, 2, 77)
+                )],
+                None,
+                m_ad,
+            ),
+            &origin,
+            t0 + Duration::from_secs(1),
+        ),
+        CacheInsertOutcome::RejectedLowerRank
+    );
+
+    let host_owner = name("host.example.com.");
+    assert!(
+        cname_cache
+            .insert_positive(
+                CacheKey::global(host_owner.clone(), RecordType::A),
+                positive_input(
+                    vec![a_record(
+                        "host.example.com.",
+                        60,
+                        Ipv4Addr::new(192, 0, 2, 88)
+                    )],
+                    None,
+                    m_ad,
+                ),
+                t0,
+            )
+            .is_cached()
+    );
+    assert_eq!(
+        cname_cache.insert_additional_positive(
+            CacheKey::global(host_owner.clone(), RecordType::Cname),
+            positive_input(
+                vec![Record::new(
+                    host_owner,
+                    DnsClass::In,
+                    60,
+                    Rdata::Cname(name("hijack.example.com.")),
+                )],
+                None,
+                m_ad,
+            ),
+            &origin,
+            t0 + Duration::from_secs(1),
+        ),
+        CacheInsertOutcome::RejectedLowerRank
+    );
+
+    // 4. Additional-vs-Additional CNAME exclusivity (RFC 1034 §3.6.2):
+    //    inserting Additional CNAME evicts lower-rank Additional A, and vice versa.
+    let add_owner = name("add-only.example.com.");
+    let add_a_key = CacheKey::global(add_owner.clone(), RecordType::A);
+    let add_cname_key = CacheKey::global(add_owner.clone(), RecordType::Cname);
+    assert!(
+        cname_cache
+            .insert_additional_positive(
+                add_a_key.clone(),
+                positive_input(
+                    vec![a_record(
+                        "add-only.example.com.",
+                        300,
+                        Ipv4Addr::new(192, 0, 2, 1)
+                    )],
+                    None,
+                    m_ad,
+                ),
+                &origin,
+                t0,
+            )
+            .is_cached()
+    );
+    assert!(
+        cname_cache
+            .insert_additional_positive(
+                add_cname_key.clone(),
+                positive_input(
+                    vec![Record::new(
+                        add_owner.clone(),
+                        DnsClass::In,
+                        60,
+                        Rdata::Cname(name("new-edge.example.com.")),
+                    )],
+                    None,
+                    m_ad,
+                ),
+                &origin,
+                t0 + Duration::from_secs(1),
+            )
+            .is_cached()
+    );
+    assert!(
+        cname_cache
+            .lookup_for_origin(&add_a_key, &origin, t0 + Duration::from_secs(1))
+            .is_none(),
+        "inserting Additional CNAME must evict stale lower-rank Additional A"
+    );
+    assert!(
+        cname_cache
+            .insert_additional_positive(
+                add_a_key.clone(),
+                positive_input(
+                    vec![a_record(
+                        "add-only.example.com.",
+                        60,
+                        Ipv4Addr::new(192, 0, 2, 2)
+                    )],
+                    None,
+                    m_ad,
+                ),
+                &origin,
+                t0 + Duration::from_secs(2),
+            )
+            .is_cached()
+    );
+    assert!(
+        cname_cache
+            .lookup_for_origin(&add_cname_key, &origin, t0 + Duration::from_secs(2))
+            .is_none(),
+        "inserting Additional A must evict stale lower-rank Additional CNAME"
+    );
+
+    // 5. Retained Answer-rank NXDOMAIN blocks cross-type Additional inserts,
+    //    and `invalidate_additional_for_owner` evicts Additional entries cleanly.
+    let nx_owner = name("ghost.example.com.");
+    let soa = soa_record("example.com.", DnsClass::In, 60, 60);
+    assert!(
+        cname_cache
+            .insert_negative(
+                CacheKey::global(nx_owner.clone(), RecordType::A),
+                NegativeEntryInput {
+                    kind: NegativeKind::NxDomain,
+                    target_name: &nx_owner,
+                    soa_record: Some(&soa),
+                    chain_min_ttl: None,
+                    meta: m_ad,
+                },
+                t0,
+            )
+            .is_cached()
+    );
+    assert!(cname_cache.has_fresh_answer_rank_conflict(
+        &CacheKey::global(nx_owner.clone(), RecordType::Aaaa),
+        t0 + Duration::from_secs(1)
+    ));
+    assert_eq!(
+        cname_cache.insert_additional_positive(
+            CacheKey::global(nx_owner.clone(), RecordType::Cname),
+            positive_input(
+                vec![Record::new(
+                    nx_owner,
+                    DnsClass::In,
+                    60,
+                    Rdata::Cname(name("evil.example.com.")),
+                )],
+                None,
+                m_ad,
+            ),
+            &origin,
+            t0 + Duration::from_secs(1),
+        ),
+        CacheInsertOutcome::RejectedLowerRank
+    );
+    cname_cache.invalidate_additional_for_owner(&add_owner, &CacheScope::Global);
+    assert!(
+        cname_cache
+            .lookup_for_origin(&add_a_key, &origin, t0 + Duration::from_secs(2))
+            .is_none()
+    );
+
+    // 6. Trusted Answer-rank `insert_negative(NxDomain)` evicts pre-existing
+    //    lower-rank Additional entries across all RRtypes for `(owner, scope)`,
+    //    even when the negative reply carries no SOA (`NotCachedInvalidSoa`).
+    let pre_nx = name("pre-nx.example.com.");
+    let pre_https = CacheKey::global(pre_nx.clone(), RecordType::Https);
+    let pre_aaaa = CacheKey::global(pre_nx.clone(), RecordType::Aaaa);
+    assert!(
+        cname_cache
+            .insert_additional_positive(
+                pre_https.clone(),
+                positive_input(
+                    vec![Record::new(
+                        pre_nx.clone(),
+                        DnsClass::In,
+                        300,
+                        Rdata::Https(SvcbRecord {
+                            priority: 1,
+                            target_name: Name::root(),
+                            params: Vec::new(),
+                        }),
+                    )],
+                    None,
+                    m_ad,
+                ),
+                &origin,
+                t0,
+            )
+            .is_cached()
+    );
+    assert!(
+        cname_cache
+            .insert_additional_positive(
+                pre_aaaa.clone(),
+                positive_input(
+                    vec![aaaa_record(
+                        "pre-nx.example.com.",
+                        300,
+                        "2001:db8::7".parse().unwrap(),
+                    )],
+                    None,
+                    m_ad,
+                ),
+                &origin,
+                t0,
+            )
+            .is_cached()
+    );
+    assert_eq!(
+        cname_cache.insert_negative(
+            CacheKey::global(pre_nx.clone(), RecordType::A),
+            NegativeEntryInput {
+                kind: NegativeKind::NxDomain,
+                target_name: &pre_nx,
+                soa_record: None,
+                chain_min_ttl: None,
+                meta: m_ad,
+            },
+            t0 + Duration::from_secs(1),
+        ),
+        CacheInsertOutcome::NotCachedInvalidSoa
+    );
+    assert!(
+        cname_cache
+            .lookup_for_origin(&pre_https, &origin, t0 + Duration::from_secs(1))
+            .is_none()
+    );
+    assert!(
+        cname_cache
+            .lookup_for_origin(&pre_aaaa, &origin, t0 + Duration::from_secs(1))
+            .is_none()
+    );
+
+    // 7. Reclaiming a conflicting Additional entry in a full 2-slot cache
+    //    MUST NOT spuriously evict an unrelated LRU Additional entry.
+    let mut two_slot = DnsCache::new(DnsCacheConfig::default().with_max_entries(2));
+    let bar_a = CacheKey::global(name("bar.example.com."), RecordType::A);
+    let foo_a = CacheKey::global(name("foo.example.com."), RecordType::A);
+    let foo_cname = CacheKey::global(name("foo.example.com."), RecordType::Cname);
+    assert!(
+        two_slot
+            .insert_additional_positive(
+                bar_a.clone(),
+                positive_input(
+                    vec![a_record(
+                        "bar.example.com.",
+                        60,
+                        Ipv4Addr::new(192, 0, 2, 1)
+                    )],
+                    None,
+                    m_ad,
+                ),
+                &origin,
+                t0,
+            )
+            .is_cached()
+    );
+    assert!(
+        two_slot
+            .insert_additional_positive(
+                foo_a.clone(),
+                positive_input(
+                    vec![a_record(
+                        "foo.example.com.",
+                        60,
+                        Ipv4Addr::new(192, 0, 2, 2)
+                    )],
+                    None,
+                    m_ad,
+                ),
+                &origin,
+                t0,
+            )
+            .is_cached()
+    );
+    assert!(
+        two_slot
+            .insert_additional_positive(
+                foo_cname.clone(),
+                positive_input(
+                    vec![Record::new(
+                        name("foo.example.com."),
+                        DnsClass::In,
+                        60,
+                        Rdata::Cname(name("target.example.com.")),
+                    )],
+                    None,
+                    m_ad,
+                ),
+                &origin,
+                t0 + Duration::from_secs(1),
+            )
+            .is_cached()
+    );
+    assert_eq!(two_slot.len(), 2);
+    assert_eq!(two_slot.additional_len(), 2);
+    assert!(
+        two_slot
+            .lookup_for_origin(&bar_a, &origin, t0 + Duration::from_secs(1))
+            .is_some(),
+        "unrelated LRU Additional slot must not be evicted when reclaiming conflicting slot"
+    );
+    assert!(
+        two_slot
+            .lookup_for_origin(&foo_a, &origin, t0 + Duration::from_secs(1))
+            .is_none()
+    );
+    assert!(
+        two_slot
+            .lookup_for_origin(&foo_cname, &origin, t0 + Duration::from_secs(1))
+            .is_some()
+    );
+
+    // 8. Trusted NODATA on `RecordType::Cname` does NOT evict Additional `A`
+    //    records, and TTL=0 Additional `A` evicts conflicting lower-rank Additional `CNAME`.
+    let cn_nodata_owner = name("nodata-cname.example.com.");
+    let cn_nodata_a = CacheKey::global(cn_nodata_owner.clone(), RecordType::A);
+    assert!(
+        cname_cache
+            .insert_additional_positive(
+                cn_nodata_a.clone(),
+                positive_input(
+                    vec![a_record(
+                        "nodata-cname.example.com.",
+                        60,
+                        Ipv4Addr::new(192, 0, 2, 44),
+                    )],
+                    None,
+                    m_ad,
+                ),
+                &origin,
+                t0,
+            )
+            .is_cached()
+    );
+    assert!(
+        cname_cache
+            .insert_negative(
+                CacheKey::global(cn_nodata_owner.clone(), RecordType::Cname),
+                NegativeEntryInput {
+                    kind: NegativeKind::NoData,
+                    target_name: &cn_nodata_owner,
+                    soa_record: Some(&soa),
+                    chain_min_ttl: None,
+                    meta: m_ad,
+                },
+                t0 + Duration::from_secs(1),
+            )
+            .is_cached()
+    );
+    assert!(
+        cname_cache
+            .lookup_for_origin(&cn_nodata_a, &origin, t0 + Duration::from_secs(1))
+            .is_some(),
+        "CNAME NODATA must not evict non-conflicting Additional A records"
+    );
+    assert_eq!(
+        two_slot.insert_additional_positive(
+            foo_a.clone(),
+            positive_input(
+                vec![a_record("foo.example.com.", 0, Ipv4Addr::new(192, 0, 2, 3))],
+                None,
+                m_ad,
+            ),
+            &origin,
+            t0 + Duration::from_secs(2),
+        ),
+        CacheInsertOutcome::NotCachedZeroTtl
+    );
+    assert!(
+        two_slot
+            .lookup_for_origin(&foo_cname, &origin, t0 + Duration::from_secs(2))
+            .is_none(),
+        "TTL=0 Additional A must evict conflicting lower-rank Additional CNAME"
+    );
+    assert_eq!(two_slot.additional_len(), 1);
+
+    // 9. Expired Additional entries are evicted immediately on `lookup`, `peek`,
+    //    and `lookup_for_origin`, and `remove_lru_matching` skips past
+    //    Answer-rank tail slots to evict a newer Additional slot.
+    let mut mixed_lru = DnsCache::new(
+        DnsCacheConfig::default()
+            .with_max_entries(2)
+            .with_stale_grace(Duration::from_secs(60)),
+    );
+    let k_ans_tail = CacheKey::global(name("tail-ans.example.com."), RecordType::A);
+    let k_add_mid = CacheKey::global(name("mid-add.example.com."), RecordType::A);
+    let k_add_new = CacheKey::global(name("new-add.example.com."), RecordType::A);
+    assert!(
+        mixed_lru
+            .insert_positive(
+                k_ans_tail.clone(),
+                positive_input(
+                    vec![a_record(
+                        "tail-ans.example.com.",
+                        60,
+                        Ipv4Addr::new(192, 0, 2, 1)
+                    )],
+                    None,
+                    m_ad,
+                ),
+                t0,
+            )
+            .is_cached()
+    );
+    assert!(
+        mixed_lru
+            .insert_additional_positive(
+                k_add_mid.clone(),
+                positive_input(
+                    vec![a_record(
+                        "mid-add.example.com.",
+                        60,
+                        Ipv4Addr::new(192, 0, 2, 2)
+                    )],
+                    None,
+                    m_ad,
+                ),
+                &origin,
+                t0 + Duration::from_secs(1),
+            )
+            .is_cached()
+    );
+    // Cache LRU order is [k_add_mid (MRU), k_ans_tail (LRU)]. Inserting `k_add_new`
+    // must scan past Answer-rank `k_ans_tail` and evict `k_add_mid` instead.
+    assert!(
+        mixed_lru
+            .insert_additional_positive(
+                k_add_new.clone(),
+                positive_input(
+                    vec![a_record(
+                        "new-add.example.com.",
+                        10,
+                        Ipv4Addr::new(192, 0, 2, 3)
+                    )],
+                    None,
+                    m_ad,
+                ),
+                &origin,
+                t0 + Duration::from_secs(2),
+            )
+            .is_cached()
+    );
+    assert!(
+        mixed_lru
+            .lookup(&k_ans_tail, t0 + Duration::from_secs(2))
+            .is_some()
+    );
+    assert!(
+        mixed_lru
+            .lookup_for_origin(&k_add_mid, &origin, t0 + Duration::from_secs(2))
+            .is_none()
+    );
+    // At t0 + 15s (`k_add_new` expired), `lookup` evicts it immediately.
+    assert!(
+        mixed_lru
+            .lookup(&k_add_new, t0 + Duration::from_secs(15))
+            .is_none()
+    );
+    assert_eq!(mixed_lru.len(), 1);
+    assert_eq!(mixed_lru.additional_len(), 0);
+    mixed_lru.lru.assert_invariants();
+    two_slot.lru.assert_invariants();
+
+    // 10. Same-key Answer-rank protection applies even for record types outside
+    //     `ALL_CACHED_RECORD_TYPES` (such as `TXT`).
+    let mut txt_cache = DnsCache::new(DnsCacheConfig::default().with_max_entries(4));
+    let txt_key = CacheKey::global(name("txt.example.com."), RecordType::Txt);
+    let txt_ans = Record::new(
+        name("txt.example.com."),
+        DnsClass::In,
+        60,
+        Rdata::Unknown {
+            rtype: RecordType::Txt,
+            data: b"\x04good".to_vec(),
+        },
+    );
+    let txt_add = Record::new(
+        name("txt.example.com."),
+        DnsClass::In,
+        60,
+        Rdata::Unknown {
+            rtype: RecordType::Txt,
+            data: b"\x03bad".to_vec(),
+        },
+    );
+    assert!(
+        txt_cache
+            .insert_positive(
+                txt_key.clone(),
+                positive_input(vec![txt_ans], None, m_ad),
+                t0,
+            )
+            .is_cached()
+    );
+    assert!(txt_cache.has_fresh_answer_rank_conflict(&txt_key, t0 + Duration::from_secs(1)));
+    assert_eq!(
+        txt_cache.insert_additional_positive(
+            txt_key.clone(),
+            positive_input(vec![txt_add], None, m_ad),
+            &origin,
+            t0 + Duration::from_secs(1),
+        ),
+        CacheInsertOutcome::RejectedLowerRank
+    );
+    txt_cache.lru.assert_invariants();
+
+    cache.lru.assert_invariants();
+    cname_cache.lru.assert_invariants();
 }

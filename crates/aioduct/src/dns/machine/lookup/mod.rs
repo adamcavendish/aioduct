@@ -6,8 +6,10 @@
 //! `wasm32-wasip2`, and `__internal-no-runtime`. Every time-dependent operation
 //! accepts an explicit `now: Instant` with zero hidden clock reads.
 //!
-//! Serves both ordinary address resolution (`ResolveRequest`) and streaming
-//! endpoint discovery (`EndpointQuery`) from one unified state machine:
+//! Serves ordinary address resolution (`ResolveRequest`), streaming endpoint
+//! discovery (`EndpointQuery`), and RFC 9460 / RFC 9461 SVCB / HTTPS
+//! service-binding resolution (`ServiceBindingQuery`) from one unified state
+//! machine:
 //! - IP literal short-circuiting respecting `AddressFamily` and `Pinned` views
 //! - RFC 7686 §2 `.onion.` zero-wire-leak rejection (direct, search, and CNAME)
 //! - RFC 6761 §6.3 `.localhost.` hosts-override and local loopback resolution
@@ -26,6 +28,9 @@
 
 mod family;
 mod plan;
+mod service_binding;
+#[cfg(test)]
+mod service_binding_tests;
 #[cfg(test)]
 mod tests;
 
@@ -43,6 +48,12 @@ use self::plan::{
     plan_families, push_unique_addr, query_types_for_families, record_family,
     unavailable_pinned_scope_error,
 };
+#[cfg(any(test, feature = "__fuzz"))]
+pub(crate) use self::service_binding::MAX_SVCB_CHAIN_HOPS;
+use self::service_binding::{
+    ServiceBindingPlanInit, ServiceBindingProgress, ServiceBindingSettlement, ServiceBindingTask,
+    plan_service_binding,
+};
 use crate::dns::DnsError;
 use crate::dns::addr_select::{SourceAddressInfo, sort_destinations};
 use crate::dns::cache::DnsCache;
@@ -52,6 +63,7 @@ use crate::dns::machine::exchange::{
 };
 use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{Name, RecordType};
+use crate::endpoint_discovery::service_binding::{ServiceBindingAnswer, ServiceBindingQuery};
 use crate::endpoint_discovery::types::{
     EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointQuery, EndpointScope,
     EndpointSelection, ResolveRequest,
@@ -178,6 +190,9 @@ pub(crate) enum LookupResult {
     /// after at least one answer was delivered); `Err(err)` reports an
     /// unscoped failure or deadline expiry before any answer was delivered.
     Endpoints(Result<(), AioductError>),
+    /// Result of an RFC 9460 SVCB / HTTPS service-binding resolution
+    /// ([`ServiceBindingQuery`]).
+    ServiceBinding(Result<ServiceBindingAnswer, AioductError>),
 }
 
 /// Action emitted by [`LookupMachine`] for the runtime I/O driver to execute.
@@ -258,6 +273,7 @@ pub(crate) enum LookupEvent<'a> {
 enum LookupMode {
     Resolve(ResolveRequest),
     Endpoints(EndpointQuery),
+    ServiceBinding(ServiceBindingQuery),
 }
 
 impl LookupMode {
@@ -265,31 +281,14 @@ impl LookupMode {
         matches!(self, Self::Endpoints(_))
     }
 
-    fn host(&self) -> &str {
-        match self {
-            Self::Resolve(req) => &req.host,
-            Self::Endpoints(query) => &query.host,
-        }
-    }
-
-    const fn port(&self) -> u16 {
-        match self {
-            Self::Resolve(req) => req.port,
-            Self::Endpoints(query) => query.port,
-        }
-    }
-
-    const fn address_family(&self) -> AddressFamily {
-        match self {
-            Self::Resolve(req) => req.address_family,
-            Self::Endpoints(query) => query.address_family,
-        }
+    const fn is_service_binding(&self) -> bool {
+        matches!(self, Self::ServiceBinding(_))
     }
 
     fn selection(&self) -> Option<&EndpointSelection> {
         match self {
-            Self::Resolve(_) => None,
             Self::Endpoints(query) => Some(&query.selection),
+            Self::Resolve(_) | Self::ServiceBinding(_) => None,
         }
     }
 }
@@ -375,9 +374,22 @@ struct RunningState {
 }
 
 #[derive(Debug)]
+struct ServiceBindingRunningState {
+    qtype: RecordType,
+    candidates: VecDeque<Name>,
+    current_task: Option<ServiceBindingTask>,
+    /// Aggregated `NXDOMAIN` metadata across search candidates (all-AND
+    /// `authenticated_data` and minimum `valid_until`, `None` if any candidate
+    /// lacked a verified expiry). Only returned if EVERY candidate returned
+    /// `NXDOMAIN` with zero failures.
+    nxdomain_summary: Option<ServiceBindingAnswer>,
+}
+
+#[derive(Debug)]
 enum MachinePhase {
     Idle,
     Running(Box<RunningState>),
+    RunningServiceBinding(Box<ServiceBindingRunningState>),
     ProbingRoutes(Box<PendingTerminalProbe>),
     Completed,
 }
@@ -439,6 +451,27 @@ impl LookupMachine {
         }
     }
 
+    /// Creates an idle [`LookupMachine`] for RFC 9460 SVCB / HTTPS
+    /// service-binding resolution (`ServiceBindingQuery` ->
+    /// [`ServiceBindingAnswer`]).
+    pub(crate) fn new_service_binding(
+        query: ServiceBindingQuery,
+        current: CurrentSystemConfig,
+        config: LookupMachineConfig,
+    ) -> Self {
+        let deadline = query.deadline;
+        Self {
+            mode: LookupMode::ServiceBinding(query),
+            current,
+            config,
+            deadline,
+            phase: MachinePhase::Idle,
+            actions: VecDeque::new(),
+            next_exchange_id: 1,
+            next_route_probe_id: 1,
+        }
+    }
+
     fn alloc_route_probe_id(&mut self) -> RouteProbeId {
         let id = RouteProbeId(self.next_route_probe_id);
         self.next_route_probe_id = self.next_route_probe_id.saturating_add(1);
@@ -480,6 +513,15 @@ impl LookupMachine {
                 }
                 earliest
             }
+            MachinePhase::RunningServiceBinding(running) => {
+                let mut earliest = self.deadline;
+                if let Some(task) = &running.current_task
+                    && let Some(d) = task.active_deadline()
+                {
+                    earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+                }
+                earliest
+            }
             MachinePhase::ProbingRoutes(_) => self.deadline,
             MachinePhase::Idle | MachinePhase::Completed => None,
         }
@@ -487,13 +529,17 @@ impl LookupMachine {
 
     /// Returns `true` if `id` corresponds to an active in-flight sub-exchange.
     pub(crate) fn is_exchange_active(&self, id: ExchangeId) -> bool {
-        let MachinePhase::Running(running) = &self.phase else {
-            return false;
-        };
-        running
-            .current_candidate
-            .as_ref()
-            .is_some_and(|cand| cand.tasks.iter().any(|task| task.active_id() == Some(id)))
+        match &self.phase {
+            MachinePhase::Running(running) => running
+                .current_candidate
+                .as_ref()
+                .is_some_and(|cand| cand.tasks.iter().any(|task| task.active_id() == Some(id))),
+            MachinePhase::RunningServiceBinding(running) => running
+                .current_task
+                .as_ref()
+                .is_some_and(|task| task.active_id() == Some(id)),
+            MachinePhase::Idle | MachinePhase::ProbingRoutes(_) | MachinePhase::Completed => false,
+        }
     }
 
     /// Returns `true` if `id` corresponds to an active in-flight kernel route
@@ -513,7 +559,9 @@ impl LookupMachine {
                         CandidateMode::Ordinary { .. } => false,
                     })
             }
-            MachinePhase::Idle | MachinePhase::Completed => false,
+            MachinePhase::Idle
+            | MachinePhase::RunningServiceBinding(_)
+            | MachinePhase::Completed => false,
         }
     }
 
@@ -545,10 +593,33 @@ impl LookupMachine {
             return;
         }
 
-        let host = self.mode.host().to_owned();
-        let port = self.mode.port();
-        let address_family = self.mode.address_family();
-        let is_endpoints = self.mode.is_endpoints();
+        let (host, port, address_family, is_endpoints) = match &self.mode {
+            LookupMode::ServiceBinding(query) => {
+                match plan_service_binding(query, &self.current.snapshot, &self.current.view) {
+                    ServiceBindingPlanInit::Immediate(result) => {
+                        self.phase = MachinePhase::Completed;
+                        self.actions
+                            .push_back(LookupAction::Finish(LookupResult::ServiceBinding(result)));
+                    }
+                    ServiceBindingPlanInit::Query { qtype, candidates } => {
+                        self.phase = MachinePhase::RunningServiceBinding(Box::new(
+                            ServiceBindingRunningState {
+                                qtype,
+                                candidates: VecDeque::from(candidates),
+                                current_task: None,
+                                nxdomain_summary: None,
+                            },
+                        ));
+                        self.advance_service_binding_candidates(cache, tracker, rng, now);
+                    }
+                }
+                return;
+            }
+            LookupMode::Resolve(req) => (req.host.clone(), req.port, req.address_family, false),
+            LookupMode::Endpoints(query) => {
+                (query.host.clone(), query.port, query.address_family, true)
+            }
+        };
 
         // 1. Short-circuit IP literals without DNS queries.
         if let Some(ip) = parse_ip_literal(&host) {
@@ -706,7 +777,9 @@ impl LookupMachine {
     ) {
         if !matches!(
             self.phase,
-            MachinePhase::Running(_) | MachinePhase::ProbingRoutes(_)
+            MachinePhase::Running(_)
+                | MachinePhase::RunningServiceBinding(_)
+                | MachinePhase::ProbingRoutes(_)
         ) {
             return;
         }
@@ -940,6 +1013,8 @@ impl LookupMachine {
         self.phase = MachinePhase::Completed;
         let result = if self.mode.is_endpoints() {
             LookupResult::Endpoints(Err(err))
+        } else if self.mode.is_service_binding() {
+            LookupResult::ServiceBinding(Err(err))
         } else {
             LookupResult::Addresses(Err(err))
         };
@@ -1002,7 +1077,9 @@ impl LookupMachine {
                         .push_back(LookupAction::CancelRouteProbe { id });
                 }
             }
-            MachinePhase::Idle | MachinePhase::Completed => {}
+            MachinePhase::RunningServiceBinding(_)
+            | MachinePhase::Idle
+            | MachinePhase::Completed => {}
         }
 
         self.finish_err(err);
@@ -1035,6 +1112,14 @@ impl LookupMachine {
                 }
                 running.any_answer_emitted
             }
+            MachinePhase::RunningServiceBinding(running) => {
+                if let Some(task) = &mut running.current_task
+                    && let Some(id) = task.cancel_active()
+                {
+                    self.actions.push_back(LookupAction::CancelExchange { id });
+                }
+                false
+            }
             MachinePhase::ProbingRoutes(pending) => {
                 self.actions
                     .push_back(LookupAction::CancelRouteProbe { id: pending.id() });
@@ -1050,6 +1135,8 @@ impl LookupMachine {
             } else {
                 LookupResult::Endpoints(Err(AioductError::Timeout))
             }
+        } else if self.mode.is_service_binding() {
+            LookupResult::ServiceBinding(Err(AioductError::Timeout))
         } else {
             LookupResult::Addresses(Err(AioductError::Timeout))
         };
@@ -1155,6 +1242,31 @@ impl LookupMachine {
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
     ) {
+        if let MachinePhase::RunningServiceBinding(running) = &mut self.phase {
+            let progress = running
+                .current_task
+                .as_mut()
+                .filter(|task| task.active_id() == Some(id))
+                .and_then(|task| {
+                    let mut ctx = StepContext {
+                        dns_config: &self.current.snapshot.config,
+                        machine_config: &self.config,
+                        deadline: self.deadline,
+                        allow_stale_fallback: true,
+                        cache,
+                        tracker,
+                        rng,
+                        next_exchange_id: &mut self.next_exchange_id,
+                    };
+                    task.handle_exchange_event(event, now, &mut ctx)
+                });
+            if let Some(progress) = progress
+                && self.handle_service_binding_progress(progress)
+            {
+                self.advance_service_binding_candidates(cache, tracker, rng, now);
+            }
+            return;
+        }
         let allow_stale_fallback = !self.mode.is_endpoints();
         let progress_and_slot = {
             let MachinePhase::Running(running) = &mut self.phase else {
@@ -1625,6 +1737,124 @@ impl LookupMachine {
         });
         self.finish_err(err);
     }
+
+    fn advance_service_binding_candidates(
+        &mut self,
+        cache: &mut DnsCache,
+        tracker: &mut ServerTracker,
+        rng: &mut (impl DnsRng + ?Sized),
+        now: Instant,
+    ) {
+        while let MachinePhase::RunningServiceBinding(running) = &mut self.phase {
+            let Some(qname) = running.candidates.pop_front() else {
+                return;
+            };
+            let task = running
+                .current_task
+                .insert(ServiceBindingTask::new(qname, running.qtype));
+            let mut ctx = StepContext {
+                dns_config: &self.current.snapshot.config,
+                machine_config: &self.config,
+                deadline: self.deadline,
+                allow_stale_fallback: true,
+                cache,
+                tracker,
+                rng,
+                next_exchange_id: &mut self.next_exchange_id,
+            };
+            let progress = task.start_or_continue(&mut ctx, now);
+            if !self.handle_service_binding_progress(progress) {
+                return;
+            }
+        }
+    }
+
+    /// Applies one [`ServiceBindingProgress`] step, returning `true` when the
+    /// candidate settled with `NxDomain` and more search candidates remain.
+    fn handle_service_binding_progress(&mut self, progress: ServiceBindingProgress) -> bool {
+        match progress {
+            ServiceBindingProgress::SendQuery {
+                id,
+                server,
+                transport,
+                packet,
+                deadline,
+            } => {
+                self.actions.push_back(LookupAction::SendQuery {
+                    id,
+                    server,
+                    transport,
+                    packet,
+                    deadline,
+                });
+                false
+            }
+            ServiceBindingProgress::Settled(settlement) => {
+                !self.apply_service_binding_settlement(settlement)
+            }
+            ServiceBindingProgress::Fatal(err) => {
+                self.abort_fatal(err);
+                false
+            }
+        }
+    }
+
+    /// Applies one settled candidate outcome, returning `true` when the whole
+    /// service-binding lookup finished.
+    fn apply_service_binding_settlement(&mut self, settlement: ServiceBindingSettlement) -> bool {
+        match settlement {
+            ServiceBindingSettlement::Resolved(mut answer) => {
+                // Fold any preceding NXDOMAIN search-candidate provenance so
+                // an unsigned or short-TTL NXDOMAIN on candidate 0 cannot be
+                // masked by a later candidate's AD=1 or longer TTL.
+                if let MachinePhase::RunningServiceBinding(running) = &mut self.phase
+                    && let Some(prior) = running.nxdomain_summary.take()
+                {
+                    fold_nxdomain_provenance(&mut answer, &prior);
+                }
+                self.phase = MachinePhase::Completed;
+                self.actions
+                    .push_back(LookupAction::Finish(LookupResult::ServiceBinding(Ok(
+                        answer,
+                    ))));
+                true
+            }
+            ServiceBindingSettlement::NxDomain(mut answer) => {
+                if let MachinePhase::RunningServiceBinding(running) = &mut self.phase {
+                    running.current_task = None;
+                    if let Some(prior) = running.nxdomain_summary.take() {
+                        fold_nxdomain_provenance(&mut answer, &prior);
+                    }
+                    if !running.candidates.is_empty() {
+                        running.nxdomain_summary = Some(answer);
+                        return false;
+                    }
+                }
+                self.phase = MachinePhase::Completed;
+                self.actions
+                    .push_back(LookupAction::Finish(LookupResult::ServiceBinding(Ok(
+                        answer,
+                    ))));
+                true
+            }
+            ServiceBindingSettlement::Failed(err) => {
+                // RFC 9460 §3.1: never fall through to lower-priority search
+                // candidates after a hard DNS error (SERVFAIL, timeout,
+                // transport error, or CNAME error) when the higher-priority
+                // candidate's non-existence was never proven via NXDOMAIN.
+                self.finish_err(err);
+                true
+            }
+        }
+    }
+}
+
+fn fold_nxdomain_provenance(answer: &mut ServiceBindingAnswer, prior: &ServiceBindingAnswer) {
+    answer.authenticated_data &= prior.authenticated_data;
+    answer.valid_until = match (answer.valid_until, prior.valid_until) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        _ => None,
+    };
 }
 
 /// Enforces explicit cross-family caller preference (`PreferIpv4` /

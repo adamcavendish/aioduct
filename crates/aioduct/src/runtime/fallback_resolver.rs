@@ -13,7 +13,8 @@ use pin_project_lite::pin_project;
 
 use super::{
     EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointPlan, EndpointQuery, EndpointScope,
-    EndpointSelection, Resolve, ResolvePlan, ResolveRequest, RuntimeCompletion,
+    EndpointSelection, Resolve, ResolvePlan, ResolveRequest, RuntimeCompletion, ServiceBindingPlan,
+    ServiceBindingQuery,
     endpoint_resolution::{
         ResolutionBranch,
         evidence::{FamilyCoverage, ScopeEvidence, has_address, project_answer},
@@ -25,6 +26,12 @@ use crate::{AddressFamily, AioductError};
 
 /// Chains two resolvers: tries the primary first, falls back to the
 /// secondary when the primary returns an error or an empty address list.
+///
+/// For service-binding lookups ([`Resolve::resolve_service_binding`]), an
+/// empty [`ServiceBindingAnswer`](super::ServiceBindingAnswer) is a valid DNS
+/// answer for domains without SVCB/HTTPS records, so `FallbackResolver` only
+/// falls back on `Err(...)` and preserves a non-[`AioductError::Unsupported`]
+/// error from the primary if the fallback returns `Unsupported`.
 ///
 /// For endpoint discovery the primary has first choice. With a finite
 /// deadline the fallback can start after half the remaining time. An initial
@@ -86,6 +93,10 @@ impl Resolve for FallbackResolver {
 
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
         EndpointPlan::fallback(self.primary.clone(), self.fallback.clone(), query)
+    }
+
+    fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
+        ServiceBindingPlan::fallback(self.primary.clone(), self.fallback.clone(), query)
     }
 }
 

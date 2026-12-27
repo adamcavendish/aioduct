@@ -352,6 +352,11 @@ assert_send::<aioduct::ResolvePlanFuture<aioduct::runtime::CompioRuntime>>();
 fn assert_send<T: Send>() {}
 assert_send::<aioduct::EndpointPlanStream<aioduct::runtime::CompioRuntime>>();
 ```
+
+```compile_fail,E0277
+fn assert_send<T: Send>() {}
+assert_send::<aioduct::ServiceBindingPlanFuture<aioduct::runtime::CompioRuntime>>();
+```
 "#
 )]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -484,6 +489,10 @@ pub(crate) mod sealed {
             + Unpin
             + 'static;
         #[cfg(not(target_arch = "wasm32"))]
+        type ServiceBindingFuture: std::future::Future<Output = Result<crate::runtime::ServiceBindingAnswer, AioductError>>
+            + Unpin
+            + 'static;
+        #[cfg(not(target_arch = "wasm32"))]
         type H1Returns: Clone + Default;
         #[cfg(all(feature = "tower", not(target_arch = "wasm32")))]
         type TowerConnectorSlot: Clone;
@@ -570,6 +579,11 @@ pub(crate) mod sealed {
         fn lift_send_answers(answers: crate::runtime::EndpointAnswers) -> Self::DiscoveryAnswers;
 
         #[cfg(not(target_arch = "wasm32"))]
+        fn lift_send_service_binding(
+            future: crate::runtime::SendServiceBindingFuture,
+        ) -> Self::ServiceBindingFuture;
+
+        #[cfg(not(target_arch = "wasm32"))]
         async fn upgrade_response(
             response: http::Response<crate::response::ResponseBody<Self>>,
             pending: Option<PendingUpgradeToken>,
@@ -586,6 +600,8 @@ pub(crate) mod sealed {
         type ResolveFuture = crate::runtime::SendResolveFuture;
         #[cfg(not(target_arch = "wasm32"))]
         type DiscoveryAnswers = crate::runtime::EndpointAnswers;
+        #[cfg(not(target_arch = "wasm32"))]
+        type ServiceBindingFuture = crate::runtime::SendServiceBindingFuture;
         #[cfg(not(target_arch = "wasm32"))]
         type H1Returns = crate::client::SendH1Returns;
         #[cfg(all(feature = "tower", not(target_arch = "wasm32")))]
@@ -713,6 +729,14 @@ pub(crate) mod sealed {
         }
 
         #[cfg(not(target_arch = "wasm32"))]
+        #[inline]
+        fn lift_send_service_binding(
+            future: crate::runtime::SendServiceBindingFuture,
+        ) -> Self::ServiceBindingFuture {
+            future
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
         async fn upgrade_response(
             mut response: http::Response<crate::response::ResponseBody<Self>>,
             pending: Option<PendingUpgradeToken>,
@@ -730,6 +754,8 @@ pub(crate) mod sealed {
         type ResolveFuture = crate::runtime::LocalResolveFuture;
         #[cfg(not(target_arch = "wasm32"))]
         type DiscoveryAnswers = crate::runtime::LocalEndpointAnswers;
+        #[cfg(not(target_arch = "wasm32"))]
+        type ServiceBindingFuture = crate::runtime::LocalServiceBindingFuture;
         #[cfg(not(target_arch = "wasm32"))]
         type H1Returns = crate::client::LocalH1Returns;
         #[cfg(all(feature = "tower", not(target_arch = "wasm32")))]
@@ -858,6 +884,14 @@ pub(crate) mod sealed {
         #[inline]
         fn lift_send_answers(answers: crate::runtime::EndpointAnswers) -> Self::DiscoveryAnswers {
             answers
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        #[inline]
+        fn lift_send_service_binding(
+            future: crate::runtime::SendServiceBindingFuture,
+        ) -> Self::ServiceBindingFuture {
+            future
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -1126,6 +1160,14 @@ pub(crate) mod sealed {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    pub trait RuntimeServiceBindingDispatch<R: crate::runtime::RuntimeCompletion> {
+        fn call_send(self) -> crate::runtime::SendServiceBindingFuture
+        where
+            R::Sleep: Send;
+        fn call_local(self) -> crate::runtime::LocalServiceBindingFuture;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     pub trait RuntimeSleepMode<S>: Sealed {
         fn dispatch_resolve<R, D>(dispatch: D) -> Self::ResolveFuture
         where
@@ -1136,6 +1178,11 @@ pub(crate) mod sealed {
         where
             R: crate::runtime::RuntimeCompletion<Mode = Self, Sleep = S>,
             D: RuntimeDiscoveryDispatch<R>;
+
+        fn dispatch_service_binding<R, D>(dispatch: D) -> Self::ServiceBindingFuture
+        where
+            R: crate::runtime::RuntimeCompletion<Mode = Self, Sleep = S>,
+            D: RuntimeServiceBindingDispatch<R>;
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1155,6 +1202,14 @@ pub(crate) mod sealed {
         {
             dispatch.call_send()
         }
+
+        fn dispatch_service_binding<R, D>(dispatch: D) -> Self::ServiceBindingFuture
+        where
+            R: crate::runtime::RuntimeCompletion<Mode = Self, Sleep = S>,
+            D: RuntimeServiceBindingDispatch<R>,
+        {
+            dispatch.call_send()
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1171,6 +1226,14 @@ pub(crate) mod sealed {
         where
             R: crate::runtime::RuntimeCompletion<Mode = Self, Sleep = S>,
             D: RuntimeDiscoveryDispatch<R>,
+        {
+            dispatch.call_local()
+        }
+
+        fn dispatch_service_binding<R, D>(dispatch: D) -> Self::ServiceBindingFuture
+        where
+            R: crate::runtime::RuntimeCompletion<Mode = Self, Sleep = S>,
+            D: RuntimeServiceBindingDispatch<R>,
         {
             dispatch.call_local()
         }
@@ -1736,6 +1799,7 @@ mod tests {
 
         assert_unpin::<crate::ResolvePlanFuture<crate::runtime::CompioRuntime>>();
         assert_unpin::<crate::EndpointPlanStream<crate::runtime::CompioRuntime>>();
+        assert_unpin::<crate::ServiceBindingPlanFuture<crate::runtime::CompioRuntime>>();
     }
 
     #[cfg(feature = "compio")]

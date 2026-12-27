@@ -3425,14 +3425,39 @@ SPECIFICATION: references/rfc/rfc9460.txt
     TEXT[!MUST,implementation,test]:    *  SvcParamKeys are not in strictly increasing numeric order.
     TEXT[!MUST,implementation,test]:    *  the SvcParamValue for a SvcParamKey does not have the expected
     TEXT[!MUST,implementation,test]:       format.
+    TEXT[!MUST,implementation,test]:    If any RRs are malformed, the client MUST reject the entire RRset and
+    TEXT[!MUST,implementation,test]:    fall back to non-SVCB connection establishment.
+
+  SECTION: [SVCB Query Names](#section-2.3)
+    TEXT[implementation,test]:    When querying the SVCB RR, a service is translated into a QNAME by
+    TEXT[implementation,test]:    prepending the service name with a label indicating the scheme,
+    TEXT[implementation,test]:    prefixed with an underscore, resulting in a domain name like
+    TEXT[implementation,test]:    "_examplescheme.api.example.com.".
 
   SECTION: [SvcPriority](#section-2.4.1)
     TEXT[implementation,test]:    When SvcPriority is 0, the SVCB record is in AliasMode
     TEXT[implementation,test]:    (Section 2.4.2).  Otherwise, it is in ServiceMode (Section 2.4.3).
+    TEXT[!MUST,implementation,test]:    Within a SVCB RRset, all RRs SHOULD have the same mode.  If an RRset
+    TEXT[!MUST,implementation,test]:    contains a record in AliasMode, the recipient MUST ignore any
+    TEXT[!MUST,implementation,test]:    ServiceMode records in the set.
+    TEXT[!SHOULD,implementation,test]: A smaller SvcPriority
+    TEXT[!SHOULD,implementation,test]:    indicates that the domain owner recommends the use of this record
+    TEXT[!SHOULD,implementation,test]:    over ServiceMode RRs with a larger SvcPriority value.
+    TEXT[!SHOULD,implementation,test]:    When receiving an RRset containing multiple SVCB records with the
+    TEXT[!SHOULD,implementation,test]:    same SvcPriority value, clients SHOULD apply a random shuffle within
+    TEXT[!SHOULD,implementation,test]:    a priority level to the records before using them, to ensure uniform
+    TEXT[!SHOULD,implementation,test]:    load balancing.
 
   SECTION: [AliasMode](#section-2.4.2)
+    TEXT[!SHOULD,implementation,test]:    SVCB RRsets SHOULD only have a single RR in AliasMode.  If multiple
+    TEXT[!SHOULD,implementation,test]:    AliasMode RRs are present, clients or recursive resolvers SHOULD pick
+    TEXT[!SHOULD,implementation,test]:    one at random.
     TEXT[!MUST,implementation,test]: In AliasMode, recipients MUST ignore
     TEXT[!MUST,implementation,test]:    any SvcParams that are present.
+    TEXT[!MUST,implementation,test]:    To avoid unbounded alias chains, clients and recursive resolvers MUST
+    TEXT[!MUST,implementation,test]:    impose a limit on the total number of SVCB aliases they will follow
+    TEXT[!MUST,implementation,test]:    for each resolution request.  This limit MUST NOT be zero, i.e.,
+    TEXT[!MUST,implementation,test]:    implementations MUST be able to follow at least one AliasMode record.
 
   SECTION: [ServiceMode](#section-2.4.3)
     TEXT[!MUST,implementation,test]: Unless specified otherwise by the protocol mapping, clients
@@ -3441,9 +3466,32 @@ SPECIFICATION: references/rfc/rfc9460.txt
     TEXT[!MUST,implementation,test]:    whose recognized SvcParams are not self-consistent and MAY reject the
     TEXT[!MUST,implementation,test]:    entire RRset.
 
+  SECTION: [AliasMode](#section-2.5.1)
+    TEXT[!MAY,implementation,test]:    For AliasMode SVCB RRs, a TargetName of "." indicates that the
+    TEXT[!MAY,implementation,test]:    service is not available or does not exist.  This indication is
+    TEXT[!MAY,implementation,test]:    advisory: clients encountering this indication MAY ignore it and
+    TEXT[!MAY,implementation,test]:    attempt to connect without the use of SVCB.
+
   SECTION: [ServiceMode](#section-2.5.2)
     TEXT[!MUST,implementation,test]:    For ServiceMode SVCB RRs, if TargetName has the value ".", then the
     TEXT[!MUST,implementation,test]:    owner name of this record MUST be used as the effective TargetName.
+
+  SECTION: [Handling Resolution Failures](#section-3.1)
+    TEXT[!MUST,implementation,test]:    If the client is unable to complete SVCB resolution due to its chain
+    TEXT[!MUST,implementation,test]:    length limit, the client MUST fall back to the authority endpoint, as
+    TEXT[!MUST,implementation,test]:    if the service's SVCB record did not exist.
+
+  SECTION: [General Requirements](#section-4.3)
+    TEXT[!SHOULD,implementation,test]:    According to Section 5.4.1 of [RFC2181], "Unauthenticated RRs
+    TEXT[!SHOULD,implementation,test]:    received and cached from ... the additional data section ... should
+    TEXT[!SHOULD,implementation,test]:    not be cached in such a way that they would ever be returned as
+    TEXT[!SHOULD,implementation,test]:    answers to a received query.  They may be returned as additional
+    TEXT[!SHOULD,implementation,test]:    information where appropriate."
+
+  SECTION: [Performance Optimizations](#section-5)
+    TEXT[!SHOULD,implementation,test]: Responses in the
+    TEXT[!SHOULD,implementation,test]:    Additional section of a SVCB response SHOULD be placed in cache
+    TEXT[!SHOULD,implementation,test]:    before performing any follow-up queries.
 
   SECTION: [SVCB-Compatible RR Types](#section-6)
     TEXT[implementation,test]:    An RR type is called "SVCB-compatible" if it permits an
@@ -3454,6 +3502,8 @@ SPECIFICATION: references/rfc/rfc9460.txt
     TEXT[implementation,test]:    *  Authoritative server Additional section processing
     TEXT[implementation,test]:    *  Recursive resolution process
     TEXT[implementation,test]:    *  Relevant Class (i.e., Internet ("IN") [RFC1035])
+    TEXT[!MUST,implementation,test]:    When following an AliasMode record (Section 2.4.2) of RR type $T, the
+    TEXT[!MUST,implementation,test]:    follow-up query to the TargetName MUST also be for type $T.
 
   SECTION: [Representation](#section-7.1.1)
     TEXT[!MUST,implementation,test]:    The wire-format value for "alpn" consists of at least one alpn-id
@@ -3481,6 +3531,10 @@ SPECIFICATION: references/rfc/rfc9460.txt
     TEXT[implementation,test]: The SvcParamKey "mandatory" is used to indicate
     TEXT[implementation,test]:    any mandatory keys for this RR, in addition to any automatically
     TEXT[implementation,test]:    mandatory keys that are present.
+    TEXT[implementation,test]:    A ServiceMode RR is considered "compatible" by a client if the client
+    TEXT[implementation,test]:    recognizes all the mandatory keys and their values indicate that
+    TEXT[implementation,test]:    successful connection establishment is possible.  Incompatible RRs
+    TEXT[implementation,test]:    are ignored (see step 5 of the procedure defined in Section 3).
     TEXT[!MUST,implementation,test]: For self-consistency
     TEXT[!MUST,implementation,test]:    (Section 2.4.3), listed keys MUST also appear in the SvcParams.
     TEXT[!MUST,implementation,test]:    In wire format, the keys are represented by their numeric values in
@@ -3488,6 +3542,18 @@ SPECIFICATION: references/rfc/rfc9460.txt
     TEXT[!MUST,implementation,test]:    order.
     TEXT[!MUST,implementation,test]:    This SvcParamKey is always automatically mandatory and MUST NOT
     TEXT[!MUST,implementation,test]:    appear in its own value-list.
+
+  SECTION: [Using Service Bindings with HTTP](#section-9)
+    TEXT[!MUST,implementation,test]:    To enable special handling for HTTP use cases, the HTTPS RR type is
+    TEXT[!MUST,implementation,test]:    defined as a SVCB-compatible RR type, specific to the "https" and
+    TEXT[!MUST,implementation,test]:    "http" schemes.  Clients MUST NOT perform SVCB queries or accept SVCB
+    TEXT[!MUST,implementation,test]:    responses for "https" or "http" schemes.
+
+  SECTION: [Query Names for HTTPS RRs](#section-9.1)
+    TEXT[implementation,test]:    The HTTPS RR uses Port Prefix Naming (Section 2.3), with one
+    TEXT[implementation,test]:    modification: if the scheme is "https" and the port is 443, then the
+    TEXT[implementation,test]:    client's original QNAME is equal to the service name (i.e., the
+    TEXT[implementation,test]:    origin's hostname), without any prefix labels.
 
   SECTION: [SVCB RR Type](#section-14.1)
     TEXT[implementation,test]:    Type:  SVCB
@@ -3503,6 +3569,10 @@ SPECIFICATION: references/rfc/rfc9460.txt
     TEXT[implementation,test]:    |           |                 | key")          |         |          |
 
 SPECIFICATION: references/rfc/rfc9461.txt
+  SECTION: [Identities and Names](#section-3)
+    TEXT[implementation,test]:    SVCB record names (i.e., QNAMEs) for DNS services are formed using
+    TEXT[implementation,test]:    Port Prefix Naming (Section 2.3 of [SVCB]), with a scheme of "dns".
+
   SECTION: [New SvcParamKey: "dohpath"](#section-5)
     TEXT[!MUST,implementation,test]:    "dohpath" is a single-valued SvcParamKey whose value (in both
     TEXT[!MUST,implementation,test]:    presentation format and wire format) MUST be a URI Template in

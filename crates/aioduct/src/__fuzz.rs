@@ -154,9 +154,10 @@ pub mod dns_machine {
     pub use crate::dns::machine::fuzz_harness::{
         FuzzAddressFamily, FuzzDomainRouteSpec, FuzzEndpointSelection, FuzzExchangeAnswer,
         FuzzExchangeStep, FuzzExchangeStepKind, FuzzLookupOrder, FuzzLookupReply, FuzzPreCacheSpec,
-        FuzzRcode, FuzzServerHealth, FuzzServerProtocol, FuzzServerSpec, StructuredExchangeInput,
-        StructuredLookupInput, check_raw_exchange_and_lookup, check_structured_exchange,
-        check_structured_lookup,
+        FuzzRcode, FuzzServerHealth, FuzzServerProtocol, FuzzServerSpec,
+        FuzzServiceBindingScenario, StructuredExchangeInput, StructuredLookupInput,
+        StructuredServiceBindingInput, check_raw_exchange_and_lookup, check_structured_exchange,
+        check_structured_lookup, check_structured_service_binding,
     };
 }
 

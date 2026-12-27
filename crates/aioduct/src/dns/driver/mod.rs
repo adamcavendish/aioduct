@@ -32,12 +32,15 @@ use std::sync::Arc;
 use crate::dns::DnsError;
 use crate::dns::machine::exchange::DnsRng;
 use crate::dns::resolver::DnsResolverState;
+use crate::endpoint_discovery::service_binding::ServiceBindingQuery;
 use crate::endpoint_discovery::types::{EndpointQuery, ResolveRequest};
 use crate::mode::sealed::{
-    RuntimeDiscoveryDispatch, RuntimeResolveDispatch, RuntimeSleepMode, Sealed,
+    RuntimeDiscoveryDispatch, RuntimeResolveDispatch, RuntimeServiceBindingDispatch,
+    RuntimeSleepMode, Sealed,
 };
 use crate::runtime::{
-    EndpointAnswers, LocalEndpointAnswers, LocalResolveFuture, RuntimeCompletion, SendResolveFuture,
+    EndpointAnswers, LocalEndpointAnswers, LocalResolveFuture, LocalServiceBindingFuture,
+    RuntimeCompletion, SendResolveFuture, SendServiceBindingFuture,
 };
 
 /// Entropy batch buffer size in bytes for [`GetrandomDnsRng`].
@@ -47,9 +50,12 @@ const ENTROPY_BUF_LEN: usize = 128;
 /// state-machine step.
 ///
 /// Two concurrent queries (`AAAA` + `A`) on a maximum-length 253-octet hostname
-/// consume at most `2 * (2 + 32) = 68` bytes, so keeping `>= 72` bytes buffered
-/// guarantees zero `getrandom::fill` syscalls while holding `cache` + `tracker`
-/// mutexes during normal steps.
+/// consume at most `2 * (2 + 32) = 68` bytes, and a worst-case SVCB/HTTPS
+/// step (1 lazily-seeded 8-byte task `SplitMix64` PRNG for all AliasMode picks
+/// and ServiceMode tie shuffles + 34-byte outbound query) consumes at most
+/// `42` bytes, so keeping `>= 72` bytes buffered guarantees zero
+/// `getrandom::fill` syscalls while holding `cache` + `tracker` mutexes during
+/// normal steps.
 const MIN_PREFILL_BYTES: usize = 72;
 
 /// Cryptographic [`DnsRng`] backed by OS entropy via `getrandom::fill` for DNS
@@ -256,6 +262,24 @@ impl<R: RuntimeCompletion> RuntimeDiscoveryDispatch<R> for DnsEndpointsDispatch 
     }
 }
 
+struct DnsServiceBindingDispatch {
+    state: Arc<DnsResolverState>,
+    query: ServiceBindingQuery,
+}
+
+impl<R: RuntimeCompletion> RuntimeServiceBindingDispatch<R> for DnsServiceBindingDispatch {
+    fn call_send(self) -> SendServiceBindingFuture
+    where
+        R::Sleep: Send,
+    {
+        drive_service_binding_send::<R>(self.state, self.query)
+    }
+
+    fn call_local(self) -> LocalServiceBindingFuture {
+        drive_service_binding_local::<R>(self.state, self.query)
+    }
+}
+
 /// Drive a Sans-IO ordinary hostname lookup on runtime `R`, boxing into
 /// `R::Mode::ResolveFuture` (`Send` on `TokioRuntime`/`SmolRuntime`, `!Send`
 /// on `CompioRuntime`).
@@ -282,45 +306,59 @@ pub(crate) fn drive_endpoints<R: RuntimeCompletion>(
     })
 }
 
+/// Drive a Sans-IO RFC 9460 SVCB / HTTPS service-binding lookup on runtime `R`,
+/// boxing into `R::Mode::ServiceBindingFuture` (`Send` on `TokioRuntime` /
+/// `SmolRuntime`, `!Send` on `CompioRuntime`).
+pub(crate) fn drive_service_binding<R: RuntimeCompletion>(
+    state: Arc<DnsResolverState>,
+    query: ServiceBindingQuery,
+) -> <R::Mode as Sealed>::ServiceBindingFuture {
+    <R::Mode as RuntimeSleepMode<R::Sleep>>::dispatch_service_binding::<R, _>(
+        DnsServiceBindingDispatch { state, query },
+    )
+}
+
+macro_rules! dispatch_send_transport {
+    ($R:ty, $op:ident, $($arg:expr),+ $(,)?) => {{
+        let runtime_id = TypeId::of::<$R>();
+        #[cfg(feature = "tokio")]
+        if runtime_id == TypeId::of::<crate::runtime::TokioRuntime>() {
+            return Box::pin(engine::$op::<transport::TokioTransport>($($arg),+));
+        }
+        #[cfg(feature = "smol")]
+        if runtime_id == TypeId::of::<crate::runtime::SmolRuntime>() {
+            return Box::pin(engine::$op::<transport::SmolTransport>($($arg),+));
+        }
+        let _ = runtime_id;
+        Box::pin(engine::$op::<transport::AsyncIoTransport<$R>>($($arg),+))
+    }};
+}
+
+macro_rules! dispatch_local_transport {
+    ($R:ty, $op:ident, $($arg:expr),+ $(,)?) => {{
+        let runtime_id = TypeId::of::<$R>();
+        #[cfg(feature = "compio")]
+        if runtime_id == TypeId::of::<crate::runtime::CompioRuntime>() {
+            return Box::pin(engine::$op::<transport::CompioTransport>($($arg),+));
+        }
+        let _ = runtime_id;
+        Box::pin(engine::$op::<transport::AsyncIoTransport<$R>>($($arg),+))
+    }};
+}
+
 fn drive_resolve_send<R>(state: Arc<DnsResolverState>, request: ResolveRequest) -> SendResolveFuture
 where
     R: RuntimeCompletion,
     R::Sleep: Send,
 {
-    let runtime_id = TypeId::of::<R>();
-    #[cfg(feature = "tokio")]
-    if runtime_id == TypeId::of::<crate::runtime::TokioRuntime>() {
-        return Box::pin(engine::run_resolve::<transport::TokioTransport>(
-            state, request,
-        ));
-    }
-    #[cfg(feature = "smol")]
-    if runtime_id == TypeId::of::<crate::runtime::SmolRuntime>() {
-        return Box::pin(engine::run_resolve::<transport::SmolTransport>(
-            state, request,
-        ));
-    }
-    let _ = runtime_id;
-    Box::pin(engine::run_resolve::<transport::AsyncIoTransport<R>>(
-        state, request,
-    ))
+    dispatch_send_transport!(R, run_resolve, state, request)
 }
 
 fn drive_resolve_local<R: RuntimeCompletion>(
     state: Arc<DnsResolverState>,
     request: ResolveRequest,
 ) -> LocalResolveFuture {
-    let runtime_id = TypeId::of::<R>();
-    #[cfg(feature = "compio")]
-    if runtime_id == TypeId::of::<crate::runtime::CompioRuntime>() {
-        return Box::pin(engine::run_resolve::<transport::CompioTransport>(
-            state, request,
-        ));
-    }
-    let _ = runtime_id;
-    Box::pin(engine::run_resolve::<transport::AsyncIoTransport<R>>(
-        state, request,
-    ))
+    dispatch_local_transport!(R, run_resolve, state, request)
 }
 
 fn drive_endpoints_send<R>(state: Arc<DnsResolverState>, query: EndpointQuery) -> EndpointAnswers
@@ -328,40 +366,32 @@ where
     R: RuntimeCompletion,
     R::Sleep: Send,
 {
-    let runtime_id = TypeId::of::<R>();
-    #[cfg(feature = "tokio")]
-    if runtime_id == TypeId::of::<crate::runtime::TokioRuntime>() {
-        return Box::pin(engine::drive_endpoints::<transport::TokioTransport>(
-            state, query,
-        ));
-    }
-    #[cfg(feature = "smol")]
-    if runtime_id == TypeId::of::<crate::runtime::SmolRuntime>() {
-        return Box::pin(engine::drive_endpoints::<transport::SmolTransport>(
-            state, query,
-        ));
-    }
-    let _ = runtime_id;
-    Box::pin(engine::drive_endpoints::<transport::AsyncIoTransport<R>>(
-        state, query,
-    ))
+    dispatch_send_transport!(R, drive_endpoints, state, query)
 }
 
 fn drive_endpoints_local<R: RuntimeCompletion>(
     state: Arc<DnsResolverState>,
     query: EndpointQuery,
 ) -> LocalEndpointAnswers {
-    let runtime_id = TypeId::of::<R>();
-    #[cfg(feature = "compio")]
-    if runtime_id == TypeId::of::<crate::runtime::CompioRuntime>() {
-        return Box::pin(engine::drive_endpoints::<transport::CompioTransport>(
-            state, query,
-        ));
-    }
-    let _ = runtime_id;
-    Box::pin(engine::drive_endpoints::<transport::AsyncIoTransport<R>>(
-        state, query,
-    ))
+    dispatch_local_transport!(R, drive_endpoints, state, query)
+}
+
+fn drive_service_binding_send<R>(
+    state: Arc<DnsResolverState>,
+    query: ServiceBindingQuery,
+) -> SendServiceBindingFuture
+where
+    R: RuntimeCompletion,
+    R::Sleep: Send,
+{
+    dispatch_send_transport!(R, run_service_binding, state, query)
+}
+
+fn drive_service_binding_local<R: RuntimeCompletion>(
+    state: Arc<DnsResolverState>,
+    query: ServiceBindingQuery,
+) -> LocalServiceBindingFuture {
+    dispatch_local_transport!(R, run_service_binding, state, query)
 }
 
 #[cfg(test)]

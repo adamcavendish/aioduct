@@ -4,11 +4,13 @@ use std::time::{Duration, Instant};
 use aioduct::dns::{DnsConfig, LookupSource, NameServer};
 use aioduct::{
     AddressFamily, EndpointPlanStream, EndpointQuery, EndpointSelection, ResolvePlanFuture,
+    ServiceBindingPlanFuture,
 };
 
 use super::mock_server::{
     MockDnsServer, MockRecord, MockReply, ParsedQuery, RCODE_BADVERS, RCODE_FORMERR,
-    RCODE_SERVFAIL, ReplyGate, TYPE_A, TYPE_AAAA, TYPE_CNAME, TransportKind,
+    RCODE_SERVFAIL, ReplyGate, TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_HTTPS, TYPE_SVCB, TransportKind,
+    encode_alpn_param_value, encode_svc_param_wire,
 };
 
 fn assert_spoof_oracle(addrs: &[SocketAddr], queries: &[ParsedQuery]) {
@@ -70,7 +72,7 @@ macro_rules! dns_contract_suite {
             mod dns {
                 use std::fmt::Debug;
                 use std::io;
-                use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+                use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
                 use std::sync::Arc;
                 use std::sync::atomic::{AtomicUsize, Ordering};
                 use std::time::{Duration, Instant};
@@ -84,7 +86,8 @@ macro_rules! dns_contract_suite {
                     $client as Client, AddressFamily, AioductError, ClientSideLoadBalancingConfig,
                     EndpointFamilies, EndpointOutcome, EndpointPlanStream, EndpointSelection,
                     EndpointView, FallbackResolver, NoEndpointsReason, Resolve, ResolvePlanFuture,
-                    ResolveRequest, RuntimeCompletion, StaticResolver, SystemResolver,
+                    ResolveRequest, RuntimeCompletion, ServiceBindingPlanFuture,
+                    ServiceBindingQuery, ServiceEndpoint, StaticResolver, SystemResolver,
                 };
                 use aioduct_test_server::h1::{H1Server, hello};
                 use futures_util::StreamExt;
@@ -92,8 +95,9 @@ macro_rules! dns_contract_suite {
 
                 use super::super::super::{
                     MockDnsServer, MockRecord, MockReply, RCODE_BADVERS, RCODE_FORMERR,
-                    RCODE_SERVFAIL, ReplyGate, TYPE_A, TYPE_AAAA, TYPE_CNAME, TransportKind,
-                    assert_spoof_oracle, dns_config, endpoint_query,
+                    RCODE_SERVFAIL, ReplyGate, TYPE_A, TYPE_AAAA, TYPE_CNAME, TYPE_HTTPS,
+                    TYPE_SVCB, TransportKind, assert_spoof_oracle, dns_config,
+                    encode_alpn_param_value, encode_svc_param_wire, endpoint_query,
                 };
 
                 #[test]
@@ -1887,6 +1891,232 @@ macro_rules! dns_contract_suite {
                     })
                     .unwrap();
                 }
+
+                #[test]
+                fn service_binding_https_svcb_alias_chain_additional_cache_and_combinators() {
+                    let mut h3_params = Vec::new();
+                    encode_svc_param_wire(
+                        ServiceEndpoint::KEY_ALPN,
+                        &encode_alpn_param_value(&[b"h3", b"h2"]),
+                        &mut h3_params,
+                    );
+                    encode_svc_param_wire(
+                        ServiceEndpoint::KEY_PORT,
+                        &8443u16.to_be_bytes(),
+                        &mut h3_params,
+                    );
+                    encode_svc_param_wire(
+                        ServiceEndpoint::KEY_IPV4HINT,
+                        &Ipv4Addr::new(192, 0, 2, 44).octets(),
+                        &mut h3_params,
+                    );
+
+                    let mut doh_params = Vec::new();
+                    encode_svc_param_wire(
+                        ServiceEndpoint::KEY_ALPN,
+                        &encode_alpn_param_value(&[b"h2"]),
+                        &mut doh_params,
+                    );
+                    encode_svc_param_wire(
+                        ServiceEndpoint::KEY_DOHPATH,
+                        b"/dns-query{?dns}",
+                        &mut doh_params,
+                    );
+
+                    let server = MockDnsServer::spawn(move |q| match (q.qname_lower.as_str(), q.qtype) {
+                        ("apex.example.", TYPE_HTTPS) => MockReply::noerror(vec![
+                            MockRecord::https_alias("apex.example.", 60, "svc.example."),
+                        ])
+                        .with_additionals(vec![
+                            MockRecord::https_service(
+                                "svc.example.",
+                                60,
+                                1,
+                                ".",
+                                h3_params.clone(),
+                            ),
+                            MockRecord::A {
+                                name: "svc.example.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(192, 0, 2, 45),
+                            },
+                        ]),
+                        ("svc.example.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "svc.example.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(198, 51, 100, 45),
+                        }]),
+                        ("svc.example.", TYPE_AAAA) => MockReply::nodata_with_soa("example.", 60),
+                        ("_8443._https.alt.example.", TYPE_HTTPS) => {
+                            if q.transport == TransportKind::Udp {
+                                MockReply::truncated()
+                            } else {
+                                MockReply::noerror(vec![MockRecord::https_service(
+                                    "_8443._https.alt.example.",
+                                    60,
+                                    2,
+                                    "alt-edge.example.",
+                                    h3_params.clone(),
+                                )])
+                            }
+                        }
+                        ("_dns.resolver.example.", TYPE_SVCB) => {
+                            MockReply::noerror(vec![MockRecord::svcb_service(
+                                "_dns.resolver.example.",
+                                60,
+                                1,
+                                "resolver.example.",
+                                doh_params.clone(),
+                            )])
+                        }
+                        ("alias-only.example.", TYPE_HTTPS) => MockReply::noerror(vec![
+                            MockRecord::https_alias("alias-only.example.", 60, "plain-target.example."),
+                        ]),
+                        ("plain-target.example.", TYPE_HTTPS) => {
+                            MockReply::nodata_with_soa("example.", 60)
+                        }
+                        ("servfail.example.", TYPE_HTTPS) => MockReply::error(RCODE_SERVFAIL),
+                        _ => MockReply::nxdomain_with_soa("example.", 60),
+                    });
+
+                    let resolver = DnsResolver::from_config(dns_config(server.addr()));
+
+                    $runtime::block_on(async {
+                        // 1. 1-RTT AliasMode + Additional-section ServiceMode & A glue.
+                        let apex = resolver
+                            .resolve_service_binding(ServiceBindingQuery::https("apex.example.", 443))
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(apex.endpoints.len(), 1);
+                        assert_eq!(apex.endpoints[0].target, "svc.example.");
+                        assert_eq!(apex.endpoints[0].port, Some(8443));
+                        assert_eq!(apex.endpoints[0].alpn, vec![b"h3".to_vec(), b"h2".to_vec()]);
+                        assert_eq!(apex.endpoints[0].ipv4_hints, vec![Ipv4Addr::new(192, 0, 2, 44)]);
+                        assert_eq!(apex.alias_target.as_deref(), Some("svc.example."));
+                        assert_eq!(
+                            apex.additional_addresses_for("svc.example."),
+                            &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 45))]
+                        );
+                        let after_apex = server.query_count();
+                        assert_eq!(after_apex, 1, "Additional-section chaining should take 1 RTT");
+
+                        // 2. Second lookup hits cache (0 additional wire queries).
+                        let cached = resolver
+                            .resolve_service_binding(ServiceBindingQuery::https("apex.example.", 443))
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(cached.endpoints, apex.endpoints);
+                        assert_eq!(cached.alias_target, apex.alias_target);
+                        assert_eq!(server.query_count(), after_apex);
+
+                        // 3. RFC 2181 §5.4.1 isolation: ordinary `resolve("svc.example.")`
+                        //    does NOT trust unauthenticated Additional A (192.0.2.45) and
+                        //    fetches authoritative Answer A (198.51.100.45) from server.
+                        let resolved_svc = resolver
+                            .resolve(
+                                ResolveRequest::new("svc.example.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            resolved_svc,
+                            vec!["198.51.100.45:443".parse::<SocketAddr>().unwrap()]
+                        );
+
+                        // 4. Non-443 HTTPS uses `_8443._https.` prefix and handles UDP TC=1 -> TCP fallback.
+                        let alt = resolver
+                            .resolve_service_binding(ServiceBindingQuery::https("alt.example.", 8443))
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(alt.endpoints.len(), 1);
+                        assert_eq!(alt.endpoints[0].target, "alt-edge.example.");
+
+                        // 5. Generic SVCB (`_dns.resolver.example.`, RFC 9461 §3) parses `dohpath`.
+                        let dns_svcb = resolver
+                            .resolve_service_binding(
+                                ServiceBindingQuery::svcb("dns", "resolver.example.")
+                                    .with_default_port(53)
+                                    .with_port(53),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(dns_svcb.endpoints.len(), 1);
+                        assert_eq!(dns_svcb.endpoints[0].target, "resolver.example.");
+                        assert_eq!(
+                            dns_svcb.endpoints[0].dohpath.as_deref(),
+                            Some("/dns-query{?dns}")
+                        );
+
+                        // 6. AliasMode -> NODATA preserves `alias_target` (RFC 9460 §3).
+                        let alias_only = resolver
+                            .resolve_service_binding(ServiceBindingQuery::https("alias-only.example.", 443))
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert!(alias_only.endpoints.is_empty());
+                        assert_eq!(alias_only.alias_target.as_deref(), Some("plain-target.example."));
+
+                        // 7. SystemResolver yields Unsupported; FallbackResolver & StaticResolver compose cleanly.
+                        assert!(matches!(
+                            SystemResolver
+                                .resolve_service_binding(ServiceBindingQuery::https("apex.example.", 443))
+                                .drive::<$runtime>()
+                                .await,
+                            Err(AioductError::Unsupported(_))
+                        ));
+                        let fb = FallbackResolver::new(SystemResolver, resolver.clone());
+                        let via_fb = fb
+                            .resolve_service_binding(ServiceBindingQuery::https("apex.example.", 443))
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(via_fb.endpoints, apex.endpoints);
+
+                        let mut static_res = StaticResolver::with_fallback(resolver.clone());
+                        static_res.add(
+                            "apex.example.".into(),
+                            vec!["127.0.0.1:443".parse().unwrap()],
+                        );
+                        let pinned = static_res
+                            .resolve_service_binding(ServiceBindingQuery::https("apex.example.", 443))
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert!(pinned.is_empty());
+
+                        // 8. Already-expired deadline and upstream SERVFAIL on
+                        //    DnsResolver::resolve_service_binding fail cleanly.
+                        let timed_out = resolver
+                            .resolve_service_binding(
+                                ServiceBindingQuery::https("apex.example.", 443)
+                                    .with_deadline(Some(Instant::now())),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap_err();
+                        assert!(matches!(timed_out, AioductError::Timeout));
+
+                        let servfail = resolver
+                            .resolve_service_binding(ServiceBindingQuery::https(
+                                "servfail.example.",
+                                443,
+                            ))
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap_err();
+                        assert!(matches!(servfail, AioductError::Dns(_)));
+
+                        // Ensure ServiceBindingPlanFuture type alias is cleanly named in contract suite.
+                        let _check: fn(ServiceBindingPlanFuture<$runtime>) = |_| {};
+                    })
+                    .unwrap();
+                }
             }
         }
     };
@@ -1918,6 +2148,8 @@ fn send_runtimes_preserve_send_on_resolve_and_endpoint_carriers() {
         assert_future::<ResolvePlanFuture<aioduct::runtime::TokioRuntime>>();
         assert_send::<EndpointPlanStream<aioduct::runtime::TokioRuntime>>();
         assert_unpin::<EndpointPlanStream<aioduct::runtime::TokioRuntime>>();
+        assert_send::<ServiceBindingPlanFuture<aioduct::runtime::TokioRuntime>>();
+        assert_future::<ServiceBindingPlanFuture<aioduct::runtime::TokioRuntime>>();
     }
     #[cfg(feature = "smol")]
     {
@@ -1925,11 +2157,15 @@ fn send_runtimes_preserve_send_on_resolve_and_endpoint_carriers() {
         assert_future::<ResolvePlanFuture<aioduct::runtime::SmolRuntime>>();
         assert_send::<EndpointPlanStream<aioduct::runtime::SmolRuntime>>();
         assert_unpin::<EndpointPlanStream<aioduct::runtime::SmolRuntime>>();
+        assert_send::<ServiceBindingPlanFuture<aioduct::runtime::SmolRuntime>>();
+        assert_future::<ServiceBindingPlanFuture<aioduct::runtime::SmolRuntime>>();
     }
     #[cfg(feature = "compio")]
     {
         assert_future::<ResolvePlanFuture<aioduct::runtime::CompioRuntime>>();
         assert_unpin::<EndpointPlanStream<aioduct::runtime::CompioRuntime>>();
+        assert_future::<ServiceBindingPlanFuture<aioduct::runtime::CompioRuntime>>();
+        assert_unpin::<ServiceBindingPlanFuture<aioduct::runtime::CompioRuntime>>();
     }
 }
 
@@ -2099,21 +2335,23 @@ mod blocking_dns {
 
 mod custom_runtime_async_io {
     use std::future::Future;
-    use std::net::{Ipv4Addr, SocketAddr};
+    use std::marker::PhantomData;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::pin::Pin;
+    use std::rc::Rc;
     use std::task::{Context, Poll};
     use std::time::{Duration, Instant};
 
     use aioduct::dns::DnsResolver;
     use aioduct::{
         AddressFamily, AioductError, EndpointOutcome, LocalMode, Resolve, ResolveRequest,
-        RuntimeCompletion, SendMode,
+        RuntimeCompletion, SendMode, ServiceBindingQuery, ServiceEndpoint,
     };
     use futures_util::StreamExt;
 
     use super::{
-        MockDnsServer, MockRecord, MockReply, TYPE_A, TYPE_AAAA, TransportKind, dns_config,
-        endpoint_query,
+        MockDnsServer, MockRecord, MockReply, TYPE_A, TYPE_AAAA, TYPE_HTTPS, TransportKind,
+        dns_config, encode_alpn_param_value, encode_svc_param_wire, endpoint_query,
     };
 
     struct BoxSleep(Pin<Box<dyn Future<Output = ()> + Send>>);
@@ -2157,11 +2395,24 @@ mod custom_runtime_async_io {
         }
     }
 
+    struct LocalBoxSleep {
+        inner: Pin<Box<dyn Future<Output = ()>>>,
+        _not_send: PhantomData<Rc<()>>,
+    }
+
+    impl Future for LocalBoxSleep {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.inner.as_mut().poll(cx)
+        }
+    }
+
     struct CustomLocalRuntime;
 
     impl RuntimeCompletion for CustomLocalRuntime {
         type Mode = LocalMode;
-        type Sleep = BoxSleep;
+        type Sleep = LocalBoxSleep;
 
         fn now() -> Instant {
             Instant::now()
@@ -2172,15 +2423,21 @@ mod custom_runtime_async_io {
         }
 
         fn sleep(duration: Duration) -> Self::Sleep {
-            BoxSleep(Box::pin(async move {
-                let _ = smol::Timer::after(duration).await;
-            }))
+            LocalBoxSleep {
+                inner: Box::pin(async move {
+                    let _ = smol::Timer::after(duration).await;
+                }),
+                _not_send: PhantomData,
+            }
         }
 
         fn sleep_until(deadline: Instant) -> Self::Sleep {
-            BoxSleep(Box::pin(async move {
-                let _ = smol::Timer::at(deadline).await;
-            }))
+            LocalBoxSleep {
+                inner: Box::pin(async move {
+                    let _ = smol::Timer::at(deadline).await;
+                }),
+                _not_send: PhantomData,
+            }
         }
 
         fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
@@ -2190,44 +2447,68 @@ mod custom_runtime_async_io {
 
     #[test]
     fn custom_send_and_local_runtimes_drive_async_io_udp_tcp_and_endpoints() {
+        let mut custom_h3 = Vec::new();
+        encode_svc_param_wire(
+            ServiceEndpoint::KEY_ALPN,
+            &encode_alpn_param_value(&[b"h3", b"h2"]),
+            &mut custom_h3,
+        );
         let server =
-            MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype, q.transport) {
-                ("udp.custom.test.", TYPE_A, TransportKind::Udp) => {
-                    MockReply::noerror(vec![MockRecord::A {
-                        name: "udp.custom.test.".to_owned(),
-                        ttl: 30,
-                        ip: Ipv4Addr::new(192, 0, 2, 150),
-                    }])
-                }
-                ("udp.custom.test.", TYPE_AAAA, _) => {
-                    MockReply::nodata_with_soa("custom.test.", 30)
-                }
-                ("ranked.custom.test.", TYPE_A, TransportKind::Udp) => MockReply::noerror(vec![
-                    MockRecord::A {
-                        name: "ranked.custom.test.".to_owned(),
-                        ttl: 30,
-                        ip: Ipv4Addr::new(192, 0, 2, 10),
-                    },
-                    MockRecord::A {
-                        name: "ranked.custom.test.".to_owned(),
-                        ttl: 30,
-                        ip: Ipv4Addr::new(198, 51, 100, 20),
-                    },
-                ]),
-                ("ranked.custom.test.", TYPE_AAAA, _) => {
-                    MockReply::nodata_with_soa("custom.test.", 30)
-                }
-                ("tcp.custom.test.", TYPE_A, TransportKind::Udp) => MockReply::truncated(),
-                ("tcp.custom.test.", TYPE_A, TransportKind::Tcp) => {
-                    MockReply::noerror(vec![MockRecord::A {
-                        name: "tcp.custom.test.".to_owned(),
-                        ttl: 30,
-                        ip: Ipv4Addr::new(192, 0, 2, 151),
-                    }])
-                    .with_tcp_split_chunks()
-                }
-                _ => MockReply::nxdomain_with_soa("custom.test.", 30),
-            });
+            MockDnsServer::spawn(
+                move |q| match (q.qname_lower.as_str(), q.qtype, q.transport) {
+                    ("udp.custom.test.", TYPE_HTTPS, TransportKind::Udp) => {
+                        MockReply::noerror(vec![MockRecord::https_service(
+                            "udp.custom.test.",
+                            30,
+                            1,
+                            ".",
+                            custom_h3.clone(),
+                        )])
+                        .with_additionals(vec![MockRecord::A {
+                            name: "udp.custom.test.".to_owned(),
+                            ttl: 30,
+                            ip: Ipv4Addr::new(192, 0, 2, 150),
+                        }])
+                    }
+                    ("udp.custom.test.", TYPE_A, TransportKind::Udp) => {
+                        MockReply::noerror(vec![MockRecord::A {
+                            name: "udp.custom.test.".to_owned(),
+                            ttl: 30,
+                            ip: Ipv4Addr::new(192, 0, 2, 150),
+                        }])
+                    }
+                    ("udp.custom.test.", TYPE_AAAA, _) => {
+                        MockReply::nodata_with_soa("custom.test.", 30)
+                    }
+                    ("ranked.custom.test.", TYPE_A, TransportKind::Udp) => {
+                        MockReply::noerror(vec![
+                            MockRecord::A {
+                                name: "ranked.custom.test.".to_owned(),
+                                ttl: 30,
+                                ip: Ipv4Addr::new(192, 0, 2, 10),
+                            },
+                            MockRecord::A {
+                                name: "ranked.custom.test.".to_owned(),
+                                ttl: 30,
+                                ip: Ipv4Addr::new(198, 51, 100, 20),
+                            },
+                        ])
+                    }
+                    ("ranked.custom.test.", TYPE_AAAA, _) => {
+                        MockReply::nodata_with_soa("custom.test.", 30)
+                    }
+                    ("tcp.custom.test.", TYPE_A, TransportKind::Udp) => MockReply::truncated(),
+                    ("tcp.custom.test.", TYPE_A, TransportKind::Tcp) => {
+                        MockReply::noerror(vec![MockRecord::A {
+                            name: "tcp.custom.test.".to_owned(),
+                            ttl: 30,
+                            ip: Ipv4Addr::new(192, 0, 2, 151),
+                        }])
+                        .with_tcp_split_chunks()
+                    }
+                    _ => MockReply::nxdomain_with_soa("custom.test.", 30),
+                },
+            );
 
         let faulty_tcp = MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype) {
             ("zero.custom.test.", TYPE_A) => {
@@ -2405,6 +2686,19 @@ mod custom_runtime_async_io {
                     "198.51.100.20:443".parse::<SocketAddr>().unwrap(),
                 ]
             );
+
+            let sb_send = resolver
+                .resolve_service_binding(ServiceBindingQuery::https("udp.custom.test.", 443))
+                .drive::<CustomSendRuntime>()
+                .await
+                .unwrap();
+            assert_eq!(sb_send.endpoints.len(), 1);
+            assert_eq!(sb_send.endpoints[0].target, "udp.custom.test.");
+            assert_eq!(sb_send.endpoints[0].alpn, vec![b"h3".to_vec(), b"h2".to_vec()]);
+            assert_eq!(
+                sb_send.additional_addresses_for("udp.custom.test."),
+                &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 150))]
+            );
         })
         .unwrap();
 
@@ -2421,6 +2715,18 @@ mod custom_runtime_async_io {
             assert_eq!(
                 addrs,
                 vec!["192.0.2.151:443".parse::<SocketAddr>().unwrap()]
+            );
+
+            let sb_local = resolver
+                .resolve_service_binding(ServiceBindingQuery::https("udp.custom.test.", 443))
+                .drive::<CustomLocalRuntime>()
+                .await
+                .unwrap();
+            assert_eq!(sb_local.endpoints.len(), 1);
+            assert_eq!(sb_local.endpoints[0].target, "udp.custom.test.");
+            assert_eq!(
+                sb_local.additional_addresses_for("udp.custom.test."),
+                &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 150))]
             );
 
             let zero = DnsResolver::from_config(tcp_failover_cfg.clone())

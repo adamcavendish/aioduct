@@ -1,8 +1,9 @@
 //! Unified generic Sans-IO DNS driver loop parameterized over [`DnsTransport`].
 //!
-//! Drives both ordinary lookups (`ResolveRequest`) and streaming endpoint
-//! discovery (`EndpointQuery`) through one inline, structured-concurrency loop
-//! with zero internal `dyn Future` erasure. UDP exchanges and custom-runtime
+//! Drives ordinary lookups (`ResolveRequest`), streaming endpoint discovery
+//! (`EndpointQuery`), and RFC 9460 / RFC 9461 SVCB / HTTPS service-binding
+//! resolution (`ServiceBindingQuery`) through one inline, structured-concurrency
+//! loop with zero internal `dyn Future` erasure. UDP exchanges and custom-runtime
 //! fallback exchanges run with zero detached background tasks, while pooled
 //! TCP, DoT, and DoH HTTP/2 connections on built-in runtimes delegate to
 //! runtime-scoped drivers inside [`super::pool`]. `rustc` automatically
@@ -42,6 +43,7 @@ use crate::dns::machine::lookup::{
     ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupResult, RouteProbeId,
 };
 use crate::dns::resolver::DnsResolverState;
+use crate::endpoint_discovery::service_binding::{ServiceBindingAnswer, ServiceBindingQuery};
 use crate::endpoint_discovery::types::{EndpointAnswer, EndpointQuery, ResolveRequest};
 
 /// Maximum number of consecutive immediate UDP continuation / retry cycles
@@ -62,12 +64,23 @@ pub(super) async fn run_resolve<T: DnsTransport>(
 ) -> Result<Vec<SocketAddr>, AioductError> {
     match drive_lookup_machine::<T>(state, DriverMode::Resolve(request), None).await {
         LookupResult::Addresses(result) => result,
-        LookupResult::Endpoints(Ok(())) => Err(io::Error::new(
-            io::ErrorKind::AddrNotAvailable,
-            "DNS lookup completed without address result",
-        )
-        .into()),
-        LookupResult::Endpoints(Err(err)) => Err(err),
+        _ => Err(AioductError::Internal {
+            message: "DNS lookup completed without address result",
+        }),
+    }
+}
+
+/// Drive one RFC 9460 SVCB / HTTPS service-binding lookup to completion on
+/// transport `T`.
+pub(super) async fn run_service_binding<T: DnsTransport>(
+    state: Arc<DnsResolverState>,
+    query: ServiceBindingQuery,
+) -> Result<ServiceBindingAnswer, AioductError> {
+    match drive_lookup_machine::<T>(state, DriverMode::ServiceBinding(query), None).await {
+        LookupResult::ServiceBinding(result) => result,
+        _ => Err(AioductError::Internal {
+            message: "DNS lookup completed without service-binding result",
+        }),
     }
 }
 
@@ -97,6 +110,14 @@ pub(super) fn drive_endpoints<T: DnsTransport>(
 enum DriverMode {
     Resolve(ResolveRequest),
     Endpoints(EndpointQuery),
+    ServiceBinding(ServiceBindingQuery),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DriverKind {
+    Resolve,
+    Endpoints,
+    ServiceBinding,
 }
 
 impl DriverMode {
@@ -104,11 +125,16 @@ impl DriverMode {
         match self {
             Self::Resolve(req) => req.deadline,
             Self::Endpoints(query) => query.deadline,
+            Self::ServiceBinding(query) => query.deadline,
         }
     }
 
-    const fn is_endpoints(&self) -> bool {
-        matches!(self, Self::Endpoints(_))
+    const fn kind(&self) -> DriverKind {
+        match self {
+            Self::Resolve(_) => DriverKind::Resolve,
+            Self::Endpoints(_) => DriverKind::Endpoints,
+            Self::ServiceBinding(_) => DriverKind::ServiceBinding,
+        }
     }
 }
 
@@ -753,17 +779,19 @@ async fn run_doh_exchange<T: DnsTransport>(
 // ── Unified driver loop ──────────────────────────────────────────────────────
 
 async fn finish_error(
-    is_endpoints: bool,
+    kind: DriverKind,
     err: AioductError,
     answer_sink: &mut Option<InlineSink<Result<EndpointAnswer, AioductError>>>,
 ) -> LookupResult {
-    if is_endpoints {
-        if let Some(sink) = answer_sink.as_mut() {
-            sink.emit(Err(err)).await;
+    match kind {
+        DriverKind::Endpoints => {
+            if let Some(sink) = answer_sink.as_mut() {
+                sink.emit(Err(err)).await;
+            }
+            LookupResult::Endpoints(Ok(()))
         }
-        LookupResult::Endpoints(Ok(()))
-    } else {
-        LookupResult::Addresses(Err(err))
+        DriverKind::Resolve => LookupResult::Addresses(Err(err)),
+        DriverKind::ServiceBinding => LookupResult::ServiceBinding(Err(err)),
     }
 }
 
@@ -782,11 +810,11 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
     mut rng: GetrandomDnsRng,
 ) -> LookupResult {
     let overall_deadline = mode.deadline();
-    let is_endpoints = mode.is_endpoints();
+    let kind = mode.kind();
 
     let now = T::now();
     if overall_deadline.is_some_and(|end| now >= end) {
-        return finish_error(is_endpoints, AioductError::Timeout, &mut answer_sink).await;
+        return finish_error(kind, AioductError::Timeout, &mut answer_sink).await;
     }
 
     let current = match overall_deadline {
@@ -796,8 +824,7 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
             {
                 Some(current) => current,
                 None => {
-                    return finish_error(is_endpoints, AioductError::Timeout, &mut answer_sink)
-                        .await;
+                    return finish_error(kind, AioductError::Timeout, &mut answer_sink).await;
                 }
             }
         }
@@ -810,6 +837,9 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
         }
         DriverMode::Endpoints(query) => {
             LookupMachine::new_endpoints(query, current, state.machine_config.clone())
+        }
+        DriverMode::ServiceBinding(query) => {
+            LookupMachine::new_service_binding(query, current, state.machine_config.clone())
         }
     };
 
@@ -890,15 +920,17 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
         if machine.is_complete() {
             in_flight.clear();
             in_flight_probes.clear();
-            return if is_endpoints {
-                LookupResult::Endpoints(Ok(()))
-            } else {
-                LookupResult::Addresses(Err(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "DNS lookup finished without producing an outcome",
-                )
-                .into()))
-            };
+            if kind == DriverKind::Endpoints {
+                return LookupResult::Endpoints(Ok(()));
+            }
+            return finish_error(
+                kind,
+                AioductError::Internal {
+                    message: "DNS lookup finished without producing an outcome",
+                },
+                &mut answer_sink,
+            )
+            .await;
         }
 
         if in_flight.is_empty() && in_flight_probes.is_empty() {
@@ -907,7 +939,7 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
                 "DNS lookup stalled with no active exchanges",
             )
             .into();
-            return finish_error(is_endpoints, err, &mut answer_sink).await;
+            return finish_error(kind, err, &mut answer_sink).await;
         }
 
         let wake = poll_fn(|cx| {

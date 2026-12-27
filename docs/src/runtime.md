@@ -69,8 +69,9 @@ override `default_resolver()` to supply their own adapter or return `None`.
 
 ### Unified `Resolve` trait and execution plans
 
-Hostname resolution and endpoint discovery share a single object-safe
-`Resolve` trait (`Send + Sync + 'static`):
+Hostname resolution, endpoint discovery, and RFC 9460 SVCB / HTTPS
+service-binding lookups share a single object-safe `Resolve` trait
+(`Send + Sync + 'static`):
 
 ```rust,ignore
 pub trait Resolve: Send + Sync + 'static {
@@ -79,36 +80,75 @@ pub trait Resolve: Send + Sync + 'static {
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
         EndpointPlan::unsupported()
     }
+
+    fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
+        ServiceBindingPlan::unsupported()
+    }
 }
 ```
 
 - **`ResolveRequest`** carries `host`, `port`, `address_family`, and an
   optional absolute `deadline`. Construct one with `ResolveRequest::new(host, port)`
   and refine it with `.with_address_family(...)` or `.with_deadline(...)`.
-- **`ResolvePlan`** and **`EndpointPlan`** are `Send` execution plans rather
-  than runtime-bound futures or streams. Custom resolvers return
-  `ResolvePlan::ready`, `ResolvePlan::from_future`, `EndpointPlan::from_stream`,
-  or `EndpointPlan::from_answers`. Built-in combinators (`StaticResolver`,
-  `FallbackResolver`) preserve plan structure so built-in and custom sans-IO
-  DNS resolvers (such as `DnsResolver`) can run on any `RuntimeCompletion`
-  runtime (`TokioRuntime`, `SmolRuntime`, `CompioRuntime`, or a custom runtime)
-  without splitting `Resolve` into separate `Send` and `Local` traits.
+- **`ServiceBindingQuery`** carries `host`, optional `port`, `scheme`
+  (`ServiceBindingScheme::Https` or `ServiceBindingScheme::Svcb`), and an
+  optional absolute `deadline`. Construct one with
+  `ServiceBindingQuery::https(host, port)` or
+  `ServiceBindingQuery::svcb(scheme, host)` (with `.with_port(...)`,
+  `.with_default_port(...)`, and `.with_deadline(...)`).
+- **`ResolvePlan`**, **`EndpointPlan`**, and **`ServiceBindingPlan`** are
+  `Send` execution plans rather than runtime-bound futures or streams. Custom
+  resolvers return `ResolvePlan::ready`, `ResolvePlan::from_future`,
+  `EndpointPlan::from_stream`, `EndpointPlan::from_answers`,
+  `ServiceBindingPlan::ready`, or `ServiceBindingPlan::from_future`. Built-in
+  combinators (`StaticResolver`, `FallbackResolver`) preserve plan structure so
+  built-in and custom sans-IO DNS resolvers (such as `DnsResolver`) can run on
+  any `RuntimeCompletion` runtime (`TokioRuntime`, `SmolRuntime`,
+  `CompioRuntime`, or a custom runtime) without splitting `Resolve` into
+  separate `Send` and `Local` traits.
 - Drive plans on a chosen runtime with `ResolvePlan::drive::<R>()` (returning
-  `ResolvePlanFuture<R>`) or `EndpointPlan::drive::<R>()` (returning
-  `EndpointPlanStream<R>`). Both types carry `R::Mode` internally, implementing
-  `Send` whenever `R::Mode = SendMode` and `R::Sleep: Send` (`TokioRuntime`,
-  `SmolRuntime`) while staying `!Send` for `LocalMode` runtimes
-  (`CompioRuntime`).
+  `ResolvePlanFuture<R>`), `EndpointPlan::drive::<R>()` (returning
+  `EndpointPlanStream<R>`), or `ServiceBindingPlan::drive::<R>()` (returning
+  `ServiceBindingPlanFuture<R>`). All three types carry `R::Mode` internally,
+  implementing `Send` whenever `R::Mode = SendMode` and `R::Sleep: Send`
+  (`TokioRuntime`, `SmolRuntime`) while staying `!Send` for `LocalMode`
+  runtimes (`CompioRuntime`).
 - Any async closure `Fn(ResolveRequest) -> Fut + Send + Sync + 'static` where
   `Fut: Future<Output = Result<Vec<SocketAddr>, AioductError>> + Send + 'static`
-  implements `Resolve` automatically (without manual `Box::pin`).
+  implements `Resolve` automatically (without manual `Box::pin`), inheriting
+  the default `Unsupported` behavior for `resolve_endpoints` and
+  `resolve_service_binding`.
 
 ### Built-in Sans-IO DNS resolver
 
 Enable the `dns` feature for a runtime-agnostic DNS resolver (`DnsResolver`)
-that implements both `Resolve::resolve` and `Resolve::resolve_endpoints` across
-`TokioRuntime`, `SmolRuntime`, `CompioRuntime`, and `blocking` clients without
-pulling in Tokio:
+that implements `Resolve::resolve`, `Resolve::resolve_endpoints`, and
+`Resolve::resolve_service_binding` across `TokioRuntime`, `SmolRuntime`,
+`CompioRuntime`, and custom `RuntimeCompletion` runtimes (including synchronous
+callers via `RuntimeCompletion::block_on` and `blocking` clients for ordinary
+hostname resolution) without pulling in Tokio:
+
+- **RFC 9460 SVCB / HTTPS service-binding resolution**: `DnsResolver::resolve_service_binding`
+  supports `HTTPS` (`TYPE65`, RFC 9460 §9.1 Port Prefix Naming: bare hostname
+  for port `443`, `_<port>._https.<host>` otherwise) and generic `SVCB`
+  (`TYPE64`, RFC 9460 §2.3 / RFC 9461 §3 `_<scheme>.<host>` and
+  `_<port>._<scheme>.<host>`), rejecting generic `SVCB` queries for `"http"` /
+  `"https"` per RFC 9460 §9. It follows mixed `CNAME` and `AliasMode` chains
+  (bounded at 8 cumulative hops with loop detection and authority-endpoint
+  fallback per RFC 9460 §3.1), preserves `alias_target` for SVCB-optional
+  clients (RFC 9460 §3), sorts `ServiceMode` endpoints by ascending
+  `SvcPriority` with random tie shuffling (RFC 9460 §2.4.1), resolves
+  `TargetName = "."` to the record owner (RFC 9460 §2.5.2), atomically stages
+  and caches reachable Additional-section `SVCB`/`HTTPS`/`CNAME`/`A`/`AAAA`
+  records in 1 RTT while enforcing RFC 2181 §5.4.1 rank and initiating-origin
+  isolation so unauthenticated Additional data never poisons unrelated domains
+  or ordinary `resolve` / `resolve_endpoints` answers and never overwrites or
+  evicts retained Answer-rank cache entries, and short-circuits IP literals,
+  `.localhost.`, `/etc/hosts` overrides, and `.onion.` with zero wire traffic.
+  `SystemResolver` inherits the default `Unsupported` response;
+  `StaticResolver` returns an empty answer for overridden hosts and delegates
+  unmatched hosts; `FallbackResolver` falls back on errors (preserving a
+  non-`Unsupported` primary error when the fallback returns `Unsupported`).
 
 - Configure a client with `.dns(config)` (using `DnsConfig`, `NameServer`,
   `DomainRoute`, `LookupSource`, and `AddressSelectionPolicy` from
