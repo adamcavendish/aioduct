@@ -1,16 +1,17 @@
 //! Deterministic zero-TLS fuzz harness for the Sans-IO HTTP/2 protocol engine
 //! (`h2_proto::{hpack/*, frame, settings, headers, flow_control, client}`).
 //!
-//! Uses virtual `Instant` clocks and in-memory frame buffers with zero OS
+//! Uses virtual [`MonoTime`] clocks and in-memory frame buffers with zero OS
 //! sockets, zero wall-clock sleeps, and zero `rustls`/`ring` dependencies.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use http::header::{CONNECTION, CONTENT_LENGTH, COOKIE, HeaderMap, HeaderName, HeaderValue, TE};
 use http::{Method, Request, StatusCode, Uri, Version};
 
+use crate::core::time::MonoTime;
 use crate::h2_h3_field_policy::{FieldDirection, is_forbidden_trailer_field};
 use crate::http2::{Http2Config, Protocol};
 
@@ -1532,7 +1533,7 @@ pub fn check_flow_control_invariants(initial_window: u32, ops: &[FuzzFlowControl
     // and the shared connection window never stalls with `unreleased >= remaining`.
     let mut exact_stream = ExactRecvTracker::new_stream(DEFAULT_INITIAL_WINDOW_SIZE, init.max(1));
     let mut exact_conn = ExactRecvTracker::new_connection(DEFAULT_INITIAL_WINDOW_SIZE, init.max(1));
-    let mut now = Instant::now();
+    let mut now = MonoTime::ZERO;
     let mut bdp = BdpEstimator::new(true, init, now);
     let mut last_bdp_ping: Option<[u8; 8]> = None;
     let mut last_bdp_window = init.max(BDP_MIN_WINDOW);
@@ -1607,7 +1608,9 @@ pub fn check_flow_control_invariants(initial_window: u32, ops: &[FuzzFlowControl
                 exact_stream.grow_from_local_settings(*delta);
             }
             FuzzFlowControlOp::AdvanceMs(ms) => {
-                now += Duration::from_millis(u64::from((*ms).min(60_000)));
+                now = now
+                    .checked_add(Duration::from_millis(u64::from((*ms).min(60_000))))
+                    .unwrap_or(MonoTime::MAX);
             }
             FuzzFlowControlOp::BdpRecordData(bytes) => {
                 if let Some(payload) = bdp.record_data(*bytes, now) {
@@ -1679,7 +1682,7 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
         keep_alive_while_idle: config.keep_alive_while_idle,
     };
 
-    let mut now = Instant::now();
+    let mut now = MonoTime::ZERO;
     let mut conn = ClientConnection::new(local.clone(), now);
     if config.start_near_stream_id_limit {
         conn.set_next_stream_id_for_test(MAX_STREAM_ID - 4);
@@ -1813,7 +1816,9 @@ pub fn run_h2_client_sequence(config: FuzzClientConfig, ops: &[FuzzClientOp]) {
                 }
             }
             FuzzClientOp::Tick { advance_ms } => {
-                now += Duration::from_millis(u64::from((*advance_ms).min(35_000)));
+                now = now
+                    .checked_add(Duration::from_millis(u64::from((*advance_ms).min(35_000))))
+                    .unwrap_or(MonoTime::MAX);
                 let _ = conn.next_deadline();
                 conn.handle_timeout(now);
             }
@@ -2229,7 +2234,7 @@ fn verify_connection_invariants(
     let _ = conn.next_stream_id();
 }
 
-fn feed_chunked(conn: &mut ClientConnection, bytes: &[u8], chunk_size: u8, now: Instant) {
+fn feed_chunked(conn: &mut ClientConnection, bytes: &[u8], chunk_size: u8, now: MonoTime) {
     if chunk_size == 0 || bytes.len() <= usize::from(chunk_size) {
         conn.feed_bytes(bytes, now);
         return;
@@ -2245,7 +2250,7 @@ fn feed_repeated(
     bytes: &[u8],
     chunk_size: u8,
     repeat: usize,
-    now: Instant,
+    now: MonoTime,
 ) {
     for _ in 0..repeat {
         feed_chunked(conn, bytes, chunk_size, now);

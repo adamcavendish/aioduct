@@ -4,11 +4,12 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::mem;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 
+use crate::core::time::MonoTime;
 use crate::error::AioductError;
 use crate::http2::{Http2Config, Protocol};
 
@@ -121,15 +122,15 @@ const RESET_STREAM_TTL: Duration = Duration::from_secs(30);
 
 /// State of the server's initial RFC 9113 §3.4 `SETTINGS` connection preface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PrefaceState {
+pub(crate) enum PrefaceState<T = MonoTime> {
     /// Waiting for the server's initial non-ACK `SETTINGS` frame.
     Pending,
     /// Server delivered a complete, valid initial `SETTINGS` frame at `observed_at`.
-    Valid { observed_at: Instant },
+    Valid { observed_at: T },
     /// Server violated the initial `SETTINGS` preface rule at `observed_at`.
     Invalid {
         reason: Reason,
-        observed_at: Instant,
+        observed_at: T,
         message: &'static str,
     },
 }
@@ -194,7 +195,7 @@ pub(crate) enum StreamFault {
 #[derive(Clone, Debug)]
 pub(crate) enum ClientEvent {
     /// Initial server `SETTINGS` preface was accepted at `observed_at`.
-    PrefaceConfirmed { observed_at: Instant },
+    PrefaceConfirmed { observed_at: MonoTime },
     /// Extended CONNECT capability changed (`Disabled`, `Enabled`, or `Invalid`).
     ConnectProtocolChanged(PeerConnectProtocolState),
     /// Remote peer sent a `GOAWAY` frame; no new streams may be opened.
@@ -329,11 +330,11 @@ struct RateBudget {
     tokens: u32,
     capacity: u32,
     refill_interval: Duration,
-    last_refill: Instant,
+    last_refill: MonoTime,
 }
 
 impl RateBudget {
-    fn new(capacity: u32, refill_interval: Duration, now: Instant) -> Self {
+    fn new(capacity: u32, refill_interval: Duration, now: MonoTime) -> Self {
         Self {
             tokens: capacity,
             capacity,
@@ -342,7 +343,7 @@ impl RateBudget {
         }
     }
 
-    fn consume(&mut self, now: Instant) -> bool {
+    fn consume(&mut self, now: MonoTime) -> bool {
         let elapsed = now.saturating_duration_since(self.last_refill);
         let interval_nanos = self.refill_interval.as_nanos();
         if let Some(gained_u128) = elapsed.as_nanos().checked_div(interval_nanos)
@@ -374,13 +375,13 @@ struct KeepAliveState {
     interval: Option<Duration>,
     timeout: Duration,
     while_idle: bool,
-    last_activity: Instant,
-    in_flight: Option<([u8; 8], Instant)>,
+    last_activity: MonoTime,
+    in_flight: Option<([u8; 8], MonoTime)>,
     next_seq: u64,
 }
 
 impl KeepAliveState {
-    fn new(local: &LocalSettings, now: Instant) -> Self {
+    fn new(local: &LocalSettings, now: MonoTime) -> Self {
         Self {
             interval: local.keep_alive_interval,
             timeout: local.keep_alive_timeout,
@@ -391,11 +392,11 @@ impl KeepAliveState {
         }
     }
 
-    fn record_read(&mut self, now: Instant) {
+    fn record_read(&mut self, now: MonoTime) {
         self.last_activity = now;
     }
 
-    fn on_ping_ack(&mut self, payload: [u8; 8], now: Instant) -> bool {
+    fn on_ping_ack(&mut self, payload: [u8; 8], now: MonoTime) -> bool {
         if let Some((expected, _)) = self.in_flight
             && expected == payload
         {
@@ -406,7 +407,7 @@ impl KeepAliveState {
         false
     }
 
-    fn next_deadline(&self, has_active_streams: bool) -> Option<Instant> {
+    fn next_deadline(&self, has_active_streams: bool) -> Option<MonoTime> {
         if let Some((_, sent_at)) = self.in_flight {
             return sent_at.checked_add(self.timeout);
         }
@@ -419,7 +420,7 @@ impl KeepAliveState {
 
     fn poll_timeout(
         &mut self,
-        now: Instant,
+        now: MonoTime,
         has_active_streams: bool,
     ) -> Result<Option<[u8; 8]>, ()> {
         if let Some((_, sent_at)) = self.in_flight {
@@ -448,7 +449,7 @@ impl KeepAliveState {
 #[derive(Clone, Copy, Debug)]
 struct ResetStreamRecord {
     stream_id: u32,
-    reset_at: Instant,
+    reset_at: MonoTime,
     remote_state: RemoteStreamState,
     remaining_data_budget: u64,
     remaining_data_frames: u32,
@@ -497,7 +498,7 @@ impl RecentlyResetStreams {
         self.entries.len()
     }
 
-    fn prune(&mut self, now: Instant) {
+    fn prune(&mut self, now: MonoTime) {
         while let Some(rec) = self.entries.front() {
             if now.saturating_duration_since(rec.reset_at) >= RESET_STREAM_TTL {
                 self.entries.pop_front();
@@ -514,7 +515,7 @@ impl RecentlyResetStreams {
         remote_state: RemoteStreamState,
         max_frame_size: u32,
         max_entries: usize,
-        now: Instant,
+        now: MonoTime,
     ) {
         if max_entries == 0 {
             return;
@@ -551,7 +552,7 @@ impl RecentlyResetStreams {
         });
     }
 
-    fn evict(&mut self, stream_id: u32, now: Instant) -> bool {
+    fn evict(&mut self, stream_id: u32, now: MonoTime) -> bool {
         self.prune(now);
         if let Some(pos) = self.entries.iter().position(|r| r.stream_id == stream_id) {
             self.entries.remove(pos);
@@ -563,7 +564,7 @@ impl RecentlyResetStreams {
     fn find_entry_mut(
         &mut self,
         stream_id: u32,
-        now: Instant,
+        now: MonoTime,
     ) -> Option<(usize, &mut ResetStreamRecord)> {
         self.prune(now);
         self.entries
@@ -577,7 +578,7 @@ impl RecentlyResetStreams {
         stream_id: u32,
         flow_controlled_len: u32,
         end_stream: bool,
-        now: Instant,
+        now: MonoTime,
     ) -> ResetStreamDisposition {
         let Some((pos, rec)) = self.find_entry_mut(stream_id, now) else {
             return ResetStreamDisposition::NotFound;
@@ -608,7 +609,7 @@ impl RecentlyResetStreams {
         &mut self,
         stream_id: u32,
         end_stream: bool,
-        now: Instant,
+        now: MonoTime,
     ) -> ResetStreamDisposition {
         let Some((pos, rec)) = self.find_entry_mut(stream_id, now) else {
             return ResetStreamDisposition::NotFound;
@@ -627,7 +628,7 @@ impl RecentlyResetStreams {
         ResetStreamDisposition::Tolerated
     }
 
-    fn consume_window_update(&mut self, stream_id: u32, now: Instant) -> ResetStreamDisposition {
+    fn consume_window_update(&mut self, stream_id: u32, now: MonoTime) -> ResetStreamDisposition {
         let Some((pos, rec)) = self.find_entry_mut(stream_id, now) else {
             return ResetStreamDisposition::NotFound;
         };
@@ -701,7 +702,7 @@ impl ClientConnection {
     /// Create a new client HTTP/2 connection and immediately enqueue the
     /// 24-byte client preface, initial `SETTINGS`, and any connection
     /// `WINDOW_UPDATE` needed above 65,535 octets.
-    pub(crate) fn new(local: LocalSettings, now: Instant) -> Self {
+    pub(crate) fn new(local: LocalSettings, now: MonoTime) -> Self {
         let mut out_buf = BytesMut::with_capacity(256);
         out_buf.extend_from_slice(CLIENT_PREFACE);
         let wire_settings = local.initial_wire_entries();
@@ -977,7 +978,7 @@ impl ClientConnection {
     /// Reset a stream locally after an upload body error without emitting a
     /// duplicate `Cancelled` event (the driver delivers the isolated body error
     /// directly).
-    pub(crate) fn reset_stream_for_upload_error(&mut self, stream_id: u32, now: Instant) {
+    pub(crate) fn reset_stream_for_upload_error(&mut self, stream_id: u32, now: MonoTime) {
         if self.terminal.is_some() {
             return;
         }
@@ -1051,7 +1052,7 @@ impl ClientConnection {
     }
 
     /// Earliest timer deadline needed by keep-alive PING logic.
-    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+    pub(crate) fn next_deadline(&self) -> Option<MonoTime> {
         if self.terminal.is_some() {
             return None;
         }
@@ -1059,7 +1060,7 @@ impl ClientConnection {
     }
 
     /// Drive keep-alive timers at `now`.
-    pub(crate) fn handle_timeout(&mut self, now: Instant) {
+    pub(crate) fn handle_timeout(&mut self, now: MonoTime) {
         if self.terminal.is_some() {
             return;
         }
@@ -1303,7 +1304,7 @@ impl ClientConnection {
 
     /// Locally cancel/reset a stream (sending `RST_STREAM(reason)` and tracking
     /// the stream ID in the late-frame tolerance window).
-    pub(crate) fn reset_stream(&mut self, stream_id: u32, reason: Reason, now: Instant) {
+    pub(crate) fn reset_stream(&mut self, stream_id: u32, reason: Reason, now: MonoTime) {
         if self.terminal.is_some() {
             return;
         }
@@ -1341,7 +1342,7 @@ impl ClientConnection {
         &mut self,
         total_bytes: u32,
         consumed_bytes: u32,
-        now: Instant,
+        now: MonoTime,
     ) {
         if total_bytes == 0 || self.terminal.is_some() {
             return;
@@ -1361,7 +1362,7 @@ impl ClientConnection {
     /// thresholds are met) and advance BDP estimation from real consumption
     /// rather than wire arrival.
     #[cfg(any(test, feature = "__fuzz", feature = "__bench"))]
-    pub(crate) fn release_recv_capacity(&mut self, stream_id: u32, bytes: u32, now: Instant) {
+    pub(crate) fn release_recv_capacity(&mut self, stream_id: u32, bytes: u32, now: MonoTime) {
         if bytes == 0 || self.terminal.is_some() {
             return;
         }
@@ -1388,7 +1389,7 @@ impl ClientConnection {
     }
 
     /// Feed raw bytes read from the transport at `now` into the protocol engine.
-    pub(crate) fn feed_bytes(&mut self, mut bytes: &[u8], now: Instant) {
+    pub(crate) fn feed_bytes(&mut self, mut bytes: &[u8], now: MonoTime) {
         if self.terminal.is_some() || bytes.is_empty() {
             return;
         }
@@ -1515,7 +1516,7 @@ impl ClientConnection {
     }
 
     /// Notify the protocol engine that the peer closed its write side (EOF) at `now`.
-    pub(crate) fn feed_eof(&mut self, now: Instant) {
+    pub(crate) fn feed_eof(&mut self, now: MonoTime) {
         if self.terminal.is_some() {
             return;
         }
@@ -1558,7 +1559,7 @@ impl ClientConnection {
         }
     }
 
-    fn validate_incoming_header(&mut self, header: FrameHeader, now: Instant) -> bool {
+    fn validate_incoming_header(&mut self, header: FrameHeader, now: MonoTime) -> bool {
         // Early validation of the server's mandatory initial SETTINGS preface
         // (RFC 9113 §3.4 & §6.5) before checking generic frame limits so
         // non-HTTP/2 bytes (such as `HTTP/1.1 ...`, whose first 3 bytes look
@@ -1613,7 +1614,7 @@ impl ClientConnection {
     }
 
     /// Handle a frame-level rejection; returns `true` if parsing may continue.
-    fn handle_frame_rejection(&mut self, rejection: FrameRejection, now: Instant) -> bool {
+    fn handle_frame_rejection(&mut self, rejection: FrameRejection, now: MonoTime) -> bool {
         match rejection {
             FrameRejection::Connection { reason, message } => {
                 if self.preface == PrefaceState::Pending {
@@ -1658,7 +1659,7 @@ impl ClientConnection {
         &mut self,
         header: FrameHeader,
         payload: &[u8],
-        now: Instant,
+        now: MonoTime,
     ) -> Option<FrameRejection> {
         match frame::decode_borrowed_frame(header, payload) {
             Ok(frame) => {
@@ -1739,7 +1740,7 @@ impl ClientConnection {
         stream_id: u32,
         run_frames: usize,
         coalesced: &mut BytesMut,
-        now: Instant,
+        now: MonoTime,
     ) -> CoalescedDataRun {
         let mut cursor = bytes;
         let mut ended = false;
@@ -1799,7 +1800,7 @@ impl ClientConnection {
     /// allocation while running every per-frame RFC check identically.
     ///
     /// Returns the number of bytes consumed from `bytes`.
-    fn process_borrowed_slice(&mut self, bytes: &[u8], now: Instant) -> usize {
+    fn process_borrowed_slice(&mut self, bytes: &[u8], now: MonoTime) -> usize {
         let mut cursor = bytes;
         while self.terminal.is_none() && cursor.len() >= FRAME_HEADER_LEN {
             let header = parse_frame_header(cursor);
@@ -1885,7 +1886,7 @@ impl ClientConnection {
         bytes.len() - cursor.len()
     }
 
-    fn handle_borrowed_frame(&mut self, frame: BorrowedFrame<'_>, now: Instant) {
+    fn handle_borrowed_frame(&mut self, frame: BorrowedFrame<'_>, now: MonoTime) {
         match frame {
             BorrowedFrame::Priority { .. } | BorrowedFrame::Unknown { .. } => {
                 let _ = self
@@ -1930,7 +1931,7 @@ impl ClientConnection {
         &mut self,
         ack: bool,
         raw_entries: &[[u8; SETTING_ENTRY_LEN]],
-        now: Instant,
+        now: MonoTime,
     ) {
         if ack {
             if self.unacked_local_settings > 0 {
@@ -2095,7 +2096,7 @@ impl ClientConnection {
         end_stream: bool,
         flow_controlled_len: u32,
         payload_len: usize,
-        now: Instant,
+        now: MonoTime,
     ) -> DataAccountingOutcome {
         // RFC 9113 §6.9.1: connection flow control applies to EVERY DATA frame,
         // even for closed or locally-reset streams.
@@ -2334,7 +2335,7 @@ impl ClientConnection {
         end_stream: bool,
         end_headers: bool,
         fragment: &[u8],
-        now: Instant,
+        now: MonoTime,
     ) {
         //= references/rfc/rfc9113.txt#section-5.1
         //# Receiving any frame other than HEADERS or PRIORITY on a stream in
@@ -2379,7 +2380,7 @@ impl ClientConnection {
         stream_id: u32,
         end_headers: bool,
         fragment: &[u8],
-        now: Instant,
+        now: MonoTime,
     ) {
         let Some(mut pending) = self.pending_headers.take() else {
             self.fail_connection(ConnectionFault::LocalProtocol {
@@ -2423,7 +2424,7 @@ impl ClientConnection {
         stream_id: u32,
         end_stream: bool,
         block: &[u8],
-        now: Instant,
+        now: MonoTime,
     ) {
         let max_list = self.local.max_header_list_size as usize;
 
@@ -2760,7 +2761,7 @@ impl ClientConnection {
         }
     }
 
-    fn handle_rst_stream(&mut self, stream_id: u32, error_code: u32, now: Instant) {
+    fn handle_rst_stream(&mut self, stream_id: u32, error_code: u32, now: MonoTime) {
         //= references/rfc/rfc9113.txt#section-6.4
         //# RST_STREAM frames MUST NOT be sent for a stream in the "idle" state.
         //# If a RST_STREAM frame identifying an idle stream is received, the
@@ -2807,7 +2808,7 @@ impl ClientConnection {
         }
     }
 
-    fn handle_ping(&mut self, ack: bool, payload: [u8; 8], now: Instant) {
+    fn handle_ping(&mut self, ack: bool, payload: [u8; 8], now: MonoTime) {
         if ack {
             //= references/rfc/rfc9113.txt#section-6.7
             //# An endpoint MUST NOT respond to PING frames containing
@@ -2994,7 +2995,7 @@ impl ClientConnection {
         }
     }
 
-    fn handle_window_update(&mut self, stream_id: u32, increment: u32, now: Instant) {
+    fn handle_window_update(&mut self, stream_id: u32, increment: u32, now: MonoTime) {
         if stream_id == 0 {
             let was_blocked = self.conn_send_window.available() == 0;
             if self.conn_send_window.increase(increment).is_err() {
@@ -3289,7 +3290,7 @@ impl ClientConnection {
         reason: Reason,
         fault: StreamFault,
         remote_state: RemoteStreamState,
-        now: Instant,
+        now: MonoTime,
     ) {
         if !self.streams.contains_key(&stream_id) || !self.charge_control_response() {
             return;
@@ -3312,7 +3313,7 @@ impl ClientConnection {
         &mut self,
         stream_id: u32,
         remote_state: RemoteStreamState,
-        now: Instant,
+        now: MonoTime,
     ) {
         self.fail_stream_with_charged_rst(
             stream_id,
@@ -3329,7 +3330,7 @@ impl ClientConnection {
         reason: Reason,
         message: impl Into<Cow<'static, str>>,
         remote_state: RemoteStreamState,
-        now: Instant,
+        now: MonoTime,
     ) {
         self.fail_stream_with_charged_rst(
             stream_id,
@@ -3450,7 +3451,7 @@ impl ClientConnection {
         stream_id == 0 || stream_id.is_multiple_of(2) || stream_id >= self.next_stream_id
     }
 
-    fn record_recently_reset(&mut self, stream_id: u32, stream: &StreamEntry, now: Instant) {
+    fn record_recently_reset(&mut self, stream_id: u32, stream: &StreamEntry, now: MonoTime) {
         let remote_state = if stream.recv_state == StreamRecvState::Closed {
             RemoteStreamState::Closed
         } else {

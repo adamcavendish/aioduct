@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use http::Request;
@@ -8,6 +8,7 @@ use http::uri::{Authority, Scheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::body::{BoxBodySend, StreamingBody};
+use crate::core::time::MonoTime;
 use crate::h2_h3_field_policy::{FieldDirection, is_forbidden_trailer_field};
 use crate::h2_proto::client::{ClientConnection, ClientEvent};
 use crate::h2_proto::frame::{
@@ -222,7 +223,7 @@ pub fn count_forbidden_trailers(names: &[&HeaderName], direction: BenchFieldDire
 
 pub struct BenchH2Proto {
     conn: ClientConnection,
-    now: Instant,
+    now: MonoTime,
     wire_in: BytesMut,
     resp_block: Vec<u8>,
     ok_block: Vec<u8>,
@@ -230,7 +231,7 @@ pub struct BenchH2Proto {
 
 impl BenchH2Proto {
     pub fn new() -> Self {
-        let now = Instant::now();
+        let now = MonoTime::ZERO;
         let cfg = Http2Config::new()
             .initial_stream_window_size(2 * 1024 * 1024)
             .initial_connection_window_size(4 * 1024 * 1024);

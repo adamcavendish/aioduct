@@ -26,8 +26,7 @@ impl H2PeerSettingsRequirement {
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub(crate) mod fuzz_harness {
-    use std::time::Instant;
-
+    use crate::core::time::MonoTime;
     use crate::h2_proto::client::{ClientConnection, ClientEvent, PrefaceState};
     use crate::h2_proto::settings::{LocalSettings, PeerConnectProtocolState};
     use crate::http2::Http2Config;
@@ -71,20 +70,20 @@ pub(crate) mod fuzz_harness {
 
     pub struct FuzzSettingsDetector {
         conn: ClientConnection,
-        now: Instant,
     }
 
     impl FuzzSettingsDetector {
         pub fn new(receive_max_frame_size: usize) -> Self {
-            let now = Instant::now();
             Self {
-                conn: ClientConnection::new(settings_for_max_frame(receive_max_frame_size), now),
-                now,
+                conn: ClientConnection::new(
+                    settings_for_max_frame(receive_max_frame_size),
+                    MonoTime::ZERO,
+                ),
             }
         }
 
         pub fn observe(&mut self, bytes: &[u8]) -> Option<bool> {
-            self.conn.feed_bytes(bytes, self.now);
+            self.conn.feed_bytes(bytes, MonoTime::ZERO);
             while self.conn.poll_event().is_some() {}
             match self.conn.preface_state() {
                 PrefaceState::Pending => None,
@@ -96,23 +95,18 @@ pub(crate) mod fuzz_harness {
 
     pub struct FuzzPeerFrameObserver {
         conn: Option<ClientConnection>,
-        now: Instant,
     }
 
     impl FuzzPeerFrameObserver {
         pub fn new() -> Self {
-            Self {
-                conn: None,
-                now: Instant::now(),
-            }
+            Self { conn: None }
         }
 
         pub fn observe(&mut self, bytes: &[u8], max_frame_size: usize) -> Vec<FuzzPeerFrameEvent> {
-            let now = self.now;
             let conn = self.conn.get_or_insert_with(|| {
-                ClientConnection::new(settings_for_max_frame(max_frame_size), now)
+                ClientConnection::new(settings_for_max_frame(max_frame_size), MonoTime::ZERO)
             });
-            conn.feed_bytes(bytes, now);
+            conn.feed_bytes(bytes, MonoTime::ZERO);
             let mut events = Vec::new();
             while let Some(ev) = conn.poll_event() {
                 match ev {
