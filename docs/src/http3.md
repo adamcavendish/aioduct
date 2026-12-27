@@ -225,12 +225,14 @@ let client = TokioClient::builder()
 
 ### Alt-Svc Auto-Upgrade Mode
 
-Start with HTTP/1.1 or HTTP/2 over TCP, and automatically upgrade to HTTP/3 when the server advertises it via the `Alt-Svc` header:
+Start with HTTP/1.1 or HTTP/2 over TCP, and automatically upgrade to HTTP/3 when the server advertises it via the `Alt-Svc` header — or connect over HTTP/3 on the **first request** when the configured resolver (such as `DnsResolver`) returns a compatible RFC 9460 `HTTPS` DNS record advertising `alpn=h3` (controlled by `.https_service_binding(true)`, enabled by default):
 
 ```rust,no_run
 use aioduct::TokioClient;
 
-// First request uses TCP; upgrades to QUIC when Alt-Svc is seen
+// Uses the runtime's default resolver: starts over TCP and upgrades when Alt-Svc
+// is seen. Configure `.dns(...)` or `.resolver(...)` on the builder to also
+// discover HTTP/3 on the first request via HTTPS DNS records.
 let client = TokioClient::with_alt_svc_h3()?;
 ```
 
@@ -245,6 +247,14 @@ let client = TokioClient::builder()
     .alt_svc_h3(true)?
     .build()?;
 ```
+
+When both `Alt-Svc` and `HTTPS` DNS service bindings are active, aioduct queries
+`HTTPS` records for the cached `Alt-Svc` alt-authority per RFC 9460 §9.3, uses
+any `h3`-compatible `TargetName` and `port` (while still evicting the cached
+`Alt-Svc` entry on HTTP 421), and falls back to non-Alt-Svc origin behavior if
+the alt-authority's `HTTPS` records do not advertise `h3`. With `.http3(true)`,
+compatible `h3` `HTTPS` records redirect the QUIC target and port without ever
+downgrading to TCP.
 
 > **Important:** `.tls()` must be called before `.http3(true)` or `.alt_svc_h3(true)` when you provide a custom TLS connector because HTTP/3 reuses that rustls configuration to build the QUIC endpoint.
 

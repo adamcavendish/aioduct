@@ -31,7 +31,12 @@ use crate::{AddressFamily, AioductError};
 /// empty [`ServiceBindingAnswer`](super::ServiceBindingAnswer) is a valid DNS
 /// answer for domains without SVCB/HTTPS records, so `FallbackResolver` only
 /// falls back on `Err(...)` and preserves a non-[`AioductError::Unsupported`]
-/// error from the primary if the fallback returns `Unsupported`.
+/// error from the primary if the fallback returns `Unsupported`. When the
+/// `rustls` feature is enabled and the primary fails on a cryptographically
+/// protected DNS route (DoT, DoH, or DNSSEC `trust_ad`), that protected error
+/// is also preserved over a fallback's empty `Ok(...)` answer or unprotected
+/// failure for both [`Resolve::resolve`] and
+/// [`Resolve::resolve_service_binding`] (RFC 9460 §3.1).
 ///
 /// For endpoint discovery the primary has first choice. With a finite
 /// deadline the fallback can start after half the remaining time. An initial
@@ -97,6 +102,54 @@ impl Resolve for FallbackResolver {
 
     fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
         ServiceBindingPlan::fallback(self.primary.clone(), self.fallback.clone(), query)
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __supports_service_binding(&self, token: super::ResolveInternalToken) -> bool {
+        self.primary.__supports_service_binding(token)
+            || self.fallback.__supports_service_binding(token)
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __is_resolve_pre_query_protected(
+        &self,
+        request: &ResolveRequest,
+        token: super::ResolveInternalToken,
+    ) -> Option<bool> {
+        self.primary
+            .__is_resolve_pre_query_protected(request, token)
+            .or_else(|| {
+                self.fallback
+                    .__is_resolve_pre_query_protected(request, token)
+            })
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __is_service_binding_pre_query_protected(
+        &self,
+        query: &ServiceBindingQuery,
+        token: super::ResolveInternalToken,
+    ) -> Option<bool> {
+        self.primary
+            .__is_service_binding_pre_query_protected(query, token)
+            .or_else(|| {
+                self.fallback
+                    .__is_service_binding_pre_query_protected(query, token)
+            })
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __origin_resolves_directly(
+        &self,
+        origin_host: &str,
+        dns_target: &str,
+        token: super::ResolveInternalToken,
+    ) -> bool {
+        self.primary
+            .__origin_resolves_directly(origin_host, dns_target, token)
+            && self
+                .fallback
+                .__origin_resolves_directly(origin_host, dns_target, token)
     }
 }
 

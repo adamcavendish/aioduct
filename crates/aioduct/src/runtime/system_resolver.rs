@@ -76,6 +76,11 @@ impl Resolve for SystemResolver {
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
         discover(query)
     }
+
+    #[cfg(feature = "rustls")]
+    fn __supports_service_binding(&self, _token: super::ResolveInternalToken) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

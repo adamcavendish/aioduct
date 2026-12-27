@@ -80,13 +80,13 @@ pub(super) async fn acquire<R: RuntimePoll>(
                     None => resolved.insert(lookup.as_mut().await),
                 };
                 match answer {
-                    Ok(addrs) => AliasResolution::Resolved(AliasAdmission {
+                    Ok(addrs) => AliasResolution::Resolved(Box::new(AliasAdmission {
                         target: route.target.clone(),
                         addrs: addrs.clone(),
                         alternate: route.alternate,
                         excluded: route.excluded.cloned(),
                         tls: route.tls.clone(),
-                    }),
+                    })),
                     #[cfg(feature = "http3")]
                     Err(_) if h3_route_changed() => {
                         // Failure of a withdrawn service's DNS must not take

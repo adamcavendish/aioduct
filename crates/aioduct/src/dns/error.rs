@@ -914,6 +914,43 @@ impl DnsError {
             message: err.to_string(),
         }
     }
+
+    /// Return `true` when this DNS error must fail closed under RFC 9460 §3.1
+    /// service-binding rules rather than falling back to non-SVCB or IP-hint
+    /// connection behavior.
+    pub(crate) fn is_fatal_service_binding_error(&self, cryptographically_protected: bool) -> bool {
+        let leaf = self.leaf_failure();
+        if matches!(
+            leaf,
+            Self::Entropy { .. }
+                | Self::InvalidServerTarget { .. }
+                | Self::ForbiddenDotPort { .. }
+                | Self::UnsupportedTransport
+                | Self::Tls { .. }
+                | Self::Http { .. }
+        ) {
+            return true;
+        }
+        if cryptographically_protected {
+            let servfail = crate::dns::wire::Rcode::ServFail.raw_u16();
+            if matches!(leaf, Self::ServerRcode { rcode } if *rcode == servfail)
+                || matches!(
+                    leaf,
+                    Self::TimedOut
+                        | Self::Connect { .. }
+                        | Self::Io { .. }
+                        | Self::UnexpectedEof
+                        | Self::TruncatedTcpResponse
+                        | Self::Framing(_)
+                        | Self::MalformedResponse(_)
+                        | Self::ResponseMismatch(_)
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Canonical IANA mnemonic for standard DNS RCODEs (RFC 1035 / 2136 / 2845 / 6891 / 7873).

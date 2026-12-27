@@ -67,6 +67,8 @@ pub(crate) enum Capability {
     Blocking,
     Http3,
     Dns,
+    DnsTls,
+    DnsHttp3,
     Dot,
     Doh,
     Json,
@@ -79,12 +81,14 @@ pub(crate) enum Capability {
 }
 
 impl Capability {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 16] = [
         Self::Core,
         Self::Tls,
         Self::Blocking,
         Self::Http3,
         Self::Dns,
+        Self::DnsTls,
+        Self::DnsHttp3,
         Self::Dot,
         Self::Doh,
         Self::Json,
@@ -103,6 +107,8 @@ impl Capability {
             Self::Blocking => "blocking",
             Self::Http3 => "http3",
             Self::Dns => "dns",
+            Self::DnsTls => "dns_tls",
+            Self::DnsHttp3 => "dns_http3",
             Self::Dot => "dot",
             Self::Doh => "doh",
             Self::Json => "json",
@@ -122,6 +128,8 @@ impl Capability {
             "blocking" => Some(Self::Blocking),
             "http3" => Some(Self::Http3),
             "dns" => Some(Self::Dns),
+            "dns_tls" => Some(Self::DnsTls),
+            "dns_http3" => Some(Self::DnsHttp3),
             "dot" => Some(Self::Dot),
             "doh" => Some(Self::Doh),
             "json" => Some(Self::Json),
@@ -142,6 +150,8 @@ impl Capability {
             Self::Blocking => &["blocking"],
             Self::Http3 => &["http3", "rustls"],
             Self::Dns => &["dns"],
+            Self::DnsTls => &["dns", "rustls"],
+            Self::DnsHttp3 => &["dns", "http3", "rustls"],
             Self::Dot => &["dot"],
             Self::Doh => &["doh"],
             Self::Json => &["json"],
@@ -156,7 +166,10 @@ impl Capability {
 
     // The native HTTP/3 driver requires RuntimePoll. Compio is LocalMode.
     fn supports(self, runtime: Runtime) -> bool {
-        !matches!((self, runtime), (Self::Http3, Runtime::Compio))
+        !matches!(
+            (self, runtime),
+            (Self::Http3 | Self::DnsHttp3, Runtime::Compio)
+        )
     }
 
     fn is_enabled(self, features: &BTreeSet<String>) -> bool {
@@ -772,6 +785,23 @@ fn verify_matrix(
                     "{dns_suite_key}: no runnable `contract::{runtime}::dns::*` tests discovered while `dns` is enabled"
                 ));
             }
+            if Capability::DnsTls.is_enabled(&config.features)
+                && has_dns_suite
+                && index.count_for(&dns_suite_key, *runtime, Capability::DnsTls) == 0
+            {
+                violations.push(format!(
+                    "{dns_suite_key}: no runnable `contract::{runtime}::dns_tls::*` tests discovered while `dns+rustls` is enabled"
+                ));
+            }
+            if Capability::DnsHttp3.is_enabled(&config.features)
+                && Capability::DnsHttp3.supports(*runtime)
+                && has_dns_suite
+                && index.count_for(&dns_suite_key, *runtime, Capability::DnsHttp3) == 0
+            {
+                violations.push(format!(
+                    "{dns_suite_key}: no runnable `contract::{runtime}::dns_http3::*` tests discovered while `dns+http3+rustls` is enabled"
+                ));
+            }
             if Capability::Dot.is_enabled(&config.features)
                 && has_dns_suite
                 && index.count_for(&dns_suite_key, *runtime, Capability::Dot) == 0
@@ -1104,6 +1134,100 @@ mod tests {
     }
 
     #[test]
+    fn dns_http3_requires_each_enabled_poll_runtime_and_rejects_compio() {
+        let mut config = all_runtimes_config();
+        config.features.insert("dns".to_owned());
+        config.features.insert("http3".to_owned());
+        let mut list = valid_full_list();
+        list.rust_suites
+            .get_mut("aioduct::transport")
+            .unwrap()
+            .testcases
+            .insert(
+                "contract::tokio::http3::rejection".to_owned(),
+                testcase(false),
+            );
+        list.rust_suites
+            .get_mut("aioduct::transport")
+            .unwrap()
+            .testcases
+            .insert(
+                "contract::smol::http3::rejection".to_owned(),
+                testcase(false),
+            );
+        list.rust_suites.insert(
+            "aioduct::dns".to_owned(),
+            suite(&[
+                ("multi_runtime::contract::tokio::dns::resolve", false),
+                ("multi_runtime::contract::smol::dns::resolve", false),
+                ("multi_runtime::contract::compio::dns::resolve", false),
+                (
+                    "https_service_binding::contract::tokio::dns_tls::basic",
+                    false,
+                ),
+                (
+                    "https_service_binding::contract::smol::dns_tls::basic",
+                    false,
+                ),
+                (
+                    "https_service_binding::contract::compio::dns_tls::basic",
+                    false,
+                ),
+            ]),
+        );
+
+        let empty = verify_matrix(&list, &config).unwrap_err();
+        assert!(
+            empty
+                .iter()
+                .any(|msg| msg.contains("contract::tokio::dns_http3::*")),
+            "{empty:?}"
+        );
+        assert!(
+            empty
+                .iter()
+                .any(|msg| msg.contains("contract::smol::dns_http3::*")),
+            "{empty:?}"
+        );
+        assert!(!empty.iter().any(|msg| msg.contains("compio")));
+
+        let dns_suite = list.rust_suites.get_mut("aioduct::dns").unwrap();
+        dns_suite.testcases.insert(
+            "https_service_binding_h3::contract::tokio::dns_http3::first_hop".to_owned(),
+            testcase(false),
+        );
+        let missing = verify_matrix(&list, &config).unwrap_err();
+        assert!(
+            missing
+                .iter()
+                .any(|msg| msg.contains("runtime `smol` is missing scenarios")),
+            "{missing:?}"
+        );
+
+        list.rust_suites
+            .get_mut("aioduct::dns")
+            .unwrap()
+            .testcases
+            .insert(
+                "https_service_binding_h3::contract::smol::dns_http3::first_hop".to_owned(),
+                testcase(false),
+            );
+        verify_matrix(&list, &config).unwrap();
+
+        list.rust_suites
+            .get_mut("aioduct::dns")
+            .unwrap()
+            .testcases
+            .insert(
+                "https_service_binding_h3::contract::compio::dns_http3::first_hop".to_owned(),
+                testcase(false),
+            );
+        let unsupported = verify_matrix(&list, &config).unwrap_err();
+        assert_eq!(unsupported.len(), 1, "{unsupported:?}");
+        assert!(unsupported[0].contains("contract::compio::dns_http3::first_hop"));
+    }
+
+    #[test]
     fn enforces_every_enabled_non_core_capability_bucket() {
         for capability in Capability::ALL {
             if matches!(
@@ -1111,6 +1235,8 @@ mod tests {
                 Capability::Core
                     | Capability::Tls
                     | Capability::Dns
+                    | Capability::DnsTls
+                    | Capability::DnsHttp3
                     | Capability::Dot
                     | Capability::Doh
             ) {
@@ -1429,6 +1555,11 @@ mod tests {
         );
         let violations = verify_matrix(&dns_only_suite, &config).unwrap_err();
         for runtime in ["tokio", "smol", "compio"] {
+            assert!(
+                violations.iter().any(|msg| msg.contains("aioduct::dns:")
+                    && msg.contains(&format!("contract::{runtime}::dns_tls::*"))),
+                "missing dns_tls violation for `{runtime}` in {violations:?}"
+            );
             assert!(
                 violations.iter().any(|msg| msg.contains("aioduct::dns:")
                     && msg.contains(&format!("contract::{runtime}::dot::*"))),

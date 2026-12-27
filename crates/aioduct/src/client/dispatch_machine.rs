@@ -1012,6 +1012,7 @@ pub(crate) mod fuzz_harness {
             #[cfg(unix)]
             unix_socket: None,
             https_only: false,
+            https_service_binding: true,
             referer: false,
             no_connection_reuse: no_reuse,
             tcp_fast_open: false,

@@ -21,6 +21,8 @@ mod replay;
 mod request_flow;
 mod request_replay;
 mod resolve;
+#[cfg(any(feature = "rustls", test, feature = "__fuzz"))]
+mod service_binding;
 mod tcp_dial;
 
 pub use builder::HttpEngineBuilder;
@@ -43,6 +45,8 @@ pub(crate) mod flow_fuzz_harness;
 pub(crate) use h2_peer_settings::fuzz_harness as h2_peer_settings_fuzz_harness;
 #[cfg(feature = "__fuzz")]
 pub(crate) use proxy_connect::proxy_connect_fuzz_harness;
+#[cfg(feature = "__fuzz")]
+pub(crate) use service_binding::fuzz_harness as service_binding_fuzz_harness;
 
 /// Internal marker stamped before `finish_response_with_receipt`'s optional H1
 /// keep-alive `pending.await` on retry-eligible responses carrying
@@ -204,6 +208,7 @@ pub(crate) struct HttpEngineCore<B> {
     #[cfg(unix)]
     pub(crate) unix_socket: Option<PathBuf>,
     pub(crate) https_only: bool,
+    pub(crate) https_service_binding: bool,
     pub(crate) referer: bool,
     pub(crate) no_connection_reuse: bool,
     pub(crate) tcp_fast_open: bool,
@@ -265,6 +270,7 @@ impl<B: 'static> Clone for HttpEngineCore<B> {
             #[cfg(unix)]
             unix_socket: self.unix_socket.clone(),
             https_only: self.https_only,
+            https_service_binding: self.https_service_binding,
             referer: self.referer,
             no_connection_reuse: self.no_connection_reuse,
             tcp_fast_open: self.tcp_fast_open,

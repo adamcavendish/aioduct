@@ -33,18 +33,18 @@ after `send()` returns falls outside the request timeout.
 ### Pool Key
 
 Connections are keyed by `(scheme, authority, protocol hint, proxy route,
-forced transport address, effective HTTP/3 endpoint)` -- for example,
-`(https, api.example.com:443, Auto, direct, none, none)`. Two requests share a
-pooled connection when all six fields match. On the same route, automatic
-HTTPS and explicit HTTP/2 requests also share a negotiated H2 sender and its
-connection limit. Before checking other origins for coalescing, the pool
-looks for a compatible HTTP/2 connection on the requested origin, even if
-the request that opened it used a different protocol hint. A same-origin
-hit needs no DNS lookup for coalescing. The same ordering applies when an
-opportunistic HTTP/3 attempt falls back to TCP. An HTTP/1.1 sender cannot
-serve an explicit H2 request. An explicit HTTP/1.x request, including
-`upgrade()`, can use an idle HTTP/1.1 sender on the automatic route. Its
-own dial requires HTTP/1.1 and returns the sender to that same route.
+forced transport address, effective HTTP/3 endpoint, effective TCP service-binding target)`
+-- for example, `(https, api.example.com:443, Auto, direct, none, none, none)`.
+Two requests share a pooled connection when all seven fields match. On the same
+route, automatic HTTPS and explicit HTTP/2 requests also share a negotiated H2
+sender and its connection limit. Before checking other origins for coalescing,
+the pool looks for a compatible HTTP/2 connection on the requested origin, even
+if the request that opened it used a different protocol hint. A same-origin hit
+needs no DNS lookup for coalescing. The same ordering applies when an
+opportunistic HTTP/3 attempt falls back to TCP. An HTTP/1.1 sender cannot serve
+an explicit H2 request. An explicit HTTP/1.x request, including `upgrade()`, can
+use an idle HTTP/1.1 sender on the automatic route. Its own dial requires
+HTTP/1.1 and returns the sender to that same route.
 
 An adaptive h2c request waits for a complete, valid server SETTINGS preface
 even when it reuses a connection opened with `h2c_prior_knowledge()`. The
@@ -66,9 +66,15 @@ traffic separate from proxied traffic and separates different proxy
 configurations for the same origin. The forced-address component prevents a
 per-request transport override from satisfying an ordinary checkout or a
 request forced to a different address. The HTTP/3 endpoint component keeps
-connections to distinct Alt-Svc hosts or ports separate while preserving the
-origin authority used for SNI and request semantics. Equivalent spellings
-of one IPv6 address share the same HTTP/3 connection and physical limit.
+connections to distinct Alt-Svc or RFC 9460 `HTTPS` service-binding hosts or
+ports separate while preserving the origin authority used for SNI and request
+semantics. Likewise, the TCP service-binding target component keeps direct
+TLS-over-TCP connections opened to a distinct RFC 9460 `HTTPS` `TargetName` or
+alternate `port` separate from origin-target TCP connections (both for idle
+pooling and per-key physical capacity accounting) while keeping the origin
+authority for TLS SNI, certificate verification, and HTTP `Host` / `:authority`
+headers. Equivalent spellings of one IPv6 address share the same HTTP/3
+connection and physical limit.
 For example, a request to `[0:0:0:0:0:0:0:1]` can use the connection
 opened for `[::1]` at the same port. Its HTTP authority retains the spelling
 from the request.
@@ -272,7 +278,7 @@ connection costs another handshake and competes for network capacity.
 
 `pool_max_idle_connections_per_key(n)` controls how many idle handles are retained per pool key after requests complete. It does not limit the number of in-flight requests by itself.
 
-`pool_max_connections_per_key(n)` covers every live native TCP candidate for the same origin, proxy route, forced address and endpoint across protocol hints. A candidate stays charged while dialing, during setup, while idle or in use, and through disposal. A failed or losing candidate releases its slot after the connector confirms disposal and protocol tasks finish. With one slot, a second address waits for the first candidate's cleanup. Direct QUIC candidates also count individually under their effective HTTP/3 endpoint. A value of `0` disables the physical cap.
+`pool_max_connections_per_key(n)` covers every live native TCP candidate for the same origin, proxy route, forced address, and effective service-binding target across protocol hints. A candidate stays charged while dialing, during setup, while idle or in use, and through disposal. A failed or losing candidate releases its slot after the connector confirms disposal and protocol tasks finish. With one slot, a second address waits for the first candidate's cleanup. Direct QUIC candidates also count individually under their effective HTTP/3 endpoint. A value of `0` disables the physical cap.
 
 `pool_max_in_flight_requests_per_connection(n)` limits local exchanges on native TCP H2 and direct H3 connections, including their first request. By default, the established protocol selects the limit, 256 for H2 and 1,024 for H3. An explicit positive `usize` applies to both, including after protocol fallback. If the final value is zero, `build()` returns `AioductError::ZeroLimit { field }`. Omit the setting to use the protocol defaults. An adaptive h2c probe that establishes H2 uses the H2 limit. The limit applies even with zero pool wait or unlimited physical connections. The same local exchange budget applies to HTTP/2 over a Unix socket.
 

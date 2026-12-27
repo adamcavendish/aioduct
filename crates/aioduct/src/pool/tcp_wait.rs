@@ -438,7 +438,7 @@ impl<B: 'static> ConnectionPool<B> {
                 if let AliasResolution::Resolved(admission) = admission {
                     let mut effects = Effects::default();
                     let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    physical.register_alias(&acquisition, admission, &mut inner, &mut effects);
+                    physical.register_alias(&acquisition, *admission, &mut inner, &mut effects);
                     drop(inner);
                     effects.run();
                 }

@@ -59,7 +59,7 @@ pub(crate) struct AliasAdmission {
 #[cfg(feature = "rustls")]
 pub(crate) enum AliasResolution {
     Unavailable,
-    Resolved(AliasAdmission),
+    Resolved(Box<AliasAdmission>),
     RouteFailed,
 }
 
@@ -606,6 +606,7 @@ pub(crate) mod fuzz_harness {
             proxy_route: ProxyRoute::DIRECT,
             forced_addr: None,
             h3_endpoint: None,
+            tcp_target: None,
         };
         // Coalescing is strictly cross-origin: identical origin must return false.
         assert!(!owner_key.matches_alias_route(&owner_key, alternate));
@@ -617,6 +618,7 @@ pub(crate) mod fuzz_harness {
             proxy_route: ProxyRoute::DIRECT,
             forced_addr: None,
             h3_endpoint: None,
+            tcp_target: None,
         };
         assert_eq!(
             owner_key.matches_alias_route(&peer_key, alternate),
@@ -1369,13 +1371,13 @@ mod tests {
             crate::tls::Certificate::from_der(cert.cert_der.to_vec()),
         ]));
         let admission = |target: &PoolKey| {
-            std::future::ready(AliasResolution::Resolved(AliasAdmission {
+            std::future::ready(AliasResolution::Resolved(Box::new(AliasAdmission {
                 target: target.clone(),
                 addrs: vec![addr],
                 alternate: false,
                 excluded: None,
                 tls: tls.clone(),
-            }))
+            })))
         };
         let mut older_deadline = crate::client::AttemptTimeouts::default().start_connection();
         let mut younger_deadline = older_deadline;

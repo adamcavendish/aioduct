@@ -64,6 +64,7 @@ pub mod client_dispatch_machine {
         check_dispatch_route_plan, check_send_classification_invariants,
         run_direct_connect_sequence,
     };
+    pub use crate::client::service_binding_fuzz_harness::fuzz_service_binding_plan;
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -430,13 +430,13 @@ async fn tokio_alias_credit_skips_an_owner_waiter_for_a_different_member() {
         &mut timeout,
         None,
         None,
-        ready(AliasResolution::Resolved(AliasAdmission {
+        ready(AliasResolution::Resolved(Box::new(AliasAdmission {
             target: alias.clone(),
             addrs: vec![addr],
             alternate: false,
             excluded: None,
             tls,
-        })),
+        }))),
     ));
     assert!(poll(&mut other).is_pending());
     drop(first);

@@ -280,6 +280,9 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         // A queued follower can commit to H1 only on its selected generation.
         // Otherwise the adaptive probe uses the actual winner of the race.
         let hint = select_direct_protocol(&self.core, dials, addrs, active, route.probe_key);
+        //= references/rfc/rfc9460.txt#section-9.4
+        //# Note that the TLS SNI (and also the HTTP "Host" or ":authority") will
+        //# indicate the origin, not the TargetName.
         let mut machine = DirectConnectMachine::new(
             &self.core,
             addrs,
@@ -524,6 +527,7 @@ mod tests {
             #[cfg(unix)]
             unix_socket: None,
             https_only: false,
+            https_service_binding: true,
             referer: false,
             no_connection_reuse: false,
             tcp_fast_open: false,

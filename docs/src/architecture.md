@@ -106,11 +106,13 @@ The `HttpClient`, `RequestBuilderExt`, `ResponseExt`, `ByteStreamExt`, `SseRespo
 ### Connection Pool
 
 The pool key contains `(scheme, authority, protocol hint, proxy route, forced
-transport endpoint, effective HTTP/3 endpoint)`. The complete proxy route keeps
-direct connections separate from each distinct proxy configuration. Forced
-addresses cannot satisfy ordinary checkouts or requests forced to another
-address, and the HTTP/3 endpoint prevents an Alt-Svc change from reusing a QUIC
-connection to an older endpoint.
+transport endpoint, effective HTTP/3 endpoint, effective TCP service-binding
+target)`. The complete proxy route keeps direct connections separate from each
+distinct proxy configuration. Forced addresses cannot satisfy ordinary checkouts
+or requests forced to another address, the HTTP/3 endpoint isolates `Alt-Svc`
+and `HTTPS` QUIC endpoints from older or origin endpoints, and the effective TCP
+service-binding target isolates RFC 9460 `HTTPS` alternate `TargetName`/port
+connections from origin TCP connections.
 
 Connections are stored in a `VecDeque` per full key. On checkout, expired
 connections are evicted. On checkin, the pool respects `pool_max_idle_connections_per_key`.

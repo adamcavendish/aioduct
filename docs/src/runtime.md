@@ -148,7 +148,30 @@ hostname resolution) without pulling in Tokio:
   `SystemResolver` inherits the default `Unsupported` response;
   `StaticResolver` returns an empty answer for overridden hosts and delegates
   unmatched hosts; `FallbackResolver` falls back on errors (preserving a
-  non-`Unsupported` primary error when the fallback returns `Unsupported`).
+  non-`Unsupported` primary error when the fallback returns `Unsupported`, and
+  with `rustls` enabled preserving a primary failure on a cryptographically
+  protected DNS route over a fallback's empty answer or unprotected failure per
+  RFC 9460 §3.1).
+- **Automatic `HttpEngine` `HTTPS` service-binding consumption**: Enabled by
+  default (`HttpEngineBuilder::https_service_binding(true)`) across
+  `TokioClient`, `SmolClient`, `CompioClient`, `Blocking*Client`, and custom
+  `RuntimeCompletion` runtimes whenever the configured resolver supports
+  `Resolve::resolve_service_binding` (such as `DnsResolver` or a custom
+  resolver). On direct `https://` requests, the engine consumes `TargetName`,
+  `port`, `alpn`, `no-default-alpn`, `AliasMode` fallback targets, 1-RTT
+  Additional-section glue, and randomized `ipv4hint`/`ipv6hint` fallback
+  (ignored whenever authoritative `A`/`AAAA` or Additional records exist, even
+  if filtered out by `AddressFamily`, per RFC 9460 §7.3),
+  prefers consistent warm pooled connections before dialing (RFC 9460 §5.1),
+  and reconciles cached HTTP/3 `Alt-Svc` authorities against their `HTTPS`
+  records (RFC 9460 §9.3) while keeping TLS SNI, certificate validation, and
+  HTTP `Host`/`:authority` anchored to the request origin (RFC 9460 §9.4).
+  Set `.https_service_binding(false)` to disable `HTTPS` record queries (for
+  example behind legacy recursive resolvers that mishandle `TYPE65`). Plain
+  `http://` requests are never implicitly upgraded; proxied requests
+  (RFC 9460 §3.2), requests with `.tls_sni(false)` (RFC 9460 §9.4), IP
+  literals, Unix sockets, `force_addr`, and client-side load balancing bypass
+  service-binding queries automatically.
 
 - Configure a client with `.dns(config)` (using `DnsConfig`, `NameServer`,
   `DomainRoute`, `LookupSource`, and `AddressSelectionPolicy` from

@@ -28,6 +28,7 @@ pub(crate) use pool::doh::fuzz_harness as doh_pool_fuzz_harness;
 
 use std::any::TypeId;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crate::dns::DnsError;
 use crate::dns::machine::exchange::DnsRng;
@@ -229,6 +230,7 @@ impl DnsRng for GetrandomDnsRng {
 struct DnsResolveDispatch {
     state: Arc<DnsResolverState>,
     request: ResolveRequest,
+    protected_dns: Option<Arc<AtomicBool>>,
 }
 
 impl<R: RuntimeCompletion> RuntimeResolveDispatch<R> for DnsResolveDispatch {
@@ -236,11 +238,11 @@ impl<R: RuntimeCompletion> RuntimeResolveDispatch<R> for DnsResolveDispatch {
     where
         R::Sleep: Send,
     {
-        drive_resolve_send::<R>(self.state, self.request)
+        drive_resolve_send::<R>(self.state, self.request, self.protected_dns)
     }
 
     fn call_local(self) -> LocalResolveFuture {
-        drive_resolve_local::<R>(self.state, self.request)
+        drive_resolve_local::<R>(self.state, self.request, self.protected_dns)
     }
 }
 
@@ -265,6 +267,7 @@ impl<R: RuntimeCompletion> RuntimeDiscoveryDispatch<R> for DnsEndpointsDispatch 
 struct DnsServiceBindingDispatch {
     state: Arc<DnsResolverState>,
     query: ServiceBindingQuery,
+    protected_dns: Option<Arc<AtomicBool>>,
 }
 
 impl<R: RuntimeCompletion> RuntimeServiceBindingDispatch<R> for DnsServiceBindingDispatch {
@@ -272,11 +275,11 @@ impl<R: RuntimeCompletion> RuntimeServiceBindingDispatch<R> for DnsServiceBindin
     where
         R::Sleep: Send,
     {
-        drive_service_binding_send::<R>(self.state, self.query)
+        drive_service_binding_send::<R>(self.state, self.query, self.protected_dns)
     }
 
     fn call_local(self) -> LocalServiceBindingFuture {
-        drive_service_binding_local::<R>(self.state, self.query)
+        drive_service_binding_local::<R>(self.state, self.query, self.protected_dns)
     }
 }
 
@@ -286,10 +289,12 @@ impl<R: RuntimeCompletion> RuntimeServiceBindingDispatch<R> for DnsServiceBindin
 pub(crate) fn drive_resolve<R: RuntimeCompletion>(
     state: Arc<DnsResolverState>,
     request: ResolveRequest,
+    protected_dns: Option<Arc<AtomicBool>>,
 ) -> <R::Mode as Sealed>::ResolveFuture {
     <R::Mode as RuntimeSleepMode<R::Sleep>>::dispatch_resolve::<R, _>(DnsResolveDispatch {
         state,
         request,
+        protected_dns,
     })
 }
 
@@ -312,9 +317,14 @@ pub(crate) fn drive_endpoints<R: RuntimeCompletion>(
 pub(crate) fn drive_service_binding<R: RuntimeCompletion>(
     state: Arc<DnsResolverState>,
     query: ServiceBindingQuery,
+    protected_dns: Option<Arc<AtomicBool>>,
 ) -> <R::Mode as Sealed>::ServiceBindingFuture {
     <R::Mode as RuntimeSleepMode<R::Sleep>>::dispatch_service_binding::<R, _>(
-        DnsServiceBindingDispatch { state, query },
+        DnsServiceBindingDispatch {
+            state,
+            query,
+            protected_dns,
+        },
     )
 }
 
@@ -346,19 +356,24 @@ macro_rules! dispatch_local_transport {
     }};
 }
 
-fn drive_resolve_send<R>(state: Arc<DnsResolverState>, request: ResolveRequest) -> SendResolveFuture
+fn drive_resolve_send<R>(
+    state: Arc<DnsResolverState>,
+    request: ResolveRequest,
+    protected_dns: Option<Arc<AtomicBool>>,
+) -> SendResolveFuture
 where
     R: RuntimeCompletion,
     R::Sleep: Send,
 {
-    dispatch_send_transport!(R, run_resolve, state, request)
+    dispatch_send_transport!(R, run_resolve, state, request, protected_dns)
 }
 
 fn drive_resolve_local<R: RuntimeCompletion>(
     state: Arc<DnsResolverState>,
     request: ResolveRequest,
+    protected_dns: Option<Arc<AtomicBool>>,
 ) -> LocalResolveFuture {
-    dispatch_local_transport!(R, run_resolve, state, request)
+    dispatch_local_transport!(R, run_resolve, state, request, protected_dns)
 }
 
 fn drive_endpoints_send<R>(state: Arc<DnsResolverState>, query: EndpointQuery) -> EndpointAnswers
@@ -379,19 +394,21 @@ fn drive_endpoints_local<R: RuntimeCompletion>(
 fn drive_service_binding_send<R>(
     state: Arc<DnsResolverState>,
     query: ServiceBindingQuery,
+    protected_dns: Option<Arc<AtomicBool>>,
 ) -> SendServiceBindingFuture
 where
     R: RuntimeCompletion,
     R::Sleep: Send,
 {
-    dispatch_send_transport!(R, run_service_binding, state, query)
+    dispatch_send_transport!(R, run_service_binding, state, query, protected_dns)
 }
 
 fn drive_service_binding_local<R: RuntimeCompletion>(
     state: Arc<DnsResolverState>,
     query: ServiceBindingQuery,
+    protected_dns: Option<Arc<AtomicBool>>,
 ) -> LocalServiceBindingFuture {
-    dispatch_local_transport!(R, run_service_binding, state, query)
+    dispatch_local_transport!(R, run_service_binding, state, query, protected_dns)
 }
 
 #[cfg(test)]

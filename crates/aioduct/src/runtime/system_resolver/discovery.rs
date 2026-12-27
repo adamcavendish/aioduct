@@ -71,7 +71,42 @@ impl Resolve for ClientResolver {
     }
 
     fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
-        ServiceBindingPlan::delegate(self.inner.clone(), query)
+        self.inner.resolve_service_binding(query)
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __supports_service_binding(&self, token: crate::runtime::ResolveInternalToken) -> bool {
+        self.inner.__supports_service_binding(token)
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __is_resolve_pre_query_protected(
+        &self,
+        request: &ResolveRequest,
+        token: crate::runtime::ResolveInternalToken,
+    ) -> Option<bool> {
+        self.inner.__is_resolve_pre_query_protected(request, token)
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __is_service_binding_pre_query_protected(
+        &self,
+        query: &ServiceBindingQuery,
+        token: crate::runtime::ResolveInternalToken,
+    ) -> Option<bool> {
+        self.inner
+            .__is_service_binding_pre_query_protected(query, token)
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __origin_resolves_directly(
+        &self,
+        origin_host: &str,
+        dns_target: &str,
+        token: crate::runtime::ResolveInternalToken,
+    ) -> bool {
+        self.inner
+            .__origin_resolves_directly(origin_host, dns_target, token)
     }
 }
 

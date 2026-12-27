@@ -3,6 +3,10 @@ use std::mem;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(any(feature = "dns", feature = "rustls"))]
+use std::sync::atomic::AtomicBool;
+#[cfg(feature = "rustls")]
+use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
 use std::time::Instant;
 
@@ -161,8 +165,220 @@ impl ResolvePlan {
             timer: None,
             fallbacks: Vec::new(),
             filter_family: None,
+            protected: ProtectedDnsTracker::default(),
             state: ResolveState::Plan(self.kind),
         }
+    }
+}
+
+#[cfg(feature = "rustls")]
+fn resolve_plan_is_pre_query_protected(kind: &ResolvePlanKind) -> bool {
+    match kind {
+        #[cfg(feature = "dns")]
+        ResolvePlanKind::SansIo { state, request } => state.is_resolve_pre_query_protected(request),
+        ResolvePlanKind::WithDeadline { inner, .. } => resolve_plan_is_pre_query_protected(inner),
+        ResolvePlanKind::Fallback {
+            primary,
+            fallback,
+            request,
+        } => {
+            let token = super::RESOLVE_INTERNAL_TOKEN;
+            primary
+                .__is_resolve_pre_query_protected(request, token)
+                .or_else(|| fallback.__is_resolve_pre_query_protected(request, token))
+                .unwrap_or(false)
+        }
+        ResolvePlanKind::Delegate { resolver, request } => resolver
+            .__is_resolve_pre_query_protected(request, super::RESOLVE_INTERNAL_TOKEN)
+            .unwrap_or(false),
+        ResolvePlanKind::Ready(_) | ResolvePlanKind::Async(_) => false,
+    }
+}
+
+#[cfg(feature = "rustls")]
+fn resolve_state_is_pre_query_protected<M: ExecutionMode>(state: &ResolveState<M>) -> bool {
+    match state {
+        ResolveState::Plan(kind) => resolve_plan_is_pre_query_protected(kind),
+        ResolveState::Future(_) | ResolveState::Done => false,
+    }
+}
+
+#[cfg(feature = "rustls")]
+fn service_binding_plan_is_pre_query_protected(kind: &ServiceBindingPlanKind) -> bool {
+    match kind {
+        #[cfg(feature = "dns")]
+        ServiceBindingPlanKind::SansIo { state, query } => {
+            state.is_service_binding_pre_query_protected(query)
+        }
+        ServiceBindingPlanKind::WithDeadline { inner, .. } => {
+            service_binding_plan_is_pre_query_protected(inner)
+        }
+        ServiceBindingPlanKind::Fallback {
+            primary,
+            fallback,
+            query,
+        } => {
+            let token = super::RESOLVE_INTERNAL_TOKEN;
+            primary
+                .__is_service_binding_pre_query_protected(query, token)
+                .or_else(|| fallback.__is_service_binding_pre_query_protected(query, token))
+                .unwrap_or(false)
+        }
+        ServiceBindingPlanKind::Delegate { resolver, query } => resolver
+            .__is_service_binding_pre_query_protected(query, super::RESOLVE_INTERNAL_TOKEN)
+            .unwrap_or(false),
+        ServiceBindingPlanKind::Unsupported
+        | ServiceBindingPlanKind::Ready(_)
+        | ServiceBindingPlanKind::Async(_) => false,
+    }
+}
+
+#[cfg(feature = "rustls")]
+fn service_binding_state_is_pre_query_protected<M: ExecutionMode>(
+    state: &ServiceBindingState<M>,
+) -> bool {
+    match state {
+        ServiceBindingState::Plan(kind) => service_binding_plan_is_pre_query_protected(kind),
+        ServiceBindingState::Future(_) | ServiceBindingState::Done => false,
+    }
+}
+
+#[cfg(feature = "rustls")]
+fn is_protected_fail_closed_error(error: &AioductError) -> bool {
+    let inner = error.unwrap_context();
+    #[cfg(any(
+        all(feature = "dns", not(target_arch = "wasm32")),
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    let dns_fatal = inner
+        .dns()
+        .is_some_and(|dns| dns.is_fatal_service_binding_error(true));
+    #[cfg(not(any(
+        all(feature = "dns", not(target_arch = "wasm32")),
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    )))]
+    let dns_fatal = false;
+    inner.is_timeout() || dns_fatal
+}
+
+#[derive(Default)]
+struct ProtectedDnsTracker {
+    #[cfg(feature = "rustls")]
+    current: Option<Arc<AtomicBool>>,
+    #[cfg(feature = "rustls")]
+    any_protected_failure: bool,
+    #[cfg(feature = "rustls")]
+    preserved_protected_error: Option<AioductError>,
+}
+
+impl ProtectedDnsTracker {
+    #[cfg(feature = "dns")]
+    fn begin_sans_io(&mut self, initial_protected: bool) -> Option<Arc<AtomicBool>> {
+        #[cfg(feature = "rustls")]
+        {
+            let flag = Arc::new(AtomicBool::new(initial_protected));
+            self.current = Some(Arc::clone(&flag));
+            Some(flag)
+        }
+        #[cfg(not(feature = "rustls"))]
+        {
+            let _ = initial_protected;
+            None
+        }
+    }
+
+    #[cfg(feature = "rustls")]
+    fn current_protected(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    #[cfg(feature = "rustls")]
+    fn record_pre_query_timeout(&mut self, protected: bool) {
+        if protected {
+            self.any_protected_failure = true;
+            if self.preserved_protected_error.is_none() {
+                self.preserved_protected_error = Some(AioductError::Timeout);
+            }
+        }
+    }
+
+    fn record_timeout_and_reset(&mut self) {
+        #[cfg(feature = "rustls")]
+        {
+            if self.current_protected() {
+                self.any_protected_failure = true;
+                if self.preserved_protected_error.is_none() {
+                    self.preserved_protected_error = Some(AioductError::Timeout);
+                }
+            }
+            self.current = None;
+        }
+    }
+
+    fn record_error_and_reset(&mut self, error: &AioductError) {
+        #[cfg(feature = "rustls")]
+        {
+            if !matches!(error.unwrap_context(), AioductError::Unsupported(_))
+                && self.current_protected()
+                && is_protected_fail_closed_error(error)
+            {
+                self.any_protected_failure = true;
+                if self.preserved_protected_error.is_none() {
+                    self.preserved_protected_error = Some(error.clone());
+                }
+            }
+            self.current = None;
+        }
+        #[cfg(not(feature = "rustls"))]
+        let _ = error;
+    }
+
+    fn reset_current(&mut self) {
+        #[cfg(feature = "rustls")]
+        {
+            self.current = None;
+        }
+    }
+
+    fn clear_failures(&mut self) {
+        #[cfg(feature = "rustls")]
+        {
+            self.any_protected_failure = false;
+            self.preserved_protected_error = None;
+        }
+    }
+
+    fn prefer_protected_error(&mut self, final_err: AioductError) -> AioductError {
+        #[cfg(feature = "rustls")]
+        {
+            if self.current_protected() && is_protected_fail_closed_error(&final_err) {
+                return final_err;
+            }
+            if let Some(prior) = self.preserved_protected_error.take() {
+                return prior;
+            }
+        }
+        final_err
+    }
+
+    fn take_preserved_protected_error(&mut self) -> Option<AioductError> {
+        #[cfg(feature = "rustls")]
+        {
+            self.preserved_protected_error.take()
+        }
+        #[cfg(not(feature = "rustls"))]
+        {
+            None
+        }
+    }
+
+    #[cfg(feature = "rustls")]
+    fn was_protected(&self) -> bool {
+        self.any_protected_failure || self.current_protected()
     }
 }
 
@@ -192,15 +408,31 @@ pin_project! {
         timer: Option<SleepUntil<R>>,
         fallbacks: Vec<PendingFallback>,
         filter_family: Option<AddressFamily>,
+        protected: ProtectedDnsTracker,
         state: ResolveState<R::Mode>,
+    }
+}
+
+#[cfg(feature = "rustls")]
+impl<R: RuntimeCompletion> ResolvePlanFuture<R> {
+    /// Return `true` when the active, pre-query, or previously failed DNS
+    /// exchange for this lookup used cryptographically protected DNS
+    /// (`trust_ad`, DoT, DoH, or DoQ) per RFC 9460 §3.1.
+    pub(crate) fn was_cryptographically_protected(self: Pin<&Self>) -> bool {
+        let this = self.get_ref();
+        this.protected.was_protected() || resolve_state_is_pre_query_protected(&this.state)
     }
 }
 
 impl<R: RuntimeCompletion> ResolvePlanFutureProj<'_, R> {
     fn expire_or_fallback(&mut self) -> Option<Result<Vec<SocketAddr>, AioductError>> {
+        #[cfg(feature = "rustls")]
+        self.protected
+            .record_pre_query_timeout(resolve_state_is_pre_query_protected(self.state));
         let now = R::now();
         while let Some(pending) = self.fallbacks.pop() {
             if pending.restore_deadline.is_none_or(|outer| now < outer) {
+                self.protected.record_timeout_and_reset();
                 *self.deadline = pending.restore_deadline;
                 self.timer.set(None);
                 *self.filter_family = Some(pending.request.address_family);
@@ -211,6 +443,7 @@ impl<R: RuntimeCompletion> ResolvePlanFutureProj<'_, R> {
                 return None;
             }
         }
+        self.protected.record_timeout_and_reset();
         *self.deadline = None;
         self.timer.set(None);
         *self.filter_family = None;
@@ -230,12 +463,17 @@ impl<R: RuntimeCompletion> ResolvePlanFutureProj<'_, R> {
                     *self.deadline = None;
                     self.timer.set(None);
                     *self.filter_family = None;
+                    self.protected.clear_failures();
                     *self.state = ResolveState::Done;
                     return Some(Ok(filtered));
                 }
                 result = Ok(filtered);
             }
             if let Some(pending) = self.fallbacks.pop() {
+                match &result {
+                    Err(err) => self.protected.record_error_and_reset(err),
+                    Ok(_) => self.protected.reset_current(),
+                }
                 let now = R::now();
                 if pending.restore_deadline.is_some_and(|outer| now >= outer) {
                     return self.expire_or_fallback();
@@ -250,6 +488,21 @@ impl<R: RuntimeCompletion> ResolvePlanFutureProj<'_, R> {
                 return None;
             }
         }
+        let result = match result {
+            Ok(addrs) if addrs.is_empty() => {
+                if let Some(prior) = self.protected.take_preserved_protected_error() {
+                    Err(prior)
+                } else {
+                    self.protected.clear_failures();
+                    Ok(addrs)
+                }
+            }
+            Ok(addrs) => {
+                self.protected.clear_failures();
+                Ok(addrs)
+            }
+            Err(err) => Err(self.protected.prefer_protected_error(err)),
+        };
         self.fallbacks.clear();
         *self.deadline = None;
         self.timer.set(None);
@@ -289,10 +542,16 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
                             }
                             #[cfg(feature = "dns")]
                             ResolvePlanKind::SansIo { state, mut request } => {
+                                #[cfg(feature = "rustls")]
+                                let initial_protected =
+                                    state.is_resolve_pre_query_protected(&request);
+                                #[cfg(not(feature = "rustls"))]
+                                let initial_protected = false;
+                                let flag = this.protected.begin_sans_io(initial_protected);
                                 request.deadline =
                                     narrow_deadline(request.deadline, *this.deadline);
                                 *this.state = ResolveState::Future(
-                                    crate::dns::driver::drive_resolve::<R>(state, request),
+                                    crate::dns::driver::drive_resolve::<R>(state, request, flag),
                                 );
                             }
                             ResolvePlanKind::Delegate {
@@ -376,6 +635,7 @@ pub struct ServiceBindingPlan {
 }
 
 enum ServiceBindingPlanKind {
+    Unsupported,
     Ready(Result<ServiceBindingAnswer, AioductError>),
     Async(SendServiceBindingFuture),
     #[cfg(feature = "dns")]
@@ -418,9 +678,26 @@ impl ServiceBindingPlan {
 
     /// Create a plan that yields [`AioductError::Unsupported`].
     pub fn unsupported() -> Self {
-        Self::ready(Err(AioductError::Unsupported(
-            "resolver does not support SVCB/HTTPS service-binding queries".to_owned(),
-        )))
+        Self {
+            kind: ServiceBindingPlanKind::Unsupported,
+        }
+    }
+
+    /// Return `true` when this plan is known synchronously to produce no
+    /// service-binding data (either `Unsupported` or an already-ready empty
+    /// answer), allowing callers to bypass timer/observer setup and allocations.
+    #[cfg(feature = "rustls")]
+    pub(crate) fn is_noop_for_client(&self) -> bool {
+        fn kind_is_noop(kind: &ServiceBindingPlanKind) -> bool {
+            match kind {
+                ServiceBindingPlanKind::Unsupported => true,
+                ServiceBindingPlanKind::Ready(Ok(answer)) => answer.is_empty(),
+                ServiceBindingPlanKind::Ready(Err(AioductError::Unsupported(_))) => true,
+                ServiceBindingPlanKind::WithDeadline { inner, .. } => kind_is_noop(inner),
+                _ => false,
+            }
+        }
+        kind_is_noop(&self.kind)
     }
 
     /// Bound execution of this plan by an absolute monotonic deadline.
@@ -444,14 +721,6 @@ impl ServiceBindingPlan {
         let deadline = query.deadline;
         Self {
             kind: ServiceBindingPlanKind::SansIo { state, query },
-        }
-        .with_deadline(deadline)
-    }
-
-    pub(super) fn delegate(resolver: Arc<dyn Resolve>, query: ServiceBindingQuery) -> Self {
-        let deadline = query.deadline;
-        Self {
-            kind: ServiceBindingPlanKind::Delegate { resolver, query },
         }
         .with_deadline(deadline)
     }
@@ -485,6 +754,7 @@ impl ServiceBindingPlan {
             timer: None,
             fallbacks: Vec::new(),
             preserved_error: None,
+            protected: ProtectedDnsTracker::default(),
             state: ServiceBindingState::Plan(self.kind),
         }
     }
@@ -516,15 +786,31 @@ pin_project! {
         timer: Option<SleepUntil<R>>,
         fallbacks: Vec<PendingServiceBindingFallback>,
         preserved_error: Option<AioductError>,
+        protected: ProtectedDnsTracker,
         state: ServiceBindingState<R::Mode>,
+    }
+}
+
+#[cfg(feature = "rustls")]
+impl<R: RuntimeCompletion> ServiceBindingPlanFuture<R> {
+    /// Return `true` when the active, pre-query, or previously failed DNS
+    /// exchange for this plan used cryptographically protected DNS
+    /// (`trust_ad`, DoT, DoH, or DoQ) per RFC 9460 §3.1.
+    pub(crate) fn was_cryptographically_protected(self: Pin<&Self>) -> bool {
+        let this = self.get_ref();
+        this.protected.was_protected() || service_binding_state_is_pre_query_protected(&this.state)
     }
 }
 
 impl<R: RuntimeCompletion> ServiceBindingPlanFutureProj<'_, R> {
     fn expire_or_fallback(&mut self) -> Option<Result<ServiceBindingAnswer, AioductError>> {
+        #[cfg(feature = "rustls")]
+        self.protected
+            .record_pre_query_timeout(service_binding_state_is_pre_query_protected(self.state));
         let now = R::now();
         while let Some(pending) = self.fallbacks.pop() {
             if pending.restore_deadline.is_none_or(|outer| now < outer) {
+                self.protected.record_timeout_and_reset();
                 *self.preserved_error = Some(AioductError::Timeout);
                 *self.deadline = pending.restore_deadline;
                 self.timer.set(None);
@@ -535,6 +821,7 @@ impl<R: RuntimeCompletion> ServiceBindingPlanFutureProj<'_, R> {
                 return None;
             }
         }
+        self.protected.record_timeout_and_reset();
         *self.deadline = None;
         self.timer.set(None);
         *self.preserved_error = None;
@@ -547,16 +834,31 @@ impl<R: RuntimeCompletion> ServiceBindingPlanFutureProj<'_, R> {
         result: Result<ServiceBindingAnswer, AioductError>,
     ) -> Option<Result<ServiceBindingAnswer, AioductError>> {
         match result {
-            Ok(answer) => {
+            Ok(answer) if answer.is_empty() => {
                 self.fallbacks.clear();
                 *self.deadline = None;
                 self.timer.set(None);
                 *self.preserved_error = None;
                 *self.state = ServiceBindingState::Done;
+                if let Some(prior) = self.protected.take_preserved_protected_error() {
+                    Some(Err(prior))
+                } else {
+                    self.protected.clear_failures();
+                    Some(Ok(answer))
+                }
+            }
+            Ok(answer) => {
+                self.fallbacks.clear();
+                *self.deadline = None;
+                self.timer.set(None);
+                *self.preserved_error = None;
+                self.protected.clear_failures();
+                *self.state = ServiceBindingState::Done;
                 Some(Ok(answer))
             }
             Err(err) => {
                 if let Some(pending) = self.fallbacks.pop() {
+                    self.protected.record_error_and_reset(&err);
                     let now = R::now();
                     if pending.restore_deadline.is_some_and(|outer| now >= outer) {
                         return self.expire_or_fallback();
@@ -579,6 +881,7 @@ impl<R: RuntimeCompletion> ServiceBindingPlanFutureProj<'_, R> {
                     (AioductError::Unsupported(_), Some(prior)) => prior,
                     (err, _) => err,
                 };
+                let final_err = self.protected.prefer_protected_error(final_err);
                 Some(Err(final_err))
             }
         }
@@ -606,6 +909,15 @@ impl<R: RuntimeCompletion> Future for ServiceBindingPlanFuture<R> {
                         mem::replace(this.state, ServiceBindingState::Done)
                     {
                         match kind {
+                            ServiceBindingPlanKind::Unsupported => {
+                                let err = AioductError::Unsupported(
+                                    "resolver does not support SVCB/HTTPS service-binding queries"
+                                        .to_owned(),
+                                );
+                                if let Some(outcome) = this.finish_branch(Err(err)) {
+                                    return Poll::Ready(outcome);
+                                }
+                            }
                             ServiceBindingPlanKind::Ready(result) => {
                                 if let Some(outcome) = this.finish_branch(result) {
                                     return Poll::Ready(outcome);
@@ -618,9 +930,17 @@ impl<R: RuntimeCompletion> Future for ServiceBindingPlanFuture<R> {
                             }
                             #[cfg(feature = "dns")]
                             ServiceBindingPlanKind::SansIo { state, mut query } => {
+                                #[cfg(feature = "rustls")]
+                                let initial_protected =
+                                    state.is_service_binding_pre_query_protected(&query);
+                                #[cfg(not(feature = "rustls"))]
+                                let initial_protected = false;
+                                let flag = this.protected.begin_sans_io(initial_protected);
                                 query.deadline = narrow_deadline(query.deadline, *this.deadline);
                                 *this.state = ServiceBindingState::Future(
-                                    crate::dns::driver::drive_service_binding::<R>(state, query),
+                                    crate::dns::driver::drive_service_binding::<R>(
+                                        state, query, flag,
+                                    ),
                                 );
                             }
                             ServiceBindingPlanKind::Delegate {

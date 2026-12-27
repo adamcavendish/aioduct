@@ -3,20 +3,44 @@
 
 use std::net::SocketAddr;
 use std::pin::pin;
+use std::time::Duration;
 
-use http::Request;
+use bytes::Bytes;
+use http::{Request, Uri};
+use http_body::Body as _;
 
-use super::{
-    ConnectionDeadline, DirectRoute, DispatchOutcome, FreshConnectionRequired, HttpEngineCore,
-};
 use crate::AioductError;
+use crate::ServiceBindingAnswer;
 use crate::body::BoxBodySend;
-use crate::h3_transport::{self, DialTarget, Endpoints, H3Acquisition};
-use crate::observer::{AttemptObserver, ConnectionAcquisitionPhase, ConnectionObservationOwner};
-use crate::pool::{ActiveReservation, DialCandidates, PoolKey, PooledConnection};
-use crate::runtime::RuntimePoll;
-use crate::timeout::race_deadline;
-use crate::tls::server_name_host;
+use crate::h3_transport::{
+    self, DialTarget, Endpoints, H3Acquisition, H3ReplayEvidence, replay_evidence,
+};
+use crate::observer::{
+    AttemptObserver, ConnectionAcquisitionPhase, ConnectionObservationOwner, Observer,
+};
+use crate::pool::{
+    ActiveReservation, DialCandidates, PoolKey, PooledConnection, RejectedAlias, RetryPeers,
+    TcpAdmission, TcpReuse,
+};
+use crate::runtime::{ConnectorSend, RuntimePoll};
+use crate::timeout::{FirstByte, race_deadline};
+use crate::tls::{RustlsConnector, server_name_host};
+
+use super::super::connection_lifecycle::{
+    ConnectionSource, PooledSendOutcome, observe_connection_acquired, observe_transport_retry,
+};
+use super::super::dispatch_common::{
+    ServiceBindingDialer, ServiceBindingTierOutcome, ThreeTierOutcome, check_candidate_deadline,
+    run_three_tier_service_binding,
+};
+use super::super::replay::{ReplayReason, RequestReplayPolicy, StaleReplayBudget};
+use super::super::request_replay::ReplayableRequestHead;
+use super::super::service_binding::{ServiceBindingCandidate, should_propagate_candidate_error};
+use super::super::{
+    AttemptTimeouts, BodyReplayability, ConnectionDeadline, DispatchDeadline,
+    FreshConnectionRequired, HttpEngineCore, HttpEngineSend, RetryAfterReceipt,
+};
+use super::{DirectRoute, DispatchOutcome};
 
 /// A withdrawn route returns the unsent request to dispatch. Keep both the
 /// acquisition deadline and any requirement to replace a failed sender.
@@ -51,6 +75,9 @@ impl DirectRoute<'_> {
         advertised: bool,
         deadline: ConnectionDeadline,
     ) -> Dial<'a> {
+        //= references/rfc/rfc9460.txt#section-9.4
+        //# Note that the TLS SNI (and also the HTTP "Host" or ":authority") will
+        //# indicate the origin, not the TargetName.
         Dial {
             key,
             endpoint,
@@ -145,6 +172,427 @@ impl HttpEngineCore<BoxBodySend> {
             self.pool.ensure_reaper::<R>();
         }
         Ok(Some(H3Acquisition::Fresh(first)))
+    }
+}
+
+/// Outcome of attempting to establish (or reuse) one QUIC RFC 9460 candidate.
+pub(super) enum ServiceBindingH3Attempt {
+    Fresh(Box<PooledConnection<BoxBodySend>>),
+    Reused(Box<PooledConnection<BoxBodySend>>),
+    Reroute,
+    Failed {
+        error: AioductError,
+        authoritative_target_attempted: bool,
+    },
+}
+
+/// Inputs for attempting one `Quic` [`ServiceBindingCandidate`] via
+/// [`HttpEngineSend::try_establish_service_binding_h3_candidate`].
+pub(super) struct ServiceBindingH3Context<'a> {
+    pub(super) candidate: &'a ServiceBindingCandidate,
+    pub(super) answer: &'a ServiceBindingAnswer,
+    pub(super) cand_key: &'a PoolKey,
+    pub(super) alt_match_key: Option<&'a PoolKey>,
+    pub(super) endpoint: &'a Endpoints,
+    pub(super) direct: &'a DirectRoute<'a>,
+    pub(super) reuse: bool,
+    pub(super) alias_tls: Option<&'a RustlsConnector>,
+    pub(super) excluded: Option<&'a RejectedAlias>,
+    pub(super) pool_miss_recorded: &'a mut bool,
+    pub(super) connection_deadline: &'a mut ConnectionDeadline,
+}
+
+/// Inputs for sending a request over an acquired HTTP/3 connection via
+/// [`HttpEngineSend::send_acquired_h3`].
+pub(super) struct SendAcquiredH3Context<'a> {
+    pub(super) pool_key: PoolKey,
+    pub(super) alt_svc_match_key: Option<&'a PoolKey>,
+    pub(super) used_alt_svc: bool,
+    pub(super) allow_h3_version_fallback: bool,
+    pub(super) original_uri: &'a Uri,
+    pub(super) replay_body: Option<&'a Bytes>,
+    pub(super) timeouts: AttemptTimeouts,
+    pub(super) write_timeout: Option<Duration>,
+    pub(super) first_byte_timeout: Option<&'a FirstByte>,
+    pub(super) sign_stale_retries: bool,
+    pub(super) body_replayability: BodyReplayability,
+    pub(super) replay_policy: RequestReplayPolicy,
+    pub(super) attempt_observer: Option<&'a AttemptObserver>,
+    pub(super) budget: &'a mut StaleReplayBudget,
+    pub(super) retry_peers: Option<&'a mut RetryPeers>,
+    pub(super) recovery: DispatchDeadline,
+    pub(super) capture_retry_after_receipt: bool,
+}
+
+struct H3ServiceBindingDialer<'a, R, C, O> {
+    engine: &'a HttpEngineSend<R, C, O>,
+    candidate: &'a ServiceBindingCandidate,
+    cand_key: &'a PoolKey,
+    alt_match_key: Option<&'a PoolKey>,
+    endpoint: &'a Endpoints,
+    direct: &'a DirectRoute<'a>,
+    reuse: bool,
+    alias_tls: Option<&'a RustlsConnector>,
+    excluded: Option<&'a RejectedAlias>,
+    pool_miss_recorded: &'a mut bool,
+}
+
+impl<R: RuntimePoll, C: ConnectorSend, O: Observer> H3ServiceBindingDialer<'_, R, C, O> {
+    fn route_is_current(&self) -> bool {
+        if self.candidate.is_alt_svc
+            && let Some(match_key) = self.alt_match_key
+        {
+            self.engine
+                .core
+                .alt_svc_cache
+                .still_selects(match_key, true)
+        } else {
+            true
+        }
+    }
+}
+
+impl<R, C, O> ServiceBindingDialer<R> for H3ServiceBindingDialer<'_, R, C, O>
+where
+    R: RuntimePoll,
+    C: ConnectorSend,
+    O: Observer,
+{
+    type Outcome = ServiceBindingH3Attempt;
+
+    fn route_lost_outcome(&self) -> Option<Self::Outcome> {
+        (!self.route_is_current()).then_some(ServiceBindingH3Attempt::Reroute)
+    }
+
+    async fn attempt_addrs(
+        &mut self,
+        addrs: Vec<SocketAddr>,
+        connection_deadline: &mut ConnectionDeadline,
+    ) -> Result<ServiceBindingTierOutcome<Self::Outcome>, AioductError> {
+        if let Some(expired) = check_candidate_deadline(*connection_deadline)? {
+            return Ok(ServiceBindingTierOutcome::Failed(expired));
+        }
+        if !self.route_is_current() {
+            return Ok(ServiceBindingTierOutcome::Done(
+                ServiceBindingH3Attempt::Reroute,
+            ));
+        }
+        if self.reuse
+            && let Some(tls) = self.alias_tls
+            && let Some(conn) = self.engine.core.pool.checkout_verified_alias(
+                self.cand_key,
+                &addrs,
+                self.candidate.is_alt_svc,
+                self.excluded,
+                tls,
+            )
+        {
+            if let Some(expired) = check_candidate_deadline(*connection_deadline)? {
+                return Ok(ServiceBindingTierOutcome::Failed(expired));
+            }
+            return Ok(ServiceBindingTierOutcome::Done(
+                ServiceBindingH3Attempt::Reused(Box::new(conn)),
+            ));
+        }
+
+        if !self.route_is_current() {
+            return Ok(ServiceBindingTierOutcome::Done(
+                ServiceBindingH3Attempt::Reroute,
+            ));
+        }
+
+        let mut needs_end_pool_wait = false;
+        let acquired = if self.reuse && self.engine.core.pool.has_physical_limit() {
+            match self
+                .engine
+                .core
+                .pool
+                .acquire_tcp::<R>(
+                    self.cand_key,
+                    TcpReuse::from(true),
+                    connection_deadline,
+                    self.direct.observer,
+                )
+                .await
+            {
+                Ok(TcpAdmission::Reuse(conn)) => {
+                    if !self.route_is_current() {
+                        return Ok(ServiceBindingTierOutcome::Done(
+                            ServiceBindingH3Attempt::Reroute,
+                        ));
+                    }
+                    return Ok(ServiceBindingTierOutcome::Done(
+                        ServiceBindingH3Attempt::Reused(Box::new(conn)),
+                    ));
+                }
+                Ok(TcpAdmission::Dial(dials, active)) => {
+                    needs_end_pool_wait = true;
+                    Ok((dials, *active))
+                }
+                Err(error) => Err(error),
+            }
+        } else if matches!(self.endpoint, Endpoints::Shared(_)) {
+            Ok(self.engine.core.pool.shared_h3_dials(self.cand_key))
+        } else {
+            let res = self
+                .engine
+                .core
+                .pool
+                .acquire_fresh_dial::<R>(self.cand_key, connection_deadline, self.direct.observer)
+                .await;
+            if res.is_ok() {
+                needs_end_pool_wait = true;
+            }
+            res
+        };
+
+        let (dials, active) = match acquired {
+            Ok(pair) => {
+                if !self.route_is_current() {
+                    return Ok(ServiceBindingTierOutcome::Done(
+                        ServiceBindingH3Attempt::Reroute,
+                    ));
+                }
+                if needs_end_pool_wait {
+                    connection_deadline.end_pool_wait();
+                }
+                if let Some(expired) = check_candidate_deadline(*connection_deadline)? {
+                    return Ok(ServiceBindingTierOutcome::Failed(expired));
+                }
+                pair
+            }
+            Err(error) => {
+                if should_propagate_candidate_error(&error) {
+                    return Err(error);
+                }
+                return Ok(ServiceBindingTierOutcome::Failed(error));
+            }
+        };
+
+        let observation = self.engine.begin_connection_observation();
+        let dial = self.direct.prepare_h3_dial(
+            self.cand_key,
+            self.endpoint,
+            &addrs,
+            self.candidate.is_alt_svc,
+            *connection_deadline,
+        );
+        let alt_match_key = self
+            .candidate
+            .is_alt_svc
+            .then_some(self.alt_match_key)
+            .flatten();
+        let alt_svc_cache = &self.engine.core.alt_svc_cache;
+        let connect = self
+            .engine
+            .core
+            .dial_h3::<R>(dial, dials, active, observation, || {
+                alt_match_key.is_none_or(|key| alt_svc_cache.still_selects(key, true))
+            });
+        // Record the checkout miss only after `dial_h3` settles on a fresh
+        // handshake or error so warm handoffs (`Reuse`) and withdrawn-route
+        // reroutes (`Ok(None)`) never double-count `checkout_misses`.
+        let mut record_miss = || {
+            if !*self.pool_miss_recorded {
+                self.engine.core.pool.record_checkout_miss();
+                *self.pool_miss_recorded = true;
+            }
+        };
+        match pin!(connect).await {
+            Ok(Some(H3Acquisition::Fresh(conn))) => {
+                record_miss();
+                Ok(ServiceBindingTierOutcome::Done(
+                    ServiceBindingH3Attempt::Fresh(Box::new(conn)),
+                ))
+            }
+            Ok(Some(H3Acquisition::Reuse(conn))) => Ok(ServiceBindingTierOutcome::Done(
+                ServiceBindingH3Attempt::Reused(Box::new(conn)),
+            )),
+            Ok(None) => Ok(ServiceBindingTierOutcome::Done(
+                ServiceBindingH3Attempt::Reroute,
+            )),
+            Err(error) => {
+                record_miss();
+                if should_propagate_candidate_error(&error) {
+                    Err(error)
+                } else {
+                    Ok(ServiceBindingTierOutcome::Failed(error))
+                }
+            }
+        }
+    }
+}
+
+impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
+    /// Attempt to establish (or reuse) an HTTP/3 connection for one RFC 9460
+    /// `Quic` candidate across Additional glue, `A`/`AAAA`, and IP hints.
+    pub(super) async fn try_establish_service_binding_h3_candidate(
+        &self,
+        context: ServiceBindingH3Context<'_>,
+    ) -> Result<ServiceBindingH3Attempt, AioductError> {
+        let ServiceBindingH3Context {
+            candidate,
+            answer,
+            cand_key,
+            alt_match_key,
+            endpoint,
+            direct,
+            reuse,
+            alias_tls,
+            excluded,
+            pool_miss_recorded,
+            connection_deadline,
+        } = context;
+
+        let dialer = H3ServiceBindingDialer {
+            engine: self,
+            candidate,
+            cand_key,
+            alt_match_key,
+            endpoint,
+            direct,
+            reuse,
+            alias_tls,
+            excluded,
+            pool_miss_recorded,
+        };
+        match run_three_tier_service_binding::<R, _, _>(
+            &self.core,
+            answer,
+            candidate,
+            direct.observer,
+            connection_deadline,
+            dialer,
+        )
+        .await?
+        {
+            ThreeTierOutcome::Done(attempt) => Ok(attempt),
+            ThreeTierOutcome::Failed {
+                error,
+                authoritative_target_attempted,
+            } => Ok(ServiceBindingH3Attempt::Failed {
+                error,
+                authoritative_target_attempted,
+            }),
+        }
+    }
+
+    /// Send `request` on an acquired HTTP/3 connection, handling 421 `Alt-Svc`
+    /// eviction, `ProvenUnprocessed` replay, and `H3_VERSION_FALLBACK`.
+    pub(super) async fn send_acquired_h3(
+        &self,
+        acquired: H3Acquisition,
+        mut request: Request<BoxBodySend>,
+        context: SendAcquiredH3Context<'_>,
+    ) -> Result<DispatchOutcome<BoxBodySend>, AioductError> {
+        let SendAcquiredH3Context {
+            pool_key,
+            alt_svc_match_key,
+            used_alt_svc,
+            allow_h3_version_fallback,
+            original_uri,
+            replay_body,
+            timeouts,
+            write_timeout,
+            first_byte_timeout,
+            sign_stale_retries,
+            body_replayability,
+            replay_policy,
+            attempt_observer,
+            budget,
+            retry_peers,
+            mut recovery,
+            capture_retry_after_receipt,
+        } = context;
+
+        let (mut pooled, source) = match acquired {
+            H3Acquisition::Fresh(conn) => (conn, ConnectionSource::Fresh),
+            H3Acquisition::Reuse(conn) => (conn, ConnectionSource::Reused),
+        };
+        let saved_request = body_replayability
+            .can_reproduce()
+            .then(|| ReplayableRequestHead::capture(&request));
+        let req_method = request.method().clone();
+        let req_body_empty = request.body().is_end_stream();
+        observe_connection_acquired(&pooled, source, attempt_observer);
+        recovery.guard_h3_opening(&mut request);
+        budget.sending(&pooled, retry_peers);
+        let result = self
+            .try_send_on_pooled_connection_with_first_byte_timeout(
+                &mut pooled,
+                request,
+                original_uri.clone(),
+                write_timeout,
+                first_byte_timeout,
+            )
+            .await;
+
+        let (error, original) = match result {
+            Ok(mut resp) => {
+                self.core.alt_svc_cache.observe_h3_response(
+                    alt_svc_match_key.unwrap_or(&pool_key),
+                    used_alt_svc,
+                    resp.status(),
+                );
+                resp.set_remote_addr(pooled.remote_addr);
+                resp.set_tls_info(pooled.tls_info.clone());
+                return Ok(DispatchOutcome::Response(
+                    self.finish_response_with_receipt(
+                        pool_key,
+                        pooled,
+                        resp,
+                        &req_method,
+                        req_body_empty,
+                        RetryAfterReceipt::from_bool(capture_retry_after_receipt),
+                    )
+                    .await,
+                ));
+            }
+            Err(
+                PooledSendOutcome::PreSubmitRejected { error, request }
+                | PooledSendOutcome::Recovered { error, request },
+            ) => (error, Some(request)),
+            Err(PooledSendOutcome::Failed(error)) => (error, None),
+        };
+        let evidence = replay_evidence(&error);
+        if HttpEngineCore::should_evict_after_send_failure(&pooled, &error) {
+            pooled.retire_multiplex_transport();
+        }
+        let reason = match evidence {
+            Some(H3ReplayEvidence::ProvenUnprocessed) if original.is_some() => {
+                ReplayReason::ExactRequestRecovered
+            }
+            Some(H3ReplayEvidence::ProvenUnprocessed) => ReplayReason::ProvenUnprocessed,
+            Some(H3ReplayEvidence::VersionFallback) if allow_h3_version_fallback => {
+                ReplayReason::VersionFallback
+            }
+            _ => return Err(error),
+        };
+        if !budget.claim(replay_policy, reason) {
+            return Err(error);
+        }
+        budget.peers.record(&pooled);
+        drop(pooled);
+        recovery = timeouts.recovery_deadline(first_byte_timeout);
+        recovery.check()?;
+        if let Some(original) = original {
+            return Ok(DispatchOutcome::Retry(*original));
+        }
+        let Some(saved_request) = saved_request else {
+            return Err(error);
+        };
+        observe_transport_retry(&error, budget.reason(), attempt_observer);
+        request = self
+            .rebuild_request(
+                saved_request,
+                replay_body,
+                original_uri,
+                attempt_observer,
+                sign_stale_retries,
+                recovery,
+            )
+            .await?;
+        Ok(DispatchOutcome::Retry(request))
     }
 }
 

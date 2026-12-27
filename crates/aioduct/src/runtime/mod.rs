@@ -48,6 +48,20 @@ use futures_util::stream;
 use self::endpoint_resolution::static_list_answers;
 use crate::AioductError;
 
+/// Crate-internal token passed to `#[doc(hidden)]` [`Resolve`] capability
+/// hooks.
+///
+/// The private field prevents external callers from constructing the token; the
+/// associated `#[doc(hidden)]` trait methods are crate-internal implementation
+/// details excluded from SemVer guarantees.
+#[cfg(feature = "rustls")]
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct ResolveInternalToken(());
+
+#[cfg(feature = "rustls")]
+pub(crate) const RESOLVE_INTERNAL_TOKEN: ResolveInternalToken = ResolveInternalToken(());
+
 /// DNS resolver trait shared across all native runtimes (`tokio`, `smol`, `compio`).
 ///
 /// Implement [`Resolve::resolve`] to override a runtime's default hostname
@@ -94,14 +108,67 @@ pub trait Resolve: Send + Sync + 'static {
 
     /// Plan an RFC 9460 SVCB or HTTPS service-binding lookup for `query`.
     ///
-    /// Implementations that do not support SVCB / HTTPS queries (such as OS
-    /// `getaddrinfo`-backed resolvers) yield [`AioductError::Unsupported`]
-    /// here by default. Built-in `DnsResolver` and combinators
-    /// ([`StaticResolver`], [`FallbackResolver`]) preserve plan structure
-    /// across all [`RuntimeCompletion`] runtimes via
+    /// `HttpEngine` consults this automatically on direct `https://` requests
+    /// when `https_service_binding` is enabled (the default) and the `rustls`
+    /// feature is active. Implementations that do not support SVCB / HTTPS
+    /// queries (such as OS `getaddrinfo`-backed resolvers) yield
+    /// [`AioductError::Unsupported`] here by default. Built-in `DnsResolver`
+    /// and combinators ([`StaticResolver`], [`FallbackResolver`]) preserve
+    /// plan structure across all [`RuntimeCompletion`] runtimes via
     /// [`ServiceBindingPlan::drive`].
     fn resolve_service_binding(&self, _query: ServiceBindingQuery) -> ServiceBindingPlan {
         ServiceBindingPlan::unsupported()
+    }
+
+    /// Return `true` when this resolver may produce non-`Unsupported`
+    /// service-binding answers; `false` allows `HttpEngine` to short-circuit
+    /// `HTTPS` queries with zero allocation or observer noise.
+    #[cfg(feature = "rustls")]
+    #[doc(hidden)]
+    fn __supports_service_binding(&self, _token: ResolveInternalToken) -> bool {
+        true
+    }
+
+    /// Return `Some(true)` if this resolver handles `request` on a
+    /// cryptographically protected pre-query route, `Some(false)` if it
+    /// handles `request` locally/unprotected, or `None` if it delegates to a
+    /// fallback resolver.
+    #[cfg(feature = "rustls")]
+    #[doc(hidden)]
+    fn __is_resolve_pre_query_protected(
+        &self,
+        _request: &ResolveRequest,
+        _token: ResolveInternalToken,
+    ) -> Option<bool> {
+        Some(false)
+    }
+
+    /// Return `Some(true)` if this resolver handles `query` on a
+    /// cryptographically protected pre-query route, `Some(false)` if it
+    /// handles `query` locally/unprotected, or `None` if it does not handle
+    /// service-binding queries (e.g. falls back to a secondary resolver).
+    #[cfg(feature = "rustls")]
+    #[doc(hidden)]
+    fn __is_service_binding_pre_query_protected(
+        &self,
+        _query: &ServiceBindingQuery,
+        _token: ResolveInternalToken,
+    ) -> Option<bool> {
+        None
+    }
+
+    /// Return `true` when non-SVCB resolution of `origin_host` tries
+    /// `dns_target` as its first lookup candidate (i.e. search-list expansion
+    /// does not prepend a different candidate ahead of `dns_target`).
+    #[cfg(feature = "rustls")]
+    #[doc(hidden)]
+    fn __origin_resolves_directly(
+        &self,
+        _origin_host: &str,
+        _dns_target: &str,
+        _token: ResolveInternalToken,
+    ) -> bool {
+        true
     }
 }
 
@@ -114,10 +181,20 @@ where
         let deadline = request.deadline;
         ResolvePlan::from_future((self)(request)).with_deadline(deadline)
     }
+
+    #[cfg(feature = "rustls")]
+    fn __supports_service_binding(&self, _token: ResolveInternalToken) -> bool {
+        false
+    }
 }
 
 /// A resolver that maps specific hostnames to fixed socket addresses,
 /// falling back to an inner resolver for unmatched hosts.
+///
+/// Hostname matching is ASCII case-insensitive and ignores a single trailing
+/// DNS root dot (`.`). For [`Resolve::resolve_service_binding`], matched
+/// hostnames return an empty [`ServiceBindingAnswer`] without consulting the
+/// fallback so pinned hosts stay on their static addresses.
 pub struct StaticResolver {
     overrides: HashMap<String, Vec<SocketAddr>>,
     fallback: Option<Arc<dyn Resolve>>,
@@ -141,31 +218,39 @@ impl StaticResolver {
         }
     }
 
+    fn normalize_override_key(host: &str) -> Option<String> {
+        let stripped = host.strip_suffix('.').unwrap_or(host);
+        if stripped.is_empty() {
+            return None;
+        }
+        Some(stripped.to_ascii_lowercase())
+    }
+
     /// Add a static override for the given hostname.
+    ///
+    /// Keys are normalized to ASCII lowercase with a single trailing root dot
+    /// stripped; empty and bare `"."` hostnames are ignored.
     pub fn add(&mut self, host: String, addrs: Vec<SocketAddr>) {
-        self.overrides.insert(host, addrs);
+        if let Some(key) = Self::normalize_override_key(&host) {
+            self.overrides.insert(key, addrs);
+        }
+    }
+
+    fn lookup_override(&self, host: &str) -> Option<&[SocketAddr]> {
+        let key = Self::normalize_override_key(host)?;
+        self.overrides.get(&key).map(Vec::as_slice)
     }
 
     fn has_override_for_dns_host(&self, host: &str) -> bool {
-        let target = host.strip_suffix('.').unwrap_or(host);
-        if target.is_empty() {
-            return false;
-        }
-        if self.overrides.contains_key(host) {
-            return true;
-        }
-        self.overrides.keys().any(|key| {
-            let key_norm = key.strip_suffix('.').unwrap_or(key);
-            !key_norm.is_empty() && key_norm.eq_ignore_ascii_case(target)
-        })
+        self.lookup_override(host).is_some()
     }
 }
 
 impl Resolve for StaticResolver {
     fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
         let deadline = request.deadline;
-        if let Some(addrs) = self.overrides.get(&request.host) {
-            let filtered = request.address_family.apply(addrs.clone());
+        if let Some(addrs) = self.lookup_override(&request.host) {
+            let filtered = request.address_family.apply(addrs.to_vec());
             return ResolvePlan::ready(Ok(filtered)).with_deadline(deadline);
         }
         if let Some(ref fallback) = self.fallback {
@@ -182,8 +267,8 @@ impl Resolve for StaticResolver {
     }
 
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
-        if let Some(addresses) = self.overrides.get(&query.host) {
-            return static_list_answers(ready(Ok(addresses.clone())), query);
+        if let Some(addresses) = self.lookup_override(&query.host) {
+            return static_list_answers(ready(Ok(addresses.to_vec())), query);
         }
         if let Some(ref fallback) = self.fallback {
             return EndpointPlan::delegate(fallback.clone(), query);
@@ -206,9 +291,61 @@ impl Resolve for StaticResolver {
                 .with_deadline(deadline);
         }
         if let Some(ref fallback) = self.fallback {
-            return ServiceBindingPlan::delegate(fallback.clone(), query);
+            return fallback
+                .resolve_service_binding(query)
+                .with_deadline(deadline);
         }
         ServiceBindingPlan::unsupported().with_deadline(deadline)
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __supports_service_binding(&self, token: ResolveInternalToken) -> bool {
+        self.fallback
+            .as_ref()
+            .is_some_and(|fallback| fallback.__supports_service_binding(token))
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __is_resolve_pre_query_protected(
+        &self,
+        request: &ResolveRequest,
+        token: ResolveInternalToken,
+    ) -> Option<bool> {
+        if self.has_override_for_dns_host(&request.host) {
+            return Some(false);
+        }
+        self.fallback
+            .as_ref()
+            .and_then(|fallback| fallback.__is_resolve_pre_query_protected(request, token))
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __is_service_binding_pre_query_protected(
+        &self,
+        query: &ServiceBindingQuery,
+        token: ResolveInternalToken,
+    ) -> Option<bool> {
+        if self.has_override_for_dns_host(&query.host) {
+            return Some(false);
+        }
+        self.fallback
+            .as_ref()
+            .and_then(|fallback| fallback.__is_service_binding_pre_query_protected(query, token))
+    }
+
+    #[cfg(feature = "rustls")]
+    fn __origin_resolves_directly(
+        &self,
+        origin_host: &str,
+        dns_target: &str,
+        token: ResolveInternalToken,
+    ) -> bool {
+        if self.has_override_for_dns_host(origin_host) {
+            return true;
+        }
+        self.fallback.as_ref().is_none_or(|fallback| {
+            fallback.__origin_resolves_directly(origin_host, dns_target, token)
+        })
     }
 }
 
@@ -918,6 +1055,338 @@ mod plan_tests {
 
         drive_suite::<TestRuntime>();
         drive_suite::<LocalOnlyRuntime>();
+    }
+
+    #[cfg(all(feature = "dns", feature = "dot", feature = "rustls"))]
+    #[test]
+    fn pre_query_protection_respects_split_dns_routes_and_pre_poll_expiry() {
+        use std::net::Ipv4Addr;
+        use std::pin::pin;
+
+        use crate::dns::{DnsConfig, DnsResolver, DomainRoute, LookupSource, NameServer};
+
+        let udp = NameServer::udp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53))).unwrap();
+        let dot = NameServer::dot(
+            SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 853)),
+            "dot.corp.internal",
+        )
+        .unwrap();
+        let route = DomainRoute::new("corp.internal", [dot.clone()]).unwrap();
+        let split_cfg = DnsConfig::from_name_servers([udp])
+            .with_domain_route(route)
+            .with_search(["corp.internal"])
+            .with_ndots(1)
+            .with_lookup_order([LookupSource::Dns]);
+        let split_dns = DnsResolver::from_config(split_cfg);
+
+        // 1. Public host (>= ndots) routes to global plaintext UDP, NOT the
+        //    unrelated split-DNS DoT route.
+        let pub_resolve = pin!(
+            split_dns
+                .resolve(ResolveRequest::new("public.example", 443))
+                .drive::<TestRuntime>()
+        );
+        assert!(!pub_resolve.as_ref().was_cryptographically_protected());
+        let pub_sb = pin!(
+            split_dns
+                .resolve_service_binding(ServiceBindingQuery::https("public.example", 443))
+                .drive::<TestRuntime>()
+        );
+        assert!(!pub_sb.as_ref().was_cryptographically_protected());
+
+        // 2. Host under `corp.internal` and relative single-label host expanded
+        //    via `search = ["corp.internal"]` route to DoT.
+        let corp_resolve = pin!(
+            split_dns
+                .resolve(ResolveRequest::new("svc.corp.internal", 443))
+                .drive::<TestRuntime>()
+        );
+        assert!(corp_resolve.as_ref().was_cryptographically_protected());
+        let corp_sb = pin!(
+            split_dns
+                .resolve_service_binding(ServiceBindingQuery::https("svc.corp.internal", 8443))
+                .drive::<TestRuntime>()
+        );
+        assert!(corp_sb.as_ref().was_cryptographically_protected());
+
+        let short_sb = pin!(
+            split_dns
+                .resolve_service_binding(ServiceBindingQuery::https("intranet", 443))
+                .drive::<TestRuntime>()
+        );
+        assert!(short_sb.as_ref().was_cryptographically_protected());
+
+        // 3. Pre-poll expired deadline preserves protection both before and
+        //    after polling across DnsResolver, StaticResolver, and FallbackResolver.
+        let past = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .unwrap();
+        let dot_only = DnsResolver::from_config(
+            DnsConfig::from_name_servers([dot]).with_lookup_order([LookupSource::Dns]),
+        );
+
+        let mut static_wrapped = StaticResolver::with_fallback(dot_only.clone());
+        static_wrapped.add(
+            "pinned.example".to_owned(),
+            vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 443))],
+        );
+        let pinned_fut = pin!(
+            static_wrapped
+                .resolve(ResolveRequest::new("pinned.example", 443))
+                .drive::<TestRuntime>()
+        );
+        assert!(!pinned_fut.as_ref().was_cryptographically_protected());
+
+        TestRuntime::block_on(async {
+            let mut expired_sb = pin!(
+                dot_only
+                    .resolve_service_binding(
+                        ServiceBindingQuery::https("expired.example", 443)
+                            .with_deadline(Some(past))
+                    )
+                    .drive::<TestRuntime>()
+            );
+            assert!(expired_sb.as_ref().was_cryptographically_protected());
+            assert!(matches!(
+                expired_sb.as_mut().await,
+                Err(AioductError::Timeout)
+            ));
+            assert!(expired_sb.as_ref().was_cryptographically_protected());
+
+            let fb = FallbackResolver::new(dot_only.clone(), StaticResolver::new(None));
+            let mut expired_fb_res = pin!(
+                fb.resolve(ResolveRequest::new("expired.example", 443).with_deadline(Some(past)))
+                    .drive::<TestRuntime>()
+            );
+            assert!(expired_fb_res.as_ref().was_cryptographically_protected());
+            assert!(matches!(
+                expired_fb_res.as_mut().await,
+                Err(AioductError::Timeout)
+            ));
+            assert!(expired_fb_res.as_ref().was_cryptographically_protected());
+
+            let fb_static = FallbackResolver::new(static_wrapped, StaticResolver::new(None));
+            let mut expired_fb_static = pin!(
+                fb_static
+                    .resolve_service_binding(
+                        ServiceBindingQuery::https("unpinned.example", 443)
+                            .with_deadline(Some(past))
+                    )
+                    .drive::<TestRuntime>()
+            );
+            assert!(expired_fb_static.as_ref().was_cryptographically_protected());
+            assert!(matches!(
+                expired_fb_static.as_mut().await,
+                Err(AioductError::Timeout)
+            ));
+            assert!(expired_fb_static.as_ref().was_cryptographically_protected());
+
+            // 4. `StaticResolver::new(Some(Arc::new(dot)))` and
+            //    `FallbackResolver(StaticResolver::new(None) | SystemResolver, dot)`
+            //    propagate pre-query protection through `Resolve` internal hooks.
+            let static_arc_dot = StaticResolver::new(Some(Arc::new(dot_only.clone())));
+            assert!(static_arc_dot.__supports_service_binding(RESOLVE_INTERNAL_TOKEN));
+            let mut expired_static_arc = pin!(
+                static_arc_dot
+                    .resolve_service_binding(
+                        ServiceBindingQuery::https("arc.example", 443).with_deadline(Some(past))
+                    )
+                    .drive::<TestRuntime>()
+            );
+            assert!(
+                expired_static_arc
+                    .as_ref()
+                    .was_cryptographically_protected()
+            );
+            assert!(matches!(
+                expired_static_arc.as_mut().await,
+                Err(AioductError::Timeout)
+            ));
+            assert!(
+                expired_static_arc
+                    .as_ref()
+                    .was_cryptographically_protected()
+            );
+
+            let fb_none_dot = FallbackResolver::new(StaticResolver::new(None), dot_only.clone());
+            assert!(fb_none_dot.__supports_service_binding(RESOLVE_INTERNAL_TOKEN));
+            let mut expired_fb_none_resolve = pin!(
+                fb_none_dot
+                    .resolve(ResolveRequest::new("sec-dot.example", 443).with_deadline(Some(past)))
+                    .drive::<TestRuntime>()
+            );
+            assert!(
+                expired_fb_none_resolve
+                    .as_ref()
+                    .was_cryptographically_protected()
+            );
+            assert!(matches!(
+                expired_fb_none_resolve.as_mut().await,
+                Err(AioductError::Timeout)
+            ));
+            assert!(
+                expired_fb_none_resolve
+                    .as_ref()
+                    .was_cryptographically_protected()
+            );
+
+            let mut expired_fb_none_dot = pin!(
+                fb_none_dot
+                    .resolve_service_binding(
+                        ServiceBindingQuery::https("sec-dot.example", 443)
+                            .with_deadline(Some(past))
+                    )
+                    .drive::<TestRuntime>()
+            );
+            assert!(
+                expired_fb_none_dot
+                    .as_ref()
+                    .was_cryptographically_protected()
+            );
+            assert!(matches!(
+                expired_fb_none_dot.as_mut().await,
+                Err(AioductError::Timeout)
+            ));
+            assert!(
+                expired_fb_none_dot
+                    .as_ref()
+                    .was_cryptographically_protected()
+            );
+
+            // Local StaticResolver override inside FallbackResolver must NOT
+            // falsely report protected DNS for the overridden host.
+            let mut static_local = StaticResolver::new(None);
+            static_local.add(
+                "local-override.example".to_owned(),
+                vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 443))],
+            );
+            let fb_local_dot = FallbackResolver::new(static_local, dot_only.clone());
+            let pinned_sb = pin!(
+                fb_local_dot
+                    .resolve_service_binding(ServiceBindingQuery::https(
+                        "local-override.example",
+                        443
+                    ))
+                    .drive::<TestRuntime>()
+            );
+            assert!(!pinned_sb.as_ref().was_cryptographically_protected());
+
+            // Custom A-only resolver inheriting default `resolve_service_binding`
+            // (Unsupported) inside `FallbackResolver(custom, dot)` must still
+            // inherit `dot`'s pre-query protection.
+            struct CustomAOnlyResolver;
+            impl Resolve for CustomAOnlyResolver {
+                fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                    ResolvePlan::ready(Ok(vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 443))]))
+                }
+            }
+            let fb_custom_dot = FallbackResolver::new(CustomAOnlyResolver, dot_only.clone());
+            let mut expired_fb_custom = pin!(
+                fb_custom_dot
+                    .resolve_service_binding(
+                        ServiceBindingQuery::https("custom-sec.example", 443)
+                            .with_deadline(Some(past))
+                    )
+                    .drive::<TestRuntime>()
+            );
+            assert!(expired_fb_custom.as_ref().was_cryptographically_protected());
+            assert!(matches!(
+                expired_fb_custom.as_mut().await,
+                Err(AioductError::Timeout)
+            ));
+            assert!(expired_fb_custom.as_ref().was_cryptographically_protected());
+
+            let fb_sys_dot = FallbackResolver::new(SystemResolver, dot_only.clone());
+            assert!(fb_sys_dot.__supports_service_binding(RESOLVE_INTERNAL_TOKEN));
+            let mut expired_fb_sys_dot = pin!(
+                fb_sys_dot
+                    .resolve_service_binding(
+                        ServiceBindingQuery::https("sys-sec.example", 443)
+                            .with_deadline(Some(past))
+                    )
+                    .drive::<TestRuntime>()
+            );
+            assert!(
+                expired_fb_sys_dot
+                    .as_ref()
+                    .was_cryptographically_protected()
+            );
+            assert!(matches!(
+                expired_fb_sys_dot.as_mut().await,
+                Err(AioductError::Timeout)
+            ));
+            assert!(
+                expired_fb_sys_dot
+                    .as_ref()
+                    .was_cryptographically_protected()
+            );
+
+            // 5. Protected primary hitting pre-poll expiry preserves Timeout even
+            //    when secondary returns `Ok(ServiceBindingAnswer::empty())`.
+            struct EmptyServiceBindingResolver;
+            impl Resolve for EmptyServiceBindingResolver {
+                fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                    ResolvePlan::ready(Ok(Vec::new()))
+                }
+                fn resolve_service_binding(
+                    &self,
+                    _query: ServiceBindingQuery,
+                ) -> ServiceBindingPlan {
+                    ServiceBindingPlan::ready(Ok(ServiceBindingAnswer::empty()))
+                }
+            }
+
+            let fb_empty_sec = FallbackResolver::new(dot_only.clone(), EmptyServiceBindingResolver);
+            let mut expired_over_empty = pin!(
+                fb_empty_sec
+                    .resolve_service_binding(
+                        ServiceBindingQuery::https("empty-sec.example", 443)
+                            .with_deadline(Some(past))
+                    )
+                    .drive::<TestRuntime>()
+            );
+            assert!(
+                expired_over_empty
+                    .as_ref()
+                    .was_cryptographically_protected()
+            );
+            assert!(matches!(
+                expired_over_empty.as_mut().await,
+                Err(AioductError::Timeout)
+            ));
+            assert!(
+                expired_over_empty
+                    .as_ref()
+                    .was_cryptographically_protected()
+            );
+
+            // 6. SystemResolver, runtime DefaultResolvers, and closure resolvers
+            //    advertise no service-binding support for the zero-alloc fast path.
+            assert!(!SystemResolver.__supports_service_binding(RESOLVE_INTERNAL_TOKEN));
+            let closure_resolver = |_req: ResolveRequest| async { Ok(Vec::new()) };
+            assert!(!closure_resolver.__supports_service_binding(RESOLVE_INTERNAL_TOKEN));
+            assert!(!StaticResolver::new(None).__supports_service_binding(RESOLVE_INTERNAL_TOKEN));
+            assert!(
+                !StaticResolver::new(Some(Arc::new(SystemResolver)))
+                    .__supports_service_binding(RESOLVE_INTERNAL_TOKEN)
+            );
+            #[cfg(feature = "tokio")]
+            assert!(
+                !crate::runtime::tokio_rt::DefaultResolver
+                    .__supports_service_binding(RESOLVE_INTERNAL_TOKEN)
+            );
+            #[cfg(feature = "smol")]
+            assert!(
+                !crate::runtime::smol_rt::DefaultResolver
+                    .__supports_service_binding(RESOLVE_INTERNAL_TOKEN)
+            );
+            #[cfg(feature = "compio")]
+            assert!(
+                !crate::runtime::compio_rt::DefaultResolver
+                    .__supports_service_binding(RESOLVE_INTERNAL_TOKEN)
+            );
+        })
+        .unwrap();
     }
 }
 

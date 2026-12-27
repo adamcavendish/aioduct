@@ -295,6 +295,42 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         self
     }
 
+    /// Enable or disable RFC 9460 `HTTPS` DNS service-binding resolution for
+    /// direct `https://` requests (default: `true`).
+    ///
+    /// Requires the `rustls` feature to take effect (with `dns` for the
+    /// built-in `DnsResolver` and `http3` for QUIC `alpn=h3` discovery and
+    /// `Alt-Svc` reconciliation). When enabled and the configured [`Resolve`]
+    /// implements
+    /// [`Resolve::resolve_service_binding`](crate::Resolve::resolve_service_binding)
+    /// (for example `DnsResolver` or a custom resolver), the engine consults
+    /// `HTTPS` (`TYPE65`) records to honor `TargetName`, `port`, `alpn`,
+    /// `no-default-alpn`, `AliasMode` targets, Additional-section glue, and
+    /// `ipv4hint`/`ipv6hint` fallback while keeping TLS SNI, certificate
+    /// validation, and HTTP `Host`/`:authority` anchored to the original URI
+    /// authority (RFC 9460 §9.4).
+    ///
+    /// `HTTPS` and `TargetName` lookups share the request's `connect_timeout`
+    /// and overall `timeout` budgets. When DNS responses are cryptographically
+    /// protected (DoT, DoH, or DNSSEC `trust_ad`), `SERVFAIL`, authentication,
+    /// transport, or timeout failures fail closed per RFC 9460 §3.1; plaintext
+    /// failures fall back to ordinary address resolution.
+    ///
+    /// Resolvers without service-binding support (such as the default system
+    /// resolver) fall back directly to ordinary address resolution with no
+    /// extra network traffic. Set this to `false` to bypass `HTTPS` record
+    /// queries entirely (for example behind legacy recursive resolvers that
+    /// mishandle `TYPE65` queries).
+    ///
+    /// Disabled automatically for proxied requests (RFC 9460 §3.2), requests
+    /// with TLS SNI disabled (RFC 9460 §9.4), IP literals, Unix sockets,
+    /// `force_addr`, and client-side load balancing. Plain `http://` requests
+    /// are never implicitly upgraded.
+    pub fn https_service_binding(mut self, enable: bool) -> Self {
+        self.https_service_binding = enable;
+        self
+    }
+
     /// Set the User-Agent header for all requests.
     pub fn user_agent(mut self, value: impl AsRef<str>) -> Self {
         match HeaderValue::from_str(value.as_ref()) {

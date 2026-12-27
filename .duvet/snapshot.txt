@@ -3476,10 +3476,30 @@ SPECIFICATION: references/rfc/rfc9460.txt
     TEXT[!MUST,implementation,test]:    For ServiceMode SVCB RRs, if TargetName has the value ".", then the
     TEXT[!MUST,implementation,test]:    owner name of this record MUST be used as the effective TargetName.
 
+  SECTION: [Client Behavior](#section-3)
+    TEXT[implementation,test]:    4.  If one or more "compatible" (Section 8) ServiceMode records are
+    TEXT[implementation,test]:        returned, these represent the alternative endpoints.  Sort the
+    TEXT[implementation,test]:        records by ascending SvcPriority.
+    TEXT[!MUST,implementation,test]:    Once SVCB resolution has concluded, whether successful or not, if at
+    TEXT[!MUST,implementation,test]:    least one AliasMode record was processed, SVCB-optional clients SHALL
+    TEXT[!MUST,implementation,test]:    append to the list of endpoints an endpoint consisting of the final
+    TEXT[!MUST,implementation,test]:    value of $QNAME, the authority endpoint's port number, and no
+    TEXT[!MUST,implementation,test]:    SvcParams.
+
   SECTION: [Handling Resolution Failures](#section-3.1)
+    TEXT[!SHOULD,implementation,test]:    If DNS responses are cryptographically protected (e.g., using DNSSEC
+    TEXT[!SHOULD,implementation,test]:    or TLS [DoT] [DoH]) and SVCB resolution fails due to an
+    TEXT[!SHOULD,implementation,test]:    authentication error, SERVFAIL response, transport error, or timeout,
+    TEXT[!SHOULD,implementation,test]:    the client SHOULD abandon its attempt to reach the service, even if
+    TEXT[!SHOULD,implementation,test]:    the client is SVCB-optional.
     TEXT[!MUST,implementation,test]:    If the client is unable to complete SVCB resolution due to its chain
     TEXT[!MUST,implementation,test]:    length limit, the client MUST fall back to the authority endpoint, as
     TEXT[!MUST,implementation,test]:    if the service's SVCB record did not exist.
+
+  SECTION: [Clients Using a Proxy](#section-3.2)
+    TEXT[!MUST,implementation,test]: If this is not possible, SVCB-optional clients MUST
+    TEXT[!MUST,implementation,test]:    disable SVCB resolution entirely, and SVCB-reliant clients MUST treat
+    TEXT[!MUST,implementation,test]:    the configuration as invalid.
 
   SECTION: [General Requirements](#section-4.3)
     TEXT[!SHOULD,implementation,test]:    According to Section 5.4.1 of [RFC2181], "Unauthenticated RRs
@@ -3492,6 +3512,12 @@ SPECIFICATION: references/rfc/rfc9460.txt
     TEXT[!SHOULD,implementation,test]: Responses in the
     TEXT[!SHOULD,implementation,test]:    Additional section of a SVCB response SHOULD be placed in cache
     TEXT[!SHOULD,implementation,test]:    before performing any follow-up queries.
+
+  SECTION: [Optimistic Pre-connection and Connection Reuse](#section-5.1)
+    TEXT[!MAY,implementation,test]:    A SVCB record is consistent with a connection if the client would
+    TEXT[!MAY,implementation,test]:    attempt an equivalent connection when making use of that record.  If
+    TEXT[!MAY,implementation,test]:    a SVCB record is consistent with an active or in-progress connection
+    TEXT[!MAY,implementation,test]:    C, the client MAY prefer that record and use C as its connection.
 
   SECTION: [SVCB-Compatible RR Types](#section-6)
     TEXT[implementation,test]:    An RR type is called "SVCB-compatible" if it permits an
@@ -3517,13 +3543,36 @@ SPECIFICATION: references/rfc/rfc9460.txt
     TEXT[!MUST,implementation,test]:    also be specified in order for the RR to be "self-consistent"
     TEXT[!MUST,implementation,test]:    (Section 2.4.3).
 
+  SECTION: [Use](#section-7.1.2)
+    TEXT[!MUST,implementation,test]:    1.  Let SVCB-ALPN-Intersection be the set of protocols in the SVCB
+    TEXT[!MUST,implementation,test]:        ALPN set that the client supports.
+    TEXT[!MUST,implementation,test]:    2.  Let Intersection-Transports be the set of transports (e.g., TLS,
+    TEXT[!MUST,implementation,test]:        DTLS, QUIC) implied by the protocols in SVCB-ALPN-Intersection.
+    TEXT[!MUST,implementation,test]:    3.  For each transport in Intersection-Transports, construct a
+    TEXT[!MUST,implementation,test]:        ProtocolNameList containing the Identification Sequences of all
+    TEXT[!MUST,implementation,test]:        the client's supported ALPN protocols for that transport, without
+    TEXT[!MUST,implementation,test]:        regard to the SVCB ALPN set.
+
   SECTION: ["port"](#section-7.2)
+    TEXT[!MUST,implementation,test]:    The "port" SvcParamKey defines the TCP or UDP port that should be
+    TEXT[!MUST,implementation,test]:    used to reach this alternative endpoint.  If this key is not present,
+    TEXT[!MUST,implementation,test]:    clients SHALL use the authority endpoint's port number.
     TEXT[implementation,test]:    The wire format of the SvcParamValue is the corresponding 2-octet
     TEXT[implementation,test]:    numeric value in network byte order.
 
   SECTION: ["ipv4hint" and "ipv6hint"](#section-7.3)
+    TEXT[test]:    The "ipv4hint" and "ipv6hint" keys convey IP addresses that clients
+    TEXT[test]:    MAY use to reach the service.
+    TEXT[!SHOULD,implementation,test]: If A and AAAA records for TargetName
+    TEXT[!SHOULD,implementation,test]:    are locally available, the client SHOULD ignore these hints.
+    TEXT[test]:    Otherwise, clients SHOULD perform A and/or AAAA queries for
+    TEXT[test]:    TargetName per Section 3, and clients SHOULD use the IP address in
+    TEXT[test]:    those responses for future connections.
     TEXT[implementation,test]:    The wire format for each parameter is a sequence of IP addresses in
     TEXT[implementation,test]:    network byte order (for the respective address family).
+    TEXT[!SHOULD,implementation,test]: Like an A or
+    TEXT[!SHOULD,implementation,test]:    AAAA RRset, the list of addresses represents an unordered collection,
+    TEXT[!SHOULD,implementation,test]:    and clients SHOULD pick addresses to use in a random order.
     TEXT[implementation,test]: An empty
     TEXT[implementation,test]:    list of addresses is invalid.
 
@@ -3548,12 +3597,32 @@ SPECIFICATION: references/rfc/rfc9460.txt
     TEXT[!MUST,implementation,test]:    defined as a SVCB-compatible RR type, specific to the "https" and
     TEXT[!MUST,implementation,test]:    "http" schemes.  Clients MUST NOT perform SVCB queries or accept SVCB
     TEXT[!MUST,implementation,test]:    responses for "https" or "http" schemes.
+    TEXT[implementation,test]: The default set of ALPN IDs is the single value
+    TEXT[implementation,test]:    "http/1.1".  The "automatically mandatory" keys (Section 8) are
+    TEXT[implementation,test]:    "port" and "no-default-alpn".
 
   SECTION: [Query Names for HTTPS RRs](#section-9.1)
     TEXT[implementation,test]:    The HTTPS RR uses Port Prefix Naming (Section 2.3), with one
     TEXT[implementation,test]:    modification: if the scheme is "https" and the port is 443, then the
     TEXT[implementation,test]:    client's original QNAME is equal to the service name (i.e., the
     TEXT[implementation,test]:    origin's hostname), without any prefix labels.
+
+  SECTION: [Interaction with Alt-Svc](#section-9.3)
+    TEXT[!SHOULD,implementation,test]:    Clients that implement support for both Alt-Svc and HTTPS records and
+    TEXT[!SHOULD,implementation,test]:    are making a connection based on a cached Alt-Svc response SHOULD
+    TEXT[!SHOULD,implementation,test]:    retrieve any HTTPS records for the Alt-Svc alt-authority and ensure
+    TEXT[!SHOULD,implementation,test]:    that their connection attempts are consistent with both the Alt-Svc
+    TEXT[!SHOULD,implementation,test]:    parameters and any received HTTPS SvcParams.  If present, the HTTPS
+    TEXT[!SHOULD,implementation,test]:    record's TargetName and port are used for connection establishment
+    TEXT[!SHOULD,implementation,test]:    (per Section 3).
+
+  SECTION: [Requiring Server Name Indication](#section-9.4)
+    TEXT[!MUST,implementation,test]:    Clients MUST NOT use an HTTPS RR response unless the client supports
+    TEXT[!MUST,implementation,test]:    the TLS Server Name Indication (SNI) extension and indicates the
+    TEXT[!MUST,implementation,test]:    origin name in the TLS ClientHello (which might be encrypted via a
+    TEXT[!MUST,implementation,test]:    future specification such as [ECH]).
+    TEXT[implementation,test]:    Note that the TLS SNI (and also the HTTP "Host" or ":authority") will
+    TEXT[implementation,test]:    indicate the origin, not the TargetName.
 
   SECTION: [SVCB RR Type](#section-14.1)
     TEXT[implementation,test]:    Type:  SVCB

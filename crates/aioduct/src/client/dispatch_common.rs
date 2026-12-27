@@ -5,6 +5,9 @@
 //! across [`SendMode`] and [`LocalMode`] while preserving auto-`Send` for
 //! `SendMode` and `!Send` compatibility for `LocalMode`.
 
+#[cfg(feature = "rustls")]
+mod service_binding;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -23,6 +26,8 @@ use crate::observer::{
     AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase, Observer,
     PhaseSkipReason, PoolLookupResult,
 };
+#[cfg(feature = "rustls")]
+use crate::pool::RejectedAlias;
 use crate::pool::{
     ActiveReservation, DialCandidates, HttpConnection, PoolKey, PooledConnection, ProtocolHint,
     RetryPeers,
@@ -30,6 +35,8 @@ use crate::pool::{
 use crate::response::{Response, ResponseBody};
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::timeout::{FirstByte, TimeoutBodyMode, UploadProgress};
+#[cfg(feature = "rustls")]
+use crate::tls::RustlsConnector;
 
 use super::connect_protocol::ConnectProtocolMode;
 use super::connection_lifecycle::{
@@ -46,6 +53,18 @@ use super::proxy_connect::ProxyMode;
 use super::replay::{RequestReplayPolicy, StaleReplayBudget};
 use super::request_replay::ReplayableRequestHead;
 use super::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline, HttpEngine, HttpEngineCore};
+
+#[cfg(feature = "rustls")]
+pub(super) use service_binding::{
+    PooledServiceBindingContext, PooledServiceBindingOutcome, ServiceBindingDispatchState,
+    ServiceBindingReacquire, SingleTcpCandidateContext, SingleTcpCandidateOutcome,
+    TcpServiceBindingDispatchContext, TcpServiceBindingOutcome,
+};
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) use service_binding::{
+    ServiceBindingDialer, ServiceBindingTierOutcome, ThreeTierOutcome, check_candidate_deadline,
+    run_three_tier_service_binding,
+};
 
 /// RAII guard for a `LocalMode` H1 exchange: marks `LocalH1Handoff` as awaiting
 /// headers on start and resets it to `Idle` (releasing any parked upgrade
@@ -104,6 +123,21 @@ pub(super) trait DispatchTransportMode<R: RuntimeCompletion>:
         core: &HttpEngineCore<Self::BoxBody>,
         conn: &PooledConnection<Self::BoxBody>,
     ) -> bool;
+
+    #[cfg(feature = "rustls")]
+    fn checkout_verified_alias(
+        core: &HttpEngineCore<Self::BoxBody>,
+        key: &PoolKey,
+        addrs: &[SocketAddr],
+        excluded: Option<&RejectedAlias>,
+        tls: &RustlsConnector,
+    ) -> Option<PooledConnection<Self::BoxBody>>;
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn checkout_h3(
+        core: &HttpEngineCore<Self::BoxBody>,
+        key: &PoolKey,
+    ) -> Option<PooledConnection<Self::BoxBody>>;
 
     fn share_and_spawn_multiplex(
         core: &HttpEngineCore<Self::BoxBody>,
@@ -201,6 +235,28 @@ impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
             let _ = (core, conn);
             false
         }
+    }
+
+    #[cfg(feature = "rustls")]
+    #[inline]
+    fn checkout_verified_alias(
+        core: &HttpEngineCore<Self::BoxBody>,
+        key: &PoolKey,
+        addrs: &[SocketAddr],
+        excluded: Option<&RejectedAlias>,
+        tls: &RustlsConnector,
+    ) -> Option<PooledConnection<Self::BoxBody>> {
+        core.pool
+            .checkout_verified_alias(key, addrs, false, excluded, tls)
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[inline]
+    fn checkout_h3(
+        core: &HttpEngineCore<Self::BoxBody>,
+        key: &PoolKey,
+    ) -> Option<PooledConnection<Self::BoxBody>> {
+        core.pool.checkout_h3(key)
     }
 
     #[inline]
@@ -323,6 +379,27 @@ impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
         false
     }
 
+    #[cfg(feature = "rustls")]
+    #[inline]
+    fn checkout_verified_alias(
+        _core: &HttpEngineCore<Self::BoxBody>,
+        _key: &PoolKey,
+        _addrs: &[SocketAddr],
+        _excluded: Option<&RejectedAlias>,
+        _tls: &RustlsConnector,
+    ) -> Option<PooledConnection<Self::BoxBody>> {
+        None
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[inline]
+    fn checkout_h3(
+        _core: &HttpEngineCore<Self::BoxBody>,
+        _key: &PoolKey,
+    ) -> Option<PooledConnection<Self::BoxBody>> {
+        None
+    }
+
     #[inline]
     fn share_and_spawn_multiplex(
         core: &HttpEngineCore<Self::BoxBody>,
@@ -377,6 +454,7 @@ pub(super) struct PooledDispatchContext<'a> {
     pub(super) can_stale_retry: bool,
     pub(super) allow_h3_version_fallback: bool,
     pub(super) h3_advertised: bool,
+    pub(super) alt_svc_match_key: Option<&'a PoolKey>,
     pub(super) auto_h1_owner: Option<&'a PoolKey>,
     pub(super) recovery: DispatchDeadline,
     pub(super) attempt_observer: Option<&'a AttemptObserver>,
@@ -606,6 +684,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             can_stale_retry,
             allow_h3_version_fallback,
             h3_advertised,
+            alt_svc_match_key,
             auto_h1_owner,
             recovery,
             attempt_observer,
@@ -699,7 +778,12 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             &ctx,
         )? {
             PooledSendDecision::Response(resp) => {
-                M::observe_h3_response(&self.core, &pool_key, h3_advertised, resp.status());
+                M::observe_h3_response(
+                    &self.core,
+                    alt_svc_match_key.unwrap_or(&pool_key),
+                    h3_advertised,
+                    resp.status(),
+                );
                 if let Some(owner) = auto_h1_owner
                     && conn.key.as_ref() == Some(owner)
                 {

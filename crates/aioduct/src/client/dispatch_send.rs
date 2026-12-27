@@ -2,40 +2,41 @@
 mod alias;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 mod h3;
+#[cfg(feature = "rustls")]
+mod service_binding;
 
 use http::Request;
-#[cfg(all(feature = "http3", feature = "rustls"))]
-use http_body::Body as _;
 
 use crate::body::BoxBodySend;
 use crate::error::AioductError;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::h3_transport::{
-    Endpoints, H3Acquisition, H3ReplayEvidence, permits_tcp_fallback, replay_evidence,
-};
+use crate::h3_transport::{Endpoints, H3Acquisition, permits_tcp_fallback};
 #[cfg(any(unix, feature = "rustls"))]
 use crate::observer;
 use crate::observer::Observer;
-use crate::pool::{PoolKey, ProtocolHint, TcpAdmission, TcpReuse};
+#[cfg(any(
+    feature = "rustls",
+    all(unix, any(feature = "tokio", feature = "smol"))
+))]
+use crate::pool::ProtocolHint;
+use crate::pool::{PoolKey, TcpAdmission, TcpReuse};
 use crate::runtime::{ConnectorSend, RuntimePoll};
 
 #[cfg(feature = "rustls")]
 use super::HttpEngineCore;
-#[cfg(all(feature = "http3", feature = "rustls"))]
-use super::connection_lifecycle::{
-    ConnectionSource, PooledSendOutcome, observe_connection_acquired, observe_transport_retry,
-};
 use super::connection_lifecycle::{
     DispatchOutcome, observe_pool_lookup_result, observe_pool_lookup_start,
 };
 use super::direct::{BalancedConnection, DirectRoute};
+#[cfg(feature = "rustls")]
+use super::dispatch_common::ServiceBindingDispatchState;
 use super::dispatch_common::{
     EstablishTcpContext, FreshSendContext, PooledDispatchContext, PooledDispatchStep,
 };
 use super::dispatch_machine::{DispatchMode, DispatchRouteInput, DispatchRoutePlan};
 use super::execute_driver::DispatchRequestContext;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use super::replay::ReplayReason;
+use super::service_binding::{CanonicalEndpoint, request_allows_opportunistic_h3};
 use super::{ConnectionDeadline, FreshConnectionRequired, HttpEngineSend};
 
 // ── Send path (RuntimePoll + ConnectorSend) ──────────────────────────────────
@@ -118,7 +119,11 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         #[cfg(feature = "rustls")]
         let direct_https = is_https && !is_proxied && unix_socket.is_none();
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let mut h3_alt_svc = if !direct_https {
+        let opp_h3_allowed = effective_protocol == ProtocolHint::Http3
+            || self.core.prefer_h3
+            || request_allows_opportunistic_h3(request.method(), request.uri(), request.headers());
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let mut h3_alt_svc = if !direct_https || !opp_h3_allowed {
             None
         } else if !balanced {
             self.core.alt_svc_cache.lookup_h3(&pool_key.origin)
@@ -139,6 +144,121 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 .admission_deadline(deadline.pool_wait_end)
                 .check()?;
         }
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let mut connection_deadline =
+            prior_dial.unwrap_or_else(|| timeouts.start_connection_for(recovery));
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        let mut connection_deadline = timeouts.start_connection_for(recovery);
+        let mut fresh_after_pooled_recovery = false;
+        #[cfg(feature = "rustls")]
+        let mut pool_miss_recorded = false;
+        #[cfg(not(feature = "rustls"))]
+        let pool_miss_recorded = false;
+        #[cfg(feature = "rustls")]
+        let mut pool_lookup_observed = false;
+        #[cfg(not(feature = "rustls"))]
+        let pool_lookup_observed = false;
+
+        #[cfg(feature = "rustls")]
+        let excluded = request
+            .extensions()
+            .get::<std::sync::Arc<crate::pool::RejectedAlias>>()
+            .cloned();
+
+        // The replay was an automatic request. It can use an already-negotiated
+        // H1 on that same TCP route, but its dial and wait key must require H1.
+        let auto_h1_owner =
+            (can_use_pooled_connection && version_fallback).then(|| pool_key.auto_h1_owner());
+        let direct = DirectRoute {
+            uri: original_uri,
+            destination: &destination,
+            probe_key: h2c_probe_key.as_deref(),
+            auto_h1_owner: auto_h1_owner.as_ref(),
+            observer: attempt_observer,
+        };
+
+        #[cfg(feature = "rustls")]
+        let sb_alias_tls = self.core.tls.as_deref().filter(|tls| {
+            can_use_pooled_connection
+                && self.core.connection_coalescing
+                && direct_https
+                && !balanced
+                && force_addr.is_none()
+                && matches!(
+                    effective_protocol,
+                    ProtocolHint::Auto | ProtocolHint::Http2 | ProtocolHint::Http3
+                )
+                && tls.can_verify_coalesced()
+        });
+
+        #[cfg(feature = "rustls")]
+        let sb_eligible = self.core.is_https_service_binding_eligible(
+            is_https,
+            is_proxied,
+            balanced,
+            force_addr,
+            authority.host(),
+        );
+        #[cfg(feature = "rustls")]
+        if sb_eligible {
+            let mut sb_state = ServiceBindingDispatchState::new(connection_deadline, recovery);
+            sb_state.fresh_after_pooled_recovery = fresh_after_pooled_recovery;
+            sb_state.pool_miss_recorded = pool_miss_recorded;
+            sb_state.pool_lookup_observed = pool_lookup_observed;
+            let outcome = Box::pin(self.try_dispatch_https_service_binding(
+                request,
+                &mut sb_state,
+                service_binding::SendServiceBindingContext {
+                    base_pool_key: &pool_key,
+                    direct: &direct,
+                    effective_protocol,
+                    version_fallback,
+                    #[cfg(feature = "http3")]
+                    h3_alt_svc: h3_alt_svc.as_ref(),
+                    #[cfg(feature = "http3")]
+                    prior_failed_quic: None,
+                    can_use_pooled_connection,
+                    can_stale_retry,
+                    replay_policy,
+                    #[cfg(feature = "http3")]
+                    body_replayability,
+                    original_uri,
+                    replay_body,
+                    timeouts,
+                    write_timeout,
+                    first_byte_timeout,
+                    sign_stale_retries,
+                    attempt_observer,
+                    budget: stale_replay_budget,
+                    retry_peers: retry_peers.as_deref_mut(),
+                    capture_retry_after_receipt,
+                    alias_tls: sb_alias_tls,
+                    excluded: excluded.as_deref(),
+                },
+            ))
+            .await?;
+            connection_deadline = sb_state.connection_deadline;
+            recovery = sb_state.recovery;
+            fresh_after_pooled_recovery = sb_state.fresh_after_pooled_recovery;
+            pool_miss_recorded = sb_state.pool_miss_recorded;
+            pool_lookup_observed = sb_state.pool_lookup_observed;
+            match outcome {
+                service_binding::SendServiceBindingOutcome::Done(outcome) => return Ok(*outcome),
+                service_binding::SendServiceBindingOutcome::FallbackToOrdinary {
+                    request: next_request,
+                    clear_h3_alt_svc,
+                } => {
+                    request = next_request;
+                    #[cfg(feature = "http3")]
+                    if clear_h3_alt_svc {
+                        h3_alt_svc = None;
+                    }
+                    #[cfg(not(feature = "http3"))]
+                    let _ = clear_h3_alt_svc;
+                }
+            }
+        }
+
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let h3_dispatch_selected = direct_https
             && self.core.h3_endpoint.is_some()
@@ -163,29 +283,19 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         let wait_h1 = self.core.pool.h1_wait_enabled(&pool_key);
         #[cfg(unix)]
         let wait_h1 = wait_h1 && self.core.unix_socket.is_none();
-        // The replay was an automatic request. It can use an already-negotiated
-        // H1 on that same TCP route, but its dial and wait key must require H1.
-        let auto_h1_owner = (can_use_pooled_connection && version_fallback).then(|| {
-            let mut owner = pool_key.clone();
-            owner.protocol = ProtocolHint::Auto;
-            owner
-        });
         let tcp_reuse = || match &auto_h1_owner {
             Some(owner) => TcpReuse::Http1Fallback(owner),
             None => TcpReuse::from(can_use_pooled_connection),
         };
-        let direct = DirectRoute {
-            uri: original_uri,
-            destination: &destination,
-            probe_key: h2c_probe_key.as_deref(),
-            auto_h1_owner: auto_h1_owner.as_ref(),
-            observer: attempt_observer,
-        };
+        let initial_reuse = can_use_pooled_connection && !fresh_after_pooled_recovery;
         let mut pooled_connection = if balanced {
             None
         } else {
-            observe_pool_lookup_start(can_use_pooled_connection, attempt_observer);
-            let pooled_connection = can_use_pooled_connection
+            let observe_lookup = !pool_lookup_observed;
+            if observe_lookup {
+                observe_pool_lookup_start(initial_reuse, attempt_observer);
+            }
+            let pooled_connection = initial_reuse
                 .then(|| {
                     #[cfg(all(feature = "http3", feature = "rustls"))]
                     if h3_dispatch_selected {
@@ -194,18 +304,19 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     self.core.pool.checkout_tcp(&pool_key, tcp_reuse())
                 })
                 .flatten();
-            observe_pool_lookup_result(
-                can_use_pooled_connection,
-                pooled_connection.is_some(),
-                attempt_observer,
-            );
+            if observe_lookup {
+                observe_pool_lookup_result(
+                    initial_reuse,
+                    pooled_connection.is_some(),
+                    attempt_observer,
+                );
+                #[cfg(all(feature = "http3", feature = "rustls"))]
+                {
+                    pool_lookup_observed = true;
+                }
+            }
             pooled_connection
         };
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        let mut connection_deadline =
-            prior_dial.unwrap_or_else(|| timeouts.start_connection_for(recovery));
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let mut connection_deadline = timeouts.start_connection_for(recovery);
         let mut admitted_dial = None;
         let mut pre_resolved_addrs = None;
         #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -227,12 +338,9 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 && tls.can_verify_coalesced()
         });
         #[cfg(feature = "rustls")]
-        let excluded = request
-            .extensions()
-            .get::<std::sync::Arc<crate::pool::RejectedAlias>>()
-            .cloned();
-        #[cfg(feature = "rustls")]
         let resolve_alias = async |key: &crate::pool::PoolKey, deadline: ConnectionDeadline| {
+            #[cfg(not(feature = "http3"))]
+            let _ = key;
             let mut dns = attempt_observer
                 .and_then(|o| o.acquisition_scope(observer::ConnectionAcquisitionPhase::Dns));
             let resolve_deadline = deadline.acquisition_deadline().end;
@@ -245,8 +353,6 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                             .resolve_h3_authority::<R>(host, *port, resolve_deadline)
                             .await;
                     }
-                    #[cfg(not(feature = "http3"))]
-                    let _ = key;
                     self.core
                         .resolve_all_authority_on::<R>(
                             authority.host(),
@@ -322,11 +428,14 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 }
             };
 
-        let mut fresh_after_pooled_recovery = false;
         // Keep discovery active until the sender has been published or consumed.
         let mut _activity;
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let mut acquired_h3 = None;
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let mut alt_svc_fell_back_opportunistically = false;
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let mut failed_alt_svc_quic: Option<CanonicalEndpoint> = None;
         let balanced_fresh = loop {
             let reuse = can_use_pooled_connection && !fresh_after_pooled_recovery;
             #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -492,6 +601,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         can_stale_retry,
                         allow_h3_version_fallback,
                         h3_advertised,
+                        alt_svc_match_key: None,
                         auto_h1_owner: auto_h1_owner.as_ref(),
                         recovery,
                         attempt_observer,
@@ -519,11 +629,15 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     #[cfg(all(feature = "http3", feature = "rustls"))]
                     if clear_h3_alt_svc {
                         h3_alt_svc = None;
-                        if balanced
-                            && effective_protocol == ProtocolHint::Auto
-                            && !self.core.prefer_h3
-                        {
-                            pool_key.h3_endpoint = None;
+                        if effective_protocol == ProtocolHint::Auto && !self.core.prefer_h3 {
+                            if balanced {
+                                pool_key.h3_endpoint = None;
+                            } else {
+                                if let Some((host, port)) = &pool_key.h3_endpoint {
+                                    failed_alt_svc_quic = Some(CanonicalEndpoint::new(host, *port));
+                                }
+                                alt_svc_fell_back_opportunistically = true;
+                            }
                         }
                     }
                     #[cfg(not(all(feature = "http3", feature = "rustls")))]
@@ -544,11 +658,6 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 alias_h3_resolution = None;
             }
         }
-
-        #[cfg(all(feature = "http3", feature = "rustls"))]
-        let mut pool_miss_recorded = false;
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let pool_miss_recorded = false;
 
         // When a proxy is configured, never attempt a direct HTTP/3 connection;
         // proxied requests must stay on the configured proxy path (HTTP CONNECT
@@ -588,8 +697,10 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         fresh_after_pooled_recovery,
                     ));
                 }
-                self.core.pool.record_checkout_miss();
-                pool_miss_recorded = true;
+                if !pool_miss_recorded {
+                    self.core.pool.record_checkout_miss();
+                    pool_miss_recorded = true;
+                }
                 // The first physical connection owner also covers DNS when DNS
                 // is performed here.  Retries replace it with a fresh owner;
                 // do not create a second owner merely for reporting DNS.
@@ -659,6 +770,9 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         if opportunistic_h3 {
                             connection_deadline.request.check()?;
                             connection_deadline = timeouts.start_connection_for(recovery);
+                            failed_alt_svc_quic =
+                                Some(CanonicalEndpoint::new(connect_host, h3_port));
+                            alt_svc_fell_back_opportunistically = true;
                             break 'h3_dispatch;
                         }
                         return Err(error);
@@ -710,6 +824,9 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         if opportunistic_h3 {
                             connection_deadline.request.check()?;
                             connection_deadline = timeouts.start_connection_for(recovery);
+                            failed_alt_svc_quic =
+                                Some(CanonicalEndpoint::new(connect_host, h3_port));
+                            alt_svc_fell_back_opportunistically = true;
                             break 'h3_dispatch;
                         }
                         return Err(error);
@@ -718,94 +835,31 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             }
 
             if let Some(acquired) = acquired_h3 {
-                let (mut pooled, source) = match acquired {
-                    H3Acquisition::Fresh(conn) => (conn, ConnectionSource::Fresh),
-                    H3Acquisition::Reuse(conn) => (conn, ConnectionSource::Reused),
-                };
-                let saved_request = body_replayability
-                    .can_reproduce()
-                    .then(|| super::request_replay::ReplayableRequestHead::capture(&request));
-                let req_method = request.method().clone();
-                let req_body_empty = request.body().is_end_stream();
-                observe_connection_acquired(&pooled, source, attempt_observer);
-                recovery.guard_h3_opening(&mut request);
-                stale_replay_budget.sending(&pooled, retry_peers.as_deref_mut());
-                let result = self
-                    .try_send_on_pooled_connection_with_first_byte_timeout(
-                        &mut pooled,
+                return self
+                    .send_acquired_h3(
+                        acquired,
                         request,
-                        original_uri.clone(),
-                        write_timeout,
-                        first_byte_timeout,
+                        h3::SendAcquiredH3Context {
+                            pool_key,
+                            alt_svc_match_key: None,
+                            used_alt_svc: h3_alt_svc.is_some(),
+                            allow_h3_version_fallback,
+                            original_uri,
+                            replay_body,
+                            timeouts,
+                            write_timeout,
+                            first_byte_timeout,
+                            sign_stale_retries,
+                            body_replayability,
+                            replay_policy,
+                            attempt_observer,
+                            budget: stale_replay_budget,
+                            retry_peers: retry_peers.as_deref_mut(),
+                            recovery,
+                            capture_retry_after_receipt,
+                        },
                     )
                     .await;
-
-                let (error, original) = match result {
-                    Ok(mut resp) => {
-                        self.core.alt_svc_cache.observe_h3_response(
-                            &pool_key,
-                            h3_alt_svc.is_some(),
-                            resp.status(),
-                        );
-                        resp.set_remote_addr(pooled.remote_addr);
-                        resp.set_tls_info(pooled.tls_info.clone());
-                        return Ok(DispatchOutcome::Response(
-                            self.finish_response_with_receipt(
-                                pool_key,
-                                pooled,
-                                resp,
-                                &req_method,
-                                req_body_empty,
-                                super::RetryAfterReceipt::from_bool(capture_retry_after_receipt),
-                            )
-                            .await,
-                        ));
-                    }
-                    Err(
-                        PooledSendOutcome::PreSubmitRejected { error, request }
-                        | PooledSendOutcome::Recovered { error, request },
-                    ) => (error, Some(request)),
-                    Err(PooledSendOutcome::Failed(error)) => (error, None),
-                };
-                let evidence = replay_evidence(&error);
-                if HttpEngineCore::should_evict_after_send_failure(&pooled, &error) {
-                    pooled.retire_multiplex_transport();
-                }
-                let reason = match evidence {
-                    Some(H3ReplayEvidence::ProvenUnprocessed) if original.is_some() => {
-                        ReplayReason::ExactRequestRecovered
-                    }
-                    Some(H3ReplayEvidence::ProvenUnprocessed) => ReplayReason::ProvenUnprocessed,
-                    Some(H3ReplayEvidence::VersionFallback) if allow_h3_version_fallback => {
-                        ReplayReason::VersionFallback
-                    }
-                    _ => return Err(error),
-                };
-                if !stale_replay_budget.claim(replay_policy, reason) {
-                    return Err(error);
-                }
-                stale_replay_budget.peers.record(&pooled);
-                drop(pooled);
-                recovery = timeouts.recovery_deadline(first_byte_timeout);
-                recovery.check()?;
-                if let Some(original) = original {
-                    return Ok(DispatchOutcome::Retry(*original));
-                }
-                let Some(saved_request) = saved_request else {
-                    return Err(error);
-                };
-                observe_transport_retry(&error, stale_replay_budget.reason(), attempt_observer);
-                request = self
-                    .rebuild_request(
-                        saved_request,
-                        replay_body,
-                        original_uri,
-                        attempt_observer,
-                        sign_stale_retries,
-                        recovery,
-                    )
-                    .await?;
-                return Ok(DispatchOutcome::Retry(request));
             }
         }
 
@@ -814,6 +868,57 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             // Every explicit H3 path above has returned. TCP admission uses
             // the origin route even when a QUIC candidate used an alternate.
             pool_key.h3_endpoint = None;
+            if alt_svc_fell_back_opportunistically && sb_eligible {
+                let mut sb_state = ServiceBindingDispatchState::new(connection_deadline, recovery);
+                sb_state.fresh_after_pooled_recovery = fresh_after_pooled_recovery;
+                sb_state.pool_miss_recorded = pool_miss_recorded;
+                sb_state.pool_lookup_observed = pool_lookup_observed;
+                let outcome = Box::pin(self.try_dispatch_https_service_binding(
+                    request,
+                    &mut sb_state,
+                    service_binding::SendServiceBindingContext {
+                        base_pool_key: &pool_key,
+                        direct: &direct,
+                        effective_protocol,
+                        version_fallback,
+                        h3_alt_svc: None,
+                        prior_failed_quic: failed_alt_svc_quic.take(),
+                        can_use_pooled_connection,
+                        can_stale_retry,
+                        replay_policy,
+                        body_replayability,
+                        original_uri,
+                        replay_body,
+                        timeouts,
+                        write_timeout,
+                        first_byte_timeout,
+                        sign_stale_retries,
+                        attempt_observer,
+                        budget: stale_replay_budget,
+                        retry_peers: retry_peers.as_deref_mut(),
+                        capture_retry_after_receipt,
+                        alias_tls: sb_alias_tls,
+                        excluded: excluded.as_deref(),
+                    },
+                ))
+                .await?;
+                connection_deadline = sb_state.connection_deadline;
+                recovery = sb_state.recovery;
+                fresh_after_pooled_recovery = sb_state.fresh_after_pooled_recovery;
+                pool_miss_recorded = sb_state.pool_miss_recorded;
+                let _ = sb_state.pool_lookup_observed;
+                match outcome {
+                    service_binding::SendServiceBindingOutcome::Done(outcome) => {
+                        return Ok(*outcome);
+                    }
+                    service_binding::SendServiceBindingOutcome::FallbackToOrdinary {
+                        request: next_request,
+                        ..
+                    } => {
+                        request = next_request;
+                    }
+                }
+            }
         }
 
         let admit_h2 = pool_key.allows_tcp_h2();
@@ -858,6 +963,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         can_stale_retry,
                         allow_h3_version_fallback,
                         h3_advertised: false,
+                        alt_svc_match_key: None,
                         auto_h1_owner: None,
                         recovery,
                         attempt_observer,

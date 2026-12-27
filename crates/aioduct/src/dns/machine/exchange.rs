@@ -367,6 +367,7 @@ pub(crate) struct ExchangeMachine {
     cursor: usize,
     fallback_negative: Option<ExchangeResponse>,
     last_failure: Option<(SocketAddr, DnsError)>,
+    fatal_protected_failure: Option<(SocketAddr, DnsError)>,
     any_non_timeout_failure: bool,
     had_timeout_failure: bool,
 }
@@ -399,6 +400,7 @@ impl ExchangeMachine {
             cursor: 0,
             fallback_negative: None,
             last_failure: None,
+            fatal_protected_failure: None,
             any_non_timeout_failure: false,
             had_timeout_failure: false,
         }
@@ -451,9 +453,8 @@ impl ExchangeMachine {
         match event {
             ExchangeEvent::Timeout { now } => {
                 let server_idx = attempt.server_idx;
-                let server_addr = self.servers[server_idx].addr;
                 tracker.record_failure(&self.servers[server_idx], now);
-                self.record_attempt_failure(server_addr, DnsError::TimedOut);
+                self.record_attempt_failure(server_idx, DnsError::TimedOut);
                 Some(self.dispatch_next_server(tracker, rng, now))
             }
             ExchangeEvent::TransportError {
@@ -471,7 +472,7 @@ impl ExchangeMachine {
                     return None;
                 }
                 tracker.record_failure(&self.servers[server_idx], now);
-                self.record_attempt_failure(expected_addr, error);
+                self.record_attempt_failure(server_idx, error);
                 Some(self.dispatch_next_server(tracker, rng, now))
             }
             ExchangeEvent::Response {
@@ -555,7 +556,7 @@ impl ExchangeMachine {
                     DnsError::Wire(kind) => DnsError::MalformedResponse(kind),
                     other => other,
                 };
-                self.record_attempt_failure(expected_addr, failure);
+                self.record_attempt_failure(server_idx, failure);
                 return Some(self.dispatch_next_server(tracker, rng, now));
             }
         };
@@ -575,7 +576,7 @@ impl ExchangeMachine {
                 return None;
             }
             tracker.record_failure(&self.servers[server_idx], now);
-            self.record_attempt_failure(expected_addr, mismatch);
+            self.record_attempt_failure(server_idx, mismatch);
             return Some(self.dispatch_next_server(tracker, rng, now));
         }
 
@@ -621,7 +622,7 @@ impl ExchangeMachine {
         if !matches!(rcode, Rcode::NoError | Rcode::NxDomain) {
             tracker.record_failure(&self.servers[server_idx], now);
             self.record_attempt_failure(
-                expected_addr,
+                server_idx,
                 DnsError::ServerRcode {
                     rcode: rcode.raw_u16(),
                 },
@@ -659,7 +660,7 @@ impl ExchangeMachine {
             }
             if active_transport.is_stream() || tcp_fallback_used {
                 tracker.record_failure(&self.servers[server_idx], now);
-                self.record_attempt_failure(expected_addr, DnsError::TruncatedTcpResponse);
+                self.record_attempt_failure(server_idx, DnsError::TruncatedTcpResponse);
                 return Some(self.dispatch_next_server(tracker, rng, now));
             }
         }
@@ -712,7 +713,9 @@ impl ExchangeMachine {
             self.cursor = 0;
         }
 
-        if let Some(fallback) = self.fallback_negative.take() {
+        if self.fatal_protected_failure.is_none()
+            && let Some(fallback) = self.fallback_negative.take()
+        {
             return self.finish_ok(fallback);
         }
 
@@ -832,13 +835,19 @@ impl ExchangeMachine {
         self.deadline.is_some_and(|deadline| now >= deadline)
     }
 
-    fn record_attempt_failure(&mut self, server: SocketAddr, failure: DnsError) {
+    fn record_attempt_failure(&mut self, server_idx: usize, failure: DnsError) {
+        let server = &self.servers[server_idx];
+        let server_addr = server.addr;
+        let protected_attempt = self.config.options.trust_ad || server.is_encrypted();
+        if protected_attempt && failure.is_fatal_service_binding_error(true) {
+            self.fatal_protected_failure = Some((server_addr, failure.clone()));
+        }
         if matches!(failure, DnsError::TimedOut) {
             self.had_timeout_failure = true;
         } else {
             self.any_non_timeout_failure = true;
         }
-        self.last_failure = Some((server, failure));
+        self.last_failure = Some((server_addr, failure));
     }
 
     fn finish_ok(&mut self, response: ExchangeResponse) -> ExchangeAction {
@@ -851,8 +860,20 @@ impl ExchangeMachine {
         ExchangeAction::Complete(Err(err))
     }
 
+    fn has_unanswered_protected_server(&self) -> bool {
+        self.config.options.trust_ad
+            || self
+                .servers
+                .iter()
+                .enumerate()
+                .any(|(idx, server)| server.is_encrypted() && !self.untrusted_negative_servers[idx])
+    }
+
     fn finish_deadline_expired(&mut self) -> ExchangeAction {
-        if let Some(fallback) = self.fallback_negative.take() {
+        if self.fatal_protected_failure.is_none()
+            && !self.has_unanswered_protected_server()
+            && let Some(fallback) = self.fallback_negative.take()
+        {
             return self.finish_ok(fallback);
         }
         self.finish_err(DnsError::TimedOut)
@@ -862,6 +883,20 @@ impl ExchangeMachine {
         self.state = MachineState::Completed;
         if !self.any_non_timeout_failure && self.had_timeout_failure {
             return ExchangeAction::Complete(Err(DnsError::TimedOut));
+        }
+        // RFC 9460 §3.1: do not let a secondary server's non-fatal RCODE
+        // (e.g. plaintext UDP REFUSED/NOTIMP/FORMERR) overwrite an earlier
+        // fatal failure on a cryptographically protected server.
+        if let Some((server, failure)) = self.fatal_protected_failure.take()
+            && !self
+                .last_failure
+                .as_ref()
+                .is_some_and(|(_, last)| last.is_fatal_service_binding_error(true))
+        {
+            return ExchangeAction::Complete(Err(DnsError::AllServersFailed {
+                last_server: server,
+                last_failure: Box::new(failure),
+            }));
         }
         match self.last_failure.take() {
             Some((last_server, last_failure)) => {
@@ -4020,5 +4055,253 @@ mod tests {
         let decoded = decode_message(&pkt, WireMode::Unicast).unwrap();
         assert_eq!(decoded.header.id, 0);
         assert!(decoded.questions[0].qname.eq_exact_case(&example_name()));
+    }
+
+    #[test]
+    fn mixed_encrypted_and_udp_preserves_fatal_protected_failure_over_later_udp_refused() {
+        let t0 = Instant::now();
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(0x1234);
+
+        let encrypted_server = NameServer::doq(
+            "192.0.2.1:853".parse().unwrap(),
+            "doq.example.test".to_owned(),
+        );
+        let udp_server = ns_udp("192.0.2.2:53");
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.attempts = 1;
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::Https,
+            DnsClass::In,
+            vec![encrypted_server.clone(), udp_server.clone()],
+            cfg.clone(),
+            None,
+        );
+        let (srv1, transport1, _, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(srv1.addr, encrypted_server.addr);
+        assert!(matches!(transport1, QueryTransport::DoQ { .. }));
+
+        // Primary encrypted server fails with a TLS handshake error; machine fails over to UDP.
+        let (srv2, transport2, pkt2, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::TransportError {
+                        server: encrypted_server.addr,
+                        transport: QueryTransportKind::DoQ,
+                        error: DnsError::Tls {
+                            kind: crate::dns::DnsTlsKind::Handshake,
+                            message: "cert verify failed".to_owned(),
+                        },
+                        now: t0 + Duration::from_millis(10),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .expect("should advance to UDP secondary"),
+        );
+        assert_eq!(srv2.addr, udp_server.addr);
+        assert_eq!(transport2, QueryTransport::Udp);
+
+        // Secondary UDP responds REFUSED; machine must preserve the fatal protected
+        // failure rather than letting plaintext REFUSED downgrade RFC 9460 §3.1.
+        let refused_pkt =
+            build_matching_response(&pkt2, Rcode::Refused, false, Vec::new(), Vec::new(), None);
+        let err = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: udp_server.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &refused_pkt,
+                        now: t0 + Duration::from_millis(20),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .expect("exchange should exhaust"),
+        )
+        .unwrap_err();
+        assert!(
+            err.is_fatal_service_binding_error(true),
+            "mixed [encrypted TLS fail, UDP REFUSED] must preserve fatal error, got {err:?}"
+        );
+
+        // Contrast: a single encrypted server cleanly returning NOTIMP (no fatal
+        // protected failure occurred) remains non-fatal for SVCB-optional fallback.
+        let mut tracker2 = ServerTracker::new();
+        let mut single_enc = ExchangeMachine::new(
+            example_name(),
+            RecordType::Https,
+            DnsClass::In,
+            vec![encrypted_server.clone()],
+            cfg.clone(),
+            None,
+        );
+        let (_, _, pkt_edns, _) = expect_send(single_enc.start(&mut tracker2, &mut rng, t0));
+        let notimp1 = build_matching_response(
+            &pkt_edns,
+            Rcode::NotImp,
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let (_, _, pkt_no_edns, _) = expect_send(
+            single_enc
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: encrypted_server.addr,
+                        transport: QueryTransportKind::DoQ,
+                        packet: &notimp1,
+                        now: t0 + Duration::from_millis(10),
+                    },
+                    &mut tracker2,
+                    &mut rng,
+                )
+                .expect("NOTIMP with EDNS0 retries without EDNS0"),
+        );
+        let notimp2 = build_matching_response(
+            &pkt_no_edns,
+            Rcode::NotImp,
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let err_notimp = expect_complete(
+            single_enc
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: encrypted_server.addr,
+                        transport: QueryTransportKind::DoQ,
+                        packet: &notimp2,
+                        now: t0 + Duration::from_millis(20),
+                    },
+                    &mut tracker2,
+                    &mut rng,
+                )
+                .expect("exchange should complete"),
+        )
+        .unwrap_err();
+        assert!(
+            !err_notimp.is_fatal_service_binding_error(true),
+            "single encrypted NOTIMP without fatal failure should stay non-fatal, got {err_notimp:?}"
+        );
+
+        // Untrusted plaintext negative (`trust_negative_responses = false`) must
+        // not hide a later fatal failure on a protected server (RFC 9460 §3.1).
+        let mut tracker3 = ServerTracker::new();
+        let untrusted_udp = udp_server.with_trust_negative_responses(false);
+        let mut mixed_untrusted = ExchangeMachine::new(
+            example_name(),
+            RecordType::Https,
+            DnsClass::In,
+            vec![untrusted_udp.clone(), encrypted_server.clone()],
+            cfg.clone(),
+            None,
+        );
+        let (srv_u, _, pkt_u, _) = expect_send(mixed_untrusted.start(&mut tracker3, &mut rng, t0));
+        assert_eq!(srv_u.addr, untrusted_udp.addr);
+        let nxdomain =
+            build_matching_response(&pkt_u, Rcode::NxDomain, false, Vec::new(), Vec::new(), None);
+        let (srv_e, _, _, _) = expect_send(
+            mixed_untrusted
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: untrusted_udp.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &nxdomain,
+                        now: t0 + Duration::from_millis(5),
+                    },
+                    &mut tracker3,
+                    &mut rng,
+                )
+                .expect("untrusted negative advances to encrypted server"),
+        );
+        assert_eq!(srv_e.addr, encrypted_server.addr);
+        let err_untrusted = expect_complete(
+            mixed_untrusted
+                .handle_event(
+                    ExchangeEvent::TransportError {
+                        server: encrypted_server.addr,
+                        transport: QueryTransportKind::DoQ,
+                        error: DnsError::Tls {
+                            kind: crate::dns::DnsTlsKind::Handshake,
+                            message: "bad cert".to_owned(),
+                        },
+                        now: t0 + Duration::from_millis(10),
+                    },
+                    &mut tracker3,
+                    &mut rng,
+                )
+                .expect("exchange should complete"),
+        )
+        .unwrap_err();
+        assert!(
+            err_untrusted.is_fatal_service_binding_error(true),
+            "untrusted plaintext negative must not hide fatal encrypted failure, got {err_untrusted:?}"
+        );
+
+        // Deadline expiry while an encrypted server is in flight must also fail
+        // closed with `TimedOut` instead of returning an untrusted plaintext negative.
+        let mut tracker4 = ServerTracker::new();
+        let deadline = t0 + Duration::from_millis(10);
+        let mut deadline_mixed = ExchangeMachine::new(
+            example_name(),
+            RecordType::Https,
+            DnsClass::In,
+            vec![untrusted_udp.clone(), encrypted_server.clone()],
+            cfg,
+            Some(deadline),
+        );
+        let (_, _, pkt_u2, _) = expect_send(deadline_mixed.start(&mut tracker4, &mut rng, t0));
+        let nx2 = build_matching_response(
+            &pkt_u2,
+            Rcode::NxDomain,
+            false,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        let (srv_e2, _, _, _) = expect_send(
+            deadline_mixed
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: untrusted_udp.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &nx2,
+                        now: t0 + Duration::from_millis(5),
+                    },
+                    &mut tracker4,
+                    &mut rng,
+                )
+                .expect("untrusted negative advances to encrypted server"),
+        );
+        assert_eq!(srv_e2.addr, encrypted_server.addr);
+        let err_deadline = expect_complete(
+            deadline_mixed
+                .handle_event(
+                    ExchangeEvent::TransportError {
+                        server: encrypted_server.addr,
+                        transport: QueryTransportKind::DoQ,
+                        error: DnsError::Tls {
+                            kind: crate::dns::DnsTlsKind::Handshake,
+                            message: "bad cert at deadline".to_owned(),
+                        },
+                        now: deadline,
+                    },
+                    &mut tracker4,
+                    &mut rng,
+                )
+                .expect("exchange should complete at deadline"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_deadline,
+            DnsError::TimedOut,
+            "deadline expiry with encrypted server in flight must not return untrusted negative"
+        );
     }
 }

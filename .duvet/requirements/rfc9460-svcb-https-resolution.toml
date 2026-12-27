@@ -74,12 +74,51 @@ attempt to connect without the use of SVCB.
 '''
 
 [[spec]]
+target = "references/rfc/rfc9460.txt#section-3"
+quote = '''
+4.  If one or more "compatible" (Section 8) ServiceMode records are
+    returned, these represent the alternative endpoints.  Sort the
+    records by ascending SvcPriority.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-3"
+level = "MUST"
+quote = '''
+Once SVCB resolution has concluded, whether successful or not, if at
+least one AliasMode record was processed, SVCB-optional clients SHALL
+append to the list of endpoints an endpoint consisting of the final
+value of $QNAME, the authority endpoint's port number, and no
+SvcParams.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-3.1"
+level = "SHOULD"
+quote = '''
+If DNS responses are cryptographically protected (e.g., using DNSSEC
+or TLS [DoT] [DoH]) and SVCB resolution fails due to an
+authentication error, SERVFAIL response, transport error, or timeout,
+the client SHOULD abandon its attempt to reach the service, even if
+the client is SVCB-optional.
+'''
+
+[[spec]]
 target = "references/rfc/rfc9460.txt#section-3.1"
 level = "MUST"
 quote = '''
 If the client is unable to complete SVCB resolution due to its chain
 length limit, the client MUST fall back to the authority endpoint, as
 if the service's SVCB record did not exist.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-3.2"
+level = "MUST"
+quote = '''
+If this is not possible, SVCB-optional clients MUST
+disable SVCB resolution entirely, and SVCB-reliant clients MUST treat
+the configuration as invalid.
 '''
 
 [[spec]]
@@ -102,11 +141,62 @@ placed in cache before performing any follow-up queries.
 '''
 
 [[spec]]
+target = "references/rfc/rfc9460.txt#section-5.1"
+level = "MAY"
+quote = '''
+A SVCB record is consistent with a connection if the client would
+attempt an equivalent connection when making use of that record.  If
+a SVCB record is consistent with an active or in-progress connection
+C, the client MAY prefer that record and use C as its connection.
+'''
+
+[[spec]]
 target = "references/rfc/rfc9460.txt#section-6"
 level = "MUST"
 quote = '''
 When following an AliasMode record (Section 2.4.2) of RR type $T, the
 follow-up query to the TargetName MUST also be for type $T.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-7.1.2"
+level = "MUST"
+quote = '''
+1.  Let SVCB-ALPN-Intersection be the set of protocols in the SVCB
+    ALPN set that the client supports.
+
+2.  Let Intersection-Transports be the set of transports (e.g., TLS,
+    DTLS, QUIC) implied by the protocols in SVCB-ALPN-Intersection.
+
+3.  For each transport in Intersection-Transports, construct a
+    ProtocolNameList containing the Identification Sequences of all
+    the client's supported ALPN protocols for that transport, without
+    regard to the SVCB ALPN set.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-7.2"
+level = "MUST"
+quote = '''
+The "port" SvcParamKey defines the TCP or UDP port that should be
+used to reach this alternative endpoint.  If this key is not present,
+clients SHALL use the authority endpoint's port number.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-7.3"
+level = "SHOULD"
+quote = '''
+If A and AAAA records for TargetName
+are locally available, the client SHOULD ignore these hints.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-7.3"
+level = "SHOULD"
+quote = '''
+Like an A or AAAA RRset, the list of addresses represents an unordered
+collection, and clients SHOULD pick addresses to use in a random order.
 '''
 
 [[spec]]
@@ -129,12 +219,50 @@ responses for "https" or "http" schemes.
 '''
 
 [[spec]]
+target = "references/rfc/rfc9460.txt#section-9"
+quote = '''
+The default set of ALPN IDs is the single value
+"http/1.1".  The "automatically mandatory" keys (Section 8) are
+"port" and "no-default-alpn".
+'''
+
+[[spec]]
 target = "references/rfc/rfc9460.txt#section-9.1"
 quote = '''
 The HTTPS RR uses Port Prefix Naming (Section 2.3), with one
 modification: if the scheme is "https" and the port is 443, then the
 client's original QNAME is equal to the service name (i.e., the
 origin's hostname), without any prefix labels.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-9.3"
+level = "SHOULD"
+quote = '''
+Clients that implement support for both Alt-Svc and HTTPS records and
+are making a connection based on a cached Alt-Svc response SHOULD
+retrieve any HTTPS records for the Alt-Svc alt-authority and ensure
+that their connection attempts are consistent with both the Alt-Svc
+parameters and any received HTTPS SvcParams.  If present, the HTTPS
+record's TargetName and port are used for connection establishment
+(per Section 3).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-9.4"
+level = "MUST"
+quote = '''
+Clients MUST NOT use an HTTPS RR response unless the client supports
+the TLS Server Name Indication (SNI) extension and indicates the
+origin name in the TLS ClientHello (which might be encrypted via a
+future specification such as [ECH]).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9460.txt#section-9.4"
+quote = '''
+Note that the TLS SNI (and also the HTTP "Host" or ":authority") will
+indicate the origin, not the TargetName.
 '''
 
 [[spec]]

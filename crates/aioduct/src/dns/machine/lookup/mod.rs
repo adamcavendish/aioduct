@@ -57,6 +57,8 @@ use self::service_binding::{
 use crate::dns::DnsError;
 use crate::dns::addr_select::{SourceAddressInfo, sort_destinations};
 use crate::dns::cache::DnsCache;
+#[cfg(feature = "dns")]
+use crate::dns::config::SystemConfigSnapshot;
 use crate::dns::config::{CurrentSystemConfig, LookupSource, NameServer};
 use crate::dns::machine::exchange::{
     DnsRng, ExchangeConfig, ExchangeEvent, QueryTransport, QueryTransportKind,
@@ -64,6 +66,8 @@ use crate::dns::machine::exchange::{
 use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{Name, RecordType};
 use crate::endpoint_discovery::service_binding::{ServiceBindingAnswer, ServiceBindingQuery};
+#[cfg(feature = "dns")]
+use crate::endpoint_discovery::types::EndpointView;
 use crate::endpoint_discovery::types::{
     EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointQuery, EndpointScope,
     EndpointSelection, ResolveRequest,
@@ -1869,4 +1873,95 @@ fn apply_explicit_family_preference(
         AddressFamily::PreferIpv4 | AddressFamily::PreferIpv6 => address_family.apply(addrs),
         AddressFamily::Any | AddressFamily::Ipv4Only | AddressFamily::Ipv6Only => addrs,
     }
+}
+
+/// Return `true` when an ordinary hostname lookup (`ResolveRequest`) will
+/// initially target a cryptographically protected DNS route (`trust_ad`, DoT,
+/// DoH, or DoQ) per RFC 9460 §3.1.
+///
+/// Matches the exact route and search-list selection of [`LookupMachine`] so
+/// unrelated split-DNS routes, IP literals, `.localhost.`, `.onion.`, and
+/// `/etc/hosts` overrides do not falsely latch protected-DNS fail-closed
+/// semantics on pre-query deadline expiry.
+#[cfg(feature = "dns")]
+pub(crate) fn is_resolve_pre_query_protected(
+    request: &ResolveRequest,
+    snapshot: &SystemConfigSnapshot,
+    current_view: &EndpointView,
+) -> bool {
+    if parse_ip_literal(&request.host).is_some() {
+        return false;
+    }
+    let lookup_order = normalize_lookup_order(&snapshot.config.options.lookup_order);
+    if !lookup_order.contains(&LookupSource::Dns) {
+        return false;
+    }
+    let Ok((families, _)) = plan_families(
+        request.address_family,
+        snapshot.config.options.no_aaaa,
+        None,
+        current_view,
+    ) else {
+        return false;
+    };
+    let Ok((raw_name, candidates)) =
+        plan_candidates(&request.host, &snapshot.config, None, current_view)
+    else {
+        return false;
+    };
+    if is_onion(&raw_name) || is_localhost(&raw_name) {
+        return false;
+    }
+    if lookup_order.first() == Some(&LookupSource::Files)
+        && lookup_hosts_raw_candidates(
+            &snapshot.hosts,
+            &raw_name,
+            &candidates,
+            request.port,
+            families,
+        )
+        .is_some()
+    {
+        return false;
+    }
+    candidates
+        .first()
+        .is_some_and(|first| snapshot.config.is_qname_route_protected(first))
+}
+
+/// Return `true` when an RFC 9460 SVCB/HTTPS service-binding lookup
+/// (`ServiceBindingQuery`) will initially target a cryptographically protected
+/// DNS route (`trust_ad`, DoT, DoH, or DoQ) per RFC 9460 §3.1.
+#[cfg(feature = "dns")]
+pub(crate) fn is_service_binding_pre_query_protected(
+    query: &ServiceBindingQuery,
+    snapshot: &SystemConfigSnapshot,
+    current_view: &EndpointView,
+) -> bool {
+    match plan_service_binding(query, snapshot, current_view) {
+        ServiceBindingPlanInit::Immediate(_) => false,
+        ServiceBindingPlanInit::Query { candidates, .. } => candidates
+            .first()
+            .is_some_and(|first| snapshot.config.is_qname_route_protected(first)),
+    }
+}
+
+/// Return `true` when ordinary non-SVCB resolution of `origin_host` tries
+/// `dns_target` as its first lookup candidate (i.e. DNS search-list expansion
+/// does not prepend a different domain ahead of `dns_target`).
+#[cfg(all(feature = "dns", feature = "rustls"))]
+pub(crate) fn origin_resolves_directly(
+    origin_host: &str,
+    dns_target: &str,
+    snapshot: &SystemConfigSnapshot,
+    current_view: &EndpointView,
+) -> bool {
+    let Ok((_raw, candidates)) = plan_candidates(origin_host, &snapshot.config, None, current_view)
+    else {
+        return false;
+    };
+    let Ok(target_name) = Name::from_ascii(dns_target) else {
+        return false;
+    };
+    candidates.first() == Some(&target_name)
 }
