@@ -553,6 +553,7 @@ pub(super) struct Receiving {
     body: Option<ResponseBody<ReceiveBody>>,
     headers: futures_channel::oneshot::Receiver<Result<http::Response<()>, AioductError>>,
     url: http::Uri,
+    saw_interim: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -567,6 +568,8 @@ impl Receiving {
         lease: Option<Arc<crate::pool::H3Lease>>,
     ) -> Self {
         let (response, headers) = futures_channel::oneshot::channel();
+        let saw_interim = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let interim_flag = Arc::clone(&saw_interim);
         let body = lifecycle.responses.register(ReceiveBody {
             lifecycle: lifecycle.clone(),
             stream: None,
@@ -612,6 +615,7 @@ impl Receiving {
                                     }
                                 };
                             if head.status().is_informational() {
+                                interim_flag.store(true, std::sync::atomic::Ordering::Release);
                                 continue;
                             }
                             break Ok((head, expected_body_length));
@@ -633,7 +637,12 @@ impl Receiving {
             body: Some(body),
             headers,
             url,
+            saw_interim,
         }
+    }
+
+    pub(super) fn saw_interim(&self) -> bool {
+        self.saw_interim.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(super) fn finish(

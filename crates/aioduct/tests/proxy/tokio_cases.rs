@@ -913,7 +913,6 @@ async fn exact_h3_proxy_route_fails_before_first_network_io() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .build()
         .unwrap();
@@ -1861,7 +1860,6 @@ async fn http3_with_proxy_uses_connect_tunnel() {
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .http3(true)
-        .unwrap()
         .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
         .timeout(Duration::from_secs(10))
         .build()
@@ -1947,5 +1945,187 @@ async fn proxy_chain_socks_then_http_connect() {
             .iter()
             .any(|request| connect_target(request) == target_addr.to_string()),
         "second proxy did not CONNECT to the origin: {requests:?}"
+    );
+}
+
+#[cfg(all(feature = "rustls", feature = "http3"))]
+#[tokio::test]
+async fn alt_svc_never_bypasses_proxy_or_no_proxy_and_proxied_responses_do_not_poison_cache() {
+    let (h3_addr, _, h3_counter) = aioduct_test_server::h3::h3_server().await;
+    let h3_port = h3_addr.port();
+
+    // Case 1: Direct origin (matched by port-scoped NO_PROXY) advertises an
+    // Alt-Svc on a different host/port that is NOT in NO_PROXY. The client must
+    // NOT bypass the proxy via direct QUIC to the advertised host or port.
+    let alt_other_host = format!("h3=\"alt-proxied.test:{h3_port}\"; ma=3600");
+    let alt_other_port = format!("h3=\":{h3_port}\"; ma=3600");
+    for advertisement in [alt_other_host, alt_other_port] {
+        let header_value = advertisement.clone();
+        let (origin_addr, _, origin_counter) =
+            aioduct_test_server::tls::tls_server_with(&[b"http/1.1"], move |_req| {
+                let header_value = header_value.clone();
+                async move {
+                    Ok::<_, std::convert::Infallible>(
+                        http::Response::builder()
+                            .header(http::header::ALT_SVC, header_value)
+                            .body(Full::new(Bytes::from_static(b"origin-tcp")))
+                            .unwrap(),
+                    )
+                }
+            })
+            .await;
+        let (proxy_addr, _) = connect_proxy().await;
+        let origin_port = origin_addr.port();
+        let settings = aioduct::ProxySettings::all(
+            aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap(),
+        )
+        .no_proxy(aioduct::NoProxy::new(&format!("origin.test:{origin_port}")));
+
+        let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+            .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
+            .alt_svc_h3(true)
+            .proxy_settings(settings)
+            .resolver(move |req: aioduct::ResolveRequest| async move {
+                if req.host == "alt-proxied.test" || req.port == h3_port {
+                    Ok(vec![h3_addr])
+                } else {
+                    Ok(vec![origin_addr])
+                }
+            })
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let url = format!("https://origin.test:{origin_port}/check");
+        for _ in 0..2 {
+            let resp = client.get(&url).unwrap().send().await.unwrap();
+            assert_eq!(resp.status(), http::StatusCode::OK);
+            assert_eq!(
+                resp.version(),
+                http::Version::HTTP_11,
+                "Alt-Svc `{advertisement}` must not bypass proxy/NO_PROXY via direct QUIC"
+            );
+            assert_eq!(resp.text().await.unwrap(), "origin-tcp");
+        }
+        assert_eq!(origin_counter.requests(), 2);
+        assert_eq!(h3_counter.requests(), 0);
+    }
+
+    // Case 2: Proxied HTTPS response carrying Alt-Svc must NOT poison the cache.
+    let (proxied_origin_addr, _, proxied_origin_counter) =
+        aioduct_test_server::tls::tls_server_with(&[b"http/1.1"], move |_req| async move {
+            Ok::<_, std::convert::Infallible>(
+                http::Response::builder()
+                    .header(http::header::ALT_SVC, format!("h3=\":{h3_port}\"; ma=3600"))
+                    .body(Full::new(Bytes::from_static(b"proxied-tcp")))
+                    .unwrap(),
+            )
+        })
+        .await;
+    let connects = captured_connects();
+    let (proxy_addr, _) = connect_proxy_with_capture(Some(connects.clone())).await;
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
+        .alt_svc_h3(true)
+        .proxy(aioduct::ProxyConfig::http(&format!("http://{proxy_addr}")).unwrap())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let url = format!("https://127.0.0.1:{}/proxied", proxied_origin_addr.port());
+    for _ in 0..2 {
+        let resp = client.get(&url).unwrap().send().await.unwrap();
+        assert_eq!(resp.status(), http::StatusCode::OK);
+        assert_eq!(resp.version(), http::Version::HTTP_11);
+        assert_eq!(resp.text().await.unwrap(), "proxied-tcp");
+    }
+    assert_eq!(proxied_origin_counter.requests(), 2);
+    assert_eq!(h3_counter.requests(), 0);
+    assert!(
+        !connects.lock().unwrap().is_empty(),
+        "proxied requests must stay on the proxy tunnel"
+    );
+
+    // Case 3: Stateful CustomProxy returning proxied on request 1 and direct on
+    // request 2 must NOT poison the Alt-Svc cache from request 1 (and must not
+    // re-invoke CustomProxy post-response).
+    let (stateful_origin_addr, _, stateful_origin_counter) =
+        aioduct_test_server::tls::tls_server_with(&[b"http/1.1"], move |_req| async move {
+            Ok::<_, std::convert::Infallible>(
+                http::Response::builder()
+                    .header(http::header::ALT_SVC, format!("h3=\":{h3_port}\"; ma=3600"))
+                    .body(Full::new(Bytes::from_static(b"stateful-tcp")))
+                    .unwrap(),
+            )
+        })
+        .await;
+    let (stateful_proxy_addr, _) = connect_proxy().await;
+    let custom_calls = Arc::new(AtomicUsize::new(0));
+    let custom_calls_cb = Arc::clone(&custom_calls);
+    let proxy_cfg = aioduct::ProxyConfig::http(&format!("http://{stateful_proxy_addr}")).unwrap();
+    let stateful_settings = aioduct::ProxySettings::default().custom(move |_uri| {
+        if custom_calls_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            Some(proxy_cfg.clone())
+        } else {
+            None
+        }
+    });
+    let stateful_client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
+        .alt_svc_h3(true)
+        .proxy_settings(stateful_settings)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let stateful_url = format!("https://127.0.0.1:{}/stateful", stateful_origin_addr.port());
+    let first = stateful_client
+        .get(&stateful_url)
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.version(), http::Version::HTTP_11);
+    assert_eq!(first.text().await.unwrap(), "stateful-tcp");
+    assert_eq!(
+        custom_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "CustomProxy must not be re-invoked post-response when checking Alt-Svc caching"
+    );
+    // Request 2 is direct; because request 1 was proxied, its Alt-Svc was NOT cached,
+    // so request 2 uses TCP rather than dialing h3_addr!
+    let second = stateful_client
+        .get(&stateful_url)
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.version(), http::Version::HTTP_11);
+    assert_eq!(second.text().await.unwrap(), "stateful-tcp");
+    assert_eq!(stateful_origin_counter.requests(), 2);
+    assert_eq!(h3_counter.requests(), 0);
+
+    // Case 4: Proxied `forward()` responses must strip the internal
+    // ProxiedResponse marker so no private extensions leak to callers.
+    let forwarded = client
+        .forward(
+            hyper::Request::builder()
+                .uri("/proxied-forward")
+                .header(http::header::HOST, "downstream.test")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .upstream(
+            format!("https://127.0.0.1:{}/proxied", proxied_origin_addr.port())
+                .parse::<http::Uri>()
+                .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forwarded.status(), http::StatusCode::OK);
+    assert!(
+        forwarded.extensions().is_empty(),
+        "proxied forward response must not leak internal extensions"
     );
 }

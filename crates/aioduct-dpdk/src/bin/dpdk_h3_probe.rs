@@ -972,7 +972,6 @@ fn run_client(args: Args) -> Result<(), String> {
                     let client = TokioClient::builder()
                         .tls(aioduct::tls::RustlsConnector::new(tls_clone))
                         .http3(true)
-                        .map_err(|e| format!("http3 enable: {e}"))?
                         .http3_config(h3_cfg)
                         .h3_udp_socket_factory(factory)
                         .timeout(Duration::from_secs(60))

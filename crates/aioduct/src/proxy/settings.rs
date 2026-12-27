@@ -137,6 +137,22 @@ impl ProxySettings {
         Some(proxy)
     }
 
+    /// Check whether `uri` requires a proxy without invoking credential resolvers.
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+    pub(crate) fn selects_proxy_for(&self, uri: &Uri) -> Result<bool, AioductError> {
+        self.validate_for_uri(uri)?;
+        if self.bypasses_proxy(uri) {
+            return Ok(false);
+        }
+        if let Some(ref custom) = self.custom {
+            Ok(custom.proxy_for(uri).is_some())
+        } else if uses_https_proxy(uri) {
+            Ok(self.https_proxy.is_some())
+        } else {
+            Ok(self.http_proxy.is_some())
+        }
+    }
+
     pub(crate) fn validate_for_uri(&self, uri: &Uri) -> Result<(), AioductError> {
         if self.custom.is_some() || self.bypasses_proxy(uri) {
             return Ok(());

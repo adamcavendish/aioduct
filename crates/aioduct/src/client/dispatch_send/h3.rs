@@ -243,10 +243,23 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> H3ServiceBindingDialer<'_, R
         if self.candidate.is_alt_svc
             && let Some(match_key) = self.alt_match_key
         {
-            self.engine
-                .core
-                .alt_svc_cache
-                .still_selects(match_key, true)
+            if self.engine.core.proxy.is_some() || self.engine.core.proxy_chain.is_some() {
+                let uri = self.direct.uri;
+                let origin_host = self.direct.destination.authority().host();
+                self.engine
+                    .core
+                    .alt_svc_cache
+                    .still_selects_if(match_key, true, |host, port| {
+                        self.engine
+                            .core
+                            .alt_svc_target_is_direct(uri, origin_host, host, port)
+                    })
+            } else {
+                self.engine
+                    .core
+                    .alt_svc_cache
+                    .still_selects(match_key, true)
+            }
         } else {
             true
         }
@@ -378,18 +391,11 @@ where
             self.candidate.is_alt_svc,
             *connection_deadline,
         );
-        let alt_match_key = self
-            .candidate
-            .is_alt_svc
-            .then_some(self.alt_match_key)
-            .flatten();
-        let alt_svc_cache = &self.engine.core.alt_svc_cache;
         let connect = self
             .engine
             .core
-            .dial_h3::<R>(dial, dials, active, observation, || {
-                alt_match_key.is_none_or(|key| alt_svc_cache.still_selects(key, true))
-            });
+            .dial_h3::<R>(dial, dials, active, observation, || self.route_is_current());
+        let outcome = pin!(connect).await;
         // Record the checkout miss only after `dial_h3` settles on a fresh
         // handshake or error so warm handoffs (`Reuse`) and withdrawn-route
         // reroutes (`Ok(None)`) never double-count `checkout_misses`.
@@ -399,7 +405,7 @@ where
                 *self.pool_miss_recorded = true;
             }
         };
-        match pin!(connect).await {
+        match outcome {
             Ok(Some(H3Acquisition::Fresh(conn))) => {
                 record_miss();
                 Ok(ServiceBindingTierOutcome::Done(

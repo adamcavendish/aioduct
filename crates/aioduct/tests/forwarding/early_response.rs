@@ -375,7 +375,6 @@ async fn forward_real_incoming_early_response_h3_is_prompt_and_retires_the_aband
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .build()
         .unwrap();
     let broker = start_broker(

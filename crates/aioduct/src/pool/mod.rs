@@ -313,7 +313,7 @@ impl PoolOrigin {
     }
 
     #[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
-    pub(super) fn host_str(&self) -> Cow<'_, str> {
+    pub(crate) fn host_str(&self) -> Cow<'_, str> {
         self.host.as_cow()
     }
 
@@ -1230,6 +1230,15 @@ impl<B: 'static> ConnectionPool<B> {
             inner.physical.dial_candidates(key, None),
             ActiveReservation::new(Arc::downgrade(&self.inner), key.clone()),
         )
+    }
+
+    #[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
+    pub(crate) fn retire_physical_for_test(&self, id: PhysicalId) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .physical
+            .retire(id);
     }
 
     /// Transfer a fresh-connection reservation onto the pooled connection so

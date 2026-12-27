@@ -182,6 +182,8 @@ let client = TokioClient::builder()
 
 > **Warning**: Never use this in production. It disables all certificate verification, making the connection vulnerable to MITM attacks.
 
+> **Note**: `.tls(...)` (including `.danger_accept_invalid_certs()`) cannot be combined with TLS builder modifiers (`.min_tls_version()`, `.max_tls_version()`, `.add_root_certificates()`, `.identity()`, `.add_crls()`, or `.danger_accept_invalid_hostnames()`). Combining them fails `.build()` with `AioductError::InvalidConfig { field: "tls", .. }` rather than silently overriding your custom connector. `.tls_sni(...)` updates `enable_sni` in place on the custom connector.
+
 ## HTTPS-Only Mode
 
 To enforce that all requests use HTTPS:

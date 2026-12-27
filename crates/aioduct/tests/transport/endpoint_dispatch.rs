@@ -1036,7 +1036,6 @@ mod smol_quic {
             let client = SmolClient::builder()
                 .tls(RustlsConnector::with_webpki_roots())
                 .http3(true)
-                .unwrap()
                 .resolve("localhost", addr)
                 .client_side_load_balancing(Default::default())
                 .timeout(Duration::from_secs(3))

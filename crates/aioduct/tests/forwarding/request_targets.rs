@@ -741,7 +741,6 @@ async fn forward_http3_options_targets_preserve_pseudo_headers() {
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .build()
         .unwrap();
     let upstream_authority = format!("127.0.0.1:{}", addr.port());
@@ -815,7 +814,6 @@ async fn forward_http3_authority_free_options_fails_before_signing() {
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .message_signature(
             options_signature_config(),
             connect_recording_signer(bases.clone()),

@@ -396,7 +396,7 @@ where
             // still preserves a response already buffered by the terminal QUIC core.
             let response = (&mut receive_response)
                 .await
-                .map_err(H3SendOutcome::Failed)?;
+                .map_err(|error| finish_send_failure(error, receive_response.saw_interim()))?;
             return receive_response
                 .finish(response, started, R::now)
                 .map_err(H3SendOutcome::Failed);
@@ -453,7 +453,8 @@ where
         .await;
         match progress {
             RequestProgress::Response(response) => {
-                let response = response.map_err(H3SendOutcome::Failed)?;
+                let response = response
+                    .map_err(|error| finish_send_failure(error, receive_response.saw_interim()))?;
                 receive_response
                     .finish(response, started, R::now)
                     .map_err(H3SendOutcome::Failed)
@@ -463,21 +464,67 @@ where
                 // can lose the wakeup that delivers the response headers.
                 let response = (&mut receive_response)
                     .await
-                    .map_err(H3SendOutcome::Failed)?;
+                    .map_err(|error| finish_send_failure(error, receive_response.saw_interim()))?;
                 receive_response
                     .finish(response, started, R::now)
                     .map_err(H3SendOutcome::Failed)
             }
             RequestProgress::Upload(Err(failure)) => {
+                if matches!(
+                    failure.error.http_protocol(),
+                    Some(HttpProtocolError::Http3StreamReset {
+                        code: HttpProtocolError::H3_REQUEST_REJECTED,
+                        ..
+                    })
+                ) {
+                    // Drain any already-buffered response stream state before
+                    // accepting upload-side `H3_REQUEST_REJECTED` as unprocessed:
+                    // preserve a complete response (RFC 9114 §4.1), respect a
+                    // contradictory response-stream reset (e.g.
+                    // `H3_REQUEST_CANCELLED`), and capture any buffered 1xx
+                    // interim response that proves processing began.
+                    match futures_util::FutureExt::now_or_never(&mut receive_response) {
+                        Some(Ok(response)) => {
+                            return receive_response
+                                .finish(response, started, R::now)
+                                .map_err(H3SendOutcome::Failed);
+                        }
+                        Some(Err(resp_error)) => {
+                            let saw_interim = receive_response.saw_interim();
+                            drop(receive_response);
+                            return Err(finish_send_failure(resp_error, saw_interim));
+                        }
+                        None => {}
+                    }
+                }
+                let saw_interim = receive_response.saw_interim();
                 drop(receive_response);
                 let error = match failure.operation {
                     Some(operation) => prefer_driver_error(operation, failure.error, &lifecycle),
                     None => failure.error,
                 };
-                Err(H3SendOutcome::Failed(error))
+                Err(finish_send_failure(error, saw_interim))
             }
         }
     }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+fn finish_send_failure(error: AioductError, saw_interim: bool) -> H3SendOutcome {
+    if !saw_interim {
+        return H3SendOutcome::Failed(error);
+    }
+    let error = match error {
+        AioductError::HttpProtocol(HttpProtocolError::Http3StreamReset {
+            code: HttpProtocolError::H3_REQUEST_REJECTED,
+            message,
+        }) => AioductError::HttpProtocol(HttpProtocolError::Http3AmbiguousRejection {
+            code: HttpProtocolError::H3_REQUEST_REJECTED,
+            message,
+        }),
+        other => other,
+    };
+    H3SendOutcome::Failed(error)
 }
 
 // A driver can publish a more precise cause after the opening returned its

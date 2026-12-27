@@ -69,6 +69,15 @@ pub(in crate::client) enum RetryAfterReceipt {
     Capture,
 }
 
+/// Private response extension marker stamped by `finish_response_with_receipt`
+/// when a response arrived over a proxied hop, then stripped by
+/// [`execute_machine::ExecuteMachine`] and `forward::driver` so proxied
+/// responses never populate the direct `Alt-Svc` cache, leak internal markers,
+/// or re-invoke dynamic proxy callbacks post-response.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ProxiedResponse;
+
 impl RetryAfterReceipt {
     #[inline]
     pub(in crate::client) fn from_bool(capture: bool) -> Self {
@@ -644,18 +653,59 @@ impl<R: crate::runtime::RuntimePoll, C: crate::runtime::ConnectorSend>
 {
     /// Create a client configured for HTTP/3 with rustls and a specific connector.
     pub fn with_http3_connector(connector: C) -> Result<Self, AioductError> {
-        Self::builder_with_connector(connector)
-            .tls(crate::tls::RustlsConnector::with_webpki_roots())
-            .http3(true)?
-            .build()
+        Self::builder_with_connector(connector).http3(true).build()
     }
 
     /// Create a client that upgrades to HTTP/3 via Alt-Svc discovery with a specific connector.
     pub fn with_alt_svc_h3_connector(connector: C) -> Result<Self, AioductError> {
         Self::builder_with_connector(connector)
-            .tls(crate::tls::RustlsConnector::with_webpki_roots())
-            .alt_svc_h3(true)?
+            .alt_svc_h3(true)
             .build()
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B> HttpEngineCore<B> {
+    pub(crate) fn is_uri_proxied(&self, uri: &http::Uri) -> bool {
+        if self.proxy_chain.is_some() {
+            return true;
+        }
+        let Some(settings) = self.proxy.as_ref() else {
+            return false;
+        };
+        // Fail closed: if proxy policy validation fails, treat as proxied so
+        // direct QUIC never bypasses a broken proxy configuration.
+        settings.selects_proxy_for(uri).unwrap_or(true)
+    }
+
+    pub(crate) fn alt_svc_target_is_direct(
+        &self,
+        original_uri: &http::Uri,
+        origin_host: &str,
+        alt_host: Option<&str>,
+        alt_port: u16,
+    ) -> bool {
+        if self.proxy_chain.is_none() && self.proxy.is_none() {
+            return true;
+        }
+        let host = alt_host.unwrap_or(origin_host);
+        let authority = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{alt_port}")
+        } else {
+            format!("{host}:{alt_port}")
+        };
+        let path_and_query = original_uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+        let Ok(alt_uri) = http::Uri::builder()
+            .scheme("https")
+            .authority(authority.as_str())
+            .path_and_query(path_and_query)
+            .build()
+        else {
+            return false;
+        };
+        !self.is_uri_proxied(&alt_uri)
     }
 }
 

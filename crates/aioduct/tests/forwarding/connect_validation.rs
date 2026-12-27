@@ -571,7 +571,6 @@ async fn forward_ordinary_connect_rejects_http3_before_io() {
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .build()
         .unwrap();
     let request = Request::builder()

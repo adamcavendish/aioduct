@@ -665,13 +665,14 @@ impl<B> Candidate<PooledConnection<B>> {
             let Some(record) = state.physical.get(&id) else {
                 return false;
             };
+            if record.phase != Phase::Dialing || record.group.is_closing() {
+                return false;
+            }
             if let Some(member) = record.member
                 && (state
                     .members
                     .setup_window(&record.lookup, member, now, self.recovery)
                     .is_err()
-                    || record.phase != Phase::Dialing
-                    || record.group.is_closing()
                     || connection.remote_addr != Some(member.address))
             {
                 return false;

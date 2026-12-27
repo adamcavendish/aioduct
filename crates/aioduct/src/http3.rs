@@ -16,11 +16,16 @@ pub(crate) const MIN_CONCURRENT_UNI_STREAMS: u32 = 3;
 /// Default QUIC keep-alive interval applied when [`Http3Config::keep_alive_interval`] is unset.
 pub(crate) const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
+/// Default local `SETTINGS_MAX_FIELD_SECTION_SIZE` advertised to HTTP/3 peers (16 KiB),
+/// matching HTTP/2's default header list size limit (RFC 9114 Section 4.2.2).
+pub(crate) const DEFAULT_MAX_FIELD_SECTION_SIZE: u64 = 16 * 1024;
+
 /// Configuration for HTTP/3 (QUIC) transport connections.
 ///
 /// These settings tune the underlying QUIC transport parameters applied when
 /// establishing HTTP/3 connections. Unset fields preserve aioduct's default
-/// QUIC settings (including a 15-second keep-alive interval).
+/// QUIC settings (including a 15-second keep-alive interval and a 16 KiB
+/// maximum field section size).
 ///
 /// Invalid values are validated lazily by [`Http3Config::validate`] and by
 /// `HttpEngineBuilder::build` rather than panicking in setters.
@@ -39,6 +44,7 @@ pub struct Http3Config {
     pub(crate) enable_mtu_discovery: Option<bool>,
     pub(crate) datagram_receive_buffer_size: Option<Option<usize>>,
     pub(crate) datagram_send_buffer_size: Option<usize>,
+    pub(crate) max_field_section_size: Option<u64>,
 }
 
 impl Http3Config {
@@ -167,6 +173,24 @@ impl Http3Config {
         self
     }
 
+    /// Set the maximum size of a received HTTP/3 field section (`SETTINGS_MAX_FIELD_SECTION_SIZE`,
+    /// RFC 9114 Section 4.2.2) in bytes.
+    ///
+    /// When unset, aioduct defaults to 16 KiB. Zero fails [`validate`](Self::validate) and
+    /// client `build()` with [`AioductError::ZeroLimit`]; values exceeding `2^62 - 1` fail
+    /// with [`AioductError::InvalidConfig`].
+    #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
+    pub fn max_field_section_size(mut self, bytes: u64) -> Self {
+        self.max_field_section_size = Some(bytes);
+        self
+    }
+
+    /// Return the configured `SETTINGS_MAX_FIELD_SECTION_SIZE` or aioduct's finite default.
+    pub(crate) fn resolved_max_field_section_size(&self) -> u64 {
+        self.max_field_section_size
+            .unwrap_or(DEFAULT_MAX_FIELD_SECTION_SIZE)
+    }
+
     /// Validate all configured HTTP/3 and QUIC transport parameters against RFC
     /// 9000 / RFC 9114 and safety bounds.
     ///
@@ -249,6 +273,19 @@ impl Http3Config {
                 return Err(AioductError::InvalidConfig {
                     field: "http3.initial_mtu",
                     message: format!("must be >= {MIN_INITIAL_MTU} (RFC 9000 §14.1), got {mtu}"),
+                });
+            }
+        }
+        if let Some(bytes) = self.max_field_section_size {
+            if bytes == 0 {
+                return Err(AioductError::ZeroLimit {
+                    field: "http3.max_field_section_size",
+                });
+            }
+            if bytes > MAX_QUIC_VARINT {
+                return Err(AioductError::InvalidConfig {
+                    field: "http3.max_field_section_size",
+                    message: format!("must be in 1..={MAX_QUIC_VARINT}, got {bytes}"),
                 });
             }
         }
@@ -460,6 +497,35 @@ mod tests {
                 ..
             })
         ));
+        assert!(matches!(
+            Http3Config::new().max_field_section_size(0).validate(),
+            Err(AioductError::ZeroLimit {
+                field: "http3.max_field_section_size"
+            })
+        ));
+        assert!(matches!(
+            Http3Config::new()
+                .max_field_section_size(MAX_QUIC_VARINT + 1)
+                .validate(),
+            Err(AioductError::InvalidConfig {
+                field: "http3.max_field_section_size",
+                ..
+            })
+        ));
+        assert_eq!(
+            Http3Config::new().resolved_max_field_section_size(),
+            DEFAULT_MAX_FIELD_SECTION_SIZE
+        );
+        assert_eq!(
+            Http3Config::new()
+                .max_field_section_size(64 * 1024)
+                .resolved_max_field_section_size(),
+            64 * 1024
+        );
+        Http3Config::new()
+            .max_field_section_size(MAX_QUIC_VARINT)
+            .validate()
+            .unwrap();
         assert!(matches!(
             Http3Config::new().initial_rtt(Duration::ZERO).validate(),
             Err(AioductError::ZeroLimit {

@@ -147,7 +147,6 @@ async fn run_hybrid_dual_path_test(exclusive_mode: bool) {
     let mut builder = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .http3_config(
             Http3Config::new()
                 .stream_receive_window(8 * 1024 * 1024)

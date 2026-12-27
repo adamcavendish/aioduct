@@ -396,7 +396,7 @@ async fn tokio_h3_crypto_error_aborts_the_race_with_another_peer_pending() {
         let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
         let endpoints = Endpoints::new_with::<TokioRuntime>(
             tls.config().clone(),
-            None,
+            crate::h3_transport::UdpBindOptions::from_local(None),
             cap != 0,
             Some(&config),
             None,
@@ -484,7 +484,7 @@ async fn tokio_h3_incompatible_family_releases_the_only_slot_for_a_compatible_me
     let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
     let endpoints = Endpoints::new_with::<TokioRuntime>(
         tls.config().clone(),
-        Some(Ipv4Addr::LOCALHOST.into()),
+        crate::h3_transport::UdpBindOptions::from_local(Some(Ipv4Addr::LOCALHOST.into())),
         /* finite */ true,
         Some(&config),
         None,
@@ -944,7 +944,7 @@ async fn tokio_h3_certificate_failure_never_falls_back_to_a_warm_sender() {
     let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
     let endpoints = Endpoints::new_with::<TokioRuntime>(
         tls.config().clone(),
-        None,
+        crate::h3_transport::UdpBindOptions::from_local(None),
         /* finite */ true,
         Some(&config),
         None,
@@ -1021,7 +1021,7 @@ async fn tokio_h3_incompatible_first_family_can_still_claim_the_only_warm_sender
     let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
     let endpoints = Endpoints::new_with::<TokioRuntime>(
         tls.config().clone(),
-        Some(Ipv4Addr::LOCALHOST.into()),
+        crate::h3_transport::UdpBindOptions::from_local(Some(Ipv4Addr::LOCALHOST.into())),
         /* finite */ true,
         Some(&config),
         None,

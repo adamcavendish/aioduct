@@ -10,8 +10,10 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::task::Poll;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn acquire<R: RuntimePoll>(
     core: &HttpEngineCore<BoxBodySend>,
+    original_uri: &http::Uri,
     route: AliasRoute<'_>,
     bounded: bool,
     deadline: &mut ConnectionDeadline,
@@ -32,11 +34,23 @@ pub(super) async fn acquire<R: RuntimePoll>(
     };
     #[cfg(feature = "http3")]
     let h3_route_changed = || {
-        route.target.h3_endpoint.is_some()
-            && !core
-                .alt_svc_cache
+        if route.target.h3_endpoint.is_none() {
+            return false;
+        }
+        let still = if core.proxy.is_some() || core.proxy_chain.is_some() {
+            let origin_host = route.target.origin.host_str();
+            core.alt_svc_cache
+                .still_selects_if(route.target, route.alternate, |host, port| {
+                    core.alt_svc_target_is_direct(original_uri, &origin_host, host, port)
+                })
+        } else {
+            core.alt_svc_cache
                 .still_selects(route.target, route.alternate)
+        };
+        !still
     };
+    #[cfg(not(feature = "http3"))]
+    let _ = original_uri;
     let existing = pool.has_alias_candidate(route);
     // An advertised service selects the QUIC dial destination even when
     // its first matching connection appears after this request queues.

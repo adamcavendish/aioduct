@@ -320,7 +320,6 @@ async fn forward_preserve_host_sets_http3_authority() {
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .build()
         .unwrap();
     let request = Request::builder()
@@ -364,7 +363,6 @@ async fn forward_preserve_host_uses_inbound_http3_authority_without_host() {
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .build()
         .unwrap();
     let request = Request::builder()
@@ -409,7 +407,6 @@ async fn forward_hook_host_sets_http3_authority() {
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .build()
         .unwrap();
     let request = Request::builder()
@@ -549,7 +546,6 @@ async fn forward_preserve_host_signature_covers_http3_wire_authority() {
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .message_signature(
             authority_signature_config(),
             recording_signer(bases.clone()),

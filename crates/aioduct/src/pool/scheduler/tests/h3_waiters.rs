@@ -96,7 +96,6 @@ fn client(physical: usize, streams: usize, lifetime: Option<Duration>) -> TokioC
     let mut builder = TokioClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .retry(crate::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(physical)

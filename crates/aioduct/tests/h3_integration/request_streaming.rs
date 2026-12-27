@@ -38,7 +38,6 @@ async fn h3_sends_headers_before_waiting_for_streaming_body() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -98,7 +97,6 @@ async fn h3_streams_ordered_chunks_without_draining_the_producer_first() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();

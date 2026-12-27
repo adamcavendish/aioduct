@@ -12,7 +12,6 @@ fn client(write_timeout: Duration) -> HttpEngine<TokioRuntime, TcpConnector> {
     HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .http3_config(super::loopback_quic_config())
         .write_timeout(write_timeout)
         .timeout(Duration::from_secs(5))

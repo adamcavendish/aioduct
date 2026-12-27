@@ -72,7 +72,6 @@ fn alt_svc_builder() -> aioduct::HttpEngineBuilder<TokioRuntime, TcpConnector> {
     HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .alt_svc_h3(true)
-        .unwrap()
         .http3_config(super::loopback_quic_config())
         .connect_timeout(Duration::from_millis(150))
         .timeout(Duration::from_secs(5))
@@ -85,7 +84,6 @@ async fn equivalent_default_ports_share_an_alt_svc_origin() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .alt_svc_h3(true)
-        .unwrap()
         .http3_config(super::loopback_quic_config())
         .resolver(move |request: ResolveRequest| async move {
             let addr = if request.port == quic.port() {
@@ -531,7 +529,6 @@ async fn check_one_shot_fallback(capped: bool) {
             attempts: h3_attempts.clone(),
         })
         .alt_svc_h3(true)
-        .unwrap()
         .connect_timeout(Duration::from_millis(150))
         .timeout(Duration::from_secs(5));
     let builder = if capped {
@@ -1333,7 +1330,6 @@ async fn version_fallback_is_terminal_when_http3_is_required() {
     let always = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -1559,7 +1555,6 @@ async fn always_h3_connect_failure_does_not_fall_back_to_tcp() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .http3_config(super::loopback_quic_config())
         .connect_timeout(Duration::from_millis(100))
         .timeout(Duration::from_secs(2))

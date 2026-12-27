@@ -55,7 +55,6 @@ impl<R: RuntimePoll, C: ConnectorSend + Default> Pair<R, C> {
             ]))
             .http3_config(Http3Config::new().initial_rtt(Duration::from_millis(10)))
             .http3(true)
-            .unwrap()
             .pool_max_connections_per_key(cap)
             .pool_max_in_flight_requests_per_connection(2)
             .pool_connection_wait_timeout(Duration::from_secs(5))

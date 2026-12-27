@@ -2016,7 +2016,6 @@ macro_rules! forwarding_contract {
                             let client = Client::builder()
                                 .tls(RustlsConnector::new(make_client_config(&cert)))
                                 .http3(true)
-                                .unwrap()
                                 .resolve("localhost", addr)
                                 .timeout(Duration::from_secs(5))
                                 .build()

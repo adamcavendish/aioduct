@@ -72,7 +72,6 @@ fn check_rejection<R: RuntimePoll, C: ConnectorSend + Default>() {
                     Certificate::from_der(cert_b.to_vec()),
                 ]))
                 .http3(true)
-                .unwrap()
                 .http3_config(Http3Config::new().initial_rtt(Duration::from_millis(25)))
                 .resolve_to_addrs("localhost", &[a, b])
                 .client_side_load_balancing(Default::default())

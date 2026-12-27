@@ -141,7 +141,6 @@ impl Peers {
                 Ok(vec![([127, 0, 0, 1], request.port).into()])
             })
             .alt_svc_h3(true)
-            .unwrap()
             .timeout(Duration::from_secs(5))
     }
 
@@ -459,7 +458,6 @@ async fn h3_advertisement_age_counts_only_time_after_the_first_headers_write() {
         let client = aioduct::TokioClient::builder()
             .tls(RustlsConnector::with_extra_roots(&roots))
             .alt_svc_h3(true)
-            .unwrap()
             .http3_config(super::loopback_quic_config())
             .resolver(|request: aioduct::ResolveRequest| async move {
                 Ok(vec![([127, 0, 0, 1], request.port).into()])

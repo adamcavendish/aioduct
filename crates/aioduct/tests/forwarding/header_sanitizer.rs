@@ -208,7 +208,6 @@ async fn forward_exact_h3_preserves_te_trailers() {
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .build()
         .unwrap();
     let mut request = empty_request();
@@ -400,7 +399,6 @@ async fn forward_h3_preserves_inbound_early_data_and_returns_425() {
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .build()
         .unwrap();
     let request = Request::builder()

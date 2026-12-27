@@ -99,7 +99,6 @@ async fn expired_refusal(during_open: bool, phase: Budget, can_pause: bool) {
     let client = TokioClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .retry(crate::RetryConfig::default().max_retries(0))
         .pool_max_connections_per_key(1)
@@ -283,7 +282,6 @@ async fn goaway_deadline<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
     let client = crate::HttpEngine::<R, C>::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .resolver(move |_: crate::ResolveRequest| {
             let call = calls.fetch_add(1, Ordering::SeqCst);
@@ -373,7 +371,6 @@ async fn parked_replacement_dial(connect_first: bool) {
     let client = TokioClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .resolve_to_addrs("localhost", &[addr, second.local_addr().unwrap()])
         .retry(crate::RetryConfig::default().max_retries(0))
@@ -457,7 +454,6 @@ async fn refused_buffered_post(pooled: bool, during_signing: bool) {
     let client = TokioClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
-        .unwrap()
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
         .retry(crate::RetryConfig::default().max_retries(0))
         .message_signature_async(config, move |base: MessageSignatureBase| {
@@ -590,7 +586,6 @@ async fn expired_request_still_receives_an_already_complete_h3_response() {
         let client = TokioClient::builder()
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
             .http3(true)
-            .unwrap()
             .build()
             .unwrap();
         let origin = format!("https://{}", server.local_addr().unwrap());

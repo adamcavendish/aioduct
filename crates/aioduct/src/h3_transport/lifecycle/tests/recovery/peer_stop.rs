@@ -1,6 +1,12 @@
 use super::*;
 use crate::pool::{ActiveStreamPermit, ConnectionPool, PoolKey};
 
+// QPACK static table index 63 = `:status: 100` (RFC 9204 Appendix A): 6-bit
+// prefix integer 63 encodes as two bytes `0xff, 0x00` (RFC 9204 §4.5.2),
+// preceded by required insert count `0x00` and delta base `0x00`.
+// Frame: HEADERS(0x01), len=4.
+const INTERIM_100_HEADERS: &[u8] = &[0x01, 0x04, 0x00, 0x00, 0xff, 0x00];
+
 enum PeerResponse {
     Complete,
     Reset { after_headers: bool },
@@ -208,4 +214,277 @@ fn smol_peer_stop_after_upload_handoff() {
     smol::block_on(cases::<crate::runtime::SmolRuntime>(Arc::new(
         quinn::SmolRuntime,
     )));
+}
+
+async fn check_interim_1xx_rejection<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
+    // Both response-side RESET_STREAM(H3_REQUEST_REJECTED) and request-side
+    // STOP_SENDING(H3_REQUEST_REJECTED) after a 100 Continue interim response
+    // must surface `Http3AmbiguousRejection` (preserving wire code 0x10b) and
+    // downgrade replay evidence from ProvenUnprocessed to Ambiguous.
+    for via_stop_sending in [false, true] {
+        let (_endpoint, connection, peer) = pair(runtime.clone(), 16).await;
+        let mut pooled = connect_h3::<R>(connection, None).await.unwrap();
+        let HttpConnection::H3(sender) = &mut pooled.conn else {
+            unreachable!()
+        };
+        let mut control = peer.open_uni().await.unwrap();
+        control.write_all(&[0, 4, 0]).await.unwrap(); // control stream, empty SETTINGS
+
+        let uri: http::Uri = "https://localhost/interim-reject".parse().unwrap();
+        let mut _hold_upload = None;
+        let request = if via_stop_sending {
+            let (tx, rx) = oneshot::channel::<Bytes>();
+            _hold_upload = Some(tx);
+            let body = futures_util::stream::once(async move {
+                Ok::<_, crate::AioductError>(http_body::Frame::data(rx.await.unwrap_or_default()))
+            });
+            http::Request::post(&uri)
+                .body(crate::body::box_send_body(http_body_util::StreamBody::new(
+                    body,
+                )))
+                .unwrap()
+        } else {
+            http::Request::post(&uri)
+                .body(crate::body::box_send_body(
+                    http_body_util::Full::new(Bytes::from_static(b"non-idempotent"))
+                        .map_err(|never| match never {}),
+                ))
+                .unwrap()
+        };
+
+        let server_future = async move {
+            let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+            send.write_all(INTERIM_100_HEADERS).await.unwrap();
+            // Let the client receive and decode the 100 Continue HEADERS frame
+            // before terminating the stream; in QUIC an immediate RESET_STREAM
+            // can discard unacknowledged STREAM data before delivery.
+            R::sleep(Duration::from_millis(50)).await;
+            if via_stop_sending {
+                recv.stop(quinn::VarInt::from_u32(
+                    crate::HttpProtocolError::H3_REQUEST_REJECTED as u32,
+                ))
+                .unwrap();
+            } else {
+                send.reset(quinn::VarInt::from_u32(
+                    crate::HttpProtocolError::H3_REQUEST_REJECTED as u32,
+                ))
+                .unwrap();
+            }
+            (send, recv)
+        };
+
+        let (result, _keep_peer) = futures_util::future::join(
+            crate::h3_transport::send_request_pooled::<R, _>(
+                sender,
+                request,
+                uri,
+                None,
+                None,
+                || {},
+            ),
+            server_future,
+        )
+        .await;
+        let error = match result {
+            Err(crate::h3_transport::H3SendOutcome::Failed(error)) => error,
+            Err(crate::h3_transport::H3SendOutcome::Recovered { .. }) => {
+                panic!("1xx + H3_REQUEST_REJECTED must not recover the request")
+            }
+            Ok(_) => panic!("1xx + H3_REQUEST_REJECTED must fail"),
+        };
+
+        assert!(
+            matches!(
+                error.http_protocol(),
+                Some(crate::HttpProtocolError::Http3AmbiguousRejection {
+                    code: crate::HttpProtocolError::H3_REQUEST_REJECTED,
+                    ..
+                })
+            ),
+            "via_stop_sending={via_stop_sending}: expected Http3AmbiguousRejection(0x10b), got {error:?}"
+        );
+        assert_eq!(
+            replay_evidence(&error),
+            Some(H3ReplayEvidence::Ambiguous),
+            "via_stop_sending={via_stop_sending}: {error:?}"
+        );
+        assert!(!connection_is_unusable(&error), "{error:?}");
+        assert!(!crate::retry::is_retryable_error(&error), "{error:?}");
+    }
+}
+
+#[tokio::test]
+async fn interim_1xx_followed_by_h3_request_rejected_is_never_proven_unprocessed() {
+    within::<TokioRuntime, _>(check_interim_1xx_rejection::<TokioRuntime>(Arc::new(
+        quinn::TokioRuntime,
+    )))
+    .await;
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn smol_interim_1xx_followed_by_h3_request_rejected_is_never_proven_unprocessed() {
+    smol::block_on(within::<crate::runtime::SmolRuntime, _>(
+        check_interim_1xx_rejection::<crate::runtime::SmolRuntime>(Arc::new(quinn::SmolRuntime)),
+    ));
+}
+
+#[tokio::test]
+async fn contradictory_stop_sending_rejected_and_response_cancelled_is_not_proven_unprocessed() {
+    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+    let (_endpoint, connection, peer) = pair(runtime, 16).await;
+    let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
+    let HttpConnection::H3(sender) = &mut pooled.conn else {
+        unreachable!()
+    };
+    let mut control = peer.open_uni().await.unwrap();
+    control.write_all(&[0, 4, 0]).await.unwrap();
+
+    let (started, polling) = oneshot::channel();
+    let (mut tail, remaining) = oneshot::channel::<Bytes>();
+    let frames = futures_util::stream::once(async move {
+        started.send(()).unwrap();
+        Ok::<_, crate::AioductError>(http_body::Frame::data(remaining.await.unwrap_or_default()))
+    });
+    let uri: http::Uri = "https://localhost/contradictory-reject".parse().unwrap();
+    let request = http::Request::post(&uri)
+        .body(crate::body::box_send_body(http_body_util::StreamBody::new(
+            frames,
+        )))
+        .unwrap();
+
+    // Pause polling `sending` right after upload supervision starts so we can
+    // deterministically populate `result_receiver` with `STOP_SENDING(H3_REQUEST_REJECTED)`
+    // AND deliver `RESET_STREAM(H3_REQUEST_CANCELLED)` to Quinn's receive buffer
+    // before resuming `sending`, guaranteeing `RequestProgress::Upload(Err)` ->
+    // `now_or_never(&mut receive_response)` -> `Some(Err(H3_REQUEST_CANCELLED))`.
+    let mut sending = Box::pin(crate::h3_transport::send_request_pooled::<TokioRuntime, _>(
+        sender,
+        request,
+        uri,
+        None,
+        None,
+        || {},
+    ));
+    let mut accepted = std::pin::pin!(async {
+        let pair = peer.accept_bi().await.unwrap();
+        polling.await.unwrap();
+        pair
+    });
+    let (mut send, mut recv) = std::future::poll_fn(|cx| {
+        assert!(sending.as_mut().poll(cx).is_pending());
+        accepted.as_mut().poll(cx)
+    })
+    .await;
+
+    recv.stop(quinn::VarInt::from_u32(
+        crate::HttpProtocolError::H3_REQUEST_REJECTED as u32,
+    ))
+    .unwrap();
+    // Waiting for `tail` cancellation proves `supervise_upload` already
+    // observed STOP_SENDING(H3_REQUEST_REJECTED), dropped the body, and sent
+    // `Err(UploadFailure)` to `result_receiver`.
+    tail.cancellation().await;
+
+    let cancelled_code = h3::error::Code::H3_REQUEST_CANCELLED.value();
+    send.reset(quinn::VarInt::from_u64(cancelled_code).unwrap())
+        .unwrap();
+    // Let Quinn deliver RESET_STREAM(H3_REQUEST_CANCELLED) to the client side
+    // while `sending` is paused, then resume `sending` (which polls
+    // `result_receiver` before `receive_response`).
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let error = match sending.await {
+        Err(crate::h3_transport::H3SendOutcome::Failed(error)) => error,
+        Err(crate::h3_transport::H3SendOutcome::Recovered { .. }) => {
+            panic!("contradictory reset after handoff must not recover")
+        }
+        Ok(_) => panic!("contradictory stream reset must fail"),
+    };
+
+    assert!(
+        matches!(
+            error.http_protocol(),
+            Some(crate::HttpProtocolError::Http3StreamReset { code, .. })
+                if *code == cancelled_code
+        ),
+        "expected response-stream H3_REQUEST_CANCELLED to override upload STOP_SENDING(H3_REQUEST_REJECTED), got {error:?}"
+    );
+    assert_eq!(
+        replay_evidence(&error),
+        Some(H3ReplayEvidence::Ambiguous),
+        "contradictory response H3_REQUEST_CANCELLED must override upload STOP_SENDING(H3_REQUEST_REJECTED): {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn client_does_not_auto_replay_post_after_interim_1xx_and_h3_request_rejected() {
+    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+    let server = endpoint(runtime, 16, 16);
+    let addr = server.local_addr().unwrap();
+    let streams_accepted = Arc::new(AtomicUsize::new(0));
+    let server_count = Arc::clone(&streams_accepted);
+
+    let server_task = tokio::spawn(async move {
+        while let Some(incoming) = server.accept().await {
+            let server_count = Arc::clone(&server_count);
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else {
+                    return;
+                };
+                let Ok(mut control) = conn.open_uni().await else {
+                    return;
+                };
+                let _ = control.write_all(&[0, 4, 0]).await;
+                while let Ok((mut send, _recv)) = conn.accept_bi().await {
+                    server_count.fetch_add(1, Ordering::SeqCst);
+                    if send.write_all(INTERIM_100_HEADERS).await.is_err() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let _ = send.reset(quinn::VarInt::from_u32(
+                        crate::HttpProtocolError::H3_REQUEST_REJECTED as u32,
+                    ));
+                }
+            });
+        }
+    });
+
+    let client = crate::TokioClient::builder()
+        .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
+        .http3(true)
+        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let err = client
+        .post(&format!("https://127.0.0.1:{}/charge", addr.port()))
+        .unwrap()
+        .body("order-123")
+        .send()
+        .await
+        .expect_err("POST after 1xx + H3_REQUEST_REJECTED must fail without replay");
+    assert!(
+        matches!(
+            err.http_protocol(),
+            Some(crate::HttpProtocolError::Http3AmbiguousRejection {
+                code: crate::HttpProtocolError::H3_REQUEST_REJECTED,
+                ..
+            })
+        ),
+        "expected Http3AmbiguousRejection(0x10b) after 1xx + H3_REQUEST_REJECTED, got {err:?}"
+    );
+    assert_eq!(
+        replay_evidence(&err),
+        Some(H3ReplayEvidence::Ambiguous),
+        "{err:?}"
+    );
+    assert_eq!(
+        streams_accepted.load(Ordering::SeqCst),
+        1,
+        "non-idempotent POST must NOT be auto-replayed after 100 Continue + H3_REQUEST_REJECTED"
+    );
+    drop(client);
+    server_task.abort();
 }

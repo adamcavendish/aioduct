@@ -17,9 +17,7 @@ async fn builder_http3_enable_then_disable() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .http3(true)
-        .unwrap()
         .http3(false)
-        .unwrap()
         .build()
         .unwrap();
     assert!(!client.core.prefer_h3);
@@ -32,7 +30,6 @@ async fn builder_alt_svc_h3_enable_creates_endpoint() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .alt_svc_h3(true)
-        .unwrap()
         .build()
         .unwrap();
     assert!(
@@ -52,9 +49,7 @@ async fn builder_alt_svc_h3_disable_clears_endpoint_without_prefer() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .alt_svc_h3(true)
-        .unwrap()
         .alt_svc_h3(false)
-        .unwrap()
         .build()
         .unwrap();
     assert!(
@@ -70,7 +65,6 @@ async fn builder_http3_enable_sets_prefer_and_endpoint() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .http3(true)
-        .unwrap()
         .build()
         .unwrap();
     assert!(client.core.prefer_h3);
@@ -84,7 +78,6 @@ async fn builder_http3_0rtt_fails_closed_for_any_setter_order() {
     let after_http3 = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .http3(true)
-        .unwrap()
         .h3_zero_rtt(true)
         .build();
     let after_http3 = match after_http3 {
@@ -100,7 +93,6 @@ async fn builder_http3_0rtt_fails_closed_for_any_setter_order() {
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .h3_zero_rtt(true)
         .http3(true)
-        .unwrap()
         .build();
     let before_http3 = match before_http3 {
         Err(error) => error,
@@ -119,9 +111,7 @@ async fn builder_alt_svc_h3_disable_keeps_endpoint_when_prefer_h3() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .http3(true)
-        .unwrap()
         .alt_svc_h3(false)
-        .unwrap()
         .build()
         .unwrap();
     assert!(
@@ -136,16 +126,15 @@ async fn builder_alt_svc_h3_disable_keeps_endpoint_when_prefer_h3() {
 
 #[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
 #[tokio::test]
-async fn builder_http3_without_tls_returns_error() {
+async fn builder_http3_without_explicit_tls_uses_default_webpki() {
     install_crypto();
-    // http3(true) without calling .tls() first should fail
-    let result = HttpEngineSend::<TokioRuntime, TcpConnector>::builder().http3(true);
-    assert!(result.is_err(), "http3(true) without TLS should return Err");
-    let err = result.unwrap_err();
-    assert!(matches!(
-        err,
-        crate::error::AioductError::Tls(crate::tls::TlsError::ConnectorNotConfigured)
-    ));
+    // http3(true) without calling .tls() first succeeds using default WebPKI roots.
+    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .http3(true)
+        .build()
+        .expect("http3(true) without explicit .tls() should use default WebPKI roots");
+    assert!(client.core.h3_endpoint.is_some());
+    assert!(client.core.prefer_h3);
 }
 
 #[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
@@ -155,7 +144,6 @@ async fn builder_h3_zero_rtt_can_be_disabled_before_build() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .http3(true)
-        .unwrap()
         .h3_zero_rtt(true)
         .h3_zero_rtt(false)
         .build()
