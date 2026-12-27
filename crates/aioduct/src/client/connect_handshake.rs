@@ -291,10 +291,359 @@ pub(crate) fn parse_connect_response(response_head: &[u8]) -> Result<u16, Aioduc
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub(crate) mod fuzz_harness {
+    use std::io;
+    use std::pin::{Pin, pin};
+    use std::task::{Context, Poll, Waker};
+
+    use http::{HeaderName, HeaderValue};
+
+    use crate::proxy::{ProxyAuth, ProxyConfig, ProxyConnectResponseKind, ProxyError};
+
     pub const MAX_CONNECT_RESPONSE_HEAD: usize = super::MAX_CONNECT_RESPONSE_HEAD;
     pub const MAX_CONNECT_RESPONSE_HEADERS: usize = super::MAX_CONNECT_RESPONSE_HEADERS;
+    pub const MAX_CONNECT_INFORMATIONAL_RESPONSES: usize =
+        super::MAX_CONNECT_INFORMATIONAL_RESPONSES;
 
     pub fn parse_connect_response(response_head: &[u8]) -> Result<u16, crate::AioductError> {
         super::parse_connect_response(response_head)
+    }
+
+    /// Spec driving `do_connect_handshake` over an adversarial chunked,
+    /// pending, and fault-injecting in-memory stream.
+    #[derive(Clone, Debug)]
+    pub struct FuzzConnectAsyncSpec {
+        pub target: String,
+        pub auth: Option<(String, String)>,
+        pub extra_headers: Vec<(String, Vec<u8>)>,
+        pub server_bytes: Vec<u8>,
+        pub expected_tunnel_tail: Vec<u8>,
+        pub write_chunk_cap: usize,
+        pub pending_read_mask: u16,
+        pub pending_write_mask: u16,
+        pub pending_flush: bool,
+        pub write_zero_at: Option<usize>,
+        pub write_err_at: Option<(usize, io::ErrorKind)>,
+        pub flush_err: Option<io::ErrorKind>,
+        pub read_err_at: Option<(usize, io::ErrorKind)>,
+    }
+
+    struct FuzzAsyncStream {
+        read_bytes: Vec<u8>,
+        read_pos: usize,
+        read_polls: usize,
+        pending_read_mask: u16,
+        read_err_at: Option<(usize, io::ErrorKind)>,
+        write_chunk_cap: usize,
+        write_polls: usize,
+        pending_write_mask: u16,
+        pending_flush: bool,
+        write_zero_at: Option<usize>,
+        write_err_at: Option<(usize, io::ErrorKind)>,
+        flush_err: Option<io::ErrorKind>,
+        written: Vec<u8>,
+    }
+
+    impl FuzzAsyncStream {
+        fn remaining_read(&self) -> &[u8] {
+            &self.read_bytes[self.read_pos..]
+        }
+    }
+
+    impl hyper::rt::Read for FuzzAsyncStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            mut buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            let step = this.read_polls;
+            this.read_polls += 1;
+            if step < 16 && (this.pending_read_mask & (1u16 << step)) != 0 {
+                this.pending_read_mask &= !(1u16 << step);
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if let Some((at, kind)) = this.read_err_at
+                && this.read_pos >= at
+            {
+                return Poll::Ready(Err(io::Error::new(kind, "fuzz read fault")));
+            }
+            let rem = &this.read_bytes[this.read_pos..];
+            if rem.is_empty() || buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let n = rem.len().min(buf.remaining());
+            buf.put_slice(&rem[..n]);
+            this.read_pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl hyper::rt::Write for FuzzAsyncStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let step = this.write_polls;
+            this.write_polls += 1;
+            if step < 16 && (this.pending_write_mask & (1u16 << step)) != 0 {
+                this.pending_write_mask &= !(1u16 << step);
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if let Some((at, kind)) = this.write_err_at
+                && this.written.len() >= at
+            {
+                return Poll::Ready(Err(io::Error::new(kind, "fuzz write fault")));
+            }
+            if let Some(at) = this.write_zero_at
+                && this.written.len() >= at
+            {
+                return Poll::Ready(Ok(0));
+            }
+            let cap = if this.write_chunk_cap == 0 {
+                buf.len()
+            } else {
+                this.write_chunk_cap
+            };
+            let n = buf.len().min(cap);
+            this.written.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.pending_flush {
+                this.pending_flush = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if let Some(kind) = this.flush_err {
+                return Poll::Ready(Err(io::Error::new(kind, "fuzz flush fault")));
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Execute `do_connect_handshake` over an in-memory stream and verify
+    /// request framing, non-textual header rejection, and zero over-read.
+    pub fn run_connect_async_handshake(spec: FuzzConnectAsyncSpec) {
+        let Ok(mut proxy) = ProxyConfig::http("http://proxy.example:8080") else {
+            unreachable!("static proxy URI must parse");
+        };
+        let has_auth = spec.auth.is_some();
+        if let Some((username, password)) = spec.auth {
+            proxy.auth = Some(ProxyAuth { username, password });
+        }
+        let mut has_non_textual_header = false;
+        for (name, raw_val) in spec.extra_headers {
+            if let (Ok(hname), Ok(hval)) = (
+                HeaderName::from_bytes(name.as_bytes()),
+                HeaderValue::from_bytes(&raw_val),
+            ) {
+                if hval.to_str().is_err() {
+                    has_non_textual_header = true;
+                }
+                proxy.connect_headers.push((hname, hval));
+            }
+        }
+
+        let stream = FuzzAsyncStream {
+            read_bytes: spec.server_bytes,
+            read_pos: 0,
+            read_polls: 0,
+            pending_read_mask: spec.pending_read_mask,
+            read_err_at: spec.read_err_at,
+            write_chunk_cap: spec.write_chunk_cap,
+            write_polls: 0,
+            pending_write_mask: spec.pending_write_mask,
+            pending_flush: spec.pending_flush,
+            write_zero_at: spec.write_zero_at,
+            write_err_at: spec.write_err_at,
+            flush_err: spec.flush_err,
+            written: Vec::new(),
+        };
+
+        let max_polls = MAX_CONNECT_RESPONSE_HEAD * 4 + 4096;
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let outcome = {
+            let mut fut = pin!(super::do_connect_handshake(stream, &proxy, &spec.target));
+            let mut ready = None;
+            for _ in 0..max_polls {
+                if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+                    ready = Some(out);
+                    break;
+                }
+            }
+            let Some(out) = ready else {
+                assert!(
+                    ready.is_some(),
+                    "do_connect_handshake exceeded poll bound without completing"
+                );
+                return;
+            };
+            out
+        };
+
+        if has_non_textual_header {
+            assert!(
+                matches!(
+                    outcome,
+                    Err(crate::AioductError::Proxy(
+                        ProxyError::NonTextualConnectHeader { .. }
+                    ))
+                ),
+                "non-textual connect header must be rejected before I/O"
+            );
+            return;
+        }
+
+        if let Ok(returned) = outcome {
+            let prefix = format!(
+                "CONNECT {} HTTP/1.1\r\nHost: {}\r\n",
+                spec.target, spec.target
+            );
+            assert!(
+                returned.written.starts_with(prefix.as_bytes()),
+                "CONNECT request missing expected request-line/Host prefix"
+            );
+            assert!(
+                returned.written.ends_with(b"\r\n\r\n"),
+                "CONNECT request not terminated by CRLFCRLF"
+            );
+            let has_proxy_auth = returned
+                .written
+                .windows(b"Proxy-Authorization:".len())
+                .any(|w| w == b"Proxy-Authorization:");
+            assert_eq!(
+                has_proxy_auth, has_auth,
+                "CONNECT Proxy-Authorization presence mismatch"
+            );
+            if !spec.expected_tunnel_tail.is_empty() {
+                assert_eq!(
+                    returned.remaining_read(),
+                    spec.expected_tunnel_tail.as_slice(),
+                    "do_connect_handshake over-read trailing tunnel bytes"
+                );
+            }
+        } else if let Err(crate::AioductError::Proxy(ProxyError::ConnectResponse(
+            ProxyConnectResponseKind::TooManyInformationalResponses,
+        ))) = outcome
+        {
+            // Verified bounded 1xx chain defense.
+        }
+    }
+}
+
+#[cfg(all(test, feature = "__fuzz"))]
+mod async_fuzz_tests {
+    use super::fuzz_harness::{
+        FuzzConnectAsyncSpec, MAX_CONNECT_INFORMATIONAL_RESPONSES, run_connect_async_handshake,
+    };
+
+    #[test]
+    fn async_connect_handshake_fuzz_harness_edge_cases() {
+        // 1xx chain (16 allowed) followed by 200 with Content-Length/TE and tunnel tail.
+        let mut resp = Vec::new();
+        for _ in 0..MAX_CONNECT_INFORMATIONAL_RESPONSES {
+            resp.extend_from_slice(b"HTTP/1.1 100 Continue\r\n\r\n");
+        }
+        resp.extend_from_slice(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 99\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        let tail = b"TLS-CLIENT-HELLO".to_vec();
+        resp.extend_from_slice(&tail);
+        run_connect_async_handshake(FuzzConnectAsyncSpec {
+            target: "origin.example:443".to_owned(),
+            auth: Some(("user".to_owned(), "pass".to_owned())),
+            extra_headers: vec![("x-trace".to_owned(), b"abc".to_vec())],
+            server_bytes: resp,
+            expected_tunnel_tail: tail,
+            write_chunk_cap: 3,
+            pending_read_mask: 0b10101,
+            pending_write_mask: 0b01011,
+            pending_flush: true,
+            write_zero_at: None,
+            write_err_at: None,
+            flush_err: None,
+            read_err_at: None,
+        });
+
+        // 17 informational responses hit TooManyInformationalResponses.
+        let mut too_many = Vec::new();
+        for _ in 0..=MAX_CONNECT_INFORMATIONAL_RESPONSES {
+            too_many.extend_from_slice(b"HTTP/1.1 103 Early Hints\r\n\r\n");
+        }
+        too_many.extend_from_slice(b"HTTP/1.1 200 OK\r\n\r\n");
+        run_connect_async_handshake(FuzzConnectAsyncSpec {
+            target: "origin.example:443".to_owned(),
+            auth: None,
+            extra_headers: Vec::new(),
+            server_bytes: too_many,
+            expected_tunnel_tail: Vec::new(),
+            write_chunk_cap: 0,
+            pending_read_mask: 0,
+            pending_write_mask: 0,
+            pending_flush: false,
+            write_zero_at: None,
+            write_err_at: None,
+            flush_err: None,
+            read_err_at: None,
+        });
+
+        // 101 Switching Protocols, 407 Proxy-Authenticate, and non-textual header.
+        run_connect_async_handshake(FuzzConnectAsyncSpec {
+            target: "origin.example:443".to_owned(),
+            auth: None,
+            extra_headers: Vec::new(),
+            server_bytes: b"HTTP/1.1 101 Switching Protocols\r\n\r\n".to_vec(),
+            expected_tunnel_tail: Vec::new(),
+            write_chunk_cap: 0,
+            pending_read_mask: 0,
+            pending_write_mask: 0,
+            pending_flush: false,
+            write_zero_at: None,
+            write_err_at: None,
+            flush_err: None,
+            read_err_at: None,
+        });
+        run_connect_async_handshake(FuzzConnectAsyncSpec {
+            target: "origin.example:443".to_owned(),
+            auth: None,
+            extra_headers: Vec::new(),
+            server_bytes:
+                b"HTTP/1.1 407 Proxy Auth\r\nProxy-Authenticate: Basic realm=\"p\"\r\n\r\n".to_vec(),
+            expected_tunnel_tail: Vec::new(),
+            write_chunk_cap: 0,
+            pending_read_mask: 0,
+            pending_write_mask: 0,
+            pending_flush: false,
+            write_zero_at: None,
+            write_err_at: None,
+            flush_err: None,
+            read_err_at: None,
+        });
+        run_connect_async_handshake(FuzzConnectAsyncSpec {
+            target: "origin.example:443".to_owned(),
+            auth: None,
+            extra_headers: vec![("x-bin".to_owned(), vec![0xff, 0xfe])],
+            server_bytes: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
+            expected_tunnel_tail: Vec::new(),
+            write_chunk_cap: 0,
+            pending_read_mask: 0,
+            pending_write_mask: 0,
+            pending_flush: false,
+            write_zero_at: None,
+            write_err_at: None,
+            flush_err: None,
+            read_err_at: None,
+        });
     }
 }

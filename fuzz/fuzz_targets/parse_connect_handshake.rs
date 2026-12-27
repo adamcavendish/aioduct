@@ -1,7 +1,10 @@
 #![no_main]
 
+use std::io;
+
 use aioduct::__fuzz::connect_handshake::{
-    MAX_CONNECT_RESPONSE_HEAD, MAX_CONNECT_RESPONSE_HEADERS, parse_connect_response,
+    FuzzConnectAsyncSpec, MAX_CONNECT_INFORMATIONAL_RESPONSES, MAX_CONNECT_RESPONSE_HEAD,
+    MAX_CONNECT_RESPONSE_HEADERS, parse_connect_response, run_connect_async_handshake,
 };
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
@@ -21,6 +24,7 @@ fuzz_target!(|data: &[u8]| {
 
     fuzz_raw_connect_response(data);
     fuzz_structured_connect_response(data);
+    fuzz_async_connect_handshake(data);
 });
 
 fn fuzz_raw_connect_response(data: &[u8]) {
@@ -231,6 +235,105 @@ fn fuzz_structured_connect_response(data: &[u8]) {
             "CONNECT response exceeding MAX_CONNECT_RESPONSE_HEADERS was accepted"
         );
     }
+}
+
+fn io_error_kind_from_byte(b: u8) -> io::ErrorKind {
+    match b % 5 {
+        0 => io::ErrorKind::ConnectionReset,
+        1 => io::ErrorKind::BrokenPipe,
+        2 => io::ErrorKind::UnexpectedEof,
+        3 => io::ErrorKind::TimedOut,
+        _ => io::ErrorKind::Other,
+    }
+}
+
+fn fuzz_async_connect_handshake(data: &[u8]) {
+    let mut u = Unstructured::new(data);
+    let mode = u.int_in_range(0u8..=5).unwrap_or(0);
+    let write_chunk_cap = match u.int_in_range(0u8..=3).unwrap_or(0) {
+        0 => 0,
+        1 => 1,
+        2 => 5,
+        _ => usize::from(u.int_in_range(1u8..=32).unwrap_or(8)),
+    };
+    let pending_read_mask = u.arbitrary::<u16>().unwrap_or(0);
+    let pending_write_mask = u.arbitrary::<u16>().unwrap_or(0);
+    let pending_flush = u.arbitrary::<bool>().unwrap_or(false);
+    let fault_mode = u.int_in_range(0u8..=7).unwrap_or(0);
+    let fault_at = usize::from(u.int_in_range(0u8..=32).unwrap_or(0));
+    let fault_kind = io_error_kind_from_byte(u.arbitrary::<u8>().unwrap_or(0));
+    let (write_zero_at, write_err_at, flush_err, read_err_at) = match fault_mode {
+        4 => (Some(fault_at), None, None, None),
+        5 => (None, Some((fault_at, fault_kind)), None, None),
+        6 => (None, None, Some(fault_kind), None),
+        7 => (None, None, None, Some((fault_at, fault_kind))),
+        _ => (None, None, None, None),
+    };
+    let auth = u
+        .arbitrary::<bool>()
+        .unwrap_or(false)
+        .then(|| ("user".to_owned(), "pass".to_owned()));
+
+    let mut extra_headers = Vec::new();
+    let (server_bytes, expected_tunnel_tail) = match mode {
+        // Raw wire bytes directly from the fuzzer.
+        0 => (data[..data.len().min(MAX_INPUT_LEN)].to_vec(), Vec::new()),
+        // Informational 1xx chain followed by 200 OK + trailing tunnel sentinel.
+        1 => {
+            let count = u
+                .int_in_range(0usize..=MAX_CONNECT_INFORMATIONAL_RESPONSES + 2)
+                .unwrap_or(1);
+            let mut resp = Vec::new();
+            for _ in 0..count {
+                let code = *u.choose(&[100u16, 102, 103]).unwrap_or(&100);
+                resp.extend_from_slice(format!("HTTP/1.1 {code} Info\r\n\r\n").as_bytes());
+            }
+            resp.extend_from_slice(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\nTransfer-Encoding: chunked\r\n\r\n",
+            );
+            let tail = b"TUNNEL-START".to_vec();
+            resp.extend_from_slice(&tail);
+            (resp, tail)
+        }
+        // Unexpected 101 Switching Protocols.
+        2 => (
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: h2c\r\n\r\n".to_vec(),
+            Vec::new(),
+        ),
+        // 407 Proxy Authentication Required with Proxy-Authenticate headers.
+        3 => (
+            b"HTTP/1.1 407 Proxy Auth\r\nProxy-Authenticate: Basic realm=\"proxy\"\r\nProxy-Authenticate: \t\r\n\r\n".to_vec(),
+            Vec::new(),
+        ),
+        // Non-textual extra connect header (must fail before any write).
+        4 => {
+            extra_headers.push(("x-bin".to_owned(), vec![0xff, 0xfe]));
+            (b"HTTP/1.1 200 OK\r\n\r\n".to_vec(), Vec::new())
+        }
+        // Oversized response head exceeding MAX_CONNECT_RESPONSE_HEAD.
+        _ => {
+            let mut resp = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+            resp.extend(std::iter::repeat_n(b'a', MAX_CONNECT_RESPONSE_HEAD));
+            resp.extend_from_slice(b"\r\n\r\n");
+            (resp, Vec::new())
+        }
+    };
+
+    run_connect_async_handshake(FuzzConnectAsyncSpec {
+        target: "origin.example:443".to_owned(),
+        auth,
+        extra_headers,
+        server_bytes,
+        expected_tunnel_tail,
+        write_chunk_cap,
+        pending_read_mask,
+        pending_write_mask,
+        pending_flush,
+        write_zero_at,
+        write_err_at,
+        flush_err,
+        read_err_at,
+    });
 }
 
 fn has_bare_cr_or_lf(bytes: &[u8]) -> bool {

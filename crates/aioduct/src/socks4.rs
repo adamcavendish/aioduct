@@ -567,19 +567,86 @@ mod tests {
             Err(ProxyError::Socks4HostnameContainsNul)
         );
     }
+
+    #[cfg(feature = "__fuzz")]
+    #[test]
+    fn async_socks4_and_socks4a_fuzz_harness_edge_cases() {
+        use super::fuzz_harness::{FuzzSocks4AsyncSpec, run_socks4_async_handshake};
+
+        for is_socks4a in [false, true] {
+            run_socks4_async_handshake(FuzzSocks4AsyncSpec {
+                is_socks4a,
+                addr: Ipv4Addr::new(192, 0, 2, 1),
+                host: "example.test".to_owned(),
+                port: 443,
+                auth: Some(("user".to_owned(), "pw".to_owned())),
+                server_reply: vec![0x00, 0x5A, 0x04, 0xD2, 10, 0, 0, 1],
+                append_tunnel_sentinel: true,
+                read_chunk_cap: 1,
+                write_chunk_cap: 1,
+                pending_read_mask: 0b10101,
+                pending_write_mask: 0b01011,
+                pending_flush: true,
+                write_zero_at: None,
+                write_err_at: None,
+                flush_err: None,
+                read_err_at: None,
+            });
+            run_socks4_async_handshake(FuzzSocks4AsyncSpec {
+                is_socks4a,
+                addr: Ipv4Addr::new(127, 0, 0, 1),
+                host: "example.test".to_owned(),
+                port: 80,
+                auth: None,
+                server_reply: vec![0x00, 0x5A, 0, 0, 0, 0, 0, 0],
+                append_tunnel_sentinel: false,
+                read_chunk_cap: 2,
+                write_chunk_cap: 2,
+                pending_read_mask: 0,
+                pending_write_mask: 0,
+                pending_flush: false,
+                write_zero_at: Some(3),
+                write_err_at: None,
+                flush_err: None,
+                read_err_at: None,
+            });
+            run_socks4_async_handshake(FuzzSocks4AsyncSpec {
+                is_socks4a,
+                addr: Ipv4Addr::new(127, 0, 0, 1),
+                host: "example.test".to_owned(),
+                port: 80,
+                auth: None,
+                server_reply: vec![0x00, 0x5A, 0, 0, 0, 0, 0, 0],
+                append_tunnel_sentinel: false,
+                read_chunk_cap: 1,
+                write_chunk_cap: 0,
+                pending_read_mask: 0,
+                pending_write_mask: 0,
+                pending_flush: false,
+                write_zero_at: None,
+                write_err_at: None,
+                flush_err: None,
+                read_err_at: Some((2, io::ErrorKind::ConnectionReset)),
+            });
+        }
+    }
 }
 
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub(crate) mod fuzz_harness {
+    use std::io;
     use std::net::Ipv4Addr;
+    use std::pin::{Pin, pin};
+    use std::task::{Context, Poll, Waker};
 
-    use crate::proxy::{ProxyError, ProxyProtocol};
+    use crate::proxy::{ProxyAuth, ProxyError, ProxyProtocol};
 
     use super::{
-        CMD_CONNECT, SOCKS4_VERSION, encode_socks4_request as encode_v4,
+        CMD_CONNECT, REPLY_LEN, SOCKS4_VERSION, encode_socks4_request as encode_v4,
         encode_socks4a_request as encode_v4a, parse_socks4_reply as parse_reply,
+        socks4_handshake_async, socks4a_handshake_async,
     };
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -676,5 +743,259 @@ pub(crate) mod fuzz_harness {
                 host: None,
             })
         }
+    }
+
+    const TUNNEL_SENTINEL: &[u8] = b"TUNNEL";
+
+    /// Spec driving `socks4_handshake_async` / `socks4a_handshake_async` over
+    /// an adversarial chunked, pending, and fault-injecting in-memory stream.
+    #[derive(Clone, Debug)]
+    pub struct FuzzSocks4AsyncSpec {
+        pub is_socks4a: bool,
+        pub addr: Ipv4Addr,
+        pub host: String,
+        pub port: u16,
+        pub auth: Option<(String, String)>,
+        pub server_reply: Vec<u8>,
+        pub append_tunnel_sentinel: bool,
+        pub read_chunk_cap: usize,
+        pub write_chunk_cap: usize,
+        pub pending_read_mask: u16,
+        pub pending_write_mask: u16,
+        pub pending_flush: bool,
+        pub write_zero_at: Option<usize>,
+        pub write_err_at: Option<(usize, io::ErrorKind)>,
+        pub flush_err: Option<io::ErrorKind>,
+        pub read_err_at: Option<(usize, io::ErrorKind)>,
+    }
+
+    struct FuzzAsyncStream {
+        read_bytes: Vec<u8>,
+        read_pos: usize,
+        read_chunk_cap: usize,
+        read_polls: usize,
+        pending_read_mask: u16,
+        read_err_at: Option<(usize, io::ErrorKind)>,
+        write_chunk_cap: usize,
+        write_polls: usize,
+        pending_write_mask: u16,
+        pending_flush: bool,
+        write_zero_at: Option<usize>,
+        write_err_at: Option<(usize, io::ErrorKind)>,
+        flush_err: Option<io::ErrorKind>,
+        written: Vec<u8>,
+    }
+
+    impl FuzzAsyncStream {
+        fn remaining_read(&self) -> &[u8] {
+            &self.read_bytes[self.read_pos..]
+        }
+    }
+
+    impl hyper::rt::Read for FuzzAsyncStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            mut buf: hyper::rt::ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            let step = this.read_polls;
+            this.read_polls += 1;
+            if step < 16 && (this.pending_read_mask & (1u16 << step)) != 0 {
+                this.pending_read_mask &= !(1u16 << step);
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if let Some((at, kind)) = this.read_err_at
+                && this.read_pos >= at
+            {
+                return Poll::Ready(Err(io::Error::new(kind, "fuzz read fault")));
+            }
+            let rem = &this.read_bytes[this.read_pos..];
+            if rem.is_empty() || buf.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let cap = if this.read_chunk_cap == 0 {
+                rem.len()
+            } else {
+                this.read_chunk_cap
+            };
+            let n = rem.len().min(buf.remaining()).min(cap);
+            buf.put_slice(&rem[..n]);
+            this.read_pos += n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl hyper::rt::Write for FuzzAsyncStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let this = self.get_mut();
+            let step = this.write_polls;
+            this.write_polls += 1;
+            if step < 16 && (this.pending_write_mask & (1u16 << step)) != 0 {
+                this.pending_write_mask &= !(1u16 << step);
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if let Some((at, kind)) = this.write_err_at
+                && this.written.len() >= at
+            {
+                return Poll::Ready(Err(io::Error::new(kind, "fuzz write fault")));
+            }
+            if let Some(at) = this.write_zero_at
+                && this.written.len() >= at
+            {
+                return Poll::Ready(Ok(0));
+            }
+            let cap = if this.write_chunk_cap == 0 {
+                buf.len()
+            } else {
+                this.write_chunk_cap
+            };
+            let n = buf.len().min(cap);
+            this.written.extend_from_slice(&buf[..n]);
+            Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let this = self.get_mut();
+            if this.pending_flush {
+                this.pending_flush = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            if let Some(kind) = this.flush_err {
+                return Poll::Ready(Err(io::Error::new(kind, "fuzz flush fault")));
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Execute `socks4_handshake_async` or `socks4a_handshake_async` under
+    /// adversarial framing and verify request encoding, error classification,
+    /// and zero over-read invariants.
+    pub fn run_socks4_async_handshake(spec: FuzzSocks4AsyncSpec) {
+        let mut read_bytes = spec.server_reply.clone();
+        if spec.append_tunnel_sentinel {
+            read_bytes.extend_from_slice(TUNNEL_SENTINEL);
+        }
+        let expected_reply = read_bytes.clone();
+        let has_write_fault =
+            spec.write_zero_at.is_some() || spec.write_err_at.is_some() || spec.flush_err.is_some();
+        let has_io_fault = has_write_fault || spec.read_err_at.is_some();
+
+        let auth = spec
+            .auth
+            .map(|(username, password)| ProxyAuth { username, password });
+        let userid = auth.as_ref().map_or(&b""[..], |a| a.username.as_bytes());
+        let expected_req = if spec.is_socks4a {
+            encode_v4a(&spec.host, spec.port, userid)
+        } else {
+            encode_v4(spec.addr, spec.port, userid)
+        };
+
+        let mut stream = FuzzAsyncStream {
+            read_bytes,
+            read_pos: 0,
+            read_chunk_cap: spec.read_chunk_cap,
+            read_polls: 0,
+            pending_read_mask: spec.pending_read_mask,
+            read_err_at: spec.read_err_at,
+            write_chunk_cap: spec.write_chunk_cap,
+            write_polls: 0,
+            pending_write_mask: spec.pending_write_mask,
+            pending_flush: spec.pending_flush,
+            write_zero_at: spec.write_zero_at,
+            write_err_at: spec.write_err_at,
+            flush_err: spec.flush_err,
+            written: Vec::new(),
+        };
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let outcome = if spec.is_socks4a {
+            let mut fut = pin!(socks4a_handshake_async(
+                &mut stream,
+                &spec.host,
+                spec.port,
+                auth.as_ref(),
+            ));
+            poll_bounded(fut.as_mut(), &mut cx, 4096)
+        } else {
+            let mut fut = pin!(socks4_handshake_async(
+                &mut stream,
+                spec.addr,
+                spec.port,
+                auth.as_ref(),
+            ));
+            poll_bounded(fut.as_mut(), &mut cx, 4096)
+        };
+
+        match &expected_req {
+            Err(_) => {
+                assert!(outcome.is_err(), "invalid SOCKS4 request must fail");
+                assert!(
+                    stream.written.is_empty(),
+                    "invalid SOCKS4 request must write zero bytes"
+                );
+            }
+            Ok(req_bytes) => {
+                if !has_write_fault {
+                    assert_eq!(
+                        &stream.written, req_bytes,
+                        "async SOCKS4 wire request mismatch"
+                    );
+                } else {
+                    assert!(
+                        req_bytes.starts_with(&stream.written),
+                        "partial SOCKS4 write diverged from expected request"
+                    );
+                }
+                if let Ok(()) = outcome {
+                    assert_eq!(
+                        stream.written, *req_bytes,
+                        "successful SOCKS4 handshake did not write full request"
+                    );
+                    assert_eq!(
+                        stream.read_pos, REPLY_LEN,
+                        "SOCKS4 handshake must consume exactly 8 reply bytes"
+                    );
+                    assert_eq!(
+                        stream.remaining_read(),
+                        &expected_reply[REPLY_LEN..],
+                        "SOCKS4 handshake over-read trailing tunnel bytes"
+                    );
+                }
+                if !has_io_fault {
+                    let sync_res = parse_reply(ProxyProtocol::Socks4, &expected_reply);
+                    assert_eq!(
+                        outcome.is_ok(),
+                        sync_res.is_ok(),
+                        "async SOCKS4 outcome disagreed with parse_socks4_reply"
+                    );
+                }
+            }
+        }
+    }
+
+    fn poll_bounded<F: std::future::Future>(
+        mut fut: Pin<&mut F>,
+        cx: &mut Context<'_>,
+        max_polls: usize,
+    ) -> F::Output {
+        for _ in 0..max_polls {
+            if let Poll::Ready(out) = fut.as_mut().poll(cx) {
+                return out;
+            }
+        }
+        unreachable!("SOCKS4 async handshake exceeded {max_polls} polls without completing");
     }
 }
