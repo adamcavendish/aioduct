@@ -1,0 +1,22 @@
+# Curated DNS-over-QUIC (RFC 9250) default port and Message ID requirements
+# tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.1.1"
+level = "MUST"
+quote = '''
+By default, a DNS client desiring to use DoQ with a particular server
+MUST establish a QUIC connection to UDP port 853 on the server,
+unless there is a mutual agreement to use another port.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.2.1"
+level = "MUST"
+quote = '''
+When sending queries over a QUIC connection, the DNS Message ID MUST
+be set to 0.  The stream mapping for DoQ allows for unambiguous
+correlation of queries and responses, so the Message ID field is not
+required.
+'''

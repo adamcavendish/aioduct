@@ -3244,6 +3244,18 @@ SPECIFICATION: references/rfc/rfc9114.txt
     TEXT[!MUST,implementation,test]:    H3_NO_ERROR.  However, closing a stream can have other effects
     TEXT[!MUST,implementation,test]:    regardless of the error code; for example, see Section 4.1.
 
+SPECIFICATION: references/rfc/rfc9250.txt
+  SECTION: [Port Selection](#section-4.1.1)
+    TEXT[!MUST,implementation,test]:    By default, a DNS client desiring to use DoQ with a particular server
+    TEXT[!MUST,implementation,test]:    MUST establish a QUIC connection to UDP port 853 on the server,
+    TEXT[!MUST,implementation,test]:    unless there is a mutual agreement to use another port.
+
+  SECTION: [DNS Message IDs](#section-4.2.1)
+    TEXT[!MUST,implementation,test]:    When sending queries over a QUIC connection, the DNS Message ID MUST
+    TEXT[!MUST,implementation,test]:    be set to 0.  The stream mapping for DoQ allows for unambiguous
+    TEXT[!MUST,implementation,test]:    correlation of queries and responses, so the Message ID field is not
+    TEXT[!MUST,implementation,test]:    required.
+
 SPECIFICATION: references/rfc/rfc9293.txt
   SECTION: [State Machine Overview](#section-3.3.2)
     TEXT[implementation,test]: The states are: LISTEN, SYN-SENT, SYN-RECEIVED,

@@ -21,6 +21,10 @@ pub(crate) const DEFAULT_DOT_PORT: u16 = 853;
 /// Default DNS-over-HTTPS port (RFC 8484 §3).
 pub(crate) const DEFAULT_DOH_PORT: u16 = 443;
 /// Default DNS-over-QUIC port (RFC 9250 §4.1.1).
+//= references/rfc/rfc9250.txt#section-4.1.1
+//# By default, a DNS client desiring to use DoQ with a particular server
+//# MUST establish a QUIC connection to UDP port 853 on the server,
+//# unless there is a mutual agreement to use another port.
 pub(crate) const DEFAULT_DOQ_PORT: u16 = 853;
 
 /// Default `resolv.conf(5)` `ndots` threshold.
@@ -1477,10 +1481,17 @@ mod tests {
             Some("https://cloudflare-dns.com/dns-query")
         );
 
+        //= references/rfc/rfc9250.txt#section-4.1.1
+        //= type=test
+        //# By default, a DNS client desiring to use DoQ with a particular server
+        //# MUST establish a QUIC connection to UDP port 853 on the server,
+        //# unless there is a mutual agreement to use another port.
+        assert_eq!(DEFAULT_DOQ_PORT, 853);
         let doq = NameServer::doq(
             SocketAddr::new("9.9.9.9".parse().unwrap(), DEFAULT_DOQ_PORT),
             "dns.quad9.net".to_owned(),
         );
+        assert_eq!(doq.addr().port(), 853);
         assert_eq!(
             doq.protocol,
             NameServerProtocol::DoQ {

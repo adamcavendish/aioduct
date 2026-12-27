@@ -300,7 +300,7 @@ async fn download_piece(req: PieceDownloadRequest<'_>) -> Result<Vec<u8>, super:
         return Err(super::DownloadError::UnexpectedStatus(status));
     }
     validate_content_range(
-        resp.headers(),
+        resp.content_range(),
         req.offset,
         req.length,
         req.expected_total_size,
@@ -360,22 +360,20 @@ async fn download_piece(req: PieceDownloadRequest<'_>) -> Result<Vec<u8>, super:
 }
 
 fn validate_content_range(
-    headers: &http::HeaderMap,
+    content_range: Option<aioduct::ContentRange>,
     offset: u64,
     length: u64,
     expected_total_size: u64,
 ) -> Result<(), super::DownloadError> {
     let expected_end = checked_range_end(offset, length)?;
-    let value = headers
-        .get(http::header::CONTENT_RANGE)
-        .ok_or_else(|| {
-            super::DownloadError::InvalidContentRange("missing Content-Range header".into())
-        })?
-        .to_str()
-        .map_err(|e| super::DownloadError::InvalidContentRange(e.to_string()))?;
-    let Some((start, end, total)) = parse_content_range(value) else {
+    let Some(range) = content_range else {
+        return Err(super::DownloadError::InvalidContentRange(
+            "missing or invalid Content-Range header".into(),
+        ));
+    };
+    let Some((start, end)) = range.byte_range() else {
         return Err(super::DownloadError::InvalidContentRange(format!(
-            "invalid Content-Range header: {value}"
+            "unsatisfied Content-Range header: {range}"
         )));
     };
 
@@ -384,7 +382,7 @@ fn validate_content_range(
             "Content-Range mismatch: expected bytes {offset}-{expected_end}, got {start}-{end}"
         )));
     }
-    let total = total.ok_or_else(|| {
+    let total = range.complete_length().ok_or_else(|| {
         super::DownloadError::InvalidContentRange("Content-Range missing total length".into())
     })?;
     if total != expected_total_size {
@@ -411,22 +409,6 @@ fn checked_range_end(offset: u64, length: u64) -> Result<u64, super::DownloadErr
         .checked_add(length)
         .and_then(|n| n.checked_sub(1))
         .ok_or_else(|| super::DownloadError::InvalidRange("range arithmetic overflow".into()))
-}
-
-fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
-    let rest = value.trim().strip_prefix("bytes ")?;
-    let (range, total) = rest.split_once('/')?;
-    let (start, end) = range.split_once('-')?;
-    let start = start.trim().parse::<u64>().ok()?;
-    let end = end.trim().parse::<u64>().ok()?;
-    if end < start {
-        return None;
-    }
-    let total = match total.trim() {
-        "*" => None,
-        value => Some(value.parse::<u64>().ok()?),
-    };
-    Some((start, end, total))
 }
 
 pub(crate) fn if_range_header_value(
@@ -654,42 +636,108 @@ async fn pool_worker_loop(
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
     use super::*;
 
-    #[test]
-    fn parses_content_range() {
-        assert_eq!(
-            parse_content_range("bytes 10-19/100"),
-            Some((10, 19, Some(100)))
-        );
-        assert_eq!(parse_content_range("bytes 10-19/*"), Some((10, 19, None)));
-        assert_eq!(parse_content_range("items 10-19/100"), None);
-        assert_eq!(parse_content_range("bytes 19-10/100"), None);
+    async fn fetch_content_range(raw_response: &'static str) -> Option<aioduct::ContentRange> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let _ = stream.write_all(raw_response.as_bytes());
+            let _ = stream.flush();
+        });
+        let client = TokioClient::new();
+        let resp = client
+            .get(&format!("http://{addr}/file"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        let parsed = resp.content_range();
+        drop(resp);
+        server.join().unwrap();
+        parsed
     }
 
-    #[test]
-    fn validates_expected_content_range() {
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            http::header::CONTENT_RANGE,
-            http::HeaderValue::from_static("bytes 20-29/100"),
-        );
+    #[tokio::test]
+    async fn validates_expected_content_range() {
+        let range = fetch_content_range(
+            "HTTP/1.1 206 Partial Content\r\n\
+             Content-Range: bytes 20-29/100\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n",
+        )
+        .await;
+        assert!(range.is_some());
+        assert!(validate_content_range(range, 20, 10, 100).is_ok());
+        assert!(validate_content_range(range, 30, 10, 100).is_err());
+        assert!(validate_content_range(range, 20, 10, 101).is_err());
+        assert!(validate_content_range(range, 20, 0, 100).is_err());
 
-        assert!(validate_content_range(&headers, 20, 10, 100).is_ok());
-        assert!(validate_content_range(&headers, 30, 10, 100).is_err());
-        assert!(validate_content_range(&headers, 20, 10, 101).is_err());
-        assert!(validate_content_range(&headers, 20, 0, 100).is_err());
+        let case_and_ows = fetch_content_range(
+            "HTTP/1.1 206 Partial Content\r\n\
+             Content-Range: \tBYTES 20-29/100\t \r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n",
+        )
+        .await;
+        assert!(validate_content_range(case_and_ows, 20, 10, 100).is_ok());
     }
 
-    #[test]
-    fn rejects_unknown_content_range_total() {
-        let mut headers = http::HeaderMap::new();
-        headers.insert(
-            http::header::CONTENT_RANGE,
-            http::HeaderValue::from_static("bytes 20-29/*"),
-        );
+    #[tokio::test]
+    async fn rejects_unknown_content_range_total() {
+        let range = fetch_content_range(
+            "HTTP/1.1 206 Partial Content\r\n\
+             Content-Range: bytes 20-29/*\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n",
+        )
+        .await;
+        assert!(range.is_some());
+        assert!(validate_content_range(range, 20, 10, 100).is_err());
+    }
 
-        assert!(validate_content_range(&headers, 20, 10, 100).is_err());
+    #[tokio::test]
+    async fn rejects_invalid_rfc9110_content_range_headers() {
+        let invalid_responses = [
+            "HTTP/1.1 206 Partial Content\r\n\
+             Content-Range: items 20-29/100\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n",
+            "HTTP/1.1 206 Partial Content\r\n\
+             Content-Range: bytes 29-20/100\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n",
+            "HTTP/1.1 206 Partial Content\r\n\
+             Content-Range: bytes +20-29/100\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n",
+            "HTTP/1.1 206 Partial Content\r\n\
+             Content-Range: bytes 20-29/25\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n",
+            "HTTP/1.1 206 Partial Content\r\n\
+             Content-Range: bytes 20-29/100\r\n\
+             Content-Range: bytes 20-29/100\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n",
+            "HTTP/1.1 206 Partial Content\r\n\
+             Content-Type: multipart/byteranges; boundary=abc\r\n\
+             Content-Range: bytes 20-29/100\r\n\
+             Content-Length: 0\r\n\
+             Connection: close\r\n\r\n",
+        ];
+
+        for raw in invalid_responses {
+            let range = fetch_content_range(raw).await;
+            assert_eq!(range, None, "expected rejection for response: {raw:?}");
+            assert!(validate_content_range(range, 20, 10, 100).is_err());
+        }
     }
 
     #[test]

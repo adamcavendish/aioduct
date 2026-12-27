@@ -784,8 +784,12 @@ impl ExchangeMachine {
             //# formats that include the ID field from the DNS message header, such
             //# as "application/dns-message", SHOULD use a DNS ID of 0 in every DNS
             //# request.
-            // DoQ likewise mandates Message ID 0 per RFC 9250 §4.2.1 because
-            // QUIC streams unambiguously correlate queries and responses.
+            //
+            //= references/rfc/rfc9250.txt#section-4.2.1
+            //# When sending queries over a QUIC connection, the DNS Message ID MUST
+            //# be set to 0.  The stream mapping for DoQ allows for unambiguous
+            //# correlation of queries and responses, so the Message ID field is not
+            //# required.
             (0, self.name.clone())
         } else {
             let txid = match rng.next_u16() {
@@ -2758,7 +2762,12 @@ mod tests {
             }
         );
 
-        // RFC 9250 §4.2.1: DoQ queries must set Message ID = 0 and preserve QNAME case.
+        //= references/rfc/rfc9250.txt#section-4.2.1
+        //= type=test
+        //# When sending queries over a QUIC connection, the DNS Message ID MUST
+        //# be set to 0.  The stream mapping for DoQ allows for unambiguous
+        //# correlation of queries and responses, so the Message ID field is not
+        //# required.
         let doq_query = decode_message(&pkt3, WireMode::Unicast).unwrap();
         assert_eq!(doq_query.header.id, 0);
         assert!(doq_query.questions[0].qname.eq_exact_case(&example_name()));
@@ -4038,7 +4047,13 @@ mod tests {
         );
         assert!(m2.is_complete());
 
-        // DoQ (RFC 9250 §4.2.1) sets ID = 0 and skips 0x20, requiring zero RNG draws.
+        //= references/rfc/rfc9250.txt#section-4.2.1
+        //= type=test
+        //# When sending queries over a QUIC connection, the DNS Message ID MUST
+        //# be set to 0.  The stream mapping for DoQ allows for unambiguous
+        //# correlation of queries and responses, so the Message ID field is not
+        //# required.
+        // DoQ sets ID = 0 and skips 0x20, requiring zero RNG draws.
         let mut rng_zero = FailingRng { remaining: 0 };
         let mut m_doq = ExchangeMachine::new(
             example_name(),
