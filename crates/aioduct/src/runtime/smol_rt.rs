@@ -719,8 +719,8 @@ mod tests {
         use crate::runtime::fake::FakeClock;
 
         smol::block_on(async {
-            let sleep = SmolRuntime::sleep(Duration::from_millis(5));
             let start = std::time::Instant::now();
+            let sleep = SmolRuntime::sleep(Duration::from_millis(5));
             sleep.await;
             assert!(start.elapsed() >= Duration::from_millis(5));
 

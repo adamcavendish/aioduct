@@ -222,6 +222,7 @@ pub(super) struct SendAcquiredH3Context<'a> {
     pub(super) retry_peers: Option<&'a mut RetryPeers>,
     pub(super) recovery: DispatchDeadline,
     pub(super) capture_retry_after_receipt: bool,
+    pub(super) capture_cache_request_time: bool,
 }
 
 struct H3ServiceBindingDialer<'a, R, C, O> {
@@ -503,6 +504,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             retry_peers,
             mut recovery,
             capture_retry_after_receipt,
+            capture_cache_request_time,
         } = context;
 
         let (mut pooled, source) = match acquired {
@@ -517,6 +519,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         observe_connection_acquired(&pooled, source, attempt_observer);
         recovery.guard_h3_opening(&mut request);
         budget.sending(&pooled, retry_peers);
+        let sent_at = capture_cache_request_time.then(R::now);
         let result = self
             .try_send_on_pooled_connection_with_first_byte_timeout(
                 &mut pooled,
@@ -536,8 +539,8 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 );
                 resp.set_remote_addr(pooled.remote_addr);
                 resp.set_tls_info(pooled.tls_info.clone());
-                return Ok(DispatchOutcome::Response(
-                    self.finish_response_with_receipt(
+                let mut resp = self
+                    .finish_response_with_receipt(
                         pool_key,
                         pooled,
                         resp,
@@ -545,8 +548,12 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         req_body_empty,
                         RetryAfterReceipt::from_bool(capture_retry_after_receipt),
                     )
-                    .await,
-                ));
+                    .await;
+                if let Some(sent_at) = sent_at {
+                    resp.extensions_mut()
+                        .insert(super::super::CacheRequestTime(sent_at));
+                }
+                return Ok(DispatchOutcome::Response(resp));
             }
             Err(
                 PooledSendOutcome::PreSubmitRejected { error, request }

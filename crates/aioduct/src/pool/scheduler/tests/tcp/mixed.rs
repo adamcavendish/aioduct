@@ -327,6 +327,11 @@ macro_rules! mixed {
                 };
                 client.core.pool.evict(&key);
                 {
+                    // `first` still holds an unread HTTP/2 response body whose
+                    // active `H2Lease` (`state.live == 1`) defers
+                    // `TaskGroup::retire()` (and keeps `H2KeepAlive` alive)
+                    // across `evict(&key)` until `first.text().await` drains
+                    // and releases the lease below.
                     let state = physical.0.lock().unwrap();
                     assert_eq!(state.waiters.iter().map(|(id,w)| (*id,w.deadline)).collect::<Vec<_>>(), before);
                     assert!(state.waiters.values().all(|w| w.assignment.is_none()));

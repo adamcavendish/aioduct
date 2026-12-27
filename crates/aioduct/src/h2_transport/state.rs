@@ -213,6 +213,8 @@ impl ControlState {
     fn evaluate_preface_for_probe(
         &self,
         deadline: Option<Instant>,
+        now: Instant,
+        timed_out: bool,
     ) -> Option<Result<Instant, AioductError>> {
         let is_timely = |at: Instant| deadline.is_none_or(|end| at < end);
         match self.preface {
@@ -239,9 +241,11 @@ impl ControlState {
                 if self.admission == AdmissionPhase::Open {
                     return None;
                 }
-                if let Some(at) = self.terminal_error_at
-                    && !is_timely(at)
-                {
+                if let Some(at) = self.terminal_error_at {
+                    if !is_timely(at) {
+                        return Some(Err(preface_timeout_error()));
+                    }
+                } else if timed_out || !is_timely(now) {
                     return Some(Err(preface_timeout_error()));
                 }
                 Some(Err(self.rejection_error()))
@@ -448,11 +452,19 @@ impl H2Control {
         let deadline = R::now().checked_add(timeout);
         let mut sleep = pin!(DeadlineSleep::<R>::new(deadline, timeout));
         loop {
-            if let Some(decision) = self.state.lock().evaluate_preface_for_probe(deadline) {
+            if let Some(decision) =
+                self.state
+                    .lock()
+                    .evaluate_preface_for_probe(deadline, R::now(), false)
+            {
                 return decision;
             }
             let mut listener = pin!(self.preface_changed.listen());
-            if let Some(decision) = self.state.lock().evaluate_preface_for_probe(deadline) {
+            if let Some(decision) =
+                self.state
+                    .lock()
+                    .evaluate_preface_for_probe(deadline, R::now(), false)
+            {
                 return decision;
             }
             let timed_out = poll_fn(|cx| {
@@ -469,7 +481,7 @@ impl H2Control {
                 return self
                     .state
                     .lock()
-                    .evaluate_preface_for_probe(deadline)
+                    .evaluate_preface_for_probe(deadline, R::now(), true)
                     .unwrap_or_else(|| Err(preface_timeout_error()));
             }
         }

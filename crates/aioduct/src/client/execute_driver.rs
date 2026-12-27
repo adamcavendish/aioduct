@@ -166,6 +166,7 @@ pub(crate) struct ExecuteSingleContext<'a> {
     pub(crate) attempt_observer: Option<&'a AttemptObserver>,
     pub(crate) retry_peers: Option<&'a mut RetryPeers>,
     pub(crate) capture_retry_after_receipt: bool,
+    pub(crate) capture_cache_request_time: bool,
 }
 
 /// Per-iteration dispatch inputs passed from [`HttpEngine::execute_single`] into
@@ -185,6 +186,7 @@ pub(crate) struct DispatchRequestContext<'a> {
     pub(super) budget: &'a mut StaleReplayBudget,
     pub(super) retry_peers: Option<&'a mut RetryPeers>,
     pub(super) capture_retry_after_receipt: bool,
+    pub(super) capture_cache_request_time: bool,
 }
 
 /// Mode-specific dispatch seam for [`HttpEngine::execute`] and
@@ -280,6 +282,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             attempt_observer,
             mut retry_peers,
             capture_retry_after_receipt,
+            capture_cache_request_time,
         } = context;
 
         HttpEngineCore::<M::BoxBody>::start_observed_attempt(&mut request, original_uri);
@@ -318,6 +321,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                         budget: &mut budget,
                         retry_peers: retry_peers.as_deref_mut(),
                         capture_retry_after_receipt,
+                        capture_cache_request_time,
                     },
                 ));
                 if first_byte.is_some() {
@@ -400,6 +404,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                     let mut request =
                         request.map(|body| box_prepared_body::<R, M>(body, write_timeout));
                     attach_attempt_extensions(&mut request, counter, attempt_observer);
+                    let capture_cache_request_time = machine.needs_cache_request_time();
                     let (current_uri, retry_peers) = machine.dispatch_target();
                     let result = self
                         .execute_single(
@@ -417,6 +422,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                                 attempt_observer,
                                 retry_peers,
                                 capture_retry_after_receipt,
+                                capture_cache_request_time,
                             },
                         )
                         .await;

@@ -84,6 +84,7 @@ pub(super) struct SendServiceBindingContext<'a> {
     pub(super) budget: &'a mut StaleReplayBudget,
     pub(super) retry_peers: Option<&'a mut RetryPeers>,
     pub(super) capture_retry_after_receipt: bool,
+    pub(super) capture_cache_request_time: bool,
     pub(super) alias_tls: Option<&'a RustlsConnector>,
     pub(super) excluded: Option<&'a RejectedAlias>,
 }
@@ -567,6 +568,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         budget: context.budget,
                         retry_peers: context.retry_peers.as_deref_mut(),
                         capture_retry_after_receipt: context.capture_retry_after_receipt,
+                        capture_cache_request_time: context.capture_cache_request_time,
                     },
                 )
                 .await?
@@ -680,6 +682,8 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                                                 recovery: state.recovery,
                                                 capture_retry_after_receipt: context
                                                     .capture_retry_after_receipt,
+                                                capture_cache_request_time: context
+                                                    .capture_cache_request_time,
                                             },
                                         )
                                         .await?;
@@ -717,6 +721,8 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                                                 retry_peers: context.retry_peers.as_deref_mut(),
                                                 capture_retry_after_receipt: context
                                                     .capture_retry_after_receipt,
+                                                capture_cache_request_time: context
+                                                    .capture_cache_request_time,
                                             },
                                         )
                                         .await?
@@ -852,6 +858,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                                 budget: context.budget,
                                 retry_peers: context.retry_peers.as_deref_mut(),
                                 capture_retry_after_receipt: context.capture_retry_after_receipt,
+                                capture_cache_request_time: context.capture_cache_request_time,
                             },
                         )
                         .await?

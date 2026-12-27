@@ -654,14 +654,14 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         entry.map(|entry| entry.retire(key, meta.san_index, self))
     }
 
-    pub(in crate::pool) fn prune_expired(
+    fn prune_expired_locked(
         &self,
+        state: &mut State<PooledConnection<B>>,
         now: Instant,
         meta: &mut CacheMetadata<'_>,
         next_expiry: &mut Option<Instant>,
         retired: &mut Vec<RetiredIdle<B>>,
     ) {
-        let mut state = self.lock_state();
         let State {
             cached,
             recycled_queue,
@@ -705,6 +705,35 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         if cached.is_empty() {
             *recycled_queue = None;
         }
+    }
+
+    #[cfg(any(all(test, feature = "tokio"), feature = "__fuzz"))]
+    pub(in crate::pool) fn prune_expired(
+        &self,
+        now: Instant,
+        meta: &mut CacheMetadata<'_>,
+        next_expiry: &mut Option<Instant>,
+        retired: &mut Vec<RetiredIdle<B>>,
+    ) {
+        let mut state = self.lock_state();
+        self.prune_expired_locked(&mut state, now, meta, next_expiry, retired);
+    }
+
+    /// Prune expired cached idle connections and expire warm H1 handoffs and
+    /// due waiters in one scheduler lock acquisition using one consistent `now`.
+    pub(in crate::pool) fn reap_expired(
+        &self,
+        now: Instant,
+        meta: &mut CacheMetadata<'_>,
+        next_expiry: &mut Option<Instant>,
+        retired: &mut Vec<RetiredIdle<B>>,
+        effects: &mut Effects<PooledConnection<B>>,
+    ) {
+        let mut state = self.lock_state();
+        self.prune_expired_locked(&mut state, now, meta, next_expiry, retired);
+        let next_handoff = state.expire(now, effects);
+        state.schedule(now, effects);
+        *next_expiry = (*next_expiry).into_iter().chain(next_handoff).min();
     }
 
     #[cfg(test)]

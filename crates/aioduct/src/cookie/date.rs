@@ -196,5 +196,5 @@ pub(super) fn compute_unix_time(
         min.try_into().ok()?,
         sec.try_into().ok()?,
     )?;
-    Some(UnixTime::from_secs(date.unix_secs.max(0)))
+    Some(UnixTime::from_secs(date.unix_secs))
 }

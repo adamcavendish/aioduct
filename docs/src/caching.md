@@ -35,9 +35,11 @@ On requests, `no-cache` bypasses lookup and `no-store` bypasses both lookup and 
 Without an explicit age limit, the cache derives the lifetime from `Expires`
 relative to `Date` or receipt time. Per RFC 9111 §4.2.3, it computes
 `corrected_initial_age` as the larger of the apparent age from `Date` and
-`Age + response_delay` (where `response_delay` is the elapsed time from request
-start to response receipt), adds resident time spent in the cache, and replaces
-`Age` on reuse.
+`Age + response_delay` (where `response_delay` is measured from the dispatched
+HTTP request on the winning connection to response receipt, excluding
+rate-limit waits, async signing, Digest auth challenges, prior redirect hops,
+pool or dial waits, and failed transport retries), adds resident time spent in
+the cache, and replaces `Age` on reuse.
 
 ## Immutable Responses (RFC 8246)
 

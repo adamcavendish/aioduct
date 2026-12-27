@@ -640,9 +640,12 @@ fn apply_to_request_merges_with_existing_cookie_header() {
 }
 
 #[test]
-fn compute_unix_time_pre_1970_returns_epoch() {
-    let result = compute_unix_time(1969, 12, 31, 23, 59, 59);
-    assert_eq!(result, Some(UnixTime::UNIX_EPOCH));
+fn compute_unix_time_pre_1970_preserves_negative_timestamp() {
+    let dec_31_1969 = compute_unix_time(1969, 12, 31, 23, 59, 59);
+    assert_eq!(dec_31_1969, Some(UnixTime::from_secs(-1)));
+
+    let jan_01_1601 = compute_unix_time(1601, 1, 1, 0, 0, 0);
+    assert_eq!(jan_01_1601, Some(UnixTime::from_secs(-11_644_473_600)));
 }
 
 #[test]
@@ -1638,13 +1641,128 @@ fn cookie_jar_at_obeys_explicit_wall_clock_without_ambient_time() {
     assert_eq!(jar.cookies_at(t0).len(), 2);
 
     // At +120s `dated` expires while overflow-clamped `forever` remains valid
-    // up to 9999-12-31T23:59:59Z.
+    // at `UnixTime::MAX`.
     let t120 = t0.checked_add(std::time::Duration::from_secs(120)).unwrap();
     let remaining = jar.cookies_at(t120);
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].name(), "forever");
+    assert_eq!(remaining[0].expires_at, Some(UnixTime::MAX));
+}
+
+#[test]
+fn pre_1970_expires_preserves_ordering_and_max_age_is_monotonic() {
+    // 1. Pre-1970 Expires preserves its exact negative timestamp so pre-1970
+    //    clocks compare accurately instead of collapsing all 1601..=1969 dates
+    //    to Unix epoch 0.
     assert_eq!(
-        remaining[0].expires_at,
-        Some(UnixTime::from_secs(253_402_300_799))
+        parse_cookie_date("Wed, 31 Dec 1969 23:59:59 GMT"),
+        Some(UnixTime::from_secs(-1))
     );
+    assert_eq!(
+        parse_cookie_date("Tue, 30 Dec 1969 23:59:59 GMT"),
+        Some(UnixTime::from_secs(-86_401))
+    );
+
+    let pre_1970 = parse_set_cookie_at(
+        "old=1; Expires=Wed, 31 Dec 1969 23:59:59 GMT",
+        "example.com",
+        "/",
+        UnixTime::from_secs(10),
+    )
+    .expect("pre-1970 Expires should parse");
+    assert_eq!(pre_1970.expires_at, None);
+    assert!(pre_1970.expired);
+
+    let pre_1970_still_future = parse_set_cookie_at(
+        "old=1; Expires=Wed, 31 Dec 1969 23:59:59 GMT",
+        "example.com",
+        "/",
+        UnixTime::from_secs(-100),
+    )
+    .expect("pre-1970 Expires with earlier pre-1970 clock should parse");
+    assert_eq!(
+        pre_1970_still_future.expires_at,
+        Some(UnixTime::from_secs(-1))
+    );
+    assert!(!pre_1970_still_future.expired);
+
+    let pre_1970_already_past = parse_set_cookie_at(
+        "old=1; Expires=Tue, 30 Dec 1969 23:59:59 GMT",
+        "example.com",
+        "/",
+        UnixTime::from_secs(-10),
+    )
+    .expect("earlier pre-1970 Expires should parse");
+    assert_eq!(pre_1970_already_past.expires_at, None);
+    assert!(pre_1970_already_past.expired);
+
+    // 2. Max-Age expiry grows monotonically across large values without an
+    //    artificial 9999-12-31 ceiling or non-monotonic i64/u64 jump.
+    let now = UnixTime::from_secs(1_700_000_000);
+    let m_500b = parse_set_cookie_at("a=1; Max-Age=500000000000", "example.com", "/", now)
+        .unwrap()
+        .expires_at
+        .unwrap();
+    let m_9e18 = parse_set_cookie_at("b=1; Max-Age=9000000000000000000", "example.com", "/", now)
+        .unwrap()
+        .expires_at
+        .unwrap();
+    let m_i64_max = parse_set_cookie_at(
+        &format!("c=1; Max-Age={}", i64::MAX),
+        "example.com",
+        "/",
+        now,
+    )
+    .unwrap()
+    .expires_at
+    .unwrap();
+    let m_u64_max = parse_set_cookie_at(
+        &format!("d=1; Max-Age={}", u64::MAX),
+        "example.com",
+        "/",
+        now,
+    )
+    .unwrap()
+    .expires_at
+    .unwrap();
+    let m_huge = parse_set_cookie_at(
+        "e=1; Max-Age=999999999999999999999999999999",
+        "example.com",
+        "/",
+        now,
+    )
+    .unwrap()
+    .expires_at
+    .unwrap();
+    assert_eq!(m_500b, UnixTime::from_secs(1_700_000_000 + 500_000_000_000));
+    assert!(m_500b < m_9e18);
+    assert!(m_9e18 < m_i64_max);
+    assert_eq!(m_i64_max, UnixTime::MAX);
+    assert_eq!(m_u64_max, UnixTime::MAX);
+    assert_eq!(m_huge, UnixTime::MAX);
+
+    // 3. Large Max-Age stays valid even if `now` is past year 9999.
+    let far_future = UnixTime::from_secs(253_402_300_800); // 10000-01-01T00:00:00Z
+    let far_cookie = parse_set_cookie_at(
+        "future=1; Max-Age=999999999999999999999999",
+        "example.com",
+        "/",
+        far_future,
+    )
+    .unwrap();
+    assert_eq!(far_cookie.expires_at, Some(UnixTime::MAX));
+    assert!(!far_cookie.expired);
+
+    // 4. Max-Age <= 0 expires immediately even when `now` is before 1970
+    //    (RFC 6265 §5.2.2: earliest representable date).
+    let pre_epoch_now = UnixTime::from_secs(-1000);
+    for header in [
+        "z=1; Max-Age=0",
+        "z=1; Max-Age=-1",
+        "z=1; Max-Age=-9999999999999999999999",
+    ] {
+        let expired = parse_set_cookie_at(header, "example.com", "/", pre_epoch_now).unwrap();
+        assert_eq!(expired.expires_at, None, "{header}");
+        assert!(expired.expired, "{header}");
+    }
 }

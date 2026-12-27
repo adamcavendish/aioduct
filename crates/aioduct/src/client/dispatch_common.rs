@@ -461,6 +461,7 @@ pub(super) struct PooledDispatchContext<'a> {
     pub(super) budget: &'a mut StaleReplayBudget,
     pub(super) retry_peers: Option<&'a mut RetryPeers>,
     pub(super) capture_retry_after_receipt: bool,
+    pub(super) capture_cache_request_time: bool,
 }
 
 /// Outcome of attempting a single checked-out pooled connection.
@@ -503,6 +504,7 @@ pub(super) struct FreshSendContext<'a> {
     pub(super) budget: &'a mut StaleReplayBudget,
     pub(super) retry_peers: Option<&'a mut RetryPeers>,
     pub(super) capture_retry_after_receipt: bool,
+    pub(super) capture_cache_request_time: bool,
 }
 
 impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
@@ -588,6 +590,7 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
             budget,
             retry_peers,
             capture_retry_after_receipt,
+            capture_cache_request_time,
         } = context;
 
         self.core
@@ -612,6 +615,7 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         recovery.check()?;
         budget.sending(&pooled, retry_peers);
         let saved_request = capture_fresh_replay_head(&pooled, &request, budget, replay_policy);
+        let sent_at = capture_cache_request_time.then(R::now);
         let result = self
             .send_on_connection_with_first_byte_timeout(
                 &mut pooled,
@@ -629,17 +633,23 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
             pending_h1_probe,
             &mut budget.peers,
         )? {
-            FreshSendDecision::Response(resp) => Ok(DispatchOutcome::Response(
-                self.finish_response_with_receipt(
-                    pool_key,
-                    pooled,
-                    resp,
-                    &req_method,
-                    req_body_empty,
-                    super::RetryAfterReceipt::from_bool(capture_retry_after_receipt),
-                )
-                .await,
-            )),
+            FreshSendDecision::Response(resp) => {
+                let mut resp = self
+                    .finish_response_with_receipt(
+                        pool_key,
+                        pooled,
+                        resp,
+                        &req_method,
+                        req_body_empty,
+                        super::RetryAfterReceipt::from_bool(capture_retry_after_receipt),
+                    )
+                    .await;
+                if let Some(sent_at) = sent_at {
+                    resp.extensions_mut()
+                        .insert(super::CacheRequestTime(sent_at));
+                }
+                Ok(DispatchOutcome::Response(resp))
+            }
             FreshSendDecision::RecoverH2(h2_recovery) => {
                 Ok(DispatchOutcome::RecoverH2(h2_recovery))
             }
@@ -691,6 +701,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             budget,
             mut retry_peers,
             capture_retry_after_receipt,
+            capture_cache_request_time,
         } = context;
 
         let coalesced = M::record_pooled_checkout(&self.core, &conn, &pool_key, attempt_observer);
@@ -730,6 +741,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         let saved_peers =
             adaptive_h2_reuse.then(|| (budget.peers.clone(), retry_peers.as_deref().cloned()));
         budget.sending(&conn, retry_peers.as_deref_mut());
+        let sent_at = capture_cache_request_time.then(R::now);
         let send_result = self
             .try_send_on_pooled_connection_with_first_byte_timeout(
                 &mut conn,
@@ -789,8 +801,8 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                 {
                     pool_key = owner.clone();
                 }
-                return Ok(PooledDispatchStep::Outcome(DispatchOutcome::Response(
-                    self.finish_response_with_receipt(
+                let mut resp = self
+                    .finish_response_with_receipt(
                         pool_key,
                         conn,
                         resp,
@@ -798,8 +810,12 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                         req_body_empty,
                         super::RetryAfterReceipt::from_bool(capture_retry_after_receipt),
                     )
-                    .await,
-                )));
+                    .await;
+                if let Some(sent_at) = sent_at {
+                    resp.extensions_mut()
+                        .insert(super::CacheRequestTime(sent_at));
+                }
+                return Ok(PooledDispatchStep::Outcome(DispatchOutcome::Response(resp)));
             }
             PooledSendDecision::Retry(prepared) => {
                 return Ok(PooledDispatchStep::Outcome(DispatchOutcome::Retry(

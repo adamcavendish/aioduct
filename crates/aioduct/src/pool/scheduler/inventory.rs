@@ -35,6 +35,17 @@ impl<T> State<T> {
 }
 
 impl<B> Scheduler<PooledConnection<B>> {
+    #[cfg(test)]
+    pub(in crate::pool) fn set_physical_created_at(
+        &self,
+        id: PhysicalId,
+        created: std::time::Instant,
+    ) {
+        if let Some(record) = self.lock_state().physical.get_mut(&id) {
+            record.created = created;
+        }
+    }
+
     pub(in crate::pool) fn attach_h1(
         &self,
         id: PhysicalId,
@@ -110,25 +121,39 @@ impl<B> Scheduler<PooledConnection<B>> {
                 HttpUse::Establishing | HttpUse::H1Establishing => {}
                 HttpUse::Upgraded => draining = true,
                 HttpUse::H1 => {
+                    let idle_since = entry.map(|e| e.idle_since).or_else(|| {
+                        matches!(record.phase, Phase::Idle | Phase::Assigned)
+                            .then_some(record.idle_since)
+                    });
                     let expired = pool
                         .max_lifetime
-                        .is_some_and(|life| now.duration_since(record.created) >= life)
-                        || entry
-                            .is_some_and(|e| now.duration_since(e.idle_since) >= pool.idle_timeout);
-                    draining |= expired;
-                    if let Some(entry) = entry {
-                        row.reusable_connections +=
-                            usize::from(eligible && !draining && entry.connection.is_ready());
+                        .is_some_and(|life| now.saturating_duration_since(record.created) >= life)
+                        || idle_since.is_some_and(|since| {
+                            now.saturating_duration_since(since) >= pool.idle_timeout
+                        });
+                    let ready = if let Some(entry) = entry {
+                        entry.connection.is_ready_at(now)
+                    } else if matches!(record.phase, Phase::Idle | Phase::Assigned) {
+                        record
+                            .value
+                            .as_ref()
+                            .is_none_or(|conn| conn.is_ready_at(now))
+                    } else {
+                        true
+                    };
+                    draining |= expired || !ready;
+                    if entry.is_some() {
+                        row.reusable_connections += usize::from(eligible && !draining);
                     } else if record.phase == Phase::Attached && !closing {
                         row.in_flight_requests += 1;
                     }
                 }
                 HttpUse::Multiplex(budget) => {
-                    let (charged, accepting, spare) = budget.inventory();
+                    let (charged, accepting, spare) = budget.inventory_at(now);
                     row.in_flight_requests += charged;
                     draining |= !accepting;
                     if let Some(entry) = entry {
-                        let ready = entry.connection.is_ready();
+                        let ready = entry.connection.is_ready_at(now);
                         draining |= !ready;
                         row.reusable_connections += usize::from(eligible && !draining && spare);
                     }

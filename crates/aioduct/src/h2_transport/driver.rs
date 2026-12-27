@@ -410,7 +410,6 @@ where
     pending_invalid_connect_protocol: bool,
     transport_error: Option<(AioductError, Instant)>,
     eof_at: Option<Instant>,
-    last_proto_at: Option<Instant>,
     protocol_terminal: Option<Option<ConnectionFault>>,
     bytes_flushed_out: u64,
     write_failed: bool,
@@ -468,7 +467,6 @@ where
             pending_invalid_connect_protocol: false,
             transport_error: None,
             eof_at: None,
-            last_proto_at: None,
             protocol_terminal: None,
             bytes_flushed_out: 0,
             write_failed: false,
@@ -651,9 +649,8 @@ where
         if let Some(ch) = &stream.channel {
             let reaped = ch.retire_from_driver_and_reap();
             if reaped > 0 {
-                // Sample a fresh monotonic timestamp rather than reusing
-                // `last_proto_at`, which may be seconds old when retiring on
-                // upload/tunnel completion without recent incoming reads.
+                // Sample a fresh monotonic timestamp so BDP probing never sees
+                // stale timestamps when retiring without recent incoming reads.
                 let now = self.now_mono();
                 self.proto.finish_recv_capacity_batch(reaped, reaped, now);
             }
@@ -803,6 +800,7 @@ where
             return false;
         }
         let mut progressed = false;
+        let mut sampled = None;
         while let Some(submitted) = self.pending_open.pop_front() {
             if submitted.responder.is_canceled() {
                 progressed = true;
@@ -822,8 +820,12 @@ where
             } = submitted;
             let (parts, body) = request.into_parts();
             let head = http::Request::from_parts(parts, ());
+            let (now_inst, now_mono) = *sampled.get_or_insert_with(|| self.sample_time());
 
-            match self.proto.open_stream(&head, end_stream, exact_body_len) {
+            match self
+                .proto
+                .open_stream(&head, end_stream, exact_body_len, now_mono)
+            {
                 Ok(stream_id) => {
                     // Publish stream_id BEFORE checking responder cancellation
                     // (paired with `ResponseReceiver::cancel` in
@@ -831,8 +833,7 @@ where
                     // leave an uncancelled stream on the wire.
                     responder.publish_stream_id(stream_id);
                     if responder.is_canceled() {
-                        self.proto
-                            .reset_stream(stream_id, Reason::Cancel, self.now_mono());
+                        self.proto.reset_stream(stream_id, Reason::Cancel, now_mono);
                     } else {
                         let upload = (!is_connect && !end_stream).then_some(ActiveUpload {
                             body: Some(body),
@@ -854,11 +855,11 @@ where
                     if !self.proto.is_accepting_streams() {
                         let err = connection_closed_error();
                         if self.proto.is_stream_id_exhausted() {
-                            self.control.mark_stream_id_exhausted(self.clock.now());
+                            self.control.mark_stream_id_exhausted(now_inst);
                             self.reject_unsent_requests(&err, UnsentDisposition::ProvenUnprocessed);
                         } else {
                             self.control
-                                .mark_transport_closing(Some(err.clone()), self.clock.now());
+                                .mark_transport_closing(Some(err.clone()), now_inst);
                             self.reject_unsent_requests(&err, UnsentDisposition::Ambiguous);
                         }
                     }
@@ -1158,8 +1159,7 @@ where
             && Pin::new(sleep).poll(cx).is_ready()
         {
             self.keep_alive_sleep = None;
-            let (now_inst, now_mono) = self.sample_time();
-            self.last_proto_at = Some(now_inst);
+            let now_mono = self.now_mono();
             self.proto.handle_timeout(now_mono);
             return true;
         }
@@ -1265,7 +1265,6 @@ where
                 Poll::Ready(Ok(())) => {
                     progressed = true;
                     let (now_inst, now_mono) = sample_clock(&self.clock, self.timeline);
-                    self.last_proto_at = Some(now_inst);
                     let filled = read_buf.filled();
                     if filled.is_empty() {
                         self.read_ended = true;
@@ -1320,14 +1319,14 @@ where
                 ClientEvent::RemoteGoAway {
                     last_stream_id,
                     error_code,
+                    observed_at,
                 } => {
-                    let observed_at = self.last_proto_at.unwrap_or_else(|| self.clock.now());
                     self.control.mark_goaway(
                         RemoteGoAwayInfo {
                             last_stream_id,
                             error_code,
                         },
-                        observed_at,
+                        self.mono_to_instant(observed_at),
                     );
                     let err = remote_goaway_error(last_stream_id, error_code);
                     self.reject_unsent_requests(&err, UnsentDisposition::ProvenUnprocessed);
@@ -1592,9 +1591,8 @@ where
                     let mapped = fault.as_ref().map(map_connection_fault);
                     self.protocol_terminal = Some(fault);
                     let mut observed_at = self
-                        .last_proto_at
+                        .transport_error_at()
                         .or(self.eof_at)
-                        .or_else(|| self.transport_error_at())
                         .unwrap_or_else(|| self.clock.now());
                     let invalid_preface = match self.proto.preface_state() {
                         PrefaceState::Invalid {
@@ -1769,7 +1767,6 @@ where
         let observed_at = self
             .transport_error_at()
             .or(self.eof_at)
-            .or(self.last_proto_at)
             .unwrap_or_else(|| self.clock.now());
         let (metrics, final_error) = self
             .control

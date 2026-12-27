@@ -89,6 +89,7 @@ where
                 attempt_observer: attempt_observer.as_ref(),
                 retry_peers: None,
                 capture_retry_after_receipt: false,
+                capture_cache_request_time: false,
             },
         )
         .await;

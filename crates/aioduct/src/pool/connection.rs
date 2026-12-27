@@ -381,6 +381,28 @@ impl<B> PooledConnection<B> {
         {
             return false;
         }
+        self.is_transport_ready()
+    }
+
+    /// Returns true if the connection is ready at the caller-provided monotonic
+    /// snapshot `now`, avoiding re-sampling clocks during inventory scans.
+    pub(crate) fn is_ready_at(&self, now: Instant) -> bool {
+        if self.multiplex_retired.load(Ordering::Acquire)
+            || self
+                .exchange_budget
+                .as_ref()
+                .is_some_and(|budget| !budget.accepting_at(now))
+            || self
+                .task_group
+                .as_ref()
+                .is_some_and(|group| group.is_closing())
+        {
+            return false;
+        }
+        self.is_transport_ready()
+    }
+
+    fn is_transport_ready(&self) -> bool {
         match &self.conn {
             HttpConnection::H1(s) => s.is_ready(),
             HttpConnection::H2(s) => s.is_ready(),

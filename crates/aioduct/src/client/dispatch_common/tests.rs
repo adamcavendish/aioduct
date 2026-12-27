@@ -1703,6 +1703,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                         budget: &mut budget,
                         retry_peers: None,
                         capture_retry_after_receipt: false,
+                        capture_cache_request_time: false,
                     },
                 ))
                 .unwrap();
@@ -1770,6 +1771,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                         budget: &mut budget,
                         retry_peers: None,
                         capture_retry_after_receipt: false,
+                        capture_cache_request_time: false,
                     },
                 ))
                 .unwrap();
@@ -1848,6 +1850,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                             budget: &mut budget,
                             retry_peers: None,
                             capture_retry_after_receipt: false,
+                            capture_cache_request_time: false,
                         },
                     ),
                 )
@@ -1912,6 +1915,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                         budget: &mut budget,
                         retry_peers: None,
                         capture_retry_after_receipt: false,
+                        capture_cache_request_time: false,
                     },
                 ))
                 .unwrap();
@@ -1980,6 +1984,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                             budget: &mut budget,
                             retry_peers: None,
                             capture_retry_after_receipt: false,
+                            capture_cache_request_time: false,
                         },
                     ),
                 )
@@ -2051,6 +2056,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                         budget: &mut budget,
                         retry_peers: None,
                         capture_retry_after_receipt: false,
+                        capture_cache_request_time: false,
                     },
                 ))
                 .err()
@@ -2110,6 +2116,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                             budget: &mut budget,
                             retry_peers: None,
                             capture_retry_after_receipt: false,
+                            capture_cache_request_time: false,
                         },
                     ),
                 )
@@ -2185,6 +2192,7 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
                         budget: &mut budget,
                         retry_peers: None,
                         capture_retry_after_receipt: false,
+                        capture_cache_request_time: false,
                     },
                 ))
                 .unwrap();
@@ -2258,6 +2266,7 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
                         budget: &mut budget,
                         retry_peers: None,
                         capture_retry_after_receipt: false,
+                        capture_cache_request_time: false,
                     },
                 ))
                 .unwrap();
@@ -2315,6 +2324,7 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
                         budget: &mut budget,
                         retry_peers: None,
                         capture_retry_after_receipt: false,
+                        capture_cache_request_time: false,
                     },
                 ))
                 .unwrap();
@@ -2815,6 +2825,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                         budget: &mut budget,
                         retry_peers: None,
                         capture_retry_after_receipt: false,
+                        capture_cache_request_time: false,
                     },
                 ))
                 .unwrap();
@@ -2881,6 +2892,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                         budget: &mut budget,
                         retry_peers: None,
                         capture_retry_after_receipt: false,
+                        capture_cache_request_time: false,
                     },
                 ))
                 .unwrap();
@@ -2945,6 +2957,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                         budget: &mut budget,
                         retry_peers: None,
                         capture_retry_after_receipt: false,
+                        capture_cache_request_time: false,
                     },
                 ))
                 .unwrap();
@@ -2999,6 +3012,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                         budget: &mut budget,
                         retry_peers: None,
                         capture_retry_after_receipt: false,
+                        capture_cache_request_time: false,
                     },
                 ))
                 .unwrap();
@@ -3056,6 +3070,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                         budget: &mut budget,
                         retry_peers: None,
                         capture_retry_after_receipt: false,
+                        capture_cache_request_time: false,
                     },
                 ))
                 .err()
@@ -3102,6 +3117,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                         budget: &mut budget,
                         retry_peers: None,
                         capture_retry_after_receipt: false,
+                        capture_cache_request_time: false,
                     },
                 ))
                 .err()
@@ -3323,6 +3339,7 @@ fn dispatch_common_cancellation_and_local_handoff_error_cleanup_in_both_modes() 
                         budget: &mut budget,
                         retry_peers: None,
                         capture_retry_after_receipt: false,
+                        capture_cache_request_time: false,
                     },
                 ));
                 assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
@@ -3783,6 +3800,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                         budget: &mut budget,
                         retry_peers: None,
                         capture_retry_after_receipt: false,
+                        capture_cache_request_time: false,
                     },
                 ));
                 assert!(
@@ -3913,6 +3931,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                     budget: &mut budget,
                     retry_peers: None,
                     capture_retry_after_receipt: false,
+                    capture_cache_request_time: false,
                 },
             ))
             .expect("synchronous pre-submit rejection on adaptive reuse must Reacquire");
@@ -4015,6 +4034,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                     budget: &mut budget_rb,
                     retry_peers: Some(&mut retry_peers),
                     capture_retry_after_receipt: false,
+                    capture_cache_request_time: false,
                 },
             ))
             .expect("PreSubmitRejected after budget.sending must Reacquire");
@@ -4086,6 +4106,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                     budget: &mut budget_sg,
                     retry_peers: None,
                     capture_retry_after_receipt: false,
+                    capture_cache_request_time: false,
                 },
             ));
             assert!(rt.poll_until_stalled(dispatch_sg.as_mut()).is_pending());
@@ -4161,6 +4182,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                 budget: &mut budget_ka,
                 retry_peers: None,
                 capture_retry_after_receipt: false,
+                capture_cache_request_time: false,
             },
         ));
         assert!(rt.poll_until_stalled(dispatch_ka.as_mut()).is_pending());
@@ -4229,6 +4251,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                 budget: &mut budget,
                 retry_peers: None,
                 capture_retry_after_receipt: false,
+                capture_cache_request_time: false,
             },
         ));
         assert!(rt.poll_until_stalled(dispatch.as_mut()).is_pending());
@@ -4285,6 +4308,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                 budget: &mut budget2,
                 retry_peers: None,
                 capture_retry_after_receipt: false,
+                capture_cache_request_time: false,
             },
         ));
         assert!(rt.poll_until_stalled(dispatch2.as_mut()).is_pending());

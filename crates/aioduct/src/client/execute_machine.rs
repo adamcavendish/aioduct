@@ -28,8 +28,8 @@ use super::replay::{
 };
 use super::request_flow::{CacheLookupOutcome, PostExecuteAction, RedirectReplayBody};
 use super::{
-    AttemptTimeouts, BodyReplayability, DispatchDeadline, FinalizedRequestState, HttpEngineCore,
-    PendingResponse, ResponseProcessing, RetryAfterReceivedAt,
+    AttemptTimeouts, BodyReplayability, CacheRequestTime, DispatchDeadline, FinalizedRequestState,
+    HttpEngineCore, PendingResponse, ResponseProcessing, RetryAfterReceivedAt,
 };
 use crate::body::{RequestBody, StreamingBody};
 use crate::cache::{CachedResponse, allows_stale_on_error};
@@ -473,6 +473,17 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
     /// Only a configured replay of the finalized hop inherits its history.
     pub(super) fn dispatch_target(&mut self) -> (&Uri, Option<&mut RetryPeers>) {
         (&self.current_uri, self.retry_peers.as_deref_mut())
+    }
+
+    /// Returns whether the active dispatch phase tracks RFC 9111 cache timing
+    /// and needs the wire send timestamp stamped on the winning response.
+    #[inline]
+    pub(super) fn needs_cache_request_time(&self) -> bool {
+        matches!(
+            &self.phase,
+            Phase::WaitingInitialDispatch { hop, .. } | Phase::WaitingDigestDispatch { hop }
+                if hop.cache.is_some()
+        )
     }
 
     #[cfg(test)]
@@ -974,6 +985,9 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             return Self::finish(Err(error));
         }
 
+        if let Some(cache) = hop.cache.as_deref_mut() {
+            cache.request_time = self.cache_now();
+        }
         let dispatch = PreparedDispatch {
             request,
             protocol_hint: selected_protocol_hint,
@@ -1187,7 +1201,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         retry_request: Request<PreparedBody<M>>,
     ) -> ExecuteAction<M> {
         let DigestRetryState {
-            hop,
+            mut hop,
             snapshot,
             permit,
             deadline,
@@ -1210,6 +1224,9 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         }
         if let Some(permit) = permit {
             permit.commit();
+        }
+        if let Some(cache) = hop.cache.as_deref_mut() {
+            cache.request_time = self.cache_now();
         }
 
         self.phase = Phase::WaitingDigestDispatch { hop };
@@ -1247,6 +1264,13 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         mut resp: Response<ResponseBody<M>>,
         mut hop: HopState,
     ) -> ExecuteAction<M> {
+        let sent_at = resp
+            .extensions_mut()
+            .remove::<CacheRequestTime>()
+            .map(|stamp| stamp.0);
+        if let (Some(sent_at), Some(cache)) = (sent_at, hop.cache.as_deref_mut()) {
+            cache.request_time = sent_at;
+        }
         let has_cached_retry_after = resp.status() == StatusCode::NOT_MODIFIED
             && hop
                 .cache
@@ -1256,7 +1280,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         let received_at = self.capture_retry_after_received_at(&mut resp, has_cached_retry_after);
         let cache_enabled = self.cache_enabled();
         if cache_enabled && let Some(value) = self.current_headers.get(AUTHORIZATION).cloned() {
-            let request_time = self.cache_now();
+            let request_time = sent_at.unwrap_or_else(|| self.cache_now());
             hop.cache
                 .get_or_insert_with(|| {
                     Box::new(CacheHopState {
@@ -1346,7 +1370,12 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     || cache_enabled)
                     .then(|| {
                         let (request_headers, request_time) = hop.cache.map_or_else(
-                            || (HeaderMap::new(), self.cache_now()),
+                            || {
+                                (
+                                    HeaderMap::new(),
+                                    sent_at.unwrap_or_else(|| self.cache_now()),
+                                )
+                            },
                             |cache| (cache.request_headers, cache.request_time),
                         );
                         Box::new(ResponseProcessing {

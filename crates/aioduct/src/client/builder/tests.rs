@@ -495,6 +495,37 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
             ),
             "expected http3.initial_mtu InvalidConfig, got {err:?}"
         );
+        let err = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .http3_config(crate::Http3Config::new().max_idle_timeout(Some(Duration::ZERO)))
+        .build()
+        .expect_err("zero http3.max_idle_timeout must fail in build()");
+        assert!(
+            matches!(
+                err,
+                AioductError::ZeroLimit {
+                    field: "http3.max_idle_timeout"
+                }
+            ),
+            "expected http3.max_idle_timeout ZeroLimit, got {err:?}"
+        );
+        let err = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .http3_config(crate::Http3Config::new().max_idle_timeout(Some(Duration::from_micros(999))))
+        .build()
+        .expect_err("sub-millisecond http3.max_idle_timeout must fail in build()");
+        assert!(
+            matches!(
+                err,
+                AioductError::InvalidConfig {
+                    field: "http3.max_idle_timeout",
+                    ..
+                }
+            ),
+            "expected http3.max_idle_timeout InvalidConfig, got {err:?}"
+        );
 
         // Deferred builder_error takes precedence over h3_zero_rtt.
         let err = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(

@@ -55,6 +55,12 @@ pub(crate) use service_binding::fuzz_harness as service_binding_fuzz_harness;
 #[derive(Clone, Copy, Debug)]
 pub(in crate::client) struct RetryAfterReceivedAt(pub(in crate::client) std::time::Instant);
 
+/// Internal marker stamped right before wire transmission on the winning
+/// connection when caching is active for the hop, then stripped inside
+/// [`execute_machine::ExecuteMachine`] to anchor RFC 9111 §4.2.3 `request_time`.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::client) struct CacheRequestTime(pub(in crate::client) std::time::Instant);
+
 /// Controls whether `HttpEngine::finish_response_with_receipt` stamps
 /// [`RetryAfterReceivedAt`] before awaiting H1 keep-alive completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

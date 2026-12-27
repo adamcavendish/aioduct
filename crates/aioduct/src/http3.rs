@@ -92,11 +92,15 @@ impl Http3Config {
         self
     }
 
-    /// Set the QUIC maximum idle timeout (RFC 9000 Section 10.1).
+    /// Set the QUIC maximum idle timeout (RFC 9000 Section 10.1 and Section 18.2).
     ///
-    /// Pass `None` to disable the local idle timeout. Values exceeding
-    /// `2^62 - 1` milliseconds fail [`validate`](Self::validate) and client
-    /// `build()` with [`AioductError::InvalidConfig`].
+    /// Pass `None` to disable the local idle timeout. `Some(Duration::ZERO)`
+    /// fails [`validate`](Self::validate) and client `build()` with
+    /// [`AioductError::ZeroLimit`]. Values below `1 ms` (which QUIC millisecond
+    /// wire encoding would truncate to `0`, silently disabling the idle
+    /// timeout) or exceeding `2^62 - 1` milliseconds fail with
+    /// [`AioductError::InvalidConfig`]. Non-zero durations of at least `1 ms`
+    /// are encoded at QUIC's millisecond resolution.
     #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
     pub fn max_idle_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.max_idle_timeout = Some(timeout);
@@ -198,16 +202,22 @@ impl Http3Config {
                 field: "http3.keep_alive_interval",
             });
         }
-        if let Some(Some(duration)) = self.max_idle_timeout
-            && duration.as_millis() > u128::from(MAX_QUIC_VARINT)
-        {
-            return Err(AioductError::InvalidConfig {
-                field: "http3.max_idle_timeout",
-                message: format!(
-                    "must be <= {MAX_QUIC_VARINT} ms (QUIC VarInt range), got {} ms",
-                    duration.as_millis()
-                ),
-            });
+        if let Some(Some(duration)) = self.max_idle_timeout {
+            if duration.is_zero() {
+                return Err(AioductError::ZeroLimit {
+                    field: "http3.max_idle_timeout",
+                });
+            }
+            if duration < Duration::from_millis(1)
+                || duration > Duration::from_millis(MAX_QUIC_VARINT)
+            {
+                return Err(AioductError::InvalidConfig {
+                    field: "http3.max_idle_timeout",
+                    message: format!(
+                        "must be in 1..={MAX_QUIC_VARINT} ms (RFC 9000 §18.2 millisecond VarInt range), got {duration:?}"
+                    ),
+                });
+            }
         }
         if let Some(count) = self.max_concurrent_uni_streams {
             //= references/rfc/rfc9114.txt#section-6.2
@@ -392,13 +402,57 @@ mod tests {
         ));
         assert!(matches!(
             Http3Config::new()
-                .max_idle_timeout(Some(Duration::MAX))
+                .max_idle_timeout(Some(Duration::ZERO))
                 .validate(),
-            Err(AioductError::InvalidConfig {
-                field: "http3.max_idle_timeout",
-                ..
+            Err(AioductError::ZeroLimit {
+                field: "http3.max_idle_timeout"
             })
         ));
+        for sub_ms in [
+            Duration::from_nanos(1),
+            Duration::from_micros(999),
+            Duration::from_nanos(999_999),
+        ] {
+            assert!(
+                matches!(
+                    Http3Config::new().max_idle_timeout(Some(sub_ms)).validate(),
+                    Err(AioductError::InvalidConfig {
+                        field: "http3.max_idle_timeout",
+                        ..
+                    })
+                ),
+                "sub-millisecond timeout {sub_ms:?} must be rejected instead of truncating to infinite"
+            );
+        }
+        for above_max in [
+            Duration::from_millis(MAX_QUIC_VARINT) + Duration::from_nanos(1),
+            Duration::from_millis(MAX_QUIC_VARINT + 1),
+            Duration::MAX,
+        ] {
+            assert!(
+                matches!(
+                    Http3Config::new()
+                        .max_idle_timeout(Some(above_max))
+                        .validate(),
+                    Err(AioductError::InvalidConfig {
+                        field: "http3.max_idle_timeout",
+                        ..
+                    })
+                ),
+                "above-range timeout {above_max:?} must be rejected"
+            );
+        }
+        for valid in [
+            None,
+            Some(Duration::from_millis(1)),
+            Some(Duration::from_micros(1_500)),
+            Some(Duration::from_millis(MAX_QUIC_VARINT)),
+        ] {
+            let config = Http3Config::new().max_idle_timeout(valid);
+            config.validate().unwrap();
+            let mut transport = quinn::TransportConfig::default();
+            config.apply(&mut transport).unwrap();
+        }
         assert!(matches!(
             Http3Config::new().initial_mtu(1199).validate(),
             Err(AioductError::InvalidConfig {

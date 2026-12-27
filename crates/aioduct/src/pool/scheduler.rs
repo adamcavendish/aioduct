@@ -616,6 +616,7 @@ impl<T> Scheduler<T> {
         effects.run();
     }
 
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn expire_handoffs(
         &self,
         now: Instant,

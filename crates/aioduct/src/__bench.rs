@@ -292,7 +292,7 @@ impl BenchH2Proto {
         let req_payload = Bytes::from_static(&[b'r'; 1024]);
         let stream_id = self
             .conn
-            .open_stream(request, false, Some(req_payload.len() as u64))
+            .open_stream(request, false, Some(req_payload.len() as u64), self.now)
             .expect("open_stream");
         self.conn.send_data(stream_id, req_payload.clone(), true);
         let sent_req = self.conn.outgoing_bytes().len();
@@ -362,7 +362,7 @@ impl BenchH2Proto {
         let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
         let stream_id = self
             .conn
-            .open_stream(request, false, Some(total))
+            .open_stream(request, false, Some(total), self.now)
             .expect("open_stream");
         let last_idx = chunks.len().saturating_sub(1);
         match mode {

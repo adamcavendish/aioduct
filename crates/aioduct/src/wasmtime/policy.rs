@@ -254,17 +254,6 @@ impl ExactOriginPolicy {
         Ok(Some(deadline.duration_since(now)))
     }
 
-    pub(crate) fn cap_with_deadline(
-        &self,
-        duration: Duration,
-        now: Instant,
-    ) -> Result<Duration, ErrorCode> {
-        match self.deadline_remaining(now)? {
-            Some(remaining) => Ok(duration.min(remaining)),
-            None => Ok(duration),
-        }
-    }
-
     pub(crate) fn map_forward_error(
         &self,
         error: crate::AioductError,

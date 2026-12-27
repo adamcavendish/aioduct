@@ -13,7 +13,7 @@ use super::{
 use crate::endpoint_discovery::membership::{NextRefresh, Publication, RoundId};
 use crate::runtime::RuntimeCompletion;
 use crate::runtime::executor::{Session, yield_once};
-use crate::runtime::time::SleepUntil;
+use crate::runtime::time::DeadlineSleep;
 use crate::timeout::race_deadline;
 use crate::{
     AddressFamily, AioductError, EndpointDiscoveryErrorKind, EndpointFamilies, EndpointQuery,
@@ -34,7 +34,7 @@ pub(crate) struct Driver<B, S: AnswerStream> {
 // A local pool never crosses executors. Send clients can drive a lookup from
 // any session.
 pub(super) struct Lookup<B, S: AnswerStream> {
-    end: Instant,
+    start: Instant,
     work: Shared<Resolution<B, S>>,
     cancel: AbortHandle,
 }
@@ -42,7 +42,7 @@ pub(super) struct Lookup<B, S: AnswerStream> {
 impl<B, S: AnswerStream> Clone for Lookup<B, S> {
     fn clone(&self) -> Self {
         Self {
-            end: self.end,
+            start: self.start,
             work: self.work.clone(),
             cancel: self.cancel.clone(),
         }
@@ -52,9 +52,17 @@ impl<B, S: AnswerStream> Clone for Lookup<B, S> {
 struct Resolution<B, S: AnswerStream> {
     origin: Weak<Origin<B, S>>,
     id: RoundId,
-    end: Instant,
+    started_at: Instant,
+    end: Option<Instant>,
     start: Option<(EndpointFamilies, EndpointSelection, AbortRegistration)>,
     answers: Option<Abortable<S>>,
+}
+
+fn lookup_expired(started_at: Instant, end: Option<Instant>, now: Instant) -> bool {
+    end.map_or_else(
+        || now.saturating_duration_since(started_at) >= LOOKUP_TIMEOUT,
+        |end| now >= end,
+    )
 }
 
 impl<B, S: AnswerStream> Lookup<B, S> {
@@ -64,9 +72,9 @@ impl<B, S: AnswerStream> Lookup<B, S> {
         families: EndpointFamilies,
     ) -> Self {
         let start = (origin.now)();
-        let end = start + LOOKUP_TIMEOUT;
+        let end = start.checked_add(LOOKUP_TIMEOUT);
         state.schedule.last_start = Some(start);
-        let id = state.table.begin(families, Some(end));
+        let id = state.table.begin(families, end);
         if let Some(batch) = &mut state.waiting {
             batch.round = state.table.refreshing_members();
         }
@@ -74,12 +82,17 @@ impl<B, S: AnswerStream> Lookup<B, S> {
         let work = Resolution {
             origin: Arc::downgrade(origin),
             id,
+            started_at: start,
             end,
             start: Some((families, state.table.selection(), registration)),
             answers: None,
         }
         .shared();
-        Self { end, work, cancel }
+        Self {
+            start,
+            work,
+            cancel,
+        }
     }
 
     pub(super) fn shutdown(self) {
@@ -90,11 +103,13 @@ impl<B, S: AnswerStream> Lookup<B, S> {
     }
 
     async fn drive<R: RuntimeCompletion>(mut self) {
-        let timer = SleepUntil::<R>::new(self.end);
-        if race_deadline(&mut self.work, timer).await.is_none() {
-            self.cancel.abort();
-            self.work.await;
+        if let Some(timer) = DeadlineSleep::<R>::for_elapsed(self.start, LOOKUP_TIMEOUT)
+            && race_deadline(&mut self.work, timer).await.is_some()
+        {
+            return;
         }
+        self.cancel.abort();
+        self.work.await;
     }
 }
 
@@ -107,7 +122,7 @@ impl<B, S: AnswerStream> Future for Resolution<B, S> {
             return Poll::Ready(());
         };
         if let Some((families, selection, registration)) = this.start.take() {
-            match origin.resolve(families, selection, this.end) {
+            match origin.resolve(families, selection, this.started_at, this.end) {
                 Ok(stream) => this.answers = Some(Abortable::new(stream, registration)),
                 Err(error) => {
                     origin.finish(this.id, Some(error));
@@ -125,7 +140,7 @@ impl<B, S: AnswerStream> Future for Resolution<B, S> {
                 return Poll::Ready(());
             }
             let now = (origin.now)();
-            if now >= this.end {
+            if lookup_expired(this.started_at, this.end, now) {
                 break;
             }
             if state.table.observe(this.id, now, item) != Publication::Published {
@@ -146,7 +161,8 @@ impl<B, S: AnswerStream> Future for Resolution<B, S> {
             }
         }
         // The runtime timer can fire independently of the platform clock.
-        let timed_out = answers.is_aborted() || (origin.now)() >= this.end;
+        let timed_out =
+            answers.is_aborted() || lookup_expired(this.started_at, this.end, (origin.now)());
         origin.finish(this.id, timed_out.then_some(AioductError::Timeout));
         Poll::Ready(())
     }
@@ -209,7 +225,7 @@ impl<B, S: AnswerStream> Driver<B, S> {
                 // A ready resolver with zero TTL must not monopolize the executor.
                 yield_once().await;
             } else if let NextRefresh::Sleep(delay) = next {
-                race_deadline(R::sleep(delay), idle).await;
+                race_deadline(DeadlineSleep::<R>::after(delay), idle).await;
             } else {
                 idle.await;
             }
@@ -222,7 +238,8 @@ impl<B, S: AnswerStream> Origin<B, S> {
         &self,
         families: EndpointFamilies,
         selection: EndpointSelection,
-        end: Instant,
+        started_at: Instant,
+        end: Option<Instant>,
     ) -> Result<S, AioductError> {
         // Recheck the requesting URI at launch. Paths on the same origin can
         // have different proxy rules. A proxy chain never passes admission.
@@ -242,7 +259,7 @@ impl<B, S: AnswerStream> Origin<B, S> {
         let route = discovery_route(&uri, None, self.proxy.as_ref())?;
         check_direct(&route)?;
         let destination = route.destination();
-        if (self.now)() >= end {
+        if lookup_expired(started_at, end, (self.now)()) {
             return Err(AioductError::Timeout);
         }
         let resolver = self
@@ -258,7 +275,7 @@ impl<B, S: AnswerStream> Origin<B, S> {
                 EndpointFamilies::Both => self.family,
             },
             selection,
-            deadline: Some(end),
+            deadline: end,
         })))
     }
 

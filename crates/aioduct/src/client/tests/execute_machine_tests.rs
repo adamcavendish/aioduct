@@ -21,8 +21,8 @@ use super::super::execute_machine::{
 };
 use super::super::replay::{AppliedCookieHeader, FinalizedRequestState, RetryDispatch};
 use super::super::{
-    AttemptTimeouts, BodyReplayability, HttpEngineCore, ResponseProcessing, RetryAfterReceivedAt,
-    precompute_default_headers,
+    AttemptTimeouts, BodyReplayability, CacheRequestTime, HttpEngineCore, ResponseProcessing,
+    RetryAfterReceivedAt, precompute_default_headers,
 };
 use crate::address_family::AddressFamily;
 use crate::body::{BoxBodySend, RequestBody};
@@ -4392,6 +4392,356 @@ fn execute_machine_destroyed_cache_clock_revalidates_or_misses_without_stale_if_
             };
             assert_eq!(hit.source, ResponseSource::CacheHit);
             assert_eq!(hit.headers()[AGE], "7");
+        }));
+    }
+
+    run::<FakeRuntime, SendMode>(ExecuteMode::Send, |f| FakeRuntime::enter(f));
+    run::<FakeLocalRuntime, LocalMode>(ExecuteMode::Local, |f| FakeLocalRuntime::enter(f));
+}
+
+#[test]
+fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_send() {
+    struct StaticSigner;
+    impl MessageSignatureSigner for StaticSigner {
+        fn sign(&self, _signature_base: &[u8]) -> Result<Vec<u8>, AioductError> {
+            Ok(vec![0xAA; 64])
+        }
+    }
+
+    fn run<R, M>(mode: ExecuteMode, enter: EnterFakeContext)
+    where
+        R: RuntimeCompletion,
+        M: ExecutionMode,
+    {
+        enter(Box::new(move |rt| {
+            let uri = Uri::from_static("http://example.com/resource");
+
+            // 1. Async RFC 9421 signing delay (10s) refreshes `cache.request_time`
+            //    to post-signing instant `t_after_sign` when `ExecuteAction::Dispatch`
+            //    is emitted (even without a driver `CacheRequestTime` stamp).
+            let cache = HttpCache::new();
+            let mut sign_core = empty_core();
+            sign_core.wall_now = R::system_time;
+            sign_core.capture_clock = crate::clock::capture_runtime_clock::<R>;
+            sign_core.cache = Some(cache.clone());
+            let sig_cfg = MessageSignatureConfig::new("sig1")
+                .unwrap()
+                .component(MessageSignatureComponent::method());
+            sign_core.message_signature = Some(AutomaticMessageSignature::new(
+                sig_cfg,
+                Arc::new(StaticSigner),
+            ));
+
+            let input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: None,
+                retry_peers: None,
+            };
+            let mut machine = ExecuteMachine::<_, M>::new(&sign_core, input, mode);
+            let ExecuteAction::SignRequest(sign_action) = machine.step(ExecuteEvent::Start) else {
+                panic!("expected SignRequest action");
+            };
+            rt.advance(Duration::from_secs(10));
+            let t_after_sign = rt.now();
+            let signed = rt
+                .block_on(sign_action.signature.sign_for_mode::<M>())
+                .unwrap();
+            assert!(matches!(
+                machine.step(ExecuteEvent::Signed(Ok(signed))),
+                ExecuteAction::Dispatch(_)
+            ));
+            assert!(machine.needs_cache_request_time());
+
+            // Advance 1s wire RTT; without CacheRequestTime stamp, request_time
+            // must equal `t_after_sign` (not `t0` 10s earlier).
+            rt.advance(Duration::from_secs(1));
+            let resp_200 = http::Response::builder()
+                .status(StatusCode::OK)
+                .header(CACHE_CONTROL, "max-age=60")
+                .body(M::empty_body())
+                .unwrap();
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } = machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                resp_200,
+                uri.clone(),
+            ))))
+            else {
+                panic!("expected Finish(Ok(pending))");
+            };
+            let processing = pending.processing.expect("cache enabled -> processing");
+            assert_eq!(processing.request_time, t_after_sign);
+
+            // 2. Digest 401 + body drain (12s) + Digest signing (3s) refreshes
+            //    `cache.request_time` to post-challenge instant `t_after_digest`,
+            //    and a stamped `CacheRequestTime` overrides it and is stripped
+            //    from `Response::extensions()`.
+            let mut digest_core = empty_core();
+            digest_core.wall_now = R::system_time;
+            digest_core.capture_clock = crate::clock::capture_runtime_clock::<R>;
+            digest_core.cache = Some(HttpCache::new());
+            digest_core.digest_auth = Some(DigestAuth::new("alice".to_owned(), random_password()));
+            digest_core.message_signature = sign_core.message_signature.clone();
+
+            let digest_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: None,
+                retry_peers: None,
+            };
+            let mut dm = ExecuteMachine::<_, M>::new(&digest_core, digest_input, mode);
+            let ExecuteAction::SignRequest(s0) = dm.step(ExecuteEvent::Start) else {
+                panic!("expected initial SignRequest");
+            };
+            let signed0 = rt.block_on(s0.signature.sign_for_mode::<M>()).unwrap();
+            assert!(matches!(
+                dm.step(ExecuteEvent::Signed(Ok(signed0))),
+                ExecuteAction::Dispatch(_)
+            ));
+            let resp_401 = http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(
+                    WWW_AUTHENTICATE,
+                    "Digest realm=\"test\", nonce=\"abc123\", qop=\"auth\", algorithm=SHA-256",
+                )
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                dm.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    resp_401,
+                    uri.clone(),
+                )))),
+                ExecuteAction::DiscardBody(_)
+            ));
+            rt.advance(Duration::from_secs(12));
+            let ExecuteAction::SignRequest(s1) = dm.step(ExecuteEvent::BodyDiscarded(Ok(0))) else {
+                panic!("expected Digest SignRequest");
+            };
+            rt.advance(Duration::from_secs(3));
+            let t_after_digest_sign = rt.now();
+            let signed1 = rt.block_on(s1.signature.sign_for_mode::<M>()).unwrap();
+            assert!(matches!(
+                dm.step(ExecuteEvent::Signed(Ok(signed1))),
+                ExecuteAction::Dispatch(_)
+            ));
+            assert!(dm.needs_cache_request_time());
+
+            // Simulate additional pre-send pool/dial wait (7s), then winning
+            // wire send stamped with `CacheRequestTime(t_wire_send)`.
+            rt.advance(Duration::from_secs(7));
+            let t_wire_send = rt.now();
+            assert!(t_wire_send > t_after_digest_sign);
+            rt.advance(Duration::from_secs(1));
+            let mut resp_ok = http::Response::builder()
+                .status(StatusCode::OK)
+                .header(CACHE_CONTROL, "public, max-age=60")
+                .body(M::empty_body())
+                .unwrap();
+            resp_ok
+                .extensions_mut()
+                .insert(CacheRequestTime(t_wire_send));
+            let ExecuteAction::Finish {
+                result: Ok(pending_ok),
+                ..
+            } = dm.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                resp_ok,
+                uri.clone(),
+            ))))
+            else {
+                panic!("expected Finish after Digest retry");
+            };
+            assert!(
+                pending_ok
+                    .response
+                    .extensions()
+                    .get::<CacheRequestTime>()
+                    .is_none(),
+                "CacheRequestTime must be stripped from returned response"
+            );
+            assert_eq!(
+                pending_ok.processing.expect("processing").request_time,
+                t_wire_send
+            );
+
+            // 2b. Companion Digest retry WITHOUT `CacheRequestTime` stamp:
+            //     verifies `finish_prepare_digest_dispatch` refreshes
+            //     `cache.request_time` to `t_after_digest_sign` on its own.
+            let digest_input_unstamped = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: None,
+                retry_peers: None,
+            };
+            let mut dm_unstamped =
+                ExecuteMachine::<_, M>::new(&digest_core, digest_input_unstamped, mode);
+            let ExecuteAction::SignRequest(s0_u) = dm_unstamped.step(ExecuteEvent::Start) else {
+                panic!("expected initial SignRequest");
+            };
+            let signed0_u = rt.block_on(s0_u.signature.sign_for_mode::<M>()).unwrap();
+            assert!(matches!(
+                dm_unstamped.step(ExecuteEvent::Signed(Ok(signed0_u))),
+                ExecuteAction::Dispatch(_)
+            ));
+            let resp_401_u = http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(
+                    WWW_AUTHENTICATE,
+                    "Digest realm=\"test\", nonce=\"abc456\", qop=\"auth\", algorithm=SHA-256",
+                )
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                dm_unstamped.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    resp_401_u,
+                    uri.clone(),
+                )))),
+                ExecuteAction::DiscardBody(_)
+            ));
+            rt.advance(Duration::from_secs(12));
+            let ExecuteAction::SignRequest(s1_u) =
+                dm_unstamped.step(ExecuteEvent::BodyDiscarded(Ok(0)))
+            else {
+                panic!("expected Digest SignRequest");
+            };
+            rt.advance(Duration::from_secs(3));
+            let t_after_digest_sign_u = rt.now();
+            let signed1_u = rt.block_on(s1_u.signature.sign_for_mode::<M>()).unwrap();
+            assert!(matches!(
+                dm_unstamped.step(ExecuteEvent::Signed(Ok(signed1_u))),
+                ExecuteAction::Dispatch(_)
+            ));
+            rt.advance(Duration::from_secs(4));
+            let resp_ok_u = http::Response::builder()
+                .status(StatusCode::OK)
+                .header(CACHE_CONTROL, "public, max-age=60")
+                .body(M::empty_body())
+                .unwrap();
+            let ExecuteAction::Finish {
+                result: Ok(pending_ok_u),
+                ..
+            } = dm_unstamped.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                resp_ok_u,
+                uri.clone(),
+            ))))
+            else {
+                panic!("expected Finish after unstamped Digest retry");
+            };
+            assert_eq!(
+                pending_ok_u.processing.expect("processing").request_time,
+                t_after_digest_sign_u
+            );
+
+            // 3. 304 Not Modified revalidation uses stamped `CacheRequestTime`
+            //    for RFC 9111 `response_delay` and strips it from `superseded`.
+            let reval_cache = HttpCache::new();
+            let mut reval_core = empty_core();
+            reval_core.wall_now = R::system_time;
+            reval_core.capture_clock = crate::clock::capture_runtime_clock::<R>;
+            reval_core.cache = Some(reval_cache.clone());
+            let mut stored_headers = HeaderMap::new();
+            stored_headers.insert(ETAG, HeaderValue::from_static("\"e1\""));
+            stored_headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=1"));
+            reval_cache.store_for_runtime::<R>(
+                &Method::GET,
+                &uri,
+                StatusCode::OK,
+                &stored_headers,
+                &Bytes::from_static(b"body"),
+                &HeaderMap::new(),
+                R::now(),
+                crate::core::time::UnixTime::from_system_time_saturating(R::system_time()),
+            );
+            rt.advance(Duration::from_secs(5)); // stale
+
+            let reval_input = ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: uri.clone(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: None,
+                retry_peers: None,
+            };
+            let mut rm = ExecuteMachine::<_, M>::new(&reval_core, reval_input, mode);
+            assert!(matches!(
+                rm.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            // 20s pre-send wait, then wire send at `t_reval_send`, then 2s wire RTT.
+            rt.advance(Duration::from_secs(20));
+            let t_reval_send = rt.now();
+            rt.advance(Duration::from_secs(2));
+            let mut resp_304 = http::Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(ETAG, "\"e1\"")
+                .header(CACHE_CONTROL, "max-age=60")
+                .body(M::empty_body())
+                .unwrap();
+            resp_304
+                .extensions_mut()
+                .insert(CacheRequestTime(t_reval_send));
+            let ExecuteAction::Finish {
+                result: Ok(revalidated),
+                observation: Some(FinishObservation::CacheRevalidated { superseded }),
+            } = rm.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                resp_304,
+                uri.clone(),
+            ))))
+            else {
+                panic!("expected CacheRevalidated");
+            };
+            assert!(
+                superseded.extensions().get::<CacheRequestTime>().is_none(),
+                "CacheRequestTime must be stripped from superseded 304 response"
+            );
+            assert_eq!(
+                revalidated.headers()[AGE],
+                "2",
+                "revalidated Age must reflect 2s wire RTT, not 22s including pre-send wait"
+            );
         }));
     }
 

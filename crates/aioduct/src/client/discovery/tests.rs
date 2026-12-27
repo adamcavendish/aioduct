@@ -1041,3 +1041,253 @@ fn discovery_seeds_per_origin_jitter_once_schedules_deterministically_and_falls_
     run::<FakeRuntime, SendMode>(|f| FakeRuntime::enter(f));
     run::<FakeLocalRuntime, LocalMode>(|f| FakeLocalRuntime::enter(f));
 }
+
+#[test]
+fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    use hyper::rt::{Read, ReadBufCursor, Write};
+
+    use crate::client::HttpEngineBuilder;
+    use crate::mode::{EngineMode, LocalMode, SendMode};
+    use crate::observer::NoopObserver;
+    use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+    use crate::runtime::time::MAX_SLEEP_SEGMENT;
+    use crate::runtime::{ConnectorLocal, ConnectorSend, SocketConfig, TransportLifetime};
+
+    struct UnusedStream;
+
+    impl SocketConfig for UnusedStream {
+        fn set_keepalive(
+            &self,
+            _: Duration,
+            _: Option<Duration>,
+            _: Option<u32>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for UnusedStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: ReadBufCursor<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl Write for UnusedStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct UnusedConnector;
+
+    impl ConnectorSend for UnusedConnector {
+        type Stream = UnusedStream;
+
+        async fn connect(&self, _: SocketAddr, _: TransportLifetime) -> io::Result<Self::Stream> {
+            Err(io::Error::other("unused in discovery driver timing test"))
+        }
+    }
+
+    impl ConnectorLocal for UnusedConnector {
+        type Stream = UnusedStream;
+
+        async fn connect(&self, _: SocketAddr, _: TransportLifetime) -> io::Result<Self::Stream> {
+            Err(io::Error::other("unused in discovery driver timing test"))
+        }
+    }
+
+    type EnterFakeContext = fn(Box<dyn FnOnce(&crate::runtime::fake::FakeHandle)>);
+
+    fn run<R, M>(enter: EnterFakeContext)
+    where
+        R: RuntimeCompletion<Mode = M>,
+        M: EngineMode<R, UnusedConnector, NoopObserver>
+            + crate::client::builder::BuildEngineMode<R>,
+    {
+        // 1. Long refresh sleep (> MAX_SLEEP_SEGMENT) is segmented via
+        //    DeadlineSleep instead of arming a single 30-day OS timer, and
+        //    fires at the full 30-day refresh point.
+        enter(Box::new(|rt| {
+            let (resolver, calls) = script();
+            let long_sleep = Duration::from_secs(30 * 86_400);
+            let config = ClientSideLoadBalancingConfig::default()
+                .min_refresh_interval(Duration::from_secs(1));
+            let engine =
+                HttpEngineBuilder::<R, UnusedConnector, NoopObserver, M>::new(UnusedConnector)
+                    .resolver(resolver)
+                    .client_side_load_balancing(config)
+                    .build_inner()
+                    .expect("build discovery engine");
+            let uri: Uri = "https://long-sleep.test/".parse().unwrap();
+            let driver = Mutex::new(None);
+            let mut cold = pin!(engine.core.discover::<R, _>(
+                engine.discovery.as_deref(),
+                &uri,
+                DispatchDeadline::default(),
+                |task| *driver.lock() = Some(task),
+            ));
+            assert!(rt.poll_until_stalled(cold.as_mut()).is_pending());
+
+            let task = driver.lock().take().expect("driver task spawned");
+            let mut task = pin!(task.run::<R>(|_, _| true));
+            assert!(rt.poll_until_stalled(task.as_mut()).is_pending());
+
+            let lookup = calls.try_recv().expect("initial lookup started");
+            let t0 = rt.now();
+            let mut answer = positive(1);
+            answer.valid_until = Some(t0 + long_sleep);
+            lookup.answers.try_send(Ok(answer)).unwrap();
+            drop(lookup);
+
+            assert!(rt.poll_until_stalled(task.as_mut()).is_pending());
+            let active = match rt.poll_until_stalled(cold.as_mut()) {
+                Poll::Ready(Ok(Some(active))) => active,
+                Poll::Ready(Ok(None)) => panic!("expected published endpoints, got None"),
+                Poll::Ready(Err(err)) => panic!("expected published endpoints, got Err({err:?})"),
+                Poll::Pending => panic!("expected published endpoints, got Pending"),
+            };
+            assert_eq!(addresses(&active), [address(1)]);
+            assert!(calls.is_empty());
+
+            // The driver must segment the 30-day sleep at MAX_SLEEP_SEGMENT (24 days).
+            assert_eq!(rt.clock().next_deadline(), Some(t0 + MAX_SLEEP_SEGMENT));
+
+            // Advancing 24 days re-arms the remaining 6 days without starting refresh early.
+            rt.advance(MAX_SLEEP_SEGMENT);
+            assert!(rt.poll_until_stalled(task.as_mut()).is_pending());
+            assert!(calls.is_empty());
+            assert_eq!(rt.clock().next_deadline(), Some(t0 + long_sleep));
+
+            // Advancing the remaining 6 days triggers the scheduled refresh.
+            rt.advance(long_sleep - MAX_SLEEP_SEGMENT);
+            assert!(rt.poll_until_stalled(task.as_mut()).is_pending());
+            let refresh = calls
+                .try_recv()
+                .expect("refresh should start at full 30-day sleep");
+            drop(refresh);
+            drop(active);
+        }));
+
+        // 2. Normal LOOKUP_TIMEOUT expires a hung lookup after exactly 5 seconds.
+        enter(Box::new(|rt| {
+            let (resolver, calls) = script();
+            let engine =
+                HttpEngineBuilder::<R, UnusedConnector, NoopObserver, M>::new(UnusedConnector)
+                    .resolver(resolver)
+                    .client_side_load_balancing(Default::default())
+                    .build_inner()
+                    .expect("build discovery engine");
+            let uri: Uri = "https://timeout-lookup.test/".parse().unwrap();
+            let driver = Mutex::new(None);
+            let mut cold = pin!(engine.core.discover::<R, _>(
+                engine.discovery.as_deref(),
+                &uri,
+                DispatchDeadline::default(),
+                |task| *driver.lock() = Some(task),
+            ));
+            assert!(rt.poll_until_stalled(cold.as_mut()).is_pending());
+
+            let task = driver.lock().take().expect("driver task spawned");
+            let mut task = pin!(task.run::<R>(|_, _| false));
+            assert!(rt.poll_until_stalled(task.as_mut()).is_pending());
+            let _hung_lookup = calls.try_recv().expect("hung lookup started");
+
+            rt.advance(Duration::from_secs(4));
+            assert!(rt.poll_until_stalled(task.as_mut()).is_pending());
+            assert!(rt.poll_until_stalled(cold.as_mut()).is_pending());
+
+            rt.advance(Duration::from_secs(1));
+            assert!(rt.poll_until_stalled(task.as_mut()).is_pending());
+            let err = match rt.poll_until_stalled(cold.as_mut()) {
+                Poll::Ready(Err(err)) => err,
+                Poll::Ready(Ok(_)) => panic!("expected lookup timeout error, got Ok"),
+                Poll::Pending => panic!("expected lookup timeout error, got Pending"),
+            };
+            assert!(
+                matches!(
+                    err,
+                    AioductError::EndpointDiscovery {
+                        kind: EndpointDiscoveryErrorKind::Timeout,
+                        ..
+                    }
+                ),
+                "got {err:?}"
+            );
+        }));
+
+        // 3. Starting a lookup when `now + LOOKUP_TIMEOUT` overflows host
+        //    `Instant` does not panic, passes `deadline: None`, and still
+        //    publishes resolver answers cleanly.
+        enter(Box::new(|rt| {
+            rt.advance(Duration::MAX);
+            assert!(
+                rt.now().checked_add(Duration::from_secs(5)).is_none(),
+                "virtual clock should be saturated at host Instant::MAX"
+            );
+
+            let (resolver, calls) = script();
+            let engine =
+                HttpEngineBuilder::<R, UnusedConnector, NoopObserver, M>::new(UnusedConnector)
+                    .resolver(resolver)
+                    .client_side_load_balancing(Default::default())
+                    .build_inner()
+                    .expect("build discovery engine");
+            let uri: Uri = "https://overflow-lookup.test/".parse().unwrap();
+            let driver = Mutex::new(None);
+            let mut cold = pin!(engine.core.discover::<R, _>(
+                engine.discovery.as_deref(),
+                &uri,
+                DispatchDeadline::default(),
+                |task| *driver.lock() = Some(task),
+            ));
+            assert!(rt.poll_until_stalled(cold.as_mut()).is_pending());
+
+            let task = driver.lock().take().expect("driver task spawned");
+            let mut task = pin!(task.run::<R>(|_, _| false));
+            assert!(rt.poll_until_stalled(task.as_mut()).is_pending());
+
+            let lookup = calls.try_recv().expect("overflow lookup started");
+            assert_eq!(lookup.query.deadline, None);
+            lookup.answers.try_send(Ok(positive(7))).unwrap();
+            drop(lookup);
+
+            assert!(rt.poll_until_stalled(task.as_mut()).is_pending());
+            let active = match rt.poll_until_stalled(cold.as_mut()) {
+                Poll::Ready(Ok(Some(active))) => active,
+                Poll::Ready(Ok(None)) => {
+                    panic!("expected published endpoints at Instant::MAX, got None")
+                }
+                Poll::Ready(Err(err)) => {
+                    panic!("expected published endpoints at Instant::MAX, got Err({err:?})")
+                }
+                Poll::Pending => {
+                    panic!("expected published endpoints at Instant::MAX, got Pending")
+                }
+            };
+            assert_eq!(addresses(&active), [address(7)]);
+        }));
+    }
+
+    run::<FakeRuntime, SendMode>(|f| FakeRuntime::enter(f));
+    run::<FakeLocalRuntime, LocalMode>(|f| FakeLocalRuntime::enter(f));
+}
