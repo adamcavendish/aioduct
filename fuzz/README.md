@@ -331,17 +331,23 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   stagger while pending, 10 ms minimum spacing on fast failure, `allow_parallel`
   gating, observer lifecycle ordering, and zero leaked handles/timers/sockets
   across normal wins, all-fail, route withdrawal, and mid-flight cancellation.
-- `fuzz_chunk_download`: fuzzes internal Sans-IO `aioduct::chunk_download`
-  (`validator`, range planning, `HEAD`/`GET` probe classification, `206` part
-  header validation, and the `engine` + `parallel` drivers across
-  `run_download_into`, `run_download_chunks_{local,send}`, and
-  `run_download_to_sink_{local,send}`) over a deterministic single-threaded
-  in-memory `DownloadTransport`, `ChunkSink`, and cooperative `RuntimePoll`
-  verifying RFC 9110 strong `ETag` and 60-second `Last-Modified`/`Date`
-  validator rules, `If-Range` invariants, exact gap-free range partitions,
-  prefix subrange continuation, `200`/`203` replacement, omitted
-  `Content-Encoding` inheritance, `max_bytes` caps, retry recovery,
-  byte-exact reassembly, and `OutputGuard` rollback on error or cancellation.
+- `fuzz_chunk_download`: fuzzes `aioduct::chunk_download` across five
+  track-dispatched modes (`data[0] % 5`): (0) `validator`, range planning,
+  `HEAD`/`GET` probe classification, `206` header validation,
+  `reconcile_part_encodings`, and `DownloadConfig` edge errors; (1) the
+  deterministic oracle across all 7 `FuzzOracleServerMode`s, parallel
+  `concurrency = 1..=4`, `RetryBudget` exhaustion/refund, mid-flight worker
+  cancellation across `engine` + `parallel`, and unpolled dropped workers;
+  (2) adversarial scripted responses across all 5 engine entry points and sink
+  failures; and (3)/(4) `driver.rs` end-to-end across `SendMode` and `!Send`
+  `LocalMode` over an in-memory HTTP/1.1 `FuzzTcpTransport` connector with
+  counting `ChunkEngineProvider` leases, `LeasedBody` EOF/error/early-drop
+  checks, `PolicyCache`, `EngineTransport`, and `ChunkDownload` terminal
+  methods (`download`, `download_into`, `download_chunks`, `download_to_sink`)
+  verifying RFC 9110 validator, `If-Range`, range-partition, prefix
+  continuation, `200`/`203` replacement, omitted `Content-Encoding`
+  inheritance, `max_bytes`, byte-exact reassembly, `OutputGuard` rollback, and
+  zero leaked leases or timers.
 - `fuzz_bandwidth_and_h3_admission`: fuzzes `aioduct::bandwidth`
   (`BandwidthLimiter`, `BandwidthBody`) under deterministic synthetic clocks and
   `aioduct::h3_admission` (`AdmissionCore`, `OpeningCore`, RFC 9114 §8

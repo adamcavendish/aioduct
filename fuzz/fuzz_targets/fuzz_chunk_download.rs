@@ -1,10 +1,11 @@
 #![no_main]
 
 use aioduct::__fuzz::chunk_download::{
-    FuzzAdversarialScenario, FuzzBodyFault, FuzzOracleScenario, FuzzOracleServerMode,
-    FuzzPartSizing, FuzzProbe, FuzzScriptedResponse, FuzzServerValidator, FuzzValidator,
-    check_planning_and_header_invariants, check_validator_invariants,
-    run_adversarial_download_scenario, run_oracle_download_scenario,
+    FuzzAdversarialScenario, FuzzBodyFault, FuzzDriverMode, FuzzDriverScenario,
+    FuzzDriverServerMode, FuzzOracleScenario, FuzzOracleServerMode, FuzzPartSizing, FuzzProbe,
+    FuzzScriptedResponse, FuzzServerValidator, FuzzValidator, check_planning_and_header_invariants,
+    check_validator_invariants, run_adversarial_download_scenario, run_driver_download_scenario,
+    run_oracle_download_scenario,
 };
 use arbitrary::Unstructured;
 use http::header::{
@@ -230,6 +231,15 @@ fn pick_validator(u: &mut Unstructured<'_>) -> FuzzValidator {
     }
 }
 
+fn pick_server_validator(u: &mut Unstructured<'_>) -> FuzzServerValidator {
+    match u.int_in_range(0..=3).unwrap_or(0) {
+        0 => FuzzServerValidator::StrongEtag,
+        1 => FuzzServerValidator::StrongLastModified,
+        2 => FuzzServerValidator::WeakEtag,
+        _ => FuzzServerValidator::Absent,
+    }
+}
+
 fn pick_sizing(u: &mut Unstructured<'_>, allow_zero: bool) -> FuzzPartSizing {
     let min_val = usize::from(!allow_zero);
     if u.arbitrary().unwrap_or(false) {
@@ -276,21 +286,13 @@ fn build_scripted_response(u: &mut Unstructured<'_>, has_max_bytes: bool) -> Fuz
     }
 }
 
-fuzz_target!(|data: &[u8]| {
-    if data.is_empty() || data.len() > 4096 {
-        return;
-    }
-
-    let mut u = Unstructured::new(data);
-
-    // 1. Validator invariants (validator.rs)
-    let probe_headers = build_fuzzed_headers(&mut u, false, false);
-    let part_headers = build_fuzzed_headers(&mut u, false, false);
+fn run_track_0_validator_and_planning(u: &mut Unstructured<'_>) {
+    let probe_headers = build_fuzzed_headers(u, false, false);
+    let part_headers = build_fuzzed_headers(u, false, false);
     let lm_unix_secs = u.arbitrary::<u64>().unwrap_or(1_445_412_480);
     let date_delta_secs = u.arbitrary::<i16>().unwrap_or(60);
     check_validator_invariants(&probe_headers, &part_headers, lm_unix_secs, date_delta_secs);
 
-    // 2. Planning, HEAD probe, and 206 header validation invariants (mod.rs)
     let small_total = u.arbitrary::<u64>().unwrap_or(64);
     let huge_total = match u.int_in_range(0..=3).unwrap_or(0) {
         0 => u64::MAX,
@@ -298,7 +300,7 @@ fuzz_target!(|data: &[u8]| {
         2 => 1u64 << 60,
         _ => u.arbitrary::<u64>().unwrap_or(u64::MAX),
     };
-    let plan_sizing = pick_sizing(&mut u, true);
+    let plan_sizing = pick_sizing(u, true);
     let plan_conc = u
         .arbitrary::<bool>()
         .unwrap_or(false)
@@ -306,7 +308,7 @@ fuzz_target!(|data: &[u8]| {
     let head_status = STATUS_POOL[u.int_in_range(0..=(STATUS_POOL.len() - 1)).unwrap_or(0)];
     let head_body_len = u.int_in_range(0..=16).unwrap_or(0);
     let head_trailing_body = u.bytes(head_body_len).unwrap_or_default().to_vec();
-    let plan_val = pick_validator(&mut u);
+    let plan_val = pick_validator(u);
     let plan_max_bytes = u
         .arbitrary::<bool>()
         .unwrap_or(false)
@@ -333,18 +335,14 @@ fuzz_target!(|data: &[u8]| {
         range_end,
         range_total,
     );
+}
 
-    // 3. Structured end-to-end oracle across all 5 engine entry points (engine.rs + parallel.rs)
+fn run_track_1_oracle(u: &mut Unstructured<'_>) {
     let payload_len = u.int_in_range(0..=256).unwrap_or(32);
     let payload = u.bytes(payload_len).unwrap_or_default().to_vec();
     let repl_len = u.int_in_range(0..=128).unwrap_or(16);
     let replacement_payload = u.bytes(repl_len).unwrap_or_default().to_vec();
-    let server_validator = match u.int_in_range(0..=3).unwrap_or(0) {
-        0 => FuzzServerValidator::StrongEtag,
-        1 => FuzzServerValidator::StrongLastModified,
-        2 => FuzzServerValidator::WeakEtag,
-        _ => FuzzServerValidator::Absent,
-    };
+    let server_validator = pick_server_validator(u);
     let server_mode = match u.int_in_range(0..=6).unwrap_or(0) {
         0 => FuzzOracleServerMode::CleanRanged,
         1 => FuzzOracleServerMode::PrefixSubrange {
@@ -378,13 +376,13 @@ fuzz_target!(|data: &[u8]| {
     let oracle = FuzzOracleScenario {
         payload,
         replacement_payload,
-        probe: pick_probe(&mut u),
-        sizing: pick_sizing(&mut u, false),
+        probe: pick_probe(u),
+        sizing: pick_sizing(u, false),
         concurrency: u
             .arbitrary::<bool>()
             .unwrap_or(false)
             .then(|| u.int_in_range(1..=4).unwrap_or(2)),
-        validator_policy: pick_validator(&mut u),
+        validator_policy: pick_validator(u),
         server_validator,
         server_mode,
         no_decompression: u.arbitrary().unwrap_or(false),
@@ -395,29 +393,30 @@ fuzz_target!(|data: &[u8]| {
         max_retries: u.int_in_range(0..=2).unwrap_or(1),
         frame_split: u.int_in_range(1..=3).unwrap_or(2),
         yield_pending_once: u.arbitrary().unwrap_or(false),
-        cancel_after_polls: u.int_in_range(0..=2).unwrap_or(1),
+        cancel_after_polls: u.int_in_range(0..=3).unwrap_or(1),
     };
     run_oracle_download_scenario(oracle);
+}
 
-    // 4. Adversarial scripted responses across all 5 engine entry points
+fn run_track_2_adversarial(u: &mut Unstructured<'_>) {
     let adv_max_bytes = u
         .arbitrary::<bool>()
         .unwrap_or(false)
         .then(|| u.int_in_range(0u64..=256).unwrap_or(64));
-    let head_response = build_scripted_response(&mut u, adv_max_bytes.is_some());
+    let head_response = build_scripted_response(u, adv_max_bytes.is_some());
     let get_count = u.int_in_range(1..=6).unwrap_or(2);
     let mut get_responses = Vec::with_capacity(get_count);
     for _ in 0..get_count {
-        get_responses.push(build_scripted_response(&mut u, adv_max_bytes.is_some()));
+        get_responses.push(build_scripted_response(u, adv_max_bytes.is_some()));
     }
     let adversarial = FuzzAdversarialScenario {
-        probe: pick_probe(&mut u),
-        sizing: pick_sizing(&mut u, true),
+        probe: pick_probe(u),
+        sizing: pick_sizing(u, true),
         concurrency: u
             .arbitrary::<bool>()
             .unwrap_or(false)
             .then(|| u.int_in_range(0..=4).unwrap_or(2)),
-        validator_policy: pick_validator(&mut u),
+        validator_policy: pick_validator(u),
         no_decompression: u.arbitrary().unwrap_or(false),
         max_bytes: adv_max_bytes,
         max_retries: u.int_in_range(0..=2).unwrap_or(1),
@@ -431,4 +430,78 @@ fuzz_target!(|data: &[u8]| {
         get_responses,
     };
     run_adversarial_download_scenario(adversarial);
+}
+
+fn run_track_driver(u: &mut Unstructured<'_>, mode: FuzzDriverMode) {
+    let payload_len = u.int_in_range(0..=192).unwrap_or(24);
+    let payload = u.bytes(payload_len).unwrap_or_default().to_vec();
+    let repl_len = u.int_in_range(0..=96).unwrap_or(16);
+    let replacement_payload = u.bytes(repl_len).unwrap_or_default().to_vec();
+    let server_mode = match u.int_in_range(0..=6).unwrap_or(0) {
+        0 => FuzzDriverServerMode::CleanRanged,
+        1 => FuzzDriverServerMode::FallbackNoRanges,
+        2 => FuzzDriverServerMode::PrefixSubrange {
+            max_part_len: u.int_in_range(1u64..=12).unwrap_or(4),
+        },
+        3 => FuzzDriverServerMode::FullReplacement {
+            trigger_get_idx: u.int_in_range(0..=3).unwrap_or(1),
+            status_203: u.arbitrary().unwrap_or(false),
+        },
+        4 => FuzzDriverServerMode::ProbeGet416Empty,
+        5 => FuzzDriverServerMode::TransientTruncatedBody {
+            fail_get_idx: u.int_in_range(0..=2).unwrap_or(0),
+        },
+        _ => FuzzDriverServerMode::ValidatorMismatchOnPart {
+            trigger_get_idx: u.int_in_range(0..=2).unwrap_or(1),
+        },
+    };
+    let scenario = FuzzDriverScenario {
+        payload,
+        replacement_payload,
+        probe: pick_probe(u),
+        sizing: pick_sizing(u, false),
+        concurrency: u
+            .arbitrary::<bool>()
+            .unwrap_or(false)
+            .then(|| u.int_in_range(1..=4).unwrap_or(2)),
+        validator_policy: pick_validator(u),
+        server_validator: pick_server_validator(u),
+        server_mode,
+        no_decompression: u.arbitrary().unwrap_or(false),
+        engine_no_decompression: u.arbitrary().unwrap_or(false),
+        use_default_engine_retry: u.arbitrary().unwrap_or(false),
+        use_custom_provider: u.arbitrary().unwrap_or(true),
+        fail_checkout: u.int_in_range(0..=7).unwrap_or(1) == 0,
+        max_bytes: u
+            .arbitrary::<bool>()
+            .unwrap_or(false)
+            .then(|| u.int_in_range(0u64..=256).unwrap_or(128)),
+        max_retries: u.int_in_range(0..=2).unwrap_or(1),
+        read_chunk_cap: u.int_in_range(1..=64).unwrap_or(16),
+        yield_pending_once: u.arbitrary().unwrap_or(false),
+        entry_mask: u.arbitrary::<u8>().unwrap_or(0),
+        cancel_after_polls: if u.int_in_range(0..=5).unwrap_or(1) == 0 {
+            u.int_in_range(1..=3).unwrap_or(1)
+        } else {
+            0
+        },
+    };
+    run_driver_download_scenario(mode, scenario);
+}
+
+fuzz_target!(|data: &[u8]| {
+    if data.len() < 2 || data.len() > 4096 {
+        return;
+    }
+
+    let track = data[0] % 5;
+    let mut u = Unstructured::new(&data[1..]);
+
+    match track {
+        0 => run_track_0_validator_and_planning(&mut u),
+        1 => run_track_1_oracle(&mut u),
+        2 => run_track_2_adversarial(&mut u),
+        3 => run_track_driver(&mut u, FuzzDriverMode::Send),
+        _ => run_track_driver(&mut u, FuzzDriverMode::Local),
+    }
 });

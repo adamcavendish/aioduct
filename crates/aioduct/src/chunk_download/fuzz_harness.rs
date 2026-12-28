@@ -1,30 +1,41 @@
-use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
 use std::future::{self, Future, Ready};
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::Deref;
 use std::pin::{Pin, pin};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
 use http::header::{
     ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, DATE, ETAG, LAST_MODIFIED,
 };
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
-use http_body::{Body, Frame};
+use http_body::{Body, Frame, SizeHint};
+use hyper::rt::{Read, ReadBufCursor, Write};
 
+use crate::client::{HttpEngine, HttpEngineBuilder};
 use crate::content_range::is_multipart_byteranges;
 use crate::core::time::UnixTime;
 use crate::decompress::{AcceptEncoding, parse_content_encodings};
 use crate::error::{AioductError, ChunkDownloadError, IoError};
 use crate::http_date::fuzz_harness::{assemble_http_date, format_imf_fixdate};
 use crate::message_framing::parse_content_length;
-use crate::mode::SendMode;
+use crate::mode::{ChunkDownloadMode, ChunkParallelMode, ChunkSinkMode, LocalMode, SendMode};
+use crate::observer::NoopObserver;
 use crate::response::Response;
 use crate::retry::{RetryBudget, RetryConfig};
-use crate::runtime::{RuntimeCompletion, RuntimePoll};
+use crate::runtime::{
+    ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll, SocketConfig,
+    TransportLifetime,
+};
 
+use super::driver::{ChunkDriverMode, EngineTransport, LeasedBody};
 use super::engine::{
     DownloadTransport, GetOptions, OmittedEncodingPolicy, reconcile_part_encodings,
     run_download_into,
@@ -35,9 +46,10 @@ use super::parallel::{
 };
 use super::validator::{SelectedValidator, extract_validator, trim_ows};
 use super::{
-    ChunkSink, ChunkedDownloadResult, DownloadConfig, ExpectedChunkRange, HeadProbe, PartSizing,
-    Probe, Validator, accept_ranges_supports_bytes, classify_head_probe, finish_head_probe,
-    plan_ranges, validate_part_headers, validate_probe_get_headers,
+    ChunkDownload, ChunkEngineProvider, ChunkSink, ChunkedDownloadResult, DownloadConfig,
+    ExpectedChunkRange, HeadProbe, PartSizing, Probe, Validator, accept_ranges_supports_bytes,
+    classify_head_probe, finish_head_probe, plan_ranges, validate_part_headers,
+    validate_probe_get_headers,
 };
 
 const CALLER_PREFIX: &[u8] = b"CALLER-PREFIX:";
@@ -183,19 +195,237 @@ pub struct FuzzAdversarialScenario {
     pub get_responses: Vec<FuzzScriptedResponse>,
 }
 
-// ── Deterministic single-threaded SendMode runtime & cooperative poller ──────
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuzzDriverMode {
+    Send,
+    Local,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuzzDriverServerMode {
+    CleanRanged,
+    FallbackNoRanges,
+    PrefixSubrange {
+        max_part_len: u64,
+    },
+    FullReplacement {
+        trigger_get_idx: usize,
+        status_203: bool,
+    },
+    ProbeGet416Empty,
+    TransientTruncatedBody {
+        fail_get_idx: usize,
+    },
+    ValidatorMismatchOnPart {
+        trigger_get_idx: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct FuzzDriverScenario {
+    pub payload: Vec<u8>,
+    pub replacement_payload: Vec<u8>,
+    pub probe: FuzzProbe,
+    pub sizing: FuzzPartSizing,
+    pub concurrency: Option<usize>,
+    pub validator_policy: FuzzValidator,
+    pub server_validator: FuzzServerValidator,
+    pub server_mode: FuzzDriverServerMode,
+    pub no_decompression: bool,
+    pub engine_no_decompression: bool,
+    pub use_default_engine_retry: bool,
+    pub use_custom_provider: bool,
+    pub fail_checkout: bool,
+    pub max_bytes: Option<u64>,
+    pub max_retries: u32,
+    pub read_chunk_cap: usize,
+    pub yield_pending_once: bool,
+    pub entry_mask: u8,
+    pub cancel_after_polls: usize,
+}
+
+// ── Deterministic virtual clock & dual-mode cooperative executor ─────────────
 
 type BoxSendTask = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+type BoxLocalTask = Pin<Box<dyn Future<Output = ()> + 'static>>;
+
+struct FuzzClockState {
+    elapsed: Duration,
+    next_id: u64,
+    timers: BTreeMap<(Instant, u64), Waker>,
+}
+
+struct FuzzClock {
+    origin: Instant,
+    state: Mutex<FuzzClockState>,
+}
+
+fn fuzz_clock_origin() -> Instant {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *ORIGIN.get_or_init(Instant::now)
+}
+
+impl FuzzClock {
+    fn new() -> Self {
+        Self {
+            origin: fuzz_clock_origin(),
+            state: Mutex::new(FuzzClockState {
+                elapsed: Duration::ZERO,
+                next_id: 1,
+                timers: BTreeMap::new(),
+            }),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        let elapsed = self.state.lock().unwrap_or_else(|e| e.into_inner()).elapsed;
+        self.origin.checked_add(elapsed).unwrap_or(self.origin)
+    }
+
+    fn advance_to_next_timer(&self) -> bool {
+        let wakers = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some((&(deadline, _), _)) = st.timers.first_key_value() else {
+                return false;
+            };
+            let target_elapsed = deadline.saturating_duration_since(self.origin);
+            if target_elapsed > st.elapsed {
+                st.elapsed = target_elapsed;
+            }
+            let now = self.origin.checked_add(st.elapsed).unwrap_or(self.origin);
+            let mut due = Vec::new();
+            while let Some((&(d, id), _)) = st.timers.first_key_value() {
+                if d <= now {
+                    if let Some(waker) = st.timers.remove(&(d, id)) {
+                        due.push(waker);
+                    }
+                } else {
+                    break;
+                }
+            }
+            due
+        };
+        for w in wakers {
+            w.wake();
+        }
+        true
+    }
+
+    fn active_timer_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .timers
+            .len()
+    }
+}
 
 thread_local! {
     static FUZZ_SPAWNED_TASKS: RefCell<VecDeque<BoxSendTask>> = const { RefCell::new(VecDeque::new()) };
+    static FUZZ_LOCAL_TASKS: RefCell<VecDeque<BoxLocalTask>> = const { RefCell::new(VecDeque::new()) };
+    static FUZZ_CLOCK: RefCell<Option<Arc<FuzzClock>>> = const { RefCell::new(None) };
 }
 
-struct QueueResetGuard;
+fn active_fuzz_clock() -> Option<Arc<FuzzClock>> {
+    FUZZ_CLOCK.with_borrow(Clone::clone)
+}
+
+struct QueueResetGuard {
+    prev_clock: Option<Arc<FuzzClock>>,
+}
 
 impl Drop for QueueResetGuard {
     fn drop(&mut self) {
         FUZZ_SPAWNED_TASKS.with(|q| q.borrow_mut().clear());
+        FUZZ_LOCAL_TASKS.with(|q| q.borrow_mut().clear());
+        FUZZ_CLOCK.with_borrow_mut(|slot| *slot = self.prev_clock.take());
+    }
+}
+
+#[derive(Default)]
+struct NotifyFlag(AtomicBool);
+
+impl NotifyFlag {
+    fn take(&self) -> bool {
+        self.0.swap(false, Ordering::AcqRel)
+    }
+}
+
+impl Wake for NotifyFlag {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+struct FuzzVirtualSleep {
+    clock: Option<Arc<FuzzClock>>,
+    deadline: Instant,
+    id: Option<u64>,
+    done: bool,
+}
+
+impl FuzzVirtualSleep {
+    fn until(deadline: Instant) -> Self {
+        Self {
+            clock: active_fuzz_clock(),
+            deadline,
+            id: None,
+            done: false,
+        }
+    }
+}
+
+impl Unpin for FuzzVirtualSleep {}
+
+impl Future for FuzzVirtualSleep {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(());
+        }
+        let Some(ref clock) = this.clock else {
+            this.done = true;
+            return Poll::Ready(());
+        };
+        let mut st = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = clock.origin.checked_add(st.elapsed).unwrap_or(clock.origin);
+        if this.deadline <= now {
+            if let Some(id) = this.id.take() {
+                st.timers.remove(&(this.deadline, id));
+            }
+            this.done = true;
+            return Poll::Ready(());
+        }
+        let id = match this.id {
+            Some(existing) => existing,
+            None => {
+                let next = st.next_id;
+                st.next_id = st.next_id.saturating_add(1);
+                this.id = Some(next);
+                next
+            }
+        };
+        st.timers.insert((this.deadline, id), cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl Drop for FuzzVirtualSleep {
+    fn drop(&mut self) {
+        if let (Some(clock), Some(id)) = (&self.clock, self.id.take()) {
+            clock
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .timers
+                .remove(&(self.deadline, id));
+        }
     }
 }
 
@@ -203,22 +433,23 @@ struct FuzzSendRuntime;
 
 impl RuntimeCompletion for FuzzSendRuntime {
     type Mode = SendMode;
-    type Sleep = Ready<()>;
+    type Sleep = FuzzVirtualSleep;
 
     fn now() -> Instant {
-        Instant::now()
+        active_fuzz_clock().map_or_else(fuzz_clock_origin, |c| c.now())
     }
 
-    fn system_time() -> std::time::SystemTime {
-        std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(FUZZ_WALL_SECS)
+    fn system_time() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(FUZZ_WALL_SECS)
     }
 
-    fn sleep(_duration: Duration) -> Self::Sleep {
-        future::ready(())
+    fn sleep(duration: Duration) -> Self::Sleep {
+        let now = Self::now();
+        FuzzVirtualSleep::until(now.checked_add(duration).unwrap_or(now))
     }
 
-    fn sleep_until(_deadline: Instant) -> Self::Sleep {
-        future::ready(())
+    fn sleep_until(deadline: Instant) -> Self::Sleep {
+        FuzzVirtualSleep::until(deadline)
     }
 
     fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
@@ -234,15 +465,93 @@ impl RuntimePoll for FuzzSendRuntime {
     }
 }
 
+struct FuzzLocalRuntime;
+
+impl RuntimeCompletion for FuzzLocalRuntime {
+    type Mode = LocalMode;
+    type Sleep = FuzzVirtualSleep;
+
+    fn now() -> Instant {
+        active_fuzz_clock().map_or_else(fuzz_clock_origin, |c| c.now())
+    }
+
+    fn system_time() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(FUZZ_WALL_SECS)
+    }
+
+    fn sleep(duration: Duration) -> Self::Sleep {
+        let now = Self::now();
+        FuzzVirtualSleep::until(now.checked_add(duration).unwrap_or(now))
+    }
+
+    fn sleep_until(deadline: Instant) -> Self::Sleep {
+        FuzzVirtualSleep::until(deadline)
+    }
+
+    fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
+        block_on_driver_cooperative(future).ok_or(AioductError::Internal {
+            message: "fuzz local runtime exceeded poll budget",
+        })
+    }
+}
+
+impl RuntimeLocal for FuzzLocalRuntime {
+    fn spawn_local<F: Future<Output = ()> + 'static>(future: F) {
+        FUZZ_LOCAL_TASKS.with(|q| q.borrow_mut().push_back(Box::pin(future)));
+    }
+}
+
+/// Runtime that drops every spawned worker task without polling it, exercising
+/// `WorkerDropGuard` -> `WorkerExit::Aborted` -> `ChunkWorkerFailureKind::Cancelled`.
+struct DropSpawnRuntime;
+
+impl RuntimeCompletion for DropSpawnRuntime {
+    type Mode = SendMode;
+    type Sleep = Ready<()>;
+
+    fn now() -> Instant {
+        fuzz_clock_origin()
+    }
+
+    fn system_time() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(FUZZ_WALL_SECS)
+    }
+
+    fn sleep(_duration: Duration) -> Self::Sleep {
+        future::ready(())
+    }
+
+    fn sleep_until(_deadline: Instant) -> Self::Sleep {
+        future::ready(())
+    }
+
+    fn block_on<F: Future>(future: F) -> Result<F::Output, AioductError> {
+        block_on_cooperative(future).ok_or(AioductError::Internal {
+            message: "drop runtime exceeded poll budget",
+        })
+    }
+}
+
+impl RuntimePoll for DropSpawnRuntime {
+    fn spawn_send<F: Future<Output = ()> + Send + 'static>(future: F) {
+        drop(future);
+    }
+}
+
 fn block_on_cooperative<F: Future>(fut: F) -> Option<F::Output> {
-    let _reset = QueueResetGuard;
+    let clock = Arc::new(FuzzClock::new());
+    let prev_clock = FUZZ_CLOCK.with_borrow_mut(|slot| slot.replace(Arc::clone(&clock)));
+    let _reset = QueueResetGuard { prev_clock };
     FUZZ_SPAWNED_TASKS.with(|q| q.borrow_mut().clear());
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
+    FUZZ_LOCAL_TASKS.with(|q| q.borrow_mut().clear());
+    let notify = Arc::new(NotifyFlag::default());
+    let waker = Waker::from(Arc::clone(&notify));
+    let mut cx = Context::from_waker(&waker);
     let mut main_fut = pin!(fut);
     let mut main_out = None;
 
     for _ in 0..MAX_POLL_ROUNDS {
+        notify.0.store(false, Ordering::Release);
         if main_out.is_none()
             && let Poll::Ready(val) = main_fut.as_mut().poll(&mut cx)
         {
@@ -255,6 +564,11 @@ fn block_on_cooperative<F: Future>(fut: F) -> Option<F::Output> {
                 batch.is_empty(),
                 "parallel chunk download returned before draining all spawned worker tasks"
             );
+            assert_eq!(
+                clock.active_timer_count(),
+                0,
+                "fuzz virtual clock leaked active timer(s)"
+            );
             return main_out;
         }
 
@@ -264,14 +578,176 @@ fn block_on_cooperative<F: Future>(fut: F) -> Option<F::Output> {
                 remaining.push_back(task);
             }
         }
-        FUZZ_SPAWNED_TASKS.with(|q| {
+        let spawned_more = FUZZ_SPAWNED_TASKS.with(|q| {
             let mut newly_spawned = q.borrow_mut();
+            let more = !newly_spawned.is_empty();
             remaining.append(&mut *newly_spawned);
             *newly_spawned = remaining;
+            more
         });
+
+        if !spawned_more && !notify.take() && !clock.advance_to_next_timer() {
+            // Keep polling only if main or tasks still exist; otherwise no progress possible.
+            let any_tasks = FUZZ_SPAWNED_TASKS.with(|q| !q.borrow().is_empty());
+            if !any_tasks && main_out.is_none() {
+                // Allow another round in case Waker::noop was ignored by a leaf future.
+                continue;
+            }
+        }
     }
 
     main_out
+}
+
+/// Cooperative executor for `driver.rs` scenarios that supports both `SendMode`
+/// and `LocalMode` spawned tasks (including Hyper H1 connection driver cleanup
+/// tasks that exit after the main download future resolves).
+fn block_on_driver_cooperative<F: Future>(fut: F) -> Option<F::Output> {
+    let clock = Arc::new(FuzzClock::new());
+    let prev_clock = FUZZ_CLOCK.with_borrow_mut(|slot| slot.replace(Arc::clone(&clock)));
+    let _reset = QueueResetGuard { prev_clock };
+    FUZZ_SPAWNED_TASKS.with(|q| q.borrow_mut().clear());
+    FUZZ_LOCAL_TASKS.with(|q| q.borrow_mut().clear());
+    let notify = Arc::new(NotifyFlag::default());
+    let waker = Waker::from(Arc::clone(&notify));
+    let mut cx = Context::from_waker(&waker);
+    let mut main_fut = pin!(fut);
+    let mut main_out = None;
+
+    for _ in 0..MAX_POLL_ROUNDS {
+        notify.0.store(false, Ordering::Release);
+        if main_out.is_none()
+            && let Poll::Ready(val) = main_fut.as_mut().poll(&mut cx)
+        {
+            main_out = Some(val);
+        }
+
+        let send_batch = FUZZ_SPAWNED_TASKS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        let mut send_rem = VecDeque::new();
+        for mut task in send_batch {
+            if task.as_mut().poll(&mut cx).is_pending() {
+                send_rem.push_back(task);
+            }
+        }
+        let send_more = FUZZ_SPAWNED_TASKS.with(|q| {
+            let mut newly = q.borrow_mut();
+            let more = !newly.is_empty();
+            send_rem.append(&mut *newly);
+            *newly = send_rem;
+            more
+        });
+
+        let local_batch = FUZZ_LOCAL_TASKS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        let mut local_rem = VecDeque::new();
+        for mut task in local_batch {
+            if task.as_mut().poll(&mut cx).is_pending() {
+                local_rem.push_back(task);
+            }
+        }
+        let local_more = FUZZ_LOCAL_TASKS.with(|q| {
+            let mut newly = q.borrow_mut();
+            let more = !newly.is_empty();
+            local_rem.append(&mut *newly);
+            *newly = local_rem;
+            more
+        });
+
+        let any_tasks = FUZZ_SPAWNED_TASKS.with(|q| !q.borrow().is_empty())
+            || FUZZ_LOCAL_TASKS.with(|q| !q.borrow().is_empty());
+        if main_out.is_some() && !any_tasks {
+            assert_eq!(
+                clock.active_timer_count(),
+                0,
+                "driver virtual clock leaked active timer(s)"
+            );
+            return main_out;
+        }
+        if !send_more && !local_more && !notify.take() {
+            let _ = clock.advance_to_next_timer();
+        }
+    }
+
+    main_out
+}
+
+/// Poll `fut` for at most `max_polls` rounds and drop it early if incomplete,
+/// then drain any remaining spawned tasks so `WorkerDropGuard` and leases clean up.
+fn poll_and_cancel_cooperative<F: Future>(fut: F, max_polls: usize) -> bool {
+    let clock = Arc::new(FuzzClock::new());
+    let prev_clock = FUZZ_CLOCK.with_borrow_mut(|slot| slot.replace(Arc::clone(&clock)));
+    let _reset = QueueResetGuard { prev_clock };
+    FUZZ_SPAWNED_TASKS.with(|q| q.borrow_mut().clear());
+    FUZZ_LOCAL_TASKS.with(|q| q.borrow_mut().clear());
+    let notify = Arc::new(NotifyFlag::default());
+    let waker = Waker::from(Arc::clone(&notify));
+    let mut cx = Context::from_waker(&waker);
+    let completed = {
+        let mut pinned = pin!(fut);
+        let mut done = false;
+        for _ in 0..max_polls {
+            if pinned.as_mut().poll(&mut cx).is_ready() {
+                done = true;
+                break;
+            }
+            let send_batch = FUZZ_SPAWNED_TASKS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+            let mut send_rem = VecDeque::new();
+            for mut task in send_batch {
+                if task.as_mut().poll(&mut cx).is_pending() {
+                    send_rem.push_back(task);
+                }
+            }
+            FUZZ_SPAWNED_TASKS.with(|q| {
+                let mut newly = q.borrow_mut();
+                send_rem.append(&mut *newly);
+                *newly = send_rem;
+            });
+            let local_batch = FUZZ_LOCAL_TASKS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+            let mut local_rem = VecDeque::new();
+            for mut task in local_batch {
+                if task.as_mut().poll(&mut cx).is_pending() {
+                    local_rem.push_back(task);
+                }
+            }
+            FUZZ_LOCAL_TASKS.with(|q| {
+                let mut newly = q.borrow_mut();
+                local_rem.append(&mut *newly);
+                *newly = local_rem;
+            });
+        }
+        done
+    };
+    // Drain any tasks that were still unwinding after `fut` dropped.
+    for _ in 0..64 {
+        let send_batch = FUZZ_SPAWNED_TASKS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        let local_batch = FUZZ_LOCAL_TASKS.with(|q| std::mem::take(&mut *q.borrow_mut()));
+        if send_batch.is_empty() && local_batch.is_empty() {
+            break;
+        }
+        let mut send_rem = VecDeque::new();
+        for mut task in send_batch {
+            if task.as_mut().poll(&mut cx).is_pending() {
+                send_rem.push_back(task);
+            }
+        }
+        FUZZ_SPAWNED_TASKS.with(|q| {
+            let mut newly = q.borrow_mut();
+            send_rem.append(&mut *newly);
+            *newly = send_rem;
+        });
+        let mut local_rem = VecDeque::new();
+        for mut task in local_batch {
+            if task.as_mut().poll(&mut cx).is_pending() {
+                local_rem.push_back(task);
+            }
+        }
+        FUZZ_LOCAL_TASKS.with(|q| {
+            let mut newly = q.borrow_mut();
+            local_rem.append(&mut *newly);
+            *newly = local_rem;
+        });
+        let _ = clock.advance_to_next_timer();
+    }
+    completed
 }
 
 // ── In-memory deterministic Body, Sleep, Sink, and DownloadTransport ─────────
@@ -1030,6 +1506,8 @@ pub fn check_planning_and_header_invariants(
     if !probe_enc.is_empty() && part_enc.is_empty() {
         assert!(inherit_res.is_ok());
         assert_eq!(agreed_inherit.as_deref(), Some(probe_enc.as_slice()));
+    } else if !probe_enc.is_empty() && probe_enc != part_enc {
+        assert!(inherit_res.is_err());
     }
     let mut agreed_explicit = (!probe_enc.is_empty()).then(|| probe_enc.clone());
     let explicit_res = reconcile_part_encodings(
@@ -1040,7 +1518,64 @@ pub fn check_planning_and_header_invariants(
     );
     if !probe_enc.is_empty() && part_enc.is_empty() {
         assert!(explicit_res.is_err());
+    } else if !probe_enc.is_empty() && probe_enc == part_enc {
+        assert!(explicit_res.is_ok());
     }
+    // Exercise agreed == None adoption path and subsequent mismatch detection.
+    let mut agreed_none = None;
+    assert!(
+        reconcile_part_encodings(
+            &mut agreed_none,
+            part_enc.clone(),
+            OmittedEncodingPolicy::RequireExplicit,
+            &uri,
+        )
+        .is_ok()
+    );
+    assert_eq!(agreed_none.as_deref(), Some(part_enc.as_slice()));
+    let mismatch_enc = if part_enc.is_empty() {
+        vec!["gzip".to_owned()]
+    } else {
+        vec!["x-mismatch".to_owned()]
+    };
+    assert!(
+        reconcile_part_encodings(
+            &mut agreed_none,
+            mismatch_enc,
+            OmittedEncodingPolicy::RequireExplicit,
+            &uri,
+        )
+        .is_err()
+    );
+
+    // 2i. DownloadConfig edge errors (Chunks(0), ChunkBytes(0), concurrency: Some(0), max_bytes: Some(0)).
+    for bad_cfg in [
+        DownloadConfig {
+            sizing: PartSizing::Chunks(0),
+            ..DownloadConfig::default()
+        },
+        DownloadConfig {
+            sizing: PartSizing::ChunkBytes(0),
+            ..DownloadConfig::default()
+        },
+        DownloadConfig {
+            concurrency: Some(0),
+            ..DownloadConfig::default()
+        },
+    ] {
+        assert!(matches!(
+            bad_cfg.validate(),
+            Err(AioductError::ZeroLimit { .. })
+        ));
+    }
+    let zero_max = DownloadConfig {
+        probe: Probe::Get,
+        sizing: PartSizing::ChunkBytes(16),
+        max_bytes: Some(0),
+        ..DownloadConfig::default()
+    };
+    assert!(zero_max.validate().is_ok());
+    assert_eq!(zero_max.probe_get_end(), 0);
 }
 
 // ── 3. Structured end-to-end download oracle across all 5 engine entry points ─
@@ -1632,32 +2167,66 @@ pub fn run_oracle_download_scenario(scenario: FuzzOracleScenario) {
         }
     }
 
-    // 6. Mid-flight cancellation rollback check on run_download_into (OutputGuard)
+    // 6. RetryBudget exhaustion & refund-on-cancel exercise on transient failure mode.
+    if matches!(
+        scenario.server_mode,
+        FuzzOracleServerMode::TransientRetryThenSucceed { .. }
+    ) && scenario.max_retries > 0
+    {
+        let tight_cfg = DownloadConfig {
+            retry: Some(RetryConfig {
+                max_retries: scenario.max_retries.min(3),
+                initial_backoff: Duration::from_millis(5),
+                max_backoff: Duration::from_millis(10),
+                backoff_multiplier: 1.0,
+                retry_on_status: true,
+                budget: Some(RetryBudget::new(1, 0)),
+                classifier: None,
+            }),
+            ..config.clone()
+        };
+        let mut tight_scenario = scenario.clone();
+        tight_scenario.yield_pending_once = true;
+        let t_budget = OracleTransport::new(tight_scenario.clone());
+        let mut budget_out = CALLER_PREFIX.to_vec();
+        let budget_res = block_on_cooperative(run_download_into(
+            &t_budget,
+            PRIMARY_URL,
+            &tight_cfg,
+            &mut budget_out,
+        ));
+        assert!(budget_res.is_some());
+        if let Some(Err(_)) = budget_res {
+            assert_eq!(budget_out.as_slice(), CALLER_PREFIX);
+        }
+        t_budget.check_all_recorded();
+
+        // Cancel during backoff sleep so `BodyRetryReservation::drop` refunds the budget token.
+        let t_refund = OracleTransport::new(tight_scenario);
+        let mut refund_out = CALLER_PREFIX.to_vec();
+        let completed = poll_and_cancel_cooperative(
+            run_download_into(&t_refund, PRIMARY_URL, &tight_cfg, &mut refund_out),
+            2,
+        );
+        if !completed {
+            assert_eq!(refund_out.as_slice(), CALLER_PREFIX);
+        }
+        t_refund.check_all_recorded();
+    }
+
+    // 7. Mid-flight cancellation rollback check across engine.rs and parallel.rs
     if scenario.cancel_after_polls > 0 && !scenario.payload.is_empty() {
         let mut cancel_scenario = scenario;
         cancel_scenario.yield_pending_once = true;
         cancel_scenario.frame_split = cancel_scenario.frame_split.max(2);
-        let t_cancel = OracleTransport::new(cancel_scenario);
+        let max_polls = cancel_scenario_polls(config.effective_concurrency());
+
+        let t_cancel = OracleTransport::new(cancel_scenario.clone());
         let mut cancel_out = CALLER_PREFIX.to_vec();
-        let completed = {
-            let mut fut = pin!(run_download_into(
-                &t_cancel,
-                PRIMARY_URL,
-                &config,
-                &mut cancel_out
-            ));
-            let waker = Waker::noop();
-            let mut cx = Context::from_waker(waker);
-            let mut done = false;
-            for _ in 0..cancel_scenario_polls(config.effective_concurrency()) {
-                if fut.as_mut().poll(&mut cx).is_ready() {
-                    done = true;
-                    break;
-                }
-            }
-            done
-            // `fut` drops here; if not completed, OutputGuard must truncate `cancel_out`.
-        };
+        let completed = poll_and_cancel_cooperative(
+            run_download_into(&t_cancel, PRIMARY_URL, &config, &mut cancel_out),
+            max_polls,
+        );
         if !completed {
             assert_eq!(
                 cancel_out.as_slice(),
@@ -1666,6 +2235,64 @@ pub fn run_oracle_download_scenario(scenario: FuzzOracleScenario) {
             );
         }
         t_cancel.check_all_recorded();
+
+        let t_cancel_cl = OracleTransport::new(cancel_scenario.clone());
+        let _ = poll_and_cancel_cooperative(
+            run_download_chunks_local(&t_cancel_cl, PRIMARY_URL, &config),
+            max_polls,
+        );
+        t_cancel_cl.check_all_recorded();
+
+        let t_cancel_sl = OracleTransport::new(cancel_scenario.clone());
+        let sink_cl = FuzzInMemorySink::new(false, None);
+        let _ = poll_and_cancel_cooperative(
+            run_download_to_sink_local(&t_cancel_sl, PRIMARY_URL, &config, sink_cl),
+            max_polls,
+        );
+        t_cancel_sl.check_all_recorded();
+
+        let t_cancel_cs = Arc::new(OracleTransport::new(cancel_scenario.clone()));
+        let _ = poll_and_cancel_cooperative(
+            run_download_chunks_send::<FuzzSendRuntime, _>(
+                Arc::clone(&t_cancel_cs),
+                PRIMARY_URL.to_owned(),
+                config.clone(),
+            ),
+            max_polls,
+        );
+        t_cancel_cs.check_all_recorded();
+
+        let t_cancel_ss = Arc::new(OracleTransport::new(cancel_scenario.clone()));
+        let sink_ss = FuzzInMemorySink::new(false, None);
+        let _ = poll_and_cancel_cooperative(
+            run_download_to_sink_send::<FuzzSendRuntime, _, _>(
+                Arc::clone(&t_cancel_ss),
+                PRIMARY_URL.to_owned(),
+                config.clone(),
+                sink_ss,
+            ),
+            max_polls,
+        );
+        t_cancel_ss.check_all_recorded();
+
+        // Exercise unpolled dropped worker task path (`WorkerDropGuard` -> `WorkerExit::Aborted`).
+        if config.effective_concurrency() >= 2
+            && cancel_scenario.server_validator == FuzzServerValidator::StrongEtag
+            && cancel_scenario.probe == FuzzProbe::Head
+            && matches!(
+                cancel_scenario.server_mode,
+                FuzzOracleServerMode::CleanRanged
+            )
+        {
+            let t_drop = Arc::new(OracleTransport::new(cancel_scenario));
+            let res_drop = block_on_cooperative(run_download_chunks_send::<DropSpawnRuntime, _>(
+                Arc::clone(&t_drop),
+                PRIMARY_URL.to_owned(),
+                config,
+            ));
+            assert!(matches!(res_drop, Some(Err(_))));
+            t_drop.check_all_recorded();
+        }
     }
 }
 
@@ -1970,7 +2597,7 @@ pub fn run_adversarial_download_scenario(scenario: FuzzAdversarialScenario) {
     let r5 = block_on_cooperative(run_download_to_sink_send::<FuzzSendRuntime, _, _>(
         Arc::clone(&t5),
         PRIMARY_URL.to_owned(),
-        config,
+        config.clone(),
         sink5,
     ));
     assert!(r5.is_some());
@@ -1988,6 +2615,966 @@ pub fn run_adversarial_download_scenario(scenario: FuzzAdversarialScenario) {
         }
         if let Ok(written) = res {
             assert!(scenario.max_bytes.is_none_or(|l| written <= l));
+        }
+    }
+
+    // 6. Exercise mid-flight cancellation on SendMode parallel workers under adversarial scripts.
+    if config.effective_concurrency() >= 2 && config.validate().is_ok() {
+        let t_cancel = Arc::new(ScriptedTransport::new(t5.head.clone(), t5.gets.clone()));
+        let _ = poll_and_cancel_cooperative(
+            run_download_chunks_send::<FuzzSendRuntime, _>(
+                Arc::clone(&t_cancel),
+                PRIMARY_URL.to_owned(),
+                config,
+            ),
+            2,
+        );
+        t_cancel.check_invariants(policy, false);
+    }
+}
+
+// ── 5. Driver end-to-end fuzzing (chunk_download/driver.rs) ──────────────────
+
+const DRIVER_URL: &str = "http://chunk-fuzz.test/object.bin";
+const DRIVER_INVALID_URL: &str = "://invalid url";
+
+struct FuzzTcpTransport<S> {
+    stream: S,
+    _disposal: FuzzSyncDisposal,
+}
+
+struct FuzzSyncDisposal(Option<TransportLifetime>);
+
+impl Drop for FuzzSyncDisposal {
+    fn drop(&mut self) {
+        if !std::thread::panicking()
+            && let Some(lifetime) = self.0.take()
+        {
+            lifetime.finish(Ok(()));
+        }
+    }
+}
+
+impl<S> FuzzTcpTransport<S> {
+    fn connected(result: io::Result<S>, lifetime: TransportLifetime) -> io::Result<Self> {
+        match result {
+            Ok(stream) => Ok(Self {
+                stream,
+                _disposal: FuzzSyncDisposal(Some(lifetime)),
+            }),
+            Err(err) => {
+                lifetime.finish(Ok(()));
+                Err(err)
+            }
+        }
+    }
+}
+
+impl<S: Read + Unpin> Read for FuzzTcpTransport<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl<S: Write + Unpin> Write for FuzzTcpTransport<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+}
+
+impl<S: SocketConfig> SocketConfig for FuzzTcpTransport<S> {
+    fn set_keepalive(
+        &self,
+        time: Duration,
+        interval: Option<Duration>,
+        retries: Option<u32>,
+    ) -> io::Result<()> {
+        self.stream.set_keepalive(time, interval, retries)
+    }
+}
+
+struct DriverServerState {
+    scenario: FuzzDriverScenario,
+    get_count: usize,
+    failed_once: bool,
+    recorded: Vec<RecordedReq>,
+}
+
+impl DriverServerState {
+    fn validator_header_lines(&self, is_206_part: bool) -> String {
+        match self.scenario.server_validator {
+            FuzzServerValidator::StrongEtag => format!("ETag: {STRONG_ETAG_V1}\r\n"),
+            FuzzServerValidator::StrongLastModified => {
+                if is_206_part {
+                    String::new()
+                } else {
+                    format!("Last-Modified: {STRONG_LM_DATE}\r\nDate: {STRONG_DATE_HEADER}\r\n")
+                }
+            }
+            FuzzServerValidator::WeakEtag => "ETag: W/\"weak-v1\"\r\n".to_owned(),
+            FuzzServerValidator::Absent => String::new(),
+        }
+    }
+
+    fn build_http1_response(&mut self, request_bytes: &[u8]) -> Vec<u8> {
+        let req = String::from_utf8_lossy(request_bytes);
+        let first_line = req.lines().next().unwrap_or("");
+        let header_value = |target: &str| {
+            req.lines().skip(1).find_map(|line| {
+                let (name, val) = line.split_once(':')?;
+                name.eq_ignore_ascii_case(target).then(|| val.trim())
+            })
+        };
+
+        if first_line.starts_with("HEAD ") {
+            let range = header_value("range");
+            let if_range = header_value("if-range");
+            let rec = RecordedReq {
+                method: "HEAD",
+                range: range.map(str::to_owned),
+                if_range: if_range.map(str::to_owned),
+                no_decompression: header_value("accept-encoding").is_none(),
+            };
+            verify_request_invariants(&rec);
+            self.recorded.push(rec);
+
+            let accept_ranges = match self.scenario.server_mode {
+                FuzzDriverServerMode::FallbackNoRanges => "none",
+                _ => "bytes",
+            };
+            let mut out = format!(
+                "HTTP/1.1 200 OK\r\nAccept-Ranges: {accept_ranges}\r\nContent-Length: {}\r\n",
+                self.scenario.payload.len()
+            );
+            out.push_str(&self.validator_header_lines(false));
+            out.push_str("Connection: close\r\n\r\n");
+            return out.into_bytes();
+        }
+
+        let range = header_value("range").map(str::to_owned);
+        let if_range = header_value("if-range").map(str::to_owned);
+        let no_decompression = header_value("accept-encoding").is_none();
+        let rec = RecordedReq {
+            method: "GET",
+            range: range.clone(),
+            if_range: if_range.clone(),
+            no_decompression,
+        };
+        verify_request_invariants(&rec);
+        let idx = self.get_count;
+        self.get_count += 1;
+        self.recorded.push(rec);
+
+        if idx >= MAX_FUZZ_REQUESTS {
+            return b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        }
+
+        let payload = &self.scenario.payload;
+        let replacement = &self.scenario.replacement_payload;
+
+        let Some(ref raw_range) = range else {
+            let mut out = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(payload);
+            return out;
+        };
+
+        if matches!(
+            self.scenario.server_mode,
+            FuzzDriverServerMode::ProbeGet416Empty
+        ) && idx == 0
+        {
+            return b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        }
+
+        if let FuzzDriverServerMode::FullReplacement {
+            trigger_get_idx,
+            status_203,
+        } = self.scenario.server_mode
+            && idx == trigger_get_idx
+        {
+            let status_line = if status_203 {
+                "203 Non-Authoritative Information"
+            } else {
+                "200 OK"
+            };
+            let mut out = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Length: {}\r\nETag: \"fuzz-v2\"\r\nConnection: close\r\n\r\n",
+                replacement.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(replacement);
+            return out;
+        }
+
+        if payload.is_empty() {
+            return b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        }
+
+        let Some((start, req_end)) = parse_range_header(raw_range) else {
+            return b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_vec();
+        };
+        let mut end = req_end.min(payload.len() - 1);
+        if let FuzzDriverServerMode::PrefixSubrange { max_part_len } = self.scenario.server_mode {
+            let cap = (max_part_len.max(1) as usize).saturating_sub(1);
+            end = end.min(start.saturating_add(cap));
+        }
+        let slice = &payload[start..=end];
+
+        let validator_lines = if matches!(
+            self.scenario.server_mode,
+            FuzzDriverServerMode::ValidatorMismatchOnPart { trigger_get_idx } if idx == trigger_get_idx
+        ) {
+            "ETag: \"changed-v9\"\r\n".to_owned()
+        } else {
+            let is_probe_get_first = self.scenario.probe == FuzzProbe::Get && idx == 0;
+            self.validator_header_lines(!is_probe_get_first)
+        };
+
+        let header = format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\n{validator_lines}Connection: close\r\n\r\n",
+            payload.len(),
+            slice.len()
+        );
+        let mut out = header.into_bytes();
+
+        if matches!(
+            self.scenario.server_mode,
+            FuzzDriverServerMode::TransientTruncatedBody { fail_get_idx } if idx == fail_get_idx
+        ) && !self.failed_once
+        {
+            self.failed_once = true;
+            // Truncate body so HTTP/1.1 reports IncompleteMessage, triggering retry.
+            out.extend_from_slice(&slice[..slice.len() / 2]);
+            return out;
+        }
+        out.extend_from_slice(slice);
+        out
+    }
+}
+
+struct FuzzRangeStubStream {
+    server: Arc<Mutex<DriverServerState>>,
+    req_buf: Vec<u8>,
+    resp_buf: Vec<u8>,
+    resp_offset: usize,
+    read_chunk_cap: usize,
+    yield_pending_left: u8,
+    read_waker: Option<Waker>,
+}
+
+impl FuzzRangeStubStream {
+    fn new(server: Arc<Mutex<DriverServerState>>, read_chunk_cap: usize, yield_once: bool) -> Self {
+        Self {
+            server,
+            req_buf: Vec::new(),
+            resp_buf: Vec::new(),
+            resp_offset: 0,
+            read_chunk_cap: read_chunk_cap.max(1),
+            yield_pending_left: u8::from(yield_once),
+            read_waker: None,
+        }
+    }
+}
+
+impl Read for FuzzRangeStubStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.resp_buf.is_empty() {
+            self.read_waker = Some(cx.waker().clone());
+            return Poll::Pending;
+        }
+        if self.yield_pending_left > 0 {
+            self.yield_pending_left -= 1;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let remaining = &self.resp_buf[self.resp_offset..];
+        let n = remaining
+            .len()
+            .min(buf.remaining())
+            .min(self.read_chunk_cap);
+        buf.put_slice(&remaining[..n]);
+        self.resp_offset += n;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Write for FuzzRangeStubStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.req_buf.extend_from_slice(buf);
+        if self.resp_buf.is_empty() && self.req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let resp = self
+                .server
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .build_http1_response(&self.req_buf);
+            self.resp_buf = resp;
+            if let Some(waker) = self.read_waker.take() {
+                waker.wake();
+            }
+        }
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl SocketConfig for FuzzRangeStubStream {
+    fn set_keepalive(
+        &self,
+        _time: Duration,
+        _interval: Option<Duration>,
+        _retries: Option<u32>,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct SendRangeStubConnector {
+    server: Arc<Mutex<DriverServerState>>,
+    read_chunk_cap: usize,
+    yield_once: bool,
+}
+
+impl ConnectorSend for SendRangeStubConnector {
+    type Stream = FuzzTcpTransport<FuzzRangeStubStream>;
+
+    async fn connect(
+        &self,
+        _addr: SocketAddr,
+        lifetime: TransportLifetime,
+    ) -> io::Result<Self::Stream> {
+        FuzzTcpTransport::connected(
+            Ok(FuzzRangeStubStream::new(
+                Arc::clone(&self.server),
+                self.read_chunk_cap,
+                self.yield_once,
+            )),
+            lifetime,
+        )
+    }
+}
+
+#[derive(Clone)]
+struct LocalRangeStubConnector {
+    server: Arc<Mutex<DriverServerState>>,
+    read_chunk_cap: usize,
+    yield_once: bool,
+    _not_send: Rc<()>,
+}
+
+impl ConnectorLocal for LocalRangeStubConnector {
+    type Stream = FuzzTcpTransport<FuzzRangeStubStream>;
+
+    async fn connect(
+        &self,
+        _addr: SocketAddr,
+        lifetime: TransportLifetime,
+    ) -> io::Result<Self::Stream> {
+        FuzzTcpTransport::connected(
+            Ok(FuzzRangeStubStream::new(
+                Arc::clone(&self.server),
+                self.read_chunk_cap,
+                self.yield_once,
+            )),
+            lifetime,
+        )
+    }
+}
+
+struct SendLease {
+    engine: HttpEngine<FuzzSendRuntime, SendRangeStubConnector, NoopObserver, SendMode>,
+    active: Arc<AtomicUsize>,
+}
+
+impl Deref for SendLease {
+    type Target = HttpEngine<FuzzSendRuntime, SendRangeStubConnector, NoopObserver, SendMode>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.engine
+    }
+}
+
+impl Drop for SendLease {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct SendCountingProvider {
+    engine: HttpEngine<FuzzSendRuntime, SendRangeStubConnector, NoopObserver, SendMode>,
+    active: Arc<AtomicUsize>,
+    fail_checkout: bool,
+}
+
+impl ChunkEngineProvider<FuzzSendRuntime, SendRangeStubConnector, NoopObserver, SendMode>
+    for SendCountingProvider
+{
+    type Lease = SendLease;
+
+    fn checkout(&self) -> Result<Self::Lease, AioductError> {
+        if self.fail_checkout {
+            return Err(AioductError::Unsupported("send checkout failed".into()));
+        }
+        self.active.fetch_add(1, Ordering::AcqRel);
+        Ok(SendLease {
+            engine: self.engine.clone(),
+            active: Arc::clone(&self.active),
+        })
+    }
+}
+
+struct LocalLease {
+    engine: HttpEngine<FuzzLocalRuntime, LocalRangeStubConnector, NoopObserver, LocalMode>,
+    active: Rc<Cell<usize>>,
+}
+
+impl Deref for LocalLease {
+    type Target = HttpEngine<FuzzLocalRuntime, LocalRangeStubConnector, NoopObserver, LocalMode>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.engine
+    }
+}
+
+impl Drop for LocalLease {
+    fn drop(&mut self) {
+        self.active.set(self.active.get().saturating_sub(1));
+    }
+}
+
+struct LocalCountingProvider {
+    engine: HttpEngine<FuzzLocalRuntime, LocalRangeStubConnector, NoopObserver, LocalMode>,
+    active: Rc<Cell<usize>>,
+    fail_checkout: bool,
+}
+
+impl ChunkEngineProvider<FuzzLocalRuntime, LocalRangeStubConnector, NoopObserver, LocalMode>
+    for LocalCountingProvider
+{
+    type Lease = LocalLease;
+
+    fn checkout(&self) -> Result<Self::Lease, AioductError> {
+        if self.fail_checkout {
+            return Err(AioductError::Unsupported("local checkout failed".into()));
+        }
+        self.active.set(self.active.get() + 1);
+        Ok(LocalLease {
+            engine: self.engine.clone(),
+            active: Rc::clone(&self.active),
+        })
+    }
+}
+
+struct LocalDriverSink(Rc<RefCell<Vec<u8>>>);
+
+impl ChunkSink for LocalDriverSink {
+    fn prepare(&self, total_size: Option<u64>) -> Result<(), AioductError> {
+        let mut buf = self.0.borrow_mut();
+        buf.clear();
+        if let Some(sz) = total_size
+            && sz <= MAX_FUZZ_SINK_BYTES
+        {
+            buf.resize(sz as usize, 0);
+        }
+        Ok(())
+    }
+
+    fn write_at(&self, offset: u64, data: Bytes) -> Result<(), AioductError> {
+        let mut buf = self.0.borrow_mut();
+        let end = offset.checked_add(data.len() as u64).ok_or_else(|| {
+            AioductError::ChunkDownload(ChunkDownloadError::Sink("offset overflow".into()))
+        })?;
+        if end > MAX_FUZZ_SINK_BYTES {
+            return Err(AioductError::ChunkDownload(ChunkDownloadError::Sink(
+                "sink cap".into(),
+            )));
+        }
+        if buf.len() < end as usize {
+            buf.resize(end as usize, 0);
+        }
+        buf[offset as usize..end as usize].copy_from_slice(&data);
+        Ok(())
+    }
+}
+
+struct SimpleLeaseGuard(Arc<AtomicUsize>);
+
+impl Drop for SimpleLeaseGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn verify_leased_body_lifecycle() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+
+    // 1. Full drain releases lease on EOF.
+    active.fetch_add(1, Ordering::AcqRel);
+    let mut full = LeasedBody::new(
+        FuzzBody::from_slice(b"abcdef", 2, false),
+        SimpleLeaseGuard(Arc::clone(&active)),
+    );
+    assert!(!full.is_end_stream());
+    let _hint: SizeHint = full.size_hint();
+    assert_eq!(active.load(Ordering::Acquire), 1);
+    while let Poll::Ready(Some(Ok(_))) = Pin::new(&mut full).poll_frame(&mut cx) {}
+    assert_eq!(active.load(Ordering::Acquire), 0);
+
+    // 2. Mid-body error releases lease immediately.
+    active.fetch_add(1, Ordering::AcqRel);
+    let mut err_body = LeasedBody::new(
+        FuzzBody::from_frames(
+            vec![Bytes::from_static(b"hi")],
+            FuzzBodyFault::FatalOther,
+            false,
+        ),
+        SimpleLeaseGuard(Arc::clone(&active)),
+    );
+    assert!(matches!(
+        Pin::new(&mut err_body).poll_frame(&mut cx),
+        Poll::Ready(Some(Ok(_)))
+    ));
+    assert_eq!(active.load(Ordering::Acquire), 1);
+    assert!(matches!(
+        Pin::new(&mut err_body).poll_frame(&mut cx),
+        Poll::Ready(Some(Err(_)))
+    ));
+    assert_eq!(active.load(Ordering::Acquire), 0);
+
+    // 3. Early drop releases lease immediately.
+    active.fetch_add(1, Ordering::AcqRel);
+    let early = LeasedBody::new(
+        FuzzBody::from_slice(b"never-drained", 1, false),
+        SimpleLeaseGuard(Arc::clone(&active)),
+    );
+    assert_eq!(active.load(Ordering::Acquire), 1);
+    drop(early);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+}
+
+fn configure_chunk_download<R, C, O, M, P>(
+    mut dl: ChunkDownload<R, C, O, M, P>,
+    scenario: &FuzzDriverScenario,
+) -> ChunkDownload<R, C, O, M, P>
+where
+    M: crate::mode::ExecutionMode,
+{
+    dl = dl
+        .probe(scenario.probe.into())
+        .if_range(scenario.validator_policy.into());
+    dl = match scenario.sizing {
+        FuzzPartSizing::Chunks(n) => dl.chunks(n.clamp(1, 6)),
+        FuzzPartSizing::ChunkBytes(sz) => dl.chunk_bytes(sz.clamp(1, 128)),
+    };
+    if let Some(c) = scenario.concurrency {
+        dl = dl.concurrency(c.clamp(1, 4));
+    }
+    if let Some(limit) = scenario.max_bytes {
+        dl = dl.max_bytes(limit);
+    }
+    if scenario.max_retries > 0 {
+        dl = dl.retry(
+            RetryConfig::default()
+                .max_retries(scenario.max_retries.min(2))
+                .initial_backoff(Duration::from_millis(1))
+                .max_backoff(Duration::from_millis(2)),
+        );
+    }
+    if scenario.no_decompression {
+        dl = dl.no_decompression();
+    }
+    dl
+}
+
+fn verify_driver_result_bytes(scenario: &FuzzDriverScenario, actual: &[u8]) {
+    let valid = actual == scenario.payload.as_slice()
+        || (matches!(
+            scenario.server_mode,
+            FuzzDriverServerMode::FullReplacement { .. }
+        ) && actual == scenario.replacement_payload.as_slice())
+        || (matches!(scenario.server_mode, FuzzDriverServerMode::ProbeGet416Empty)
+            && actual.is_empty());
+    assert!(
+        valid,
+        "driver download returned unexpected bytes (len={})",
+        actual.len()
+    );
+}
+
+fn verify_driver_mode<R, C, M, P>(
+    scenario: &FuzzDriverScenario,
+    server: &Arc<Mutex<DriverServerState>>,
+    engine: &HttpEngine<R, C, NoopObserver, M>,
+    make_provider: impl Fn(bool) -> P,
+    active_leases: impl Fn() -> usize,
+    make_sink: impl Fn() -> (FuzzInMemorySink, Arc<Mutex<InMemorySinkState>>),
+    expected_retry: Option<u32>,
+) where
+    R: RuntimeCompletion,
+    C: Clone + 'static,
+    M: ChunkDriverMode<R, C, NoopObserver, P>
+        + ChunkDriverMode<R, C, NoopObserver, HttpEngine<R, C, NoopObserver, M>>
+        + ChunkDownloadMode<R, C, NoopObserver, P>
+        + ChunkDownloadMode<R, C, NoopObserver, HttpEngine<R, C, NoopObserver, M>>
+        + ChunkParallelMode<R, C, NoopObserver, P>
+        + ChunkParallelMode<R, C, NoopObserver, HttpEngine<R, C, NoopObserver, M>>
+        + ChunkSinkMode<R, C, FuzzInMemorySink, NoopObserver, P>
+        + ChunkSinkMode<R, C, FuzzInMemorySink, NoopObserver, HttpEngine<R, C, NoopObserver, M>>,
+    P: ChunkEngineProvider<R, C, NoopObserver, M>,
+    P::Lease: 'static,
+{
+    let entry = scenario.entry_mask % 4;
+    let run_cancel = scenario.cancel_after_polls > 0 && !scenario.payload.is_empty();
+
+    // Direct PolicyCache / EngineTransport checks (before & after checkout, sleep, wall_now).
+    let transport = EngineTransport::new(make_provider(false));
+    assert!(transport.default_retry().is_none());
+    let _ = transport.accept_encoding();
+    assert_eq!(transport.wall_now(), FUZZ_WALL_TIME);
+    if let Ok(lease) = transport.checkout() {
+        assert_eq!(
+            transport.default_retry().map(|r| r.max_retries),
+            expected_retry
+        );
+        if scenario.engine_no_decompression {
+            assert!(transport.accept_encoding().is_empty());
+        }
+        drop(lease);
+    }
+    assert_eq!(active_leases(), 0);
+    let _ = block_on_driver_cooperative(transport.sleep(Duration::from_millis(2)));
+
+    // Checkout-failure path on both HEAD and GET probes.
+    if scenario.fail_checkout {
+        let err = block_on_driver_cooperative(
+            configure_chunk_download(
+                ChunkDownload::from_provider(make_provider(true), DRIVER_URL),
+                scenario,
+            )
+            .download(),
+        );
+        assert!(matches!(err, Some(Err(_))));
+        assert_eq!(active_leases(), 0);
+        return;
+    }
+
+    // Invalid URL rejection path (exercises build_head_request / build_get_request Err branch).
+    if scenario.entry_mask & 0x10 != 0 {
+        let bad = block_on_driver_cooperative(
+            configure_chunk_download(
+                ChunkDownload::from_provider(make_provider(false), DRIVER_INVALID_URL),
+                scenario,
+            )
+            .download(),
+        );
+        assert!(matches!(bad, Some(Err(_))));
+        assert_eq!(active_leases(), 0);
+    }
+
+    if run_cancel {
+        let max_polls = scenario.cancel_after_polls.clamp(1, 3);
+        let mut out = CALLER_PREFIX.to_vec();
+        let completed = if scenario.use_custom_provider {
+            poll_and_cancel_cooperative(
+                configure_chunk_download(
+                    ChunkDownload::from_provider(make_provider(false), DRIVER_URL),
+                    scenario,
+                )
+                .download_into(&mut out),
+                max_polls,
+            )
+        } else {
+            poll_and_cancel_cooperative(
+                configure_chunk_download(engine.chunk_download(DRIVER_URL), scenario)
+                    .download_into(&mut out),
+                max_polls,
+            )
+        };
+        if !completed {
+            assert_eq!(out.as_slice(), CALLER_PREFIX);
+        }
+        assert_eq!(active_leases(), 0);
+        return;
+    }
+
+    match entry {
+        0 => {
+            let res = if scenario.use_custom_provider {
+                block_on_driver_cooperative(
+                    configure_chunk_download(
+                        ChunkDownload::from_provider(make_provider(false), DRIVER_URL),
+                        scenario,
+                    )
+                    .download(),
+                )
+            } else {
+                block_on_driver_cooperative(
+                    configure_chunk_download(engine.chunk_download(DRIVER_URL), scenario)
+                        .download(),
+                )
+            };
+            assert_eq!(active_leases(), 0);
+            if let Some(Ok(dl_res)) = res {
+                assert_eq!(dl_res.total_size, dl_res.data.len() as u64);
+                assert!(scenario.max_bytes.is_none_or(|l| dl_res.total_size <= l));
+                verify_driver_result_bytes(scenario, &dl_res.data);
+            }
+        }
+        1 => {
+            let mut out = CALLER_PREFIX.to_vec();
+            let res = if scenario.use_custom_provider {
+                block_on_driver_cooperative(
+                    configure_chunk_download(
+                        ChunkDownload::from_provider(make_provider(false), DRIVER_URL),
+                        scenario,
+                    )
+                    .download_into(&mut out),
+                )
+            } else {
+                block_on_driver_cooperative(
+                    configure_chunk_download(engine.chunk_download(DRIVER_URL), scenario)
+                        .download_into(&mut out),
+                )
+            };
+            assert_eq!(active_leases(), 0);
+            match res {
+                Some(Ok(written)) => {
+                    assert_eq!(&out[..CALLER_PREFIX.len()], CALLER_PREFIX);
+                    let appended = &out[CALLER_PREFIX.len()..];
+                    assert_eq!(written, appended.len() as u64);
+                    assert!(scenario.max_bytes.is_none_or(|l| written <= l));
+                    verify_driver_result_bytes(scenario, appended);
+                }
+                Some(Err(_)) => {
+                    assert_eq!(out.as_slice(), CALLER_PREFIX);
+                }
+                None => {}
+            }
+        }
+        2 => {
+            let res = if scenario.use_custom_provider {
+                block_on_driver_cooperative(
+                    configure_chunk_download(
+                        ChunkDownload::from_provider(make_provider(false), DRIVER_URL),
+                        scenario,
+                    )
+                    .download_chunks(),
+                )
+            } else {
+                block_on_driver_cooperative(
+                    configure_chunk_download(engine.chunk_download(DRIVER_URL), scenario)
+                        .download_chunks(),
+                )
+            };
+            assert_eq!(active_leases(), 0);
+            if let Some(Ok(chunks_res)) = res {
+                let flat = verify_chunks_contiguous(&chunks_res);
+                assert!(
+                    scenario
+                        .max_bytes
+                        .is_none_or(|l| chunks_res.total_size <= l)
+                );
+                verify_driver_result_bytes(scenario, &flat);
+            }
+        }
+        _ => {
+            let (sink, sink_state) = make_sink();
+            let res = if scenario.use_custom_provider {
+                block_on_driver_cooperative(
+                    configure_chunk_download(
+                        ChunkDownload::from_provider(make_provider(false), DRIVER_URL),
+                        scenario,
+                    )
+                    .download_to_sink(sink),
+                )
+            } else {
+                block_on_driver_cooperative(
+                    configure_chunk_download(engine.chunk_download(DRIVER_URL), scenario)
+                        .download_to_sink(sink),
+                )
+            };
+            assert_eq!(active_leases(), 0);
+            if let Some(Ok(written)) = res {
+                assert!(scenario.max_bytes.is_none_or(|l| written <= l));
+                let buf = sink_state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .buf
+                    .clone();
+                assert_eq!(buf.len() as u64, written);
+                verify_driver_result_bytes(scenario, &buf);
+            }
+        }
+    }
+
+    let guard = server.lock().unwrap_or_else(|e| e.into_inner());
+    for req in &guard.recorded {
+        verify_request_invariants(req);
+    }
+}
+
+pub fn run_driver_download_scenario(mode: FuzzDriverMode, scenario: FuzzDriverScenario) {
+    verify_leased_body_lifecycle();
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77)), 80);
+    let server = Arc::new(Mutex::new(DriverServerState {
+        scenario: scenario.clone(),
+        get_count: 0,
+        failed_once: false,
+        recorded: Vec::new(),
+    }));
+    let expected_retry = scenario.use_default_engine_retry.then_some(1);
+
+    let make_sink = || {
+        let sink = FuzzInMemorySink::new(false, None);
+        let state = Arc::clone(&sink.state);
+        (sink, state)
+    };
+
+    match mode {
+        FuzzDriverMode::Send => {
+            let connector = SendRangeStubConnector {
+                server: Arc::clone(&server),
+                read_chunk_cap: scenario.read_chunk_cap.clamp(1, 64),
+                yield_once: scenario.yield_pending_once,
+            };
+            let mut builder = HttpEngineBuilder::<
+                FuzzSendRuntime,
+                SendRangeStubConnector,
+                NoopObserver,
+                SendMode,
+            >::new(connector)
+            .resolve("chunk-fuzz.test", addr)
+            .tcp_keepalive(Duration::from_secs(30));
+            if scenario.engine_no_decompression {
+                builder = builder.no_decompression();
+            }
+            if scenario.use_default_engine_retry {
+                builder = builder.retry(
+                    RetryConfig::default()
+                        .max_retries(1)
+                        .initial_backoff(Duration::from_millis(1))
+                        .max_backoff(Duration::from_millis(2)),
+                );
+            }
+            let Ok(engine) = builder.build() else {
+                return;
+            };
+            let active = Arc::new(AtomicUsize::new(0));
+            verify_driver_mode(
+                &scenario,
+                &server,
+                &engine,
+                |fail_checkout| SendCountingProvider {
+                    engine: engine.clone(),
+                    active: Arc::clone(&active),
+                    fail_checkout,
+                },
+                || active.load(Ordering::Acquire),
+                make_sink,
+                expected_retry,
+            );
+            assert_eq!(active.load(Ordering::Acquire), 0);
+        }
+        FuzzDriverMode::Local => {
+            let connector = LocalRangeStubConnector {
+                server: Arc::clone(&server),
+                read_chunk_cap: scenario.read_chunk_cap.clamp(1, 64),
+                yield_once: scenario.yield_pending_once,
+                _not_send: Rc::new(()),
+            };
+            let mut builder = HttpEngineBuilder::<
+                FuzzLocalRuntime,
+                LocalRangeStubConnector,
+                NoopObserver,
+                LocalMode,
+            >::new(connector)
+            .resolve("chunk-fuzz.test", addr)
+            .tcp_keepalive(Duration::from_secs(30));
+            if scenario.engine_no_decompression {
+                builder = builder.no_decompression();
+            }
+            if scenario.use_default_engine_retry {
+                builder = builder.retry(
+                    RetryConfig::default()
+                        .max_retries(1)
+                        .initial_backoff(Duration::from_millis(1))
+                        .max_backoff(Duration::from_millis(2)),
+                );
+            }
+            let Ok(engine) = builder.build() else {
+                return;
+            };
+            let active = Rc::new(Cell::new(0usize));
+            verify_driver_mode(
+                &scenario,
+                &server,
+                &engine,
+                |fail_checkout| LocalCountingProvider {
+                    engine: engine.clone(),
+                    active: Rc::clone(&active),
+                    fail_checkout,
+                },
+                || active.get(),
+                make_sink,
+                expected_retry,
+            );
+            assert_eq!(active.get(), 0);
+
+            // Also verify LocalDriverSink is usable without Send/Sync.
+            let local_sink = LocalDriverSink(Rc::new(RefCell::new(Vec::new())));
+            assert!(local_sink.prepare(Some(0)).is_ok());
+            assert!(local_sink.write_at(0, Bytes::from_static(b"ok")).is_ok());
         }
     }
 }

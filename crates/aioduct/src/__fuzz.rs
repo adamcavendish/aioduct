@@ -40,10 +40,12 @@ pub mod cache_policy {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod chunk_download {
     pub use crate::chunk_download::fuzz_harness::{
-        FuzzAdversarialScenario, FuzzBodyFault, FuzzOracleScenario, FuzzOracleServerMode,
-        FuzzPartSizing, FuzzProbe, FuzzScriptedResponse, FuzzServerValidator, FuzzValidator,
+        FuzzAdversarialScenario, FuzzBodyFault, FuzzDriverMode, FuzzDriverScenario,
+        FuzzDriverServerMode, FuzzOracleScenario, FuzzOracleServerMode, FuzzPartSizing, FuzzProbe,
+        FuzzScriptedResponse, FuzzServerValidator, FuzzValidator,
         check_planning_and_header_invariants, check_validator_invariants,
-        run_adversarial_download_scenario, run_oracle_download_scenario,
+        run_adversarial_download_scenario, run_driver_download_scenario,
+        run_oracle_download_scenario,
     };
 }
 
