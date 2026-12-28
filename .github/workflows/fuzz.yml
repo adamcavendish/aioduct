@@ -136,7 +136,8 @@ jobs:
           workspaces: |
             . -> target
             fuzz -> target
-          shared-key: fuzz-pr-nightly
+          shared-key: fuzz-nightly
+          save-if: false
       - name: Cache cargo-fuzz binary
         id: cargo-fuzz-cache
         uses: actions/cache@v6
@@ -164,6 +165,9 @@ jobs:
       inputs.run_coverage != true
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
     env:
       CARGO_FUZZ_VERSION: "0.13.2"
       CARGO_INCREMENTAL: "0"
@@ -179,7 +183,8 @@ jobs:
           workspaces: |
             . -> target
             fuzz -> target
-          key: fuzz-shard-${{ matrix.shard }}
+          shared-key: fuzz-nightly
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 0 }}
           cache-on-failure: true
       - name: Cache cargo-fuzz binary
         id: cargo-fuzz-cache
@@ -191,13 +196,12 @@ jobs:
         if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
         run: cargo install --locked --version "${CARGO_FUZZ_VERSION}" cargo-fuzz
       - name: Restore persistent minimized corpus
-        uses: actions/cache/restore@v6
+        uses: ./.github/actions/restore-latest-artifact
         with:
+          name: fuzz-corpus-shard-${{ matrix.shard }}
           path: fuzz/corpus
-          key: ${{ runner.os }}-fuzz-corpus-v2-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            ${{ runner.os }}-fuzz-corpus-v2-shard-${{ matrix.shard }}-
-            ${{ runner.os }}-fuzz-corpus-v1-shard-${{ matrix.shard }}-
+          branch: main
+          token: ${{ secrets.GITHUB_TOKEN }}
       - name: Run sharded fuzz exploration and corpus minimization
         env:
           FUZZ_MAX_TOTAL_TIME: ${{ inputs.max_total_time || '300' }}
@@ -213,12 +217,14 @@ jobs:
             --corpus-root fuzz/corpus \
             --report-json "fuzz-reports/shard-${{ matrix.shard }}.json" \
             --summary-md "${GITHUB_STEP_SUMMARY}"
-      - name: Save minimized corpus
-        if: always() && hashFiles('fuzz/corpus/**') != ''
-        uses: actions/cache/save@v6
+      - name: Upload minimized corpus
+        if: always() && github.ref_name == 'main' && hashFiles('fuzz/corpus/**') != ''
+        uses: actions/upload-artifact@v7
         with:
+          name: fuzz-corpus-shard-${{ matrix.shard }}
           path: fuzz/corpus
-          key: ${{ runner.os }}-fuzz-corpus-v2-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 30
+          if-no-files-found: ignore
       - name: Upload shard report
         if: always()
         uses: actions/upload-artifact@v7
@@ -253,6 +259,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: xtask
+          save-if: false
       - name: Download shard reports
         uses: actions/download-artifact@v8
         with:
@@ -300,7 +307,8 @@ jobs:
           workspaces: |
             . -> target
             fuzz -> target
-          key: fuzz-coverage-nightly
+          shared-key: fuzz-coverage-nightly
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Cache cargo-fuzz binary
         id: cargo-fuzz-cache
         uses: actions/cache@v6
@@ -311,54 +319,57 @@ jobs:
         if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
         run: cargo install --locked --version "${CARGO_FUZZ_VERSION}" cargo-fuzz
       - name: Restore shard 0 corpus
-        uses: actions/cache/restore@v6
+        uses: ./.github/actions/restore-latest-artifact
         with:
+          name: fuzz-corpus-shard-0
           path: fuzz/corpus-shards/0
-          key: ${{ runner.os }}-fuzz-corpus-v2-shard-0-${{ github.run_id }}
-          restore-keys: |
-            ${{ runner.os }}-fuzz-corpus-v2-shard-0-
-            ${{ runner.os }}-fuzz-corpus-v1-shard-0-
+          branch: main
+          token: ${{ secrets.GITHUB_TOKEN }}
       - name: Restore shard 1 corpus
-        uses: actions/cache/restore@v6
+        uses: ./.github/actions/restore-latest-artifact
         with:
+          name: fuzz-corpus-shard-1
           path: fuzz/corpus-shards/1
-          key: ${{ runner.os }}-fuzz-corpus-v2-shard-1-${{ github.run_id }}
-          restore-keys: |
-            ${{ runner.os }}-fuzz-corpus-v2-shard-1-
-            ${{ runner.os }}-fuzz-corpus-v1-shard-1-
+          branch: main
+          token: ${{ secrets.GITHUB_TOKEN }}
       - name: Restore shard 2 corpus
-        uses: actions/cache/restore@v6
+        uses: ./.github/actions/restore-latest-artifact
         with:
+          name: fuzz-corpus-shard-2
           path: fuzz/corpus-shards/2
-          key: ${{ runner.os }}-fuzz-corpus-v2-shard-2-${{ github.run_id }}
-          restore-keys: |
-            ${{ runner.os }}-fuzz-corpus-v2-shard-2-
-            ${{ runner.os }}-fuzz-corpus-v1-shard-2-
+          branch: main
+          token: ${{ secrets.GITHUB_TOKEN }}
       - name: Restore shard 3 corpus
-        uses: actions/cache/restore@v6
+        uses: ./.github/actions/restore-latest-artifact
         with:
+          name: fuzz-corpus-shard-3
           path: fuzz/corpus-shards/3
-          key: ${{ runner.os }}-fuzz-corpus-v2-shard-3-${{ github.run_id }}
-          restore-keys: |
-            ${{ runner.os }}-fuzz-corpus-v2-shard-3-
-            ${{ runner.os }}-fuzz-corpus-v1-shard-3-
+          branch: main
+          token: ${{ secrets.GITHUB_TOKEN }}
       - name: Restore shard 4 corpus
-        uses: actions/cache/restore@v6
+        uses: ./.github/actions/restore-latest-artifact
         with:
+          name: fuzz-corpus-shard-4
           path: fuzz/corpus-shards/4
-          key: ${{ runner.os }}-fuzz-corpus-v2-shard-4-${{ github.run_id }}
-          restore-keys: |
-            ${{ runner.os }}-fuzz-corpus-v2-shard-4-
-            ${{ runner.os }}-fuzz-corpus-v1-shard-4-
+          branch: main
+          token: ${{ secrets.GITHUB_TOKEN }}
       - name: Restore shard 5 corpus
-        uses: actions/cache/restore@v6
+        uses: ./.github/actions/restore-latest-artifact
         with:
+          name: fuzz-corpus-shard-5
           path: fuzz/corpus-shards/5
-          key: ${{ runner.os }}-fuzz-corpus-v2-shard-5-${{ github.run_id }}
-          restore-keys: |
-            ${{ runner.os }}-fuzz-corpus-v2-shard-5-
-            ${{ runner.os }}-fuzz-corpus-v1-shard-5-
-      - name: Restore fuzz coverage history
+          branch: main
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Restore fuzz coverage history artifact
+        id: restore-coverage-history
+        uses: ./.github/actions/restore-latest-artifact
+        with:
+          name: fuzz-coverage-history
+          path: .fuzz-coverage-cache
+          branch: main
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Restore legacy fuzz coverage history cache
+        if: steps.restore-coverage-history.outputs.restored != 'true'
         uses: actions/cache/restore@v6
         with:
           path: .fuzz-coverage-cache
@@ -393,22 +404,17 @@ jobs:
             --summary-md "${GITHUB_STEP_SUMMARY}" \
             --targets "${FUZZ_TARGETS}" \
             "${history_args[@]}"
-      - name: Save fuzz coverage history cache for Pages
-        if: inputs.targets == '' && hashFiles('.fuzz-coverage-cache/coverage-data.json') != ''
-        uses: actions/cache/save@v6
+      - name: Upload fuzz coverage history artifact
+        if: github.ref_name == 'main' && inputs.targets == '' && hashFiles('.fuzz-coverage-cache/coverage-data.json') != ''
+        uses: actions/upload-artifact@v7
         with:
-          path: .fuzz-coverage-cache
-          key: ${{ runner.os }}-fuzz-coverage-history-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Save fuzz coverage HTML cache for Pages
-        if: inputs.targets == '' && hashFiles('fuzz-coverage/html/index.html') != ''
-        uses: actions/cache/save@v6
-        with:
-          path: fuzz-coverage/html
-          key: ${{ runner.os }}-fuzz-coverage-html-${{ github.ref_name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: fuzz-coverage-history
+          path: .fuzz-coverage-cache/coverage-data.json
+          retention-days: 90
       - name: Upload fuzz coverage HTML artifact
         uses: actions/upload-artifact@v7
         with:
-          name: fuzz-coverage-html
+          name: ${{ inputs.targets == '' && 'fuzz-coverage-html' || 'fuzz-coverage-html-subset' }}
           path: fuzz-coverage/html
           retention-days: 30
           if-no-files-found: warn

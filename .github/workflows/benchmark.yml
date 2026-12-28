@@ -34,8 +34,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: benchmark
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Restore benchmark history
+      - name: Restore benchmark history artifact
+        id: restore-benchmark-history
+        uses: ./.github/actions/restore-latest-artifact
+        with:
+          name: benchmark-history
+          path: .benchmark-cache
+          branch: main
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Restore legacy benchmark history cache
+        if: steps.restore-benchmark-history.outputs.restored != 'true'
         uses: actions/cache/restore@v6
         with:
           path: .benchmark-cache
@@ -69,11 +80,13 @@ jobs:
           fail-on-alert: false
           alert-threshold: "200%"
 
-      - name: Save benchmark history
-        uses: actions/cache/save@v6
+      - name: Upload benchmark history artifact
+        if: github.ref_name == 'main' && hashFiles('.benchmark-cache/benchmark-data.json') != ''
+        uses: actions/upload-artifact@v7
         with:
-          path: .benchmark-cache
-          key: ${{ runner.os }}-benchmark-${{ github.ref_name }}-${{ github.run_id }}
+          name: benchmark-history
+          path: .benchmark-cache/benchmark-data.json
+          retention-days: 90
 
       - name: Trigger Pages deployment
         if: github.ref_name == 'main'

@@ -43,6 +43,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: xtask
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@just
       - run: just check-gates
       - name: Upload xtask binary
@@ -85,6 +86,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: clippy-${{ matrix.shard }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: ${{ matrix.run }}
 
   clippy-isolated:
@@ -119,6 +121,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: clippy-isolated-${{ matrix.shard }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: ${{ matrix.run }}
 
   workspace-check:
@@ -130,6 +133,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: workspace-check
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --workspace --all-targets
 
   doc:
@@ -141,6 +145,8 @@ jobs:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@just
       - run: just doc-check
 
@@ -210,6 +216,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: test-${{ matrix.crypto }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Download xtask binary
         uses: actions/download-artifact@v8
         with:
@@ -284,6 +291,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: coverage-mold
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Run coverage tests and export LCOV
         run: |
           cargo llvm-cov nextest -p aioduct \
@@ -310,6 +318,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@just
       - run: just msrv
 
@@ -328,6 +337,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: wasi-mold
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Verify WASI-P2 with JSON and compression
         run: cargo check -p aioduct --target wasm32-wasip2 --features wasi-p2,json,gzip,brotli,deflate
       - name: Build WASI-P2 test runner
@@ -361,6 +371,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: snippet-check
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: bash scripts/check-snippets.sh --verbose
 
   cross-check:
@@ -390,6 +401,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: cross-check-${{ runner.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install cross-compilers (Linux only)
         if: runner.os == 'Linux'
         run: |
