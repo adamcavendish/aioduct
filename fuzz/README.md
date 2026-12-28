@@ -220,12 +220,17 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   verifying static and `Connection`-nominated hop-by-hop stripping, H2/H3
   canonical `TE: trailers` rules, bodyless response payload/trailer rejection,
   `101 Switching Protocols` upgrade preservation, and forbidden trailer removal.
-- `fuzz_forward_target_plan`: fuzzes internal `aioduct::forward::request_target`,
-  `dispatch_plan`, and `scheme` (RFC 9112 §3.2; RFC 8441) with raw URIs and
-  structure-aware rewrite + hook + dispatch-plan sequences verifying duplicate
-  and missing `Host` rejection, `OPTIONS *` and `CONNECT` authority rules,
-  protocol-hint and `allow_h3` / `allow_extended_connect` enforcement, canonical
-  scheme/authority invariants, and deferred protocol adapters.
+- `fuzz_forward_target_plan`: fuzzes internal `aioduct::forward` across four
+  explicitly dispatched tracks (`data[0] % 4`): `request_target`,
+  `dispatch_plan`, and `scheme` (RFC 9112 §3.2; RFC 8441) with raw URIs,
+  rewrite + hook + dispatch-plan sequences, and deferred adapters;
+  `forward/mod.rs` internals (`TrailerSanitizedBody`, `ForwardBuilder`,
+  `prepare_request`, related-request signing targets, deferred signature
+  projection, and `ForwardResponseFinalizer::finalize` across
+  101/200/204/205/304/HEAD with deterministic HMAC-SHA256 signing and
+  `Content-Digest`); and end-to-end `forward/driver.rs`
+  `ForwardBuilder::send()` across both `SendMode` and `LocalMode` using a
+  deterministic single-threaded runtime and in-memory HTTP/1.1 mock transport.
 - `fuzz_redirect`: fuzzes internal `aioduct::redirect` (RFC 3986 §5.2; RFC 6454
   §§4–5; RFC 9110 §§4.2.4, 10.2.2) with raw `Location` values and structured
   origin/header inputs verifying `same_origin` symmetry and opaque-origin

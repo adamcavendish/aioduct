@@ -194,7 +194,9 @@ pub mod endpoint_membership {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod forward {
     pub use crate::forward::fuzz_harness::{
-        FuzzHeaderProtocol, FuzzHookMutation, FuzzProtocolHint, check_forward_dispatch_pipeline,
+        FuzzDriverResponseKind, FuzzDriverScenario, FuzzHeaderProtocol, FuzzHookMutation,
+        FuzzModSpec, FuzzProtocolHint, check_forward_dispatch_pipeline, check_forward_driver_local,
+        check_forward_driver_send, check_forward_mod_internals,
         check_forward_request_headers_and_trailers, check_forward_response_headers_and_body,
         check_request_target_and_scheme,
     };

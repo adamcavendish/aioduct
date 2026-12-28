@@ -13,3 +13,8 @@
 "TE: trailers"
 "Host: downstream.test"
 "ftp://example.com/file"
+"Content-Digest: sha-256="
+"Signature-Input"
+"Trailer: x-checksum"
+"HTTP2-Settings"
+"Cookie: a=1; b=2"
