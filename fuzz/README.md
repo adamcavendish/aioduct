@@ -529,7 +529,9 @@ cargo +nightly fuzz list --fuzz-dir fuzz
 - **Sharded persistent corpus & automatic crash minimization**: Scheduled and
   manual runs execute across 6 shards assigned by stable FNV-1a hash (up to 4
   targets in parallel per runner), restore per-shard minimized corpora from
-  `actions/cache` (`v2`, pruning stale zombie directories), run
+  durable GitHub Actions Artifacts (`fuzz-corpus-shard-0..5`, via
+  `.github/actions/restore-latest-artifact`, pruning stale zombie directories),
+  upload updated shard corpora with 30-day retention from `main`, run
   `libFuzzer -merge=1` with an 8 MiB per-target cap, automatically run
   `cargo +nightly fuzz tmin` on newly discovered crashes, surface zero-coverage
   or stalled-throughput warnings in `GITHUB_STEP_SUMMARY`, and open or update a
@@ -537,11 +539,16 @@ cargo +nightly fuzz list --fuzz-dir fuzz
   `-timeout=10` and `-rss_limit_mb=2048` guardrails.
 - **Daily parallel source-based coverage**: Every day (`0 4 * * *`) or on
   `workflow_dispatch` with `run_coverage=true`, `fuzz-coverage` restores all 6
-  shard corpora into isolated directories (`fuzz/corpus-shards/0..5`), runs
+  shard corpora artifacts into isolated directories (`fuzz/corpus-shards/0..5`)
+  and restores `fuzz-coverage-history` via
+  `.github/actions/restore-latest-artifact` (with a legacy `actions/cache`
+  fallback for one-time migration), runs
   `cargo xtask fuzz coverage` in parallel (`--concurrency 4`, excluding
   `fuzz_harness.rs` / `__fuzz.rs` / `__bench.rs` / test scaffolding), publishes
-  line/region/function tables in `GITHUB_STEP_SUMMARY`, uploads the HTML report
-  artifact, updates up to 240 history entries for the site dashboard
+  line/region/function tables in `GITHUB_STEP_SUMMARY`, uploads
+  `fuzz-coverage-html` (30-day retention; `fuzz-coverage-html-subset` when
+  `targets` is set) and `fuzz-coverage-history` (90-day retention on `main`),
+  updates up to 240 history entries for the site dashboard
   (`/dev/fuzz/`, default 14-day trend with selectable 1–60 day range) and source
   HTML report (`/dev/fuzz-coverage/`), and triggers GitHub Pages deployment on
   `main`.

@@ -24,7 +24,17 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Restore benchmark data
+      - name: Restore benchmark data artifact
+        id: restore-benchmark-history
+        uses: ./.github/actions/restore-latest-artifact
+        with:
+          name: benchmark-history
+          path: .benchmark-cache
+          branch: main
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Restore legacy benchmark data cache
+        if: steps.restore-benchmark-history.outputs.restored != 'true'
         uses: actions/cache/restore@v6
         with:
           path: .benchmark-cache
@@ -32,7 +42,17 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-benchmark-main-
 
-      - name: Restore fuzz coverage history
+      - name: Restore fuzz coverage history artifact
+        id: restore-coverage-history
+        uses: ./.github/actions/restore-latest-artifact
+        with:
+          name: fuzz-coverage-history
+          path: .fuzz-coverage-cache
+          branch: main
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Restore legacy fuzz coverage history cache
+        if: steps.restore-coverage-history.outputs.restored != 'true'
         uses: actions/cache/restore@v6
         with:
           path: .fuzz-coverage-cache
@@ -41,12 +61,12 @@ jobs:
             ${{ runner.os }}-fuzz-coverage-history-main-
 
       - name: Restore fuzz coverage HTML report
-        uses: actions/cache/restore@v6
+        uses: ./.github/actions/restore-latest-artifact
         with:
+          name: fuzz-coverage-html
           path: fuzz-coverage/html
-          key: ${{ runner.os }}-fuzz-coverage-html-main-${{ github.run_id }}
-          restore-keys: |
-            ${{ runner.os }}-fuzz-coverage-html-main-
+          branch: main
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       # --- Build mdBook docs ---
       - uses: taiki-e/install-action@just
@@ -75,7 +95,7 @@ jobs:
           fi
           # mdBook docs at /docs/
           cp -r docs/book _site/docs
-          # Weekly LLVM fuzz coverage HTML at /dev/fuzz-coverage/ (replaces fallback when cached)
+          # Daily LLVM fuzz coverage HTML at /dev/fuzz-coverage/ (replaces fallback when available)
           if [ -f fuzz-coverage/html/index.html ]; then
             rm -rf _site/dev/fuzz-coverage
             cp -r fuzz-coverage/html _site/dev/fuzz-coverage

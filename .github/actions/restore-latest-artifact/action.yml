@@ -1,0 +1,77 @@
+name: Restore latest GitHub Actions artifact
+description: >-
+  Download and extract the latest unexpired artifact matching an exact name and
+  head branch using the GitHub CLI without relying on the 10 GiB Actions cache.
+
+inputs:
+  name:
+    description: Exact artifact name to restore
+    required: true
+  path:
+    description: Destination directory to extract artifact contents into
+    required: true
+  branch:
+    description: Head branch filter for the owning workflow run
+    required: false
+    default: main
+  token:
+    description: GitHub token with actions:read permission
+    required: true
+
+outputs:
+  restored:
+    description: "'true' when an artifact was found and extracted, otherwise 'false'"
+    value: ${{ steps.restore.outputs.restored }}
+  run-id:
+    description: Workflow run ID that produced the restored artifact, or empty
+    value: ${{ steps.restore.outputs.run-id }}
+
+runs:
+  using: composite
+  steps:
+    - id: restore
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        ARTIFACT_REPO: ${{ github.repository }}
+        ARTIFACT_NAME: ${{ inputs.name }}
+        ARTIFACT_PATH: ${{ inputs.path }}
+        ARTIFACT_BRANCH: ${{ inputs.branch }}
+      run: |
+        set -euo pipefail
+        run_id="$(
+          gh api --method GET \
+            -f name="${ARTIFACT_NAME}" \
+            -f per_page=30 \
+            "repos/${ARTIFACT_REPO}/actions/artifacts" \
+            | jq -r --arg branch "${ARTIFACT_BRANCH}" \
+              '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == $branch)] | .[0].workflow_run.id // empty'
+        )"
+
+        if [ -z "${run_id}" ]; then
+          echo "::notice::No unexpired artifact '${ARTIFACT_NAME}' found on branch '${ARTIFACT_BRANCH}'."
+          {
+            echo "restored=false"
+            echo "run-id="
+          } >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+
+        tmp_dir="$(mktemp -d)"
+        trap 'rm -rf "${tmp_dir}"' EXIT
+
+        gh run download "${run_id}" \
+          --repo "${ARTIFACT_REPO}" \
+          --name "${ARTIFACT_NAME}" \
+          --dir "${tmp_dir}"
+
+        mkdir -p "${ARTIFACT_PATH}"
+        if [ -n "$(ls -A "${tmp_dir}")" ]; then
+          cp -R "${tmp_dir}/." "${ARTIFACT_PATH}/"
+        fi
+
+        echo "Restored artifact '${ARTIFACT_NAME}' from run ${run_id} into '${ARTIFACT_PATH}'."
+        {
+          echo "restored=true"
+          echo "run-id=${run_id}"
+        } >> "${GITHUB_OUTPUT}"
