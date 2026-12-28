@@ -69,7 +69,8 @@ pin_project_lite::pin_project! {
 }
 
 impl<B, L> LeasedBody<B, L> {
-    fn new(body: B, lease: L) -> Self {
+    #[cfg_attr(not(feature = "__fuzz"), allow(dead_code))]
+    pub(super) fn new(body: B, lease: L) -> Self {
         Self {
             body,
             lease: Some(lease),
@@ -180,7 +181,8 @@ where
     M: ExecutionMode,
     P: ChunkEngineProvider<R, C, O, M>,
 {
-    fn new(provider: P) -> Self {
+    #[cfg_attr(not(feature = "__fuzz"), allow(dead_code))]
+    pub(super) fn new(provider: P) -> Self {
         Self {
             provider,
             policy: PolicyCache::default(),
@@ -188,7 +190,7 @@ where
         }
     }
 
-    fn checkout(&self) -> Result<P::Lease, AioductError> {
+    pub(super) fn checkout(&self) -> Result<P::Lease, AioductError> {
         let lease = self.provider.checkout()?;
         self.policy.record_from_engine(&lease);
         Ok(lease)
