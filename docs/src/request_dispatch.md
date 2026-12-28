@@ -121,9 +121,9 @@ In particular:
 - A stale HTTP/1 connection that may have delivered a request does not cause an
   ambiguous non-idempotent request to be sent again.
 - HTTP/2 `REFUSED_STREAM` and qualifying GOAWAY boundaries may prove that a
-  stream was not processed. HTTP/3 `H3_REQUEST_REJECTED` can provide equivalent
-  evidence, but upstream `h3` does not expose enough GOAWAY boundary state to
-  authorize replay.
+  stream was not processed. HTTP/3 `H3_REQUEST_REJECTED` and qualifying
+  `GOAWAY` `last_stream_id` boundaries (`stream_id >= last_stream_id` before
+  any `1xx` interim response) provide equivalent evidence.
 - Replay preserves explicit aioduct-owned protocol metadata, including the
   protocol information needed by HTTP/2 extended CONNECT. Arbitrary user
   extensions are not cloned.
@@ -250,14 +250,14 @@ upload fails. Producer stalls and QUIC flow-control stalls are separate timeout
 conditions: body polling uses the request write timeout, while `send_data` and
 `finish` require transport progress within that budget.
 
-Request trailers are not sent with upstream `h3`. A trailer observed
+Request trailers are not supported on HTTP/3. A trailer observed
 before response handoff fails the request with `AioductError::Unsupported`, including
 when the trailer and final response become ready together. A trailer emitted
 after response handoff still fails and cancels the detached upload, but it
 cannot retroactively replace the response already returned by `send()`.
 Response trailers fail with `AioductError::Unsupported` when the response body reaches
-them. Extended CONNECT, 0-RTT, and GOAWAY-based replay also remain fail-closed or
-deferred as described in the
+them. Extended CONNECT and 0-RTT also remain fail-closed or deferred as
+described in the
 [HTTP/3 limitations](http3.md#deferred-protocol-capabilities).
 
 ## Proxy Route Consistency

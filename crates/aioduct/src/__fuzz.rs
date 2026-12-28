@@ -254,6 +254,13 @@ pub mod h3_admission {
     };
 }
 
+pub mod h3_proto {
+    pub use crate::h3_proto::fuzz_harness::{
+        fuzz_control_and_uni_streams, fuzz_qpack_and_response_stream,
+        fuzz_request_encode_roundtrip, fuzz_varint_and_framing,
+    };
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod h3_transport_lifecycle {
     pub use crate::h3_transport::fuzz_harness::{
@@ -266,7 +273,7 @@ pub mod h3_transport_lifecycle {
 }
 
 pub mod h3_uni_stream {
-    pub use crate::h3_uni_stream::fuzz_harness::{
+    pub use crate::h3_proto::fuzz_harness::uni_stream::{
         FuzzUniStreamSniffer, H3_CONTROL_STREAM_TYPE, H3_PUSH_STREAM_TYPE,
         H3_QPACK_DECODER_STREAM_TYPE, H3_QPACK_ENCODER_STREAM_TYPE, check_chunk_independence,
         is_push_stream_type,

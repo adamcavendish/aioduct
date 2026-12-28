@@ -141,14 +141,14 @@ let resp = client.get("https://httpbin.org/get")?.send().await?;
 | `dot`     | Runtime-agnostic DNS-over-TLS (implies `dns`, `rustls`)   | Stable |
 | `tower`   | Tower `Service` and `Layer` integration | Stable      |
 | `tracing` | Transport tracing diagnostics         | Stable       |
-| `http3`   | HTTP/3 via upstream [h3](https://crates.io/crates/h3) and quinn; works with `tokio` or `smol`, `rustls`, and one rustls provider | Experimental |
+| `http3`   | HTTP/3 via aioduct's pure Sans-IO `h3_proto` engine and [quinn](https://crates.io/crates/quinn); works with `tokio` or `smol`, `rustls`, and one rustls provider | Experimental |
 
 At least one runtime feature must be enabled or compilation will fail. When `rustls` is enabled, choose exactly one of `rustls-ring` or `rustls-aws-lc-rs`. The `native-tls` backend name is reserved for possible future OpenSSL/native TLS support and is not implemented today.
 
-HTTP/3 deliberately follows upstream `h3` rather than carrying a protocol
-fork. Deferred capabilities fail closed or use conservative replay behavior
-until they can be implemented with complete validation and stream-lifecycle
-guarantees; see the
+HTTP/3 runs aioduct's in-house, zero-`unsafe` Sans-IO HTTP/3 + QPACK protocol
+engine directly over `quinn` with no runtime dependency on the upstream `h3`
+crate. Deferred capabilities fail closed until they can be implemented with
+complete validation and stream-lifecycle guarantees; see the
 [HTTP/3 limitations](https://adamcavendish.github.io/aioduct/http3.html#deferred-protocol-capabilities).
 
 ## Examples

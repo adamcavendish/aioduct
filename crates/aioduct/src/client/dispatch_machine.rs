@@ -710,6 +710,7 @@ fn classify_pooled_send_error<B: 'static, M: ExecutionMode>(
             let clear_h3_alt_svc = if conn.is_h3() {
                 if crate::h3_transport::replay_evidence(&error)
                     == Some(crate::h3_transport::H3ReplayEvidence::ProvenUnprocessed)
+                    && !crate::h3_transport::connection_is_unusable(&error)
                 {
                     recovery.check()?;
                     core.pool.record_stale_reuse_retry();

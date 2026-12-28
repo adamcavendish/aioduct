@@ -200,26 +200,19 @@ impl<T: Send> OwnerSender<T> {
 }
 
 /// Pool clones share one raw sender. The registry holds only Weak references,
-/// so dropping the final pool handle still lets upstream h3 close normally.
+/// so dropping the final pool handle still lets the H3 driver close cleanly.
 #[cfg(all(feature = "http3", feature = "rustls"))]
 #[derive(Clone)]
 pub(super) struct Sender(OwnerSender<super::H3SendRequest>);
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl Sender {
-    pub(super) fn clone_raw(
-        &self,
-        registry: &super::quinn_adapter::RequestStreamRegistry,
-        context: super::quinn_adapter::RequestContext,
-    ) -> Result<super::H3SendRequest, AioductError> {
-        self.0
-            .clone_with(|sender| registry.clone_sender(sender, context))
+    pub(super) fn clone_raw(&self) -> Result<super::H3SendRequest, AioductError> {
+        self.0.clone_with(Clone::clone)
     }
 
     pub(super) fn is_ready(&self) -> bool {
-        use h3::ConnectionState as _;
-        self.0
-            .is_ready_with(|sender| !sender.is_closing() && sender.get_conn_error().is_none())
+        self.0.is_ready_with(super::H3SendRequest::is_ready)
     }
 }
 

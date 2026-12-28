@@ -15,13 +15,23 @@ impl Admission {
         self.0.closed().await;
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) fn goaway_id(&self) -> Option<u64> {
+        self.0.goaway_id()
+    }
+
     pub(super) fn opening(&self) -> Opening {
         Opening(self.0.opening())
     }
 
     pub(super) fn drive(
         &self,
-        poll: impl FnOnce() -> (Poll<HttpProtocolError>, bool),
+        poll: impl FnOnce() -> (Poll<HttpProtocolError>, Option<u64>),
     ) -> Poll<HttpProtocolError> {
         self.0.drive(poll)
     }
@@ -45,9 +55,9 @@ impl Opening {
         self.0
             .poll(cx, action)
             .map_err(|rejection| match rejection {
-                AdmissionRejection::Goaway => HttpProtocolError::Http3GoAway {
-                    message: "remote is closing the connection".to_owned(),
-                },
+                AdmissionRejection::Goaway { last_stream_id } => {
+                    super::error::map_h3_remote_closing(last_stream_id)
+                }
                 AdmissionRejection::Terminal(cause) => cause,
             })
     }
@@ -85,10 +95,13 @@ mod tests {
             drop(cancelled);
             assert_eq!(admission.0.total_listeners(), 1);
         }
-        assert!(admission.drive(|| (Poll::Pending, true)).is_pending());
+        assert!(admission.drive(|| (Poll::Pending, Some(4))).is_pending());
         assert!(matches!(
             survivor.poll(&mut cx, |_| -> Poll<()> { panic!("write after GOAWAY") }),
-            Err(HttpProtocolError::Http3GoAway { .. })
+            Err(HttpProtocolError::Http3GoAway {
+                last_stream_id: 4,
+                ..
+            })
         ));
         drop(survivor);
         assert_eq!(admission.0.total_listeners(), 0);

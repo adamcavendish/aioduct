@@ -189,6 +189,12 @@ mod alt_svc;
     any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test)
 ))]
 mod h3_admission;
+#[cfg(any(
+    all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
+    feature = "__fuzz",
+    test
+))]
+mod h3_proto;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 /// HTTP/3 transport layer using QUIC.
 pub mod h3_transport;
@@ -197,11 +203,6 @@ pub mod h3_transport;
     all(feature = "__fuzz", not(target_arch = "wasm32"))
 ))]
 pub(crate) mod h3_transport;
-#[cfg(any(
-    all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
-    feature = "__fuzz"
-))]
-mod h3_uni_stream;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 /// HTTP/3 (QUIC) transport configuration.
 pub mod http3;

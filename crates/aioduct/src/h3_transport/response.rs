@@ -7,18 +7,22 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
-use bytes::Buf;
 use bytes::Bytes;
 use http_body::{Body, Frame};
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::h3_proto::error::H3ErrorCode;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::h3_proto::stream::ResponseEvent;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::response::Response;
 use crate::{AioductError, HttpProtocolError};
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use super::connection::H3RequestRecvStream;
 use super::request::{H3Operation, h3_protocol_error};
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use super::request::{H3RecvStream, UploadControlGuard, prefer_driver_stream_error};
+use super::request::{UploadControlGuard, prefer_driver_error};
 
 type Cause = HttpProtocolError;
 type FrameResult = Poll<Option<Result<Frame<Bytes>, AioductError>>>;
@@ -179,6 +183,7 @@ impl<B> Drop for PollGuard<'_, B> {
                 state.error = Some(match state.cause.clone() {
                     Some(cause) => closed_error(cause),
                     None => AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                        code: None,
                         message: "HTTP/3 response polling was interrupted".to_owned(),
                     }),
                 });
@@ -210,7 +215,7 @@ where
                     Poll::Ready(Some(Ok(frame))) => frames.push_back(frame),
                     Poll::Ready(None) => break,
                     Poll::Ready(Some(Err(e))) => {
-                        error = Some(if super::request::connection_is_unusable(&e) {
+                        error = Some(if should_replace_with_cause(&e, &cause) {
                             closed_error(cause.clone())
                         } else {
                             e
@@ -353,7 +358,7 @@ where
         if terminal {
             drop(owner);
             if let (Poll::Ready(Some(Err(error))), Some(cause)) = (&result, cause)
-                && super::request::connection_is_unusable(error)
+                && should_replace_with_cause(error, &cause)
             {
                 return Poll::Ready(Some(Err(closed_error(cause))));
             }
@@ -366,6 +371,13 @@ where
     }
 }
 
+fn should_replace_with_cause(error: &AioductError, cause: &Cause) -> bool {
+    error.http_protocol().is_some_and(|proto| {
+        proto.is_h3_connection_unusable()
+            && super::request::should_replace_with_driver_cause(proto, cause)
+    })
+}
+
 pub(super) fn closed_error(cause: Cause) -> AioductError {
     h3_protocol_error(H3Operation::ReceiveData, cause)
 }
@@ -373,69 +385,15 @@ pub(super) fn closed_error(cause: Cause) -> AioductError {
 #[cfg(all(feature = "http3", feature = "rustls"))]
 struct ReceiveBody {
     lifecycle: Arc<super::lifecycle::Lifecycle>,
-    stream: Option<H3RecvStream>,
-    headers: Option<HeadersFuture>,
+    stream: H3RequestRecvStream,
     response: Option<futures_channel::oneshot::Sender<Result<http::Response<()>, AioductError>>>,
-    body_length: crate::message_framing::BodyLengthValidator,
-    data_done: bool,
+    saw_interim: Arc<std::sync::atomic::AtomicBool>,
     upload: Option<UploadControlGuard>,
     complete: bool,
-    // h3 closes the transport when its final sender is dropped. A response
-    // can outlive both its upload and the pool's cache entry.
+    // Keep the connection sender alive while a response body is still streaming
+    // after the pool cache entry and upload task have finished.
     _connection_owner: super::ownership::Sender,
     lease: Option<Arc<crate::pool::H3Lease>>,
-}
-
-#[cfg(all(feature = "http3", feature = "rustls"))]
-type HeadersFuture = Pin<
-    Box<
-        dyn Future<
-                Output = (
-                    H3RecvStream,
-                    Result<(http::Response<()>, Option<u64>), h3::error::StreamError>,
-                ),
-            > + Send,
-    >,
->;
-
-pub(super) fn response_forbids_content(method: &http::Method, status: http::StatusCode) -> bool {
-    *method == http::Method::HEAD
-        || matches!(
-            status,
-            http::StatusCode::NO_CONTENT
-                | http::StatusCode::RESET_CONTENT
-                | http::StatusCode::NOT_MODIFIED
-        )
-}
-
-pub(super) fn validate_response_head(
-    request_method: &http::Method,
-    head: &mut http::Response<()>,
-) -> Result<Option<u64>, AioductError> {
-    crate::h2_h3_field_policy::H2H3FieldPolicy::new(
-        crate::h2_h3_field_policy::FieldProtocol::Http3,
-        crate::h2_h3_field_policy::FieldDirection::Response,
-    )
-    .validate_headers(head.headers())?;
-    //= references/rfc/rfc9114.txt#section-4.1.2
-    //# A request or response that is defined as having content when it
-    //# contains a Content-Length header field (Section 8.6 of [HTTP]) is
-    //# malformed if the value of the Content-Length header field does not
-    //# equal the sum of the DATA frame lengths received.  A response that is
-    //# defined as never having content, even when a Content-Length is
-    //# present, can have a non-zero Content-Length header field even though
-    //# no content is included in DATA frames.
-    let content_length = crate::message_framing::validate_response_content_length(
-        request_method,
-        head.status(),
-        head.headers_mut(),
-        "HTTP/3 response",
-    )?;
-    if response_forbids_content(request_method, head.status()) {
-        Ok(Some(0))
-    } else {
-        Ok(content_length)
-    }
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -448,43 +406,29 @@ impl Body for ReceiveBody {
         if !futures_util::ready!(this.poll_headers(cx)) {
             return Poll::Ready(None);
         }
-        if !this.data_done {
-            let Some(stream) = this.stream.as_mut() else {
-                return Poll::Ready(None);
-            };
-            match stream.poll_recv_data(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(Some(mut buf))) => {
-                    let size = buf.remaining();
-                    if let Err(error) = this.body_length.record(size, "HTTP/3 response") {
-                        stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
-                        this.complete = true;
-                        return Poll::Ready(Some(Err(error)));
-                    }
-                    return Poll::Ready(Some(Ok(Frame::data(buf.copy_to_bytes(size)))));
-                }
-                Poll::Ready(Ok(None)) => {
-                    if let Err(error) = this.body_length.finish("HTTP/3 response") {
-                        stream.stop_sending(h3::error::Code::H3_MESSAGE_ERROR);
-                        this.complete = true;
-                        return Poll::Ready(Some(Err(error)));
-                    }
-                    this.data_done = true;
-                }
-                Poll::Ready(Err(e)) => {
-                    return Poll::Ready(Some(Err(prefer_driver_stream_error(
-                        H3Operation::ReceiveData,
-                        e,
-                        &this.lifecycle,
-                    ))));
-                }
-            }
-        }
-        let Some(stream) = this.stream.as_mut() else {
-            return Poll::Ready(None);
-        };
-        match stream.poll_recv_trailers(cx) {
+        match this.stream.poll_next_event(cx) {
             Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(Some(ResponseEvent::Data(bytes)))) => {
+                Poll::Ready(Some(Ok(Frame::data(bytes))))
+            }
+            Poll::Ready(Ok(Some(ResponseEvent::Trailers(_)))) => {
+                this.stream.stop_sending(H3ErrorCode::H3_REQUEST_CANCELLED);
+                this.complete = true;
+                Poll::Ready(Some(Err(AioductError::Unsupported(
+                    "HTTP/3 response trailers are not supported by aioduct".to_owned(),
+                ))))
+            }
+            Poll::Ready(Ok(Some(ResponseEvent::Interim(_) | ResponseEvent::Head(_)))) => {
+                this.complete = true;
+                Poll::Ready(Some(Err(prefer_driver_error(
+                    H3Operation::ReceiveData,
+                    AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                        code: None,
+                        message: "unexpected HTTP/3 response head after final headers".to_owned(),
+                    }),
+                    &this.lifecycle,
+                ))))
+            }
             Poll::Ready(Ok(None)) => {
                 this.complete = true;
                 if let Some(lease) = &this.lease {
@@ -495,14 +439,14 @@ impl Body for ReceiveBody {
                 }
                 Poll::Ready(None)
             }
-            Poll::Ready(Ok(Some(_))) => Poll::Ready(Some(Err(AioductError::Unsupported(
-                "HTTP/3 response trailers are not supported by aioduct".to_owned(),
-            )))),
-            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(prefer_driver_stream_error(
-                H3Operation::ReceiveTrailers,
-                e,
-                &this.lifecycle,
-            )))),
+            Poll::Ready(Err(error)) => {
+                this.complete = true;
+                Poll::Ready(Some(Err(prefer_driver_error(
+                    H3Operation::ReceiveData,
+                    error,
+                    &this.lifecycle,
+                ))))
+            }
         }
     }
 }
@@ -510,38 +454,77 @@ impl Body for ReceiveBody {
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl ReceiveBody {
     fn poll_headers(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
-        let Some(headers) = self.headers.as_mut() else {
-            return Poll::Ready(true);
-        };
-        let (stream, response) = futures_util::ready!(headers.as_mut().poll(cx));
-        self.headers = None;
-        self.stream = Some(stream);
-        let response = match response {
-            Ok((head, expected_body_length)) => {
-                self.body_length = crate::message_framing::BodyLengthValidator::from_expected(
-                    expected_body_length,
-                );
-                Ok(head)
-            }
-            Err(error) => Err(error),
-        };
-        let success = response.is_ok();
-        if let Some(sender) = self.response.take() {
-            let _ = sender.send(response.map_err(|error| {
-                prefer_driver_stream_error(H3Operation::ReceiveResponse, error, &self.lifecycle)
-            }));
+        if self.response.is_none() {
+            return Poll::Ready(!self.complete);
         }
-        Poll::Ready(success)
+        //= references/rfc/rfc9114.txt#section-4.1
+        //# A response MAY consist of multiple messages when and only when one or
+        //# more interim responses (1xx; see Section 15.2 of [HTTP]) precede a
+        //# final response to the same request.  Interim responses do not contain
+        //# content or trailer sections.
+        loop {
+            match futures_util::ready!(self.stream.poll_next_event(cx)) {
+                Ok(Some(ResponseEvent::Interim(_))) => {
+                    self.saw_interim
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                Ok(Some(ResponseEvent::Head(head))) => {
+                    if let Some(sender) = self.response.take() {
+                        let _ = sender.send(Ok(head));
+                    }
+                    return Poll::Ready(true);
+                }
+                Ok(Some(ResponseEvent::Data(_) | ResponseEvent::Trailers(_))) => {
+                    self.complete = true;
+                    if let Some(sender) = self.response.take() {
+                        let _ = sender.send(Err(prefer_driver_error(
+                            H3Operation::ReceiveResponse,
+                            AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                                code: None,
+                                message: "HTTP/3 response emitted body before final headers"
+                                    .to_owned(),
+                            }),
+                            &self.lifecycle,
+                        )));
+                    }
+                    return Poll::Ready(false);
+                }
+                Ok(None) => {
+                    self.complete = true;
+                    if let Some(sender) = self.response.take() {
+                        let _ = sender.send(Err(prefer_driver_error(
+                            H3Operation::ReceiveResponse,
+                            AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                                code: None,
+                                message: "HTTP/3 response stream ended before final headers"
+                                    .to_owned(),
+                            }),
+                            &self.lifecycle,
+                        )));
+                    }
+                    return Poll::Ready(false);
+                }
+                Err(error) => {
+                    self.complete = true;
+                    if let Some(sender) = self.response.take() {
+                        let _ = sender.send(Err(prefer_driver_error(
+                            H3Operation::ReceiveResponse,
+                            error,
+                            &self.lifecycle,
+                        )));
+                    }
+                    return Poll::Ready(false);
+                }
+            }
+        }
     }
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl Drop for ReceiveBody {
     fn drop(&mut self) {
-        if !self.complete
-            && let Some(stream) = self.stream.as_mut()
-        {
-            stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+        if !self.complete {
+            self.stream.stop_sending(H3ErrorCode::H3_REQUEST_CANCELLED);
         }
     }
 }
@@ -559,8 +542,7 @@ pub(super) struct Receiving {
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl Receiving {
     pub(super) fn new(
-        mut stream: H3RecvStream,
-        request_method: http::Method,
+        stream: H3RequestRecvStream,
         url: http::Uri,
         upload: UploadControlGuard,
         lifecycle: &Arc<super::lifecycle::Lifecycle>,
@@ -569,65 +551,11 @@ impl Receiving {
     ) -> Self {
         let (response, headers) = futures_channel::oneshot::channel();
         let saw_interim = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let interim_flag = Arc::clone(&saw_interim);
         let body = lifecycle.responses.register(ReceiveBody {
             lifecycle: lifecycle.clone(),
-            stream: None,
-            headers: Some(Box::pin(async move {
-                //= references/rfc/rfc9114.txt#section-4.1
-                //# A response MAY consist of multiple messages when and only when one or
-                //# more interim responses (1xx; see Section 15.2 of [HTTP]) precede a
-                //# final response to the same request.  Interim responses do not contain
-                //# content or trailer sections.
-                let response = loop {
-                    match stream.recv_response().await {
-                        Ok(mut head) => {
-                            //= references/rfc/rfc9114.txt#section-4.5
-                            //# HTTP/3 does not support the HTTP Upgrade mechanism (Section 7.8 of
-                            //# [HTTP]) or the 101 (Switching Protocols) informational status code
-                            //# (Section 15.2.2 of [HTTP]).
-                            if head.status() == http::StatusCode::SWITCHING_PROTOCOLS {
-                                let code = h3::error::Code::H3_MESSAGE_ERROR;
-                                stream.stop_sending(code);
-                                break Err(h3::error::StreamError::StreamError {
-                                    code,
-                                    reason: "HTTP/3 does not support 101 Switching Protocols"
-                                        .into(),
-                                });
-                            }
-                            //= references/rfc/rfc9114.txt#section-4.1.2
-                            //# Malformed requests or responses that are
-                            //# detected MUST be treated as a stream error of type H3_MESSAGE_ERROR.
-                            //
-                            //= references/rfc/rfc9114.txt#section-4.1.2
-                            //# Clients MUST NOT
-                            //# accept a malformed response.
-                            let expected_body_length =
-                                match validate_response_head(&request_method, &mut head) {
-                                    Ok(expected) => expected,
-                                    Err(error) => {
-                                        let code = h3::error::Code::H3_MESSAGE_ERROR;
-                                        stream.stop_sending(code);
-                                        break Err(h3::error::StreamError::StreamError {
-                                            code,
-                                            reason: error.to_string(),
-                                        });
-                                    }
-                                };
-                            if head.status().is_informational() {
-                                interim_flag.store(true, std::sync::atomic::Ordering::Release);
-                                continue;
-                            }
-                            break Ok((head, expected_body_length));
-                        }
-                        Err(error) => break Err(error),
-                    }
-                };
-                (stream, response)
-            })),
+            stream,
             response: Some(response),
-            body_length: crate::message_framing::BodyLengthValidator::from_expected(None),
-            data_done: false,
+            saw_interim: Arc::clone(&saw_interim),
             upload: Some(upload),
             complete: false,
             _connection_owner: connection_owner,
@@ -653,6 +581,7 @@ impl Receiving {
     ) -> Result<Response, AioductError> {
         let Some(body) = self.body.take() else {
             return Err(AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                code: None,
                 message: "HTTP/3 response already consumed".to_owned(),
             }));
         };
@@ -696,6 +625,7 @@ impl Future for Receiving {
         let Some(body) = self.body.take() else {
             return Poll::Ready(Err(AioductError::HttpProtocol(
                 HttpProtocolError::Http3Stream {
+                    code: None,
                     message: "HTTP/3 response already consumed".to_owned(),
                 },
             )));
@@ -726,7 +656,7 @@ impl Future for Receiving {
                     .cause
                     .clone();
                 return Poll::Ready(Err(match cause {
-                    Some(cause) if super::request::connection_is_unusable(&error) => {
+                    Some(cause) if should_replace_with_cause(&error, &cause) => {
                         h3_protocol_error(H3Operation::ReceiveResponse, cause)
                     }
                     _ => error,

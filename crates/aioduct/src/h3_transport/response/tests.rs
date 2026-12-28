@@ -334,3 +334,48 @@ fn late_handoff_stays_registered_through_destruction() {
     assert_eq!(active(&owners), 0);
     assert_closed(&mut retained);
 }
+
+#[test]
+fn snapshot_preserves_goaway_and_local_protocol_errors_over_graceful_driver_close() {
+    let graceful = crate::HttpProtocolError::Http3Connection {
+        origin: crate::PeerOrigin::Remote,
+        code: Some(crate::HttpProtocolError::H3_NO_ERROR),
+        message: "graceful peer close".to_owned(),
+    };
+
+    // Local H3_FRAME_ERROR emitted during snapshot must not be downgraded to H3_NO_ERROR.
+    let owners = ResponseOwners::default();
+    let local_frame_err = crate::AioductError::HttpProtocol(
+        crate::h3_proto::error::H3ConnectionClose::frame_error("truncated DATA")
+            .into_protocol_error(),
+    );
+    let (test, _) = body(move || Poll::Ready(Some(Err(local_frame_err.clone()))));
+    let mut retained = owners.register(test);
+    owners.close(graceful.clone());
+    let err = match poll(&mut retained) {
+        Poll::Ready(Some(Err(err))) => err,
+        other => panic!("expected preserved frame error, got {other:?}"),
+    };
+    assert_eq!(
+        err.http_protocol()
+            .and_then(crate::HttpProtocolError::h3_error_code),
+        Some(crate::HttpProtocolError::H3_FRAME_ERROR)
+    );
+
+    // Http3GoAway emitted during snapshot must not be downgraded to H3_NO_ERROR.
+    let owners2 = ResponseOwners::default();
+    let goaway_err =
+        crate::AioductError::HttpProtocol(crate::h3_transport::error::map_h3_remote_closing(8));
+    let (test2, _) = body(move || Poll::Ready(Some(Err(goaway_err.clone()))));
+    let mut retained2 = owners2.register(test2);
+    owners2.close(graceful);
+    let err2 = match poll(&mut retained2) {
+        Poll::Ready(Some(Err(err))) => err,
+        other => panic!("expected preserved GOAWAY error, got {other:?}"),
+    };
+    assert_eq!(
+        err2.http_protocol()
+            .and_then(crate::HttpProtocolError::h3_last_stream_id),
+        Some(8)
+    );
+}

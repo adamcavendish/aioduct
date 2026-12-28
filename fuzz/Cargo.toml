@@ -461,6 +461,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fuzz_h3_proto_qpack"
+path = "fuzz_targets/fuzz_h3_proto_qpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "fuzz_cli_untrusted_parsers"
 path = "fuzz_targets/fuzz_cli_untrusted_parsers.rs"
 test = false

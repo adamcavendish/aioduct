@@ -168,11 +168,12 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   media-type and parameter parsing, HTTP OWS-only `Content-Encoding` /
   `Content-Length` / `Age` validation, `Age` `u32::MAX` clamping, and the
   65,535-byte DNS payload cap.
-- `parse_h3_uni_stream`: fuzzes internal `aioduct::h3_uni_stream`
-  (`UniStreamTypeSniffer`, RFC 9000 §16 / RFC 9114 §§4.6, 6.2) with raw streams
-  and structure-aware 1/2/4/8-byte varint generators verifying chunk-boundary
-  invariance, minimal and non-minimal Push Stream (`0x01`) detection, early EOF
-  tolerance, single-emission semantics, and unknown/GREASE stream types.
+- `parse_h3_uni_stream`: fuzzes internal `aioduct::h3_proto::control::UniStreamHeaderDecoder`
+  and `h3_proto::varint::VarIntDecoder` (RFC 9000 §16 / RFC 9114 §§4.6, 6.2)
+  with raw streams and structure-aware 1/2/4/8-byte varint generators verifying
+  chunk-boundary invariance, minimal and non-minimal Push Stream (`0x01`)
+  detection, early EOF tolerance, single-emission semantics, and
+  unknown/GREASE stream types.
 - `parse_problem_details`: fuzzes `aioduct::problem` (RFC 9457 / RFC 9110 §8.3.1)
   and `aioduct::response` media-type `charset` resolution (RFC 9110 §§5.6.4,
   5.6.6, 8.3.1, 8.3.2) with raw and structure-aware generators verifying
@@ -427,15 +428,15 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   leaked pool slots, tasks, or timers.
 - `fuzz_h3_transport_lifecycle`: fuzzes internal zero-TLS `aioduct::h3_transport`
   state machines (`ownership`, `response`, `driver`, `lifecycle`, `error`,
-  `handshake`, `request`, and `quinn_adapter`'s `StreamRegistry` /
-  `WriteProgress` / `Admission`) with deterministic virtual clocks and
-  in-memory doubles verifying revocation and late-registration drop invariants,
-  reentrant `Drop`/`Wake` safety, response snapshot preservation and RFC 9114
-  head validation, driver terminal precedence and `EndpointLost` propagation,
-  `prefer_quinn_cause` and pool-retirement normalization, `H3_NO_ERROR` vs.
-  `H3_INTERNAL_ERROR` close-code selection, identity-failure and handshake
-  fallback classification, replay evidence, operation-prefix idempotence, and
-  zero leaked registrations or admission listeners.
+  `handshake`, `request`, and `connection`'s `WriteProgress` / `Admission`) with
+  deterministic virtual clocks and in-memory doubles verifying revocation and
+  late-registration drop invariants, reentrant `Drop`/`Wake` safety, response
+  snapshot preservation and RFC 9114 head validation, driver terminal precedence
+  and `EndpointLost` propagation, `prefer_quinn_cause` and pool-retirement
+  normalization, `H3_NO_ERROR` vs. `H3_INTERNAL_ERROR` close-code selection,
+  identity-failure and handshake fallback classification, replay evidence,
+  operation-prefix idempotence, and zero leaked registrations or admission
+  listeners.
 - `fuzz_upgrade_and_websocket`: fuzzes internal `aioduct::upgrade`
   (`local_handoff`, `managed`, `driver`, `observation`, and `mod.rs`) across
   both `SendMode` and `LocalMode` using deterministic in-memory fault-injecting
@@ -474,6 +475,16 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   flow-control/BDP bounds (`<= 2^31 - 1`), DoS limits, `GOAWAY`
   `last_stream_id` replayability invariants, and clean teardown on
   `ClientConnection`.
+- `fuzz_h3_proto_qpack`: fuzzes the in-house pure Sans-IO HTTP/3 protocol engine
+  (`aioduct::h3_proto::{varint, frame, settings, qpack, headers, control,
+  stream}`) with zero QUIC sockets, TLS, or sleeps across arbitrary chunk
+  boundaries: QUIC variable-length integer round-trips and chunk invariance
+  (RFC 9000 §16), zero-allocation unknown/GREASE frame skipping and truncated
+  frame `H3_FRAME_ERROR` detection, control stream `SETTINGS`/`GOAWAY`
+  validation and peer unidirectional stream classification (RFC 9114), QPACK
+  static-table field-section decoding with incremental `max_field_section_size`
+  bounds, `NeverIndexed` round-trip preservation, and peer QPACK encoder/decoder
+  stream validation (RFC 9204).
 - `fuzz_h2_transport_lifecycle`: fuzzes internal in-house HTTP/2 transport
   modules (`aioduct::h2_transport::{mod,state,driver,body,upgrade,error}`) across
   both `SendMode` and `!Send` `LocalMode` using deterministic in-memory

@@ -149,6 +149,21 @@ pub(super) struct DriverOutcome {
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl DriverOutcome {
+    /// Compute the fallback termination cause when the driver task is
+    /// cancelled or dropped without `poll_drive` returning `Poll::Ready`.
+    pub(super) fn cancel_cause(&self) -> HttpProtocolError {
+        failed_driver_cause(&self.lifecycle.quinn).unwrap_or_else(|| {
+            if self.lifecycle.tasks.retired_by_pool() {
+                match self.connection.close_reason() {
+                    None | Some(QuinnConnectionError::LocallyClosed) => pool_retired(),
+                    Some(error) => transport_cause(error),
+                }
+            } else {
+                driver_lost()
+            }
+        })
+    }
+
     pub(super) fn finish(mut self, cause: HttpProtocolError) {
         let cause = self.lifecycle.terminate(cause, &self.connection);
         if let Some(metrics) = self.metrics.take() {
@@ -162,16 +177,7 @@ impl DriverOutcome {
 impl Drop for DriverOutcome {
     fn drop(&mut self) {
         if let Some(metrics) = self.metrics.take() {
-            let cause = failed_driver_cause(&self.lifecycle.quinn).unwrap_or_else(|| {
-                if self.lifecycle.tasks.retired_by_pool() {
-                    match self.connection.close_reason() {
-                        None | Some(QuinnConnectionError::LocallyClosed) => pool_retired(),
-                        Some(error) => transport_cause(error),
-                    }
-                } else {
-                    driver_lost()
-                }
-            });
+            let cause = self.cancel_cause();
             let cause = self.lifecycle.terminate(cause, &self.connection);
             metrics.observe_closed(
                 (!cause.is_h3_no_error_equivalent()).then(|| connection_error(cause)),
@@ -305,12 +311,6 @@ impl HandshakeGuard {
             connection,
             armed: true,
         }
-    }
-
-    pub(super) fn adapter<R: crate::runtime::RuntimePoll>(
-        &self,
-    ) -> super::quinn_adapter::Connection {
-        super::quinn_adapter::Connection::new(&self.connection, R::now)
     }
 
     pub(super) fn disarm(mut self) {

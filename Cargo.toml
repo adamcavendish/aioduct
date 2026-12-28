@@ -40,7 +40,7 @@ futures-io = "0.3"
 futures-util = "0.3"
 getrandom = "0.4"
 h2 = "0.4.21"
-h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+h3 = "0.0.9"
 h3-quinn = "0.0.12"
 x509-parser = { version = "0.18", default-features = false }
 hex = "0.4"

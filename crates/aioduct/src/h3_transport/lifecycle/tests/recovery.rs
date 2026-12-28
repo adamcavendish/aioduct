@@ -69,21 +69,14 @@ async fn assert_original(
 
 async fn peer_settings<R: RuntimePoll>(
     peer: &quinn::Connection,
+    sender: &crate::h3_transport::H3Connection,
     control_prefix: &[u8],
-) -> (quinn::SendStream, Vec<quinn::RecvStream>) {
+) -> (quinn::SendStream, quinn::RecvStream) {
     let mut control = peer.open_uni().await.unwrap();
     control.write_all(control_prefix).await.unwrap();
-    // Receipt of the client's GREASE stream witnesses processing of SETTINGS.
-    let mut critical = Vec::new();
-    loop {
-        let mut uni = within::<R, _>(peer.accept_uni()).await.unwrap();
-        if uni.id().index() == 3 {
-            within::<R, _>(uni.read_to_end(4096)).await.unwrap();
-            break;
-        }
-        critical.push(uni);
-    }
-    (control, critical)
+    let client_control = within::<R, _>(peer.accept_uni()).await.unwrap();
+    within::<R, _>(sender.wait_peer_settings()).await;
+    (control, client_control)
 }
 
 async fn oversized_request<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
@@ -93,7 +86,7 @@ async fn oversized_request<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
         unreachable!()
     };
     // Control stream, SETTINGS frame, MAX_FIELD_SECTION_SIZE = 1024.
-    let _control = peer_settings::<R>(&peer, &[0, 4, 3, 6, 0x44, 0]).await;
+    let _control = peer_settings::<R>(&peer, sender, &[0, 4, 3, 6, 0x44, 0]).await;
     let uri: http::Uri = "https://localhost/headers".parse().unwrap();
     let polls = Arc::new(AtomicUsize::new(0));
     let mut req = request(&uri, Arc::new(()), polls.clone());
@@ -126,7 +119,7 @@ async fn oversized_request<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
         "{error:?}"
     );
     assert_eq!(polls.load(Ordering::SeqCst), 0);
-    assert_eq!(sender.request_streams.active(), 0);
+    assert_eq!(sender.active_streams.load(Ordering::SeqCst), 0);
     assert!(!connection_is_unusable(&error));
     assert!(!is_endpoint_failure(&error));
     assert_eq!(replay_evidence(&error), Some(H3ReplayEvidence::Ambiguous));
@@ -141,23 +134,15 @@ async fn oversized_request<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
         None,
     );
     let respond = async {
-        loop {
-            let (mut send, mut recv) = peer.accept_bi().await.unwrap();
-            // h3 allocates stream 0 before checking the limit. Only stream 4
-            // can carry the next request's HEADERS.
-            let bytes = recv.read_to_end(4096).await;
-            if recv.id().index() == 0 {
-                if let Ok(bytes) = bytes {
-                    assert!(bytes.is_empty());
-                }
-                continue;
-            }
-            assert_eq!(recv.id().index(), 1);
-            assert_eq!(bytes.unwrap().first(), Some(&1));
-            send.write_all(&[1, 3, 0, 0, 0xd9]).await.unwrap(); // :status 200
-            send.finish().unwrap();
-            break;
-        }
+        let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+        // Peer MAX_FIELD_SECTION_SIZE is checked before opening a QUIC stream,
+        // so the oversized request leaked zero stream IDs and the next request
+        // opens stream 0 cleanly.
+        assert_eq!(recv.id().index(), 0);
+        let bytes = recv.read_to_end(4096).await.unwrap();
+        assert_eq!(bytes.first(), Some(&1));
+        send.write_all(&[1, 3, 0, 0, 0xd9]).await.unwrap(); // :status 200
+        send.finish().unwrap();
     };
     let (response, ()) = within::<R, _>(futures_util::future::join(next, respond)).await;
     assert_eq!(response.unwrap().status(), http::StatusCode::OK);
@@ -172,10 +157,10 @@ async fn goaway<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, open_credit: u
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
-    let streams = sender.request_streams.clone();
+    let streams = sender.active_streams.clone();
     let uri = "https://localhost/upload".parse().unwrap();
     let identity = Arc::new(());
-    let (mut control, _critical) = peer_settings::<R>(&peer, &[0, 4, 0]).await;
+    let (mut control, _critical) = peer_settings::<R>(&peer, sender, &[0, 4, 0]).await;
     client.set_send_window(0);
     // Each future has its own waker. With one credit, one request is blocked
     // on its first write and its siblings are blocked on stream allocation.
@@ -202,12 +187,12 @@ async fn goaway<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, open_credit: u
         });
     }
     assert!(futures_util::poll!(openings.next()).is_pending());
-    assert_eq!(streams.active(), usize::from(open_credit > 0));
+    assert_eq!(streams.load(Ordering::SeqCst), usize::from(open_credit > 0));
     control.write_all(&[7, 1, 0]).await.unwrap();
     within::<R, _>(async { while openings.next().await.is_some() {} }).await;
-    assert_eq!(streams.active(), 0);
-    // A send starting after the driver has processed GOAWAY takes h3's
-    // method-scoped early return and likewise preserves the exact request.
+    assert_eq!(streams.load(Ordering::SeqCst), 0);
+    // A send starting after the driver has processed GOAWAY is rejected early
+    // by `Admission` and likewise preserves the exact request.
     let polls = Arc::new(AtomicUsize::new(0));
     let H3SendOutcome::Recovered { error, request } =
         crate::h3_transport::send_request_pooled::<R, _>(

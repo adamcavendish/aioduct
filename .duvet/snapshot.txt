@@ -3292,6 +3292,11 @@ SPECIFICATION: references/rfc/rfc9114.txt
     TEXT[!MUST,implementation,test]:    Endpoints MUST NOT initiate new requests or promise new pushes on the
     TEXT[!MUST,implementation,test]:    connection after receipt of a GOAWAY frame from the peer.  Clients
     TEXT[!MUST,implementation,test]:    MAY establish a new connection to send additional requests.
+    TEXT[implementation,test]: Upon receipt of a GOAWAY frame, if the client has already sent
+    TEXT[implementation,test]:       requests with a stream ID greater than or equal to the identifier
+    TEXT[implementation,test]:       contained in the GOAWAY frame, those requests will not be
+    TEXT[implementation,test]:       processed.  Clients can safely retry unprocessed requests on a
+    TEXT[implementation,test]:       different HTTP connection.
     TEXT[!MUST,implementation,test]:    Receiving a GOAWAY containing a larger identifier than previously
     TEXT[!MUST,implementation,test]:    received MUST be treated as a connection error of type H3_ID_ERROR.
     TEXT[!SHOULD,implementation,test]: An endpoint that completes a
@@ -3326,13 +3331,22 @@ SPECIFICATION: references/rfc/rfc9114.txt
   SECTION: [Control Streams](#section-6.2.1)
     TEXT[!MUST,implementation,test]: If the first frame of the control stream is any other frame
     TEXT[!MUST,implementation,test]:    type, this MUST be treated as a connection error of type
-    TEXT[!MUST,implementation,test]:    H3_MISSING_SETTINGS.  Only one control stream per peer is permitted;
+    TEXT[!MUST,implementation,test]:    H3_MISSING_SETTINGS.
+    TEXT[!MUST,implementation,test]: Only one control stream per peer is permitted;
     TEXT[!MUST,implementation,test]:    receipt of a second stream claiming to be a control stream MUST be
-    TEXT[!MUST,implementation,test]:    treated as a connection error of type H3_STREAM_CREATION_ERROR.  The
+    TEXT[!MUST,implementation,test]:    treated as a connection error of type H3_STREAM_CREATION_ERROR.
+    TEXT[!MUST,implementation,test]: The
     TEXT[!MUST,implementation,test]:    sender MUST NOT close the control stream, and the receiver MUST NOT
-    TEXT[!MUST,implementation,test]:    request that the sender close the control stream.  If either control
+    TEXT[!MUST,implementation,test]:    request that the sender close the control stream.
+    TEXT[!MUST,implementation,test]: If either control
     TEXT[!MUST,implementation,test]:    stream is closed at any point, this MUST be treated as a connection
     TEXT[!MUST,implementation,test]:    error of type H3_CLOSED_CRITICAL_STREAM.
+
+  SECTION: [Frame Layout](#section-7.1)
+    TEXT[!MUST,implementation,test]: A frame payload that contains additional bytes
+    TEXT[!MUST,implementation,test]:    after the identified fields or a frame payload that terminates before
+    TEXT[!MUST,implementation,test]:    the end of the identified fields MUST be treated as a connection
+    TEXT[!MUST,implementation,test]:    error of type H3_FRAME_ERROR.
 
   SECTION: [SETTINGS](#section-7.2.4)
     TEXT[!MUST,implementation,test]: If an endpoint receives a second SETTINGS
@@ -3360,6 +3374,40 @@ SPECIFICATION: references/rfc/rfc9114.txt
     TEXT[!MUST,implementation,test]:    of an unknown error code MUST be treated as equivalent to
     TEXT[!MUST,implementation,test]:    H3_NO_ERROR.  However, closing a stream can have other effects
     TEXT[!MUST,implementation,test]:    regardless of the error code; for example, see Section 4.1.
+
+SPECIFICATION: references/rfc/rfc9204.txt
+  SECTION: [Set Dynamic Table Capacity](#section-4.3.1)
+    TEXT[!MUST,implementation,test]: The decoder MUST treat a new dynamic table capacity
+    TEXT[!MUST,implementation,test]:    value that exceeds this limit as a connection error of type
+    TEXT[!MUST,implementation,test]:    QPACK_ENCODER_STREAM_ERROR.
+
+  SECTION: [Section Acknowledgment](#section-4.4.1)
+    TEXT[!MUST,implementation,test]:    If an encoder receives a Section Acknowledgment instruction referring
+    TEXT[!MUST,implementation,test]:    to a stream on which every encoded field section with a non-zero
+    TEXT[!MUST,implementation,test]:    Required Insert Count has already been acknowledged, this MUST be
+    TEXT[!MUST,implementation,test]:    treated as a connection error of type QPACK_DECODER_STREAM_ERROR.
+
+  SECTION: [Insert Count Increment](#section-4.4.3)
+    TEXT[!MUST,implementation,test]:    An encoder that receives an Increment field equal to zero, or one
+    TEXT[!MUST,implementation,test]:    that increases the Known Received Count beyond what the encoder has
+    TEXT[!MUST,implementation,test]:    sent, MUST treat this as a connection error of type
+    TEXT[!MUST,implementation,test]:    QPACK_DECODER_STREAM_ERROR.
+
+  SECTION: [Required Insert Count](#section-4.5.1.1)
+    TEXT[!MUST,implementation,test]: If the decoder encounters a value
+    TEXT[!MUST,implementation,test]:    of EncodedInsertCount that could not have been produced by a
+    TEXT[!MUST,implementation,test]:    conformant encoder, it MUST treat this as a connection error of type
+    TEXT[!MUST,implementation,test]:    QPACK_DECOMPRESSION_FAILED.
+
+  SECTION: [Base](#section-4.5.1.2)
+    TEXT[!MUST,implementation,test]: An endpoint MUST treat a field block
+    TEXT[!MUST,implementation,test]:    with a Sign bit of 1 as invalid if the value of Required Insert Count
+    TEXT[!MUST,implementation,test]:    is less than or equal to the value of Delta Base.
+
+  SECTION: [Never-Indexed Literals](#section-7.1.3)
+    TEXT[implementation,test]:    An encoder might also choose not to index values for fields that are
+    TEXT[implementation,test]:    considered to be highly valuable or sensitive to recovery, such as
+    TEXT[implementation,test]:    the Cookie or Authorization header fields.
 
 SPECIFICATION: references/rfc/rfc9250.txt
   SECTION: [Port Selection](#section-4.1.1)
@@ -3454,6 +3502,14 @@ SPECIFICATION: references/rfc/rfc9293.txt
     TEXT[implementation,test]:                be updated.  If (SND.WL1 < SEG.SEQ or (SND.WL1 = SEG.SEQ
     TEXT[implementation,test]:                and SND.WL2 =< SEG.ACK)), set SND.WND <- SEG.WND, set
     TEXT[implementation,test]:                SND.WL1 <- SEG.SEQ, and set SND.WL2 <- SEG.ACK.
+
+SPECIFICATION: references/rfc/rfc9297.txt
+  SECTION: [The SETTINGS_H3_DATAGRAM HTTP/3 Setting](#section-2.1.1)
+    TEXT[implementation,test]:    The value of the SETTINGS_H3_DATAGRAM setting MUST be either 0 or 1.
+    TEXT[implementation,test]:    A value of 0 indicates that the implementation is not willing to
+    TEXT[implementation,test]:    receive HTTP Datagrams.  If the SETTINGS_H3_DATAGRAM setting is
+    TEXT[implementation,test]:    received with a value that is neither 0 nor 1, the receiver MUST
+    TEXT[implementation,test]:    terminate the connection with error H3_SETTINGS_ERROR.
 
 SPECIFICATION: references/rfc/rfc9421.txt
   SECTION: [The Signature-Input HTTP Field](#section-4.1)

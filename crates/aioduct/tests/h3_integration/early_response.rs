@@ -432,24 +432,28 @@ async fn informational_heads_precede_the_final_h3_response() {
     // Keep a live sibling so the accepted abandoned-stream retirement policy
     // cannot retire the physical connection between these requests.
     let sibling = get("complete").await.unwrap();
-    assert!(
-        get("switch")
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("H3_MESSAGE_ERROR")
+    let switch = get("switch").await.unwrap_err();
+    assert_eq!(
+        switch
+            .http_protocol()
+            .and_then(aioduct::HttpProtocolError::h3_error_code),
+        Some(aioduct::HttpProtocolError::H3_MESSAGE_ERROR),
+        "{switch:?}"
+    );
+    let incomplete = get("incomplete").await.unwrap_err();
+    assert_eq!(
+        incomplete
+            .http_protocol()
+            .and_then(aioduct::HttpProtocolError::h3_error_code),
+        Some(aioduct::HttpProtocolError::H3_MESSAGE_ERROR),
+        "{incomplete:?}"
     );
     let response = get("complete").await.unwrap();
     assert_eq!(response.status(), http::StatusCode::OK);
     assert!(response.headers().get("x-intermediate").is_none());
     assert_eq!(response.text().await.unwrap(), "final");
     assert_eq!(sibling.text().await.unwrap(), "final");
-    assert_eq!((count.connections(), count.requests()), (1, 3));
-    let incomplete = get("incomplete").await.unwrap_err();
-    assert!(
-        incomplete.to_string().contains("H3_FRAME_UNEXPECTED"),
-        "{incomplete:?}"
-    );
+    assert_eq!((count.connections(), count.requests()), (1, 4));
 }
 
 #[tokio::test]

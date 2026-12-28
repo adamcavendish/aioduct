@@ -579,7 +579,6 @@ fn hooks_cannot_create_remove_or_change_extended_connect_protocol() {
     }
 }
 
-#[cfg(feature = "http3")]
 #[test]
 fn h3_extended_connect_protocol_is_rejected() {
     let mut request = parts(
@@ -587,7 +586,9 @@ fn h3_extended_connect_protocol_is_rejected() {
         "https://example.test/tunnel",
         http::Version::HTTP_3,
     );
-    request.extensions.insert(h3::ext::Protocol::CONNECT_UDP);
+    request
+        .extensions
+        .insert(crate::Protocol::from_static("connect-udp"));
 
     let error = capture_downstream_connect_protocol(&mut request).unwrap_err();
     assert!(

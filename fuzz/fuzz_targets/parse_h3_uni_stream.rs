@@ -81,9 +81,9 @@ fn fuzz_raw_uni_stream(data: &[u8]) {
 
     // 1. Chunking-independence oracle across arbitrary splits and 1-byte splits.
     let actual = check_chunk_independence(data, &splits)
-        .expect("UniStreamTypeSniffer chunk independence failed");
+        .expect("UniStreamHeaderDecoder chunk independence failed");
     let byte_by_byte = check_chunk_independence(data, &[1; 16])
-        .expect("UniStreamTypeSniffer 1-byte chunk independence failed");
+        .expect("UniStreamHeaderDecoder 1-byte chunk independence failed");
     assert_eq!(actual, byte_by_byte);
 
     // 2. Match against RFC 9000 §16 reference decoder.

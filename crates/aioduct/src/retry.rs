@@ -1596,6 +1596,7 @@ mod tests {
                 message: "goaway".to_owned(),
             }),
             AioductError::HttpProtocol(HttpProtocolError::Http3GoAway {
+                last_stream_id: 0,
                 message: "goaway".to_owned(),
             }),
             AioductError::HttpProtocol(HttpProtocolError::Http3StreamReset {
@@ -1719,7 +1720,12 @@ mod tests {
                 message: "closing locally".to_owned(),
             }),
             AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                code: Some(HttpProtocolError::H3_MESSAGE_ERROR),
                 message: "malformed".to_owned(),
+            }),
+            AioductError::HttpProtocol(HttpProtocolError::Http3AmbiguousRejection {
+                code: HttpProtocolError::H3_REQUEST_REJECTED,
+                message: "rejected after 100 Continue".to_owned(),
             }),
             AioductError::HttpProtocol(HttpProtocolError::QuicConnect {
                 kind: QuicConnectErrorKind::InvalidRemoteAddress,

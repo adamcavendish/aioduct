@@ -473,7 +473,7 @@ async fn parked_opening<R: RuntimePoll>(
     };
     let mut retained_sender = sender.clone();
     let lifecycle = sender.lifecycle.clone();
-    let streams = sender.request_streams.clone();
+    let streams = sender.active_streams.clone();
     let dropped = Arc::new(AtomicBool::new(false));
     let uri: http::Uri = "https://localhost/parked".parse().unwrap();
     let mut request = http::Request::post(uri.clone())
@@ -498,7 +498,7 @@ async fn parked_opening<R: RuntimePoll>(
     assert_eq!(lifecycle.requests.active(), 2, "raw sender + opening");
     let accepted = if matches!(mode, OpeningMode::HeaderWrite) {
         assert_eq!(
-            streams.active(),
+            streams.load(Ordering::SeqCst),
             1,
             "HEADERS must have opened a real stream"
         );
@@ -512,7 +512,7 @@ async fn parked_opening<R: RuntimePoll>(
     within::<R, _>(receipt.disposed()).await;
     assert!(dropped.load(Ordering::SeqCst), "{failure:?}/{mode:?}");
     assert_eq!(lifecycle.requests.active(), 0);
-    assert_eq!(streams.active(), 0);
+    assert_eq!(streams.load(Ordering::SeqCst), 0);
     assert!(!pooled.is_ready());
     assert!(!retained_sender.is_ready());
     drop(retained);
@@ -649,11 +649,13 @@ async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
         within::<R, _>(lifecycle.tasks.drained()).await;
         assert!(lifecycle.cause().unwrap().is_h3_no_error_equivalent());
         // A stream-specific rejection remains replay evidence even after loss.
-        let rejection = crate::h3_transport::request::prefer_driver_stream_error(
+        let rejection = crate::h3_transport::request::prefer_driver_error(
             crate::h3_transport::request::H3Operation::ReceiveResponse,
-            h3::error::StreamError::RemoteTerminate {
-                code: h3::error::Code::H3_REQUEST_REJECTED,
-            },
+            crate::error::AioductError::HttpProtocol(
+                crate::h3_transport::error::map_h3_stream_reset(
+                    crate::h3_proto::error::H3ErrorCode::H3_REQUEST_REJECTED.value(),
+                ),
+            ),
             &lifecycle,
         );
         assert_eq!(
@@ -964,11 +966,12 @@ async fn candidate_handle_disposal<R: RuntimePoll>(
     runtime: Arc<dyn quinn::Runtime>,
     exclusive: bool,
 ) {
+    use crate::h3_proto::headers::encode_request_headers;
     use crate::h3_transport::{
-        Endpoints, ExclusiveConfig, endpoint::SharedEndpoints, quinn_client_config,
+        Endpoints, ExclusiveConfig, connection::H3ClientDriver, endpoint::SharedEndpoints,
+        quinn_client_config,
     };
     use crate::runtime::transport::DialTicket;
-    use h3::quic::{BidiStream, Connection, OpenStreams, SendStream};
 
     let peer = endpoint(runtime.clone(), 16, 16);
     let remote = peer.local_addr().unwrap();
@@ -1007,16 +1010,29 @@ async fn candidate_handle_disposal<R: RuntimePoll>(
             assert_eq!(local, ep.for_addr(remote).unwrap().local_addr().unwrap());
         }
         let driver = handshake.connection.driver.clone();
-        let adapter = handshake.adapter::<R>();
+        let (h3_driver, sender) = H3ClientDriver::new(
+            &handshake.connection,
+            crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+            R::now,
+        )
+        .await
+        .unwrap();
         handshake.disarm();
-        let mut opener = Connection::<Bytes>::opener(&adapter);
-        let stream =
-            std::future::poll_fn(|cx| OpenStreams::<Bytes>::poll_open_bidi(&mut opener, cx))
-                .await
-                .unwrap();
-        let stopped = adapter.request_streams().take(stream.send_id()).unwrap();
-        let (send, recv) = stream.split();
-        drop((adapter, opener, send));
+        let wire = encode_request_headers(
+            &http::Method::GET,
+            &"https://localhost/".parse().unwrap(),
+            &http::HeaderMap::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        let opened = sender
+            .open_request(wire, http::Method::GET, None, None, None)
+            .await
+            .unwrap();
+        let stopped = opened.stopped;
+        let recv = opened.recv;
+        drop((h3_driver, sender, opened.send));
         server.close(0u32.into(), b"done");
         driver.disposed().await;
         let mut disposed = std::pin::pin!(receipt.disposed());

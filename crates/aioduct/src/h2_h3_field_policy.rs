@@ -1,8 +1,83 @@
+use std::borrow::Cow;
+
 use bytes::BytesMut;
-use http::header::{COOKIE, HeaderValue, TE};
+use http::header::{AUTHORIZATION, COOKIE, HeaderValue, PROXY_AUTHORIZATION, TE};
 use http::{HeaderMap, HeaderName, StatusCode, Version};
 
 use crate::error::AioductError;
+
+/// RFC 7541 §7.1.3 / RFC 9204 §7.1.3 threshold at or below which `Cookie`
+/// header values are encoded as never-indexed to avoid length side-channel
+/// leakage.
+pub(crate) const SENSITIVE_SHORT_COOKIE_MAX_LEN: usize = 20;
+
+/// Returns `true` when an outgoing HTTP/2 or HTTP/3 header field must be
+/// encoded as HPACK/QPACK never-indexed (`N = 1`) per RFC 7541 §7.1.3 /
+/// RFC 9204 §7.1.3.
+#[inline]
+pub(crate) fn is_sensitive_h2_h3_header(name: &HeaderName, value: &HeaderValue) -> bool {
+    value.is_sensitive()
+        || name == AUTHORIZATION
+        || name == PROXY_AUTHORIZATION
+        || (name == COOKIE && value.len() <= SENSITIVE_SHORT_COOKIE_MAX_LEN)
+}
+
+/// Whether asterisk-form `:path = "*"` is permitted (only for `OPTIONS`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AsteriskPath {
+    Forbid,
+    Allow,
+}
+
+/// Normalize and validate an outgoing HTTP/2 or HTTP/3 `:path` pseudo-header
+/// (RFC 9113 §8.3.1 / RFC 9114 §4.3.1).
+pub(crate) fn normalize_h2_h3_outgoing_path(
+    protocol: FieldProtocol,
+    path_and_query: Option<&str>,
+    asterisk: AsteriskPath,
+) -> Result<Cow<'_, str>, AioductError> {
+    let default_path = if asterisk == AsteriskPath::Allow {
+        "*"
+    } else {
+        "/"
+    };
+    let Some(pq) = path_and_query else {
+        return Ok(Cow::Borrowed(default_path));
+    };
+    if pq.is_empty() {
+        return Ok(Cow::Borrowed(default_path));
+    }
+    if pq == "*" {
+        return if asterisk == AsteriskPath::Allow {
+            Ok(Cow::Borrowed("*"))
+        } else {
+            Err(AioductError::InvalidUrl(format!(
+                "{} asterisk-form `:path` is valid only for OPTIONS",
+                protocol.name()
+            )))
+        };
+    }
+    if pq.starts_with('/') {
+        return Ok(Cow::Borrowed(pq));
+    }
+    if pq.starts_with('?') {
+        return Ok(Cow::Owned(format!("/{pq}")));
+    }
+    Err(AioductError::InvalidUrl(format!(
+        "{} `:path` must start with `/`",
+        protocol.name()
+    )))
+}
+
+/// Strictly parse one HTTP/2 or HTTP/3 `Content-Length` field value (`1*DIGIT`,
+/// RFC 9110 §8.6).
+pub(crate) fn parse_strict_content_length_value(value: &HeaderValue) -> Result<u64, &'static str> {
+    let s = value.to_str().map_err(|_| "non-ASCII Content-Length")?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid Content-Length");
+    }
+    s.parse::<u64>().map_err(|_| "Content-Length overflow")
+}
 
 /// Define a compile-time O(1) lowercase string-literal matcher alongside its
 /// canonical test/fuzz slice from a single source of truth.

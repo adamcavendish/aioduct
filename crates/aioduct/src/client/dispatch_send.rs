@@ -219,39 +219,40 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             sb_state.fresh_after_pooled_recovery = fresh_after_pooled_recovery;
             sb_state.pool_miss_recorded = pool_miss_recorded;
             sb_state.pool_lookup_observed = pool_lookup_observed;
-            let outcome = Box::pin(self.try_dispatch_https_service_binding(
-                request,
-                &mut sb_state,
-                service_binding::SendServiceBindingContext {
-                    base_pool_key: &pool_key,
-                    direct: &direct,
-                    effective_protocol,
-                    version_fallback,
-                    #[cfg(feature = "http3")]
-                    h3_alt_svc: h3_alt_svc.as_ref(),
-                    #[cfg(feature = "http3")]
-                    prior_failed_quic: None,
-                    can_use_pooled_connection,
-                    can_stale_retry,
-                    replay_policy,
-                    #[cfg(feature = "http3")]
-                    body_replayability,
-                    original_uri,
-                    replay_body,
-                    timeouts,
-                    write_timeout,
-                    first_byte_timeout,
-                    sign_stale_retries,
-                    attempt_observer,
-                    budget: stale_replay_budget,
-                    retry_peers: retry_peers.as_deref_mut(),
-                    capture_retry_after_receipt,
-                    capture_cache_request_time,
-                    alias_tls: sb_alias_tls,
-                    excluded: excluded.as_deref(),
-                },
-            ))
-            .await?;
+            let outcome = self
+                .try_dispatch_https_service_binding(
+                    request,
+                    &mut sb_state,
+                    service_binding::SendServiceBindingContext {
+                        base_pool_key: &pool_key,
+                        direct: &direct,
+                        effective_protocol,
+                        version_fallback,
+                        #[cfg(feature = "http3")]
+                        h3_alt_svc: h3_alt_svc.as_ref(),
+                        #[cfg(feature = "http3")]
+                        prior_failed_quic: None,
+                        can_use_pooled_connection,
+                        can_stale_retry,
+                        replay_policy,
+                        #[cfg(feature = "http3")]
+                        body_replayability,
+                        original_uri,
+                        replay_body,
+                        timeouts,
+                        write_timeout,
+                        first_byte_timeout,
+                        sign_stale_retries,
+                        attempt_observer,
+                        budget: stale_replay_budget,
+                        retry_peers: retry_peers.as_deref_mut(),
+                        capture_retry_after_receipt,
+                        capture_cache_request_time,
+                        alias_tls: sb_alias_tls,
+                        excluded: excluded.as_deref(),
+                    },
+                )
+                .await?;
             connection_deadline = sb_state.connection_deadline;
             recovery = sb_state.recovery;
             fresh_after_pooled_recovery = sb_state.fresh_after_pooled_recovery;
@@ -833,7 +834,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     connection_observation,
                     || route_is_current(&pool_key),
                 );
-                acquired_h3 = match std::pin::pin!(connect).await {
+                acquired_h3 = match connect.await {
                     Ok(Some(acquired)) => Some(acquired),
                     Ok(None) => {
                         return Ok(h3::reroute(
@@ -899,36 +900,37 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 sb_state.fresh_after_pooled_recovery = fresh_after_pooled_recovery;
                 sb_state.pool_miss_recorded = pool_miss_recorded;
                 sb_state.pool_lookup_observed = pool_lookup_observed;
-                let outcome = Box::pin(self.try_dispatch_https_service_binding(
-                    request,
-                    &mut sb_state,
-                    service_binding::SendServiceBindingContext {
-                        base_pool_key: &pool_key,
-                        direct: &direct,
-                        effective_protocol,
-                        version_fallback,
-                        h3_alt_svc: None,
-                        prior_failed_quic: failed_alt_svc_quic.take(),
-                        can_use_pooled_connection,
-                        can_stale_retry,
-                        replay_policy,
-                        body_replayability,
-                        original_uri,
-                        replay_body,
-                        timeouts,
-                        write_timeout,
-                        first_byte_timeout,
-                        sign_stale_retries,
-                        attempt_observer,
-                        budget: stale_replay_budget,
-                        retry_peers: retry_peers.as_deref_mut(),
-                        capture_retry_after_receipt,
-                        capture_cache_request_time,
-                        alias_tls: sb_alias_tls,
-                        excluded: excluded.as_deref(),
-                    },
-                ))
-                .await?;
+                let outcome = self
+                    .try_dispatch_https_service_binding(
+                        request,
+                        &mut sb_state,
+                        service_binding::SendServiceBindingContext {
+                            base_pool_key: &pool_key,
+                            direct: &direct,
+                            effective_protocol,
+                            version_fallback,
+                            h3_alt_svc: None,
+                            prior_failed_quic: failed_alt_svc_quic.take(),
+                            can_use_pooled_connection,
+                            can_stale_retry,
+                            replay_policy,
+                            body_replayability,
+                            original_uri,
+                            replay_body,
+                            timeouts,
+                            write_timeout,
+                            first_byte_timeout,
+                            sign_stale_retries,
+                            attempt_observer,
+                            budget: stale_replay_budget,
+                            retry_peers: retry_peers.as_deref_mut(),
+                            capture_retry_after_receipt,
+                            capture_cache_request_time,
+                            alias_tls: sb_alias_tls,
+                            excluded: excluded.as_deref(),
+                        },
+                    )
+                    .await?;
                 connection_deadline = sb_state.connection_deadline;
                 recovery = sb_state.recovery;
                 fresh_after_pooled_recovery = sb_state.fresh_after_pooled_recovery;

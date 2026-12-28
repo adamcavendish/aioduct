@@ -1,20 +1,27 @@
+#[cfg(feature = "tokio")]
 use std::io::ErrorKind;
 use std::net::UdpSocket;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use aioduct_test_server::tls::TlsCert;
+#[cfg(feature = "tokio")]
 use bytes::Bytes;
 
-use super::driver::DriverTermination;
-use super::error::from_driver_termination;
+#[cfg(feature = "tokio")]
 use crate::AioductError;
+
+#[cfg(feature = "tokio")]
+use super::driver::DriverTermination;
+#[cfg(feature = "tokio")]
+use super::error::from_driver_termination;
 
 fn localhost_cert() -> &'static TlsCert {
     static CERT: OnceLock<TlsCert> = OnceLock::new();
     CERT.get_or_init(|| aioduct_test_server::tls::generate_self_signed(&["localhost"]))
 }
 
+#[cfg(feature = "tokio")]
 pub(crate) fn udp_endpoint_loss() -> AioductError {
     let exit = DriverTermination::Io(Arc::new(ErrorKind::HostUnreachable.into()));
     let lost = DriverTermination::EndpointLost(Arc::new(exit));
@@ -98,6 +105,7 @@ pub(crate) fn endpoint_on(
     endpoint
 }
 
+#[cfg(feature = "tokio")]
 pub(crate) async fn accept_request(
     server: &quinn::Endpoint,
 ) -> (
@@ -114,6 +122,7 @@ pub(crate) async fn accept_request(
     (conn, h3, request)
 }
 
+#[cfg(feature = "tokio")]
 pub(crate) async fn accept_sse(
     server: &quinn::Endpoint,
 ) -> (

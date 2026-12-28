@@ -287,26 +287,15 @@ fn next_lifecycle_op(u: &mut Unstructured<'_>) -> FuzzLifecycleOp {
 }
 
 fn next_registry_op(u: &mut Unstructured<'_>) -> FuzzRegistryOp {
-    match u.int_in_range(0..=8).unwrap_or(0) {
-        0 => FuzzRegistryOp::Insert {
-            id: u.int_in_range(0..=16).unwrap_or(0),
-        },
-        1 => FuzzRegistryOp::Take {
-            id: u.int_in_range(0..=16).unwrap_or(0),
-        },
-        2 => FuzzRegistryOp::DropReg {
-            index: u.arbitrary().unwrap_or(0),
-        },
-        3 => FuzzRegistryOp::SetContext(u.arbitrary().unwrap_or(0)),
-        4 => FuzzRegistryOp::TakeContext,
-        5 => FuzzRegistryOp::RecordWrite {
+    match u.int_in_range(0..=3).unwrap_or(0) {
+        0 => FuzzRegistryOp::RecordWrite {
             amount: u.int_in_range(0..=4096).unwrap_or(16),
             advance_ns: u.int_in_range(0..=1_000_000).unwrap_or(100),
         },
-        6 => FuzzRegistryOp::RecordFirstHeaders {
+        1 => FuzzRegistryOp::RecordFirstHeaders {
             advance_ns: u.int_in_range(0..=1_000_000).unwrap_or(100),
         },
-        7 => FuzzRegistryOp::DriveAdmission {
+        2 => FuzzRegistryOp::DriveAdmission {
             goaway: u.arbitrary().unwrap_or(false),
             terminal: u.arbitrary().unwrap_or(false),
         },
