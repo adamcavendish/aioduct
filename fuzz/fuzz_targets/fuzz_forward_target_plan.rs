@@ -1,13 +1,15 @@
 #![no_main]
 
 use aioduct::__fuzz::forward::{
-    FuzzHookMutation, FuzzProtocolHint, check_forward_dispatch_pipeline,
-    check_request_target_and_scheme,
+    FuzzDriverResponseKind, FuzzDriverScenario, FuzzHookMutation, FuzzModSpec, FuzzProtocolHint,
+    check_forward_dispatch_pipeline, check_forward_driver_local, check_forward_driver_send,
+    check_forward_mod_internals, check_request_target_and_scheme,
 };
 use aioduct::Protocol;
 use arbitrary::Unstructured;
+use bytes::Bytes;
 use http::header::{HeaderMap, HeaderName, HeaderValue};
-use http::{Method, Uri, Version};
+use http::{Method, StatusCode, Uri, Version};
 use libfuzzer_sys::fuzz_target;
 
 const URIS: &[&str] = &[
@@ -32,6 +34,15 @@ const UPSTREAMS: &[&str] = &[
     "https://upstream.example:8443/api/",
     "http://[::1]:9000/v2",
     "ftp://upstream.example/bad",
+    "not a uri",
+];
+
+const DOWNSTREAM_TARGETS: &[&str] = &[
+    "http://downstream.test/resource?q=1",
+    "http://downstream.test",
+    "https://downstream.test:8443/tunnel",
+    "/relative/only",
+    "bad uri",
 ];
 
 const PROTOCOLS: &[&str] = &[
@@ -55,7 +66,10 @@ const HEADER_NAMES: &[&str] = &[
     "transfer-encoding",
     "authorization",
     "cookie",
+    "content-digest",
     "x-hop-secret",
+    "x-keep",
+    "x-drop",
     "x-custom",
 ];
 
@@ -75,8 +89,20 @@ const HEADER_VALUES: &[&str] = &[
     "x-checksum",
     "5",
     "chunked",
+    "sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=:",
     "Bearer secret",
     "",
+];
+
+const STATUSES: &[StatusCode] = &[
+    StatusCode::SWITCHING_PROTOCOLS,
+    StatusCode::OK,
+    StatusCode::NO_CONTENT,
+    StatusCode::RESET_CONTENT,
+    StatusCode::NOT_MODIFIED,
+    StatusCode::BAD_REQUEST,
+    StatusCode::NOT_FOUND,
+    StatusCode::BAD_GATEWAY,
 ];
 
 fn pick_method(u: &mut Unstructured<'_>) -> Method {
@@ -109,6 +135,29 @@ fn pick_hint(u: &mut Unstructured<'_>) -> FuzzProtocolHint {
         4 => FuzzProtocolHint::H2c,
         5 => FuzzProtocolHint::AdaptiveH2c,
         _ => FuzzProtocolHint::Http3,
+    }
+}
+
+fn pick_status(u: &mut Unstructured<'_>) -> StatusCode {
+    let idx = u.int_in_range(0..=(STATUSES.len() - 1)).unwrap_or(1);
+    STATUSES[idx]
+}
+
+fn pick_response_kind(u: &mut Unstructured<'_>) -> FuzzDriverResponseKind {
+    match u.int_in_range(0..=12).unwrap_or(0) {
+        0 => FuzzDriverResponseKind::OkFixed,
+        1 => FuzzDriverResponseKind::OkChunkedTrailers,
+        2 => FuzzDriverResponseKind::NoContent,
+        3 => FuzzDriverResponseKind::NotModified,
+        4 => FuzzDriverResponseKind::HeadOk,
+        5 => FuzzDriverResponseKind::SwitchingProtocols,
+        6 => FuzzDriverResponseKind::ConnectOk,
+        7 => FuzzDriverResponseKind::MalformedWire,
+        8 => FuzzDriverResponseKind::StalledHeaders,
+        9 => FuzzDriverResponseKind::StalledBody,
+        10 => FuzzDriverResponseKind::ImmediateEof,
+        11 => FuzzDriverResponseKind::ConnectRefused,
+        _ => FuzzDriverResponseKind::ReadReset,
     }
 }
 
@@ -161,12 +210,109 @@ fn pick_header_name_list(u: &mut Unstructured<'_>, max: usize) -> Vec<HeaderName
     out
 }
 
-fuzz_target!(|data: &[u8]| {
-    if data.is_empty() || data.len() > 8192 {
-        return;
+fn pick_chunks(u: &mut Unstructured<'_>, max_chunks: usize) -> Vec<Bytes> {
+    let count = u.int_in_range(0..=max_chunks).unwrap_or(0);
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let raw: Vec<u8> = u.arbitrary().unwrap_or_default();
+        out.push(Bytes::copy_from_slice(&raw[..raw.len().min(64)]));
     }
+    out
+}
 
-    // Raw URI probe against request_target & scheme helpers.
+fn pick_driver_scenario(u: &mut Unstructured<'_>) -> FuzzDriverScenario {
+    let method = pick_method(u);
+    let path_and_query = if u.arbitrary::<bool>().unwrap_or(true) {
+        let paths = [
+            "/",
+            "/api/users?active=true",
+            "/api/items",
+            "/ws",
+            "/stream/data",
+        ];
+        let idx = u.int_in_range(0..=(paths.len() - 1)).unwrap_or(0);
+        paths[idx].to_owned()
+    } else {
+        let raw: String = u.arbitrary().unwrap_or_default();
+        raw.chars().take(48).collect()
+    };
+    let response_kind = pick_response_kind(u);
+    let response_body = {
+        let raw: Vec<u8> = u.arbitrary().unwrap_or_default();
+        Bytes::copy_from_slice(&raw[..raw.len().min(128)])
+    };
+    let request_body = {
+        let raw: Vec<u8> = u.arbitrary().unwrap_or_default();
+        Bytes::copy_from_slice(&raw[..raw.len().min(64)])
+    };
+    let oneshot_request_body = u.arbitrary::<bool>().unwrap_or(false);
+    let chunk_limit = u.int_in_range(1..=64).unwrap_or(16);
+    let strip_prefix = u
+        .arbitrary::<bool>()
+        .unwrap_or(false)
+        .then(|| "/api".to_owned());
+    let preserve_host = u.arbitrary::<bool>().unwrap_or(false);
+    let disable_observation = u.arbitrary::<bool>().unwrap_or(false);
+    let without_message_signature = u.arbitrary::<bool>().unwrap_or(false);
+    let client_message_signature = u.arbitrary::<bool>().unwrap_or(false);
+    let response_content_digest = u
+        .arbitrary::<bool>()
+        .unwrap_or(false)
+        .then(|| u.int_in_range(0..=256).unwrap_or(64));
+    let response_sig_sync = u.arbitrary::<bool>().unwrap_or(false);
+    let response_sig_async = u.arbitrary::<bool>().unwrap_or(false);
+    let on_request_hook = u.arbitrary::<u8>().unwrap_or(0);
+    let on_response_hook = u.arbitrary::<u8>().unwrap_or(0);
+    let timeout_ms = u
+        .arbitrary::<bool>()
+        .unwrap_or(false)
+        .then(|| u.int_in_range(1..=40).unwrap_or(10));
+    let connect_timeout_ms = u
+        .arbitrary::<bool>()
+        .unwrap_or(false)
+        .then(|| u.int_in_range(1..=40).unwrap_or(10));
+    let first_byte_timeout_ms = u
+        .arbitrary::<bool>()
+        .unwrap_or(false)
+        .then(|| u.int_in_range(1..=40).unwrap_or(10));
+    let write_timeout_ms = u
+        .arbitrary::<bool>()
+        .unwrap_or(false)
+        .then(|| u.int_in_range(1..=40).unwrap_or(10));
+    let read_timeout_ms = u
+        .arbitrary::<bool>()
+        .unwrap_or(false)
+        .then(|| u.int_in_range(1..=40).unwrap_or(10));
+    let is_upgrade = u.arbitrary::<bool>().unwrap_or(false);
+
+    FuzzDriverScenario {
+        method,
+        path_and_query,
+        response_kind,
+        response_body,
+        request_body,
+        oneshot_request_body,
+        chunk_limit,
+        strip_prefix,
+        preserve_host,
+        disable_observation,
+        without_message_signature,
+        client_message_signature,
+        response_content_digest,
+        response_sig_sync,
+        response_sig_async,
+        on_request_hook,
+        on_response_hook,
+        timeout_ms,
+        connect_timeout_ms,
+        first_byte_timeout_ms,
+        write_timeout_ms,
+        read_timeout_ms,
+        is_upgrade,
+    }
+}
+
+fn run_track_0_target_and_plan(data: &[u8]) {
     if let Ok(raw_str) = std::str::from_utf8(data)
         && let Ok(uri) = raw_str.trim().parse::<Uri>()
     {
@@ -192,7 +338,6 @@ fuzz_target!(|data: &[u8]| {
         check_request_target_and_scheme(Method::CONNECT, Version::HTTP_11, uri, h, None);
     }
 
-    // Structured full rewrite + ForwardDispatchPlan pipeline fuzzing.
     let mut u = Unstructured::new(data);
     let method = pick_method(&mut u);
     let version = pick_version(&mut u);
@@ -270,4 +415,105 @@ fuzz_target!(|data: &[u8]| {
         hook,
         deferred_version,
     );
+}
+
+fn run_track_1_mod_internals(data: &[u8]) {
+    let mut u = Unstructured::new(data);
+    let method = pick_method(&mut u);
+    let version = pick_version(&mut u);
+    let uri = pick_uri(&mut u, URIS);
+    let headers = build_headers(&mut u, 8);
+    let upstream_idx = u.int_in_range(0..=(UPSTREAMS.len() - 1)).unwrap_or(0);
+    let upstream_raw = UPSTREAMS[upstream_idx].to_owned();
+    let strip_prefix = u
+        .arbitrary::<bool>()
+        .unwrap_or(false)
+        .then(|| "/api".to_owned());
+    let preserve_host = u.arbitrary::<bool>().unwrap_or(false);
+    let downstream_target_raw = u.arbitrary::<bool>().unwrap_or(false).then(|| {
+        let idx = u
+            .int_in_range(0..=(DOWNSTREAM_TARGETS.len() - 1))
+            .unwrap_or(0);
+        DOWNSTREAM_TARGETS[idx].to_owned()
+    });
+    let use_h2c = u.arbitrary::<bool>().unwrap_or(false);
+    let use_adaptive_h2c = u.arbitrary::<bool>().unwrap_or(false);
+    let use_upgrade = u.arbitrary::<bool>().unwrap_or(false);
+    let disable_observation = u.arbitrary::<bool>().unwrap_or(false);
+    let without_message_signature = u.arbitrary::<bool>().unwrap_or(false);
+    let has_timeouts = u.arbitrary::<bool>().unwrap_or(false);
+    let response_status = pick_status(&mut u);
+    let response_version = pick_version(&mut u);
+    let response_headers = build_headers(&mut u, 6);
+    let response_chunks = pick_chunks(&mut u, 3);
+    let response_trailers = build_headers(&mut u, 3);
+    let digest_max_bytes = u
+        .arbitrary::<bool>()
+        .unwrap_or(false)
+        .then(|| u.int_in_range(0..=128).unwrap_or(32));
+    let response_sig_mode = u
+        .arbitrary::<bool>()
+        .unwrap_or(false)
+        .then(|| u.arbitrary::<u8>().unwrap_or(0));
+    let hook_mode = u.arbitrary::<u8>().unwrap_or(0);
+    let use_read_timeout = u.arbitrary::<bool>().unwrap_or(false);
+    let use_oneshot_body = u.arbitrary::<bool>().unwrap_or(false);
+    let content_length_override = u.arbitrary::<bool>().unwrap_or(false).then(|| {
+        let vals = ["0", "5", "999", "invalid"];
+        let idx = u.int_in_range(0..=(vals.len() - 1)).unwrap_or(0);
+        vals[idx].to_owned()
+    });
+    let test_trailer_body_error_mode = u.arbitrary::<u8>().unwrap_or(0);
+    let test_deferred_te_mode = u.arbitrary::<u8>().unwrap_or(0);
+
+    check_forward_mod_internals(FuzzModSpec {
+        method,
+        version,
+        uri,
+        headers,
+        upstream_raw,
+        strip_prefix,
+        preserve_host,
+        downstream_target_raw,
+        use_h2c,
+        use_adaptive_h2c,
+        use_upgrade,
+        disable_observation,
+        without_message_signature,
+        has_timeouts,
+        response_status,
+        response_version,
+        response_headers,
+        response_chunks,
+        response_trailers,
+        digest_max_bytes,
+        response_sig_mode,
+        hook_mode,
+        use_read_timeout,
+        use_oneshot_body,
+        content_length_override,
+        test_trailer_body_error_mode,
+        test_deferred_te_mode,
+    });
+}
+
+fuzz_target!(|data: &[u8]| {
+    if data.is_empty() || data.len() > 8192 {
+        return;
+    }
+
+    let track = data[0] % 4;
+    let payload = &data[1..];
+    match track {
+        0 => run_track_0_target_and_plan(payload),
+        1 => run_track_1_mod_internals(payload),
+        2 => {
+            let mut u = Unstructured::new(payload);
+            check_forward_driver_send(pick_driver_scenario(&mut u));
+        }
+        _ => {
+            let mut u = Unstructured::new(payload);
+            check_forward_driver_local(pick_driver_scenario(&mut u));
+        }
+    }
 });
