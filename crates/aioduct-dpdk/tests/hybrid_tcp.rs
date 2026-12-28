@@ -304,10 +304,13 @@ fn make_self_signed_tls(alpn: Vec<Vec<u8>>) -> (tokio_rustls::TlsAcceptor, Certi
     let cert_der = cert.cert.der().clone();
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
 
-    let mut server_cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der.clone()], key_der)
-        .unwrap();
+    let mut server_cfg =
+        rustls::ServerConfig::builder_with_provider(aioduct_test_server::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der.clone()], key_der)
+            .unwrap();
     server_cfg.alpn_protocols = alpn;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
     let client_cert = Certificate::from_der(cert_der.to_vec());
@@ -322,10 +325,13 @@ fn make_dpdk_h3_server_tls() -> quinn::ServerConfig {
     let cert_der = cert.cert.der().clone();
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
 
-    let mut server_tls = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .unwrap();
+    let mut server_tls =
+        rustls::ServerConfig::builder_with_provider(aioduct_test_server::tls::crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
     server_tls.alpn_protocols = vec![b"h3".to_vec()];
     let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));

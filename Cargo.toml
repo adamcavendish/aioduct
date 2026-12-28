@@ -40,8 +40,8 @@ futures-io = "0.3"
 futures-util = "0.3"
 getrandom = "0.4"
 h2 = "0.4.21"
-h3 = { version = "0.0.8", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
-h3-quinn = "0.0.10"
+h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+h3-quinn = "0.0.12"
 x509-parser = { version = "0.18", default-features = false }
 hex = "0.4"
 http = "1"
@@ -62,11 +62,11 @@ parking_lot = "0.13"
 percent-encoding = "2"
 pin-project-lite = "0.2"
 quick-xml = "0.42"
-quinn = { version = "0.11.12", git = "https://github.com/quinn-rs/quinn", rev = "6cbe088396c45e7e443295966b463814d467f90a", default-features = false }
+quinn = { version = "0.11.12", git = "https://github.com/quinn-rs/quinn", rev = "ae95a333f7e3c56406b357b013438a75abbdf94d", default-features = false }
 ratatui = "0.30"
 rcgen = "0.14"
 rustix = "1"
-rustls = { version = "0.23", default-features = false }
+rustls = { version = "0.23.49", default-features = false }
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
 scoped-tls = "1"
@@ -101,7 +101,7 @@ debug = false
 
 # h3-quinn in the test peer must use the same Quinn types as the client.
 [patch.crates-io]
-quinn = { git = "https://github.com/quinn-rs/quinn", rev = "6cbe088396c45e7e443295966b463814d467f90a" }
+quinn = { git = "https://github.com/quinn-rs/quinn", rev = "ae95a333f7e3c56406b357b013438a75abbdf94d" }
 
 [profile.release]
 lto = "thin"

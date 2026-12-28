@@ -1433,6 +1433,26 @@ mod tests {
     }
 
     #[test]
+    fn remote_quic_connection_closed_maps_to_remote_quic_transport_error() {
+        use h3::error::ConnectionError;
+        use h3::quic::ConnectionErrorIncoming;
+
+        let mapped = super::super::error::from_h3_connection_error(ConnectionError::Remote(
+            ConnectionErrorIncoming::ConnectionClosed { error_code: 0x0a },
+        ));
+        assert_eq!(
+            mapped,
+            HttpProtocolError::QuicTransport {
+                origin: crate::error::PeerOrigin::Remote,
+                error_code: 0x0a,
+                frame_type: None,
+                reason: String::new(),
+            }
+        );
+        assert!(!mapped.is_h3_no_error_equivalent());
+    }
+
+    #[test]
     fn h3_admission_error_code_constants_match_upstream_h3_codes() {
         use h3::error::Code;
 

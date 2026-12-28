@@ -19,7 +19,7 @@ bytes = "1"
 http = "1"
 hyper = "1"
 libfuzzer-sys = "0.4"
-quinn = { git = "https://github.com/quinn-rs/quinn", rev = "6cbe088396c45e7e443295966b463814d467f90a", default-features = false }
+quinn = { git = "https://github.com/quinn-rs/quinn", rev = "ae95a333f7e3c56406b357b013438a75abbdf94d", default-features = false }
 
 [[bin]]
 name = "parse_link_headers"

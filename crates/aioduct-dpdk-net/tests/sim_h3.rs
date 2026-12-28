@@ -125,14 +125,19 @@ impl H3UdpSocketFactory for SimUdpFactory {
 }
 
 fn make_self_signed_tls() -> (quinn::ServerConfig, rustls::ClientConfig) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    #[allow(deprecated, reason = "simulated H3 test explicitly uses ring")]
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.clone().install_default();
+    let provider = Arc::new(provider);
     let cert =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "10.42.0.2".to_owned()])
             .unwrap();
     let cert_der = cert.cert.der().clone();
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
 
-    let mut server_tls = rustls::ServerConfig::builder()
+    let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![cert_der.clone()], key_der)
         .unwrap();
@@ -148,7 +153,9 @@ fn make_self_signed_tls() -> (quinn::ServerConfig, rustls::ClientConfig) {
 
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert_der).unwrap();
-    let mut client_tls = rustls::ClientConfig::builder()
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth();
     client_tls.alpn_protocols = vec![b"h3".to_vec()];
