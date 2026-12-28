@@ -1,10 +1,13 @@
+use std::sync::atomic::AtomicUsize;
+
 use bytes::Buf as _;
 use futures_util::future::join;
 use http::{Method, Request, Response, StatusCode, Uri};
 
-use super::*;
-use crate::AioductError;
 use crate::pool::ActiveStreamPermit;
+use crate::{AioductError, HttpProtocolError, HttpProtocolVersion, PeerOrigin};
+
+use super::*;
 
 fn empty_body() -> BoxBodySend {
     crate::body::RequestBody::<crate::mode::SendMode>::Buffered(Bytes::new()).into_box_body()
@@ -1430,4 +1433,1011 @@ async fn oversized_streaming_request_resets_upload_instead_of_sending_excess_dat
     );
     let _ = done_tx.send(());
     within::<TokioRuntime, _>(server).await.unwrap();
+}
+
+fn h3_raw_frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    crate::h3_proto::varint::encode_vec(frame_type, &mut out);
+    crate::h3_proto::varint::encode_vec(payload.len() as u64, &mut out);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn h3_raw_qpack_headers(fields: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut qpack = Vec::new();
+    crate::h3_proto::qpack::encode_empty_prefix(&mut qpack);
+    for &(name, value) in fields {
+        crate::h3_proto::qpack::encode_field_line(
+            &mut qpack,
+            name,
+            value,
+            crate::h3_proto::qpack::Indexing::Default,
+        );
+    }
+    h3_raw_frame(crate::h3_proto::frame::FRAME_HEADERS, &qpack)
+}
+
+#[tokio::test]
+async fn truncated_data_frame_at_clean_fin_closes_with_h3_frame_error_without_panic() {
+    //= references/rfc/rfc9114.txt#section-7.1
+    //= type=test
+    //# A frame payload that contains additional bytes
+    //# after the identified fields or a frame payload that terminates before
+    //# the end of the identified fields MUST be treated as a connection
+    //# error of type H3_FRAME_ERROR.
+    let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let group = pooled.task_group.clone().unwrap();
+    let HttpConnection::H3(sender) = &mut pooled.conn else {
+        unreachable!()
+    };
+
+    let server_peer = peer.clone();
+    let server = tokio::spawn(async move {
+        let mut control = server_peer.open_uni().await.unwrap();
+        control.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+        let (mut send, mut recv) = server_peer.accept_bi().await.unwrap();
+        let _ = recv.read_to_end(4096).await;
+        // Valid :status 200 HEADERS followed by DATA frame declaring 10 bytes
+        // with only 3 bytes before clean stream FIN.
+        let mut wire = h3_raw_qpack_headers(&[(b":status", b"200")]);
+        wire.extend_from_slice(&[0x00, 10, b'a', b'b', b'c']);
+        send.write_all(&wire).await.unwrap();
+        send.finish().unwrap();
+        assert_peer_application_close(&server_peer, 0x106).await; // H3_FRAME_ERROR
+        drop(control);
+    });
+
+    let uri: Uri = "https://localhost/truncated-data".parse().unwrap();
+    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+        sender,
+        Request::get(&uri).body(empty_body()).unwrap(),
+        uri,
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    let err = within::<TokioRuntime, _>(resp.bytes()).await.unwrap_err();
+    assert!(
+        matches!(
+            err.http_protocol(),
+            Some(HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Local,
+                code: Some(0x106),
+                ..
+            })
+        ),
+        "expected H3_FRAME_ERROR on truncated DATA at FIN, got {err:?}"
+    );
+    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<TokioRuntime, _>(group.drained()).await;
+    // Driver lifecycle cause MUST also preserve H3_FRAME_ERROR rather than
+    // degrading to QuicClosed::LocallyClosed.
+    assert!(matches!(
+        sender.lifecycle.cause(),
+        Some(HttpProtocolError::Http3Connection {
+            origin: PeerOrigin::Local,
+            code: Some(0x106),
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn huge_response_headers_frame_rejected_pre_buffer_without_closing_connection() {
+    let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let HttpConnection::H3(sender) = &mut pooled.conn else {
+        unreachable!()
+    };
+
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let mut control = peer.open_uni().await.unwrap();
+        control.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+
+        // Request 1: send HEADERS header declaring 1 GiB payload (no payload bytes sent).
+        let (mut send1, mut recv1) = peer.accept_bi().await.unwrap();
+        let _ = recv1.read_to_end(4096).await;
+        let mut huge = Vec::new();
+        crate::h3_proto::varint::encode_vec(crate::h3_proto::frame::FRAME_HEADERS, &mut huge);
+        crate::h3_proto::varint::encode_vec(1_073_741_824, &mut huge);
+        send1.write_all(&huge).await.unwrap();
+        let stopped = send1.stopped().await.unwrap();
+        assert_eq!(
+            stopped.map(quinn::VarInt::into_inner),
+            Some(crate::h3_proto::error::H3ErrorCode::H3_REQUEST_CANCELLED.value())
+        );
+
+        // Request 2 on the same connection still succeeds cleanly.
+        let (mut send2, mut recv2) = peer.accept_bi().await.unwrap();
+        let _ = recv2.read_to_end(4096).await;
+        let mut ok_wire = h3_raw_qpack_headers(&[(b":status", b"200")]);
+        ok_wire.extend_from_slice(&h3_raw_frame(crate::h3_proto::frame::FRAME_DATA, b"alive"));
+        send2.write_all(&ok_wire).await.unwrap();
+        send2.finish().unwrap();
+        let _ = done_rx.await;
+        drop(control);
+    });
+
+    let uri1: Uri = "https://localhost/huge-hdr".parse().unwrap();
+    let err = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+        sender,
+        Request::get(&uri1).body(empty_body()).unwrap(),
+        uri1,
+        None,
+        None,
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err.http_protocol(),
+            Some(HttpProtocolError::HeaderTooLarge {
+                version: Some(HttpProtocolVersion::Http3),
+                ..
+            })
+        ),
+        "expected HeaderTooLarge, got {err:?}"
+    );
+
+    let uri2: Uri = "https://localhost/healthy".parse().unwrap();
+    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+        sender,
+        Request::get(&uri2).body(empty_body()).unwrap(),
+        uri2,
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        within::<TokioRuntime, _>(resp.text()).await.unwrap(),
+        "alive"
+    );
+    let _ = done_tx.send(());
+    within::<TokioRuntime, _>(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn zero_length_data_and_unknown_grease_frames_including_0x41_and_0x54_are_tolerated() {
+    let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let HttpConnection::H3(sender) = &mut pooled.conn else {
+        unreachable!()
+    };
+
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        // Control stream with SETTINGS + unknown/GREASE frames 0x41, 0x54, 0x21.
+        let mut control = peer.open_uni().await.unwrap();
+        let mut ctrl_bytes = vec![0x00, 0x04, 0x00];
+        ctrl_bytes.extend_from_slice(&h3_raw_frame(0x41, b"ext-41"));
+        ctrl_bytes.extend_from_slice(&h3_raw_frame(0x54, b"ext-54"));
+        ctrl_bytes.extend_from_slice(&h3_raw_frame(0x21, b"grease"));
+        control.write_all(&ctrl_bytes).await.unwrap();
+
+        let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+        let _ = recv.read_to_end(4096).await;
+        // Interleave unknown 0x41/0x54/0x21 frames AND 0-length DATA frames around real body chunks.
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&h3_raw_frame(0x41, b"pre-hdr"));
+        wire.extend_from_slice(&h3_raw_qpack_headers(&[(b":status", b"200")]));
+        wire.extend_from_slice(&h3_raw_frame(crate::h3_proto::frame::FRAME_DATA, b""));
+        wire.extend_from_slice(&h3_raw_frame(crate::h3_proto::frame::FRAME_DATA, b"hello "));
+        wire.extend_from_slice(&h3_raw_frame(0x54, b"mid-body"));
+        wire.extend_from_slice(&h3_raw_frame(crate::h3_proto::frame::FRAME_DATA, b""));
+        wire.extend_from_slice(&h3_raw_frame(crate::h3_proto::frame::FRAME_DATA, b"world"));
+        wire.extend_from_slice(&h3_raw_frame(crate::h3_proto::frame::FRAME_DATA, b""));
+        wire.extend_from_slice(&h3_raw_frame(0x21, b"post-body"));
+        send.write_all(&wire).await.unwrap();
+        send.finish().unwrap();
+        let _ = done_rx.await;
+        drop(control);
+    });
+
+    let uri: Uri = "https://localhost/zero-data-and-grease".parse().unwrap();
+    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+        sender,
+        Request::get(&uri).body(empty_body()).unwrap(),
+        uri,
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        within::<TokioRuntime, _>(resp.text()).await.unwrap(),
+        "hello world"
+    );
+    let _ = done_tx.send(());
+    within::<TokioRuntime, _>(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn control_frame_trailing_bytes_boolean_settings_and_push_without_max_push_id_close_connection()
+ {
+    // 1. GOAWAY with trailing byte -> H3_FRAME_ERROR (0x106).
+    {
+        let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let group = pooled.task_group.clone().unwrap();
+        let mut control = peer.open_uni().await.unwrap();
+        control
+            .write_all(&[0x00, 0x04, 0x00, 0x07, 0x02, 0x04, 0xff])
+            .await
+            .unwrap();
+        assert_peer_application_close(&peer, 0x106).await;
+        within::<TokioRuntime, _>(group.drained()).await;
+        drop(control);
+    }
+
+    // 2. Boolean SETTINGS_ENABLE_CONNECT_PROTOCOL (0x08) = 2 -> H3_SETTINGS_ERROR (0x109).
+    {
+        let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let group = pooled.task_group.clone().unwrap();
+        let mut control = peer.open_uni().await.unwrap();
+        control
+            .write_all(&[0x00, 0x04, 0x02, 0x08, 0x02])
+            .await
+            .unwrap();
+        assert_peer_application_close(&peer, 0x109).await;
+        within::<TokioRuntime, _>(group.drained()).await;
+        drop(control);
+    }
+
+    // 3. CANCEL_PUSH on control stream without client MAX_PUSH_ID -> H3_ID_ERROR (0x108).
+    {
+        let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let group = pooled.task_group.clone().unwrap();
+        let mut control = peer.open_uni().await.unwrap();
+        control
+            .write_all(&[0x00, 0x04, 0x00, 0x03, 0x01, 0x00])
+            .await
+            .unwrap();
+        assert_peer_application_close(&peer, 0x108).await;
+        within::<TokioRuntime, _>(group.drained()).await;
+        drop(control);
+    }
+
+    // 4. PUSH_PROMISE on request stream without client MAX_PUSH_ID -> H3_ID_ERROR (0x108).
+    {
+        let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+        let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let group = pooled.task_group.clone().unwrap();
+        let HttpConnection::H3(sender) = &mut pooled.conn else {
+            unreachable!()
+        };
+        let server_peer = peer.clone();
+        let server = tokio::spawn(async move {
+            let mut control = server_peer.open_uni().await.unwrap();
+            control.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+            let (mut send, mut recv) = server_peer.accept_bi().await.unwrap();
+            let _ = recv.read_to_end(4096).await;
+            send.write_all(&h3_raw_frame(
+                crate::h3_proto::frame::FRAME_PUSH_PROMISE,
+                &[0x00],
+            ))
+            .await
+            .unwrap();
+            assert_peer_application_close(&server_peer, 0x108).await;
+            drop(control);
+        });
+        let uri: Uri = "https://localhost/push-promise".parse().unwrap();
+        let err = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+            sender,
+            Request::get(&uri).body(empty_body()).unwrap(),
+            uri,
+            None,
+            None,
+        ))
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err.http_protocol(),
+            Some(HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Local,
+                code: Some(0x108),
+                ..
+            })
+        ));
+        within::<TokioRuntime, _>(server).await.unwrap();
+        within::<TokioRuntime, _>(group.drained()).await;
+    }
+}
+
+#[tokio::test]
+async fn peer_qpack_critical_stream_closure_and_invalid_instructions_trigger_rfc9204_errors() {
+    // 1. Closing QPACK encoder stream (0x02) -> H3_CLOSED_CRITICAL_STREAM (0x104).
+    {
+        let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let group = pooled.task_group.clone().unwrap();
+        let mut enc = peer.open_uni().await.unwrap();
+        enc.write_all(&[0x02]).await.unwrap();
+        enc.finish().unwrap();
+        assert_peer_application_close(&peer, 0x104).await;
+        within::<TokioRuntime, _>(group.drained()).await;
+    }
+
+    // 2. Closing QPACK decoder stream (0x03) -> H3_CLOSED_CRITICAL_STREAM (0x104).
+    {
+        let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let group = pooled.task_group.clone().unwrap();
+        let mut dec = peer.open_uni().await.unwrap();
+        dec.write_all(&[0x03]).await.unwrap();
+        dec.finish().unwrap();
+        assert_peer_application_close(&peer, 0x104).await;
+        within::<TokioRuntime, _>(group.drained()).await;
+    }
+
+    // 3. Non-zero capacity instruction on peer QPACK encoder stream -> QPACK_ENCODER_STREAM_ERROR (0x201).
+    {
+        let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let group = pooled.task_group.clone().unwrap();
+        let mut enc = peer.open_uni().await.unwrap();
+        enc.write_all(&[0x02, 0x21]).await.unwrap();
+        assert_peer_application_close(&peer, 0x201).await;
+        within::<TokioRuntime, _>(group.drained()).await;
+        drop(enc);
+    }
+
+    // 4. Section Acknowledgment on peer QPACK decoder stream -> QPACK_DECODER_STREAM_ERROR (0x202).
+    {
+        let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let group = pooled.task_group.clone().unwrap();
+        let mut dec = peer.open_uni().await.unwrap();
+        dec.write_all(&[0x03, 0x80]).await.unwrap();
+        assert_peer_application_close(&peer, 0x202).await;
+        within::<TokioRuntime, _>(group.drained()).await;
+        drop(dec);
+    }
+
+    // 5. Response HEADERS with non-zero Required Insert Count -> QPACK_DECOMPRESSION_FAILED (0x200).
+    {
+        let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+        let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let group = pooled.task_group.clone().unwrap();
+        let HttpConnection::H3(sender) = &mut pooled.conn else {
+            unreachable!()
+        };
+        let server_peer = peer.clone();
+        let server = tokio::spawn(async move {
+            let mut control = server_peer.open_uni().await.unwrap();
+            control.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+            let (mut send, mut recv) = server_peer.accept_bi().await.unwrap();
+            let _ = recv.read_to_end(4096).await;
+            // HEADERS frame with Encoded Insert Count = 1, Delta Base = 0, :status 200.
+            send.write_all(&[0x01, 0x03, 0x01, 0x00, 0xd9])
+                .await
+                .unwrap();
+            assert_peer_application_close(&server_peer, 0x200).await;
+            drop(control);
+        });
+        let uri: Uri = "https://localhost/qpack-ric".parse().unwrap();
+        let err = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+            sender,
+            Request::get(&uri).body(empty_body()).unwrap(),
+            uri,
+            None,
+            None,
+        ))
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err.http_protocol(),
+            Some(HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Local,
+                code: Some(0x200),
+                ..
+            })
+        ));
+        within::<TokioRuntime, _>(server).await.unwrap();
+        within::<TokioRuntime, _>(group.drained()).await;
+    }
+}
+
+#[tokio::test]
+async fn malformed_response_pseudo_headers_illegal_trailers_and_excess_1xx_emit_h3_message_error() {
+    let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let HttpConnection::H3(sender) = &mut pooled.conn else {
+        unreachable!()
+    };
+
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let mut control = peer.open_uni().await.unwrap();
+        control.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+
+        // 1. Duplicate :status -> STOP_SENDING(H3_MESSAGE_ERROR).
+        {
+            let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+            let _ = recv.read_to_end(4096).await;
+            send.write_all(&h3_raw_qpack_headers(&[
+                (b":status", b"200"),
+                (b":status", b"200"),
+            ]))
+            .await
+            .unwrap();
+            let stopped = send.stopped().await.unwrap();
+            assert_eq!(stopped.map(quinn::VarInt::into_inner), Some(0x10e));
+        }
+
+        // 2. Trailers on 204 No Content -> STOP_SENDING(H3_MESSAGE_ERROR).
+        {
+            let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+            let _ = recv.read_to_end(4096).await;
+            let mut wire = h3_raw_qpack_headers(&[(b":status", b"204")]);
+            wire.extend_from_slice(&h3_raw_qpack_headers(&[(b"x-trailer", b"bad")]));
+            send.write_all(&wire).await.unwrap();
+            let stopped = send.stopped().await.unwrap();
+            assert_eq!(stopped.map(quinn::VarInt::into_inner), Some(0x10e));
+        }
+
+        // 3. > 16 consecutive 1xx interim responses -> STOP_SENDING(H3_MESSAGE_ERROR).
+        {
+            let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+            let _ = recv.read_to_end(4096).await;
+            let h103 = h3_raw_qpack_headers(&[(b":status", b"103")]);
+            let mut wire = Vec::new();
+            for _ in 0..=crate::h3_proto::stream::MAX_INTERIM_RESPONSES {
+                wire.extend_from_slice(&h103);
+            }
+            send.write_all(&wire).await.unwrap();
+            let stopped = send.stopped().await.unwrap();
+            assert_eq!(stopped.map(quinn::VarInt::into_inner), Some(0x10e));
+        }
+
+        // 4. Connection remains healthy after stream-scoped H3_MESSAGE_ERRORs.
+        {
+            let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+            let _ = recv.read_to_end(4096).await;
+            let mut wire = h3_raw_qpack_headers(&[(b":status", b"200")]);
+            wire.extend_from_slice(&h3_raw_frame(crate::h3_proto::frame::FRAME_DATA, b"ok"));
+            send.write_all(&wire).await.unwrap();
+            send.finish().unwrap();
+        }
+        let _ = done_rx.await;
+        drop(control);
+    });
+
+    // 1. Duplicate :status
+    let uri1: Uri = "https://localhost/dup-status".parse().unwrap();
+    let err1 = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+        sender,
+        Request::get(&uri1).body(empty_body()).unwrap(),
+        uri1,
+        None,
+        None,
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err1.http_protocol()
+            .and_then(HttpProtocolError::h3_error_code),
+        Some(HttpProtocolError::H3_MESSAGE_ERROR),
+        "{err1:?}"
+    );
+
+    // 2. 204 with trailers
+    let uri2: Uri = "https://localhost/204-trailers".parse().unwrap();
+    let resp2 = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+        sender,
+        Request::get(&uri2).body(empty_body()).unwrap(),
+        uri2,
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    let err2 = within::<TokioRuntime, _>(resp2.bytes()).await.unwrap_err();
+    assert_eq!(
+        err2.http_protocol()
+            .and_then(HttpProtocolError::h3_error_code),
+        Some(HttpProtocolError::H3_MESSAGE_ERROR),
+        "{err2:?}"
+    );
+
+    // 3. Excess 1xx
+    let uri3: Uri = "https://localhost/excess-1xx".parse().unwrap();
+    let err3 = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+        sender,
+        Request::get(&uri3).body(empty_body()).unwrap(),
+        uri3,
+        None,
+        None,
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err3.http_protocol()
+            .and_then(HttpProtocolError::h3_error_code),
+        Some(HttpProtocolError::H3_MESSAGE_ERROR),
+        "{err3:?}"
+    );
+
+    // 4. Healthy follow-up on same connection
+    let uri4: Uri = "https://localhost/after-errors".parse().unwrap();
+    let resp4 = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+        sender,
+        Request::get(&uri4).body(empty_body()).unwrap(),
+        uri4,
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(within::<TokioRuntime, _>(resp4.text()).await.unwrap(), "ok");
+    let _ = done_tx.send(());
+    within::<TokioRuntime, _>(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn goaway_stream_id_boundary_proves_unprocessed_for_excluded_streams_only() {
+    //= references/rfc/rfc9114.txt#section-5.2
+    //= type=test
+    //# Upon receipt of a GOAWAY frame, if the client has already sent
+    //# requests with a stream ID greater than or equal to the identifier
+    //# contained in the GOAWAY frame, those requests will not be
+    //# processed.  Clients can safely retry unprocessed requests on a
+    //# different HTTP connection.
+    let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let group = pooled.task_group.clone().unwrap();
+    let HttpConnection::H3(sender) = &mut pooled.conn else {
+        unreachable!()
+    };
+
+    let (goaway_seen_tx, goaway_seen_rx) = oneshot::channel::<()>();
+    let server_peer = peer.clone();
+    let server = tokio::spawn(async move {
+        let mut control = server_peer.open_uni().await.unwrap();
+        control.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+
+        let (mut s0, mut r0) = server_peer.accept_bi().await.unwrap();
+        let (mut s4, mut r4) = server_peer.accept_bi().await.unwrap();
+        assert_eq!(u64::from(r0.id()), 0);
+        assert_eq!(u64::from(r4.id()), 4);
+        let _ = r0.read_to_end(4096).await;
+        let _ = r4.read_to_end(4096).await;
+
+        // Send GOAWAY(last_stream_id = 4): stream 0 (< 4) may have been
+        // processed; stream 4 (>= 4) is guaranteed unprocessed.
+        control.write_all(&[0x07, 0x01, 0x04]).await.unwrap();
+        let _ = goaway_seen_rx.await;
+        s4.reset(quinn::VarInt::from_u32(0x10c)).unwrap(); // H3_REQUEST_CANCELLED
+        s0.reset(quinn::VarInt::from_u32(0x10c)).unwrap(); // H3_REQUEST_CANCELLED
+        server_peer.close(quinn::VarInt::from_u32(0x100), b"draining");
+        drop(control);
+    });
+
+    let uri0: Uri = "https://localhost/stream0".parse().unwrap();
+    let uri4: Uri = "https://localhost/stream4".parse().unwrap();
+    let mut sender_clone = sender.clone();
+    let admission_closed = sender.admission_closed();
+    let f0 = send_on_h3::<TokioRuntime>(
+        sender,
+        Request::post(&uri0).body(empty_body()).unwrap(),
+        uri0,
+        None,
+        None,
+    );
+    let f4 = send_on_h3::<TokioRuntime>(
+        &mut sender_clone,
+        Request::post(&uri4).body(empty_body()).unwrap(),
+        uri4,
+        None,
+        None,
+    );
+
+    let (res0, res4, ()) = within::<TokioRuntime, _>(futures_util::future::join3(f0, f4, async {
+        admission_closed.await;
+        let _ = goaway_seen_tx.send(());
+    }))
+    .await;
+
+    let err0 = res0.unwrap_err();
+    let err4 = res4.unwrap_err();
+
+    // Stream 0 (< 4) MUST remain Ambiguous (never auto-replayed for POST).
+    assert_eq!(
+        crate::h3_transport::replay_evidence(&err0),
+        Some(crate::h3_transport::H3ReplayEvidence::Ambiguous),
+        "stream 0 < last_stream_id 4 must remain Ambiguous: {err0:?}"
+    );
+    // Stream 4 (>= 4) MUST be promoted to Http3GoAway { last_stream_id: 4 } -> ProvenUnprocessed!
+    assert_eq!(
+        crate::h3_transport::replay_evidence(&err4),
+        Some(crate::h3_transport::H3ReplayEvidence::ProvenUnprocessed),
+        "stream 4 >= last_stream_id 4 must be ProvenUnprocessed: {err4:?}"
+    );
+    assert_eq!(
+        err4.http_protocol()
+            .and_then(HttpProtocolError::h3_last_stream_id),
+        Some(4)
+    );
+
+    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<TokioRuntime, _>(group.drained()).await;
+}
+
+#[tokio::test]
+async fn engine_replays_non_idempotent_post_excluded_by_h3_goaway_on_replacement_connection() {
+    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+    let server_ep = endpoint(runtime, 16, 16);
+    let addr = server_ep.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // Connection 1: serve GET on stream 0, then accept POST on stream 4,
+        // emit GOAWAY(4) and reset stream 4 with H3_REQUEST_CANCELLED.
+        let conn1 = server_ep.accept().await.unwrap().await.unwrap();
+        let mut ctrl1 = conn1.open_uni().await.unwrap();
+        ctrl1.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+
+        let (mut s0, mut r0) = conn1.accept_bi().await.unwrap();
+        assert_eq!(u64::from(r0.id()), 0);
+        let _ = r0.read_to_end(4096).await;
+        let mut ok0 = h3_raw_qpack_headers(&[(b":status", b"200")]);
+        ok0.extend_from_slice(&h3_raw_frame(crate::h3_proto::frame::FRAME_DATA, b"warm"));
+        s0.write_all(&ok0).await.unwrap();
+        s0.finish().unwrap();
+
+        let (mut s4, mut r4) = conn1.accept_bi().await.unwrap();
+        assert_eq!(u64::from(r4.id()), 4);
+        let _ = r4.read_to_end(4096).await;
+        // Send GOAWAY(4) + stream reset, wait only for Quinn's server endpoint
+        // to emit the STREAM frame onto UDP (calling `conn1.close()` before
+        // transmission drops queued STREAM frames in quinn-proto), then close
+        // the connection immediately with H3_NO_ERROR (RFC 9114 §5.3).
+        let tx_streams_before = conn1.stats().frame_tx.stream;
+        ctrl1.write_all(&[0x07, 0x01, 0x04]).await.unwrap(); // GOAWAY(4)
+        s4.reset(quinn::VarInt::from_u32(0x10c)).unwrap(); // H3_REQUEST_CANCELLED
+        while conn1.stats().frame_tx.stream == tx_streams_before {
+            tokio::task::yield_now().await;
+        }
+        conn1.close(quinn::VarInt::from_u32(0x100), b"draining");
+        drop(ctrl1);
+
+        // Connection 2: accept replayed POST on fresh connection and return 200.
+        let conn2 = server_ep.accept().await.unwrap().await.unwrap();
+        let mut ctrl2 = conn2.open_uni().await.unwrap();
+        ctrl2.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+        let (mut s2, mut r2) = conn2.accept_bi().await.unwrap();
+        assert_eq!(u64::from(r2.id()), 0);
+        let payload = r2.read_to_end(4096).await.unwrap();
+        assert!(payload.windows(7).any(|w| w == b"payload"));
+        let mut ok2 = h3_raw_qpack_headers(&[(b":status", b"200")]);
+        ok2.extend_from_slice(&h3_raw_frame(
+            crate::h3_proto::frame::FRAME_DATA,
+            b"replayed-ok",
+        ));
+        s2.write_all(&ok2).await.unwrap();
+        s2.finish().unwrap();
+        let _ = conn2.closed().await;
+        drop(ctrl2);
+    });
+
+    let client = crate::TokioClient::builder()
+        .resolve("localhost", addr)
+        .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
+        .http3(true)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // Warm the pooled H3 connection with stream 0.
+    let warm = within::<TokioRuntime, _>(
+        client
+            .get(&format!("https://localhost:{}/warm", addr.port()))
+            .unwrap()
+            .send(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        within::<TokioRuntime, _>(warm.text()).await.unwrap(),
+        "warm"
+    );
+
+    // Non-idempotent POST on stream 4 is excluded by GOAWAY(4) and MUST replay
+    // automatically onto connection 2!
+    let post = within::<TokioRuntime, _>(
+        client
+            .post(&format!("https://localhost:{}/submit", addr.port()))
+            .unwrap()
+            .body(Bytes::from_static(b"payload"))
+            .send(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(post.status(), StatusCode::OK);
+    assert_eq!(
+        within::<TokioRuntime, _>(post.text()).await.unwrap(),
+        "replayed-ok"
+    );
+    drop(client);
+    within::<TokioRuntime, _>(server).await.unwrap();
+}
+
+#[tokio::test]
+async fn peer_stopping_client_control_stream_and_uni_stream_floods_close_with_rfc_codes() {
+    // 1. Peer sending STOP_SENDING on the client's outgoing control stream
+    //    must close the connection with H3_CLOSED_CRITICAL_STREAM (0x104, RFC 9114 §6.2.1).
+    {
+        let (_ep, conn, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+        let pooled = connect_h3::<TokioRuntime>(conn, None).await.unwrap();
+        let mut client_ctrl = peer.accept_uni().await.unwrap();
+        let mut first = [0u8; 1];
+        client_ctrl.read_exact(&mut first).await.unwrap();
+        assert_eq!(first[0], 0x00);
+        client_ctrl
+            .stop(quinn::VarInt::from_u32(
+                crate::HttpProtocolError::H3_NO_ERROR as u32,
+            ))
+            .unwrap();
+        let close = within::<TokioRuntime, _>(peer.closed()).await;
+        assert!(
+            matches!(
+                close,
+                quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                    error_code,
+                    ..
+                }) if error_code.into_inner() == crate::HttpProtocolError::H3_CLOSED_CRITICAL_STREAM
+            ),
+            "expected H3_CLOSED_CRITICAL_STREAM (0x104), got {close:?}"
+        );
+        drop(pooled);
+    }
+
+    // 2. Peer flooding > MAX_PENDING_UNI_STREAMS (67) silent 0-byte uni streams
+    //    must close with H3_EXCESSIVE_LOAD (0x107, RFC 9114 §10.5).
+    {
+        let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+        let endpoint = super::super::super::test_peer::endpoint(runtime, 128, 16);
+        let addr = endpoint.local_addr().unwrap();
+        let connecting = endpoint.connect(addr, "localhost").unwrap();
+        let (client_conn, peer) =
+            tokio::join!(super::super::super::finish_connect(connecting), async {
+                endpoint.accept().await.unwrap().await.unwrap()
+            });
+        let pooled = connect_h3::<TokioRuntime>(client_conn.unwrap(), None)
+            .await
+            .unwrap();
+        let mut silent = Vec::with_capacity(72);
+        for _ in 0..72 {
+            match peer.open_uni().await {
+                Ok(mut stream) => {
+                    // Send only the first byte of an 8-byte varint (`0xc0`) so
+                    // Quinn transmits the stream on the wire while keeping its
+                    // stream-type header incomplete inside `pending_uni`.
+                    let _ = stream.write_all(&[0xc0]).await;
+                    silent.push(stream);
+                }
+                Err(_) => break,
+            }
+        }
+        let close = within::<TokioRuntime, _>(peer.closed()).await;
+        assert!(
+            matches!(
+                close,
+                quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                    error_code,
+                    ..
+                }) if error_code.into_inner() == crate::HttpProtocolError::H3_EXCESSIVE_LOAD
+            ),
+            "expected H3_EXCESSIVE_LOAD (0x107) on silent pending_uni flood, got {close:?}"
+        );
+        drop(silent);
+        drop(pooled);
+    }
+
+    // 3. Burst of > MAX_DRIVER_STEPS_PER_POLL (40) unknown/GREASE uni streams
+    //    alongside a peer control stream must NOT starve GOAWAY observation.
+    {
+        let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+        let endpoint = super::super::super::test_peer::endpoint(runtime, 128, 16);
+        let addr = endpoint.local_addr().unwrap();
+        let connecting = endpoint.connect(addr, "localhost").unwrap();
+        let (client_conn, peer) =
+            tokio::join!(super::super::super::finish_connect(connecting), async {
+                endpoint.accept().await.unwrap().await.unwrap()
+            });
+        let mut pooled = connect_h3::<TokioRuntime>(client_conn.unwrap(), None)
+            .await
+            .unwrap();
+        let HttpConnection::H3(h3) = &mut pooled.conn else {
+            unreachable!()
+        };
+        let mut ctrl = peer.open_uni().await.unwrap();
+        ctrl.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+        within::<TokioRuntime, _>(h3.wait_peer_settings()).await;
+
+        for i in 0..40u64 {
+            let mut u = peer.open_uni().await.unwrap();
+            let mut hdr = Vec::new();
+            assert!(crate::h3_proto::varint::encode_vec(
+                0x21 + 0x1f * i,
+                &mut hdr
+            ));
+            let _ = u.write_all(&hdr).await;
+            let _ = u.finish();
+        }
+        ctrl.write_all(&[0x07, 0x01, 0x04]).await.unwrap();
+        within::<TokioRuntime, _>(h3.admission_closed()).await;
+        assert_eq!(h3.admission.goaway_id(), Some(4));
+        drop(ctrl);
+        drop(pooled);
+    }
+}
+
+#[tokio::test]
+async fn open_request_promotes_coalesced_goaway_and_h3_no_error_close_for_replay() {
+    let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let group = pooled.task_group.clone().unwrap();
+    let HttpConnection::H3(h3) = &mut pooled.conn else {
+        unreachable!()
+    };
+
+    // Server sends SETTINGS + GOAWAY(0) and closes cleanly with H3_NO_ERROR
+    // BEFORE the client initiates its request. `Admission` transitions to
+    // Terminal(Remote H3_NO_ERROR) and `RequestOwners` is revoked, while
+    // `admission.goaway_id()` retains `Some(0)`.
+    let mut ctrl = peer.open_uni().await.unwrap();
+    let tx_before = peer.stats().frame_tx.stream;
+    ctrl.write_all(&[0x00, 0x04, 0x00, 0x07, 0x01, 0x00])
+        .await
+        .unwrap();
+    while peer.stats().frame_tx.stream == tx_before {
+        tokio::task::yield_now().await;
+    }
+    peer.close(quinn::VarInt::from_u32(0x100), b"draining");
+    drop(ctrl);
+
+    // Wait for H3ClientDriver to terminate so the connection is fully closed
+    // with `lifecycle.cause() = Some(Remote H3_NO_ERROR)` and `goaway_id = Some(0)`.
+    within::<TokioRuntime, _>(group.drained()).await;
+    assert_eq!(h3.admission.goaway_id(), Some(0));
+
+    let uri: Uri = "https://localhost/submit".parse().unwrap();
+    let req = Request::post(&uri)
+        .body(crate::body::box_send_body(
+            http_body_util::BodyExt::map_err(
+                http_body_util::Full::new(Bytes::from_static(b"payload")),
+                |never| match never {},
+            ),
+        ))
+        .unwrap();
+    let outcome = within::<TokioRuntime, _>(crate::h3_transport::send_request_pooled::<
+        TokioRuntime,
+        _,
+    >(h3, req, uri, None, None, || {}))
+    .await
+    .unwrap_err();
+    match outcome {
+        crate::h3_transport::H3SendOutcome::Recovered { error, .. } => {
+            assert_eq!(
+                crate::h3_transport::replay_evidence(&error),
+                Some(crate::h3_transport::H3ReplayEvidence::ProvenUnprocessed),
+                "OpenRequest after GOAWAY(0) + H3_NO_ERROR close must promote to ProvenUnprocessed: {error:?}"
+            );
+            assert_eq!(
+                error
+                    .http_protocol()
+                    .and_then(HttpProtocolError::h3_last_stream_id),
+                Some(0)
+            );
+        }
+        other => panic!("expected Recovered with Http3GoAway(0), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn partial_headers_open_request_recovers_streaming_post_on_goaway_and_h3_no_error() {
+    let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let HttpConnection::H3(h3) = &mut pooled.conn else {
+        unreachable!()
+    };
+
+    let mut ctrl = peer.open_uni().await.unwrap();
+    ctrl.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+    within::<TokioRuntime, _>(h3.wait_peer_settings()).await;
+
+    // Warm stream 0 so the streaming POST opens stream 4.
+    let warm_uri: Uri = "https://localhost/warm".parse().unwrap();
+    let warm_req = Request::get(&warm_uri)
+        .body(crate::body::RequestBody::<crate::mode::SendMode>::from(Bytes::new()).into_box_body())
+        .unwrap();
+    let (warm_res, ()) = within::<TokioRuntime, _>(futures_util::future::join(
+        send_on_h3::<TokioRuntime>(h3, warm_req, warm_uri, None, None),
+        async {
+            let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+            assert_eq!(u64::from(recv.id()), 0);
+            let _ = recv.read_to_end(4096).await.unwrap();
+            send.write_all(&[0x01, 0x03, 0x00, 0x00, 0xd9])
+                .await
+                .unwrap();
+            send.finish().unwrap();
+        },
+    ))
+    .await;
+    assert_eq!(warm_res.unwrap().status(), http::StatusCode::OK);
+
+    // Send a one-shot streaming POST whose 32 KiB HEADERS frame stalls mid-write
+    // on the 4 KiB QUIC stream window so byte 0 reaches the peer while body
+    // polling has not started.
+    let polls = Arc::new(AtomicUsize::new(0));
+    let body_polls = Arc::clone(&polls);
+    let uri: Uri = "https://localhost/charge".parse().unwrap();
+    let stream_body = futures_util::stream::once(async move {
+        body_polls.fetch_add(1, Ordering::SeqCst);
+        Ok::<_, AioductError>(http_body::Frame::data(Bytes::from_static(b"once-only")))
+    });
+    let req = Request::post(&uri)
+        .header("x-large", "q".repeat(32_768))
+        .body(crate::body::box_send_body(http_body_util::StreamBody::new(
+            stream_body,
+        )))
+        .unwrap();
+    let mut sending = Box::pin(crate::h3_transport::send_request_pooled::<TokioRuntime, _>(
+        h3,
+        req,
+        uri,
+        None,
+        None,
+        || panic!("partial HEADERS must not complete"),
+    ));
+    assert!(futures_util::poll!(&mut sending).is_pending());
+
+    let (_send, mut recv) = within::<TokioRuntime, _>(peer.accept_bi()).await.unwrap();
+    assert_eq!(u64::from(recv.id()), 4);
+    let first = within::<TokioRuntime, _>(recv.read_chunk(1, true))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&first.bytes[..], &[0x01]);
+    assert_eq!(polls.load(Ordering::SeqCst), 0);
+
+    // Peer sends GOAWAY(4) excluding stream 4 and immediately closes with H3_NO_ERROR.
+    let tx_before = peer.stats().frame_tx.stream;
+    ctrl.write_all(&[0x07, 0x01, 0x04]).await.unwrap();
+    while peer.stats().frame_tx.stream == tx_before {
+        tokio::task::yield_now().await;
+    }
+    peer.close(quinn::VarInt::from_u32(0x100), b"draining");
+    drop(ctrl);
+
+    let outcome = within::<TokioRuntime, _>(sending).await.unwrap_err();
+    match outcome {
+        crate::h3_transport::H3SendOutcome::Recovered { error, request } => {
+            assert_eq!(
+                error
+                    .http_protocol()
+                    .and_then(HttpProtocolError::h3_last_stream_id),
+                Some(4)
+            );
+            assert_eq!(
+                crate::h3_transport::replay_evidence(&error),
+                Some(crate::h3_transport::H3ReplayEvidence::ProvenUnprocessed)
+            );
+            assert_eq!(polls.load(Ordering::SeqCst), 0);
+            let collected = http_body_util::BodyExt::collect(request.into_body())
+                .await
+                .unwrap()
+                .to_bytes();
+            assert_eq!(collected.as_ref(), b"once-only");
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
+        }
+        other => panic!(
+            "partial HEADERS on stream 4 excluded by GOAWAY(4) + H3_NO_ERROR must recover request, got {other:?}"
+        ),
+    }
 }

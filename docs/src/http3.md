@@ -1,11 +1,11 @@
 # HTTP/3
 
-aioduct has experimental HTTP/3 support via upstream
-[h3](https://crates.io/crates/h3) and [quinn](https://crates.io/crates/quinn).
-The project deliberately does not maintain an `h3` fork. Protocol behavior
-that aioduct cannot implement against the released upstream API without
-weakening validation or stream-lifecycle guarantees is deferred and fails
-closed where aioduct can identify it.
+aioduct has experimental HTTP/3 support built on an in-house, zero-`unsafe` pure
+Sans-IO HTTP/3 + QPACK protocol engine (`h3_proto`, RFC 9114 / RFC 9204) directly
+over [quinn](https://crates.io/crates/quinn) — with no runtime dependency on the
+upstream `h3` crate. Unsupported higher-level protocol features (such as
+extended CONNECT, 0-RTT, and request/response trailer forwarding) fail closed
+explicitly.
 
 The Tokio-only
 [`http3-streaming-upload`](https://github.com/adamcavendish/aioduct/tree/main/examples/tokio/http3-streaming-upload)
@@ -488,9 +488,7 @@ assert!(matches!(result, Err(aioduct::AioductError::Unsupported(_))));
 
 This fails closed because a correct implementation must validate remembered
 peer SETTINGS and handle early-data rejection without weakening the request
-replay policy. Those guarantees are not available through the released
-upstream `h3` API, and aioduct does not maintain an `h3` fork. Leave 0-RTT
-disabled, which is the default.
+replay policy. Leave 0-RTT disabled, which is the default.
 
 ## Request Upload Lifecycle
 
@@ -537,10 +535,16 @@ reaches them.
 When a pooled connection starts draining before Quinn accepts any request
 bytes, aioduct can recover the original request with its body still unread.
 If Quinn has accepted part of a one-shot POST's HEADERS, the POST can finish
-on the draining connection while the peer continues reading. If the connection
-closes without a response or an explicit stream rejection, the caller receives
-the transport error. GOAWAY alone cannot authorize replay of that POST
-because upstream `h3` does not expose the validated stream-ID cutoff. A
+on the draining connection while the peer continues reading. If the peer sends
+a `GOAWAY` frame whose `last_stream_id` excludes that request stream
+(`stream_id >= last_stream_id`) before any `1xx` interim response arrives,
+aioduct surfaces `HttpProtocolError::Http3GoAway { last_stream_id, .. }`
+(`HttpProtocolError::h3_last_stream_id()`) and proves the request unprocessed
+under RFC 9114 §5.2 so replayable requests (or requests whose unread body was
+recovered during opening) can retry on a replacement connection. If the
+connection closes without a response, an explicit stream rejection, or an
+excluding `GOAWAY` cutoff, the caller receives the transport error without
+replaying ambiguous non-idempotent requests. A
 concurrent POST still waiting for QUIC stream credit can recover its own
 unread upload and use a replacement within its pool limits and deadlines.
 Exact recovery preserves the prepared signature and reports one upload
@@ -602,33 +606,30 @@ The code gives no assurance about prior application processing. A buffered
 
 ## Deferred Protocol Capabilities
 
-The following capabilities are intentionally deferred while aioduct uses the
-upstream `h3` crate. Some require protocol state that upstream does not expose;
-others require additional aioduct lifecycle and validation work before they can
-be enabled safely:
+The in-house `h3_proto` engine enforces RFC 9114 framing, control-stream and
+peer QPACK unidirectional-stream validation (RFC 9204), bounded pre-decode
+header allocation, strict wire-level pseudo-header and trailer validation,
+QPACK `NeverIndexed` (`N=1`) encoding for sensitive headers, and exact `GOAWAY`
+`last_stream_id` visibility (`HttpProtocolError::h3_last_stream_id()`, proving
+streams with `stream_id >= last_stream_id` unprocessed under RFC 9114 §5.2).
 
-- **Strict malformed-field handling** — aioduct validates outgoing URI
-  authority and Host consistency before calling upstream `h3`, and validates
-  decoded regular fields it receives. Wire-level pseudo-field ordering,
-  duplication, and malformed field-section metadata remain upstream-owned.
-  Authority-free `OPTIONS *` forwarding fails closed because upstream cannot
-  encode its pseudo-fields without inventing an authority.
-- **Request and response trailers** — upstream exposes trailer primitives, but
-  aioduct does not yet provide the required end-to-end forwarding, validation,
-  timeout, and cancellation guarantees. Request trailers observed before
-  response handoff and response trailers reached while consuming the body
-  return `AioductError::Unsupported`. A request trailer emitted by a detached upload
-  after response handoff cannot be surfaced through the already-completed
-  `send()` future; aioduct fails the upload and cancels its send direction
-  instead.
+The following capabilities remain intentionally deferred and fail closed:
+
+- **Authority-free `OPTIONS *` forwarding** — forwarded `OPTIONS *` without
+  authority fails closed until forwarding parity work lifts the boundary.
+- **Request and response trailers** — `h3_proto` strictly validates incoming
+  response trailer sections (rejecting malformed trailers and trailers on
+  contentless responses such as `HEAD`, `204`, `205`, or `304` with
+  `H3_MESSAGE_ERROR`), while valid trailers still return
+  `AioductError::Unsupported` until end-to-end trailer forwarding, timeout,
+  and cancellation support is added. A request trailer emitted by a detached
+  upload after response handoff fails the upload and cancels its send
+  direction.
 - **Extended CONNECT** — HTTP/3 CONNECT and forwarded HTTP/3 extended CONNECT
-  metadata are rejected before opening a request stream.
+  metadata (RFC 9220) are rejected before opening a request stream.
 - **0-RTT** — `h3_zero_rtt(true)` is retained for API compatibility, but
   building that client returns `AioductError::Unsupported`. Validating remembered peer
   SETTINGS is required before this can be safe.
-
-These boundaries avoid promising behavior that would require maintaining a
-private fork of the HTTP/3 protocol implementation.
 
 ## Transport Tuning and Custom UDP Sockets
 
@@ -718,7 +719,7 @@ and cannot be repeated after cleanup.
 
 ## Limitations
 
-- **Experimental** — the h3 ecosystem is pre-1.0.
+- **Experimental** — HTTP/3 transport and QUIC integration are still evolving toward `quinn-proto` runtime neutrality.
 - **No fallback** — when a request requires HTTP/3, a server without QUIC support causes the request to fail. Use Alt-Svc mode or the default (non-h3) client for servers where QUIC support is uncertain.
 - **QUIC runtime** — `SendMode` clients select Quinn's runtime explicitly from
   the client runtime type (`TokioRuntime` -> `quinn::TokioRuntime`,

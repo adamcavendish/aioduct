@@ -264,6 +264,16 @@ error of type H3_CLOSED_CRITICAL_STREAM.
 '''
 
 [[spec]]
+target = "references/rfc/rfc9114.txt#section-7.1"
+level = "MUST"
+quote = '''
+A frame payload that contains additional bytes
+after the identified fields or a frame payload that terminates before
+the end of the identified fields MUST be treated as a connection
+error of type H3_FRAME_ERROR.
+'''
+
+[[spec]]
 target = "references/rfc/rfc9114.txt#section-7.2.4"
 level = "MUST"
 quote = '''

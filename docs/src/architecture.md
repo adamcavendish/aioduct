@@ -72,6 +72,7 @@ hyper 1.x provides raw connection-level primitives. hyper-util wraps them in a l
 
 - **I/O adapters** bridge Tokio, smol, and compio streams to `hyper::rt::Read` and `hyper::rt::Write`. Adapters that accept a mutable byte slice initialize the unfilled region before reading.
 - **Runtime-agnostic Sans-IO HTTP/2 engine**: `h2_proto` (pure Sans-IO HPACK RFC 7541, frames, flow control, RFC 9113 / RFC 8441 client state machine) paired with `h2_transport` (single-task, zero-`unsafe` driver spawned once per connection via `R::spawn_send` or `R::spawn_local`, with zero `h2` crate dependency and exact `GOAWAY last_stream_id` visibility).
+- **Pure Sans-IO HTTP/3 engine**: `h3_proto` (zero-`unsafe` RFC 9000 varint, RFC 9114 framing/control/stream state machines, RFC 9204 static-table QPACK reusing the shared RFC 7541 Huffman codec) paired with `h3_transport` directly over `quinn` (zero runtime `h3` crate dependency and exact `GOAWAY last_stream_id` replay visibility).
 
 ### Mode-Parameterized Engine: SendMode vs LocalMode
 

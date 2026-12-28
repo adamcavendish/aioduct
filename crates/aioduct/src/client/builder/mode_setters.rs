@@ -96,9 +96,8 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
     /// HTTP/3 0-RTT is not currently supported. Setting `enable` to `true`
     /// causes [`build`](Self::build) to return
     /// [`AioductError::Unsupported`](crate::error::AioductError::Unsupported). Aioduct must
-    /// retain and validate the peer's HTTP/3 settings before it can safely send
-    /// early data, and the upstream `h3` API does not currently expose the
-    /// required rejection handling.
+    /// retain and validate the peer's remembered HTTP/3 settings and handle
+    /// early-data rejection before it can safely send 0-RTT requests.
     pub fn h3_zero_rtt(mut self, enable: bool) -> Self {
         self.h3_zero_rtt = enable;
         self

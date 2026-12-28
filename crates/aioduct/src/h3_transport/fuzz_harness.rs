@@ -1,6 +1,6 @@
 //! Zero-TLS, deterministic fuzz harness for `h3_transport` lifecycle state machines.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
@@ -10,16 +10,27 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body::{Body, Frame};
 
+use crate::error::AioductError;
+use crate::h3_proto::error::{H3ConnectionClose, H3ErrorCode, H3StreamRejection};
+use crate::h3_proto::headers::{decode_response_headers, response_forbids_content};
+use crate::h3_proto::qpack::{Indexing, encode_empty_prefix, encode_field_line};
+use crate::runtime::task_group::TaskGroup;
+use crate::{
+    HttpProtocolError, HttpProtocolVersion, PeerOrigin, QuicCloseKind, QuicConnectErrorKind,
+    QuicDriverErrorKind,
+};
+
+use super::admission::Admission;
+use super::connection::WriteProgress;
 #[cfg(not(all(feature = "http3", feature = "rustls")))]
 use super::driver::DriverConnection;
 use super::driver::{Driver, DriverReason, DriverTermination, HandleOwner, SocketOperation};
 use super::error::{
-    MappedConnectionError, from_driver_termination, map_connection_error, map_h3_header_too_big,
-    map_h3_internal_error, map_h3_local_application, map_h3_remote_application,
-    map_h3_remote_closing, map_h3_stream_error_code, map_h3_stream_reset, map_quic_connect_error,
+    MappedConnectionError, from_driver_termination, map_connection_error, map_h3_remote_closing,
+    map_h3_stream_reset, map_quic_connect_error,
 };
 use super::handshake::{
     HandshakeFailure, classify, connect_error_mapped, driver_can_explain_mapped, identity_failure,
@@ -30,20 +41,11 @@ use super::lifecycle::{
     normalize_close_cause, pool_retired, prefer_quinn_cause, setup_driver_cause, until_quinn_ends,
 };
 use super::ownership::{Opened, Opening, OwnerSender, RequestOwners};
-use super::quinn_adapter::{StreamRegistration, StreamRegistry, WriteProgress};
 use super::request::{
     H3Operation, H3ReplayEvidence, H3SendOutcome, connection_is_unusable, h3_protocol_error,
     is_endpoint_failure, prefer_driver_error, replay_evidence,
 };
-use super::response::{
-    ResponseBody, ResponseOwners, closed_error, response_forbids_content, validate_response_head,
-};
-use crate::error::AioductError;
-use crate::runtime::task_group::TaskGroup;
-use crate::{
-    HttpProtocolError, HttpProtocolVersion, PeerOrigin, QuicCloseKind, QuicConnectErrorKind,
-    QuicDriverErrorKind,
-};
+use super::response::{ResponseBody, ResponseOwners, closed_error};
 
 thread_local! {
     static VIRTUAL_OFFSET_NS: AtomicU64 = const { AtomicU64::new(0) };
@@ -287,14 +289,9 @@ pub enum FuzzLifecycleOp {
     PollResponse,
 }
 
-/// Operations for `quinn_adapter.rs` (`StreamRegistry`, `WriteProgress`).
+/// Operations for `connection.rs` (`WriteProgress`) and `admission.rs` (`Admission`).
 #[derive(Clone, Debug)]
 pub enum FuzzRegistryOp {
-    Insert { id: u64 },
-    Take { id: u64 },
-    DropReg { index: u8 },
-    SetContext(u32),
-    TakeContext,
     RecordWrite { amount: usize, advance_ns: u64 },
     RecordFirstHeaders { advance_ns: u64 },
     DriveAdmission { goaway: bool, terminal: bool },
@@ -337,19 +334,18 @@ fn close_kind_from_byte(kind: u8) -> QuicCloseKind {
 }
 
 fn operation_from_byte(op: u8) -> H3Operation {
-    match op % 6 {
+    match op % 5 {
         0 => H3Operation::OpenRequest,
         1 => H3Operation::SendData,
         2 => H3Operation::FinishUpload,
         3 => H3Operation::ReceiveResponse,
-        4 => H3Operation::ReceiveData,
-        _ => H3Operation::ReceiveTrailers,
+        _ => H3Operation::ReceiveData,
     }
 }
 
 fn build_protocol(spec: &FuzzProtocolCause) -> HttpProtocolError {
     match spec {
-        FuzzProtocolCause::Http3GoAway => map_h3_remote_closing(),
+        FuzzProtocolCause::Http3GoAway => map_h3_remote_closing(0),
         FuzzProtocolCause::Http3StreamReset { code } => HttpProtocolError::Http3StreamReset {
             code: *code,
             message: format!("reset 0x{code:x}"),
@@ -368,9 +364,13 @@ fn build_protocol(spec: &FuzzProtocolCause) -> HttpProtocolError {
             message: message.clone(),
         },
         FuzzProtocolCause::Http3Stream { message } => HttpProtocolError::Http3Stream {
+            code: None,
             message: message.clone(),
         },
-        FuzzProtocolCause::HeaderTooLargeHttp3 => map_h3_header_too_big(2048, 1024),
+        FuzzProtocolCause::HeaderTooLargeHttp3 => HttpProtocolError::HeaderTooLarge {
+            version: Some(HttpProtocolVersion::Http3),
+            message: "header block size 2048 exceeds maximum 1024".to_owned(),
+        },
         FuzzProtocolCause::TimeoutHttp3 => HttpProtocolError::Timeout {
             version: Some(HttpProtocolVersion::Http3),
             message: "timed out".to_owned(),
@@ -615,6 +615,7 @@ pub fn run_ownership_sequence(ops: &[FuzzOwnershipOp]) {
                     (
                         owners.clone(),
                         HttpProtocolError::Http3Stream {
+                            code: None,
                             message: "reentrant close".to_owned(),
                         },
                         expected_cause.clone(),
@@ -929,6 +930,7 @@ pub fn run_response_sequence(ops: &[FuzzResponseOp]) {
                     (
                         owners.clone(),
                         HttpProtocolError::Http3Stream {
+                            code: None,
                             message: "reentrant response close".to_owned(),
                         },
                         closed.clone(),
@@ -1015,7 +1017,8 @@ pub fn run_response_sequence(ops: &[FuzzResponseOp]) {
     assert!(err.to_string().contains("receive response data"));
 }
 
-/// Fuzz `response.rs` head validation (`response_forbids_content`, `validate_response_head`).
+/// Fuzz production `h3_proto::headers` response head validation
+/// (`response_forbids_content`, `decode_response_headers`).
 pub fn check_response_head_validation(method_idx: u8, status_code: u16, headers: &HeaderMap) {
     let method = match method_idx % 5 {
         0 => Method::GET,
@@ -1027,23 +1030,41 @@ pub fn check_response_head_validation(method_idx: u8, status_code: u16, headers:
     let Ok(status) = StatusCode::from_u16(status_code) else {
         return;
     };
-    let mut response = Response::new(());
-    *response.status_mut() = status;
-    *response.headers_mut() = headers.clone();
     let forbids = response_forbids_content(&method, status);
     assert_eq!(
         forbids,
         method == Method::HEAD
+            || status.is_informational()
             || matches!(
                 status,
                 StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
             )
     );
-    let result = validate_response_head(&method, &mut response);
-    if let Ok(expected_len) = result
+    let mut payload = Vec::new();
+    encode_empty_prefix(&mut payload);
+    encode_field_line(
+        &mut payload,
+        b":status",
+        status.as_str().as_bytes(),
+        Indexing::Default,
+    );
+    for (name, value) in headers {
+        let indexing = if value.is_sensitive() {
+            Indexing::NeverIndexed
+        } else {
+            Indexing::Default
+        };
+        encode_field_line(
+            &mut payload,
+            name.as_str().as_bytes(),
+            value.as_bytes(),
+            indexing,
+        );
+    }
+    if let Ok(decoded) = decode_response_headers(&payload, &method, 64 * 1024)
         && forbids
     {
-        assert_eq!(expected_len, Some(0));
+        assert_eq!(decoded.expected_body_len, Some(0));
     }
 }
 
@@ -1372,12 +1393,21 @@ pub fn check_lifecycle_error_handshake_and_request(
         assert_eq!(endpoint_lost, expect_ep_lost);
     }
 
-    let _ = map_h3_local_application(0x101, "H3_GENERAL_PROTOCOL_ERROR", reason_text.to_owned());
-    let _ = map_h3_remote_application(0x100, "H3_NO_ERROR");
-    let _ = map_h3_internal_error(reason_text.to_owned());
-    let _ = map_h3_stream_reset(0x10b, "H3_REQUEST_REJECTED");
-    let _ = map_h3_header_too_big(actual_hdr as u64, max_hdr as u64);
-    let _ = map_h3_stream_error_code("H3_MESSAGE_ERROR", reason_text.to_owned());
+    let _ = H3ConnectionClose::new(
+        H3ErrorCode::H3_GENERAL_PROTOCOL_ERROR,
+        reason_text.to_owned(),
+    )
+    .into_protocol_error();
+    let _ = H3ConnectionClose::new(H3ErrorCode::H3_NO_ERROR, "").into_protocol_error();
+    let _ = H3ConnectionClose::new(H3ErrorCode::H3_INTERNAL_ERROR, reason_text.to_owned())
+        .into_protocol_error();
+    let _ = map_h3_stream_reset(0x10b);
+    let _ = H3StreamRejection::HeaderTooLarge {
+        actual_size: actual_hdr as u64,
+        max_size: max_hdr as u64,
+    }
+    .into_aioduct_error();
+    let _ = H3StreamRejection::message_error(reason_text.to_owned()).into_aioduct_error();
 
     // 2. lifecycle.rs pure precedence & close code
     let code = h3_close_code(&cause);
@@ -1466,7 +1496,10 @@ pub fn check_lifecycle_error_handshake_and_request(
         HttpProtocolError::Http3StreamReset {
             code: HttpProtocolError::H3_REQUEST_REJECTED,
             ..
-        } => assert_eq!(ev, Some(H3ReplayEvidence::ProvenUnprocessed)),
+        }
+        | HttpProtocolError::Http3GoAway { .. } => {
+            assert_eq!(ev, Some(H3ReplayEvidence::ProvenUnprocessed))
+        }
         HttpProtocolError::Http3StreamReset {
             code: HttpProtocolError::H3_VERSION_FALLBACK,
             ..
@@ -1519,57 +1552,19 @@ pub fn check_lifecycle_error_handshake_and_request(
     assert!(!op.to_string().is_empty());
 }
 
-/// Fuzz `quinn_adapter.rs` (`StreamRegistry`, `StreamRegistration`, `WriteProgress`, `Admission`).
+/// Fuzz `connection.rs` (`WriteProgress`) and `admission.rs` (`Admission`).
 pub fn run_stream_registry_sequence(ops: &[FuzzRegistryOp]) {
     reset_virtual_clock();
-    let registry: StreamRegistry<u64, u32> = StreamRegistry::with_clock(virtual_now);
-    let _ = (registry.clock())();
+    let admission = Admission::default();
     let progress = WriteProgress::with_clock(virtual_now);
     let mut expected_bytes: u64 = 0;
     let mut expected_first_headers: Option<Instant> = None;
-    let mut regs: Vec<(u64, StreamRegistration<u64, u32>)> = Vec::new();
-    let mut live_ids: HashSet<u64> = HashSet::new();
-    let mut expected_model: HashMap<u64, u64> = HashMap::new();
-    let mut expected_ctx: Option<u32> = None;
-    let mut gate = registry.admission().opening();
+    let mut gate = admission.opening();
     let mut admission_closed = false;
+    let mut next_goaway: u64 = 1024;
 
     for op in ops {
         match op {
-            FuzzRegistryOp::Insert { id } => {
-                if !live_ids.contains(id) {
-                    let reg = registry.insert(*id, *id ^ 0x55aa);
-                    live_ids.insert(*id);
-                    expected_model.insert(*id, *id ^ 0x55aa);
-                    regs.push((*id, reg));
-                }
-            }
-            FuzzRegistryOp::Take { id } => {
-                let actual = registry.take_id(*id);
-                let expected = expected_model.remove(id);
-                assert_eq!(actual, expected);
-                // Second take must always be None.
-                assert_eq!(registry.take_id(*id), None);
-            }
-            FuzzRegistryOp::DropReg { index } => {
-                if regs.is_empty() {
-                    continue;
-                }
-                let idx = (*index as usize) % regs.len();
-                let (id, reg) = regs.remove(idx);
-                drop(reg);
-                live_ids.remove(&id);
-                expected_model.remove(&id);
-            }
-            FuzzRegistryOp::SetContext(val) => {
-                registry.set_next_context(*val);
-                expected_ctx = Some(*val);
-                assert!(!registry.next_context_is_none());
-            }
-            FuzzRegistryOp::TakeContext => {
-                assert_eq!(registry.take_next_context(), expected_ctx.take());
-                assert!(registry.next_context_is_none());
-            }
             FuzzRegistryOp::RecordWrite { amount, advance_ns } => {
                 advance_virtual_clock(*advance_ns);
                 progress.record(*amount);
@@ -1584,11 +1579,15 @@ pub fn run_stream_registry_sequence(ops: &[FuzzRegistryOp]) {
                 assert_eq!(progress.first_headers(), Some(expected));
             }
             FuzzRegistryOp::DriveAdmission { goaway, terminal } => {
-                let _ = registry.admission().drive(|| {
+                let goaway_id = goaway.then(|| {
+                    next_goaway = next_goaway.saturating_sub(4);
+                    next_goaway
+                });
+                let _ = admission.drive(|| {
                     if *terminal {
-                        (Poll::Ready(driver_lost()), *goaway)
+                        (Poll::Ready(driver_lost()), goaway_id)
                     } else {
-                        (Poll::Pending, *goaway)
+                        (Poll::Pending, goaway_id)
                     }
                 });
                 if *goaway || *terminal {
@@ -1605,11 +1604,8 @@ pub fn run_stream_registry_sequence(ops: &[FuzzRegistryOp]) {
                 }
             }
         }
-        assert_eq!(registry.active(), expected_model.len());
     }
 
     drop(gate);
-    drop(regs);
-    assert_eq!(registry.active(), 0);
-    assert_eq!(registry.admission().total_listeners(), 0);
+    assert_eq!(admission.total_listeners(), 0);
 }

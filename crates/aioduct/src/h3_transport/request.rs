@@ -1,4 +1,17 @@
 #[cfg(all(feature = "http3", feature = "rustls"))]
+use std::future::Future as _;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use std::pin::Pin;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use std::sync::Arc;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use std::task::Poll;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use std::time::Duration;
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use bytes::Bytes;
 #[cfg(not(all(feature = "http3", feature = "rustls")))]
 use http::Request;
@@ -6,21 +19,13 @@ use http::Request;
 use http::{Request, Uri};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use http_body_util::BodyExt as _;
-#[cfg(all(feature = "http3", feature = "rustls"))]
-use std::future::Future as _;
-#[cfg(all(feature = "http3", feature = "rustls"))]
-use std::pin::Pin;
-#[cfg(all(feature = "http3", feature = "rustls"))]
-use std::task::Poll;
-#[cfg(all(feature = "http3", feature = "rustls"))]
-use std::time::Duration;
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
-use super::error::{from_h3_stream_error, from_quinn_stopped_error};
 use crate::body::BoxBodySend;
 use crate::error::AioductError;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::error::UnsupportedCapability;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::h3_proto::error::H3ErrorCode;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::response::Response;
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -30,9 +35,17 @@ use crate::runtime::executor::yield_once;
 use crate::{HttpProtocolError, PeerOrigin};
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-type H3SendStream = h3::client::RequestStream<super::quinn_adapter::SendStream<Bytes>, Bytes>;
+use super::connection::{H3RequestSendStream, StoppedWatcher, StreamWriteRejection, WriteProgress};
 #[cfg(all(feature = "http3", feature = "rustls"))]
-pub(super) type H3RecvStream = h3::client::RequestStream<super::quinn_adapter::RecvStream, Bytes>;
+use super::control_sync::ControlSync;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use super::error::map_h3_stream_reset;
+
+/// Sentinel stored in `submitted_stream_id` while zero request-header bytes
+/// have been accepted by QUIC (`u64::MAX` is outside the 62-bit QUIC varint
+/// stream-ID range).
+#[cfg(all(feature = "http3", feature = "rustls"))]
+const NO_SUBMITTED_STREAM: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum H3ReplayEvidence {
@@ -78,7 +91,6 @@ pub(super) enum H3Operation {
     FinishUpload,
     ReceiveResponse,
     ReceiveData,
-    ReceiveTrailers,
 }
 
 impl std::fmt::Display for H3Operation {
@@ -89,24 +101,8 @@ impl std::fmt::Display for H3Operation {
             Self::FinishUpload => "finish request upload",
             Self::ReceiveResponse => "receive response headers",
             Self::ReceiveData => "receive response data",
-            Self::ReceiveTrailers => "receive response trailers",
         })
     }
-}
-
-#[cfg(all(feature = "http3", feature = "rustls"))]
-fn is_recognized_h3_failure(code: u64) -> bool {
-    crate::h3_admission::is_recognized_h3_failure_code(code)
-}
-
-#[cfg(all(feature = "http3", feature = "rustls"))]
-fn validate_h3_request(request: &Request<BoxBodySend>) -> Result<Option<u64>, AioductError> {
-    crate::h3_admission::validate_h3_request_head(
-        request.method(),
-        request.uri(),
-        request.headers(),
-        http_body::Body::size_hint(request.body()).exact(),
-    )
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -165,7 +161,7 @@ enum UploadCompletion {
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 enum UploadInterruption {
-    PeerStopped(H3Operation, h3::error::Code),
+    PeerStopped(H3Operation, H3ErrorCode),
     Cancelled,
     Transport(H3Operation, HttpProtocolError),
     Failed(AioductError),
@@ -248,19 +244,25 @@ fn send_request_inner<R, F: FnOnce() + Send + 'static>(
     lease: Option<std::sync::Arc<crate::pool::H3Lease>>,
     enable_recovery: bool,
     headers_sent: F,
-) -> impl std::future::Future<Output = Result<Response, H3SendOutcome>> + Send + use<R, F>
+) -> Pin<Box<dyn std::future::Future<Output = Result<Response, H3SendOutcome>> + Send>>
 where
     R: RuntimePoll,
 {
-    let prepared = validate_h3_request(&request).map(|expected_length| {
-        let request_method = request.method().clone();
+    let prepared = crate::h3_proto::headers::validate_h3_request_head(
+        request.method(),
+        request.uri(),
+        request.headers(),
+        http_body::Body::size_hint(request.body()).exact(),
+    )
+    .map(|expected_length| {
         let recovery = request
             .extensions_mut()
             .remove::<crate::client::DispatchDeadline>()
             .unwrap_or_else(crate::client::DispatchDeadline::none_for_runtime::<R>);
         let lifecycle = connection.lifecycle.clone();
+        let admission = connection.admission.clone();
+        let control_sync = connection.control_sync.clone();
         let connection_owner = connection.send_request.clone();
-        let request_streams = connection.request_streams.clone();
         let retry = request
             .extensions()
             .get::<crate::client::RetryDispatch>()
@@ -271,61 +273,91 @@ where
         } else {
             (None, None)
         };
-        let (wire, mut upload) =
-            super::request_open::OpeningBody::prepare(request, return_to, &lifecycle, R::now);
-        let sender = connection_owner.clone_raw(
-            &request_streams,
-            super::quinn_adapter::RequestContext {
-                lease: lease.clone(),
-                progress: upload.progress(),
-                retry,
-            },
-        );
+        let mut upload = super::request_open::OpeningBody::prepare(request, return_to);
+        let sender = connection_owner.clone_raw();
         let quinn = lifecycle.quinn.clone();
+        let submitted_stream_id = Arc::new(AtomicU64::new(NO_SUBMITTED_STREAM));
+        let opening_submitted_stream_id = Arc::clone(&submitted_stream_id);
         // Register before returning a future. A caller that never polls it must
         // not keep the body, opener or raw sender alive after terminal cleanup.
         let opening = lifecycle.requests.opening(async move {
-            let mut sender = sender?;
-            let mut stream =
-                match super::lifecycle::until_quinn_ends(&quinn, sender.send_request(wire)).await {
-                    Ok(Ok(stream)) => stream,
-                    Ok(Err(error)) => {
-                        return Err(AioductError::HttpProtocol(upload.failed(error)));
-                    }
-                    Err(outcome) => {
-                        let cause = super::lifecycle::quinn_cause(outcome);
-                        upload.terminated(&cause);
-                        return Err(AioductError::HttpProtocol(cause));
-                    }
+            let sender = sender?;
+            // Encode and validate against the peer's SETTINGS_MAX_FIELD_SECTION_SIZE
+            // BEFORE opening a QUIC stream so oversized headers never consume a
+            // QUIC stream ID or H3Lease slot (RFC 9114 §4.2.2).
+            let (wire_frame, method) = {
+                let Some(head) = upload.head() else {
+                    upload.discard();
+                    return Err(AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                        code: None,
+                        message: "HTTP/3 request head already consumed during opening".to_owned(),
+                    }));
                 };
-            headers_sent();
-            let Some(request_stream) = request_streams.take(stream.id()) else {
-                stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-                stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED);
+                match crate::h3_proto::headers::encode_validated_request_headers(
+                    &head.method,
+                    &head.uri,
+                    &head.headers,
+                    sender.peer_max_field_section_size(),
+                ) {
+                    Ok(wire_frame) => (wire_frame, head.method.clone()),
+                    Err(err) => {
+                        upload.discard();
+                        return Err(err);
+                    }
+                }
+            };
+            let opened = match super::lifecycle::until_quinn_ends(
+                &quinn,
+                sender.open_request(
+                    wire_frame,
+                    method,
+                    lease.clone(),
+                    retry,
+                    Some(opening_submitted_stream_id),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(opened)) => opened,
+                Ok(Err(rejection)) => {
+                    return Err(AioductError::HttpProtocol(rejection.into_error()));
+                }
+                Err(outcome) => {
+                    let cause = sender.resolve_driver_termination(outcome);
+                    return Err(AioductError::HttpProtocol(cause));
+                }
+            };
+            let Some(body) = upload.into_body() else {
                 return Err(AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
-                    message: "HTTP/3 request stream transport state was unavailable".to_owned(),
+                    code: None,
+                    message: "HTTP/3 request body already consumed during opening".to_owned(),
                 }));
             };
-            Ok((
-                stream,
-                upload.into_body(),
-                request_stream,
-                connection_owner,
-                lease,
-            ))
+            headers_sent();
+            Ok((opened, body, connection_owner, lease))
         });
         (
             opening,
             recovered,
+            submitted_stream_id,
             recovery,
             lifecycle,
-            request_method,
+            admission,
+            control_sync,
             expected_length,
         )
     });
-    async move {
-        let (opening, recovered, recovery, lifecycle, request_method, expected_length) =
-            prepared.map_err(H3SendOutcome::Failed)?;
+    Box::pin(async move {
+        let (
+            opening,
+            recovered,
+            submitted_stream_id,
+            recovery,
+            lifecycle,
+            admission,
+            control_sync,
+            expected_length,
+        ) = prepared.map_err(H3SendOutcome::Failed)?;
         let opened = match recovery.before_dispatch(opening).await {
             Ok(Ok(opened)) => Ok(opened),
             Ok(Err(error)) => Err(prefer_driver_error(
@@ -335,37 +367,67 @@ where
             )),
             Err(error) => Err(error),
         };
-        let (stream, body, request_stream, connection_owner, lease, handoff) = match opened {
+        let opening_result = match opened {
             Ok(super::ownership::Opened {
-                value: Ok((stream, body, request_stream, connection_owner, lease)),
+                value: Ok((opened, body, connection_owner, lease)),
                 registration: handoff,
-            }) => (
-                stream,
-                body,
-                request_stream,
-                connection_owner,
-                lease,
-                handoff,
-            ),
+            }) => Ok((opened, body, connection_owner, lease, handoff)),
             Ok(super::ownership::Opened {
                 value: Err(error),
                 registration: handoff,
             }) => {
                 drop(handoff);
-                let error = prefer_driver_error(H3Operation::OpenRequest, error, &lifecycle);
-                return Err(finish_opening_failure(error, recovered).await);
+                Err(prefer_driver_error(
+                    H3Operation::OpenRequest,
+                    error,
+                    &lifecycle,
+                ))
             }
-            Err(error) => return Err(finish_opening_failure(error, recovered).await),
+            Err(error) => Err(error),
+        };
+        let (opened, body, connection_owner, lease, handoff) = match opening_result {
+            Ok(opened) => opened,
+            Err(error) => {
+                return Err(Box::pin(
+                    ExchangeFailureContext::for_opening(
+                        &submitted_stream_id,
+                        &admission,
+                        &control_sync,
+                        &lifecycle,
+                    )
+                    .finish_opening_failure(error, recovered),
+                )
+                .await);
+            }
         };
         drop(recovered);
-        let started = request_stream.first_headers_write();
-        let (send, recv) = stream.split();
+        let super::connection::OpenedRequest {
+            send,
+            stopped,
+            recv,
+            stream_id,
+            first_headers: started,
+        } = opened;
+        let failure_ctx = ExchangeFailureContext {
+            stream_id: Some(stream_id),
+            admission: &admission,
+            control_sync: &control_sync,
+            lifecycle: &lifecycle,
+        };
+
+        // Retain a lease clone across response-header receipt and error
+        // classification (`finish_send_failure` / `ControlSync::sync`) so
+        // dropping `Receiving` or the upload task on an error cannot release
+        // the final `H3Lease` and trigger `TaskGroup::retire()` before
+        // `H3ClientDriver` drains a coalesced peer `GOAWAY` (RFC 9114 §5.2).
+        // On success, this clone drops as `send_request_inner` returns while
+        // the returned `Response`'s `ReceiveBody` retains its own clone.
+        let _exchange_lease = lease.clone();
 
         let (control_sender, control_receiver) = futures_channel::oneshot::channel();
         let (result_sender, mut result_receiver) = futures_channel::oneshot::channel();
         let mut receive_response = super::response::Receiving::new(
             recv,
-            request_method,
             url,
             UploadControlGuard::new(control_sender),
             &lifecycle,
@@ -374,176 +436,348 @@ where
         );
         let upload = supervise_upload::<R>(
             send,
+            stopped,
             body,
             expected_length,
-            request_stream,
             write_timeout,
             control_receiver,
             result_sender,
             lease.is_some(),
         );
-        let Some(upload) = lifecycle.tasks.track(async move {
+        enum ExchangeOutcome {
+            Response(http::Response<()>),
+            Failure {
+                operation: H3Operation,
+                error: AioductError,
+            },
+        }
+
+        let outcome = if let Some(upload) = lifecycle.tasks.track(async move {
             let finished = upload.await;
-            // h3 closes QUIC when its last sender goes away. An early response
-            // can leave this task as the only owner of a detached upload.
+            // The H3 driver closes QUIC when its last sender handle drops. An
+            // early response can leave this task as the only owner of a
+            // detached upload.
             drop(connection_owner);
             if finished && let Some(lease) = lease {
                 lease.upload_finished();
             }
-        }) else {
+        }) {
+            R::spawn_send(upload);
+            drop(handoff);
+
+            let progress = futures_util::future::poll_fn(|context| {
+                match Pin::new(&mut result_receiver).poll(context) {
+                    Poll::Ready(Ok(Err(failure)))
+                        if failure.operation.is_some()
+                            && connection_is_unusable(&failure.error) =>
+                    {
+                        if let Poll::Ready(response) = Pin::new(&mut receive_response).poll(context)
+                        {
+                            return Poll::Ready(RequestProgress::Response(response));
+                        }
+                        return Poll::Ready(RequestProgress::Upload(Err(failure)));
+                    }
+                    Poll::Ready(Ok(result)) => return Poll::Ready(RequestProgress::Upload(result)),
+                    Poll::Ready(Err(_)) => {
+                        // A terminal driver can dispose the upload before the caller
+                        // observes its result. Preserve an already available response
+                        // and let its receive side decide whether it is complete.
+                        if let Poll::Ready(response) = Pin::new(&mut receive_response).poll(context)
+                        {
+                            return Poll::Ready(RequestProgress::Response(response));
+                        }
+                        if let Some(cause) = lifecycle.cause() {
+                            return Poll::Ready(RequestProgress::Upload(Err(UploadFailure {
+                                operation: Some(H3Operation::SendData),
+                                error: AioductError::HttpProtocol(cause),
+                            })));
+                        }
+                        if lifecycle.tasks.is_closing() {
+                            // An upload task can be destroyed before the cancelled H3
+                            // driver is polled. The receive owner above registered our
+                            // waker; driver cleanup will detach it and publish the
+                            // persistent outcome. Do not invent an internal failure in
+                            // this scheduling gap.
+                            return Poll::Pending;
+                        }
+                        return Poll::Ready(RequestProgress::Upload(Err(UploadFailure {
+                            operation: None,
+                            error: AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                                code: None,
+                                message: "HTTP/3 upload supervision ended without a result"
+                                    .to_owned(),
+                            }),
+                        })));
+                    }
+                    Poll::Pending => {}
+                }
+                if let Poll::Ready(response) = Pin::new(&mut receive_response).poll(context) {
+                    return Poll::Ready(RequestProgress::Response(response));
+                }
+                Poll::Pending
+            })
+            .await;
+
+            match progress {
+                RequestProgress::Response(Ok(response)) => ExchangeOutcome::Response(response),
+                RequestProgress::Response(Err(error)) => ExchangeOutcome::Failure {
+                    operation: H3Operation::ReceiveResponse,
+                    error,
+                },
+                RequestProgress::Upload(Ok(())) => {
+                    // Keep polling the same response future. Restarting a pending read
+                    // can lose the wakeup that delivers the response headers.
+                    match (&mut receive_response).await {
+                        Ok(response) => ExchangeOutcome::Response(response),
+                        Err(error) => ExchangeOutcome::Failure {
+                            operation: H3Operation::ReceiveResponse,
+                            error,
+                        },
+                    }
+                }
+                RequestProgress::Upload(Err(failure)) => {
+                    let buffered = if failure.error.http_protocol().is_some_and(|protocol| {
+                        matches!(
+                            protocol,
+                            HttpProtocolError::Http3StreamReset {
+                                code: HttpProtocolError::H3_REQUEST_REJECTED,
+                                ..
+                            }
+                        ) || can_promote_to_goaway(protocol)
+                    }) {
+                        // Drain any already-buffered response stream state before
+                        // accepting upload-side `H3_REQUEST_REJECTED` or a
+                        // `GOAWAY`-promotable failure as unprocessed: preserve a
+                        // complete response (RFC 9114 §4.1), respect a
+                        // contradictory response-stream reset, and capture any
+                        // buffered 1xx interim response that proves processing
+                        // began.
+                        futures_util::FutureExt::now_or_never(&mut receive_response)
+                    } else {
+                        None
+                    };
+                    match buffered {
+                        Some(Ok(response)) => ExchangeOutcome::Response(response),
+                        Some(Err(error)) => ExchangeOutcome::Failure {
+                            operation: H3Operation::ReceiveResponse,
+                            error,
+                        },
+                        None => {
+                            let operation = failure.operation.unwrap_or(H3Operation::SendData);
+                            let error = match failure.operation {
+                                Some(op) => prefer_driver_error(op, failure.error, &lifecycle),
+                                None => failure.error,
+                            };
+                            ExchangeOutcome::Failure { operation, error }
+                        }
+                    }
+                }
+            }
+        } else {
             drop(handoff);
             // Shutdown may have raced the handoff. The registered receive owner
             // still preserves a response already buffered by the terminal QUIC core.
-            let response = (&mut receive_response)
-                .await
-                .map_err(|error| finish_send_failure(error, receive_response.saw_interim()))?;
-            return receive_response
-                .finish(response, started, R::now)
-                .map_err(H3SendOutcome::Failed);
+            match (&mut receive_response).await {
+                Ok(response) => ExchangeOutcome::Response(response),
+                Err(error) => ExchangeOutcome::Failure {
+                    operation: H3Operation::ReceiveResponse,
+                    error,
+                },
+            }
         };
-        R::spawn_send(upload);
-        drop(handoff);
 
-        let progress = futures_util::future::poll_fn(|context| {
-            match Pin::new(&mut result_receiver).poll(context) {
-                Poll::Ready(Ok(Err(failure)))
-                    if failure.operation.is_some() && connection_is_unusable(&failure.error) =>
-                {
-                    if let Poll::Ready(response) = Pin::new(&mut receive_response).poll(context) {
-                        return Poll::Ready(RequestProgress::Response(response));
-                    }
-                    return Poll::Ready(RequestProgress::Upload(Err(failure)));
-                }
-                Poll::Ready(Ok(result)) => return Poll::Ready(RequestProgress::Upload(result)),
-                Poll::Ready(Err(_)) => {
-                    // A terminal driver can dispose the upload before the caller
-                    // observes its result. Preserve an already available response
-                    // and let its receive side decide whether it is complete.
-                    if let Poll::Ready(response) = Pin::new(&mut receive_response).poll(context) {
-                        return Poll::Ready(RequestProgress::Response(response));
-                    }
-                    if let Some(cause) = lifecycle.cause() {
-                        return Poll::Ready(RequestProgress::Upload(Err(UploadFailure {
-                            operation: Some(H3Operation::SendData),
-                            error: AioductError::HttpProtocol(cause),
-                        })));
-                    }
-                    if lifecycle.tasks.is_closing() {
-                        // An upload task can be destroyed before the cancelled H3
-                        // driver is polled. The receive owner above registered our
-                        // waker; driver cleanup will detach it and publish the
-                        // persistent outcome. Do not invent an internal failure in
-                        // this scheduling gap.
-                        return Poll::Pending;
-                    }
-                    return Poll::Ready(RequestProgress::Upload(Err(UploadFailure {
-                        operation: None,
-                        error: AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
-                            message: "HTTP/3 upload supervision ended without a result".to_owned(),
-                        }),
-                    })));
-                }
-                Poll::Pending => {}
-            }
-            if let Poll::Ready(response) = Pin::new(&mut receive_response).poll(context) {
-                return Poll::Ready(RequestProgress::Response(response));
-            }
-            Poll::Pending
-        })
-        .await;
-        match progress {
-            RequestProgress::Response(response) => {
-                let response = response
-                    .map_err(|error| finish_send_failure(error, receive_response.saw_interim()))?;
-                receive_response
-                    .finish(response, started, R::now)
-                    .map_err(H3SendOutcome::Failed)
-            }
-            RequestProgress::Upload(Ok(())) => {
-                // Keep polling the same response future. Restarting a pending read
-                // can lose the wakeup that delivers the response headers.
-                let response = (&mut receive_response)
-                    .await
-                    .map_err(|error| finish_send_failure(error, receive_response.saw_interim()))?;
-                receive_response
-                    .finish(response, started, R::now)
-                    .map_err(H3SendOutcome::Failed)
-            }
-            RequestProgress::Upload(Err(failure)) => {
-                if matches!(
-                    failure.error.http_protocol(),
-                    Some(HttpProtocolError::Http3StreamReset {
-                        code: HttpProtocolError::H3_REQUEST_REJECTED,
-                        ..
-                    })
-                ) {
-                    // Drain any already-buffered response stream state before
-                    // accepting upload-side `H3_REQUEST_REJECTED` as unprocessed:
-                    // preserve a complete response (RFC 9114 §4.1), respect a
-                    // contradictory response-stream reset (e.g.
-                    // `H3_REQUEST_CANCELLED`), and capture any buffered 1xx
-                    // interim response that proves processing began.
-                    match futures_util::FutureExt::now_or_never(&mut receive_response) {
-                        Some(Ok(response)) => {
-                            return receive_response
-                                .finish(response, started, R::now)
-                                .map_err(H3SendOutcome::Failed);
-                        }
-                        Some(Err(resp_error)) => {
-                            let saw_interim = receive_response.saw_interim();
-                            drop(receive_response);
-                            return Err(finish_send_failure(resp_error, saw_interim));
-                        }
-                        None => {}
-                    }
-                }
+        match outcome {
+            ExchangeOutcome::Response(response) => receive_response
+                .finish(response, started, R::now)
+                .map_err(H3SendOutcome::Failed),
+            ExchangeOutcome::Failure { operation, error } => {
                 let saw_interim = receive_response.saw_interim();
                 drop(receive_response);
-                let error = match failure.operation {
-                    Some(operation) => prefer_driver_error(operation, failure.error, &lifecycle),
-                    None => failure.error,
-                };
-                Err(finish_send_failure(error, saw_interim))
+                Err(Box::pin(failure_ctx.finish_send_failure(operation, error, saw_interim)).await)
             }
         }
-    }
+    })
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-fn finish_send_failure(error: AioductError, saw_interim: bool) -> H3SendOutcome {
-    if !saw_interim {
-        return H3SendOutcome::Failed(error);
-    }
-    let error = match error {
-        AioductError::HttpProtocol(HttpProtocolError::Http3StreamReset {
-            code: HttpProtocolError::H3_REQUEST_REJECTED,
-            message,
-        }) => AioductError::HttpProtocol(HttpProtocolError::Http3AmbiguousRejection {
-            code: HttpProtocolError::H3_REQUEST_REJECTED,
-            message,
-        }),
-        other => other,
-    };
-    H3SendOutcome::Failed(error)
+pub(super) fn can_promote_to_goaway(protocol: &HttpProtocolError) -> bool {
+    is_graceful_goaway_companion(protocol)
+        || matches!(
+            protocol,
+            HttpProtocolError::Http3StreamReset { code, .. }
+                if *code != HttpProtocolError::H3_REQUEST_REJECTED
+                    && *code != HttpProtocolError::H3_VERSION_FALLBACK
+        )
 }
 
-// A driver can publish a more precise cause after the opening returned its
-// body. Apply the version-fallback and driver-error policy to that final cause
-// on the `OpenRequest` failure branch only.
+/// Shared RFC 9114 §5.2 `GOAWAY` synchronization and precedence decision used
+/// by both `SharedState::promote_goaway_if_excluded` (during `OpenRequest`)
+/// and [`ExchangeFailureContext`] (during opening and post-open failure
+/// classification).
+///
+/// Returns `Some(replacement)` when `mapped` should be promoted to
+/// `HttpProtocolError::Http3GoAway { last_stream_id }` or superseded by a
+/// fatal authoritative connection cause, and `None` when `mapped` stays as-is.
 #[cfg(all(feature = "http3", feature = "rustls"))]
-async fn finish_opening_failure(
-    error: AioductError,
-    recovered: Option<futures_channel::oneshot::Receiver<Box<Request<BoxBodySend>>>>,
-) -> H3SendOutcome {
-    if let Some(recovered) = recovered
-        && error
-            .http_protocol()
-            .is_some_and(HttpProtocolError::is_h3_eligible_opening_error)
-        && let Ok(request) = recovered.await
+pub(super) async fn resolve_goaway_promotion(
+    mapped: &HttpProtocolError,
+    stream_id: Option<u64>,
+    control_sync: &ControlSync,
+    read_goaway: impl Fn() -> Option<u64>,
+    read_authoritative_cause: impl Fn() -> Option<HttpProtocolError>,
+    should_sync_for_cause: impl Fn(&HttpProtocolError) -> bool,
+) -> Option<HttpProtocolError> {
+    if !can_promote_to_goaway(mapped) {
+        return None;
+    }
+    let mut goaway_id = read_goaway();
+    let excluded = goaway_id.is_some_and(|last_id| stream_id.is_none_or(|id| id >= last_id));
+    // RFC 9114 §5.2: synchronize whenever no observed GOAWAY yet excludes
+    // `stream_id` (including two-phase `GOAWAY(2^62 - 4) -> GOAWAY(id)`), or
+    // when a connection-unusable close may be racing `H3ClientDriver` before
+    // the authoritative cause is published (so fatal causes are never masked).
+    if !excluded || should_sync_for_cause(mapped) {
+        control_sync.sync().await;
+        goaway_id = read_goaway();
+    }
+    // After synchronizing with the driver, check whether the driver published
+    // an authoritative connection cause:
+    // - If `goaway_id` excludes `stream_id`, only a non-graceful fatal cause
+    //   (such as `H3_VERSION_FALLBACK` or a protocol violation) supersedes
+    //   `Http3GoAway` promotion.
+    // - Otherwise, only replace a connection-unusable error (never a
+    //   stream-level reset such as `H3_REQUEST_INCOMPLETE` racing with
+    //   graceful pool retirement).
+    let excluded_by_goaway = goaway_id.filter(|&last_id| stream_id.is_none_or(|id| id >= last_id));
+    if let Some(cause) = read_authoritative_cause()
+        && should_replace_with_driver_cause(mapped, &cause)
+        && if excluded_by_goaway.is_some() {
+            !is_graceful_goaway_companion(&cause)
+        } else {
+            mapped.is_h3_connection_unusable()
+        }
     {
-        return H3SendOutcome::Recovered { error, request };
+        return Some(cause);
     }
-    H3SendOutcome::Failed(error)
+    excluded_by_goaway.map(super::error::map_h3_remote_closing)
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) struct ExchangeFailureContext<'a> {
+    pub(super) stream_id: Option<u64>,
+    pub(super) admission: &'a super::admission::Admission,
+    pub(super) control_sync: &'a ControlSync,
+    pub(super) lifecycle: &'a super::lifecycle::Lifecycle,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<'a> ExchangeFailureContext<'a> {
+    fn for_opening(
+        submitted_stream_id: &AtomicU64,
+        admission: &'a super::admission::Admission,
+        control_sync: &'a ControlSync,
+        lifecycle: &'a super::lifecycle::Lifecycle,
+    ) -> Self {
+        let raw_id = submitted_stream_id.load(Ordering::Acquire);
+        Self {
+            stream_id: (raw_id != NO_SUBMITTED_STREAM).then_some(raw_id),
+            admission,
+            control_sync,
+            lifecycle,
+        }
+    }
+
+    async fn promote_error(&self, operation: H3Operation, error: AioductError) -> AioductError {
+        //= references/rfc/rfc9114.txt#section-5.2
+        //# Upon receipt of a GOAWAY frame, if the client has already sent
+        //# requests with a stream ID greater than or equal to the identifier
+        //# contained in the GOAWAY frame, those requests will not be
+        //# processed.  Clients can safely retry unprocessed requests on a
+        //# different HTTP connection.
+        if let Some(protocol) = error.http_protocol()
+            && let Some(promoted) = resolve_goaway_promotion(
+                protocol,
+                self.stream_id,
+                self.control_sync,
+                || self.admission.goaway_id(),
+                || self.lifecycle.cause(),
+                |proto| proto.is_h3_connection_unusable() && self.lifecycle.cause().is_none(),
+            )
+            .await
+        {
+            return h3_protocol_error(operation, promoted);
+        }
+        error
+    }
+
+    pub(super) async fn finish_send_failure(
+        &self,
+        operation: H3Operation,
+        error: AioductError,
+        saw_interim: bool,
+    ) -> H3SendOutcome {
+        if saw_interim {
+            let error = match error {
+                AioductError::HttpProtocol(HttpProtocolError::Http3StreamReset {
+                    code: HttpProtocolError::H3_REQUEST_REJECTED,
+                    message,
+                }) => AioductError::HttpProtocol(HttpProtocolError::Http3AmbiguousRejection {
+                    code: HttpProtocolError::H3_REQUEST_REJECTED,
+                    message,
+                }),
+                AioductError::HttpProtocol(HttpProtocolError::Http3GoAway { message, .. }) => {
+                    AioductError::HttpProtocol(HttpProtocolError::Http3Connection {
+                        origin: PeerOrigin::Remote,
+                        code: Some(HttpProtocolError::H3_NO_ERROR),
+                        message,
+                    })
+                }
+                other => other,
+            };
+            return H3SendOutcome::Failed(error);
+        }
+
+        H3SendOutcome::Failed(self.promote_error(operation, error).await)
+    }
+
+    fn can_recover_opening_request(&self, protocol: &HttpProtocolError) -> bool {
+        if self.stream_id.is_none() {
+            protocol.is_h3_eligible_opening_error()
+        } else {
+            //= references/rfc/rfc9114.txt#section-5.4
+            //# If a connection terminates without a GOAWAY frame, clients MUST
+            //# assume that any request that was sent, whether in whole or in part,
+            //# might have been processed.
+            matches!(
+                protocol,
+                HttpProtocolError::Http3GoAway { .. }
+                    | HttpProtocolError::Http3StreamReset {
+                        code: HttpProtocolError::H3_REQUEST_REJECTED,
+                        ..
+                    }
+            )
+        }
+    }
+
+    // A driver can publish a more precise cause or a peer GOAWAY after the opening
+    // returned its body or was revoked. Apply GOAWAY promotion (preserving fatal
+    // causes and stream-ID exclusion bounds) before checking opening recovery.
+    async fn finish_opening_failure(
+        &self,
+        error: AioductError,
+        recovered: Option<futures_channel::oneshot::Receiver<Box<Request<BoxBodySend>>>>,
+    ) -> H3SendOutcome {
+        let error = self.promote_error(H3Operation::OpenRequest, error).await;
+        if let Some(recovered) = recovered
+            && error
+                .http_protocol()
+                .is_some_and(|proto| self.can_recover_opening_request(proto))
+            && let Ok(request) = recovered.await
+        {
+            return H3SendOutcome::Recovered { error, request };
+        }
+        H3SendOutcome::Failed(error)
+    }
 }
 
 /// Consult the persisted transport cause only on the error path, resolve
@@ -558,7 +792,11 @@ pub(super) fn prefer_driver_error(
         AioductError::HttpProtocol(protocol) => {
             let winning = if protocol.is_h3_connection_unusable() {
                 if let Some(cause) = lifecycle.cause() {
-                    cause
+                    if should_replace_with_driver_cause(&protocol, &cause) {
+                        cause
+                    } else {
+                        protocol
+                    }
                 } else {
                     super::lifecycle::prefer_quinn_cause(protocol, &lifecycle.quinn)
                 }
@@ -571,32 +809,65 @@ pub(super) fn prefer_driver_error(
     }
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
-pub(super) fn prefer_driver_stream_error(
-    operation: H3Operation,
-    error: h3::error::StreamError,
-    lifecycle: &super::lifecycle::Lifecycle,
-) -> AioductError {
-    prefer_driver_error(
-        operation,
-        AioductError::HttpProtocol(from_h3_stream_error(error)),
-        lifecycle,
-    )
+/// Returns `true` when `cause` (from `H3ClientDriver` / `Lifecycle`) should
+/// supersede an unusable `protocol` error observed on a request stream.
+///
+/// Preserves:
+/// - `HttpProtocolError::Http3GoAway { last_stream_id }` over companion graceful
+///   closes (`H3_NO_ERROR`, `Reset`, `LocallyClosed`), while allowing distinct
+///   fatal causes (such as `H3_VERSION_FALLBACK`) to supersede `GOAWAY`.
+/// - Recognized local protocol violations (`H3_FRAME_ERROR`,
+///   `QPACK_DECOMPRESSION_FAILED`, etc.) over graceful closes, stateless resets,
+///   local closes, or idle timeouts so a corrupt peer cannot downgrade a
+///   non-retryable framing error into a retryable close or timeout.
+pub(super) fn should_replace_with_driver_cause(
+    protocol: &HttpProtocolError,
+    cause: &HttpProtocolError,
+) -> bool {
+    if matches!(protocol, HttpProtocolError::Http3GoAway { .. })
+        && is_graceful_goaway_companion(cause)
+    {
+        return false;
+    }
+    if matches!(
+        protocol,
+        HttpProtocolError::Http3Connection {
+            origin: PeerOrigin::Local,
+            code: Some(code),
+            ..
+        } if crate::error::http_protocol::is_recognized_h3_failure_code(*code)
+    ) && (is_graceful_goaway_companion(cause)
+        || matches!(cause, HttpProtocolError::Timeout { .. }))
+    {
+        return false;
+    }
+    true
+}
+
+pub(super) fn is_graceful_goaway_companion(cause: &HttpProtocolError) -> bool {
+    match cause {
+        HttpProtocolError::Http3Connection { .. } => cause.is_h3_no_error_equivalent(),
+        HttpProtocolError::QuicClosed {
+            kind: crate::QuicCloseKind::Reset | crate::QuicCloseKind::LocallyClosed,
+            ..
+        } => true,
+        _ => false,
+    }
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 #[allow(clippy::too_many_arguments)]
 async fn supervise_upload<R: RuntimePoll>(
-    mut stream: H3SendStream,
+    mut stream: H3RequestSendStream,
+    mut stopped: StoppedWatcher,
     body: BoxBodySend,
     expected_length: Option<u64>,
-    mut request_stream: super::quinn_adapter::RequestStreamState,
     write_timeout: Option<Duration>,
     control: futures_channel::oneshot::Receiver<UploadControl>,
     result: futures_channel::oneshot::Sender<Result<(), UploadFailure>>,
     await_delivery: bool,
 ) -> bool {
-    let write_progress = request_stream.write_progress();
+    let write_progress = stream.write_progress();
     let mut cancelled = std::pin::pin!(async move {
         if matches!(control.await, Ok(UploadControl::Detach)) {
             std::future::pending::<()>().await;
@@ -614,16 +885,16 @@ async fn supervise_upload<R: RuntimePoll>(
             if let Poll::Ready(result) = upload.as_mut().poll(context) {
                 return Poll::Ready(result.map(|()| UploadCompletion::FinSubmitted));
             }
-            if let Poll::Ready(stopped) = Pin::new(&mut request_stream).poll(context) {
-                return Poll::Ready(match stopped {
+            if let Poll::Ready(stopped_result) = Pin::new(&mut stopped).poll(context) {
+                return Poll::Ready(match stopped_result {
                     Ok(Some(code)) => Err(UploadInterruption::PeerStopped(
                         H3Operation::SendData,
-                        code.into_inner().into(),
+                        H3ErrorCode(code.into_inner()),
                     )),
                     Ok(None) => Ok(UploadCompletion::Delivered),
                     Err(error) => Err(UploadInterruption::Transport(
                         H3Operation::SendData,
-                        from_quinn_stopped_error(error),
+                        stopped.resolve_error(error),
                     )),
                 });
             }
@@ -644,7 +915,7 @@ async fn supervise_upload<R: RuntimePoll>(
                 // Keep the exchange live through delivery, without holding up
                 // the response. This ACK cannot refund an opened stream slot.
                 return matches!(
-                    crate::timeout::race_deadline(request_stream, cancelled).await,
+                    crate::timeout::race_deadline(stopped, cancelled).await,
                     Some(Ok(None))
                 );
             }
@@ -665,11 +936,11 @@ async fn supervise_upload<R: RuntimePoll>(
             //# processing was performed.  Clients MUST NOT use the
             //# H3_REQUEST_REJECTED error code, except when a server has requested
             //# closure of the request stream with this error code.
-            stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            stream.reset(H3ErrorCode::H3_REQUEST_CANCELLED);
             return false;
         }
         Err(UploadInterruption::PeerStopped(operation, code)) => {
-            stream.stop_stream(code);
+            stream.reset(code);
             //= references/rfc/rfc9114.txt#section-4.1
             //# Clients MUST NOT discard complete responses as a
             //# result of having their request terminated abruptly, though clients
@@ -678,26 +949,24 @@ async fn supervise_upload<R: RuntimePoll>(
             //# reading the request, clients SHOULD continue sending the content of
             //# the request and close the stream normally.
             // RFC 9114 §8: an unknown stop code has H3_NO_ERROR semantics.
-            if is_recognized_h3_failure(code.value()) {
+            if crate::error::http_protocol::is_recognized_h3_failure_code(code.value()) {
                 Err(UploadFailure {
                     operation: Some(operation),
-                    error: AioductError::HttpProtocol(from_h3_stream_error(
-                        h3::error::StreamError::RemoteTerminate { code },
-                    )),
+                    error: AioductError::HttpProtocol(map_h3_stream_reset(code.value())),
                 })
             } else {
                 Ok(())
             }
         }
         Err(UploadInterruption::Transport(operation, protocol)) => {
-            stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            stream.reset(H3ErrorCode::H3_REQUEST_CANCELLED);
             Err(UploadFailure {
                 operation: Some(operation),
                 error: AioductError::HttpProtocol(protocol),
             })
         }
         Err(UploadInterruption::Failed(error)) => {
-            stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            stream.reset(H3ErrorCode::H3_REQUEST_CANCELLED);
             Err(UploadFailure {
                 operation: None,
                 error,
@@ -711,10 +980,10 @@ async fn supervise_upload<R: RuntimePoll>(
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 async fn upload_body<R, B>(
-    stream: &mut H3SendStream,
+    stream: &mut H3RequestSendStream,
     body: B,
     expected_length: Option<u64>,
-    write_progress: &super::quinn_adapter::WriteProgress,
+    write_progress: &WriteProgress,
     write_timeout: Option<Duration>,
 ) -> Result<(), UploadInterruption>
 where
@@ -724,7 +993,7 @@ where
     let mut body = std::pin::pin!(body);
     let mut validator = crate::message_framing::BodyLengthValidator::from_expected(expected_length);
     // TODO(http3-trailers): validate trailer fields, ordering, timeout, and
-    // cancellation end to end before sending trailers through upstream h3.
+    // cancellation end to end before encoding request trailers via h3_proto.
     while let Some(frame) = body.as_mut().frame().await {
         let frame = frame.map_err(crate::error::http_protocol::isolate_request_body_error)?;
         match frame.into_data() {
@@ -743,6 +1012,7 @@ where
             Err(frame) => {
                 let _trailers = frame.into_trailers().map_err(|_| {
                     AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                        code: None,
                         message: "HTTP/3 request body emitted an unsupported frame".to_owned(),
                     })
                 })?;
@@ -761,25 +1031,32 @@ where
     //# close the stream for sending.  Unless using the CONNECT method (see
     //# Section 4.4), clients MUST NOT make stream closure dependent on
     //# receiving a response to their request.
-    transport_write::<R, _>(
-        H3Operation::FinishUpload,
-        write_progress,
-        write_timeout,
-        stream.finish(),
-    )
-    .await
+    map_stream_write_result(H3Operation::FinishUpload, stream.finish())
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+fn map_stream_write_result(
+    operation: H3Operation,
+    result: Result<(), StreamWriteRejection>,
+) -> Result<(), UploadInterruption> {
+    result.map_err(|error| match error {
+        StreamWriteRejection::PeerStopped(code) => UploadInterruption::PeerStopped(operation, code),
+        StreamWriteRejection::Transport(protocol) => {
+            UploadInterruption::Transport(operation, protocol)
+        }
+    })
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 async fn transport_write<R, F>(
     operation: H3Operation,
-    write_progress: &super::quinn_adapter::WriteProgress,
+    write_progress: &WriteProgress,
     write_timeout: Option<Duration>,
     future: F,
 ) -> Result<(), UploadInterruption>
 where
     R: RuntimePoll,
-    F: std::future::Future<Output = Result<(), h3::error::StreamError>>,
+    F: std::future::Future<Output = Result<(), StreamWriteRejection>>,
 {
     let mut future = std::pin::pin!(future);
     let result = if let Some(duration) = write_timeout {
@@ -805,12 +1082,7 @@ where
         future.await
     };
 
-    result.map_err(|error| match error {
-        h3::error::StreamError::RemoteTerminate { code, .. } => {
-            UploadInterruption::PeerStopped(operation, code)
-        }
-        error => UploadInterruption::Transport(operation, from_h3_stream_error(error)),
-    })
+    map_stream_write_result(operation, result)
 }
 
 pub(crate) fn replay_evidence(error: &AioductError) -> Option<H3ReplayEvidence> {
@@ -828,7 +1100,8 @@ pub(crate) fn replay_evidence(error: &AioductError) -> Option<H3ReplayEvidence> 
         HttpProtocolError::Http3StreamReset {
             code: HttpProtocolError::H3_REQUEST_REJECTED,
             ..
-        } => Some(H3ReplayEvidence::ProvenUnprocessed),
+        }
+        | HttpProtocolError::Http3GoAway { .. } => Some(H3ReplayEvidence::ProvenUnprocessed),
         HttpProtocolError::Http3StreamReset {
             code: HttpProtocolError::H3_VERSION_FALLBACK,
             ..
@@ -838,9 +1111,6 @@ pub(crate) fn replay_evidence(error: &AioductError) -> Option<H3ReplayEvidence> 
             code: Some(HttpProtocolError::H3_VERSION_FALLBACK),
             ..
         } => Some(H3ReplayEvidence::VersionFallback),
-        // TODO(http3-goaway-replay): upstream h3 does not expose the
-        // validated GOAWAY stream-id boundary. Treat RemoteClosing as
-        // ambiguous rather than risking a duplicate request.
         protocol if protocol.is_h3_or_quic() => Some(H3ReplayEvidence::Ambiguous),
         _ => None,
     }
@@ -863,13 +1133,11 @@ pub(super) fn h3_protocol_error(operation: H3Operation, cause: HttpProtocolError
 }
 
 #[cfg(all(test, feature = "http3", feature = "rustls"))]
-fn h3_error(operation: H3Operation, error: h3::error::StreamError) -> AioductError {
-    h3_protocol_error(operation, from_h3_stream_error(error))
-}
-
-#[cfg(all(test, feature = "http3", feature = "rustls"))]
 fn h3_stopped_error(error: quinn::StoppedError) -> AioductError {
-    h3_protocol_error(H3Operation::SendData, from_quinn_stopped_error(error))
+    h3_protocol_error(
+        H3Operation::SendData,
+        super::error::from_quinn_stopped_error(error),
+    )
 }
 
 #[cfg(all(test, feature = "http3", feature = "rustls"))]
@@ -879,15 +1147,14 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn peer_stop_during_data_or_finish_interrupts_the_write_with_its_code() {
-        let progress = super::super::quinn_adapter::WriteProgress::default();
+        let progress = WriteProgress::default();
         for operation in [H3Operation::SendData, H3Operation::FinishUpload] {
             for code in [
-                h3::error::Code::H3_NO_ERROR,
-                h3::error::Code::from(0x21),
-                h3::error::Code::H3_REQUEST_REJECTED,
+                H3ErrorCode::H3_NO_ERROR,
+                H3ErrorCode(0x21),
+                H3ErrorCode::H3_REQUEST_REJECTED,
             ] {
-                let write =
-                    std::future::ready(Err(h3::error::StreamError::RemoteTerminate { code }));
+                let write = std::future::ready(Err(StreamWriteRejection::PeerStopped(code)));
                 let result = transport_write::<crate::runtime::TokioRuntime, _>(
                     operation, &progress, None, write,
                 )
@@ -901,15 +1168,23 @@ mod tests {
 
     #[test]
     fn helper_errors_preserve_value_typed_http_protocol_variants() {
-        let error = h3_error(
+        let error = h3_protocol_error(
             H3Operation::ReceiveResponse,
-            h3::error::StreamError::RemoteClosing,
+            super::super::error::map_h3_remote_closing(4),
         );
         assert!(matches!(
             error.http_protocol(),
-            Some(HttpProtocolError::Http3GoAway { message })
-                if message.contains("HTTP/3 receive response headers failed")
+            Some(HttpProtocolError::Http3GoAway {
+                last_stream_id: 4,
+                message,
+            }) if message.contains("HTTP/3 receive response headers failed")
         ));
+        assert_eq!(
+            error
+                .http_protocol()
+                .and_then(HttpProtocolError::h3_last_stream_id),
+            Some(4)
+        );
     }
 
     #[test]
@@ -977,7 +1252,7 @@ mod tests {
             AioductError::HttpProtocol(HttpProtocolError::Http3Connection {
                 origin: PeerOrigin::Remote,
                 code: Some(HttpProtocolError::H3_INTERNAL_ERROR),
-                message: "upstream h3 closed".to_owned(),
+                message: "HTTP/3 peer closed".to_owned(),
             }),
             AioductError::HttpProtocol(HttpProtocolError::Http3StreamReset {
                 code: HttpProtocolError::H3_REQUEST_REJECTED,
@@ -1022,13 +1297,368 @@ mod tests {
     }
 
     #[test]
-    fn goaway_is_ambiguous_without_a_validated_stream_boundary() {
+    fn goaway_with_validated_stream_boundary_is_proven_unprocessed() {
         for operation in [H3Operation::OpenRequest, H3Operation::ReceiveResponse] {
-            let error = h3_error(operation, h3::error::StreamError::RemoteClosing);
-            assert_eq!(replay_evidence(&error), Some(H3ReplayEvidence::Ambiguous));
+            let error = h3_protocol_error(operation, super::super::error::map_h3_remote_closing(8));
+            assert_eq!(
+                replay_evidence(&error),
+                Some(H3ReplayEvidence::ProvenUnprocessed)
+            );
             assert!(connection_is_unusable(&error));
             assert!(!is_endpoint_failure(&error));
+            assert_eq!(
+                error
+                    .http_protocol()
+                    .and_then(HttpProtocolError::h3_last_stream_id),
+                Some(8)
+            );
         }
+    }
+
+    #[test]
+    fn finish_send_failure_promotes_only_excluded_streams_without_interim_response() {
+        let admission = super::super::admission::Admission::default();
+        let control_sync = ControlSync::default();
+        let lifecycle = super::super::lifecycle::Lifecycle::new(
+            super::super::driver::Driver::endpoint().connection(),
+            crate::runtime::task_group::TaskGroup::default(),
+        );
+        let ctx = |stream_id: u64| ExchangeFailureContext {
+            stream_id: Some(stream_id),
+            admission: &admission,
+            control_sync: &control_sync,
+            lifecycle: &lifecycle,
+        };
+        // Phase 1 RFC 9114 §5.2 GOAWAY(2^62 - 4) followed by Phase 2 GOAWAY(4)
+        // must still synchronize via `control_sync` before rejecting promotion.
+        let max_bidi_id = (1u64 << 62) - 4;
+        assert!(
+            admission
+                .drive(|| (Poll::Pending, Some(max_bidi_id)))
+                .is_pending()
+        );
+
+        let cancelled = AioductError::HttpProtocol(map_h3_stream_reset(
+            H3ErrorCode::H3_REQUEST_CANCELLED.value(),
+        ));
+        let ctx4 = ctx(4);
+        let mut two_phase = std::pin::pin!(ctx4.finish_send_failure(
+            H3Operation::ReceiveResponse,
+            cancelled.clone(),
+            false,
+        ));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(two_phase.as_mut().poll(&mut cx).is_pending());
+        // Phase 2 GOAWAY(4) arrives on control stream and driver completes poll.
+        assert!(admission.drive(|| (Poll::Pending, Some(4))).is_pending());
+        control_sync.finish();
+        let Poll::Ready(two_phase_out) = two_phase.as_mut().poll(&mut cx) else {
+            panic!("two-phase GOAWAY sync must complete once driver finishes");
+        };
+        let two_phase_err = two_phase_out.into_error();
+        assert_eq!(
+            replay_evidence(&two_phase_err),
+            Some(H3ReplayEvidence::ProvenUnprocessed)
+        );
+        assert_eq!(
+            two_phase_err
+                .http_protocol()
+                .and_then(HttpProtocolError::h3_last_stream_id),
+            Some(4)
+        );
+
+        // Stream 4 >= GOAWAY(4) without 1xx -> promoted immediately to Http3GoAway(4).
+        let promoted = futures_util::FutureExt::now_or_never(ctx4.finish_send_failure(
+            H3Operation::SendData,
+            cancelled.clone(),
+            false,
+        ))
+        .expect("already-observed GOAWAY resolves immediately")
+        .into_error();
+        assert_eq!(
+            replay_evidence(&promoted),
+            Some(H3ReplayEvidence::ProvenUnprocessed)
+        );
+        assert_eq!(
+            promoted
+                .http_protocol()
+                .and_then(HttpProtocolError::h3_last_stream_id),
+            Some(4)
+        );
+
+        // Local H3_NO_ERROR (pool_retired) also promotes to Http3GoAway(4) for
+        // excluded streams while remaining Ambiguous for non-excluded streams.
+        let pool_retired_err = AioductError::HttpProtocol(super::super::lifecycle::pool_retired());
+        let promoted_local = futures_util::FutureExt::now_or_never(ctx4.finish_send_failure(
+            H3Operation::ReceiveResponse,
+            pool_retired_err.clone(),
+            false,
+        ))
+        .expect("already-observed GOAWAY promotes Local H3_NO_ERROR")
+        .into_error();
+        assert_eq!(
+            replay_evidence(&promoted_local),
+            Some(H3ReplayEvidence::ProvenUnprocessed)
+        );
+        assert_eq!(
+            promoted_local
+                .http_protocol()
+                .and_then(HttpProtocolError::h3_last_stream_id),
+            Some(4)
+        );
+
+        let ctx0 = ctx(0);
+        let unpromoted_local = futures_util::FutureExt::now_or_never(ctx0.finish_send_failure(
+            H3Operation::ReceiveResponse,
+            pool_retired_err,
+            false,
+        ))
+        .expect("finished control_sync resolves immediately")
+        .into_error();
+        assert_eq!(
+            replay_evidence(&unpromoted_local),
+            Some(H3ReplayEvidence::Ambiguous)
+        );
+
+        // Stream 0 < GOAWAY(4) -> remains Ambiguous (and preserves stream reset).
+        let unpromoted = futures_util::FutureExt::now_or_never(ctx0.finish_send_failure(
+            H3Operation::ReceiveResponse,
+            cancelled.clone(),
+            false,
+        ))
+        .expect("finished control_sync resolves immediately")
+        .into_error();
+        assert_eq!(
+            replay_evidence(&unpromoted),
+            Some(H3ReplayEvidence::Ambiguous)
+        );
+
+        // Stream 4 after 1xx interim -> NEVER promoted, and Http3GoAway downgrades to Ambiguous.
+        let after_interim = futures_util::FutureExt::now_or_never(ctx4.finish_send_failure(
+            H3Operation::ReceiveResponse,
+            cancelled.clone(),
+            true,
+        ))
+        .expect("interim rejection resolves immediately")
+        .into_error();
+        assert_eq!(
+            replay_evidence(&after_interim),
+            Some(H3ReplayEvidence::Ambiguous)
+        );
+        let goaway_after_interim = futures_util::FutureExt::now_or_never(ctx4.finish_send_failure(
+            H3Operation::ReceiveResponse,
+            AioductError::HttpProtocol(super::super::error::map_h3_remote_closing(4)),
+            true,
+        ))
+        .expect("interim GOAWAY downgrade resolves immediately")
+        .into_error();
+        assert_eq!(
+            replay_evidence(&goaway_after_interim),
+            Some(H3ReplayEvidence::Ambiguous)
+        );
+        assert_eq!(
+            goaway_after_interim
+                .http_protocol()
+                .and_then(HttpProtocolError::h3_error_code),
+            Some(HttpProtocolError::H3_NO_ERROR)
+        );
+
+        // Fatal connection cause (H3_VERSION_FALLBACK) supersedes GOAWAY in finish_send_failure,
+        // and upgrades connection-unusable errors on non-excluded streams while leaving
+        // stream-level resets intact.
+        lifecycle.terminate_with(
+            HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Remote,
+                code: Some(HttpProtocolError::H3_VERSION_FALLBACK),
+                message: "peer requested fallback".to_owned(),
+            },
+            || None,
+            |_| {},
+        );
+        let fatal_wins = futures_util::FutureExt::now_or_never(ctx4.finish_send_failure(
+            H3Operation::ReceiveResponse,
+            cancelled.clone(),
+            false,
+        ))
+        .expect("already-observed GOAWAY resolves immediately")
+        .into_error();
+        assert_eq!(
+            replay_evidence(&fatal_wins),
+            Some(H3ReplayEvidence::VersionFallback)
+        );
+        let reset_preserved = futures_util::FutureExt::now_or_never(ctx0.finish_send_failure(
+            H3Operation::ReceiveResponse,
+            cancelled,
+            false,
+        ))
+        .expect("finished control_sync resolves immediately")
+        .into_error();
+        assert_eq!(
+            reset_preserved
+                .http_protocol()
+                .and_then(HttpProtocolError::h3_error_code),
+            Some(HttpProtocolError::H3_REQUEST_CANCELLED)
+        );
+        let unusable_upgraded = futures_util::FutureExt::now_or_never(ctx0.finish_send_failure(
+            H3Operation::ReceiveResponse,
+            AioductError::HttpProtocol(HttpProtocolError::QuicClosed {
+                kind: crate::QuicCloseKind::Reset,
+                message: "stateless reset".to_owned(),
+            }),
+            false,
+        ))
+        .expect("finished control_sync resolves immediately")
+        .into_error();
+        assert_eq!(
+            replay_evidence(&unusable_upgraded),
+            Some(H3ReplayEvidence::VersionFallback)
+        );
+
+        // Even when GOAWAY(4) already excluded stream 4, a connection-unusable
+        // close with `lifecycle.cause() == None` must still sync via
+        // `control_sync` so a concurrent fatal cause is never masked.
+        let racing_lifecycle = super::super::lifecycle::Lifecycle::new(
+            super::super::driver::Driver::endpoint().connection(),
+            crate::runtime::task_group::TaskGroup::default(),
+        );
+        let racing_sync = ControlSync::default();
+        let racing_ctx = ExchangeFailureContext {
+            stream_id: Some(4),
+            admission: &admission,
+            control_sync: &racing_sync,
+            lifecycle: &racing_lifecycle,
+        };
+        let mut racing = std::pin::pin!(racing_ctx.finish_send_failure(
+            H3Operation::FinishUpload,
+            AioductError::HttpProtocol(HttpProtocolError::QuicClosed {
+                kind: crate::QuicCloseKind::LocallyClosed,
+                message: "closing".to_owned(),
+            }),
+            false,
+        ));
+        assert!(racing.as_mut().poll(&mut cx).is_pending());
+        racing_lifecycle.terminate_with(
+            HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Remote,
+                code: Some(HttpProtocolError::H3_VERSION_FALLBACK),
+                message: "fallback".to_owned(),
+            },
+            || None,
+            |_| {},
+        );
+        racing_sync.finish();
+        let Poll::Ready(racing_out) = racing.as_mut().poll(&mut cx) else {
+            panic!("racing finish_send_failure must complete once driver finishes");
+        };
+        assert!(format!("{racing_out:?}").contains("Failed"));
+        assert_eq!(
+            replay_evidence(&racing_out.into_error()),
+            Some(H3ReplayEvidence::VersionFallback)
+        );
+
+        let recovered_debug = H3SendOutcome::Recovered {
+            error: h3_protocol_error(
+                H3Operation::FinishUpload,
+                super::super::error::map_h3_remote_closing(4),
+            ),
+            request: Box::new(
+                http::Request::get("https://example.test/")
+                    .body(crate::body::box_send_body(
+                        http_body_util::BodyExt::map_err(
+                            http_body_util::Empty::<Bytes>::new(),
+                            |never| match never {},
+                        ),
+                    ))
+                    .unwrap(),
+            ),
+        };
+        assert!(format!("{recovered_debug:?}").contains("Recovered"));
+    }
+
+    #[test]
+    fn prefer_driver_error_preserves_goaway_and_local_protocol_errors_over_graceful_close() {
+        let graceful_lifecycle = super::super::lifecycle::Lifecycle::new(
+            super::super::driver::Driver::endpoint().connection(),
+            crate::runtime::task_group::TaskGroup::default(),
+        );
+        graceful_lifecycle.terminate_with(
+            HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Remote,
+                code: Some(HttpProtocolError::H3_NO_ERROR),
+                message: "peer graceful shutdown".to_owned(),
+            },
+            || None,
+            |_| {},
+        );
+        let goaway = AioductError::HttpProtocol(super::super::error::map_h3_remote_closing(4));
+        let preserved = prefer_driver_error(
+            H3Operation::OpenRequest,
+            goaway.clone(),
+            &graceful_lifecycle,
+        );
+        assert_eq!(
+            preserved
+                .http_protocol()
+                .and_then(HttpProtocolError::h3_last_stream_id),
+            Some(4)
+        );
+        assert_eq!(
+            replay_evidence(&preserved),
+            Some(H3ReplayEvidence::ProvenUnprocessed)
+        );
+
+        // Local protocol violation (e.g. H3_FRAME_ERROR) must NOT be downgraded
+        // to peer's graceful H3_NO_ERROR close, QUIC Reset, LocallyClosed, or Timeout.
+        let frame_proto = crate::h3_proto::error::H3ConnectionClose::frame_error("truncated DATA")
+            .into_protocol_error();
+        let frame_err = AioductError::HttpProtocol(frame_proto.clone());
+        let preserved_local =
+            prefer_driver_error(H3Operation::ReceiveData, frame_err, &graceful_lifecycle);
+        assert_eq!(
+            preserved_local
+                .http_protocol()
+                .and_then(HttpProtocolError::h3_error_code),
+            Some(HttpProtocolError::H3_FRAME_ERROR)
+        );
+        assert!(!crate::retry::is_retryable_error(&preserved_local));
+        for downgraded in [
+            HttpProtocolError::QuicClosed {
+                kind: crate::QuicCloseKind::Reset,
+                message: "reset".to_owned(),
+            },
+            HttpProtocolError::QuicClosed {
+                kind: crate::QuicCloseKind::LocallyClosed,
+                message: "locally closed".to_owned(),
+            },
+            HttpProtocolError::Timeout {
+                version: Some(crate::HttpProtocolVersion::Http3),
+                message: "idle timeout".to_owned(),
+            },
+        ] {
+            assert!(
+                !should_replace_with_driver_cause(&frame_proto, &downgraded),
+                "local H3_FRAME_ERROR must not be replaced by {downgraded:?}"
+            );
+        }
+
+        let fatal_lifecycle = super::super::lifecycle::Lifecycle::new(
+            super::super::driver::Driver::endpoint().connection(),
+            crate::runtime::task_group::TaskGroup::default(),
+        );
+        fatal_lifecycle.terminate_with(
+            HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Remote,
+                code: Some(HttpProtocolError::H3_VERSION_FALLBACK),
+                message: "peer requested HTTP/1.1 fallback".to_owned(),
+            },
+            || None,
+            |_| {},
+        );
+        let superseded = prefer_driver_error(H3Operation::OpenRequest, goaway, &fatal_lifecycle);
+        assert_eq!(
+            replay_evidence(&superseded),
+            Some(H3ReplayEvidence::VersionFallback)
+        );
     }
 
     //= references/rfc/rfc9114.txt#section-4.1.1
@@ -1044,11 +1674,9 @@ mod tests {
     //# request was never applied.
     #[test]
     fn request_rejected_is_proven_unprocessed() {
-        let error = h3_error(
+        let error = h3_protocol_error(
             H3Operation::ReceiveResponse,
-            h3::error::StreamError::RemoteTerminate {
-                code: h3::error::Code::H3_REQUEST_REJECTED,
-            },
+            map_h3_stream_reset(H3ErrorCode::H3_REQUEST_REJECTED.value()),
         );
         assert_eq!(
             replay_evidence(&error),
@@ -1058,19 +1686,19 @@ mod tests {
 
     #[test]
     fn version_fallback_is_distinct_replay_evidence() {
-        let code = h3::error::Code::H3_VERSION_FALLBACK;
+        let code = H3ErrorCode::H3_VERSION_FALLBACK;
         for (source, closed) in [
-            (h3::error::StreamError::RemoteTerminate { code }, false),
+            (map_h3_stream_reset(code.value()), false),
             (
-                h3::error::StreamError::ConnectionError(h3::error::ConnectionError::Remote(
-                    h3::quic::ConnectionErrorIncoming::ApplicationClose {
-                        error_code: code.value(),
-                    },
-                )),
+                HttpProtocolError::Http3Connection {
+                    origin: PeerOrigin::Remote,
+                    code: Some(code.value()),
+                    message: "version fallback".to_owned(),
+                },
                 true,
             ),
         ] {
-            let error = h3_error(H3Operation::OpenRequest, source);
+            let error = h3_protocol_error(H3Operation::OpenRequest, source);
             assert_eq!(
                 replay_evidence(&error),
                 Some(H3ReplayEvidence::VersionFallback)
@@ -1088,15 +1716,13 @@ mod tests {
     #[test]
     fn request_scoped_failures_do_not_poison_the_endpoint() {
         for (source, expected_unusable) in [
-            (h3::error::StreamError::RemoteClosing, true),
+            (super::super::error::map_h3_remote_closing(0), true),
             (
-                h3::error::StreamError::RemoteTerminate {
-                    code: h3::error::Code::H3_REQUEST_REJECTED,
-                },
+                map_h3_stream_reset(H3ErrorCode::H3_REQUEST_REJECTED.value()),
                 false,
             ),
         ] {
-            let error = h3_error(H3Operation::ReceiveResponse, source);
+            let error = h3_protocol_error(H3Operation::ReceiveResponse, source);
             assert!(!is_endpoint_failure(&error));
             assert_eq!(connection_is_unusable(&error), expected_unusable);
         }
@@ -1105,9 +1731,12 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn idle_timeout_allows_an_intact_return_only_while_opening() {
-        let error = h3_error(
+        let error = h3_protocol_error(
             H3Operation::OpenRequest,
-            h3::error::StreamError::ConnectionError(h3::error::ConnectionError::Timeout),
+            HttpProtocolError::Timeout {
+                version: Some(crate::HttpProtocolVersion::Http3),
+                message: "timed out".to_owned(),
+            },
         );
         assert!(is_endpoint_failure(&error));
         assert!(connection_is_unusable(&error));
@@ -1117,24 +1746,37 @@ mod tests {
                 .http_protocol()
                 .is_some_and(HttpProtocolError::is_h3_eligible_opening_error)
         );
+        let admission = super::super::admission::Admission::default();
+        let control_sync = ControlSync::default();
+        control_sync.finish();
+        let lifecycle = super::super::lifecycle::Lifecycle::new(
+            super::super::driver::Driver::endpoint().connection(),
+            crate::runtime::task_group::TaskGroup::default(),
+        );
+        let opening_ctx = ExchangeFailureContext {
+            stream_id: None,
+            admission: &admission,
+            control_sync: &control_sync,
+            lifecycle: &lifecycle,
+        };
         let (tx, rx) = futures_channel::oneshot::channel();
         let _ = tx.send(Box::new(empty_request(
             http::Method::GET,
             "https://example.com/",
         )));
         assert!(matches!(
-            finish_opening_failure(error, Some(rx)).await,
+            opening_ctx.finish_opening_failure(error, Some(rx)).await,
             H3SendOutcome::Recovered { .. }
         ));
 
         // Non-eligible opening error (such as version fallback) must never return the request.
-        let fallback = h3_error(
+        let fallback = h3_protocol_error(
             H3Operation::OpenRequest,
-            h3::error::StreamError::ConnectionError(h3::error::ConnectionError::Remote(
-                h3::quic::ConnectionErrorIncoming::ApplicationClose {
-                    error_code: h3::error::Code::H3_VERSION_FALLBACK.value(),
-                },
-            )),
+            HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Remote,
+                code: Some(H3ErrorCode::H3_VERSION_FALLBACK.value()),
+                message: "version fallback".to_owned(),
+            },
         );
         let (tx, rx) = futures_channel::oneshot::channel();
         let _ = tx.send(Box::new(empty_request(
@@ -1142,15 +1784,118 @@ mod tests {
             "https://example.com/",
         )));
         assert!(matches!(
-            finish_opening_failure(fallback, Some(rx)).await,
+            opening_ctx.finish_opening_failure(fallback, Some(rx)).await,
             H3SendOutcome::Failed(_)
         ));
     }
 
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn partial_headers_opening_recovers_only_on_promoted_goaway_or_rejected() {
+        let control_sync = ControlSync::default();
+        control_sync.finish();
+        let lifecycle = super::super::lifecycle::Lifecycle::new(
+            super::super::driver::Driver::endpoint().connection(),
+            crate::runtime::task_group::TaskGroup::default(),
+        );
+        let make_rx = || {
+            let (tx, rx) = futures_channel::oneshot::channel();
+            let _ = tx.send(Box::new(empty_request(
+                http::Method::POST,
+                "https://example.com/submit",
+            )));
+            Some(rx)
+        };
+
+        // 1. Stream 4 excluded by GOAWAY(4): Remote H3_NO_ERROR, pool_retired()
+        //    (Local H3_NO_ERROR), and H3_REQUEST_CANCELLED all promote to
+        //    Http3GoAway(4) and recover the untouched request (RFC 9114 §5.2).
+        let excluded_admission = super::super::admission::Admission::default();
+        let _ = excluded_admission.drive(|| (Poll::Pending, Some(4)));
+        let excluded_ctx = ExchangeFailureContext {
+            stream_id: Some(4),
+            admission: &excluded_admission,
+            control_sync: &control_sync,
+            lifecycle: &lifecycle,
+        };
+        for raw in [
+            HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Remote,
+                code: Some(HttpProtocolError::H3_NO_ERROR),
+                message: "draining".to_owned(),
+            },
+            super::super::lifecycle::pool_retired(),
+            map_h3_stream_reset(H3ErrorCode::H3_REQUEST_CANCELLED.value()),
+        ] {
+            let outcome = excluded_ctx
+                .finish_opening_failure(h3_protocol_error(H3Operation::OpenRequest, raw), make_rx())
+                .await;
+            match outcome {
+                H3SendOutcome::Recovered { error, .. } => {
+                    assert_eq!(
+                        error
+                            .http_protocol()
+                            .and_then(HttpProtocolError::h3_last_stream_id),
+                        Some(4)
+                    );
+                }
+                other => panic!("expected Recovered(Http3GoAway(4)), got {other:?}"),
+            }
+        }
+
+        // 2. Stream 4 NOT excluded by GOAWAY(8): Remote H3_NO_ERROR,
+        //    H3_INTERNAL_ERROR, Timeout, H3_REQUEST_CANCELLED, and
+        //    H3_VERSION_FALLBACK must NOT recover (RFC 9114 §5.4).
+        let included_admission = super::super::admission::Admission::default();
+        let _ = included_admission.drive(|| (Poll::Pending, Some(8)));
+        let included_ctx = ExchangeFailureContext {
+            stream_id: Some(4),
+            admission: &included_admission,
+            control_sync: &control_sync,
+            lifecycle: &lifecycle,
+        };
+        for raw in [
+            HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Remote,
+                code: Some(HttpProtocolError::H3_NO_ERROR),
+                message: "closing".to_owned(),
+            },
+            HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Remote,
+                code: Some(HttpProtocolError::H3_INTERNAL_ERROR),
+                message: "internal".to_owned(),
+            },
+            HttpProtocolError::Timeout {
+                version: Some(crate::HttpProtocolVersion::Http3),
+                message: "idle timeout".to_owned(),
+            },
+            map_h3_stream_reset(H3ErrorCode::H3_REQUEST_CANCELLED.value()),
+            map_h3_stream_reset(H3ErrorCode::H3_VERSION_FALLBACK.value()),
+        ] {
+            let outcome = included_ctx
+                .finish_opening_failure(h3_protocol_error(H3Operation::OpenRequest, raw), make_rx())
+                .await;
+            assert!(
+                matches!(outcome, H3SendOutcome::Failed(_)),
+                "non-excluded partial HEADERS must not recover: {outcome:?}"
+            );
+        }
+
+        // 3. Explicit H3_REQUEST_REJECTED on stream 4 recovers even without GOAWAY exclusion.
+        let rejected = included_ctx
+            .finish_opening_failure(
+                h3_protocol_error(
+                    H3Operation::OpenRequest,
+                    map_h3_stream_reset(H3ErrorCode::H3_REQUEST_REJECTED.value()),
+                ),
+                make_rx(),
+            )
+            .await;
+        assert!(matches!(rejected, H3SendOutcome::Recovered { .. }));
+    }
+
     #[test]
     fn h3_and_quinn_report_the_same_endpoint_disposition() {
-        use h3::error::StreamError;
-
         for (code, endpoint_failure) in [
             (0x100, false), // H3_NO_ERROR
             (0x40, false),  // second reserved code
@@ -1175,15 +1920,11 @@ mod tests {
                     ..
                 }) if *c == u64::from(code)
             ));
-            let read = h3_error(
-                H3Operation::ReceiveData,
-                StreamError::Undefined(Box::new(quinn::ReadError::ConnectionLost(cause.clone()))),
-            );
             let normalized = h3_protocol_error(
                 H3Operation::ReceiveResponse,
                 super::super::lifecycle::transport_cause(cause),
             );
-            for error in [stopped, read, normalized] {
+            for error in [stopped, normalized] {
                 assert!(connection_is_unusable(&error));
                 assert_eq!(
                     is_endpoint_failure(&error),
@@ -1192,10 +1933,19 @@ mod tests {
                 );
                 assert_eq!(
                     replay_evidence(&error) == Some(H3ReplayEvidence::VersionFallback),
-                    u64::from(code) == h3::error::Code::H3_VERSION_FALLBACK.value()
+                    u64::from(code) == H3ErrorCode::H3_VERSION_FALLBACK.value()
                 );
             }
         }
+    }
+
+    fn validate_h3_request(request: &Request<BoxBodySend>) -> Result<Option<u64>, AioductError> {
+        crate::h3_proto::headers::validate_h3_request_head(
+            request.method(),
+            request.uri(),
+            request.headers(),
+            http_body::Body::size_hint(request.body()).exact(),
+        )
     }
 
     fn empty_request(method: http::Method, uri: &str) -> Request<BoxBodySend> {
@@ -1390,9 +2140,6 @@ mod tests {
     //# regardless of the error code; for example, see Section 4.1.
     #[test]
     fn unknown_and_reserved_connection_close_codes_are_equivalent_to_h3_no_error() {
-        use h3::error::ConnectionError;
-        use h3::quic::ConnectionErrorIncoming;
-
         for (code, expected) in [
             (0x100, true),  // H3_NO_ERROR
             (0x21, true),   // first reserved code (0x1f * 0 + 0x21)
@@ -1405,21 +2152,18 @@ mod tests {
             (0x200, false), // QPACK_DECOMPRESSION_FAILED
             (0x33, false),  // H3_DATAGRAM_ERROR
         ] {
-            let remote = super::super::error::from_h3_connection_error(ConnectionError::Remote(
-                ConnectionErrorIncoming::ApplicationClose { error_code: code },
-            ));
+            let remote = HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Remote,
+                code: Some(code),
+                message: "remote close".to_owned(),
+            };
             assert_eq!(
                 remote.is_h3_no_error_equivalent(),
                 expected,
                 "remote code {code:#x}"
             );
-            let local = super::super::error::from_h3_connection_error(ConnectionError::Local {
-                error: h3::error::internal_error::InternalConnectionError::new(
-                    h3::error::Code::from(code),
-                    "test".into(),
-                )
-                .into(),
-            });
+            let local = crate::h3_proto::error::H3ConnectionClose::new(H3ErrorCode(code), "test")
+                .into_protocol_error();
             assert_eq!(
                 local.is_h3_no_error_equivalent(),
                 expected,
@@ -1427,19 +2171,23 @@ mod tests {
             );
         }
         assert!(
-            !super::super::error::from_h3_connection_error(ConnectionError::Timeout)
-                .is_h3_no_error_equivalent()
+            !HttpProtocolError::Timeout {
+                version: Some(crate::HttpProtocolVersion::Http3),
+                message: "timed out".to_owned(),
+            }
+            .is_h3_no_error_equivalent()
         );
     }
 
     #[test]
     fn remote_quic_connection_closed_maps_to_remote_quic_transport_error() {
-        use h3::error::ConnectionError;
-        use h3::quic::ConnectionErrorIncoming;
-
-        let mapped = super::super::error::from_h3_connection_error(ConnectionError::Remote(
-            ConnectionErrorIncoming::ConnectionClosed { error_code: 0x0a },
-        ));
+        let mapped = super::super::error::from_quinn_connection_error(
+            quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
+                error_code: quinn::TransportErrorCode::PROTOCOL_VIOLATION,
+                frame_type: None,
+                reason: bytes::Bytes::new(),
+            }),
+        );
         assert_eq!(
             mapped,
             HttpProtocolError::QuicTransport {
@@ -1453,28 +2201,26 @@ mod tests {
     }
 
     #[test]
-    fn h3_admission_error_code_constants_match_upstream_h3_codes() {
-        use h3::error::Code;
-
+    fn h3_admission_error_code_constants_match_h3_proto_codes() {
         assert_eq!(
             crate::h3_admission::H3_GENERAL_PROTOCOL_ERROR_CODE,
-            Code::H3_GENERAL_PROTOCOL_ERROR.value()
+            H3ErrorCode::H3_GENERAL_PROTOCOL_ERROR.value()
         );
         assert_eq!(
             crate::h3_admission::H3_VERSION_FALLBACK_CODE,
-            Code::H3_VERSION_FALLBACK.value()
+            H3ErrorCode::H3_VERSION_FALLBACK.value()
         );
         assert_eq!(
             crate::h3_admission::QPACK_DECOMPRESSION_FAILED_CODE,
-            Code::QPACK_DECOMPRESSION_FAILED.value()
+            H3ErrorCode::QPACK_DECOMPRESSION_FAILED.value()
         );
         assert_eq!(
             crate::h3_admission::QPACK_DECODER_STREAM_ERROR_CODE,
-            Code::QPACK_DECODER_STREAM_ERROR.value()
+            H3ErrorCode::QPACK_DECODER_STREAM_ERROR.value()
         );
         assert_eq!(
             crate::h3_admission::H3_DATAGRAM_ERROR_CODE,
-            Code::H3_DATAGRAM_ERROR.value()
+            H3ErrorCode::H3_DATAGRAM_ERROR.value()
         );
     }
 }

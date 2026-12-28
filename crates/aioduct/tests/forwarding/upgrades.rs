@@ -585,7 +585,7 @@ async fn forward_h3_extended_connect_protocol_is_rejected_before_upstream_io() {
         .unwrap();
     request
         .extensions_mut()
-        .insert(h3::ext::Protocol::CONNECT_UDP);
+        .insert(aioduct::Protocol::from_static("connect-udp"));
 
     let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(request)

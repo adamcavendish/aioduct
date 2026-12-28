@@ -1,5 +1,5 @@
-//! Zero-dependency HTTP/3 admission state machine and request-head / error-code
-//! classification helpers shared by `h3_transport` and standalone fuzz harnesses.
+//! Zero-dependency HTTP/3 admission state machine shared by `h3_transport` and
+//! standalone fuzz harnesses.
 
 use std::future::Future as _;
 use std::pin::Pin;
@@ -7,28 +7,33 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use event_listener::{Event, EventListener};
-use http::{HeaderMap, Method, Uri};
 use parking_lot::Mutex;
-
-use crate::error::AioductError;
 
 /// Control-flow rejection returned when HTTP/3 stream admission has closed
 /// before a stream opened or submitted its first byte.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum AdmissionRejection<E> {
-    Goaway,
+    Goaway { last_stream_id: u64 },
     Terminal(E),
 }
 
+struct AdmissionInner<E> {
+    closed: Option<AdmissionRejection<E>>,
+    goaway_id: Option<u64>,
+}
+
 struct AdmissionState<E> {
-    closed: Mutex<Option<AdmissionRejection<E>>>,
+    inner: Mutex<AdmissionInner<E>>,
     changed: Event,
 }
 
 impl<E> Default for AdmissionState<E> {
     fn default() -> Self {
         Self {
-            closed: Mutex::new(None),
+            inner: Mutex::new(AdmissionInner {
+                closed: None,
+                goaway_id: None,
+            }),
             changed: Event::new(),
         }
     }
@@ -55,7 +60,7 @@ impl<E: Clone> AdmissionCore<E> {
     pub(crate) async fn closed(self) {
         // The driver can see GOAWAY before the pool starts its watcher.
         let listener = self.0.changed.listen();
-        if self.0.closed.lock().is_some() {
+        if self.0.inner.lock().closed.is_some() {
             return;
         }
         listener.await;
@@ -68,39 +73,50 @@ impl<E: Clone> AdmissionCore<E> {
         }
     }
 
-    pub(crate) fn drive(&self, poll: impl FnOnce() -> (Poll<E>, bool)) -> Poll<E> {
-        //= references/rfc/rfc9114.txt#section-5.2
-        //# Receiving a GOAWAY containing a larger identifier than previously
-        //# received MUST be treated as a connection error of type H3_ID_ERROR.
-        //
-        //= references/rfc/rfc9114.txt#section-7.2.4
-        //# If an endpoint receives a second SETTINGS
-        //# frame on the control stream, the endpoint MUST respond with a
-        //# connection error of type H3_FRAME_UNEXPECTED.
-        //
-        //= references/rfc/rfc9114.txt#section-7.2.4.1
-        //# Setting identifiers that were defined in [HTTP/2] where there is no
-        //# corresponding HTTP/3 setting have also been reserved
-        //# (Section 11.2.2).  These reserved settings MUST NOT be sent, and
-        //# their receipt MUST be treated as a connection error of type
-        //# H3_SETTINGS_ERROR.
-        //
-        //= references/rfc/rfc9114.txt#section-7.2.5
-        //# If a PUSH_PROMISE frame is received on the control stream, the client
-        //# MUST respond with a connection error of type H3_FRAME_UNEXPECTED.
-        //
-        //= references/rfc/rfc9114.txt#section-7.2.6
-        //# A client MUST treat receipt of a GOAWAY frame containing a stream ID
-        //# of any other type as a connection error of type H3_ID_ERROR.
-        let mut closed = self.0.closed.lock();
-        let (result, goaway) = poll();
-        if closed.is_none() {
-            *closed = match &result {
-                Poll::Ready(cause) => Some(AdmissionRejection::Terminal(cause.clone())),
-                Poll::Pending if goaway => Some(AdmissionRejection::Goaway),
-                Poll::Pending => return result,
-            };
-            drop(closed);
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.inner.lock().closed.is_some()
+    }
+
+    /// Return the lowest validated peer `GOAWAY` stream ID observed on this
+    /// connection, preserved even after the connection transitions to terminal
+    /// closure (RFC 9114 §5.2).
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) fn goaway_id(&self) -> Option<u64> {
+        self.0.inner.lock().goaway_id
+    }
+
+    pub(crate) fn drive(&self, poll: impl FnOnce() -> (Poll<E>, Option<u64>)) -> Poll<E> {
+        let mut inner = self.0.inner.lock();
+        let (result, goaway_id) = poll();
+        if let Some(id) = goaway_id {
+            inner.goaway_id = Some(inner.goaway_id.map_or(id, |prev| prev.min(id)));
+        }
+        let notify = match (&inner.closed, &result, goaway_id) {
+            (_, Poll::Ready(cause), _)
+                if !matches!(&inner.closed, Some(AdmissionRejection::Terminal(_))) =>
+            {
+                inner.closed = Some(AdmissionRejection::Terminal(cause.clone()));
+                true
+            }
+            (None, Poll::Pending, Some(last_stream_id)) => {
+                inner.closed = Some(AdmissionRejection::Goaway { last_stream_id });
+                true
+            }
+            (
+                Some(AdmissionRejection::Goaway {
+                    last_stream_id: prev,
+                }),
+                Poll::Pending,
+                Some(id),
+            ) if id < *prev => {
+                inner.closed = Some(AdmissionRejection::Goaway { last_stream_id: id });
+                false
+            }
+            _ => false,
+        };
+        drop(inner);
+        if notify {
             self.0.changed.notify(usize::MAX);
         }
         result
@@ -128,12 +144,12 @@ impl<E: Clone> OpeningCore<E> {
         action: impl FnOnce(&mut Context<'_>) -> Poll<T>,
     ) -> Result<Poll<T>, AdmissionRejection<E>> {
         let state = &self.admission.0;
-        let closed = state.closed.lock();
+        let inner = state.inner.lock();
         //= references/rfc/rfc9114.txt#section-5.2
         //# Endpoints MUST NOT initiate new requests or promise new pushes on the
         //# connection after receipt of a GOAWAY frame from the peer.  Clients
         //# MAY establish a new connection to send additional requests.
-        if let Some(rejection) = &*closed {
+        if let Some(rejection) = &inner.closed {
             self.listener = None;
             return Err(rejection.clone());
         }
@@ -164,111 +180,6 @@ pub(crate) const QPACK_DECODER_STREAM_ERROR_CODE: u64 =
 #[cfg(any(test, feature = "__fuzz"))]
 pub(crate) const H3_DATAGRAM_ERROR_CODE: u64 = crate::error::HttpProtocolError::H3_DATAGRAM_ERROR;
 
-/// Returns `true` when `code` is a recognized HTTP/3, QPACK, or HTTP Datagram
-/// failure error code. Unknown and reserved (GREASE) codes return `false` and
-/// are treated as equivalent to `H3_NO_ERROR` per RFC 9114 §8.
-pub(crate) fn is_recognized_h3_failure_code(code: u64) -> bool {
-    crate::error::http_protocol::is_recognized_h3_failure_code(code)
-}
-
-/// Validates an HTTP/3 request head (method, URI, headers, and optional exact
-/// body length) against RFC 9114 §§3.1.2, 4.2, and 4.3.1 before opening a QUIC
-/// request stream.
-pub(crate) fn validate_h3_request_head(
-    method: &Method,
-    uri: &Uri,
-    headers: &HeaderMap,
-    exact_body_len: Option<u64>,
-) -> Result<Option<u64>, AioductError> {
-    if method == Method::CONNECT {
-        return Err(AioductError::Unsupported(
-            "HTTP/3 CONNECT is not supported".to_owned(),
-        ));
-    }
-
-    //= references/rfc/rfc9114.txt#section-3.1.2
-    //# Prior to making requests for an origin whose scheme is not "https",
-    //# the client MUST ensure the server is willing to serve that scheme.
-    if let Some(scheme) = uri.scheme()
-        && !scheme.as_str().eq_ignore_ascii_case("https")
-    {
-        return Err(AioductError::Unsupported(
-            "HTTP/3 requires an HTTPS origin".to_owned(),
-        ));
-    }
-
-    //= references/rfc/rfc9114.txt#section-4.3.1
-    //# This pseudo-header field MUST NOT be empty for "http" or "https"
-    //# URIs; "http" or "https" URIs that do not contain a path component
-    //# MUST include a value of / (ASCII 0x2f).  An OPTIONS request that
-    //# does not include a path component includes the value * (ASCII
-    //# 0x2a) for the :path pseudo-header field; see Section 7.1 of
-    //# [HTTP].
-    if uri.path() == "*" && method != Method::OPTIONS {
-        return Err(AioductError::InvalidUrl(
-            "HTTP/3 asterisk-form :path is valid only for OPTIONS".to_owned(),
-        ));
-    }
-
-    //= references/rfc/rfc9114.txt#section-4.3.1
-    //# The authority MUST NOT include the
-    //# deprecated userinfo subcomponent for URIs of scheme "http" or
-    //# "https".
-    //
-    //= references/rfc/rfc9114.txt#section-4.3.1
-    //# If the :scheme pseudo-header field identifies a scheme that has a
-    //# mandatory authority component (including "http" and "https"), the
-    //# request MUST contain either an :authority pseudo-header field or a
-    //# Host header field.  If these fields are present, they MUST NOT be
-    //# empty.  If both fields are present, they MUST contain the same value.
-    let mut hosts = headers.get_all(http::header::HOST).iter();
-    match (uri.authority(), hosts.next()) {
-        (None, None) => {
-            return Err(AioductError::InvalidHeader(
-                "HTTP/3 request requires an authority or Host field".to_owned(),
-            ));
-        }
-        (Some(authority), _) if authority.as_str().contains('@') => {
-            return Err(AioductError::InvalidUrl(
-                "HTTP/3 :authority must not contain userinfo".to_owned(),
-            ));
-        }
-        (_, Some(host)) if host.is_empty() || hosts.next().is_some() => {
-            return Err(AioductError::InvalidHeader(
-                "HTTP/3 Host must be a single nonempty field".to_owned(),
-            ));
-        }
-        (None, Some(host)) if host.as_bytes().contains(&b'@') => {
-            return Err(AioductError::InvalidUrl(
-                "HTTP/3 :authority must not contain userinfo".to_owned(),
-            ));
-        }
-        (Some(authority), Some(host)) if authority.as_str().as_bytes() != host.as_bytes() => {
-            return Err(AioductError::InvalidHeader(
-                "HTTP/3 authority and Host field disagree".to_owned(),
-            ));
-        }
-        _ => {}
-    }
-
-    crate::h2_h3_field_policy::H2H3FieldPolicy::new(
-        crate::h2_h3_field_policy::FieldProtocol::Http3,
-        crate::h2_h3_field_policy::FieldDirection::Request,
-    )
-    .validate_headers(headers)?;
-
-    let expected_length = crate::message_framing::parse_content_length(headers, "HTTP/3 request")?;
-    if let Some(expected) = expected_length
-        && let Some(exact) = exact_body_len
-        && exact != expected
-    {
-        return Err(AioductError::InvalidHeader(format!(
-            "HTTP/3 request body length {exact} does not match Content-Length {expected}"
-        )));
-    }
-    Ok(expected_length)
-}
-
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
 pub(crate) mod fuzz_harness {
@@ -281,11 +192,13 @@ pub(crate) mod fuzz_harness {
     use http::{HeaderMap, Method, Uri};
 
     use crate::error::AioductError;
+    use crate::error::http_protocol::is_recognized_h3_failure_code;
+    use crate::h3_proto::headers::validate_h3_request_head;
 
     use super::{
         AdmissionCore, AdmissionRejection, H3_DATAGRAM_ERROR_CODE, H3_GENERAL_PROTOCOL_ERROR_CODE,
         H3_VERSION_FALLBACK_CODE, OpeningCore, QPACK_DECODER_STREAM_ERROR_CODE,
-        QPACK_DECOMPRESSION_FAILED_CODE, is_recognized_h3_failure_code, validate_h3_request_head,
+        QPACK_DECOMPRESSION_FAILED_CODE,
     };
 
     #[derive(Clone, Copy, Debug)]
@@ -530,11 +443,11 @@ pub(crate) mod fuzz_harness {
                         .map(|o| (o.waiting_for_wake, o.waker_counter.count()))
                         .collect();
 
-                    let out = admission.drive(|| (Poll::Pending, goaway));
+                    let out = admission.drive(|| (Poll::Pending, goaway.then_some(0)));
                     assert_eq!(out, Poll::Pending);
 
                     if was_open && goaway {
-                        expected_closed = Some(AdmissionRejection::Goaway);
+                        expected_closed = Some(AdmissionRejection::Goaway { last_stream_id: 0 });
                         for (slot, (was_waiting, before)) in
                             watchers.iter_mut().zip(watcher_wakes_before)
                         {
@@ -560,7 +473,8 @@ pub(crate) mod fuzz_harness {
                     }
                 }
                 FuzzH3AdmissionOp::DriveTerminal { cause, goaway } => {
-                    let was_open = expected_closed.is_none();
+                    let was_not_terminal =
+                        !matches!(expected_closed, Some(AdmissionRejection::Terminal(_)));
                     let watcher_wakes_before: Vec<(bool, usize)> = watchers
                         .iter()
                         .map(|w| (w.waiting_for_wake, w.waker_counter.count()))
@@ -570,10 +484,10 @@ pub(crate) mod fuzz_harness {
                         .map(|o| (o.waiting_for_wake, o.waker_counter.count()))
                         .collect();
 
-                    let out = admission.drive(|| (Poll::Ready(cause), goaway));
+                    let out = admission.drive(|| (Poll::Ready(cause), goaway.then_some(0)));
                     assert_eq!(out, Poll::Ready(cause));
 
-                    if was_open {
+                    if was_not_terminal {
                         expected_closed = Some(AdmissionRejection::Terminal(cause));
                         for (slot, (was_waiting, before)) in
                             watchers.iter_mut().zip(watcher_wakes_before)
@@ -728,6 +642,10 @@ mod tests {
 
     use http::{HeaderMap, HeaderValue, Method, Uri};
 
+    use crate::error::AioductError;
+    use crate::error::http_protocol::is_recognized_h3_failure_code;
+    use crate::h3_proto::headers::validate_h3_request_head;
+
     use super::*;
 
     #[derive(Default)]
@@ -782,12 +700,12 @@ mod tests {
         assert_eq!(admission.total_listeners(), 2);
 
         // Pending drive without GOAWAY keeps admission open.
-        assert_eq!(admission.drive(|| (Poll::Pending, false)), Poll::Pending);
+        assert_eq!(admission.drive(|| (Poll::Pending, None)), Poll::Pending);
         assert_eq!(watcher_wakes.0.load(Ordering::SeqCst), 0);
         assert_eq!(opening_wakes.0.load(Ordering::SeqCst), 0);
 
         // GOAWAY closes admission and wakes both parked watcher and opening.
-        assert_eq!(admission.drive(|| (Poll::Pending, true)), Poll::Pending);
+        assert_eq!(admission.drive(|| (Poll::Pending, Some(8))), Poll::Pending);
         assert_eq!(watcher_wakes.0.load(Ordering::SeqCst), 1);
         assert_eq!(opening_wakes.0.load(Ordering::SeqCst), 1);
         assert_eq!(watcher.as_mut().poll(&mut watcher_cx), Poll::Ready(()));
@@ -795,7 +713,27 @@ mod tests {
             opening.poll(&mut opening_cx, |_| -> Poll<u8> {
                 panic!("action must not run after GOAWAY")
             }),
-            Err(AdmissionRejection::Goaway)
+            Err(AdmissionRejection::Goaway { last_stream_id: 8 })
+        );
+
+        // A later lower GOAWAY updates last_stream_id; a subsequent terminal
+        // cause upgrades Goaway -> Terminal cleanly.
+        assert_eq!(admission.drive(|| (Poll::Pending, Some(4))), Poll::Pending);
+        assert_eq!(
+            opening.poll(&mut opening_cx, |_| -> Poll<u8> {
+                panic!("action must not run after GOAWAY")
+            }),
+            Err(AdmissionRejection::Goaway { last_stream_id: 4 })
+        );
+        assert_eq!(
+            admission.drive(|| (Poll::Ready(99), Some(4))),
+            Poll::Ready(99)
+        );
+        assert_eq!(
+            opening.poll(&mut opening_cx, |_| -> Poll<u8> {
+                panic!("action must not run after terminal close")
+            }),
+            Err(AdmissionRejection::Terminal(99))
         );
 
         // Late watcher resolves immediately with zero leaked listeners.
@@ -808,10 +746,7 @@ mod tests {
     #[test]
     fn admission_core_preserves_terminal_cause() {
         let admission = AdmissionCore::<u32>::default();
-        assert_eq!(
-            admission.drive(|| (Poll::Ready(77), false)),
-            Poll::Ready(77)
-        );
+        assert_eq!(admission.drive(|| (Poll::Ready(77), None)), Poll::Ready(77));
         let mut opening = admission.opening();
         let mut cx = Context::from_waker(Waker::noop());
         assert_eq!(

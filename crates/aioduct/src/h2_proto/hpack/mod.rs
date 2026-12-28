@@ -1,7 +1,7 @@
 //! Sans-IO HPACK header compression encoder and decoder (RFC 7541).
 
 mod dynamic_table;
-mod huffman;
+pub(crate) mod huffman;
 mod static_table;
 #[cfg(test)]
 mod tests;

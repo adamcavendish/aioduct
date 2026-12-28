@@ -1058,7 +1058,7 @@ use aioduct::AioductError;
 | `io()` | Returns the value-typed `IoError` detail payload, if any |
 | `tls()` | Returns the structured `TlsError` detail payload, if any |
 | `proxy()` | Returns the structured `ProxyError` detail payload, if any |
-| `http_protocol()` | Returns the structured `HttpProtocolError` detail payload, if any (`PeerOrigin`, `Http2ErrorScope`, `h2_reason_code()`, `h2_last_stream_id()`, `is_remote_h2_goaway()`, `is_remote_h2_refused_stream()`, and RFC 9113 `H2_*` error code constants) |
+| `http_protocol()` | Returns the structured `HttpProtocolError` detail payload, if any (`PeerOrigin`, `Http2ErrorScope`, `h2_reason_code()`, `h2_last_stream_id()`, `h3_error_code()`, `h3_last_stream_id()`, `is_remote_h2_goaway()`, `is_remote_h2_refused_stream()`, and RFC 9113 `H2_*` / RFC 9114 `H3_*` / RFC 9204 `QPACK_*` / RFC 9297 `H3_DATAGRAM_ERROR` error code constants) |
 | `chunk_download()` | Returns the structured `ChunkDownloadError` detail payload, if any |
 | `dns()` | Returns the structured `DnsError` detail payload, if any (`dns` feature on native targets) |
 | `message_signature()` | Returns the RFC 9421 detail payload, if any |

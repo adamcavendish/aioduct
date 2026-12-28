@@ -583,8 +583,6 @@ impl<B: 'static> HttpEngineCore<B> {
                 Some(crate::h3_transport::H3ReplayEvidence::VersionFallback) => {
                     Some(ReplayReason::VersionFallback)
                 }
-                // RemoteClosing remains ambiguous until upstream h3 exposes a
-                // validated GOAWAY/request-stream boundary.
                 Some(crate::h3_transport::H3ReplayEvidence::Ambiguous) | None => None,
             };
         }
@@ -986,111 +984,108 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
             .map_err(PooledSendOutcome::into_error)
     }
 
-    async fn send_h3<R: crate::runtime::RuntimePoll>(
-        conn: &mut PooledConnection<crate::body::BoxBodySend>,
+    fn send_h3<'a, R: crate::runtime::RuntimePoll>(
+        conn: &'a mut PooledConnection<crate::body::BoxBodySend>,
         mut request: http::Request<crate::body::BoxBodySend>,
         url: Uri,
         write_timeout: Option<std::time::Duration>,
         enable_recovery: bool,
-    ) -> Result<Response, PooledSendOutcome<crate::body::BoxBodySend>> {
-        let _ = Self::finalize_deferred_request_headers(&mut request, conn)
-            .map_err(PooledSendOutcome::Failed)?;
-        let _ = Self::prepare_request_target_for_connection(&mut request, conn, &url)
-            .map_err(PooledSendOutcome::Failed)?;
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<Response, PooledSendOutcome<crate::body::BoxBodySend>>,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let _ = Self::finalize_deferred_request_headers(&mut request, conn)
+                .map_err(PooledSendOutcome::Failed)?;
+            let _ = Self::prepare_request_target_for_connection(&mut request, conn, &url)
+                .map_err(PooledSendOutcome::Failed)?;
 
-        // Validate the final wire authority before h3 builds HEADERS. h3 0.0.8
-        // turns a local authority/Host conflict into a connection-wide error.
-        let mut hosts = request.headers().get_all(http::header::HOST).iter();
-        match (request.uri().authority(), hosts.next()) {
-            (None, None) => {
-                return Err(PooledSendOutcome::Failed(AioductError::InvalidHeader(
-                    "HTTP/3 request requires an authority or Host field".to_owned(),
-                )));
-            }
-            (_, Some(host)) if host.is_empty() || hosts.next().is_some() => {
-                return Err(PooledSendOutcome::Failed(AioductError::InvalidHeader(
-                    "HTTP/3 Host must be a single nonempty field".to_owned(),
-                )));
-            }
-            (Some(authority), Some(host)) if authority.as_str().as_bytes() != host.as_bytes() => {
-                return Err(PooledSendOutcome::Failed(AioductError::InvalidHeader(
-                    "HTTP/3 authority and Host field disagree".to_owned(),
-                )));
-            }
-            _ => {}
-        }
-
-        #[cfg(feature = "tracing")]
-        tracing::trace!(
-            protocol = "h3",
-            host = url.host().unwrap_or(""),
-            "http.send.start"
-        );
-
-        let body_size = request
-            .headers()
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .or_else(|| http_body::Body::size_hint(request.body()).exact())
-            .unwrap_or(0);
-        let metrics = conn.metrics.clone();
-
-        Self::start_observed_attempt(&mut request, &url);
-
-        let lease = match conn.take_active_stream_permit() {
-            Some(crate::pool::ActiveStreamPermit::H3(lease)) => Some(lease),
-            permit => {
-                conn.active_stream_permit = permit;
-                None
-            }
-        };
-        let HttpConnection::H3(sender) = &mut conn.conn else {
-            unreachable!("HTTP/3 connection changed during dispatch")
-        };
-        let result = if enable_recovery {
-            crate::h3_transport::send_request_pooled::<R, _>(
-                sender,
-                request,
-                url,
-                write_timeout,
-                lease,
-                move || metrics.record_request(body_size),
+            // Validate the final HTTP/3 request head before emitting attempt
+            // observations or opening a QUIC stream (RFC 9114 §§3.1.2, 4.2, 4.3.1).
+            crate::h3_proto::headers::validate_h3_request_head(
+                request.method(),
+                request.uri(),
+                request.headers(),
+                http_body::Body::size_hint(request.body()).exact(),
             )
-            .await
-            .map_err(|outcome| match outcome {
-                crate::h3_transport::H3SendOutcome::Recovered { error, request } => {
-                    PooledSendOutcome::Recovered { error, request }
+            .map_err(PooledSendOutcome::Failed)?;
+
+            #[cfg(feature = "tracing")]
+            tracing::trace!(
+                protocol = "h3",
+                host = url.host().unwrap_or(""),
+                "http.send.start"
+            );
+
+            let body_size = request
+                .headers()
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .or_else(|| http_body::Body::size_hint(request.body()).exact())
+                .unwrap_or(0);
+            let metrics = conn.metrics.clone();
+
+            Self::start_observed_attempt(&mut request, &url);
+
+            let lease = match conn.take_active_stream_permit() {
+                Some(crate::pool::ActiveStreamPermit::H3(lease)) => Some(lease),
+                permit => {
+                    conn.active_stream_permit = permit;
+                    None
                 }
-                crate::h3_transport::H3SendOutcome::Failed(error) => {
-                    PooledSendOutcome::Failed(error)
-                }
-            })
-        } else {
-            crate::h3_transport::send_request::<R, _>(
-                sender,
-                request,
-                url,
-                write_timeout,
-                lease,
-                move || metrics.record_request(body_size),
-            )
-            .await
-            .map_err(PooledSendOutcome::Failed)
-        };
+            };
+            let HttpConnection::H3(sender) = &mut conn.conn else {
+                unreachable!("HTTP/3 connection changed during dispatch")
+            };
+            let result = if enable_recovery {
+                crate::h3_transport::send_request_pooled::<R, _>(
+                    sender,
+                    request,
+                    url,
+                    write_timeout,
+                    lease,
+                    move || metrics.record_request(body_size),
+                )
+                .await
+                .map_err(|outcome| match outcome {
+                    crate::h3_transport::H3SendOutcome::Recovered { error, request } => {
+                        PooledSendOutcome::Recovered { error, request }
+                    }
+                    crate::h3_transport::H3SendOutcome::Failed(error) => {
+                        PooledSendOutcome::Failed(error)
+                    }
+                })
+            } else {
+                crate::h3_transport::send_request::<R, _>(
+                    sender,
+                    request,
+                    url,
+                    write_timeout,
+                    lease,
+                    move || metrics.record_request(body_size),
+                )
+                .await
+                .map_err(PooledSendOutcome::Failed)
+            };
 
-        if let Ok(ref response) = result
-            && let Some(length) = response.content_length()
-        {
-            conn.record_bytes_received(length);
-        }
+            if let Ok(ref response) = result
+                && let Some(length) = response.content_length()
+            {
+                conn.record_bytes_received(length);
+            }
 
-        #[cfg(feature = "tracing")]
-        if let Ok(ref response) = result {
-            tracing::trace!(status = response.status().as_u16(), "http.send.done");
-        }
+            #[cfg(feature = "tracing")]
+            if let Ok(ref response) = result {
+                tracing::trace!(status = response.status().as_u16(), "http.send.done");
+            }
 
-        result
+            result
+        })
     }
 
     pub(super) async fn try_send_on_pooled_connection_send<R>(

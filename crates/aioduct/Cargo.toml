@@ -29,7 +29,7 @@ blocking = []
 tokio = ["dep:blocking", "dep:scoped-tls", "dep:socket2", "dep:tokio", "quinn?/runtime-tokio"]
 smol = ["dep:blocking", "dep:scoped-tls", "dep:socket2", "dep:smol", "dep:futures-io", "quinn?/runtime-smol"]
 compio = ["dep:blocking", "dep:scoped-tls", "dep:socket2", "dep:compio-runtime", "dep:compio-driver", "dep:compio-net", "dep:compio-io", "dep:compio-buf", "dep:futures-io"]
-http3 = ["dep:h3", "dep:scoped-tls", "dep:socket2", "dep:quinn", "dep:lru"]
+http3 = ["dep:scoped-tls", "dep:socket2", "dep:quinn", "dep:lru"]
 gzip = ["dep:flate2"]
 brotli = ["dep:brotli"]
 zstd = ["dep:zstd"]
@@ -64,7 +64,6 @@ futures-channel.workspace = true
 futures-core.workspace = true
 futures-io = { workspace = true, optional = true }
 getrandom.workspace = true
-h3 = { workspace = true, optional = true }
 x509-parser = { workspace = true, optional = true }
 http.workspace = true
 http-body.workspace = true
@@ -137,6 +136,7 @@ futures-io.workspace = true
 futures-util.workspace = true
 socket2.workspace = true
 h2.workspace = true
+h3.workspace = true
 h3-quinn.workspace = true
 hyper = { workspace = true, features = ["server", "http2"] }
 # Explicitly injected endpoints exercise H3 ownership on both test runtimes.

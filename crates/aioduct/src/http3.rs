@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::error::AioductError;
 
 /// Maximum value representable by a QUIC variable-length integer (RFC 9000 Section 16).
-pub(crate) const MAX_QUIC_VARINT: u64 = (1u64 << 62) - 1;
+pub(crate) use crate::h3_proto::varint::MAX_VARINT as MAX_QUIC_VARINT;
 
 /// Minimum initial QUIC UDP payload size in bytes (RFC 9000 Section 14.1).
 pub(crate) const MIN_INITIAL_MTU: u16 = 1200;
@@ -18,7 +18,7 @@ pub(crate) const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15)
 
 /// Default local `SETTINGS_MAX_FIELD_SECTION_SIZE` advertised to HTTP/3 peers (16 KiB),
 /// matching HTTP/2's default header list size limit (RFC 9114 Section 4.2.2).
-pub(crate) const DEFAULT_MAX_FIELD_SECTION_SIZE: u64 = 16 * 1024;
+pub(crate) use crate::h3_proto::settings::DEFAULT_MAX_FIELD_SECTION_SIZE;
 
 /// Configuration for HTTP/3 (QUIC) transport connections.
 ///

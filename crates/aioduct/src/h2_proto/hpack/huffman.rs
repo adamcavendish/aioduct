@@ -446,7 +446,7 @@ pub(super) fn verify_runtime_table_matches_static() {
 
 /// Return the exact Huffman-encoded byte length of `input`.
 #[inline]
-pub(super) fn encoded_len(input: &[u8]) -> usize {
+pub(crate) fn encoded_len(input: &[u8]) -> usize {
     let mut bits: usize = 0;
     for &byte in input {
         bits += usize::from(ENCODE_BIT_LENS[usize::from(byte)]);
@@ -461,7 +461,7 @@ pub(super) fn encoded_len(input: &[u8]) -> usize {
 //# literal, the most significant bits of the code corresponding to the
 //# EOS (end-of-string) symbol are used.
 /// Huffman-encode `input` directly into `out`.
-pub(super) fn encode(input: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn encode(input: &[u8], out: &mut Vec<u8>) {
     let mut acc: u64 = 0;
     let mut bits: u32 = 0;
 
@@ -490,6 +490,15 @@ pub(super) fn encode(input: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// Outcome of bounded RFC 7541 Appendix B Huffman decoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HuffmanDecodeStatus {
+    /// The entire input decoded cleanly within `max_output`.
+    Complete,
+    /// Decoding stopped early because the next byte would exceed `max_output`.
+    LimitExceeded,
+}
+
 //= references/rfc/rfc7541.txt#section-5.2
 //# Upon decoding, an incomplete code at the end of the encoded data is
 //# to be considered as padding and discarded.  A padding strictly longer
@@ -500,14 +509,30 @@ pub(super) fn encode(input: &[u8], out: &mut Vec<u8>) {
 //# error.
 /// Huffman-decode `input` into a reusable `out` buffer, returning
 /// [`HpackRejection::InvalidHuffman`] on EOS or invalid padding.
-pub(super) fn decode_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), HpackRejection> {
+pub(crate) fn decode_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), HpackRejection> {
+    let _ = decode_into_bounded(input, out, usize::MAX)?;
+    Ok(())
+}
+
+/// Huffman-decode `input` into a reusable `out` buffer without allowing the
+/// decoded output to exceed `max_output` bytes.
+///
+/// Returns [`HuffmanDecodeStatus::Complete`] on complete decoding within
+/// `max_output`, [`HuffmanDecodeStatus::LimitExceeded`] as soon as emitting
+/// the next decoded octet would exceed `max_output`, or
+/// `Err(HpackRejection::InvalidHuffman)` on EOS or invalid padding.
+pub(crate) fn decode_into_bounded(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    max_output: usize,
+) -> Result<HuffmanDecodeStatus, HpackRejection> {
     out.clear();
     // Every RFC 7541 Appendix B Huffman code is at least 5 bits long, so
     // `input.len()` octets (`8 * input.len()` bits) can emit at most
-    // `(input.len() * 8) / 5` decoded bytes. Pre-reserving this exact upper
-    // bound guarantees zero reallocations while staying linearly bounded by
-    // the wire input length.
-    out.reserve(input.len().saturating_mul(8) / 5);
+    // `(input.len() * 8) / 5` decoded bytes. Cap the pre-reservation by
+    // `max_output` so expanded wire inputs cannot over-allocate scratch memory.
+    let upper_bound = (input.len().saturating_mul(8) / 5).min(max_output);
+    out.reserve(upper_bound);
     let mut state: usize = 0;
     let mut accept = true;
 
@@ -517,6 +542,9 @@ pub(super) fn decode_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), HpackRe
             return Err(HpackRejection::InvalidHuffman);
         }
         if (hi.flags & FLAG_EMIT) != 0 {
+            if out.len() >= max_output {
+                return Ok(HuffmanDecodeStatus::LimitExceeded);
+            }
             out.push(hi.sym);
         }
         state = usize::from(hi.next);
@@ -526,6 +554,9 @@ pub(super) fn decode_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), HpackRe
             return Err(HpackRejection::InvalidHuffman);
         }
         if (lo.flags & FLAG_EMIT) != 0 {
+            if out.len() >= max_output {
+                return Ok(HuffmanDecodeStatus::LimitExceeded);
+            }
             out.push(lo.sym);
         }
         state = usize::from(lo.next);
@@ -535,7 +566,7 @@ pub(super) fn decode_into(input: &[u8], out: &mut Vec<u8>) -> Result<(), HpackRe
     if !accept {
         return Err(HpackRejection::InvalidHuffman);
     }
-    Ok(())
+    Ok(HuffmanDecodeStatus::Complete)
 }
 
 /// Huffman-decode `input`, returning a freshly allocated `Vec<u8>`.

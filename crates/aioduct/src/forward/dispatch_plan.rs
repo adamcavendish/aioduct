@@ -158,10 +158,19 @@ pub(crate) fn capture_downstream_connect_protocol(
     parts: &mut http::request::Parts,
 ) -> Result<Option<String>, AioductError> {
     let protocol = normalize_connect_protocol(&mut parts.extensions)?;
-    if protocol.is_some() && parts.method != http::Method::CONNECT {
-        return Err(AioductError::Unsupported(
-            "extended CONNECT protocol metadata requires the CONNECT method".to_owned(),
-        ));
+    if protocol.is_some() {
+        if parts.method != http::Method::CONNECT {
+            return Err(AioductError::Unsupported(
+                "extended CONNECT protocol metadata requires the CONNECT method".to_owned(),
+            ));
+        }
+        if parts.version == http::Version::HTTP_3 {
+            // TODO(http3-extended-connect): enable this only after aioduct
+            // supervises HTTP/3 RFC 9220 tunnel lifecycle end to end.
+            return Err(AioductError::Unsupported(
+                "HTTP/3 extended CONNECT forwarding is not supported by aioduct".to_owned(),
+            ));
+        }
     }
     Ok(protocol)
 }
@@ -176,16 +185,6 @@ pub(crate) fn capture_downstream_connect_protocol(
 fn normalize_connect_protocol(
     extensions: &mut http::Extensions,
 ) -> Result<Option<String>, AioductError> {
-    #[cfg(feature = "http3")]
-    if extensions.get::<h3::ext::Protocol>().is_some() {
-        // TODO(http3-extended-connect): enable this only after aioduct can
-        // validate peer settings and supervise the tunnel lifecycle end to end
-        // while continuing to use upstream h3.
-        return Err(AioductError::Unsupported(
-            "HTTP/3 extended CONNECT forwarding is not supported by aioduct".to_owned(),
-        ));
-    }
-
     let protocol = extensions
         .get::<crate::Protocol>()
         .map(crate::Protocol::as_str);
@@ -527,11 +526,10 @@ impl ForwardDispatchPlan {
             }
         };
         if target_form == RequestTargetForm::AsteriskAuthorityOmitted {
-            // TODO(http3-malformed-fields): remove this fail-closed boundary
-            // when upstream h3 can encode :scheme without :authority.
+            // Authority-free HTTP/3 `OPTIONS *` forwarding remains fail-closed
+            // until forwarding parity explicitly supports omitting `:authority`.
             return Err(AioductError::Unsupported(
-                "HTTP/3 forwarding cannot encode authority-free OPTIONS * with upstream h3"
-                    .to_owned(),
+                "HTTP/3 forwarding cannot encode authority-free OPTIONS *".to_owned(),
             ));
         }
         let authority_override = matches!(

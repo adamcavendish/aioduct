@@ -4,18 +4,16 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 
 use bytes::Bytes;
-use http::header::{
-    AUTHORIZATION, CONNECTION, CONTENT_LENGTH, COOKIE, HOST, HeaderName, HeaderValue,
-    PROXY_AUTHORIZATION, TE,
-};
-use http::uri::{Authority, PathAndQuery};
+use http::header::{CONNECTION, CONTENT_LENGTH, COOKIE, HOST, HeaderName, HeaderValue, TE};
+use http::uri::Authority;
 use http::{HeaderMap, Method, Request, Response, StatusCode, Version};
 
 use crate::error::AioductError;
 use crate::h2_h3_field_policy::{
-    FieldDirection, FieldProtocol, H2H3FieldPolicy, concatenate_cookie_headers,
+    AsteriskPath, FieldDirection, FieldProtocol, H2H3FieldPolicy, concatenate_cookie_headers,
     has_only_te_trailers, is_connection_specific_lowercase_bytes, is_forbidden_trailer_field,
-    is_valid_h2_h3_field_name, is_valid_h2_h3_field_value,
+    is_sensitive_h2_h3_header, is_valid_h2_h3_field_name, is_valid_h2_h3_field_value,
+    normalize_h2_h3_outgoing_path, parse_strict_content_length_value,
 };
 use crate::http_field::is_token;
 use crate::http2::Protocol;
@@ -24,10 +22,6 @@ use super::hpack::{CachedHeader, DecodedHeaderField, Decoder, Encoder, HpackReje
 
 /// Per-field HPACK / RFC 9113 §6.5.2 header list accounting overhead (octets).
 const HEADER_FIELD_OVERHEAD: usize = 32;
-
-/// RFC 7541 §7.1.3 threshold at or below which `Cookie` header values are
-/// encoded as never-indexed to avoid length side-channel leakage.
-const SENSITIVE_SHORT_COOKIE_MAX_LEN: usize = 20;
 
 /// Metadata extracted from a validated incoming response `HEADERS` block.
 #[derive(Clone, Debug)]
@@ -127,7 +121,11 @@ pub(crate) fn encode_request_headers(
                     "HTTP/2 extended CONNECT request requires :scheme".to_owned(),
                 ));
             };
-            let path = normalize_outgoing_path(uri.path_and_query(), AsteriskPath::Forbid)?;
+            let path = normalize_h2_h3_outgoing_path(
+                FieldProtocol::Http2,
+                uri.path_and_query().map(http::uri::PathAndQuery::as_str),
+                AsteriskPath::Forbid,
+            )?;
             validate_outgoing_host(request.headers(), validated, Some(scheme.as_str()))?;
             PseudoHeaders::ExtendedConnect {
                 protocol: proto.as_str(),
@@ -164,7 +162,11 @@ pub(crate) fn encode_request_headers(
         } else {
             AsteriskPath::Forbid
         };
-        let path = normalize_outgoing_path(uri.path_and_query(), asterisk)?;
+        let path = normalize_h2_h3_outgoing_path(
+            FieldProtocol::Http2,
+            uri.path_and_query().map(http::uri::PathAndQuery::as_str),
+            asterisk,
+        )?;
         let authority = if let Some(authority) = uri.authority() {
             let userinfo =
                 if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
@@ -843,23 +845,12 @@ fn validate_incoming_field(
     Ok(())
 }
 
-fn parse_single_content_length_value(value: &HeaderValue) -> Result<u64, &'static str> {
-    let s = value
-        .to_str()
-        .map_err(|_| "non-ASCII Content-Length in HTTP/2 message")?;
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("invalid Content-Length in HTTP/2 message");
-    }
-    s.parse::<u64>()
-        .map_err(|_| "Content-Length overflow in HTTP/2 message")
-}
-
 fn parse_strict_response_content_length(
     headers: &HeaderMap,
 ) -> Result<Option<u64>, HeaderBlockRejection> {
     let mut parsed: Option<u64> = None;
     for value in headers.get_all(CONTENT_LENGTH) {
-        let len = parse_single_content_length_value(value)
+        let len = parse_strict_content_length_value(value)
             .map_err(|msg| HeaderBlockRejection::Malformed(Cow::Borrowed(msg)))?;
         if let Some(prev) = parsed
             && prev != len
@@ -887,8 +878,8 @@ fn parse_strict_outgoing_content_length(headers: &HeaderMap) -> Result<u64, Aiod
             "HTTP/2 request must not contain multiple Content-Length headers".to_owned(),
         ));
     }
-    parse_single_content_length_value(first)
-        .map_err(|msg| AioductError::InvalidHeader(msg.to_owned()))
+    parse_strict_content_length_value(first)
+        .map_err(|msg| AioductError::InvalidHeader(format!("{msg} in HTTP/2 message")))
 }
 
 #[inline]
@@ -925,21 +916,11 @@ fn path_field_indexing(path: &str) -> Indexing {
 }
 
 fn request_field_indexing(name: &HeaderName, value: &HeaderValue) -> Indexing {
-    if value.is_sensitive()
-        || name == AUTHORIZATION
-        || name == PROXY_AUTHORIZATION
-        || (name == COOKIE && value.len() <= SENSITIVE_SHORT_COOKIE_MAX_LEN)
-    {
+    if is_sensitive_h2_h3_header(name, value) {
         Indexing::NeverIndexed
     } else {
         Indexing::Incremental
     }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum AsteriskPath {
-    Forbid,
-    Allow,
 }
 
 struct OutgoingHeaderFilter<'a> {
@@ -1021,41 +1002,6 @@ impl<'a> ValidatedAuthority<'a> {
     fn as_str(self) -> &'a str {
         self.authority.as_str()
     }
-}
-
-fn normalize_outgoing_path<'a>(
-    path_and_query: Option<&'a PathAndQuery>,
-    asterisk: AsteriskPath,
-) -> Result<Cow<'a, str>, AioductError> {
-    let default_path = if asterisk == AsteriskPath::Allow {
-        "*"
-    } else {
-        "/"
-    };
-    let Some(pq) = path_and_query.map(PathAndQuery::as_str) else {
-        return Ok(Cow::Borrowed(default_path));
-    };
-    if pq.is_empty() {
-        return Ok(Cow::Borrowed(default_path));
-    }
-    if pq == "*" {
-        return if asterisk == AsteriskPath::Allow {
-            Ok(Cow::Borrowed("*"))
-        } else {
-            Err(AioductError::InvalidUrl(
-                "HTTP/2 asterisk `:path` is permitted only for OPTIONS requests".to_owned(),
-            ))
-        };
-    }
-    if pq.starts_with('/') {
-        return Ok(Cow::Borrowed(pq));
-    }
-    if pq.starts_with('?') {
-        return Ok(Cow::Owned(format!("/{pq}")));
-    }
-    Err(AioductError::InvalidUrl(
-        "HTTP/2 `:path` must start with `/`".to_owned(),
-    ))
 }
 
 struct ParsedOutgoingHost<'a> {

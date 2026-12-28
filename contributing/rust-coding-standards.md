@@ -158,10 +158,9 @@ and [matching non-exhaustive enums](https://google.github.io/styleguide/rustguid
   `*Disposition`, or `*Rejection`—never `*Error` and never
   `impl std::error::Error`—embedding `AioductError` when carrying a failure.
   Only when a foreign trait signature requires `std::error::Error` (such as
-  `h3::quic::StreamErrorIncoming::Unknown` or `std::io::Write` inside
-  decompression), keep a minimal file- or module-private `thiserror::Error`
-  adapter marker and convert it to a structured `AioductError` before leaving
-  that subsystem.
+  `std::io::Write` inside decompression), keep a minimal file- or
+  module-private `thiserror::Error` adapter marker and convert it to a
+  structured `AioductError` before leaving that subsystem.
 - **Use `thiserror` across non-test workspace crates.** Derive
   `thiserror::Error` in `aioduct`, `aioduct-cli`, `aioduct-dpdk`, and
   `aioduct-dpdk-net` instead of hand-writing `Display` and `std::error::Error`

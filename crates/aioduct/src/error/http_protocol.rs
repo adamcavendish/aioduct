@@ -290,7 +290,7 @@ pub enum HttpProtocolError {
     /// Peer rejected an HTTP/3 request stream (`H3_REQUEST_REJECTED`) after
     /// processing had already begun (for example, after sending an interim
     /// `1xx` response), leaving replay safety ambiguous (RFC 9114 §4.1.1).
-    #[error("HTTP/3 stream rejected after interim response (code {code:#x}): {message}")]
+    #[error("{}", h3_ambiguous_rejection_message(*.code, .message))]
     Http3AmbiguousRejection {
         /// RFC 9114 HTTP/3 application error code reported by the peer.
         code: u64,
@@ -299,8 +299,12 @@ pub enum HttpProtocolError {
     },
 
     /// Peer sent an HTTP/3 `GOAWAY` frame (RFC 9114 §5.2).
-    #[error("HTTP/3 connection closing (GOAWAY): {message}")]
+    #[error("{}", h3_goaway_message(*.last_stream_id, .message))]
     Http3GoAway {
+        /// Validated client-initiated bidirectional stream ID carried by the
+        /// `GOAWAY` frame (RFC 9114 §§5.2, 7.2.6); streams with ID
+        /// `>= last_stream_id` were never processed.
+        last_stream_id: u64,
         /// Diagnostic message describing the `GOAWAY` state.
         message: String,
     },
@@ -317,8 +321,10 @@ pub enum HttpProtocolError {
     },
 
     /// Stream-scoped HTTP/3 error that does not invalidate the underlying connection.
-    #[error("HTTP/3 stream error: {message}")]
+    #[error("{}", h3_stream_message(*.code, .message))]
     Http3Stream {
+        /// RFC 9114 / RFC 9204 stream error code (for example `H3_MESSAGE_ERROR`), when present.
+        code: Option<u64>,
         /// Diagnostic message describing the stream failure.
         message: String,
     },
@@ -413,16 +419,38 @@ impl HttpProtocolError {
     pub const H3_GENERAL_PROTOCOL_ERROR: u64 = 0x0101;
     /// RFC 9114 §8.1 `H3_INTERNAL_ERROR` (`0x102`).
     pub const H3_INTERNAL_ERROR: u64 = 0x0102;
+    /// RFC 9114 §8.1 `H3_STREAM_CREATION_ERROR` (`0x103`).
+    pub const H3_STREAM_CREATION_ERROR: u64 = 0x0103;
+    /// RFC 9114 §8.1 `H3_CLOSED_CRITICAL_STREAM` (`0x104`).
+    pub const H3_CLOSED_CRITICAL_STREAM: u64 = 0x0104;
+    /// RFC 9114 §8.1 `H3_FRAME_UNEXPECTED` (`0x105`).
+    pub const H3_FRAME_UNEXPECTED: u64 = 0x0105;
+    /// RFC 9114 §8.1 `H3_FRAME_ERROR` (`0x106`).
+    pub const H3_FRAME_ERROR: u64 = 0x0106;
+    /// RFC 9114 §8.1 `H3_EXCESSIVE_LOAD` (`0x107`).
+    pub const H3_EXCESSIVE_LOAD: u64 = 0x0107;
     /// RFC 9114 §8.1 `H3_ID_ERROR` (`0x108`).
     pub const H3_ID_ERROR: u64 = 0x0108;
+    /// RFC 9114 §8.1 `H3_SETTINGS_ERROR` (`0x109`).
+    pub const H3_SETTINGS_ERROR: u64 = 0x0109;
+    /// RFC 9114 §8.1 `H3_MISSING_SETTINGS` (`0x10a`).
+    pub const H3_MISSING_SETTINGS: u64 = 0x010a;
     /// RFC 9114 §8.1 `H3_REQUEST_REJECTED` (`0x10b`).
     pub const H3_REQUEST_REJECTED: u64 = 0x010b;
+    /// RFC 9114 §8.1 `H3_REQUEST_CANCELLED` (`0x10c`).
+    pub const H3_REQUEST_CANCELLED: u64 = 0x010c;
+    /// RFC 9114 §8.1 `H3_REQUEST_INCOMPLETE` (`0x10d`).
+    pub const H3_REQUEST_INCOMPLETE: u64 = 0x010d;
     /// RFC 9114 §8.1 `H3_MESSAGE_ERROR` (`0x10e`).
     pub const H3_MESSAGE_ERROR: u64 = 0x010e;
+    /// RFC 9114 §8.1 `H3_CONNECT_ERROR` (`0x10f`).
+    pub const H3_CONNECT_ERROR: u64 = 0x010f;
     /// RFC 9114 §8.1 `H3_VERSION_FALLBACK` (`0x110`).
     pub const H3_VERSION_FALLBACK: u64 = 0x0110;
     /// RFC 9204 §6 `QPACK_DECOMPRESSION_FAILED` (`0x200`).
     pub const QPACK_DECOMPRESSION_FAILED: u64 = 0x0200;
+    /// RFC 9204 §6 `QPACK_ENCODER_STREAM_ERROR` (`0x201`).
+    pub const QPACK_ENCODER_STREAM_ERROR: u64 = 0x0201;
     /// RFC 9204 §6 `QPACK_DECODER_STREAM_ERROR` (`0x202`).
     pub const QPACK_DECODER_STREAM_ERROR: u64 = 0x0202;
 
@@ -555,6 +583,26 @@ impl HttpProtocolError {
     pub fn h2_last_stream_id(&self) -> Option<u32> {
         match self {
             Self::Http2GoAway { last_stream_id, .. } => Some(*last_stream_id),
+            _ => None,
+        }
+    }
+
+    /// Returns the `last_stream_id` carried by an HTTP/3 `GOAWAY` frame (RFC 9114 §§5.2, 7.2.6), if any.
+    pub fn h3_last_stream_id(&self) -> Option<u64> {
+        match self {
+            Self::Http3GoAway { last_stream_id, .. } => Some(*last_stream_id),
+            _ => None,
+        }
+    }
+
+    /// Returns the structured RFC 9114 / RFC 9204 / RFC 9297 HTTP/3 error code,
+    /// if any.
+    pub fn h3_error_code(&self) -> Option<u64> {
+        match self {
+            Self::Http3Connection { code, .. } | Self::Http3Stream { code, .. } => *code,
+            Self::Http3StreamReset { code, .. } | Self::Http3AmbiguousRejection { code, .. } => {
+                Some(*code)
+            }
             _ => None,
         }
     }
@@ -870,9 +918,9 @@ impl HttpProtocolError {
             | Self::Http2Protocol { message, .. }
             | Self::Http3StreamReset { message, .. }
             | Self::Http3AmbiguousRejection { message, .. }
-            | Self::Http3GoAway { message }
+            | Self::Http3GoAway { message, .. }
             | Self::Http3Connection { message, .. }
-            | Self::Http3Stream { message }
+            | Self::Http3Stream { message, .. }
             | Self::QuicConnect { message, .. }
             | Self::QuicClosed { message, .. }
             | Self::QuicDriver { message, .. }
@@ -967,29 +1015,29 @@ fn format_h2_code(code: u32) -> String {
     }
 }
 
-fn h3_error_code_name(code: u64) -> Option<&'static str> {
+pub(crate) const fn h3_error_code_name(code: u64) -> Option<&'static str> {
     match code {
-        0x0033 => Some("H3_DATAGRAM_ERROR"),
-        0x0100 => Some("H3_NO_ERROR"),
-        0x0101 => Some("H3_GENERAL_PROTOCOL_ERROR"),
-        0x0102 => Some("H3_INTERNAL_ERROR"),
-        0x0103 => Some("H3_STREAM_CREATION_ERROR"),
-        0x0104 => Some("H3_CLOSED_CRITICAL_STREAM"),
-        0x0105 => Some("H3_FRAME_UNEXPECTED"),
-        0x0106 => Some("H3_FRAME_ERROR"),
-        0x0107 => Some("H3_EXCESSIVE_LOAD"),
-        0x0108 => Some("H3_ID_ERROR"),
-        0x0109 => Some("H3_SETTINGS_ERROR"),
-        0x010a => Some("H3_MISSING_SETTINGS"),
-        0x010b => Some("H3_REQUEST_REJECTED"),
-        0x010c => Some("H3_REQUEST_CANCELLED"),
-        0x010d => Some("H3_REQUEST_INCOMPLETE"),
-        0x010e => Some("H3_MESSAGE_ERROR"),
-        0x010f => Some("H3_CONNECT_ERROR"),
-        0x0110 => Some("H3_VERSION_FALLBACK"),
-        0x0200 => Some("QPACK_DECOMPRESSION_FAILED"),
-        0x0201 => Some("QPACK_ENCODER_STREAM_ERROR"),
-        0x0202 => Some("QPACK_DECODER_STREAM_ERROR"),
+        HttpProtocolError::H3_DATAGRAM_ERROR => Some("H3_DATAGRAM_ERROR"),
+        HttpProtocolError::H3_NO_ERROR => Some("H3_NO_ERROR"),
+        HttpProtocolError::H3_GENERAL_PROTOCOL_ERROR => Some("H3_GENERAL_PROTOCOL_ERROR"),
+        HttpProtocolError::H3_INTERNAL_ERROR => Some("H3_INTERNAL_ERROR"),
+        HttpProtocolError::H3_STREAM_CREATION_ERROR => Some("H3_STREAM_CREATION_ERROR"),
+        HttpProtocolError::H3_CLOSED_CRITICAL_STREAM => Some("H3_CLOSED_CRITICAL_STREAM"),
+        HttpProtocolError::H3_FRAME_UNEXPECTED => Some("H3_FRAME_UNEXPECTED"),
+        HttpProtocolError::H3_FRAME_ERROR => Some("H3_FRAME_ERROR"),
+        HttpProtocolError::H3_EXCESSIVE_LOAD => Some("H3_EXCESSIVE_LOAD"),
+        HttpProtocolError::H3_ID_ERROR => Some("H3_ID_ERROR"),
+        HttpProtocolError::H3_SETTINGS_ERROR => Some("H3_SETTINGS_ERROR"),
+        HttpProtocolError::H3_MISSING_SETTINGS => Some("H3_MISSING_SETTINGS"),
+        HttpProtocolError::H3_REQUEST_REJECTED => Some("H3_REQUEST_REJECTED"),
+        HttpProtocolError::H3_REQUEST_CANCELLED => Some("H3_REQUEST_CANCELLED"),
+        HttpProtocolError::H3_REQUEST_INCOMPLETE => Some("H3_REQUEST_INCOMPLETE"),
+        HttpProtocolError::H3_MESSAGE_ERROR => Some("H3_MESSAGE_ERROR"),
+        HttpProtocolError::H3_CONNECT_ERROR => Some("H3_CONNECT_ERROR"),
+        HttpProtocolError::H3_VERSION_FALLBACK => Some("H3_VERSION_FALLBACK"),
+        HttpProtocolError::QPACK_DECOMPRESSION_FAILED => Some("QPACK_DECOMPRESSION_FAILED"),
+        HttpProtocolError::QPACK_ENCODER_STREAM_ERROR => Some("QPACK_ENCODER_STREAM_ERROR"),
+        HttpProtocolError::QPACK_DECODER_STREAM_ERROR => Some("QPACK_DECODER_STREAM_ERROR"),
         _ => None,
     }
 }
@@ -1027,8 +1075,19 @@ fn h2_protocol_message(scope: Http2ErrorScope, reason_code: u32, message: &str) 
     )
 }
 
+fn h3_goaway_message(last_stream_id: u64, message: &str) -> String {
+    format!("HTTP/3 connection closing (GOAWAY, last_stream_id={last_stream_id}): {message}")
+}
+
 fn h3_stream_reset_message(code: u64, message: &str) -> String {
     format!("HTTP/3 stream reset ({}): {message}", format_h3_code(code))
+}
+
+fn h3_ambiguous_rejection_message(code: u64, message: &str) -> String {
+    format!(
+        "HTTP/3 stream rejected after interim response ({}): {message}",
+        format_h3_code(code)
+    )
 }
 
 fn h3_connection_message(origin: PeerOrigin, code: Option<u64>, message: &str) -> String {
@@ -1038,6 +1097,13 @@ fn h3_connection_message(origin: PeerOrigin, code: Option<u64>, message: &str) -
             format_h3_code(code)
         ),
         None => format!("HTTP/3 connection error ({origin}): {message}"),
+    }
+}
+
+fn h3_stream_message(code: Option<u64>, message: &str) -> String {
+    match code {
+        Some(code) => format!("HTTP/3 stream error ({}): {message}", format_h3_code(code)),
+        None => format!("HTTP/3 stream error: {message}"),
     }
 }
 
@@ -1297,6 +1363,11 @@ mod tests {
                 message: "rejected".to_owned(),
             },
             HttpProtocolError::Http3GoAway {
+                last_stream_id: 4,
+                message: "goaway".to_owned(),
+            },
+            HttpProtocolError::Http3GoAway {
+                last_stream_id: 8,
                 message: "goaway".to_owned(),
             },
             HttpProtocolError::Http3Connection {
@@ -1310,6 +1381,11 @@ mod tests {
                 message: "closing".to_owned(),
             },
             HttpProtocolError::Http3Stream {
+                code: Some(HttpProtocolError::H3_MESSAGE_ERROR),
+                message: "malformed".to_owned(),
+            },
+            HttpProtocolError::Http3Stream {
+                code: None,
                 message: "malformed".to_owned(),
             },
             HttpProtocolError::QuicConnect {
@@ -1565,12 +1641,15 @@ mod tests {
         // with_operation_prefix adds prefix once, respects delimiter boundary,
         // and never mutates QuicTransport::reason.
         let prefixed = HttpProtocolError::Http3GoAway {
+            last_stream_id: 4,
             message: "remote closing".to_owned(),
         }
         .with_operation_prefix("HTTP/3 send failed");
+        assert_eq!(prefixed.h3_last_stream_id(), Some(4));
         assert_eq!(
             prefixed,
             HttpProtocolError::Http3GoAway {
+                last_stream_id: 4,
                 message: "HTTP/3 send failed: remote closing".to_owned(),
             }
         );
@@ -1579,12 +1658,14 @@ mod tests {
             prefixed
         );
         let similar_prefix = HttpProtocolError::Http3GoAway {
+            last_stream_id: 4,
             message: "HTTP/3 send failed-extra".to_owned(),
         }
         .with_operation_prefix("HTTP/3 send failed");
         assert_eq!(
             similar_prefix,
             HttpProtocolError::Http3GoAway {
+                last_stream_id: 4,
                 message: "HTTP/3 send failed: HTTP/3 send failed-extra".to_owned(),
             }
         );
@@ -1605,5 +1686,121 @@ mod tests {
             isolate_request_body_error(AioductError::WriteTimeout),
             AioductError::WriteTimeout
         ));
+    }
+
+    #[test]
+    fn h3_error_code_accessor_and_all_rfc_names_are_consistent() {
+        let cases: &[(u64, &str)] = &[
+            (HttpProtocolError::H3_DATAGRAM_ERROR, "H3_DATAGRAM_ERROR"),
+            (HttpProtocolError::H3_NO_ERROR, "H3_NO_ERROR"),
+            (
+                HttpProtocolError::H3_GENERAL_PROTOCOL_ERROR,
+                "H3_GENERAL_PROTOCOL_ERROR",
+            ),
+            (HttpProtocolError::H3_INTERNAL_ERROR, "H3_INTERNAL_ERROR"),
+            (
+                HttpProtocolError::H3_STREAM_CREATION_ERROR,
+                "H3_STREAM_CREATION_ERROR",
+            ),
+            (
+                HttpProtocolError::H3_CLOSED_CRITICAL_STREAM,
+                "H3_CLOSED_CRITICAL_STREAM",
+            ),
+            (
+                HttpProtocolError::H3_FRAME_UNEXPECTED,
+                "H3_FRAME_UNEXPECTED",
+            ),
+            (HttpProtocolError::H3_FRAME_ERROR, "H3_FRAME_ERROR"),
+            (HttpProtocolError::H3_EXCESSIVE_LOAD, "H3_EXCESSIVE_LOAD"),
+            (HttpProtocolError::H3_ID_ERROR, "H3_ID_ERROR"),
+            (HttpProtocolError::H3_SETTINGS_ERROR, "H3_SETTINGS_ERROR"),
+            (
+                HttpProtocolError::H3_MISSING_SETTINGS,
+                "H3_MISSING_SETTINGS",
+            ),
+            (
+                HttpProtocolError::H3_REQUEST_REJECTED,
+                "H3_REQUEST_REJECTED",
+            ),
+            (
+                HttpProtocolError::H3_REQUEST_CANCELLED,
+                "H3_REQUEST_CANCELLED",
+            ),
+            (
+                HttpProtocolError::H3_REQUEST_INCOMPLETE,
+                "H3_REQUEST_INCOMPLETE",
+            ),
+            (HttpProtocolError::H3_MESSAGE_ERROR, "H3_MESSAGE_ERROR"),
+            (HttpProtocolError::H3_CONNECT_ERROR, "H3_CONNECT_ERROR"),
+            (
+                HttpProtocolError::H3_VERSION_FALLBACK,
+                "H3_VERSION_FALLBACK",
+            ),
+            (
+                HttpProtocolError::QPACK_DECOMPRESSION_FAILED,
+                "QPACK_DECOMPRESSION_FAILED",
+            ),
+            (
+                HttpProtocolError::QPACK_ENCODER_STREAM_ERROR,
+                "QPACK_ENCODER_STREAM_ERROR",
+            ),
+            (
+                HttpProtocolError::QPACK_DECODER_STREAM_ERROR,
+                "QPACK_DECODER_STREAM_ERROR",
+            ),
+        ];
+        for &(code, name) in cases {
+            assert_eq!(h3_error_code_name(code), Some(name));
+            let stream_err = HttpProtocolError::Http3Stream {
+                code: Some(code),
+                message: "detail".to_owned(),
+            };
+            assert_eq!(stream_err.h3_error_code(), Some(code));
+            assert!(stream_err.to_string().contains(name));
+        }
+        assert_eq!(h3_error_code_name(0xdead), None);
+
+        assert_eq!(
+            HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Local,
+                code: Some(HttpProtocolError::H3_FRAME_ERROR),
+                message: "bad frame".to_owned(),
+            }
+            .h3_error_code(),
+            Some(HttpProtocolError::H3_FRAME_ERROR)
+        );
+        assert_eq!(
+            HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Local,
+                code: None,
+                message: "no code".to_owned(),
+            }
+            .h3_error_code(),
+            None
+        );
+        assert_eq!(
+            HttpProtocolError::Http3StreamReset {
+                code: HttpProtocolError::H3_REQUEST_CANCELLED,
+                message: "reset".to_owned(),
+            }
+            .h3_error_code(),
+            Some(HttpProtocolError::H3_REQUEST_CANCELLED)
+        );
+        assert_eq!(
+            HttpProtocolError::Http3AmbiguousRejection {
+                code: HttpProtocolError::H3_REQUEST_REJECTED,
+                message: "after 1xx".to_owned(),
+            }
+            .h3_error_code(),
+            Some(HttpProtocolError::H3_REQUEST_REJECTED)
+        );
+        assert_eq!(
+            HttpProtocolError::Http3GoAway {
+                last_stream_id: 4,
+                message: "closing".to_owned(),
+            }
+            .h3_error_code(),
+            None
+        );
     }
 }
