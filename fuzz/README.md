@@ -252,17 +252,24 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   and error redaction, `Debug` password redaction, `ProxyRouteIdentity`
   credential isolation, destination userinfo rejection, and `AdaptiveH2c`
   downgrade invariants.
-- `fuzz_pool_scheduler`: fuzzes internal Sans-IO `aioduct::pool::scheduler`
-  (`Scheduler`, `Reservation`, `Candidate`, `Lease`, `Completion`) and native
-  `ConnectionPool` scheduling (`scheduler/cache.rs`, `scheduler/membership.rs`,
-  `scheduler/membership/balance.rs`, `scheduler/membership/isolation.rs`,
-  `scheduler/inventory.rs`, and `scheduler/tcp.rs`) under a deterministic
-  virtual clock with arbitrary acquire, poll, cancel, dial, establish,
-  H1/H2 cache checkout/checkin/rekey, idle/lifetime expiry, LRU eviction,
-  multi-member DNS discovery updates, weighted load balancing, passive
-  isolation/backoff/recovery, spare reclamation, inventory snapshots, disposal,
-  and close sequences verifying physical capacity accounting parity,
-  `connections`/`waiters` bounds, idle queue integrity, and zero leaked slots
+- `fuzz_pool_scheduler`: fuzzes internal `aioduct::pool` scheduling across four
+  explicitly dispatched tracks (`data[0] % 4`) under deterministic single-threaded
+  virtual clocks with zero TLS or runtime feature flags: (0) generic Sans-IO
+  `Scheduler` (`Reservation`, `Candidate`, `Lease`, `Completion`, limits,
+  waiters, rekey, retirement, discovery waits, H1 commit, unconfirmed disposal,
+  and close); (1) native `ConnectionPool` scheduling (`cache.rs`,
+  `membership.rs`, `membership/balance.rs`, `membership/isolation.rs`,
+  `inventory.rs`, and `tcp.rs`) covering multi-member DNS publication,
+  weighted load balancing, `Healthy -> Suspect -> Isolated` exponential backoff
+  and owner-only extension, LRU/reconcile/expiry/spare reclamation, and
+  inventory snapshot parity; (2) `pool::tcp_wait` and `scheduler/tcp/race.rs`
+  (`with_tcp_wait`, `checkout_tcp`, `wait_for_discovery`, `acquire_tcp`,
+  `acquire_fresh_dial` across all `TcpReuse` variants, `setup_failure`
+  classification, `PendingSetup` drop semantics, `DialCandidates::race`,
+  `while_current`, `wait_for_failover`, and `direct_protocol`); and
+  (3) `scheduler/supervisor.rs` (`Offer`, `Ready::claim`, `handoff`, `run`,
+  `CloseOnDrop`, and `TaskGroup` cancellation) verifying exact single-disposal
+  and zero leaked slots, active counts, `san_index` entries, or virtual timers
   after teardown.
 - `fuzz_proxy_connect_and_h2c_probe`: fuzzes internal Sans-IO
   `aioduct::client::proxy_connect` (`ProxyConnectMachine` and policy
