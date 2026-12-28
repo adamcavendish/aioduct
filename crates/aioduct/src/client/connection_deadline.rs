@@ -99,7 +99,7 @@ impl AttemptTimeouts {
         matches!(error, AioductError::Timeout) && self.request_remaining() == Some(Duration::ZERO)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn start_connection(self) -> ConnectionDeadline {
         self.start_connection_for(DispatchDeadline::with_clock(self.now))
     }

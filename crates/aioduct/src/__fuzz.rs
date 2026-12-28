@@ -352,8 +352,9 @@ pub mod pool_h2_exchange {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pool_scheduler {
     pub use crate::pool::scheduler_fuzz_harness::{
-        FuzzNativeLimits, FuzzNativeOp, FuzzSchedulerLimits, FuzzSchedulerOp,
-        run_native_scheduler_sequence, run_scheduler_sequence,
+        FuzzNativeLimits, FuzzNativeOp, FuzzSchedulerLimits, FuzzSchedulerOp, FuzzSupervisorOp,
+        FuzzTcpWaitLimits, FuzzTcpWaitOp, run_native_scheduler_sequence, run_scheduler_sequence,
+        run_supervisor_sequence, run_tcp_wait_and_race_sequence,
     };
 }
 

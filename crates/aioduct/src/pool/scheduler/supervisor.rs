@@ -60,7 +60,7 @@ impl<T, D: FnOnce(T, Completion<T>)> Ready<T, D> {
     }
 }
 
-async fn handoff<T, E, D>(
+pub(super) async fn handoff<T, E, D>(
     receiver: oneshot::Receiver<Result<Ready<T, D>, E>>,
     close: CloseOnDrop,
 ) -> Option<Result<Ready<T, D>, E>> {
@@ -70,7 +70,7 @@ async fn handoff<T, E, D>(
     Some(result)
 }
 
-async fn run<T, E, F, D, X>(
+pub(super) async fn run<T, E, F, D, X>(
     candidate: Candidate<T>,
     setup: F,
     disposer: D,

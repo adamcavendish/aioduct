@@ -55,6 +55,7 @@ on:
       - "crates/aioduct/src/pool/h2_exchange.rs"
       - "crates/aioduct/src/pool/scheduler.rs"
       - "crates/aioduct/src/pool/scheduler/**"
+      - "crates/aioduct/src/pool/tcp_wait.rs"
       - "crates/aioduct/src/problem.rs"
       - "crates/aioduct/src/proxy/**"
       - "crates/aioduct/src/proxy_credential.rs"

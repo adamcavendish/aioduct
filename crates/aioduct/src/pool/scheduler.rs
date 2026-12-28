@@ -26,9 +26,13 @@ mod aliases;
 mod cache;
 mod inventory;
 mod membership;
-#[cfg(test)]
+#[cfg(any(test, feature = "__fuzz"))]
 mod supervisor;
+#[cfg(feature = "__fuzz")]
+mod supervisor_fuzz_harness;
 mod tcp;
+#[cfg(feature = "__fuzz")]
+mod tcp_wait_fuzz_harness;
 
 #[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 pub(super) use cache::AliasCheckout;
@@ -2320,6 +2324,11 @@ pub(crate) mod fuzz_harness {
     };
     use crate::runtime::endpoint_resolution::evidence::FamilyCoverage;
 
+    pub use super::supervisor_fuzz_harness::{FuzzSupervisorOp, run_supervisor_sequence};
+    pub use super::tcp_wait_fuzz_harness::{
+        FuzzTcpWaitLimits, FuzzTcpWaitOp, run_tcp_wait_and_race_sequence,
+    };
+
     thread_local! {
         static SCHEDULER_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
     }
@@ -2522,6 +2531,23 @@ pub(crate) mod fuzz_harness {
             hint_idx: u8,
             family_idx: u8,
             fresh: bool,
+        },
+        IsolationLadder {
+            origin_idx: u8,
+            hint_idx: u8,
+            member_slot: u8,
+            identity_first: bool,
+            steps: u8,
+        },
+        CacheDeepOps {
+            origin_idx: u8,
+            hint_idx: u8,
+            op_kind: u8,
+        },
+        TcpHelpersProbe {
+            origin_idx: u8,
+            hint_idx: u8,
+            limit: u8,
         },
         SnapshotInventory,
     }
@@ -3473,7 +3499,205 @@ pub(crate) mod fuzz_harness {
                         );
                         assert!(!order.is_empty(), "dial_order must always lead with first");
                         assert_eq!(order[0], PoolMember::from(first));
+                        let _ = state.members.is_fallback_dial(
+                            &key,
+                            PoolMember::from(first),
+                            &balance,
+                            fuzz_now(),
+                        );
                     }
+                }
+                FuzzNativeOp::IsolationLadder {
+                    origin_idx,
+                    hint_idx,
+                    member_slot,
+                    identity_first,
+                    steps,
+                } => {
+                    let o_idx = usize::from(origin_idx) % NATIVE_ORIGINS.len();
+                    if !active_members[o_idx].is_empty() {
+                        let key = native_key(origin_idx, hint_idx);
+                        let m = PoolMember::from(
+                            &active_members[o_idx]
+                                [usize::from(member_slot) % active_members[o_idx].len()],
+                        );
+                        let first_cause = if identity_first {
+                            Failure::Identity
+                        } else {
+                            Failure::Transport
+                        };
+                        // Healthy -> Suspect -> Isolated (or Healthy -> Isolated on Identity).
+                        scheduler.failed(&key, FailureSource::Member(m), None, first_cause);
+                        scheduler.failed(&key, FailureSource::Member(m), None, Failure::Transport);
+                        let owner_id = PhysicalId(9_000 + u64::from(member_slot));
+                        let other_id = PhysicalId(9_500 + u64::from(member_slot));
+                        for step in 0..usize::from(steps % 6) {
+                            let delay = (250u64 << step).min(5_000);
+                            advance_clock(Duration::from_millis(delay));
+                            let now = fuzz_now();
+                            {
+                                let mut state = scheduler.lock_state();
+                                let _ = state.members.eligibility(&key, m, now);
+                                let _ = state.members.setup_window(&key, m, now, None);
+                                state.members.start_recovery(&key, m, owner_id);
+                                let _ = state.members.setup_window(&key, m, now, Some(owner_id));
+                                let _ = state.members.setup_window(&key, m, now, Some(other_id));
+                            }
+                            // Non-owner failure must not extend backoff.
+                            scheduler.failed(
+                                &key,
+                                FailureSource::Member(m),
+                                Some(other_id),
+                                Failure::Transport,
+                            );
+                            // Owner failure extends backoff exponentially up to 5s.
+                            scheduler.failed(
+                                &key,
+                                FailureSource::Member(m),
+                                Some(owner_id),
+                                Failure::Transport,
+                            );
+                        }
+                        {
+                            let mut state = scheduler.lock_state();
+                            state.members.connected(&key, m);
+                        }
+                        poll_trackers(&mut exchange_trackers);
+                    }
+                }
+                FuzzNativeOp::CacheDeepOps {
+                    origin_idx,
+                    hint_idx,
+                    op_kind,
+                } => {
+                    let key = native_key(origin_idx, hint_idx);
+                    let mut retired = Vec::new();
+                    let mut effects = Effects::default();
+                    let mut next_expiry = None;
+                    match op_kind % 5 {
+                        0 => {
+                            let mut inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            let policy = super::CachePolicy {
+                                idle_timeout: inner.idle_timeout,
+                                max_lifetime: inner.max_lifetime,
+                                max_idle_per_host: inner.max_idle_per_host,
+                                max_active_per_host: inner.max_active_per_host,
+                            };
+                            let mut meta = super::CacheMetadata::new(
+                                policy,
+                                &pool.counters,
+                                &mut inner.san_index,
+                            );
+                            scheduler.reap_expired(
+                                fuzz_now(),
+                                &mut meta,
+                                &mut next_expiry,
+                                &mut retired,
+                                &mut effects,
+                            );
+                        }
+                        1 => {
+                            if let Some((conn, owner)) = checked_out.first()
+                                && let Some(budget) = &conn.exchange_budget
+                            {
+                                let budget = budget.clone();
+                                let phys = conn.physical_id;
+                                let mut inner =
+                                    pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                let policy = super::CachePolicy {
+                                    idle_timeout: inner.idle_timeout,
+                                    max_lifetime: inner.max_lifetime,
+                                    max_idle_per_host: inner.max_idle_per_host,
+                                    max_active_per_host: inner.max_active_per_host,
+                                };
+                                let mut meta = super::CacheMetadata::new(
+                                    policy,
+                                    &pool.counters,
+                                    &mut inner.san_index,
+                                );
+                                if let Some(entry) = scheduler.reconcile_multiplex_cache(
+                                    owner,
+                                    phys,
+                                    &budget,
+                                    false,
+                                    &mut meta,
+                                    &mut next_expiry,
+                                    &mut effects,
+                                ) {
+                                    retired.push(entry);
+                                }
+                            }
+                        }
+                        2 => {
+                            let mut guard = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            let inner = &mut *guard;
+                            let _ = scheduler.collect_alias_candidates(
+                                &key,
+                                &[],
+                                false,
+                                None,
+                                &inner.san_index,
+                                &mut inner.rejected_aliases,
+                            );
+                        }
+                        3 => {
+                            let spare = {
+                                let mut inner =
+                                    pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                ConnectionPool::take_spare(&mut inner, &key, SpareDemand::StaleH3)
+                            };
+                            if let Some(entry) = spare {
+                                retired.push(entry);
+                            }
+                        }
+                        _ => {
+                            let mut inner = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some((conn, owner)) = checked_out.first()
+                                && let Some(entry) = scheduler.remove_idle_transport(
+                                    owner,
+                                    conn,
+                                    &mut inner.san_index,
+                                )
+                            {
+                                retired.push(entry);
+                            }
+                        }
+                    }
+                    effects.run();
+                    for entry in retired {
+                        entry.dispose();
+                    }
+                    poll_trackers(&mut exchange_trackers);
+                }
+                FuzzNativeOp::TcpHelpersProbe {
+                    origin_idx,
+                    hint_idx,
+                    limit,
+                } => {
+                    let key = native_key(origin_idx, hint_idx);
+                    let _ = scheduler.latest_ticket();
+                    if let Some(comp) = completions.last() {
+                        scheduler.withdraw_streams(comp.id);
+                    }
+                    let mut effects = Effects::default();
+                    if let Ok(mut dc) = scheduler.begin_tcp(&key, &mut effects) {
+                        let _ = dc.member_address();
+                        let _ = dc.h1_redial();
+                        dc.prepare_direct_h1_redial();
+                    }
+                    effects.run();
+                    // Keep scheduler limits synced with the configured max_connections
+                    // so assert_invariants stays consistent.
+                    let _ = limit;
+                    scheduler.set_idle_limit(max_idle);
+                    scheduler.set_idle_timeout(idle_timeout);
+                    scheduler.set_max_lifetime(
+                        limits
+                            .lifetime_ms
+                            .map(|ms| Duration::from_millis(ms.clamp(25, 30_000))),
+                    );
+                    scheduler.set_connection_limit(max_connections);
+                    poll_trackers(&mut exchange_trackers);
                 }
                 FuzzNativeOp::SnapshotInventory => {
                     assert_native_invariants(&pool, max_conn_raw, max_waiters);
