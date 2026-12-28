@@ -39,6 +39,7 @@ pub(crate) fn verify_fuzz_workflow_paths(fuzz_dir: &Path) -> Result<(), String> 
     }
 
     verify_no_stale_workflow_paths(&repo_root, &workflow_paths)?;
+    verify_no_redundant_workflow_paths(&workflow_paths)?;
 
     for required in REQUIRED_INFRA_PATHS {
         if !workflow_paths.iter().any(|p| p == required) {
@@ -218,30 +219,81 @@ fn discover_fuzzed_source_paths(
     Ok(sources)
 }
 
+fn verify_no_redundant_workflow_paths(patterns: &[String]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for pattern in patterns {
+        if !seen.insert(pattern.as_str()) {
+            return Err(format!(
+                "duplicate `.github/workflows/fuzz.yml` path `{pattern}` in `on.pull_request.paths`"
+            ));
+        }
+    }
+    for pattern in patterns {
+        if let Some(covering) = patterns.iter().find(|other| {
+            *other != pattern && other.ends_with("/**") && pattern_covers_source(other, pattern)
+        }) {
+            return Err(format!(
+                "redundant `.github/workflows/fuzz.yml` path `{pattern}` is already covered by `{covering}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn extract_use_module_paths(source: &str, prefix: &str) -> Vec<Vec<String>> {
     let needle = format!("use {prefix}");
+    let stripped: String = source
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join(" ");
     let mut paths = Vec::new();
-    for line in source.lines() {
-        let code = line.split("//").next().unwrap_or(line);
-        let mut cursor = code;
-        while let Some(idx) = cursor.find(&needle) {
-            let after_prefix = &cursor[idx + needle.len()..];
-            let head = after_prefix
-                .split(['{', ';', ' ', '}'])
-                .next()
-                .unwrap_or("")
-                .trim_end_matches("::");
-            if !head.is_empty() {
-                let segments: Vec<String> = head
-                    .split("::")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
+    for stmt in stripped.split(';') {
+        let Some(idx) = stmt.find(&needle) else {
+            continue;
+        };
+        let rest = stmt[idx + needle.len()..].trim();
+        if let Some((base, inner)) = rest.split_once('{') {
+            let base_segments: Vec<String> = base
+                .trim()
+                .trim_end_matches("::")
+                .split("::")
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            let group = inner.split('}').next().unwrap_or("");
+            for item in group.split(',') {
+                let item = item.trim().split(" as ").next().unwrap_or("").trim();
+                if item.is_empty() || item == "self" {
+                    if !base_segments.is_empty() {
+                        paths.push(base_segments.clone());
+                    }
+                    continue;
+                }
+                let mut segments = base_segments.clone();
+                segments.extend(
+                    item.split("::")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                );
                 if !segments.is_empty() {
                     paths.push(segments);
                 }
             }
-            cursor = after_prefix;
+        } else {
+            let head = rest
+                .split([' ', '}'])
+                .next()
+                .unwrap_or("")
+                .trim_end_matches("::");
+            let segments: Vec<String> = head
+                .split("::")
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if !segments.is_empty() {
+                paths.push(segments);
+            }
         }
     }
     paths
@@ -455,6 +507,39 @@ on:
         .unwrap();
         verify_fuzz_workflow_paths(&root.join("fuzz")).unwrap();
 
+        // Redundant path covered by a wildcard directory must fail.
+        fs::write(
+            root.join(".github/workflows/fuzz.yml"),
+            "on:\n  pull_request:\n    paths:\n      - \"fuzz/**\"\n      - \".github/workflows/fuzz.yml\"\n      - \"xtask/src/fuzz/**\"\n      - \"crates/aioduct/src/__fuzz.rs\"\n      - \"crates/aioduct-cli/src/__fuzz.rs\"\n      - \"crates/aioduct/src/foo.rs\"\n      - \"crates/aioduct-cli/src/**\"\n      - \"crates/aioduct-cli/src/download/bar.rs\"\n",
+        )
+        .unwrap();
+        let err = verify_fuzz_workflow_paths(&root.join("fuzz")).unwrap_err();
+        assert!(err.contains("redundant"), "{err}");
+
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extracts_multiline_and_grouped_use_paths() {
+        let src = r#"
+pub use crate::alpha::fuzz_harness::{
+    run_one, // inline comment
+    sub::run_two,
+};
+use crate::beta::gamma;
+"#;
+        let paths = extract_use_module_paths(src, "crate::");
+        assert!(paths.contains(&vec![
+            "alpha".to_owned(),
+            "fuzz_harness".to_owned(),
+            "run_one".to_owned()
+        ]));
+        assert!(paths.contains(&vec![
+            "alpha".to_owned(),
+            "fuzz_harness".to_owned(),
+            "sub".to_owned(),
+            "run_two".to_owned()
+        ]));
+        assert!(paths.contains(&vec!["beta".to_owned(), "gamma".to_owned()]));
     }
 }

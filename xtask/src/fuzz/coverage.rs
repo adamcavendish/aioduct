@@ -1,25 +1,27 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    DEFAULT_FUZZ_DIR, TempDirGuard, copy_corpus_files, copy_seed_files, discover_targets,
-    next_non_empty, path_to_str, run_cargo_fuzz_status, validate_target_name,
+    DEFAULT_CONCURRENCY, DEFAULT_FUZZ_DIR, TempDirGuard, copy_corpus_files, copy_seed_files,
+    discover_targets, next_non_empty, path_to_str, run_cargo_fuzz_status, validate_target_name,
     verify_target_and_seeds, write_or_append_markdown,
 };
 
 const DEFAULT_OUTPUT_DIR: &str = "fuzz-coverage";
-const DEFAULT_MAX_HISTORY_ENTRIES: usize = 100;
-const IGNORE_FILENAME_REGEX: &str = r"(^|/)(\.cargo|rustc|fuzz)/";
+const DEFAULT_MAX_HISTORY_ENTRIES: usize = 240;
+const IGNORE_FILENAME_REGEX: &str = r"(^|/)(\.cargo|rustc|fuzz)/|(^|/)(__fuzz|__bench|fuzz_harness|tests)\.rs$|_(fuzz_harness|tests)\.rs$|/tests/";
 
 #[derive(Debug, Clone)]
 pub(crate) struct CoverageArgs {
     pub(crate) fuzz_dir: PathBuf,
     pub(crate) targets_override: Option<Vec<String>>,
-    pub(crate) corpus_root: Option<PathBuf>,
+    pub(crate) corpus_roots: Vec<PathBuf>,
+    pub(crate) concurrency: usize,
     pub(crate) output_dir: PathBuf,
     pub(crate) summary_md: Option<PathBuf>,
     pub(crate) history_json: Option<PathBuf>,
@@ -112,7 +114,8 @@ pub(crate) fn parse_coverage_args(
 ) -> Result<CoverageArgs, String> {
     let mut fuzz_dir = PathBuf::from(DEFAULT_FUZZ_DIR);
     let mut targets_override = None;
-    let mut corpus_root = None;
+    let mut corpus_roots = Vec::new();
+    let mut concurrency = DEFAULT_CONCURRENCY;
     let mut output_dir = PathBuf::from(DEFAULT_OUTPUT_DIR);
     let mut summary_md = None;
     let mut history_json = None;
@@ -127,7 +130,8 @@ pub(crate) fn parse_coverage_args(
                 return Ok(CoverageArgs {
                     fuzz_dir,
                     targets_override: None,
-                    corpus_root: None,
+                    corpus_roots: Vec::new(),
+                    concurrency,
                     output_dir,
                     summary_md: None,
                     history_json: None,
@@ -157,7 +161,17 @@ pub(crate) fn parse_coverage_args(
                 }
             }
             "--corpus-root" => {
-                corpus_root = Some(PathBuf::from(next_non_empty(&mut args, &arg)?));
+                corpus_roots.push(PathBuf::from(next_non_empty(&mut args, &arg)?));
+            }
+            "--concurrency" => {
+                let raw = next_non_empty(&mut args, &arg)?;
+                let val = raw.parse::<usize>().map_err(|_| {
+                    format!("invalid `--concurrency` value `{raw}`: expected positive integer")
+                })?;
+                if val == 0 {
+                    return Err("`--concurrency` must be greater than zero".to_owned());
+                }
+                concurrency = val;
             }
             "--output-dir" => output_dir = PathBuf::from(next_non_empty(&mut args, &arg)?),
             "--summary-md" => summary_md = Some(PathBuf::from(next_non_empty(&mut args, &arg)?)),
@@ -209,7 +223,8 @@ pub(crate) fn parse_coverage_args(
     Ok(CoverageArgs {
         fuzz_dir,
         targets_override,
-        corpus_root,
+        corpus_roots,
+        concurrency,
         output_dir,
         summary_md,
         history_json,
@@ -219,6 +234,45 @@ pub(crate) fn parse_coverage_args(
         timestamp_ms,
         show_help: false,
     })
+}
+
+fn run_single_target_coverage(
+    cli: &CoverageArgs,
+    host_triple: &str,
+    target: &str,
+) -> Result<(String, PathBuf, PathBuf), String> {
+    let seeds_dir = verify_target_and_seeds(&cli.fuzz_dir, target)?;
+    let combined = TempDirGuard::create(&format!("cov-{target}"))?;
+    copy_seed_files(&seeds_dir, combined.path())?;
+    for root in &cli.corpus_roots {
+        let cached = root.join(target);
+        if cached.is_dir() {
+            copy_corpus_files(&cached, combined.path())?;
+        }
+    }
+
+    eprintln!("[coverage] running {target}");
+    let corpus_arg = path_to_str(combined.path())?;
+    run_cargo_fuzz_status(
+        &cli.fuzz_dir,
+        &["coverage", "--fuzz-dir"],
+        &[target, corpus_arg],
+    )?;
+
+    let profdata = cli
+        .fuzz_dir
+        .join("coverage")
+        .join(target)
+        .join("coverage.profdata");
+    if !profdata.is_file() {
+        return Err(format!(
+            "expected coverage profdata `{}` was not produced for `{target}`",
+            profdata.display()
+        ));
+    }
+
+    let binary = resolve_coverage_binary(&cli.fuzz_dir, host_triple, target)?;
+    Ok((target.to_owned(), profdata, binary))
 }
 
 pub(crate) fn run_coverage(cli: CoverageArgs) -> Result<(), String> {
@@ -243,44 +297,75 @@ pub(crate) fn run_coverage(cli: CoverageArgs) -> Result<(), String> {
     fs::create_dir_all(&cli.output_dir)
         .map_err(|err| format!("failed to create `{}`: {err}", cli.output_dir.display()))?;
 
-    let mut profdata_files = Vec::with_capacity(selected.len());
-    let mut object_binaries = Vec::with_capacity(selected.len());
+    let mut results: Vec<(String, PathBuf, PathBuf)> = Vec::with_capacity(selected.len());
+    if let Some((first, rest)) = selected.split_first() {
+        // Warm up shared workspace crates with coverage instrumentation once
+        // before spawning concurrent workers.
+        results.push(run_single_target_coverage(&cli, &host_triple, first)?);
 
-    for target in &selected {
-        let seeds_dir = verify_target_and_seeds(&cli.fuzz_dir, target)?;
-        let combined = TempDirGuard::create(&format!("cov-{target}"))?;
-        copy_seed_files(&seeds_dir, combined.path())?;
-        if let Some(ref root) = cli.corpus_root {
-            let cached = root.join(target);
-            if cached.is_dir() {
-                copy_corpus_files(&cached, combined.path())?;
+        if !rest.is_empty() {
+            let worker_count = cli.concurrency.min(rest.len());
+            let queue = Mutex::new(rest.iter());
+            let collected = Mutex::new(Vec::with_capacity(rest.len()));
+            let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    scope.spawn(|| {
+                        loop {
+                            if first_err
+                                .lock()
+                                .expect("coverage error mutex poisoned")
+                                .is_some()
+                            {
+                                break;
+                            }
+                            let next_target = {
+                                let mut guard =
+                                    queue.lock().expect("coverage queue mutex poisoned");
+                                guard.next()
+                            };
+                            let Some(target) = next_target else {
+                                break;
+                            };
+                            match run_single_target_coverage(&cli, &host_triple, target) {
+                                Ok(item) => {
+                                    collected
+                                        .lock()
+                                        .expect("coverage results mutex poisoned")
+                                        .push(item);
+                                }
+                                Err(err) => {
+                                    let mut err_guard =
+                                        first_err.lock().expect("coverage error mutex poisoned");
+                                    if err_guard.is_none() {
+                                        *err_guard = Some(err);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            if let Some(err) = first_err
+                .into_inner()
+                .expect("coverage error mutex poisoned")
+            {
+                return Err(err);
             }
+            results.extend(
+                collected
+                    .into_inner()
+                    .expect("coverage results mutex poisoned"),
+            );
         }
-
-        eprintln!("[coverage] running {target}");
-        let corpus_arg = path_to_str(combined.path())?;
-        run_cargo_fuzz_status(
-            &cli.fuzz_dir,
-            &["coverage", "--fuzz-dir"],
-            &[target.as_str(), corpus_arg],
-        )?;
-
-        let profdata = cli
-            .fuzz_dir
-            .join("coverage")
-            .join(target)
-            .join("coverage.profdata");
-        if !profdata.is_file() {
-            return Err(format!(
-                "expected coverage profdata `{}` was not produced for `{target}`",
-                profdata.display()
-            ));
-        }
-        profdata_files.push(profdata);
-
-        let binary = resolve_coverage_binary(&cli.fuzz_dir, &host_triple, target)?;
-        object_binaries.push(binary);
     }
+
+    results.sort_by(|a, b| a.0.cmp(&b.0));
+    let profdata_files: Vec<PathBuf> = results.iter().map(|(_, p, _)| p.clone()).collect();
+    let object_binaries: Vec<PathBuf> = results.iter().map(|(_, _, b)| b.clone()).collect();
 
     let merged_profdata = cli.output_dir.join("merged.profdata");
     merge_profdata(&tools.profdata, &profdata_files, &merged_profdata)?;
@@ -514,7 +599,14 @@ fn normalize_workspace_source_path(filename: &str) -> Option<String> {
     let normalized = filename.replace('\\', "/");
     let idx = normalized.find("crates/")?;
     let rel = &normalized[idx..];
-    if rel.contains("/tests/") || rel.ends_with("_tests.rs") {
+    if rel.contains("/tests/")
+        || rel.ends_with("/tests.rs")
+        || rel.ends_with("_tests.rs")
+        || rel.ends_with("/__fuzz.rs")
+        || rel.ends_with("/__bench.rs")
+        || rel.ends_with("/fuzz_harness.rs")
+        || rel.ends_with("_fuzz_harness.rs")
+    {
         return None;
     }
     Some(rel.to_owned())
@@ -719,7 +811,11 @@ mod tests {
                 "--targets",
                 "parse_sse, parse_connect_handshake",
                 "--corpus-root",
-                "fuzz/corpus",
+                "fuzz/corpus-shards/0",
+                "--corpus-root",
+                "fuzz/corpus-shards/1",
+                "--concurrency",
+                "3",
                 "--output-dir",
                 "out/cov",
             ]
@@ -735,10 +831,18 @@ mod tests {
             ])
         );
         assert_eq!(
-            parsed.corpus_root.as_deref(),
-            Some(Path::new("fuzz/corpus"))
+            parsed.corpus_roots,
+            vec![
+                PathBuf::from("fuzz/corpus-shards/0"),
+                PathBuf::from("fuzz/corpus-shards/1"),
+            ]
         );
+        assert_eq!(parsed.concurrency, 3);
         assert_eq!(parsed.output_dir, Path::new("out/cov"));
+
+        assert!(
+            parse_coverage_args(["--concurrency", "0"].into_iter().map(str::to_owned)).is_err()
+        );
 
         let vv = "\
 rustc 1.98.0-nightly (abcdef 2026-12-01)
@@ -795,6 +899,28 @@ release: 1.98.0-nightly
         assert!(md.contains("## Fuzz Coverage Summary"));
         assert!(md.contains("| `crates/aioduct/src/sse/mod.rs` | 88.0% (88/100) |"));
         assert!(!md.contains("client/mod.rs"));
+
+        // Harness, bench, and test scaffolding files are excluded from production summaries.
+        for excluded in [
+            "/repo/crates/aioduct/src/__fuzz.rs",
+            "/repo/crates/aioduct/src/__bench.rs",
+            "/repo/crates/aioduct/src/h2_transport/fuzz_harness.rs",
+            "/repo/crates/aioduct/src/client/flow_fuzz_harness.rs",
+            "/repo/crates/aioduct/src/h2_transport/tests.rs",
+            "/repo/crates/aioduct/src/client/foo_tests.rs",
+            "/repo/crates/aioduct/tests/integration.rs",
+        ] {
+            assert_eq!(
+                normalize_workspace_source_path(excluded),
+                None,
+                "expected `{excluded}` to be excluded"
+            );
+        }
+        assert_eq!(
+            normalize_workspace_source_path("/repo/crates/aioduct/src/h2_transport/driver.rs")
+                .as_deref(),
+            Some("crates/aioduct/src/h2_transport/driver.rs")
+        );
     }
 
     #[test]

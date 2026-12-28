@@ -1,5 +1,8 @@
 import {
+    DEFAULT_TREND_DAYS,
+    clampTrendDays,
     fileLineDelta,
+    filterRunsByDays,
     normalizeCoverageRuns,
     overallDelta,
     seriesForSelection,
@@ -20,6 +23,8 @@ const els = {
     dashboard: document.querySelector("#dashboard"),
     latestPanel: document.querySelector("#latest-panel"),
     select: document.querySelector("#series-select"),
+    rangeButtons: [...document.querySelectorAll("[data-range-days]")],
+    rangeInput: document.querySelector("#range-days"),
     chart: document.querySelector("#trend-chart"),
     selectedMeta: document.querySelector("#selected-meta"),
     latestCommit: document.querySelector("#latest-commit"),
@@ -30,6 +35,7 @@ const els = {
 
 let runs = [];
 let latestRows = [];
+let selectedRangeDays = DEFAULT_TREND_DAYS;
 
 fetch(DATA_URL, { cache: "no-store" })
     .then((response) => {
@@ -102,11 +108,39 @@ function render() {
     }));
 
     els.select.onchange = () => renderChart(els.select.value);
+    for (const button of els.rangeButtons) {
+        button.onclick = () => {
+            setRangeDays(button.dataset.rangeDays);
+        };
+    }
+    if (els.rangeInput) {
+        els.rangeInput.onchange = () => {
+            setRangeDays(els.rangeInput.value);
+        };
+    }
     els.filter.oninput = renderLatestTable;
     els.sort.onchange = renderLatestTable;
 
+    syncRangeControls();
     renderChart("overall:lines");
     renderLatestTable();
+}
+
+function setRangeDays(rawValue) {
+    selectedRangeDays = clampTrendDays(rawValue);
+    syncRangeControls();
+    renderChart(els.select.value);
+}
+
+function syncRangeControls() {
+    if (els.rangeInput) {
+        els.rangeInput.value = String(selectedRangeDays);
+    }
+    for (const button of els.rangeButtons) {
+        const active = Number(button.dataset.rangeDays) === selectedRangeDays;
+        button.classList.toggle("is-active", active);
+        button.setAttribute("aria-pressed", active ? "true" : "false");
+    }
 }
 
 function renderLatestCommit(latest) {
@@ -164,11 +198,13 @@ function renderLatestTable() {
 }
 
 function renderChart(selection) {
-    const { label, points } = seriesForSelection(runs, selection);
+    const windowRuns = filterRunsByDays(runs, selectedRangeDays);
+    const { label, points } = seriesForSelection(windowRuns, selection);
 
+    const rangeLabel = `last ${selectedRangeDays} day${selectedRangeDays === 1 ? "" : "s"}`;
     els.selectedMeta.textContent = points.length > 0
-        ? `${points.length} run${points.length === 1 ? "" : "s"} for ${label}`
-        : `No data points for ${label}.`;
+        ? `${points.length} run${points.length === 1 ? "" : "s"} for ${label} · ${rangeLabel}`
+        : `No data points for ${label} · ${rangeLabel}.`;
 
     const width = 960;
     const height = 360;
@@ -190,7 +226,18 @@ function renderChart(selection) {
     const yMax = Math.min(100, Math.ceil((max + span * 0.15) / 5) * 5);
     const effectiveMax = yMax <= yMin ? Math.min(100, yMin + 10) : yMax;
 
-    const xFor = (index) => margin.left + (points.length === 1 ? innerWidth / 2 : (index / (points.length - 1)) * innerWidth);
+    const firstDate = points[0].date;
+    const lastDate = points.at(-1).date;
+    const dateSpan = lastDate - firstDate;
+    const xFor = (index) => {
+        if (points.length === 1) {
+            return margin.left + innerWidth / 2;
+        }
+        if (dateSpan > 0) {
+            return margin.left + ((points[index].date - firstDate) / dateSpan) * innerWidth;
+        }
+        return margin.left + (index / (points.length - 1)) * innerWidth;
+    };
     const yFor = (value) => margin.top + innerHeight - ((value - yMin) / (effectiveMax - yMin)) * innerHeight;
 
     const path = points
