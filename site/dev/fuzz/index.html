@@ -74,10 +74,28 @@
                     <h2>Coverage Trend</h2>
                     <p id="selected-meta">Select overall totals or a source file to inspect its history.</p>
                 </div>
-                <label class="select-label">
-                    Series
-                    <select id="series-select"></select>
-                </label>
+                <div class="trend-controls">
+                    <div class="range-control">
+                        <span class="control-caption">Range</span>
+                        <div class="range-row">
+                            <div class="range-presets" role="group" aria-label="Coverage trend time range">
+                                <button type="button" class="range-btn" data-range-days="1" aria-pressed="false">1d</button>
+                                <button type="button" class="range-btn" data-range-days="7" aria-pressed="false">7d</button>
+                                <button type="button" class="range-btn is-active" data-range-days="14" aria-pressed="true">14d</button>
+                                <button type="button" class="range-btn" data-range-days="30" aria-pressed="false">30d</button>
+                                <button type="button" class="range-btn" data-range-days="60" aria-pressed="false">60d</button>
+                            </div>
+                            <label class="range-input-wrap">
+                                <input id="range-days" type="number" min="1" max="60" step="1" value="14" aria-label="Custom trend range in days">
+                                <span>d</span>
+                            </label>
+                        </div>
+                    </div>
+                    <label class="select-label">
+                        Series
+                        <select id="series-select"></select>
+                    </label>
+                </div>
             </div>
             <div class="chart-wrap">
                 <svg id="trend-chart" role="img" aria-label="Fuzz coverage trend chart"></svg>

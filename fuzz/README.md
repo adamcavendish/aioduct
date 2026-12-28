@@ -522,23 +522,29 @@ cargo +nightly fuzz list --fuzz-dir fuzz
   is covered by `.github/workflows/fuzz.yml`'s `on.pull_request.paths` (with no
   stale/missing workflow path entries). `.github/workflows/fuzz.yml` never
   hardcodes target names.
-- **Dictionaries (`fuzz/dicts/<target>.dict`)**: Optional libFuzzer keyword
-  dictionaries are automatically passed via `-dict=` during both `fuzz check`
-  (syntax-checked on every PR) and `fuzz explore` / `run-shard`.
+- **Dictionaries (`fuzz/dicts/<target>.dict`)**: LibFuzzer keyword
+  dictionaries are provided for every target (63/63), syntax-checked and
+  orphan-checked by `cargo xtask fuzz list`, and automatically passed via
+  `-dict=` during `fuzz check`, `fuzz explore`, and `run-shard`.
 - **Sharded persistent corpus & automatic crash minimization**: Scheduled and
-  manual runs execute across 6 shards (up to 4 targets in parallel per runner),
-  restore per-shard minimized corpora from `actions/cache`, run
+  manual runs execute across 6 shards assigned by stable FNV-1a hash (up to 4
+  targets in parallel per runner), restore per-shard minimized corpora from
+  `actions/cache` (`v2`, pruning stale zombie directories), run
   `libFuzzer -merge=1` with an 8 MiB per-target cap, automatically run
-  `cargo +nightly fuzz tmin` on newly discovered crashes, publish a Markdown
-  coverage/throughput summary, and open or update a deduplicated `fuzz` GitHub
-  issue on scheduled failures.
-- **Weekly source-based coverage**: Every Sunday (`0 4 * * 0`) or on
+  `cargo +nightly fuzz tmin` on newly discovered crashes, surface zero-coverage
+  or stalled-throughput warnings in `GITHUB_STEP_SUMMARY`, and open or update a
+  deduplicated `fuzz` GitHub issue on scheduled failures. Seed replay runs with
+  `-timeout=10` and `-rss_limit_mb=2048` guardrails.
+- **Daily parallel source-based coverage**: Every day (`0 4 * * *`) or on
   `workflow_dispatch` with `run_coverage=true`, `fuzz-coverage` restores all 6
-  shard corpora, runs `cargo xtask fuzz coverage` (`llvm-profdata` + `llvm-cov`),
-  publishes line/region/function tables in `GITHUB_STEP_SUMMARY`, uploads the
-  HTML report artifact, updates the coverage history cache for the site
-  dashboard (`/dev/fuzz/`) and source HTML report (`/dev/fuzz-coverage/`), and
-  triggers GitHub Pages deployment on `main`.
+  shard corpora into isolated directories (`fuzz/corpus-shards/0..5`), runs
+  `cargo xtask fuzz coverage` in parallel (`--concurrency 4`, excluding
+  `fuzz_harness.rs` / `__fuzz.rs` / `__bench.rs` / test scaffolding), publishes
+  line/region/function tables in `GITHUB_STEP_SUMMARY`, uploads the HTML report
+  artifact, updates up to 240 history entries for the site dashboard
+  (`/dev/fuzz/`, default 14-day trend with selectable 1–60 day range) and source
+  HTML report (`/dev/fuzz-coverage/`), and triggers GitHub Pages deployment on
+  `main`.
 
 ### CLI untrusted-input fuzzing policy
 

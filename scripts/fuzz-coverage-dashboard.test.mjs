@@ -2,7 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+    DEFAULT_TREND_DAYS,
+    MAX_TREND_DAYS,
+    MIN_TREND_DAYS,
+    MS_PER_DAY,
+    clampTrendDays,
     fileLineDelta,
+    filterRunsByDays,
     normalizeCoverageRuns,
     overallDelta,
     sanitizeHtmlReportPath,
@@ -104,4 +110,50 @@ test("sanitizes unsafe html paths and URLs and handles empty envelopes", () => {
     assert.equal(sanitizeRunUrl("http://insecure.example"), null);
     assert.equal(normalizeCoverageRuns(null).length, 0);
     assert.equal(normalizeCoverageRuns([]).length, 0);
+});
+
+test("clamps trend days between 1 and 60 with 14-day default and filters runs", () => {
+    assert.equal(DEFAULT_TREND_DAYS, 14);
+    assert.equal(MIN_TREND_DAYS, 1);
+    assert.equal(MAX_TREND_DAYS, 60);
+
+    assert.equal(clampTrendDays(undefined), 14);
+    assert.equal(clampTrendDays(""), 14);
+    assert.equal(clampTrendDays(Number.NaN), 14);
+    assert.equal(clampTrendDays(0), 1);
+    assert.equal(clampTrendDays(-5), 1);
+    assert.equal(clampTrendDays(1), 1);
+    assert.equal(clampTrendDays(14), 14);
+    assert.equal(clampTrendDays("30"), 30);
+    assert.equal(clampTrendDays(60), 60);
+    assert.equal(clampTrendDays(120), 60);
+
+    const end = 1_800_000_000_000;
+    const sample = [
+        { date: end - 61 * MS_PER_DAY },
+        { date: end - 60 * MS_PER_DAY },
+        { date: end - 15 * MS_PER_DAY },
+        { date: end - 14 * MS_PER_DAY },
+        { date: end - 1 * MS_PER_DAY },
+        { date: end },
+    ];
+
+    assert.equal(filterRunsByDays([], 14).length, 0);
+    assert.equal(filterRunsByDays([{ date: end }], 1).length, 1);
+    assert.deepEqual(
+        filterRunsByDays(sample, 1).map((r) => (end - r.date) / MS_PER_DAY),
+        [1, 0],
+    );
+    assert.deepEqual(
+        filterRunsByDays(sample).map((r) => (end - r.date) / MS_PER_DAY),
+        [14, 1, 0],
+    );
+    assert.deepEqual(
+        filterRunsByDays(sample, 60).map((r) => (end - r.date) / MS_PER_DAY),
+        [60, 15, 14, 1, 0],
+    );
+    assert.deepEqual(
+        filterRunsByDays(sample, 999).map((r) => (end - r.date) / MS_PER_DAY),
+        [60, 15, 14, 1, 0],
+    );
 });

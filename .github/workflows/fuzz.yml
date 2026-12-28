@@ -15,21 +15,6 @@ on:
       - "crates/aioduct/src/cache/**"
       - "crates/aioduct/src/chunk_download/**"
       - "crates/aioduct/src/client/**"
-      - "crates/aioduct/src/client/auto_tune.rs"
-      - "crates/aioduct/src/client/connect_handshake.rs"
-      - "crates/aioduct/src/client/connection_deadline.rs"
-      - "crates/aioduct/src/client/connection_lifecycle.rs"
-      - "crates/aioduct/src/client/connection_lifecycle/**"
-      - "crates/aioduct/src/client/dispatch_machine.rs"
-      - "crates/aioduct/src/client/execute_machine.rs"
-      - "crates/aioduct/src/client/flow_fuzz_harness.rs"
-      - "crates/aioduct/src/client/h2_peer_settings.rs"
-      - "crates/aioduct/src/client/proxy_connect.rs"
-      - "crates/aioduct/src/client/proxy_connect/**"
-      - "crates/aioduct/src/client/replay.rs"
-      - "crates/aioduct/src/client/request_flow.rs"
-      - "crates/aioduct/src/client/request_replay.rs"
-      - "crates/aioduct/src/client/resolve.rs"
       - "crates/aioduct/src/clock/**"
       - "crates/aioduct/src/content_range.rs"
       - "crates/aioduct/src/core/**"
@@ -102,7 +87,7 @@ on:
       - "crates/aioduct-dpdk-net/**"
   schedule:
     - cron: "0 3 * * *"
-    - cron: "0 4 * * 0"
+    - cron: "0 4 * * *"
   workflow_dispatch:
     inputs:
       max_total_time:
@@ -175,7 +160,7 @@ jobs:
     name: Fuzz (shard ${{ matrix.shard }})
     if: >-
       github.event_name != 'pull_request' &&
-      github.event.schedule != '0 4 * * 0' &&
+      github.event.schedule != '0 4 * * *' &&
       inputs.run_coverage != true
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -209,8 +194,9 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: fuzz/corpus
-          key: ${{ runner.os }}-fuzz-corpus-v1-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ runner.os }}-fuzz-corpus-v2-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-v2-shard-${{ matrix.shard }}-
             ${{ runner.os }}-fuzz-corpus-v1-shard-${{ matrix.shard }}-
       - name: Run sharded fuzz exploration and corpus minimization
         env:
@@ -232,7 +218,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: fuzz/corpus
-          key: ${{ runner.os }}-fuzz-corpus-v1-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ runner.os }}-fuzz-corpus-v2-shard-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload shard report
         if: always()
         uses: actions/upload-artifact@v7
@@ -254,7 +240,7 @@ jobs:
     if: >-
       always() &&
       github.event_name != 'pull_request' &&
-      github.event.schedule != '0 4 * * 0' &&
+      github.event.schedule != '0 4 * * *' &&
       inputs.run_coverage != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -295,7 +281,7 @@ jobs:
 
   fuzz-coverage:
     name: Fuzz coverage (HTML)
-    if: github.event.schedule == '0 4 * * 0' || inputs.run_coverage == true
+    if: github.event.schedule == '0 4 * * *' || inputs.run_coverage == true
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -327,44 +313,50 @@ jobs:
       - name: Restore shard 0 corpus
         uses: actions/cache/restore@v6
         with:
-          path: fuzz/corpus
-          key: ${{ runner.os }}-fuzz-corpus-v1-shard-0-${{ github.run_id }}
+          path: fuzz/corpus-shards/0
+          key: ${{ runner.os }}-fuzz-corpus-v2-shard-0-${{ github.run_id }}
           restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-v2-shard-0-
             ${{ runner.os }}-fuzz-corpus-v1-shard-0-
       - name: Restore shard 1 corpus
         uses: actions/cache/restore@v6
         with:
-          path: fuzz/corpus
-          key: ${{ runner.os }}-fuzz-corpus-v1-shard-1-${{ github.run_id }}
+          path: fuzz/corpus-shards/1
+          key: ${{ runner.os }}-fuzz-corpus-v2-shard-1-${{ github.run_id }}
           restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-v2-shard-1-
             ${{ runner.os }}-fuzz-corpus-v1-shard-1-
       - name: Restore shard 2 corpus
         uses: actions/cache/restore@v6
         with:
-          path: fuzz/corpus
-          key: ${{ runner.os }}-fuzz-corpus-v1-shard-2-${{ github.run_id }}
+          path: fuzz/corpus-shards/2
+          key: ${{ runner.os }}-fuzz-corpus-v2-shard-2-${{ github.run_id }}
           restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-v2-shard-2-
             ${{ runner.os }}-fuzz-corpus-v1-shard-2-
       - name: Restore shard 3 corpus
         uses: actions/cache/restore@v6
         with:
-          path: fuzz/corpus
-          key: ${{ runner.os }}-fuzz-corpus-v1-shard-3-${{ github.run_id }}
+          path: fuzz/corpus-shards/3
+          key: ${{ runner.os }}-fuzz-corpus-v2-shard-3-${{ github.run_id }}
           restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-v2-shard-3-
             ${{ runner.os }}-fuzz-corpus-v1-shard-3-
       - name: Restore shard 4 corpus
         uses: actions/cache/restore@v6
         with:
-          path: fuzz/corpus
-          key: ${{ runner.os }}-fuzz-corpus-v1-shard-4-${{ github.run_id }}
+          path: fuzz/corpus-shards/4
+          key: ${{ runner.os }}-fuzz-corpus-v2-shard-4-${{ github.run_id }}
           restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-v2-shard-4-
             ${{ runner.os }}-fuzz-corpus-v1-shard-4-
       - name: Restore shard 5 corpus
         uses: actions/cache/restore@v6
         with:
-          path: fuzz/corpus
-          key: ${{ runner.os }}-fuzz-corpus-v1-shard-5-${{ github.run_id }}
+          path: fuzz/corpus-shards/5
+          key: ${{ runner.os }}-fuzz-corpus-v2-shard-5-${{ github.run_id }}
           restore-keys: |
+            ${{ runner.os }}-fuzz-corpus-v2-shard-5-
             ${{ runner.os }}-fuzz-corpus-v1-shard-5-
       - name: Restore fuzz coverage history
         uses: actions/cache/restore@v6
@@ -390,7 +382,13 @@ jobs:
             )
           fi
           cargo xtask fuzz coverage \
-            --corpus-root fuzz/corpus \
+            --concurrency 4 \
+            --corpus-root fuzz/corpus-shards/0 \
+            --corpus-root fuzz/corpus-shards/1 \
+            --corpus-root fuzz/corpus-shards/2 \
+            --corpus-root fuzz/corpus-shards/3 \
+            --corpus-root fuzz/corpus-shards/4 \
+            --corpus-root fuzz/corpus-shards/5 \
             --output-dir fuzz-coverage \
             --summary-md "${GITHUB_STEP_SUMMARY}" \
             --targets "${FUZZ_TARGETS}" \

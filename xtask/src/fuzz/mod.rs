@@ -86,11 +86,12 @@ Usage:
                              [--summary-md <PATH>] [--issue-body <PATH>]
   cargo xtask fuzz publish-issue --repo <OWNER/REPO> --body-file <PATH>
                                  [--title <TITLE>] [--label <LABEL>]
-  cargo xtask fuzz coverage [--targets <CSV>] [--corpus-root <PATH>]
-                            [--output-dir <PATH>] [--summary-md <PATH>]
-                            [--history-json <PATH>] [--commit-sha <SHA>]
-                            [--commit-message <MSG>] [--run-url <URL>]
-                            [--timestamp-ms <MS>] [--fuzz-dir <PATH>]
+  cargo xtask fuzz coverage [--targets <CSV>] [--corpus-root <PATH>]...
+                            [--concurrency <K>] [--output-dir <PATH>]
+                            [--summary-md <PATH>] [--history-json <PATH>]
+                            [--commit-sha <SHA>] [--commit-message <MSG>]
+                            [--run-url <URL>] [--timestamp-ms <MS>]
+                            [--fuzz-dir <PATH>]
 
 Manage standalone nightly cargo-fuzz targets without inline shell glue:
   list           Discover and verify all fuzz targets and committed seed directories
@@ -617,14 +618,25 @@ fn run_shard(args: impl Iterator<Item = String>) -> Result<(), String> {
                 ));
             }
         }
-        if cli.shard_index == 0 {
-            requested.clone()
-        } else {
-            Vec::new()
-        }
+        select_shard_targets(requested, cli.shard_index, cli.shard_total)?
     } else {
         select_shard_targets(&all_targets, cli.shard_index, cli.shard_total)?
     };
+
+    if cli.targets_override.is_none()
+        && let Some(ref corpus_root) = cli.corpus_root
+        && corpus_root.is_dir()
+    {
+        match prune_stale_shard_corpora(corpus_root, &selected) {
+            Ok(0) => {}
+            Ok(removed) => eprintln!(
+                "[shard {}/{}] pruned {removed} stale corpus dir(s)",
+                cli.shard_index + 1,
+                cli.shard_total
+            ),
+            Err(err) => eprintln!("[warn] failed to prune stale shard corpora: {err}"),
+        }
+    }
 
     if !selected.is_empty() {
         let listed = fetch_cargo_fuzz_listed_targets(&cli.fuzz_dir)?;
@@ -1082,13 +1094,50 @@ pub(crate) fn discover_targets(fuzz_dir: &Path) -> Result<Vec<String>, String> {
         }
     }
 
-    // Verify source file + non-empty seeds directory for every registered target.
-    let targets: Vec<String> = manifest_targets.into_iter().collect();
+    // Verify source file + non-empty seeds directory + optional dict syntax for every registered target.
+    let targets: Vec<String> = manifest_targets.iter().cloned().collect();
     for target in &targets {
         verify_target_and_seeds(fuzz_dir, target)?;
+        if let Some(dict_path) = find_dictionary(fuzz_dir, target) {
+            validate_dictionary_file(&dict_path)?;
+        }
+    }
+
+    // Reject orphaned `dicts/*.dict` files whose target is not registered.
+    let dicts_dir = fuzz_dir.join("dicts");
+    if dicts_dir.is_dir() {
+        let dict_entries = fs::read_dir(&dicts_dir)
+            .map_err(|err| format!("failed to read `{}`: {err}", dicts_dir.display()))?;
+        for entry in dict_entries {
+            let entry = entry.map_err(|err| {
+                format!("failed to read entry in `{}`: {err}", dicts_dir.display())
+            })?;
+            let path = entry.path();
+            if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("dict") {
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !manifest_targets.contains(stem) {
+                    return Err(format!(
+                        "orphaned fuzz dictionary `{}` has no matching target in `{}`",
+                        path.display(),
+                        manifest_path.display()
+                    ));
+                }
+            }
+        }
     }
 
     Ok(targets)
+}
+
+fn stable_target_shard(target: &str, shard_total: usize) -> usize {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in target.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    usize::try_from(hash % (shard_total as u64)).unwrap_or(0)
 }
 
 fn select_shard_targets(
@@ -1106,15 +1155,113 @@ fn select_shard_targets(
     }
     Ok(all_targets
         .iter()
-        .enumerate()
-        .filter(|(idx, _)| idx % shard_total == shard_index)
-        .map(|(_, target)| target.clone())
+        .filter(|target| stable_target_shard(target, shard_total) == shard_index)
+        .cloned()
         .collect())
+}
+
+fn prune_stale_shard_corpora(corpus_root: &Path, assigned: &[String]) -> Result<usize, String> {
+    let keep: BTreeSet<&str> = assigned.iter().map(String::as_str).collect();
+    let entries = fs::read_dir(corpus_root)
+        .map_err(|err| format!("failed to read `{}`: {err}", corpus_root.display()))?;
+    let mut removed = 0usize;
+    for entry in entries {
+        let entry = entry
+            .map_err(|err| format!("failed to read entry in `{}`: {err}", corpus_root.display()))?;
+        let path = entry.path();
+        if path.is_dir()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && !keep.contains(name)
+        {
+            fs::remove_dir_all(&path).map_err(|err| {
+                format!("failed to remove stale corpus `{}`: {err}", path.display())
+            })?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 fn find_dictionary(fuzz_dir: &Path, target: &str) -> Option<PathBuf> {
     let path = fuzz_dir.join("dicts").join(format!("{target}.dict"));
     path.is_file().then_some(path)
+}
+
+fn validate_dictionary_file(path: &Path) -> Result<(), String> {
+    let content = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read dictionary `{}`: {err}", path.display()))?;
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let quoted = if line.starts_with('"') {
+            line
+        } else if let Some((key, value)) = line.split_once('=') {
+            let key = key.trim();
+            if key.is_empty()
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err(format!(
+                    "invalid dictionary key in `{}` line {}: `{line}`",
+                    path.display(),
+                    idx + 1
+                ));
+            }
+            value.trim()
+        } else {
+            return Err(format!(
+                "invalid dictionary entry in `{}` line {}: `{line}`",
+                path.display(),
+                idx + 1
+            ));
+        };
+        if !is_valid_libfuzzer_quoted_token(quoted) {
+            return Err(format!(
+                "invalid quoted dictionary value in `{}` line {}: `{line}`",
+                path.display(),
+                idx + 1
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_valid_libfuzzer_quoted_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return false;
+    }
+    let mut i = 1;
+    let end = bytes.len() - 1;
+    while i < end {
+        match bytes[i] {
+            b'"' => return false,
+            b'\\' => {
+                i += 1;
+                if i >= end {
+                    return false;
+                }
+                match bytes[i] {
+                    b'\\' | b'"' => i += 1,
+                    b'x' => {
+                        if i + 2 >= end
+                            || !bytes[i + 1].is_ascii_hexdigit()
+                            || !bytes[i + 2].is_ascii_hexdigit()
+                        {
+                            return false;
+                        }
+                        i += 3;
+                    }
+                    _ => return false,
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    true
 }
 
 fn build_explore_libfuzzer_flags(
@@ -1142,8 +1289,17 @@ fn replay_seeds(fuzz_dir: &Path, target: &str, seeds_dir: &Path) -> Result<(), S
         .as_deref()
         .map(|path| path_to_str(path).map(|s| format!("-dict={s}")))
         .transpose()?;
+    let timeout_flag = format!("-timeout={DEFAULT_TIMEOUT_SECS}");
+    let rss_flag = format!("-rss_limit_mb={DEFAULT_RSS_LIMIT_MB}");
 
-    let mut suffix = vec![target, seeds_arg, "--", "-runs=0"];
+    let mut suffix = vec![
+        target,
+        seeds_arg,
+        "--",
+        "-runs=0",
+        timeout_flag.as_str(),
+        rss_flag.as_str(),
+    ];
     if let Some(ref flag) = dict_flag {
         suffix.push(flag.as_str());
     }
@@ -1160,8 +1316,17 @@ fn replay_seeds_captured(
     let dict_flag = dict
         .map(|path| path_to_str(path).map(|s| format!("-dict={s}")))
         .transpose()?;
+    let timeout_flag = format!("-timeout={DEFAULT_TIMEOUT_SECS}");
+    let rss_flag = format!("-rss_limit_mb={DEFAULT_RSS_LIMIT_MB}");
 
-    let mut suffix = vec![target, seeds_arg, "--", "-runs=0"];
+    let mut suffix = vec![
+        target,
+        seeds_arg,
+        "--",
+        "-runs=0",
+        timeout_flag.as_str(),
+        rss_flag.as_str(),
+    ];
     if let Some(ref flag) = dict_flag {
         suffix.push(flag.as_str());
     }
@@ -1443,12 +1608,18 @@ pub(crate) fn copy_corpus_files(corpus_dir: &Path, dst_dir: &Path) -> Result<usi
         let Some(file_name) = src.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let dst_name = if dst_dir.join(file_name).exists() {
-            format!("cached_{file_name}")
-        } else {
-            file_name.to_owned()
-        };
-        let dst = dst_dir.join(dst_name);
+        let mut dst = dst_dir.join(file_name);
+        if dst.exists() {
+            let mut seq = 0usize;
+            loop {
+                let candidate = dst_dir.join(format!("cached_{seq}_{file_name}"));
+                if !candidate.exists() {
+                    dst = candidate;
+                    break;
+                }
+                seq += 1;
+            }
+        }
         fs::copy(src, &dst).map_err(|err| {
             format!(
                 "failed to copy corpus entry `{}` to `{}`: {err}",
@@ -1709,16 +1880,76 @@ path = "fuzz_targets/beta.rs"
 
         let targets = discover_targets(fuzz_dir).unwrap();
         assert_eq!(targets, vec!["alpha", "beta", "gamma"]);
-        assert_eq!(
-            select_shard_targets(&targets, 0, 2).unwrap(),
-            vec!["alpha", "gamma"]
-        );
-        assert_eq!(select_shard_targets(&targets, 1, 2).unwrap(), vec!["beta"]);
+        // Partition must be disjoint and complete across all shards.
+        let s0 = select_shard_targets(&targets, 0, 2).unwrap();
+        let s1 = select_shard_targets(&targets, 1, 2).unwrap();
+        let mut combined: Vec<String> = s0.into_iter().chain(s1).collect();
+        combined.sort();
+        assert_eq!(combined, targets);
+
+        // Inserting a new target must NOT move any existing target's shard.
+        let expanded = vec![
+            "aaa_new".to_owned(),
+            "alpha".to_owned(),
+            "beta".to_owned(),
+            "gamma".to_owned(),
+        ];
+        for existing in &targets {
+            assert_eq!(
+                stable_target_shard(existing, 6),
+                stable_target_shard(existing, 6)
+            );
+            let before = (0..6)
+                .find(|&idx| {
+                    select_shard_targets(&targets, idx, 6)
+                        .unwrap()
+                        .contains(existing)
+                })
+                .unwrap();
+            let after = (0..6)
+                .find(|&idx| {
+                    select_shard_targets(&expanded, idx, 6)
+                        .unwrap()
+                        .contains(existing)
+                })
+                .unwrap();
+            assert_eq!(before, after, "target `{existing}` changed shard");
+        }
 
         // An unregistered target `.rs` file must fail discovery.
         fs::write(fuzz_dir.join("fuzz_targets/orphan.rs"), "// orphan").unwrap();
         let err = discover_targets(fuzz_dir).unwrap_err();
         assert!(err.contains("orphaned fuzz target source"));
+    }
+
+    #[test]
+    fn prunes_stale_shard_corpora_and_validates_dictionaries() {
+        let guard = TempDirGuard::create("prune-shard-dict").unwrap();
+        let root = guard.path().join("corpus");
+        fs::create_dir_all(root.join("keep_me")).unwrap();
+        fs::create_dir_all(root.join("zombie")).unwrap();
+        let removed = prune_stale_shard_corpora(&root, &["keep_me".to_owned()]).unwrap();
+        assert_eq!(removed, 1);
+        assert!(root.join("keep_me").is_dir());
+        assert!(!root.join("zombie").exists());
+
+        let dict = guard.path().join("sample.dict");
+        fs::write(&dict, "# comment\n\"hello\"\nkw=\"\\x0d\\x0a\\\\\\\"\"\n").unwrap();
+        validate_dictionary_file(&dict).unwrap();
+
+        for bad in [
+            "unquoted\n",
+            "\"unterminated\n",
+            "\"bad\\z\"\n",
+            "\"bad\\x1\"\n",
+            "bad key=\"x\"\n",
+        ] {
+            fs::write(&dict, bad).unwrap();
+            assert!(
+                validate_dictionary_file(&dict).is_err(),
+                "expected invalid dict error for {bad:?}"
+            );
+        }
     }
 
     #[test]

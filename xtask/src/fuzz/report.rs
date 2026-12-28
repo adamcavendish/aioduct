@@ -222,6 +222,35 @@ pub(crate) fn render_summary_markdown(
         ));
     }
 
+    let warnings: Vec<String> = targets
+        .iter()
+        .filter(|t| t.passed)
+        .filter_map(|t| {
+            if t.stats.cov == Some(0) {
+                Some(format!(
+                    "- `{}` reported `cov: 0` (check instrumentation or seed reachability)",
+                    t.target
+                ))
+            } else if t.duration_secs >= 10 && t.stats.exec_per_sec.is_some_and(|v| v < 10) {
+                Some(format!(
+                    "- `{}` ran at very low throughput (`exec/s: {}` over {}s)",
+                    t.target,
+                    t.stats.exec_per_sec.unwrap_or(0),
+                    t.duration_secs
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !warnings.is_empty() {
+        md.push_str("\n### Warnings\n\n");
+        for warning in warnings {
+            md.push_str(&warning);
+            md.push('\n');
+        }
+    }
+
     let failures: Vec<&FuzzTargetReport> = targets.iter().filter(|t| !t.passed).collect();
     if !failures.is_empty() {
         md.push_str("\n### Failures\n");
@@ -449,7 +478,52 @@ Test unit written to fuzz/artifacts/parse_digest_auth/crash-abc
         assert!(issue.contains("`minimized-from-abc`"));
         assert!(issue.contains("`crash-abc`"));
 
-        // Passing-only reports produce no issue body.
+        // Passing-only reports produce no issue body and no warnings for healthy metrics.
         assert!(render_issue_markdown(&reports[..1], None).is_none());
+        assert!(!render_summary_markdown(&reports[..1], "Healthy", None).contains("### Warnings"));
+
+        // Zero coverage or very low throughput on passing targets emits warnings.
+        let warn_reports = vec![
+            FuzzTargetReport {
+                target: "zero_cov".to_owned(),
+                passed: true,
+                duration_secs: 30,
+                stats: LibFuzzerStats {
+                    executed_units: Some(100),
+                    exec_per_sec: Some(50),
+                    cov: Some(0),
+                    ft: Some(0),
+                    peak_rss_mb: Some(64),
+                },
+                corpus_files: Some(1),
+                corpus_bytes: Some(16),
+                used_dictionary: true,
+                crash_artifacts: Vec::new(),
+                minimized_artifacts: Vec::new(),
+                error_excerpt: None,
+            },
+            FuzzTargetReport {
+                target: "slow_target".to_owned(),
+                passed: true,
+                duration_secs: 60,
+                stats: LibFuzzerStats {
+                    executed_units: Some(120),
+                    exec_per_sec: Some(2),
+                    cov: Some(500),
+                    ft: Some(1200),
+                    peak_rss_mb: Some(256),
+                },
+                corpus_files: Some(5),
+                corpus_bytes: Some(1024),
+                used_dictionary: true,
+                crash_artifacts: Vec::new(),
+                minimized_artifacts: Vec::new(),
+                error_excerpt: None,
+            },
+        ];
+        let warned = render_summary_markdown(&warn_reports, "Warned", None);
+        assert!(warned.contains("### Warnings"));
+        assert!(warned.contains("`zero_cov` reported `cov: 0`"));
+        assert!(warned.contains("`slow_target` ran at very low throughput (`exec/s: 2` over 60s)"));
     }
 }

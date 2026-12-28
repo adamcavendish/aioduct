@@ -181,6 +181,35 @@ export function overallDelta(runs, metricKey) {
     return latest.percent - previous.percent;
 }
 
+export const MS_PER_DAY = 24 * 60 * 60 * 1000;
+export const DEFAULT_TREND_DAYS = 14;
+export const MIN_TREND_DAYS = 1;
+export const MAX_TREND_DAYS = 60;
+
+export function clampTrendDays(value) {
+    if (value === null || value === undefined || value === "") {
+        return DEFAULT_TREND_DAYS;
+    }
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) {
+        return DEFAULT_TREND_DAYS;
+    }
+    return Math.min(MAX_TREND_DAYS, Math.max(MIN_TREND_DAYS, Math.round(numeric)));
+}
+
+export function filterRunsByDays(runs, days = DEFAULT_TREND_DAYS) {
+    if (!Array.isArray(runs) || runs.length === 0) {
+        return [];
+    }
+    const clampedDays = clampTrendDays(days);
+    const latestDate = runs.at(-1).date;
+    if (!Number.isFinite(latestDate) || latestDate <= 0) {
+        return [...runs];
+    }
+    const cutoff = latestDate - clampedDays * MS_PER_DAY;
+    return runs.filter((run) => run.date >= cutoff);
+}
+
 export function sortFileRows(rows, mode) {
     const copy = [...rows];
     switch (mode) {

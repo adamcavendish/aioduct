@@ -255,10 +255,111 @@ h2 {
     text-decoration: underline;
 }
 
+.trend-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: flex-end;
+    gap: 14px;
+}
+
+.range-control {
+    display: grid;
+    gap: 8px;
+}
+
+.control-caption {
+    color: var(--ink-subtle);
+    font-size: 12px;
+    font-weight: 650;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+}
+
+.range-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.range-presets {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--hairline-strong);
+    border-radius: 6px;
+    background: var(--surface-2);
+    overflow: hidden;
+}
+
+.range-btn {
+    min-height: 38px;
+    padding: 0 11px;
+    border: 0;
+    border-right: 1px solid var(--hairline);
+    background: transparent;
+    color: var(--ink-subtle);
+    font: inherit;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+
+.range-btn:last-child {
+    border-right: 0;
+}
+
+.range-btn:hover {
+    color: var(--ink);
+    background: var(--surface-3);
+}
+
+.range-btn.is-active,
+.range-btn[aria-pressed="true"] {
+    background: rgba(94, 106, 210, 0.24);
+    color: var(--primary-soft);
+}
+
+.range-input-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 40px;
+    padding: 0 10px 0 8px;
+    border: 1px solid var(--hairline-strong);
+    border-radius: 6px;
+    background: var(--surface-2);
+    color: var(--ink-subtle);
+    font-family: var(--font-mono);
+    font-size: 12px;
+}
+
+.range-input-wrap input {
+    width: 48px;
+    min-height: 36px;
+    padding: 0 2px;
+    border: 0;
+    background: transparent;
+    color: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 13px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.range-input-wrap input:focus {
+    outline: none;
+}
+
+.range-input-wrap:focus-within {
+    border-color: var(--primary-soft);
+}
+
 .select-label {
     display: grid;
     gap: 8px;
-    min-width: min(420px, 100%);
+    min-width: min(320px, 100%);
     color: var(--ink-subtle);
     font-size: 12px;
     font-weight: 650;
@@ -463,6 +564,15 @@ td:nth-child(5) {
 
     .panel-head {
         display: grid;
+    }
+
+    .trend-controls {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .range-row {
+        flex-wrap: wrap;
     }
 
     .controls-row {
