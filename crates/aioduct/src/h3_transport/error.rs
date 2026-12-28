@@ -331,6 +331,14 @@ pub(super) fn from_h3_connection_error(error: H3ConnectionError) -> HttpProtocol
                 error_code,
                 &h3::error::Code::from(error_code).to_string(),
             ),
+            ConnectionErrorIncoming::ConnectionClosed { error_code } => {
+                HttpProtocolError::QuicTransport {
+                    origin: PeerOrigin::Remote,
+                    error_code,
+                    frame_type: None,
+                    reason: String::new(),
+                }
+            }
             ConnectionErrorIncoming::Timeout => HttpProtocolError::Timeout {
                 version: Some(HttpProtocolVersion::Http3),
                 message: "HTTP/3 connection timed out".to_owned(),

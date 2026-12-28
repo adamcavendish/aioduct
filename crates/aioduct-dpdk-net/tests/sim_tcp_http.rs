@@ -352,14 +352,19 @@ fn tso_offloads() -> OffloadCaps {
 }
 
 fn make_self_signed_server_tls(alpn: Vec<Vec<u8>>) -> (tokio_rustls::TlsAcceptor, Certificate) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    #[allow(deprecated, reason = "simulated TLS test explicitly uses ring")]
+    let provider = rustls::crypto::ring::default_provider();
+    let _ = provider.clone().install_default();
+    let provider = Arc::new(provider);
     let cert =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "10.42.0.2".to_owned()])
             .unwrap();
     let cert_der = cert.cert.der().clone();
     let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
 
-    let mut server_cfg = rustls::ServerConfig::builder()
+    let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
         .with_no_client_auth()
         .with_single_cert(vec![cert_der.clone()], key_der)
         .unwrap();

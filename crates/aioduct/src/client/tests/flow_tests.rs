@@ -1568,10 +1568,7 @@ fn apply_default_headers_with_preserves_multi_value_headers_when_non_empty() {
 #[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
 #[tokio::test]
 async fn http3_convenience_constructors_configure_endpoint() {
-    #[cfg(feature = "rustls-ring")]
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    #[cfg(all(not(feature = "rustls-ring"), feature = "rustls-aws-lc-rs"))]
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    crate::tls::install_default_crypto_provider();
 
     let h3_client = crate::TokioClient::with_http3().unwrap();
     assert!(h3_client.core.prefer_h3);

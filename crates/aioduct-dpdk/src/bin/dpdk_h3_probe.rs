@@ -382,6 +382,10 @@ fn make_crypto_provider(cipher: &str) -> Arc<rustls::crypto::CryptoProvider> {
     #[cfg(feature = "rustls-aws-lc-rs")]
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
     #[cfg(all(feature = "rustls-ring", not(feature = "rustls-aws-lc-rs")))]
+    #[allow(
+        deprecated,
+        reason = "rustls-ring explicitly selects the ring provider"
+    )]
     let mut provider = rustls::crypto::ring::default_provider();
 
     // RFC 9001 requires TLS13_AES_128_GCM_SHA256 for Initial packet protection.
