@@ -37,8 +37,8 @@ pub(crate) use message::{
 pub(crate) use name::{Labels, MAX_COMPRESSION_HOPS, MAX_LABEL_LEN, MAX_NAME_WIRE_LEN, Name};
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use record::{
-    DnsClass, EdnsOption, MAX_TTL, OptRecord, Question, Rdata, Record, RecordType, SoaRecord,
-    WireMode, effective_ttl,
+    DnsClass, EdnsOption, MAX_TTL, NsecRecord, OptRecord, Question, Rdata, Record, RecordType,
+    SoaRecord, WireMode, effective_ttl,
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use svcb::{INVALID_SVC_PARAM_KEY, SvcParam, SvcParamKey, SvcbRecord};

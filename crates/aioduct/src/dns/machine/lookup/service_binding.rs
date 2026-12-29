@@ -10,13 +10,14 @@
 
 use std::collections::BTreeMap;
 use std::mem;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use super::family::{
-    StepContext, cache_positive_and_valid_until, cname_loop_error, conflicting_cname_error,
-    extract_cached_cname_target, inconsistent_response_error, is_dnssec_record_type,
-    lookup_fresh_or_stale, resolve_route, route_scope_for,
+    StepContext, cache_mdns_nsec_negative_and_valid_until, cache_positive_and_valid_until,
+    cname_loop_error, conflicting_cname_error, extract_cached_cname_target,
+    inconsistent_response_error, is_dnssec_record_type, lookup_fresh_or_stale, resolve_route,
+    route_scope_for,
 };
 use super::plan::{
     is_localhost, is_onion, lookup_hosts_raw_candidates, normalize_lookup_order,
@@ -34,6 +35,9 @@ use crate::dns::cache::{
 use crate::dns::config::{DnsConfig, LookupSource, NameServer, SystemConfigSnapshot};
 use crate::dns::machine::exchange::{
     DnsRng, ExchangeAction, ExchangeEvent, ExchangeMachine, ExchangeResponse, QueryTransport,
+};
+use crate::dns::mdns::{
+    is_ipv6_link_local, mdns_nsec_contradicts_answer, mdns_nsec_negative_proof_ttl,
 };
 use crate::dns::wire::{
     DnsClass, Name, Rcode, Rdata, Record, RecordType, SvcParam, SvcbRecord, negative_ttl,
@@ -389,7 +393,7 @@ impl ServiceBindingTask {
             }
 
             let (scope, servers, route_timeout) =
-                resolve_route(ctx.dns_config, &self.current_owner);
+                resolve_route(ctx.dns_config, ctx.machine_config, &self.current_owner);
 
             // 1. Check fresh Answer-rank cache for `(current_owner, qtype, scope)`.
             let target_key = CacheKey::new(self.current_owner.clone(), self.qtype, scope.clone());
@@ -601,9 +605,11 @@ impl ServiceBindingTask {
         let DnssecPolicy::Unchecked = ctx.machine_config.dnssec_policy;
 
         let meta = CacheEntryMeta {
-            responder: response.server.addr,
+            responder: response.responder_addr,
             trust_negative_responses: response.server.trust_negative_responses,
-            authenticated_data: ctx.dns_config.options.trust_ad && response.message.header.ad,
+            authenticated_data: response_scope != CacheScope::Mdns
+                && ctx.dns_config.options.trust_ad
+                && response.message.header.ad,
         };
         let rcode = response.message.rcode();
         let mut probe_owner = self.current_owner.clone();
@@ -626,6 +632,17 @@ impl ServiceBindingTask {
 
             match step {
                 SvcbOwnerStep::Cname { target, records } => {
+                    if response_scope == CacheScope::Mdns
+                        && mdns_nsec_contradicts_answer(
+                            &response.message,
+                            &probe_owner,
+                            RecordType::Cname,
+                        )
+                    {
+                        return SvcbStepOutcome::Settled(ServiceBindingSettlement::Failed(
+                            inconsistent_response_error(),
+                        ));
+                    }
                     match self.validate_staged_cname(&probe_owner, &staged_hops, &target) {
                         Ok(next_owner) => {
                             let owner = mem::replace(&mut probe_owner, next_owner.clone());
@@ -653,7 +670,14 @@ impl ServiceBindingTask {
                     }
                 }
                 SvcbOwnerStep::Svcb { records } => {
-                    if rcode != Rcode::NoError {
+                    if rcode != Rcode::NoError
+                        || (response_scope == CacheScope::Mdns
+                            && mdns_nsec_contradicts_answer(
+                                &response.message,
+                                &probe_owner,
+                                self.qtype,
+                            ))
+                    {
                         return SvcbStepOutcome::Settled(ServiceBindingSettlement::Failed(
                             inconsistent_response_error(),
                         ));
@@ -785,9 +809,18 @@ impl ServiceBindingTask {
             ));
         }
 
-        if advanced_in_packet && (soa.is_none() || !meta.trust_negative_responses) {
-            // Split CNAME reply without a trusted enclosing SOA for the
-            // terminal target: chase the target explicitly so normal
+        let mdns_nsec_ttl = if response_scope == CacheScope::Mdns {
+            mdns_nsec_negative_proof_ttl(&response.message, &self.current_owner, self.qtype)
+        } else {
+            None
+        };
+
+        if advanced_in_packet
+            && mdns_nsec_ttl.is_none()
+            && (soa.is_none() || !meta.trust_negative_responses)
+        {
+            // Split CNAME reply without a trusted enclosing SOA (or mDNS NSEC)
+            // for the terminal target: chase the target explicitly so normal
             // untrusted-negative failover runs on the target.
             return SvcbStepOutcome::Continue;
         }
@@ -795,16 +828,17 @@ impl ServiceBindingTask {
             // RFC 1034 §3.6.2: `current_owner` just returned NODATA,
             // proving it is not a CNAME — harvest direct A/AAAA glue
             // only (never follow a contradictory Additional CNAME at
-            // `current_owner`). When the responder is trusted, invalidate any
-            // prior/stale-grace CNAME at `current_owner` BEFORE harvesting so
-            // opportunistic caching of the direct glue is not blocked by a
-            // superseded CNAME slot. If an Answer-section CNAME bridged
-            // `last_alias_target` to `current_owner`, associate the direct
-            // glue with `last_alias_target` (and any intermediate Answer CNAME
-            // owners) directly without walking Additional records at
+            // `current_owner`). When the responder is trusted (or proved via
+            // RFC 6762 §6.1 synthesized NSEC), invalidate any prior/stale-grace
+            // CNAME at `current_owner` BEFORE harvesting so opportunistic
+            // caching of the direct glue is not blocked by a superseded CNAME
+            // slot. If an Answer-section CNAME bridged `last_alias_target` to
+            // `current_owner`, associate the direct glue with
+            // `last_alias_target` (and any intermediate Answer CNAME owners)
+            // directly without walking Additional records at
             // `last_alias_target` (RFC 9460 §10.4.4, RFC 1034 §3.6.2).
             let cur = self.current_owner.clone();
-            if meta.trust_negative_responses {
+            if meta.trust_negative_responses || mdns_nsec_ttl.is_some() {
                 additional_ctx.record_answer_non_cname_owner(cur.to_lowercase());
                 ctx.cache.invalidate(&CacheKey::new(
                     cur.clone(),
@@ -824,6 +858,14 @@ impl ServiceBindingTask {
                 ctx,
                 now,
             );
+        }
+        if let Some(nsec_ttl) = mdns_nsec_ttl {
+            return SvcbStepOutcome::Settled(self.finalize_mdns_nsec_nodata(
+                nsec_ttl,
+                meta.responder,
+                ctx,
+                now,
+            ));
         }
         SvcbStepOutcome::Settled(self.finalize_negative(
             NegativeKind::NoData,
@@ -1714,18 +1756,27 @@ impl ServiceBindingTask {
                 // 3. Cached same-origin Additional records.
                 if cached.v6_is_answer && !cached.v6.is_empty() {
                     for v6 in cached.v6 {
-                        push_unique_ip(&mut merged, IpAddr::V6(v6));
+                        // Bare `IpAddr::V6` carries no `scope_id`; omit link-local
+                        // `fe80::` so callers fall through to scoped AAAA resolution
+                        // instead of dialing an unconnectable scope-0 address.
+                        if !is_ipv6_link_local(v6) {
+                            push_unique_ip(&mut merged, IpAddr::V6(v6));
+                        }
                     }
                 } else if !cached.answer_neg_v6 {
                     if let Some(eph) = ephemeral
                         && !eph.v6.is_empty()
                     {
                         for &v6 in &eph.v6 {
-                            push_unique_ip(&mut merged, IpAddr::V6(v6));
+                            if !is_ipv6_link_local(v6) {
+                                push_unique_ip(&mut merged, IpAddr::V6(v6));
+                            }
                         }
                     } else {
                         for v6 in cached.v6 {
-                            push_unique_ip(&mut merged, IpAddr::V6(v6));
+                            if !is_ipv6_link_local(v6) {
+                                push_unique_ip(&mut merged, IpAddr::V6(v6));
+                            }
                         }
                     }
                 }
@@ -1844,6 +1895,27 @@ impl ServiceBindingTask {
         } else {
             ServiceBindingSettlement::Resolved(answer)
         }
+    }
+
+    fn finalize_mdns_nsec_nodata<R: DnsRng + ?Sized>(
+        &mut self,
+        nsec_ttl_secs: u32,
+        responder: SocketAddr,
+        ctx: &mut StepContext<'_, R>,
+        now: MonoTime,
+    ) -> ServiceBindingSettlement {
+        let neg_valid_until = cache_mdns_nsec_negative_and_valid_until(
+            ctx.cache,
+            &self.current_owner,
+            self.qtype,
+            nsec_ttl_secs,
+            responder,
+            now,
+        );
+        self.clamp_valid_until(neg_valid_until);
+        self.all_hops_authenticated = false;
+        let answer = self.build_terminal_answer(Vec::new(), &[], ctx.dns_config, ctx.cache, now);
+        ServiceBindingSettlement::Resolved(answer)
     }
 
     fn handle_exchange_error<R: DnsRng + ?Sized>(
@@ -2498,9 +2570,7 @@ fn is_additional_rrset_cacheable(
         return false;
     }
     let min_ttl_secs = records.iter().map(Record::ttl).min().unwrap_or(0);
-    let effective = Duration::from_secs(u64::from(min_ttl_secs))
-        .max(cfg.min_positive_ttl)
-        .min(cfg.max_positive_ttl);
+    let effective = cfg.effective_positive_ttl(key.scope(), min_ttl_secs);
     if effective.is_zero() || now.checked_add(effective).is_none() {
         return false;
     }
@@ -2547,10 +2617,9 @@ fn cache_additional_and_valid_until(
         | CacheInsertOutcome::RejectedLowerRank
         | CacheInsertOutcome::NotCachedCapacityFull
         | CacheInsertOutcome::NotCachedInvalidSoa => {
-            let cfg = cache.config();
-            let effective = Duration::from_secs(u64::from(min_ttl_secs))
-                .max(cfg.min_positive_ttl)
-                .min(cfg.max_positive_ttl);
+            let effective = cache
+                .config()
+                .effective_positive_ttl(add_ctx.scope, min_ttl_secs);
             now.saturating_add(effective)
         }
     }

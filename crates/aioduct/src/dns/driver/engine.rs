@@ -15,13 +15,17 @@
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::io;
+use std::mem;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use event_listener::{Event, EventListener};
+#[cfg(not(any(feature = "tokio", feature = "smol", feature = "compio")))]
+use futures_channel::oneshot;
 use futures_core::Stream;
 use parking_lot::Mutex;
 use pin_project_lite::pin_project;
@@ -30,7 +34,7 @@ use super::GetrandomDnsRng;
 use super::pool::DnsConnPool;
 #[cfg(any(feature = "dot", feature = "doh"))]
 use super::tls::DnsTlsConfig;
-use super::transport::{DnsTransport, FramedDnsQuery, UDP_RECV_BUF_LEN};
+use super::transport::{DnsTransport, FramedDnsQuery, IpFamily, UDP_RECV_BUF_LEN};
 use crate::AioductError;
 use crate::core::time::{MonoTime, Timeline};
 use crate::dns::DnsError;
@@ -45,7 +49,11 @@ use crate::dns::machine::lookup::{
     ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupMode, LookupResult, RouteProbeId,
     is_resolve_pre_query_protected, is_service_binding_pre_query_protected,
 };
+use crate::dns::mdns::{
+    MDNS_IPV4_ADDR, MDNS_IPV6_ADDR, MDNS_MAX_RECV_BUF_LEN, MdnsInterfaceSnapshot, MdnsSourceScope,
+};
 use crate::dns::resolver::DnsResolverState;
+use crate::dns::system_conf::mdns_if::enumerate_mdns_interfaces;
 use crate::endpoint_discovery::service_binding::{ServiceBindingAnswer, ServiceBindingQuery};
 use crate::endpoint_discovery::types::{EndpointAnswer, EndpointQuery, ResolveRequest};
 #[cfg(any(
@@ -69,6 +77,203 @@ const MAX_CONSECUTIVE_UDP_CYCLES: u8 = 16;
 /// before cooperatively yielding back to the executor so very large multi-IP
 /// answers cannot starve sibling tasks on single-threaded executors.
 const MAX_CONSECUTIVE_ROUTE_PROBES: usize = 16;
+
+/// Lifetime of a cached host multicast-interface snapshot before triggering a
+/// fresh off-executor OS enumeration (`getifaddrs` / `GetAdaptersAddresses`).
+const MDNS_INTERFACE_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Maximum follower retries inside [`MdnsInterfaceCache::get_or_refresh_with`]
+/// if an earlier leader is cancelled before its off-executor work begins.
+const MAX_MDNS_INTERFACE_REFRESH_ATTEMPTS: usize = 3;
+
+#[derive(Default)]
+struct MdnsInterfaceCacheState {
+    snapshot: Option<Arc<MdnsInterfaceSnapshot>>,
+    last_refreshed: Option<MonoTime>,
+    in_flight: bool,
+}
+
+/// Short-TTL, single-flight, off-executor cache for host multicast interfaces
+/// (`getifaddrs` / `GetAdaptersAddresses`).
+///
+/// Ensures mDNS interface discovery never blocks an async executor thread,
+/// coalesces concurrent dual-stack (`A` + `AAAA`) cold refreshes into one OS
+/// call using O(1) `event_listener::Event` notifications, and stays
+/// cancellation-safe when an awaiting leader times out before or mid-call.
+pub(crate) struct MdnsInterfaceCache {
+    inner: Mutex<MdnsInterfaceCacheState>,
+    notify: Event,
+}
+
+struct MdnsRefreshGuard {
+    cache: Arc<MdnsInterfaceCache>,
+    started_at: MonoTime,
+    completed: bool,
+}
+
+impl Drop for MdnsRefreshGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut state = self.cache.inner.lock();
+                state.in_flight = false;
+            }
+            self.cache.notify.notify(usize::MAX);
+        }
+    }
+}
+
+struct PendingMdnsRefresh {
+    inner: Option<(MdnsRefreshGuard, Arc<MdnsInterfaceSnapshot>)>,
+}
+
+impl PendingMdnsRefresh {
+    fn new(guard: MdnsRefreshGuard, snapshot: Arc<MdnsInterfaceSnapshot>) -> Self {
+        Self {
+            inner: Some((guard, snapshot)),
+        }
+    }
+
+    fn finish(mut self, completed_at: MonoTime) -> Arc<MdnsInterfaceSnapshot> {
+        let Some((mut guard, snapshot)) = self.inner.take() else {
+            return Arc::new(MdnsInterfaceSnapshot::default());
+        };
+        guard.completed = true;
+        guard
+            .cache
+            .finish_refresh(completed_at, Arc::clone(&snapshot));
+        snapshot
+    }
+}
+
+impl Drop for PendingMdnsRefresh {
+    fn drop(&mut self) {
+        if let Some((mut guard, snapshot)) = self.inner.take() {
+            guard.completed = true;
+            guard.cache.finish_refresh(guard.started_at, snapshot);
+        }
+    }
+}
+
+impl MdnsInterfaceCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(MdnsInterfaceCacheState::default()),
+            notify: Event::new(),
+        }
+    }
+
+    fn finish_refresh(&self, at: MonoTime, snapshot: Arc<MdnsInterfaceSnapshot>) {
+        {
+            let mut state = self.inner.lock();
+            state.snapshot = Some(snapshot);
+            state.last_refreshed = Some(at);
+            state.in_flight = false;
+        }
+        self.notify.notify(usize::MAX);
+    }
+
+    fn fallback_snapshot(&self) -> Arc<MdnsInterfaceSnapshot> {
+        self.inner
+            .lock()
+            .snapshot
+            .clone()
+            .unwrap_or_else(|| Arc::new(MdnsInterfaceSnapshot::default()))
+    }
+
+    async fn get_or_refresh<T: DnsTransport>(
+        self: &Arc<Self>,
+        deadline: MonoDeadline,
+    ) -> Option<Arc<MdnsInterfaceSnapshot>> {
+        self.get_or_refresh_with::<T>(deadline, enumerate_mdns_interfaces)
+            .await
+    }
+
+    async fn get_or_refresh_with<T: DnsTransport>(
+        self: &Arc<Self>,
+        deadline: MonoDeadline,
+        loader: impl Fn() -> MdnsInterfaceSnapshot + Send + Sync + Clone + 'static,
+    ) -> Option<Arc<MdnsInterfaceSnapshot>> {
+        enum CacheAction {
+            Ready(Arc<MdnsInterfaceSnapshot>),
+            Wait(EventListener),
+            Refresh(MdnsRefreshGuard),
+        }
+
+        for _ in 0..MAX_MDNS_INTERFACE_REFRESH_ATTEMPTS {
+            let started_at = deadline.timeline.at(T::now());
+            let action = {
+                let mut state = self.inner.lock();
+                if let (Some(snap), Some(refreshed)) = (&state.snapshot, state.last_refreshed)
+                    && started_at
+                        .checked_duration_since(refreshed)
+                        .is_some_and(|age| age < MDNS_INTERFACE_CACHE_TTL)
+                {
+                    CacheAction::Ready(Arc::clone(snap))
+                } else if state.in_flight {
+                    if let Some(snap) = &state.snapshot {
+                        CacheAction::Ready(Arc::clone(snap))
+                    } else {
+                        // Register the listener while holding `self.inner` so a
+                        // concurrent `finish_refresh` or `MdnsRefreshGuard::drop`
+                        // notification can never be missed.
+                        CacheAction::Wait(self.notify.listen())
+                    }
+                } else {
+                    state.in_flight = true;
+                    CacheAction::Refresh(MdnsRefreshGuard {
+                        cache: Arc::clone(self),
+                        started_at,
+                        completed: false,
+                    })
+                }
+            };
+
+            match action {
+                CacheAction::Ready(snap) => return Some(snap),
+                CacheAction::Wait(listener) => {
+                    deadline.race::<T, _>(listener).await?;
+                    // Loop back to read the committed snapshot or promote a
+                    // follower to leader if the earlier leader was cancelled
+                    // before its off-executor closure started.
+                }
+                CacheAction::Refresh(guard) => {
+                    let load = loader.clone();
+                    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+                    let pending = deadline
+                        .race::<T, _>(blocking::unblock(move || {
+                            let snap = Arc::new(load());
+                            PendingMdnsRefresh::new(guard, snap)
+                        }))
+                        .await?;
+
+                    #[cfg(not(any(feature = "tokio", feature = "smol", feature = "compio")))]
+                    let pending = {
+                        let (tx, rx) = oneshot::channel();
+                        let spawn = std::thread::Builder::new()
+                            .name("aioduct-mdns-if".to_owned())
+                            .spawn(move || {
+                                let snap = Arc::new(load());
+                                let _ = tx.send(PendingMdnsRefresh::new(guard, snap));
+                            });
+                        if spawn.is_err() {
+                            return Some(self.fallback_snapshot());
+                        }
+                        match deadline.race::<T, _>(rx).await? {
+                            Ok(pending) => pending,
+                            Err(_) => return Some(self.fallback_snapshot()),
+                        }
+                    };
+
+                    let completed_at = deadline.timeline.at(T::now());
+                    return Some(pending.finish(completed_at));
+                }
+            }
+        }
+
+        Some(self.fallback_snapshot())
+    }
+}
 
 /// Drive one ordinary hostname resolution lookup to completion on transport `T`.
 pub(super) async fn run_resolve<T: DnsTransport>(
@@ -466,6 +671,20 @@ fn is_udp_msgsize_error(err: &io::Error) -> bool {
     }
 }
 
+struct MdnsSocketSlot<T: DnsTransport> {
+    sock: T::UdpSocket,
+    buf: Vec<u8>,
+}
+
+#[derive(Clone)]
+struct MdnsListenContext {
+    server_addr: SocketAddr,
+    interfaces: Arc<MdnsInterfaceSnapshot>,
+    source_scope: MdnsSourceScope,
+    expected_port: u16,
+    deadline: MonoDeadline,
+}
+
 enum ExchangeStep<T: DnsTransport> {
     /// Initial execution for a [`LookupAction::SendQuery`].
     Start {
@@ -475,6 +694,7 @@ enum ExchangeStep<T: DnsTransport> {
         packet: Vec<u8>,
         deadline: MonoDeadline,
         pool: Arc<DnsConnPool>,
+        mdns_interfaces: Arc<MdnsInterfaceCache>,
         #[cfg(any(feature = "dot", feature = "doh"))]
         tls: Arc<DnsTlsConfig>,
     },
@@ -488,6 +708,15 @@ enum ExchangeStep<T: DnsTransport> {
         buf: Vec<u8>,
         deadline: MonoDeadline,
     },
+    /// Continue receiving on a single ephemeral mDNS socket and owned 9000-byte
+    /// buffer without disturbing or cancelling the sibling IP family's pending
+    /// `recv_from` operation (essential for completion-based `io_uring`/IOCP
+    /// transports).
+    ContinueMdns {
+        id: ExchangeId,
+        slot: MdnsSocketSlot<T>,
+        ctx: MdnsListenContext,
+    },
 }
 
 enum ExchangeStepOutcome<T: DnsTransport> {
@@ -498,6 +727,23 @@ enum ExchangeStepOutcome<T: DnsTransport> {
         buf: Vec<u8>,
         len: usize,
         deadline: MonoDeadline,
+    },
+    /// Dual-stack mDNS transmission succeeded on both IPv4 and IPv6; install
+    /// independent sibling receive steps sharing `id` so neither socket's
+    /// in-flight `recv_from` is cancelled when the other receives packets.
+    MdnsStarted {
+        id: ExchangeId,
+        v4: MdnsSocketSlot<T>,
+        v6: MdnsSocketSlot<T>,
+        ctx: MdnsListenContext,
+    },
+    MdnsPacket {
+        id: ExchangeId,
+        from: SocketAddr,
+        scope_id: u32,
+        slot: MdnsSocketSlot<T>,
+        len: usize,
+        ctx: MdnsListenContext,
     },
     StreamPacket {
         id: ExchangeId,
@@ -589,6 +835,7 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
             packet,
             deadline,
             pool,
+            mdns_interfaces,
             #[cfg(any(feature = "dot", feature = "doh"))]
             tls,
         } => match transport {
@@ -627,14 +874,15 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
                 transport: QueryTransportKind::DoH,
                 error: DnsError::UnsupportedTransport,
             },
-            QueryTransport::DoQ { .. } | QueryTransport::Mdns => {
-                ExchangeStepOutcome::TransportError {
-                    id,
-                    server: server.addr,
-                    transport: transport.kind(),
-                    error: DnsError::UnsupportedTransport,
-                }
+            QueryTransport::Mdns => {
+                run_mdns_start::<T>(id, server.addr, packet, deadline, mdns_interfaces).await
             }
+            QueryTransport::DoQ { .. } => ExchangeStepOutcome::TransportError {
+                id,
+                server: server.addr,
+                transport: transport.kind(),
+                error: DnsError::UnsupportedTransport,
+            },
         },
         ExchangeStep::ContinueUdp {
             id,
@@ -643,6 +891,7 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
             buf,
             deadline,
         } => recv_udp_once::<T>(id, server_addr, sock, buf, deadline).await,
+        ExchangeStep::ContinueMdns { id, slot, ctx } => recv_mdns_socket::<T>(id, slot, ctx).await,
     }
 }
 
@@ -795,6 +1044,436 @@ async fn recv_udp_once<T: DnsTransport>(
             error: DnsError::from_io(&err),
         },
         None => ExchangeStepOutcome::Timeout { id },
+    }
+}
+
+async fn send_mdns_to_retrying_eintr<T: DnsTransport>(
+    sock: &T::UdpSocket,
+    mut packet: Vec<u8>,
+    target: SocketAddr,
+) -> (io::Result<usize>, Vec<u8>) {
+    let mut retries: u8 = 0;
+    loop {
+        let (res, returned) = T::mdns_send_to(sock, packet, target).await;
+        packet = returned;
+        match res {
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                retries = retries.saturating_add(1);
+                if retries >= MAX_CONSECUTIVE_UDP_CYCLES {
+                    retries = 0;
+                    YieldToExecutor::new().await;
+                }
+            }
+            other => return (other, packet),
+        }
+    }
+}
+
+/// Transmit one RFC 6762 §5.1 one-shot mDNS query packet and begin receiving
+/// unicast responses on the freshly bound ephemeral non-5353 UDP socket(s).
+///
+/// For standard link-local multicast targets (`224.0.0.251:5353` /
+/// `[ff02::fb]:5353`), queries are transmitted concurrently on both IPv4 and
+/// IPv6 across active multicast-capable local interfaces (RFC 6762 §§14, 20);
+/// single-stack unavailability on one family never aborts the other.
+async fn resolve_mdns_interfaces<T: DnsTransport>(
+    cache: &Arc<MdnsInterfaceCache>,
+    deadline: MonoDeadline,
+) -> Option<Arc<MdnsInterfaceSnapshot>> {
+    if let Some(override_snap) = T::mdns_interfaces_override() {
+        return Some(Arc::new(override_snap));
+    }
+    cache.get_or_refresh::<T>(deadline).await
+}
+
+async fn run_mdns_start<T: DnsTransport>(
+    id: ExchangeId,
+    server_addr: SocketAddr,
+    mut packet: Vec<u8>,
+    deadline: MonoDeadline,
+    mdns_interfaces: Arc<MdnsInterfaceCache>,
+) -> ExchangeStepOutcome<T> {
+    if deadline.is_expired::<T>() {
+        return ExchangeStepOutcome::Timeout { id };
+    }
+    if let Err(error) = validate_server_target(server_addr) {
+        return ExchangeStepOutcome::TransportError {
+            id,
+            server: server_addr,
+            transport: QueryTransportKind::Mdns,
+            error,
+        };
+    }
+
+    let expected_port = server_addr.port();
+
+    if !server_addr.ip().is_multicast() {
+        let family = IpFamily::from_addr(server_addr);
+        let sock = match deadline.race::<T, _>(T::mdns_bind(family)).await {
+            Some(Ok(sock)) => sock,
+            Some(Err(err)) => {
+                return ExchangeStepOutcome::TransportError {
+                    id,
+                    server: server_addr,
+                    transport: QueryTransportKind::Mdns,
+                    error: DnsError::from_io(&err),
+                };
+            }
+            None => return ExchangeStepOutcome::Timeout { id },
+        };
+        let mut sent_any = false;
+        let mut first_err: Option<io::Error> = None;
+        if send_mdns_datagram::<T>(
+            &sock,
+            server_addr,
+            &mut packet,
+            deadline,
+            &mut sent_any,
+            &mut first_err,
+        )
+        .await
+            == MdnsSendStep::TimedOut
+        {
+            return ExchangeStepOutcome::Timeout { id };
+        }
+        if !sent_any {
+            let error = first_err.map_or_else(
+                || DnsError::Io {
+                    kind: io::ErrorKind::WriteZero,
+                    os_code: None,
+                    message: "short mDNS datagram send".to_owned(),
+                },
+                |err| DnsError::from_io(&err),
+            );
+            return ExchangeStepOutcome::TransportError {
+                id,
+                server: server_addr,
+                transport: QueryTransportKind::Mdns,
+                error,
+            };
+        }
+
+        // Loopback test targets do not need host interface enumeration.
+        let source_scope = if server_addr.ip().is_loopback() {
+            MdnsSourceScope::Loopback
+        } else {
+            MdnsSourceScope::LocalLink
+        };
+        let interfaces = if source_scope == MdnsSourceScope::Loopback {
+            Arc::new(MdnsInterfaceSnapshot::default())
+        } else {
+            let Some(snap) = resolve_mdns_interfaces::<T>(&mdns_interfaces, deadline).await else {
+                return ExchangeStepOutcome::Timeout { id };
+            };
+            snap
+        };
+        let slot = MdnsSocketSlot {
+            sock,
+            buf: Vec::with_capacity(MDNS_MAX_RECV_BUF_LEN),
+        };
+        let ctx = MdnsListenContext {
+            server_addr,
+            interfaces,
+            source_scope,
+            expected_port,
+            deadline,
+        };
+        return recv_mdns_socket::<T>(id, slot, ctx).await;
+    }
+
+    //= references/rfc/rfc6762.txt#section-20
+    //# A dual-stack (v4/v6) host can participate in both ".local." zones,
+    //# and should register its name(s) and perform its lookups both using
+    //# IPv4 and IPv6.  This enables it to reach, and be reached by, both
+    //# IPv4-only and IPv6-only hosts.
+    let Some(interfaces) = resolve_mdns_interfaces::<T>(&mdns_interfaces, deadline).await else {
+        return ExchangeStepOutcome::Timeout { id };
+    };
+    let mut first_err: Option<io::Error> = None;
+
+    let v4_slot = match send_mdns_family::<T>(
+        IpFamily::V4,
+        &interfaces,
+        expected_port,
+        &mut packet,
+        deadline,
+        &mut first_err,
+    )
+    .await
+    {
+        MdnsFamilyStartOutcome::Ready(slot) => Some(slot),
+        MdnsFamilyStartOutcome::Unavailable => None,
+        MdnsFamilyStartOutcome::TimedOut => return ExchangeStepOutcome::Timeout { id },
+    };
+
+    let v6_slot = match send_mdns_family::<T>(
+        IpFamily::V6,
+        &interfaces,
+        expected_port,
+        &mut packet,
+        deadline,
+        &mut first_err,
+    )
+    .await
+    {
+        MdnsFamilyStartOutcome::Ready(slot) => Some(slot),
+        MdnsFamilyStartOutcome::Unavailable => None,
+        MdnsFamilyStartOutcome::TimedOut => return ExchangeStepOutcome::Timeout { id },
+    };
+
+    let _ = packet;
+    let ctx = MdnsListenContext {
+        server_addr,
+        interfaces,
+        source_scope: MdnsSourceScope::LocalLink,
+        expected_port,
+        deadline,
+    };
+
+    match (v4_slot, v6_slot) {
+        (Some(v4), Some(v6)) => ExchangeStepOutcome::MdnsStarted { id, v4, v6, ctx },
+        (Some(slot), None) | (None, Some(slot)) => recv_mdns_socket::<T>(id, slot, ctx).await,
+        (None, None) => {
+            let error = first_err.map_or_else(
+                || DnsError::Io {
+                    kind: io::ErrorKind::NetworkUnreachable,
+                    os_code: None,
+                    message: "no reachable IPv4 or IPv6 multicast interface for mDNS".to_owned(),
+                },
+                |err| DnsError::from_io(&err),
+            );
+            ExchangeStepOutcome::TransportError {
+                id,
+                server: server_addr,
+                transport: QueryTransportKind::Mdns,
+                error,
+            }
+        }
+    }
+}
+
+enum MdnsFamilyStartOutcome<T: DnsTransport> {
+    Ready(MdnsSocketSlot<T>),
+    Unavailable,
+    TimedOut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MdnsSendStep {
+    Continue,
+    TimedOut,
+}
+
+async fn send_mdns_datagram<T: DnsTransport>(
+    sock: &T::UdpSocket,
+    target: SocketAddr,
+    packet: &mut Vec<u8>,
+    deadline: MonoDeadline,
+    sent_any: &mut bool,
+    first_err: &mut Option<io::Error>,
+) -> MdnsSendStep {
+    let expected_len = packet.len();
+    let buf = mem::take(packet);
+    match deadline
+        .race::<T, _>(send_mdns_to_retrying_eintr::<T>(sock, buf, target))
+        .await
+    {
+        None => MdnsSendStep::TimedOut,
+        Some((Ok(sent), returned)) => {
+            *packet = returned;
+            if sent == expected_len {
+                *sent_any = true;
+            } else if first_err.is_none() {
+                *first_err = Some(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short mDNS datagram send",
+                ));
+            }
+            MdnsSendStep::Continue
+        }
+        Some((Err(err), returned)) => {
+            *packet = returned;
+            if first_err.is_none() {
+                *first_err = Some(err);
+            }
+            MdnsSendStep::Continue
+        }
+    }
+}
+
+/// Bind one mDNS UDP socket for `family` and fan out `packet` across every
+/// active multicast-capable local interface in that family.
+async fn send_mdns_family<T: DnsTransport>(
+    family: IpFamily,
+    interfaces: &MdnsInterfaceSnapshot,
+    expected_port: u16,
+    packet: &mut Vec<u8>,
+    deadline: MonoDeadline,
+    first_err: &mut Option<io::Error>,
+) -> MdnsFamilyStartOutcome<T> {
+    let v4_egress = if family == IpFamily::V4 {
+        let egress = interfaces.ipv4_egress_addrs();
+        if egress.is_empty() {
+            return MdnsFamilyStartOutcome::Unavailable;
+        }
+        Some(egress)
+    } else {
+        if interfaces.ipv6.is_empty() {
+            return MdnsFamilyStartOutcome::Unavailable;
+        }
+        None
+    };
+
+    let sock = match deadline.race::<T, _>(T::mdns_bind(family)).await {
+        None => return MdnsFamilyStartOutcome::TimedOut,
+        Some(Err(err)) => {
+            if first_err.is_none() {
+                *first_err = Some(err);
+            }
+            return MdnsFamilyStartOutcome::Unavailable;
+        }
+        Some(Ok(sock)) => sock,
+    };
+
+    let target = match family {
+        IpFamily::V4 => SocketAddr::new(MDNS_IPV4_ADDR.ip(), expected_port),
+        IpFamily::V6 => SocketAddr::new(MDNS_IPV6_ADDR.ip(), expected_port),
+    };
+    let mut sent_any = false;
+
+    if let Some(egress) = v4_egress {
+        for iface_ip in egress {
+            if let Err(err) = T::mdns_set_multicast_if_v4(&sock, iface_ip) {
+                if first_err.is_none() {
+                    *first_err = Some(err);
+                }
+                continue;
+            }
+            if send_mdns_datagram::<T>(&sock, target, packet, deadline, &mut sent_any, first_err)
+                .await
+                == MdnsSendStep::TimedOut
+            {
+                return MdnsFamilyStartOutcome::TimedOut;
+            }
+        }
+    } else {
+        let egress = interfaces.ipv6_egress_if_indices();
+        if egress.is_empty() {
+            // Non-empty `interfaces.ipv6` with no resolved non-zero `if_index`:
+            // fall back to default-interface IPv6 multicast send.
+            if send_mdns_datagram::<T>(&sock, target, packet, deadline, &mut sent_any, first_err)
+                .await
+                == MdnsSendStep::TimedOut
+            {
+                return MdnsFamilyStartOutcome::TimedOut;
+            }
+        } else {
+            for if_index in egress {
+                if let Err(err) = T::mdns_set_multicast_if_v6(&sock, if_index) {
+                    if first_err.is_none() {
+                        *first_err = Some(err);
+                    }
+                    continue;
+                }
+                if send_mdns_datagram::<T>(
+                    &sock,
+                    target,
+                    packet,
+                    deadline,
+                    &mut sent_any,
+                    first_err,
+                )
+                .await
+                    == MdnsSendStep::TimedOut
+                {
+                    return MdnsFamilyStartOutcome::TimedOut;
+                }
+            }
+        }
+    }
+
+    if sent_any {
+        MdnsFamilyStartOutcome::Ready(MdnsSocketSlot {
+            sock,
+            buf: Vec::with_capacity(MDNS_MAX_RECV_BUF_LEN),
+        })
+    } else {
+        MdnsFamilyStartOutcome::Unavailable
+    }
+}
+
+fn is_transient_mdns_recv_error(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionRefused
+    ) || is_udp_msgsize_error(err)
+}
+
+async fn recv_mdns_socket<T: DnsTransport>(
+    id: ExchangeId,
+    mut slot: MdnsSocketSlot<T>,
+    ctx: MdnsListenContext,
+) -> ExchangeStepOutcome<T> {
+    let mut ignored_cycles: u8 = 0;
+
+    loop {
+        if ctx.deadline.is_expired::<T>() {
+            return ExchangeStepOutcome::Timeout { id };
+        }
+
+        let buf = mem::take(&mut slot.buf);
+        let Some((res, returned_buf)) = ctx
+            .deadline
+            .race::<T, _>(T::mdns_recv_from(&slot.sock, buf))
+            .await
+        else {
+            return ExchangeStepOutcome::Timeout { id };
+        };
+        slot.buf = returned_buf;
+
+        match res {
+            Ok((len, from)) => {
+                let port_ok = from.port() == ctx.expected_port;
+                let source_ok = ctx
+                    .interfaces
+                    .is_source_on_local_link(from, ctx.source_scope);
+                if port_ok && source_ok {
+                    let scope_id = ctx.interfaces.infer_scope_id(from);
+                    return ExchangeStepOutcome::MdnsPacket {
+                        id,
+                        from,
+                        scope_id,
+                        slot,
+                        len,
+                        ctx,
+                    };
+                }
+                // Silently discard off-link or non-5353 packets per RFC 6762
+                // §§6, 11 while reusing the same socket and buffer.
+                ignored_cycles = ignored_cycles.saturating_add(1);
+                if ignored_cycles >= MAX_CONSECUTIVE_UDP_CYCLES {
+                    ignored_cycles = 0;
+                    YieldToExecutor::new().await;
+                }
+            }
+            Err(err) if is_transient_mdns_recv_error(&err) => {
+                ignored_cycles = ignored_cycles.saturating_add(1);
+                if ignored_cycles >= MAX_CONSECUTIVE_UDP_CYCLES {
+                    ignored_cycles = 0;
+                    YieldToExecutor::new().await;
+                }
+            }
+            Err(err) => {
+                return ExchangeStepOutcome::TransportError {
+                    id,
+                    server: ctx.server_addr,
+                    transport: QueryTransportKind::Mdns,
+                    error: DnsError::from_io(&err),
+                };
+            }
+        }
     }
 }
 
@@ -1080,8 +1759,17 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
     let mut overall_timer = overall_mono_deadline.map(|dl| Box::pin(dl.sleep::<T>()));
     let mut poll_cursor: usize = 0;
     let mut consecutive_udp_continues: u8 = 0;
+    let mut last_candidate_epoch: u64 = 0;
 
     loop {
+        if let Some(flag) = &protected_dns {
+            let epoch = machine.candidate_epoch();
+            if epoch != last_candidate_epoch {
+                last_candidate_epoch = epoch;
+                flag.store(machine.current_candidate_is_protected(), Ordering::Release);
+            }
+        }
+
         while let Some(action) = machine.poll_action() {
             match action {
                 LookupAction::SendQuery {
@@ -1092,13 +1780,15 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                     deadline,
                 } => {
                     if let Some(flag) = &protected_dns {
+                        let is_mdns = matches!(transport, QueryTransport::Mdns);
                         let encrypted = matches!(
                             transport,
                             QueryTransport::DoT { .. }
                                 | QueryTransport::DoH { .. }
                                 | QueryTransport::DoQ { .. }
                         );
-                        let route_protected = !trust_ad
+                        let route_protected = !is_mdns
+                            && !trust_ad
                             && !encrypted
                             && crate::dns::wire::Name::decode_wire_uncompressed(
                                 &packet,
@@ -1108,7 +1798,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                             .is_ok_and(|(qname, _)| {
                                 route_snapshot.config.is_qname_route_protected(&qname)
                             });
-                        if trust_ad || encrypted || route_protected {
+                        if !is_mdns && (trust_ad || encrypted || route_protected) {
                             flag.store(true, Ordering::Release);
                         }
                     }
@@ -1121,6 +1811,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                             packet,
                             deadline: MonoDeadline::new(timeline, deadline),
                             pool: Arc::clone(&state.pool),
+                            mdns_interfaces: Arc::clone(&state.mdns_interfaces),
                             #[cfg(any(feature = "dot", feature = "doh"))]
                             tls: Arc::clone(&state.tls),
                         })),
@@ -1314,6 +2005,73 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                 }
                 continue;
             }
+            DriverWake::Exchange(ExchangeStepOutcome::MdnsStarted { id, v4, v6, ctx }) => {
+                if machine.is_exchange_active(id) {
+                    in_flight.push(InFlightExchange {
+                        id,
+                        fut: Box::pin(run_exchange_step::<T>(ExchangeStep::ContinueMdns {
+                            id,
+                            slot: v4,
+                            ctx: ctx.clone(),
+                        })),
+                    });
+                    in_flight.push(InFlightExchange {
+                        id,
+                        fut: Box::pin(run_exchange_step::<T>(ExchangeStep::ContinueMdns {
+                            id,
+                            slot: v6,
+                            ctx,
+                        })),
+                    });
+                }
+                continue;
+            }
+            DriverWake::Exchange(ExchangeStepOutcome::MdnsPacket {
+                id,
+                from,
+                scope_id,
+                slot,
+                len,
+                ctx,
+            }) => {
+                let packet_slice = slot.buf.get(..len).unwrap_or(&slot.buf);
+                state.with_shared_state(|cache, tracker| {
+                    machine.handle_event(
+                        LookupEvent::ExchangeMdnsResponse {
+                            id,
+                            from,
+                            scope_id,
+                            packet: packet_slice,
+                            now: event_now,
+                        },
+                        cache,
+                        tracker,
+                        &mut rng,
+                    );
+                });
+
+                if machine.is_exchange_active(id) {
+                    in_flight.push(InFlightExchange {
+                        id,
+                        fut: Box::pin(run_exchange_step::<T>(ExchangeStep::ContinueMdns {
+                            id,
+                            slot,
+                            ctx,
+                        })),
+                    });
+                    consecutive_udp_continues = consecutive_udp_continues.saturating_add(1);
+                    if consecutive_udp_continues >= MAX_CONSECUTIVE_UDP_CYCLES {
+                        consecutive_udp_continues = 0;
+                        YieldToExecutor::new().await;
+                    }
+                } else {
+                    // Drop any sibling dual-stack mDNS socket for the completed
+                    // or advanced exchange immediately.
+                    in_flight.retain(|entry| entry.id != id);
+                    consecutive_udp_continues = 0;
+                }
+                continue;
+            }
             DriverWake::Exchange(ExchangeStepOutcome::StreamPacket {
                 id,
                 from,
@@ -1360,6 +2118,9 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                 });
             }
             DriverWake::Exchange(ExchangeStepOutcome::Timeout { id }) => {
+                // Drop any sibling dual-stack mDNS socket sharing `id` so only
+                // one timeout is delivered for this exchange attempt.
+                in_flight.retain(|entry| entry.id != id);
                 consecutive_udp_continues = 0;
                 state.with_shared_state(|cache, tracker| {
                     machine.handle_event(
@@ -1376,6 +2137,14 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                 transport,
                 error,
             }) => {
+                // If a sibling dual-stack mDNS socket is still actively
+                // listening for `id`, drop only the failed socket and let the
+                // healthy IP family continue.
+                if transport == QueryTransportKind::Mdns
+                    && in_flight.iter().any(|entry| entry.id == id)
+                {
+                    continue;
+                }
                 consecutive_udp_continues = 0;
                 state.with_shared_state(|cache, tracker| {
                     machine.handle_event(
@@ -1398,8 +2167,9 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::future::pending;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV6, UdpSocket};
     use std::pin::pin;
     use std::sync::atomic::AtomicUsize;
     use std::task::{Wake, Waker};
@@ -1409,12 +2179,15 @@ mod tests {
 
     use super::*;
     use crate::dns::cache::{CacheEntryMeta, CacheKey, CacheScope, PositiveEntryInput};
-    use crate::dns::config::{DnsConfig, LookupSource, NameServerProtocol, SystemConfigSnapshot};
-    use crate::dns::driver::transport::{AsyncIoTcpStream, TestAsyncIoTransport};
+    use crate::dns::config::{
+        DnsConfig, LookupSource, MdnsPolicy, NameServerProtocol, SystemConfigSnapshot,
+    };
+    use crate::dns::driver::transport::{AsyncIoTcpStream, AsyncIoTransport, TestAsyncIoTransport};
     use crate::dns::hosts::HostsTable;
+    use crate::dns::mdns::{Ipv4Subnet, Ipv6Prefix};
     use crate::dns::wire::{
-        DnsClass, Header, Message, Name, Opcode, Rcode, Rdata, Record, RecordType, SvcParam,
-        SvcbRecord, WireMode, decode_message, encode_message,
+        DnsClass, Header, Message, Name, NsecRecord, Opcode, Rcode, Rdata, Record, RecordType,
+        SvcParam, SvcbRecord, WireMode, decode_message, encode_message,
     };
     use crate::endpoint_discovery::types::{EndpointOutcome, EndpointSelection};
     use crate::runtime::RuntimeCompletion;
@@ -2004,7 +2777,6 @@ mod tests {
             QueryTransport::DoQ {
                 tls_server_name: "dns.example".to_owned(),
             },
-            QueryTransport::Mdns,
         ];
         let pool = Arc::new(DnsConnPool::new());
         smol::block_on(async {
@@ -2019,6 +2791,7 @@ mod tests {
                     #[cfg(any(feature = "dot", feature = "doh"))]
                     tls: Arc::new(DnsTlsConfig::default_lazy()),
                     pool: Arc::clone(&pool),
+                    mdns_interfaces: Arc::new(MdnsInterfaceCache::new()),
                 })
                 .await;
                 assert!(
@@ -3772,6 +4545,1296 @@ mod tests {
                 },
             );
             assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[test]
+    fn mdns_driver_dual_stack_multi_interface_rfc6762_filters_and_virtual_timeouts() {
+        type SimMdnsAutoReply =
+            Box<dyn Fn(&[u8], SocketAddr) -> Option<(bool, SocketAddr, Vec<u8>)>>;
+        type SimUdpAutoReply = Box<dyn Fn(&[u8]) -> Option<Vec<u8>>>;
+
+        #[derive(Default)]
+        struct SimMdnsState {
+            interfaces: MdnsInterfaceSnapshot,
+            v4_ifaces_set: Vec<Ipv4Addr>,
+            v6_ifaces_set: Vec<u32>,
+            sent_targets: Vec<SocketAddr>,
+            v4_replies: VecDeque<io::Result<(SocketAddr, Vec<u8>)>>,
+            v6_replies: VecDeque<io::Result<(SocketAddr, Vec<u8>)>>,
+            udp_replies: VecDeque<io::Result<Vec<u8>>>,
+            fail_v6_bind: bool,
+            fail_set_if_v4: bool,
+            fail_set_if_v6: bool,
+            short_send: bool,
+            auto_reply: Option<SimMdnsAutoReply>,
+            udp_auto_reply: Option<SimUdpAutoReply>,
+        }
+
+        thread_local! {
+            static MDNS_SIM: RefCell<SimMdnsState> = RefCell::new(SimMdnsState::default());
+        }
+
+        struct SimMdnsSock {
+            is_ipv6: bool,
+        }
+
+        struct SimMdnsTransport;
+
+        impl DnsTransport for SimMdnsTransport {
+            type UdpSocket = SimMdnsSock;
+            type Sleep = FakeSleep;
+            type TcpStream = AsyncIoTcpStream;
+
+            fn now() -> Instant {
+                FakeRuntime::now()
+            }
+
+            fn sleep_until(deadline: Instant) -> Self::Sleep {
+                FakeRuntime::sleep_until(deadline)
+            }
+
+            async fn udp_connect(_server: SocketAddr) -> io::Result<Self::UdpSocket> {
+                Ok(SimMdnsSock { is_ipv6: false })
+            }
+
+            async fn udp_send(
+                _sock: &Self::UdpSocket,
+                packet: Vec<u8>,
+            ) -> (io::Result<usize>, Vec<u8>) {
+                MDNS_SIM.with(|s| {
+                    let mut st = s.borrow_mut();
+                    if let Some(reply) = st.udp_auto_reply.as_ref().and_then(|f| f(&packet)) {
+                        st.udp_replies.push_back(Ok(reply));
+                    }
+                });
+                (Ok(packet.len()), packet)
+            }
+
+            async fn udp_recv(
+                _sock: &Self::UdpSocket,
+                mut buf: Vec<u8>,
+            ) -> (io::Result<usize>, Vec<u8>) {
+                let next = MDNS_SIM.with(|s| s.borrow_mut().udp_replies.pop_front());
+                match next {
+                    Some(Ok(bytes)) => {
+                        buf.clear();
+                        buf.extend_from_slice(&bytes);
+                        (Ok(bytes.len()), buf)
+                    }
+                    Some(Err(err)) => (Err(err), buf),
+                    None => pending().await,
+                }
+            }
+
+            async fn mdns_bind(family: IpFamily) -> io::Result<Self::UdpSocket> {
+                let is_ipv6 = family == IpFamily::V6;
+                let fail = MDNS_SIM.with(|s| is_ipv6 && s.borrow().fail_v6_bind);
+                if fail {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NetworkUnreachable,
+                        "simulated ipv6 disabled",
+                    ));
+                }
+                Ok(SimMdnsSock { is_ipv6 })
+            }
+
+            fn mdns_set_multicast_if_v4(
+                _sock: &Self::UdpSocket,
+                iface: Ipv4Addr,
+            ) -> io::Result<()> {
+                let fail = MDNS_SIM.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.v4_ifaces_set.push(iface);
+                    st.fail_set_if_v4
+                });
+                if fail {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "simulated v4 multicast if error",
+                    ));
+                }
+                Ok(())
+            }
+
+            fn mdns_set_multicast_if_v6(_sock: &Self::UdpSocket, if_index: u32) -> io::Result<()> {
+                let fail = MDNS_SIM.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.v6_ifaces_set.push(if_index);
+                    st.fail_set_if_v6
+                });
+                if fail {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        "simulated v6 multicast if error",
+                    ));
+                }
+                Ok(())
+            }
+
+            async fn mdns_send_to(
+                _sock: &Self::UdpSocket,
+                packet: Vec<u8>,
+                target: SocketAddr,
+            ) -> (io::Result<usize>, Vec<u8>) {
+                let short = MDNS_SIM.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.sent_targets.push(target);
+                    if let Some(reply) = st.auto_reply.as_ref().and_then(|f| f(&packet, target)) {
+                        if reply.0 {
+                            st.v6_replies.push_back(Ok((reply.1, reply.2)));
+                        } else {
+                            st.v4_replies.push_back(Ok((reply.1, reply.2)));
+                        }
+                    }
+                    st.short_send
+                });
+                if short {
+                    return (Ok(packet.len().saturating_sub(1)), packet);
+                }
+                (Ok(packet.len()), packet)
+            }
+
+            async fn mdns_recv_from(
+                sock: &Self::UdpSocket,
+                mut buf: Vec<u8>,
+            ) -> (io::Result<(usize, SocketAddr)>, Vec<u8>) {
+                let next = MDNS_SIM.with(|s| {
+                    let mut st = s.borrow_mut();
+                    if sock.is_ipv6 {
+                        st.v6_replies.pop_front()
+                    } else {
+                        st.v4_replies.pop_front()
+                    }
+                });
+                match next {
+                    Some(Ok((from, bytes))) => {
+                        buf.clear();
+                        buf.extend_from_slice(&bytes);
+                        (Ok((bytes.len(), from)), buf)
+                    }
+                    Some(Err(err)) => (Err(err), buf),
+                    None => pending().await,
+                }
+            }
+
+            fn mdns_interfaces_override() -> Option<MdnsInterfaceSnapshot> {
+                Some(MDNS_SIM.with(|s| s.borrow().interfaces.clone()))
+            }
+
+            async fn tcp_exchange(
+                _server: SocketAddr,
+                _query: FramedDnsQuery,
+            ) -> Result<Vec<u8>, DnsError> {
+                Err(DnsError::UnsupportedTransport)
+            }
+
+            async fn tcp_connect(_server: SocketAddr) -> io::Result<Self::TcpStream> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "mdns only"))
+            }
+        }
+
+        let build_reply = |packet: &[u8], rdata: Rdata| {
+            let req = decode_message(packet, WireMode::Multicast).unwrap();
+            let q = req.questions[0].clone();
+            let msg = Message {
+                header: Header {
+                    id: req.header.id,
+                    qr: true,
+                    opcode: Opcode::Query,
+                    aa: true,
+                    tc: false,
+                    rd: false,
+                    ra: false,
+                    z: false,
+                    ad: false,
+                    cd: false,
+                    rcode: Rcode::NoError,
+                    qdcount: 1,
+                    ancount: 1,
+                    nscount: 0,
+                    arcount: 0,
+                },
+                questions: vec![q.clone()],
+                answers: vec![Record::new(q.qname, DnsClass::In, 120, rdata)],
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
+            };
+            encode_message(&msg, WireMode::Multicast).unwrap()
+        };
+
+        // 1. Dual-stack + multi-interface fan-out: off-link IPv4 and non-5353
+        //    spoof bursts are silently discarded while an IPv6 link-local reply
+        //    resolves immediately without waiting for IPv4 timeout and preserves
+        //    `scope_id`.
+        //= references/rfc/rfc6762.txt#section-20
+        //= type=test
+        //# A dual-stack (v4/v6) host can participate in both ".local." zones,
+        //# and should register its name(s) and perform its lookups both using
+        //# IPv4 and IPv6.  This enables it to reach, and be reached by, both
+        //# IPv4-only and IPv6-only hosts.
+        FakeRuntime::enter(|rt| {
+            MDNS_SIM.with(|s| {
+                let mut st = s.borrow_mut();
+                *st = SimMdnsState {
+                    interfaces: MdnsInterfaceSnapshot {
+                        ipv4: vec![
+                            Ipv4Subnet {
+                                addr: Ipv4Addr::new(192, 168, 1, 10),
+                                prefix_len: 24,
+                                if_index: 2,
+                                ipv6_scope_id: 2,
+                            },
+                            Ipv4Subnet {
+                                addr: Ipv4Addr::new(10, 0, 0, 10),
+                                prefix_len: 24,
+                                if_index: 3,
+                                ipv6_scope_id: 3,
+                            },
+                        ],
+                        ipv6: vec![
+                            Ipv6Prefix {
+                                addr: "fe80::1".parse().unwrap(),
+                                prefix_len: 64,
+                                if_index: 2,
+                            },
+                            Ipv6Prefix {
+                                addr: "fe80::2".parse().unwrap(),
+                                prefix_len: 64,
+                                if_index: 3,
+                            },
+                        ],
+                    },
+                    auto_reply: Some(Box::new(move |pkt, target| {
+                        if target == MDNS_IPV4_ADDR {
+                            // Queue off-link spoof on v4 (must be silently ignored per §11).
+                            let spoof =
+                                build_reply(pkt, Rdata::Aaaa("2001:db8::bad".parse().unwrap()));
+                            return Some((false, "8.8.8.8:5353".parse().unwrap(), spoof));
+                        }
+                        if target == MDNS_IPV6_ADDR {
+                            // Genuine link-local v6 responder on interface 3.
+                            let good = build_reply(pkt, Rdata::Aaaa("fe80::cafe".parse().unwrap()));
+                            let from = SocketAddr::V6(SocketAddrV6::new(
+                                "fe80::cafe".parse().unwrap(),
+                                5353,
+                                0,
+                                3,
+                            ));
+                            return Some((true, from, good));
+                        }
+                        None
+                    })),
+                    ..SimMdnsState::default()
+                };
+                // Also pre-seed transient recv errors (`ConnectionReset`,
+                // `Interrupted`, `ConnectionRefused`), a spoofed VPN `fe80::%12`
+                // reply (excluded scope_id), and a burst of 20 non-5353 spoof
+                // packets to verify socket survival, §11 scope filtering, and
+                // cooperative yielding without stalling.
+                st.v4_replies
+                    .push_back(Err(io::Error::new(io::ErrorKind::ConnectionReset, "icmp")));
+                st.v4_replies
+                    .push_back(Err(io::Error::new(io::ErrorKind::Interrupted, "eintr")));
+                st.v6_replies.push_back(Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "refused",
+                )));
+                st.v6_replies.push_back(Ok((
+                    SocketAddr::V6(SocketAddrV6::new(
+                        "fe80::dead:beef".parse().unwrap(),
+                        5353,
+                        0,
+                        12,
+                    )),
+                    vec![0u8; 24],
+                )));
+                for _ in 0..20 {
+                    st.v4_replies
+                        .push_back(Ok(("192.168.1.99:5354".parse().unwrap(), vec![0u8; 24])));
+                }
+            });
+
+            let config = DnsConfig::default()
+                .with_lookup_order([LookupSource::Dns])
+                .with_mdns(MdnsPolicy::Rfc6762)
+                .with_address_selection(false);
+            let state = DnsResolverState::from_snapshot_for_harness(
+                SystemConfigSnapshot {
+                    config,
+                    hosts: HostsTable::default(),
+                },
+                16,
+            );
+            let addrs = rt
+                .block_on(run_resolve::<SimMdnsTransport>(
+                    state,
+                    ResolveRequest::new("v6only.local.", 443)
+                        .with_address_family(AddressFamily::Ipv6Only),
+                    None,
+                ))
+                .unwrap();
+            assert_eq!(
+                addrs,
+                vec![SocketAddr::V6(SocketAddrV6::new(
+                    "fe80::cafe".parse().unwrap(),
+                    443,
+                    0,
+                    3,
+                ))]
+            );
+            MDNS_SIM.with(|s| {
+                let st = s.borrow();
+                assert_eq!(
+                    st.v4_ifaces_set,
+                    vec![Ipv4Addr::new(192, 168, 1, 10), Ipv4Addr::new(10, 0, 0, 10)]
+                );
+                assert_eq!(st.v6_ifaces_set, vec![2, 3]);
+                assert!(st.sent_targets.contains(&MDNS_IPV4_ADDR));
+                assert!(st.sent_targets.contains(&MDNS_IPV6_ADDR));
+            });
+
+            // 2. Single-stack resilience: IPv6 bind failure does not break IPv4 mDNS.
+            MDNS_SIM.with(|s| {
+                let mut st = s.borrow_mut();
+                *st = SimMdnsState {
+                    interfaces: MdnsInterfaceSnapshot {
+                        ipv4: vec![Ipv4Subnet {
+                            addr: Ipv4Addr::new(192, 168, 1, 10),
+                            prefix_len: 24,
+                            if_index: 2,
+                            ipv6_scope_id: 2,
+                        }],
+                        ipv6: Vec::new(),
+                    },
+                    fail_v6_bind: true,
+                    auto_reply: Some(Box::new(move |pkt, target| {
+                        (target == MDNS_IPV4_ADDR).then(|| {
+                            let good = build_reply(pkt, Rdata::A(Ipv4Addr::new(192, 168, 1, 77)));
+                            (false, "192.168.1.77:5353".parse().unwrap(), good)
+                        })
+                    })),
+                    ..SimMdnsState::default()
+                };
+            });
+            let state_v4 = DnsResolverState::from_snapshot_for_harness(
+                SystemConfigSnapshot {
+                    config: DnsConfig::default()
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_mdns(MdnsPolicy::Rfc6762)
+                        .with_address_selection(false),
+                    hosts: HostsTable::default(),
+                },
+                0,
+            );
+            let addrs_v4 = rt
+                .block_on(run_resolve::<SimMdnsTransport>(
+                    state_v4,
+                    ResolveRequest::new("v4only.local.", 80)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                    None,
+                ))
+                .unwrap();
+            assert_eq!(
+                addrs_v4,
+                vec!["192.168.1.77:80".parse::<SocketAddr>().unwrap()]
+            );
+
+            // 3. Deterministic 1s retry + 2s timeout on FakeRuntime (dual-stack:
+            //    verifies sibling socket cancellation + single timeout delivery).
+            MDNS_SIM.with(|s| {
+                *s.borrow_mut() = SimMdnsState {
+                    interfaces: MdnsInterfaceSnapshot {
+                        ipv4: vec![Ipv4Subnet {
+                            addr: Ipv4Addr::new(192, 168, 1, 10),
+                            prefix_len: 24,
+                            if_index: 2,
+                            ipv6_scope_id: 2,
+                        }],
+                        ipv6: vec![Ipv6Prefix {
+                            addr: "fe80::1".parse().unwrap(),
+                            prefix_len: 64,
+                            if_index: 2,
+                        }],
+                    },
+                    ..SimMdnsState::default()
+                };
+            });
+            let state_to = DnsResolverState::from_snapshot_for_harness(
+                SystemConfigSnapshot {
+                    config: DnsConfig::default()
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_mdns(MdnsPolicy::Rfc6762)
+                        .with_address_selection(false),
+                    hosts: HostsTable::default(),
+                },
+                0,
+            );
+            let start_t = FakeRuntime::now();
+            let err = rt
+                .block_on(run_resolve::<SimMdnsTransport>(
+                    state_to,
+                    ResolveRequest::new("missing.local.", 80)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                    None,
+                ))
+                .unwrap_err();
+            assert_eq!(err.dns(), Some(&DnsError::TimedOut));
+            assert_eq!(
+                FakeRuntime::now().duration_since(start_t),
+                Duration::from_secs(2)
+            );
+            MDNS_SIM.with(|s| {
+                assert_eq!(
+                    s.borrow().sent_targets.len(),
+                    4,
+                    "dual-stack must send v4+v6 initial + v4+v6 single retry"
+                );
+            });
+
+            // 3b. Dual-stack sibling survival: fatal recv TransportError on v4
+            //     does not abort the healthy v6 sibling socket.
+            MDNS_SIM.with(|s| {
+                let mut st = s.borrow_mut();
+                *st = SimMdnsState {
+                    interfaces: MdnsInterfaceSnapshot {
+                        ipv4: vec![Ipv4Subnet {
+                            addr: Ipv4Addr::new(192, 168, 1, 10),
+                            prefix_len: 24,
+                            if_index: 2,
+                            ipv6_scope_id: 2,
+                        }],
+                        ipv6: vec![Ipv6Prefix {
+                            addr: "fe80::1".parse().unwrap(),
+                            prefix_len: 64,
+                            if_index: 2,
+                        }],
+                    },
+                    auto_reply: Some(Box::new(move |pkt, target| {
+                        (target == MDNS_IPV6_ADDR).then(|| {
+                            let good = build_reply(pkt, Rdata::A(Ipv4Addr::new(192, 168, 1, 88)));
+                            let from = SocketAddr::V6(SocketAddrV6::new(
+                                "fe80::88".parse().unwrap(),
+                                5353,
+                                0,
+                                2,
+                            ));
+                            (true, from, good)
+                        })
+                    })),
+                    ..SimMdnsState::default()
+                };
+                st.v4_replies.push_back(Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "fatal v4",
+                )));
+            });
+            let state_sib = DnsResolverState::from_snapshot_for_harness(
+                SystemConfigSnapshot {
+                    config: DnsConfig::default()
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_mdns(MdnsPolicy::Rfc6762)
+                        .with_address_selection(false),
+                    hosts: HostsTable::default(),
+                },
+                0,
+            );
+            let sib_addrs = rt
+                .block_on(run_resolve::<SimMdnsTransport>(
+                    state_sib,
+                    ResolveRequest::new("v6survives.local.", 80)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                    None,
+                ))
+                .unwrap();
+            assert_eq!(
+                sib_addrs,
+                vec!["192.168.1.88:80".parse::<SocketAddr>().unwrap()]
+            );
+
+            // 4. Dual-stack IPv4 responder answering `AAAA fe80::...` infers
+            //    unambiguous IPv6 `scope_id` (distinct from IPv4 `if_index`,
+            //    matching Windows `Ipv6IfIndex`).
+            MDNS_SIM.with(|s| {
+                *s.borrow_mut() = SimMdnsState {
+                    interfaces: MdnsInterfaceSnapshot {
+                        ipv4: vec![Ipv4Subnet {
+                            addr: Ipv4Addr::new(192, 168, 1, 10),
+                            prefix_len: 24,
+                            if_index: 7,
+                            ipv6_scope_id: 17,
+                        }],
+                        ipv6: Vec::new(),
+                    },
+                    auto_reply: Some(Box::new(move |pkt, target| {
+                        (target == MDNS_IPV4_ADDR).then(|| {
+                            let good = build_reply(pkt, Rdata::Aaaa("fe80::beef".parse().unwrap()));
+                            (false, "192.168.1.77:5353".parse().unwrap(), good)
+                        })
+                    })),
+                    ..SimMdnsState::default()
+                };
+            });
+            let state_infer = DnsResolverState::from_snapshot_for_harness(
+                SystemConfigSnapshot {
+                    config: DnsConfig::default()
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_mdns(MdnsPolicy::Rfc6762)
+                        .with_address_selection(false),
+                    hosts: HostsTable::default(),
+                },
+                16,
+            );
+            let inferred_addrs = rt
+                .block_on(run_resolve::<SimMdnsTransport>(
+                    state_infer,
+                    ResolveRequest::new("v4reply-v6ll.local.", 443)
+                        .with_address_family(AddressFamily::Ipv6Only),
+                    None,
+                ))
+                .unwrap();
+            assert_eq!(
+                inferred_addrs,
+                vec![SocketAddr::V6(SocketAddrV6::new(
+                    "fe80::beef".parse().unwrap(),
+                    443,
+                    0,
+                    17,
+                ))]
+            );
+
+            // 5. Empty interface snapshot fails fast with `NetworkUnreachable`
+            //    (zero virtual timeout wait, zero dead multicast sends).
+            MDNS_SIM.with(|s| {
+                *s.borrow_mut() = SimMdnsState::default();
+            });
+            let state_empty_if = DnsResolverState::from_snapshot_for_harness(
+                SystemConfigSnapshot {
+                    config: DnsConfig::default()
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_mdns(MdnsPolicy::Rfc6762)
+                        .with_address_selection(false),
+                    hosts: HostsTable::default(),
+                },
+                0,
+            );
+            let empty_t = FakeRuntime::now();
+            let empty_err = rt
+                .block_on(run_resolve::<SimMdnsTransport>(
+                    state_empty_if,
+                    ResolveRequest::new("noifaces.local.", 80)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                    None,
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    empty_err.dns(),
+                    Some(DnsError::AllServersFailed { last_failure, .. })
+                        if matches!(
+                            **last_failure,
+                            DnsError::Io {
+                                kind: io::ErrorKind::NetworkUnreachable,
+                                ..
+                            }
+                        )
+                ),
+                "empty interface snapshot must fail fast with NetworkUnreachable, got {empty_err:?}"
+            );
+            assert_eq!(
+                FakeRuntime::now().duration_since(empty_t),
+                Duration::ZERO,
+                "empty interface snapshot must not wait for 2s timeout"
+            );
+            MDNS_SIM.with(|s| {
+                assert!(s.borrow().sent_targets.is_empty());
+            });
+
+            // 6. Default-interface IPv6 multicast fallback (`if_index == 0`),
+            //    `set_multicast_if_v4` error resilience, and short-send `WriteZero`.
+            MDNS_SIM.with(|s| {
+                *s.borrow_mut() = SimMdnsState {
+                    interfaces: MdnsInterfaceSnapshot {
+                        ipv4: vec![Ipv4Subnet {
+                            addr: Ipv4Addr::new(192, 168, 1, 10),
+                            prefix_len: 24,
+                            if_index: 2,
+                            ipv6_scope_id: 2,
+                        }],
+                        ipv6: vec![Ipv6Prefix {
+                            addr: "fe80::1".parse().unwrap(),
+                            prefix_len: 64,
+                            if_index: 0,
+                        }],
+                    },
+                    fail_set_if_v4: true,
+                    auto_reply: Some(Box::new(move |pkt, target| {
+                        (target == MDNS_IPV6_ADDR).then(|| {
+                            let good = build_reply(pkt, Rdata::Aaaa("fe80::7777".parse().unwrap()));
+                            let from = SocketAddr::V6(SocketAddrV6::new(
+                                "fe80::7777".parse().unwrap(),
+                                5353,
+                                0,
+                                0,
+                            ));
+                            (true, from, good)
+                        })
+                    })),
+                    ..SimMdnsState::default()
+                };
+            });
+            let state_v6_def = DnsResolverState::from_snapshot_for_harness(
+                SystemConfigSnapshot {
+                    config: DnsConfig::default()
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_mdns(MdnsPolicy::Rfc6762)
+                        .with_address_selection(false),
+                    hosts: HostsTable::default(),
+                },
+                0,
+            );
+            let def_addrs = rt
+                .block_on(run_resolve::<SimMdnsTransport>(
+                    state_v6_def,
+                    ResolveRequest::new("v6default.local.", 80)
+                        .with_address_family(AddressFamily::Ipv6Only),
+                    None,
+                ))
+                .unwrap();
+            assert_eq!(
+                def_addrs,
+                vec!["[fe80::7777]:80".parse::<SocketAddr>().unwrap()]
+            );
+
+            // Short send across all interfaces fails with `WriteZero`.
+            MDNS_SIM.with(|s| {
+                *s.borrow_mut() = SimMdnsState {
+                    interfaces: MdnsInterfaceSnapshot {
+                        ipv4: vec![Ipv4Subnet {
+                            addr: Ipv4Addr::new(192, 168, 1, 10),
+                            prefix_len: 24,
+                            if_index: 2,
+                            ipv6_scope_id: 2,
+                        }],
+                        ipv6: Vec::new(),
+                    },
+                    short_send: true,
+                    ..SimMdnsState::default()
+                };
+            });
+            let state_short = DnsResolverState::from_snapshot_for_harness(
+                SystemConfigSnapshot {
+                    config: DnsConfig::default()
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_mdns(MdnsPolicy::Rfc6762)
+                        .with_address_selection(false),
+                    hosts: HostsTable::default(),
+                },
+                0,
+            );
+            let short_err = rt
+                .block_on(run_resolve::<SimMdnsTransport>(
+                    state_short,
+                    ResolveRequest::new("short.local.", 80)
+                        .with_address_family(AddressFamily::Ipv4Only),
+                    None,
+                ))
+                .unwrap_err();
+            assert!(matches!(
+                short_err.dns(),
+                Some(DnsError::AllServersFailed { last_failure, .. })
+                    if matches!(**last_failure, DnsError::Io { kind: io::ErrorKind::WriteZero, .. })
+            ));
+
+            // 7. Mixed protected-unicast (`trust_ad = true`) search candidate
+            //    returning `NXDOMAIN` followed by unprotected `.local.` mDNS
+            //    timeout MUST reset `protected_dns` to `false` (RFC 9460 §3.1 +
+            //    RFC 6762 §21), whereas AliasMode crossing from `.local.` into
+            //    a protected `trust_ad` route MUST re-latch `protected_dns = true`.
+            let build_rcode_reply = |packet: &[u8], rcode: Rcode| {
+                let req = decode_message(packet, WireMode::Unicast).unwrap();
+                let msg = Message {
+                    header: Header {
+                        id: req.header.id,
+                        qr: true,
+                        opcode: Opcode::Query,
+                        aa: true,
+                        tc: false,
+                        rd: req.header.rd,
+                        ra: true,
+                        z: false,
+                        ad: true,
+                        cd: false,
+                        rcode,
+                        qdcount: req.questions.len() as u16,
+                        ancount: 0,
+                        nscount: 0,
+                        arcount: 0,
+                    },
+                    questions: req.questions,
+                    answers: Vec::new(),
+                    authorities: Vec::new(),
+                    additionals: Vec::new(),
+                    edns: None,
+                };
+                encode_message(&msg, WireMode::Unicast).unwrap()
+            };
+
+            MDNS_SIM.with(|s| {
+                *s.borrow_mut() = SimMdnsState {
+                    interfaces: MdnsInterfaceSnapshot {
+                        ipv4: vec![Ipv4Subnet {
+                            addr: Ipv4Addr::new(192, 168, 1, 10),
+                            prefix_len: 24,
+                            if_index: 2,
+                            ipv6_scope_id: 2,
+                        }],
+                        ipv6: Vec::new(),
+                    },
+                    udp_auto_reply: Some(Box::new(move |pkt| {
+                        Some(build_rcode_reply(pkt, Rcode::NxDomain))
+                    })),
+                    ..SimMdnsState::default()
+                };
+            });
+            let mixed_cfg =
+                DnsConfig::from_name_servers([
+                    NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap()
+                ])
+                .with_lookup_order([LookupSource::Dns])
+                .with_search(["corp.example.test", "local"])
+                .with_trust_ad(true)
+                .with_mdns(MdnsPolicy::Rfc6762);
+            let mixed_state = DnsResolverState::from_snapshot_for_harness(
+                SystemConfigSnapshot {
+                    config: mixed_cfg.clone(),
+                    hosts: HostsTable::default(),
+                },
+                0,
+            );
+            let protected_flag = Arc::new(AtomicBool::new(false));
+            let sb_err = rt
+                .block_on(run_service_binding::<SimMdnsTransport>(
+                    mixed_state,
+                    ServiceBindingQuery::https("myprinter", 443),
+                    Some(Arc::clone(&protected_flag)),
+                ))
+                .unwrap_err();
+            assert_eq!(sb_err.dns(), Some(&DnsError::TimedOut));
+            assert!(
+                !protected_flag.load(Ordering::Acquire),
+                "mDNS timeout after protected NXDOMAIN must NOT keep protected_dns latched"
+            );
+
+            // Cross-scope AliasMode (`evil.local.` -> `bank.example.test.` on
+            // protected `trust_ad` upstream returning `SERVFAIL`) MUST latch
+            // `protected_dns == true`.
+            MDNS_SIM.with(|s| {
+                *s.borrow_mut() = SimMdnsState {
+                    interfaces: MdnsInterfaceSnapshot {
+                        ipv4: vec![Ipv4Subnet {
+                            addr: Ipv4Addr::new(192, 168, 1, 10),
+                            prefix_len: 24,
+                            if_index: 2,
+                            ipv6_scope_id: 2,
+                        }],
+                        ipv6: Vec::new(),
+                    },
+                    auto_reply: Some(Box::new(move |pkt, target| {
+                        (target == MDNS_IPV4_ADDR).then(|| {
+                            let alias = build_reply(
+                                pkt,
+                                Rdata::Https(SvcbRecord::alias(
+                                    Name::from_ascii("bank.example.test.").unwrap(),
+                                )),
+                            );
+                            (false, "192.168.1.50:5353".parse().unwrap(), alias)
+                        })
+                    })),
+                    udp_auto_reply: Some(Box::new(move |pkt| {
+                        let req = decode_message(pkt, WireMode::Unicast).unwrap();
+                        let bank = Name::from_ascii("bank.example.test.").unwrap();
+                        let rcode = if req.questions[0].qname.eq_ignore_ascii_case(&bank) {
+                            Rcode::ServFail
+                        } else {
+                            Rcode::NxDomain
+                        };
+                        Some(build_rcode_reply(pkt, rcode))
+                    })),
+                    ..SimMdnsState::default()
+                };
+            });
+            let alias_state = DnsResolverState::from_snapshot_for_harness(
+                SystemConfigSnapshot {
+                    config: mixed_cfg,
+                    hosts: HostsTable::default(),
+                },
+                0,
+            );
+            let alias_protected = Arc::new(AtomicBool::new(false));
+            let alias_err = rt
+                .block_on(run_service_binding::<SimMdnsTransport>(
+                    alias_state,
+                    ServiceBindingQuery::https("evil", 443),
+                    Some(Arc::clone(&alias_protected)),
+                ))
+                .unwrap_err();
+            assert!(alias_err.is_dns());
+            assert!(
+                alias_protected.load(Ordering::Acquire),
+                "cross-scope AliasMode failing on protected upstream must latch protected_dns"
+            );
+
+            // 8. Synchronous failure on a protected candidate (`trust_ad = true`
+            //    with empty name servers transitioning straight to `Completed`)
+            //    MUST preserve `protected_dns == true` instead of wiping it.
+            let empty_protected_state = DnsResolverState::from_snapshot_for_harness(
+                SystemConfigSnapshot {
+                    config: DnsConfig::default()
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_trust_ad(true),
+                    hosts: HostsTable::default(),
+                },
+                0,
+            );
+            let sync_protected = Arc::new(AtomicBool::new(false));
+            let sync_err = rt
+                .block_on(run_service_binding::<SimMdnsTransport>(
+                    empty_protected_state,
+                    ServiceBindingQuery::https("bank.example.test.", 443),
+                    Some(Arc::clone(&sync_protected)),
+                ))
+                .unwrap_err();
+            assert!(sync_err.is_dns());
+            assert!(
+                sync_protected.load(Ordering::Acquire),
+                "synchronous protected candidate failure transitioning to Completed must keep protected_dns == true"
+            );
+        });
+    }
+
+    #[test]
+    fn mdns_interface_cache_coalesces_refreshes_honors_ttl_and_survives_cancellation() {
+        fn poll_offloaded<F: Future>(fut: F) -> F::Output {
+            let mut fut = pin!(fut);
+            let waker = Waker::from(CountingWaker::new());
+            let mut cx = Context::from_waker(&waker);
+            let start = Instant::now();
+            loop {
+                if let Poll::Ready(val) = fut.as_mut().poll(&mut cx) {
+                    return val;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "off-executor MdnsInterfaceCache future did not complete within 5s"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        type FakeAsyncIoTransport = AsyncIoTransport<FakeRuntime>;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicBool::new(false));
+        let gate: Arc<Mutex<Option<Arc<std::sync::Barrier>>>> = Arc::new(Mutex::new(None));
+        let make_loader = {
+            let calls = Arc::clone(&calls);
+            let started = Arc::clone(&started);
+            let gate = Arc::clone(&gate);
+            move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                started.store(true, Ordering::Release);
+                let barrier = gate.lock().clone();
+                if let Some(b) = barrier {
+                    b.wait();
+                }
+                MdnsInterfaceSnapshot {
+                    ipv4: vec![Ipv4Subnet {
+                        addr: Ipv4Addr::new(192, 168, 1, n as u8),
+                        prefix_len: 24,
+                        if_index: n as u32,
+                        ipv6_scope_id: n as u32,
+                    }],
+                    ipv6: Vec::new(),
+                }
+            }
+        };
+
+        let cache = Arc::new(MdnsInterfaceCache::new());
+
+        FakeRuntime::enter(|rt| {
+            let timeline = Timeline::new(FakeRuntime::now());
+            let dl = MonoDeadline::new(
+                timeline,
+                MonoTime::ZERO.saturating_add(Duration::from_secs(10)),
+            );
+
+            // 1. Concurrent cold refresh coalescing + mid-refresh cancellation:
+            //    wait until worker thread has actually started before dropping
+            //    Task 1 so cold thread-pool scheduling cannot cancel before start;
+            //    Task 2 coalesces onto the single OS call and receives the
+            //    snapshot committed by `PendingMdnsRefresh::drop`.
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            *gate.lock() = Some(Arc::clone(&barrier));
+
+            let mut f1 = Box::pin(
+                cache.get_or_refresh_with::<FakeAsyncIoTransport>(dl, make_loader.clone()),
+            );
+            let mut f2 = Box::pin(
+                cache.get_or_refresh_with::<FakeAsyncIoTransport>(dl, make_loader.clone()),
+            );
+            let waker = CountingWaker::new();
+            let raw_waker = Waker::from(waker);
+            let mut cx = Context::from_waker(&raw_waker);
+
+            assert!(f1.as_mut().poll(&mut cx).is_pending());
+            assert!(f2.as_mut().poll(&mut cx).is_pending());
+            let wait_start = Instant::now();
+            while !started.load(Ordering::Acquire) {
+                assert!(
+                    wait_start.elapsed() < Duration::from_secs(5),
+                    "off-executor loader did not start within 5s"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(f1);
+            barrier.wait();
+            *gate.lock() = None;
+
+            let snap2 = poll_offloaded(f2).expect("coalesced waiter must receive snapshot");
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(snap2.ipv4[0].addr, Ipv4Addr::new(192, 168, 1, 1));
+
+            // 2. Warm hit within 2s TTL performs zero extra loader calls.
+            rt.advance(Duration::from_secs(1));
+            let snap_warm = poll_offloaded(
+                cache.get_or_refresh_with::<FakeAsyncIoTransport>(dl, make_loader.clone()),
+            )
+            .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(snap_warm.ipv4[0].addr, Ipv4Addr::new(192, 168, 1, 1));
+
+            // 3. Past 2s TTL triggers a fresh off-executor load.
+            rt.advance(Duration::from_secs(2));
+            let snap_fresh = poll_offloaded(
+                cache.get_or_refresh_with::<FakeAsyncIoTransport>(dl, make_loader.clone()),
+            )
+            .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+            assert_eq!(snap_fresh.ipv4[0].addr, Ipv4Addr::new(192, 168, 1, 2));
+
+            // 4. Backward clock step (`started_at < last_refreshed`) must
+            //    invalidate freshness rather than pinning a stale snapshot.
+            {
+                let mut inner = cache.inner.lock();
+                inner.last_refreshed = Some(MonoTime::ZERO.saturating_add(Duration::from_secs(60)));
+            }
+            let snap_back = poll_offloaded(
+                cache.get_or_refresh_with::<FakeAsyncIoTransport>(dl, make_loader.clone()),
+            )
+            .unwrap();
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            assert_eq!(snap_back.ipv4[0].addr, Ipv4Addr::new(192, 168, 1, 3));
+
+            // 5. Simulated pre-start leader cancellation: a follower parked on
+            //    `in_flight == true` with `snapshot == None` wakes when
+            //    `MdnsRefreshGuard::drop` clears `in_flight` and promotes
+            //    itself to leader instead of returning an empty snapshot.
+            let cache2 = Arc::new(MdnsInterfaceCache::new());
+            let synthetic_guard = {
+                let mut inner = cache2.inner.lock();
+                inner.in_flight = true;
+                MdnsRefreshGuard {
+                    cache: Arc::clone(&cache2),
+                    started_at: MonoTime::ZERO,
+                    completed: false,
+                }
+            };
+            let mut follower =
+                Box::pin(cache2.get_or_refresh_with::<FakeAsyncIoTransport>(dl, make_loader));
+            assert!(follower.as_mut().poll(&mut cx).is_pending());
+            drop(synthetic_guard);
+            let snap_promoted =
+                poll_offloaded(follower).expect("follower must promote to leader and succeed");
+            assert_eq!(calls.load(Ordering::SeqCst), 4);
+            assert_eq!(snap_promoted.ipv4[0].addr, Ipv4Addr::new(192, 168, 1, 4));
+        });
+    }
+
+    fn run_real_mdns_loopback_roundtrip(
+        drive: impl FnOnce(
+            Arc<DnsResolverState>,
+            ResolveRequest,
+        ) -> Result<Vec<SocketAddr>, AioductError>,
+    ) {
+        // Bind an ephemeral loopback UDP responder simulating an mDNS peer.
+        let responder = UdpSocket::bind("127.0.0.1:0").unwrap();
+        responder
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let responder_addr = responder.local_addr().unwrap();
+        let rogue = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_peer = Arc::clone(&stop);
+
+        // Spawn and join the blocking loopback peer thread strictly OUTSIDE
+        // every async executor.
+        let peer = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !stop_peer.load(Ordering::Acquire) && Instant::now() < deadline {
+                let (len, from) = match responder.recv_from(&mut buf) {
+                    Ok(pair) => pair,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(err) => panic!("loopback mDNS peer recv_from failed: {err}"),
+                };
+                //= references/rfc/rfc6762.txt#section-5.1
+                //= type=test
+                //# These queries are typically
+                //# done using a high-numbered ephemeral UDP source port, but regardless
+                //# of whether they are sent from a dynamic port or from a fixed port,
+                //# these queries MUST NOT be sent using UDP source port 5353, since
+                //# using UDP source port 5353 signals the presence of a fully compliant
+                //# Multicast DNS querier, as described below.
+                assert_ne!(
+                    from.port(),
+                    crate::dns::mdns::DEFAULT_MDNS_PORT,
+                    "one-shot mDNS client MUST NOT use UDP source port 5353"
+                );
+                let req = decode_message(&buf[..len], WireMode::Multicast).unwrap();
+                assert!(!req.header.rd);
+                assert!(!req.header.ad);
+                assert!(!req.header.cd);
+                assert!(req.edns.is_none());
+                assert_ne!(req.header.id, 0);
+
+                let q = &req.questions[0];
+                let canonical = Name::from_ascii("Printer.Local.").unwrap();
+
+                // 1. Send wrong-source-port spoof from `rogue` (must be ignored).
+                let wrong_port_pkt = encode_message(
+                    &Message {
+                        header: Header {
+                            id: req.header.id,
+                            qr: true,
+                            opcode: Opcode::Query,
+                            aa: true,
+                            tc: false,
+                            rd: false,
+                            ra: false,
+                            z: false,
+                            ad: false,
+                            cd: false,
+                            rcode: Rcode::NoError,
+                            qdcount: 1,
+                            ancount: 1,
+                            nscount: 0,
+                            arcount: 0,
+                        },
+                        questions: vec![crate::dns::wire::Question::new(
+                            canonical.clone(),
+                            q.qtype,
+                            DnsClass::In,
+                        )],
+                        answers: vec![Record::new(
+                            canonical.clone(),
+                            DnsClass::In,
+                            60,
+                            Rdata::A(Ipv4Addr::new(192, 0, 2, 250)),
+                        )],
+                        authorities: Vec::new(),
+                        additionals: Vec::new(),
+                        edns: None,
+                    },
+                    WireMode::Multicast,
+                )
+                .unwrap();
+                let _ = rogue.send_to(&wrong_port_pkt, from);
+
+                // 2. Send non-zero RCODE from responder (must be silently ignored).
+                let bad_rcode = encode_message(
+                    &Message {
+                        header: Header {
+                            id: req.header.id,
+                            qr: true,
+                            opcode: Opcode::Query,
+                            aa: true,
+                            tc: false,
+                            rd: false,
+                            ra: false,
+                            z: false,
+                            ad: false,
+                            cd: false,
+                            rcode: Rcode::NxDomain,
+                            qdcount: 1,
+                            ancount: 0,
+                            nscount: 0,
+                            arcount: 0,
+                        },
+                        questions: vec![crate::dns::wire::Question::new(
+                            canonical.clone(),
+                            q.qtype,
+                            DnsClass::In,
+                        )],
+                        answers: Vec::new(),
+                        authorities: Vec::new(),
+                        additionals: Vec::new(),
+                        edns: None,
+                    },
+                    WireMode::Multicast,
+                )
+                .unwrap();
+                let _ = responder.send_to(&bad_rcode, from);
+
+                // 3. Send genuine reply: `A` answer for A, synthesized NSEC for AAAA.
+                let answers = if q.qtype == RecordType::A {
+                    vec![Record::new(
+                        canonical.clone(),
+                        DnsClass::In,
+                        120,
+                        Rdata::A(Ipv4Addr::new(192, 168, 1, 88)),
+                    )]
+                } else {
+                    vec![Record::new(
+                        canonical.clone(),
+                        DnsClass::In,
+                        120,
+                        Rdata::Nsec(NsecRecord::from_types(canonical.clone(), &[RecordType::A])),
+                    )]
+                };
+                let good = encode_message(
+                    &Message {
+                        header: Header {
+                            id: req.header.id,
+                            qr: true,
+                            opcode: Opcode::Query,
+                            aa: true,
+                            tc: false,
+                            rd: false,
+                            ra: false,
+                            z: false,
+                            ad: false,
+                            cd: false,
+                            rcode: Rcode::NoError,
+                            qdcount: 1,
+                            ancount: answers.len() as u16,
+                            nscount: 0,
+                            arcount: 0,
+                        },
+                        questions: vec![crate::dns::wire::Question::new(
+                            canonical,
+                            q.qtype,
+                            DnsClass::In,
+                        )],
+                        answers,
+                        authorities: Vec::new(),
+                        additionals: Vec::new(),
+                        edns: None,
+                    },
+                    WireMode::Multicast,
+                )
+                .unwrap();
+                let _ = responder.send_to(&good, from);
+            }
+        });
+
+        struct LoopbackPeerGuard {
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl Drop for LoopbackPeerGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(handle) = self.handle.take() {
+                    let res = handle.join();
+                    if !std::thread::panicking() {
+                        res.unwrap();
+                    }
+                }
+            }
+        }
+
+        let _peer_guard = LoopbackPeerGuard {
+            stop,
+            handle: Some(peer),
+        };
+
+        let config = DnsConfig::default()
+            .with_lookup_order([LookupSource::Dns])
+            .with_mdns(MdnsPolicy::Rfc6762)
+            .with_address_selection(false);
+        let mut state = DnsResolverState::from_snapshot_for_harness(
+            SystemConfigSnapshot {
+                config,
+                hosts: HostsTable::default(),
+            },
+            16,
+        );
+        Arc::get_mut(&mut state).unwrap().machine_config =
+            crate::dns::machine::lookup::LookupMachineConfig::default()
+                .with_mdns_servers(vec![NameServer::mdns_at(responder_addr)]);
+
+        let res = drive(
+            state,
+            ResolveRequest::new("printer.local.", 8080).with_address_family(AddressFamily::Any),
+        );
+        drop(_peer_guard);
+
+        assert_eq!(
+            res.unwrap(),
+            vec!["192.168.1.88:8080".parse::<SocketAddr>().unwrap()]
+        );
+    }
+
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn tokio_real_mdns_loopback_roundtrip_and_nsec_fast_settle() {
+        run_real_mdns_loopback_roundtrip(|state, req| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(
+                run_resolve::<crate::dns::driver::transport::TokioTransport>(state, req, None),
+            )
+        });
+    }
+
+    #[cfg(feature = "smol")]
+    #[test]
+    fn smol_real_mdns_loopback_roundtrip_and_nsec_fast_settle() {
+        run_real_mdns_loopback_roundtrip(|state, req| {
+            smol::block_on(run_resolve::<crate::dns::driver::transport::SmolTransport>(
+                state, req, None,
+            ))
+        });
+    }
+
+    #[cfg(feature = "compio")]
+    #[test]
+    fn compio_real_mdns_loopback_roundtrip_and_nsec_fast_settle() {
+        run_real_mdns_loopback_roundtrip(|state, req| {
+            compio_runtime::Runtime::new()
+                .unwrap()
+                .block_on(
+                    run_resolve::<crate::dns::driver::transport::CompioTransport>(state, req, None),
+                )
+        });
+    }
+
+    #[test]
+    fn async_io_real_mdns_loopback_roundtrip_and_nsec_fast_settle() {
+        run_real_mdns_loopback_roundtrip(|state, req| {
+            smol::block_on(run_resolve::<TestAsyncIoTransport>(state, req, None))
         });
     }
 }

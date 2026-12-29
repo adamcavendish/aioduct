@@ -281,6 +281,24 @@ pub enum DnsWireKind {
     /// ServiceMode SVCB or HTTPS record included `no-default-alpn` without an
     /// `alpn` parameter (RFC 9460 §§2.4.3, 7.1.1).
     SvcbNoDefaultAlpnWithoutAlpn,
+    /// Outbound NSEC record had an empty Type Bit Maps field (RFC 4034 §4.1.2).
+    NsecEmptyTypeBitMaps,
+    /// Outbound NSEC Type Bit Map window blocks were repeated or not in
+    /// strictly increasing numeric order (RFC 4034 §4.1.2).
+    NsecWindowsNotAscending {
+        /// Preceding window block number.
+        previous: u8,
+        /// Out-of-order or duplicate window block number.
+        current: u8,
+    },
+    /// Outbound NSEC Type Bit Map block had an invalid length (`0` or `> 32`)
+    /// or ended with a forbidden trailing zero octet (RFC 4034 §4.1.2).
+    NsecInvalidBitmapBlock {
+        /// Window block number containing the malformed bitmap.
+        window: u8,
+        /// Observed bitmap length in octets (`0` when empty, or `> 32`).
+        len: usize,
+    },
 }
 
 impl fmt::Display for DnsWireKind {
@@ -418,6 +436,17 @@ impl fmt::Display for DnsWireKind {
             Self::SvcbNoDefaultAlpnWithoutAlpn => {
                 f.write_str("ServiceMode SVCB/HTTPS record sets no-default-alpn without alpn")
             }
+            Self::NsecEmptyTypeBitMaps => {
+                f.write_str("NSEC record must contain at least one Type Bit Map block")
+            }
+            Self::NsecWindowsNotAscending { previous, current } => write!(
+                f,
+                "NSEC Type Bit Map windows must be strictly increasing: window {current} followed window {previous}"
+            ),
+            Self::NsecInvalidBitmapBlock { window, len } => write!(
+                f,
+                "NSEC Type Bit Map window {window} is empty, exceeds 32 octets, or has a trailing zero octet (len {len})"
+            ),
         }
     }
 }
@@ -1149,6 +1178,18 @@ mod tests {
             DnsWireKind::SvcbMissingMandatoryParam { key: 4 },
             DnsWireKind::SvcbMissingMandatoryParam { key: 6 },
             DnsWireKind::SvcbNoDefaultAlpnWithoutAlpn,
+            DnsWireKind::NsecEmptyTypeBitMaps,
+            DnsWireKind::NsecWindowsNotAscending {
+                previous: 1,
+                current: 1,
+            },
+            DnsWireKind::NsecWindowsNotAscending {
+                previous: 2,
+                current: 1,
+            },
+            DnsWireKind::NsecInvalidBitmapBlock { window: 0, len: 0 },
+            DnsWireKind::NsecInvalidBitmapBlock { window: 0, len: 2 },
+            DnsWireKind::NsecInvalidBitmapBlock { window: 1, len: 2 },
         ]);
 
         assert_pairwise_distinct_clone_and_display(&[

@@ -32,6 +32,8 @@ pub(crate) mod windows_ffi;
 pub(crate) mod windows_parse;
 
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "dns", test)))]
+pub(crate) mod mdns_if;
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "dns", test)))]
 pub(crate) mod reloader;
 
 #[cfg(any(

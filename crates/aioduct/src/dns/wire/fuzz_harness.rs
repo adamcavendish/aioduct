@@ -10,8 +10,8 @@ use super::message::{
 };
 use super::name::{MAX_NAME_WIRE_LEN, Name};
 use super::record::{
-    DnsClass, EdnsOption, OptRecord, Question, Rdata, Record, RecordType, SoaRecord, WireMode,
-    effective_ttl,
+    DnsClass, EdnsOption, NsecRecord, OptRecord, Question, Rdata, Record, RecordType, SoaRecord,
+    WireMode, effective_ttl,
 };
 use super::svcb::{SvcParam, SvcParamKey, SvcbRecord, decode_svcb_rdata, encode_svcb_rdata};
 use super::validate::{negative_ttl, validate_response_matches_query};
@@ -246,6 +246,7 @@ pub fn check_structured_roundtrip(input: StructuredWireInput) -> Result<(), Stri
         | RecordType::Cname
         | RecordType::Soa
         | RecordType::Opt
+        | RecordType::Nsec
         | RecordType::Svcb
         | RecordType::Https => RecordType::Unknown(65_280),
         other => other,
@@ -445,6 +446,20 @@ pub fn check_structured_roundtrip(input: StructuredWireInput) -> Result<(), Stri
         )
         .with_cache_flush(flush),
     ];
+    if input.multicast {
+        answers.push(
+            Record::new(
+                qname.clone(),
+                DnsClass::In,
+                input.answer_ttl,
+                Rdata::Nsec(NsecRecord {
+                    next_domain_name: qname.clone(),
+                    type_bit_maps: vec![(0, vec![0x40]), (1, vec![0x40])],
+                }),
+            )
+            .with_cache_flush(flush),
+        );
+    }
     let authorities = vec![soa_record.clone()];
     resp_header.ancount = answers.len() as u16;
     resp_header.nscount = authorities.len() as u16;
@@ -650,6 +665,11 @@ fn verify_equivalent(orig: &Message, roundtrip: &Message) -> Result<(), String> 
                     if !sa.mname.eq_exact_case(&sb.mname) || !sa.rname.eq_exact_case(&sb.rname) =>
                 {
                     return Err("SOA name lost case after round-trip".to_owned());
+                }
+                (Rdata::Nsec(na), Rdata::Nsec(nb))
+                    if !na.next_domain_name.eq_exact_case(&nb.next_domain_name) =>
+                {
+                    return Err("NSEC next_domain_name lost case after round-trip".to_owned());
                 }
                 (Rdata::Svcb(sa), Rdata::Svcb(sb)) | (Rdata::Https(sa), Rdata::Https(sb))
                     if !sa.target_name.eq_exact_case(&sb.target_name) =>

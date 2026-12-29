@@ -135,7 +135,15 @@ pub(super) fn plan_candidates(
     let absolute = parse_lookup_name(raw_host)?;
     let explicit_fqdn = raw_host.ends_with('.');
 
-    if explicit_fqdn || is_onion(&absolute) || is_localhost(&absolute) {
+    // Treat explicit FQDNs, `.onion.`, `.localhost.`, and multi-label
+    // mDNS-routed names (such as `printer.local` or `1.2.254.169.in-addr.arpa`
+    // without a trailing dot, RFC 6762 §§3, 4, 22.1) as complete names so
+    // search-list expansion never leaks link-local queries to unicast DNS.
+    if explicit_fqdn
+        || is_onion(&absolute)
+        || is_localhost(&absolute)
+        || (absolute.label_count() >= 2 && config.is_mdns_routed(&absolute))
+    {
         return Ok((absolute.clone(), vec![absolute]));
     }
 
@@ -159,6 +167,13 @@ pub(super) fn plan_candidates(
         let Some(candidate) = append_suffix(&absolute, &suffix) else {
             continue;
         };
+        //= references/rfc/rfc6762.txt#section-21
+        //# To avoid this, a host MUST NOT append the search suffix ".local.", if
+        //# present, to any relative (partially qualified) host name containing
+        //# two or more labels.
+        if absolute.label_count() >= 2 && config.is_mdns_routed(&candidate) {
+            continue;
+        }
         if !names.contains(&candidate) {
             names.push(candidate);
         }

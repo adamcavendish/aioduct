@@ -24,6 +24,9 @@ use crate::dns::config::ValidatedDohEndpoint;
 use crate::dns::config::ValidatedTlsServerName;
 #[cfg(feature = "doh")]
 use crate::dns::doh_response::DohExchangeReply;
+use crate::dns::mdns::{
+    DEFAULT_MDNS_PORT, MDNS_IP_TTL, MDNS_MAX_RECV_BUF_LEN, MdnsInterfaceSnapshot,
+};
 use crate::dns::wire::{TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame, encode_tcp_frame};
 
 /// Maximum UDP datagram receive buffer capacity in octets (covers EDNS0 replies
@@ -117,6 +120,30 @@ impl hyper::rt::Write for AsyncIoTcpStream {
     }
 }
 
+/// IP address family selector for mDNS socket binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IpFamily {
+    V4,
+    V6,
+}
+
+impl IpFamily {
+    pub(super) const fn from_addr(addr: SocketAddr) -> Self {
+        match addr {
+            SocketAddr::V4(_) => Self::V4,
+            SocketAddr::V6(_) => Self::V6,
+        }
+    }
+}
+
+/// Socket blocking configuration requested by a transport adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SocketBlockingMode {
+    #[cfg(feature = "compio")]
+    Blocking,
+    NonBlocking,
+}
+
 /// Internal transport adapter driving UDP/TCP/TLS DNS exchanges and timers for
 /// one async runtime.
 ///
@@ -159,6 +186,67 @@ pub(super) trait DnsTransport: 'static {
         sock: &Self::UdpSocket,
         buf: Vec<u8>,
     ) -> impl Future<Output = (io::Result<usize>, Vec<u8>)>;
+
+    /// Bind an unconnected ephemeral UDP socket (guaranteed local port != 5353,
+    /// IP TTL/hop limit = 255, multicast loopback enabled) for RFC 6762 §5.1
+    /// one-shot Multicast DNS queries.
+    fn mdns_bind(_family: IpFamily) -> impl Future<Output = io::Result<Self::UdpSocket>> {
+        std::future::ready(Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "mDNS transport unsupported",
+        )))
+    }
+
+    /// Select the outbound IPv4 multicast egress interface (`IP_MULTICAST_IF`)
+    /// on an unconnected mDNS UDP socket (RFC 6762 §14).
+    fn mdns_set_multicast_if_v4(_sock: &Self::UdpSocket, _iface: Ipv4Addr) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Select the outbound IPv6 multicast egress interface (`IPV6_MULTICAST_IF`)
+    /// on an unconnected mDNS UDP socket (RFC 6762 §14).
+    fn mdns_set_multicast_if_v6(_sock: &Self::UdpSocket, _if_index: u32) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Transmit an owned DNS wire packet to `target` on an unconnected mDNS
+    /// UDP socket, returning the buffer alongside the write result.
+    fn mdns_send_to(
+        _sock: &Self::UdpSocket,
+        packet: Vec<u8>,
+        _target: SocketAddr,
+    ) -> impl Future<Output = (io::Result<usize>, Vec<u8>)> {
+        std::future::ready((
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "mDNS transport unsupported",
+            )),
+            packet,
+        ))
+    }
+
+    /// Receive a single UDP datagram (up to [`MDNS_MAX_RECV_BUF_LEN`] = 9000
+    /// octets per RFC 6762 §17) and its sender address from an unconnected
+    /// mDNS UDP socket into an owned buffer.
+    fn mdns_recv_from(
+        _sock: &Self::UdpSocket,
+        buf: Vec<u8>,
+    ) -> impl Future<Output = (io::Result<(usize, SocketAddr)>, Vec<u8>)> {
+        std::future::ready((
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "mDNS transport unsupported",
+            )),
+            buf,
+        ))
+    }
+
+    /// Optional synchronous interface-snapshot override used by deterministic
+    /// unit-test transports. Production transports return `None` and obtain
+    /// OS interface snapshots off-executor via [`super::engine::MdnsInterfaceCache`].
+    fn mdns_interfaces_override() -> Option<MdnsInterfaceSnapshot> {
+        None
+    }
 
     /// Probe the kernel-selected local source address (`Source(D)`) for
     /// `destination` without transmitting any network packets (RFC 6724 §6).
@@ -434,6 +522,82 @@ where
     }
 }
 
+/// Bind an unconnected ephemeral UDP socket configured for RFC 6762 §5.1
+/// one-shot Multicast DNS queries:
+/// - Explicitly avoids UDP source port `5353` (RFC 6762 §5.1).
+/// - Sets `IPV6_V6ONLY = true` for IPv6 sockets.
+/// - Sets IPv4 TTL / multicast TTL or IPv6 unicast / multicast hop limit to
+///   `255` (RFC 6762 §11) and enables multicast loopback so local-host mDNS
+///   responders receive queries.
+/// - Configures non-blocking mode when requested by poll-based runtimes.
+fn bind_mdns_std_socket(
+    family: IpFamily,
+    blocking_mode: SocketBlockingMode,
+) -> io::Result<std::net::UdpSocket> {
+    //= references/rfc/rfc6762.txt#section-5.1
+    //# These queries are typically
+    //# done using a high-numbered ephemeral UDP source port, but regardless
+    //# of whether they are sent from a dynamic port or from a fixed port,
+    //# these queries MUST NOT be sent using UDP source port 5353, since
+    //# using UDP source port 5353 signals the presence of a fully compliant
+    //# Multicast DNS querier, as described below.
+    let mut rejected = Vec::new();
+    for _ in 0..8 {
+        let domain = match family {
+            IpFamily::V4 => socket2::Domain::IPV4,
+            IpFamily::V6 => socket2::Domain::IPV6,
+        };
+        let sock =
+            socket2::Socket::new(domain, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
+        match family {
+            IpFamily::V6 => {
+                sock.set_only_v6(true)?;
+                sock.bind(&socket2::SockAddr::from(SocketAddr::from((
+                    Ipv6Addr::UNSPECIFIED,
+                    0,
+                ))))?;
+            }
+            IpFamily::V4 => {
+                sock.bind(&socket2::SockAddr::from(SocketAddr::from((
+                    Ipv4Addr::UNSPECIFIED,
+                    0,
+                ))))?;
+            }
+        }
+        let local_port = sock
+            .local_addr()?
+            .as_socket()
+            .map(|addr| addr.port())
+            .unwrap_or(0);
+        if local_port == DEFAULT_MDNS_PORT {
+            rejected.push(sock);
+            continue;
+        }
+        match family {
+            IpFamily::V6 => {
+                let _ = sock.set_unicast_hops_v6(MDNS_IP_TTL);
+                let _ = sock.set_multicast_hops_v6(MDNS_IP_TTL);
+                let _ = sock.set_multicast_loop_v6(true);
+            }
+            IpFamily::V4 => {
+                let _ = sock.set_ttl_v4(MDNS_IP_TTL);
+                let _ = sock.set_multicast_ttl_v4(MDNS_IP_TTL);
+                let _ = sock.set_multicast_loop_v4(true);
+            }
+        }
+        match blocking_mode {
+            SocketBlockingMode::NonBlocking => sock.set_nonblocking(true)?,
+            #[cfg(feature = "compio")]
+            SocketBlockingMode::Blocking => {}
+        }
+        return Ok(std::net::UdpSocket::from(sock));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "OS repeatedly assigned reserved mDNS source port 5353",
+    ))
+}
+
 /// Probe the OS routing table for `destination`'s kernel-selected source
 /// address using a short-lived non-reactor UDP socket without sending any
 /// packets (RFC 6724 §6 `Source(D)`).
@@ -484,6 +648,40 @@ impl DnsTransport for TokioTransport {
         buf.resize(UDP_RECV_BUF_LEN, 0);
         let res = sock.recv(&mut buf).await;
         if let Ok(n) = res {
+            buf.truncate(n);
+        }
+        (res, buf)
+    }
+
+    async fn mdns_bind(family: IpFamily) -> io::Result<Self::UdpSocket> {
+        let std_sock = bind_mdns_std_socket(family, SocketBlockingMode::NonBlocking)?;
+        tokio::net::UdpSocket::from_std(std_sock)
+    }
+
+    fn mdns_set_multicast_if_v4(sock: &Self::UdpSocket, iface: Ipv4Addr) -> io::Result<()> {
+        socket2::SockRef::from(sock).set_multicast_if_v4(&iface)
+    }
+
+    fn mdns_set_multicast_if_v6(sock: &Self::UdpSocket, if_index: u32) -> io::Result<()> {
+        socket2::SockRef::from(sock).set_multicast_if_v6(if_index)
+    }
+
+    async fn mdns_send_to(
+        sock: &Self::UdpSocket,
+        packet: Vec<u8>,
+        target: SocketAddr,
+    ) -> (io::Result<usize>, Vec<u8>) {
+        let res = sock.send_to(&packet, target).await;
+        (res, packet)
+    }
+
+    async fn mdns_recv_from(
+        sock: &Self::UdpSocket,
+        mut buf: Vec<u8>,
+    ) -> (io::Result<(usize, SocketAddr)>, Vec<u8>) {
+        buf.resize(MDNS_MAX_RECV_BUF_LEN, 0);
+        let res = sock.recv_from(&mut buf).await;
+        if let Ok((n, _)) = res {
             buf.truncate(n);
         }
         (res, buf)
@@ -578,6 +776,40 @@ impl DnsTransport for SmolTransport {
         (res, buf)
     }
 
+    async fn mdns_bind(family: IpFamily) -> io::Result<Self::UdpSocket> {
+        let std_sock = bind_mdns_std_socket(family, SocketBlockingMode::NonBlocking)?;
+        smol::net::UdpSocket::try_from(std_sock)
+    }
+
+    fn mdns_set_multicast_if_v4(sock: &Self::UdpSocket, iface: Ipv4Addr) -> io::Result<()> {
+        socket2::SockRef::from(sock).set_multicast_if_v4(&iface)
+    }
+
+    fn mdns_set_multicast_if_v6(sock: &Self::UdpSocket, if_index: u32) -> io::Result<()> {
+        socket2::SockRef::from(sock).set_multicast_if_v6(if_index)
+    }
+
+    async fn mdns_send_to(
+        sock: &Self::UdpSocket,
+        packet: Vec<u8>,
+        target: SocketAddr,
+    ) -> (io::Result<usize>, Vec<u8>) {
+        let res = sock.send_to(&packet, target).await;
+        (res, packet)
+    }
+
+    async fn mdns_recv_from(
+        sock: &Self::UdpSocket,
+        mut buf: Vec<u8>,
+    ) -> (io::Result<(usize, SocketAddr)>, Vec<u8>) {
+        buf.resize(MDNS_MAX_RECV_BUF_LEN, 0);
+        let res = sock.recv_from(&mut buf).await;
+        if let Ok((n, _)) = res {
+            buf.truncate(n);
+        }
+        (res, buf)
+    }
+
     fn probe_route(destination: SocketAddr) -> impl Future<Output = Option<SourceAddressInfo>> {
         std::future::ready(probe_route_std_udp(destination))
     }
@@ -666,6 +898,40 @@ impl DnsTransport for CompioTransport {
             buf.reserve_exact(UDP_RECV_BUF_LEN);
         }
         let res = sock.recv(buf).await;
+        (res.0, res.1)
+    }
+
+    async fn mdns_bind(family: IpFamily) -> io::Result<Self::UdpSocket> {
+        let std_sock = bind_mdns_std_socket(family, SocketBlockingMode::Blocking)?;
+        compio_net::UdpSocket::from_std(std_sock)
+    }
+
+    fn mdns_set_multicast_if_v4(sock: &Self::UdpSocket, iface: Ipv4Addr) -> io::Result<()> {
+        socket2::SockRef::from(sock).set_multicast_if_v4(&iface)
+    }
+
+    fn mdns_set_multicast_if_v6(sock: &Self::UdpSocket, if_index: u32) -> io::Result<()> {
+        socket2::SockRef::from(sock).set_multicast_if_v6(if_index)
+    }
+
+    async fn mdns_send_to(
+        sock: &Self::UdpSocket,
+        packet: Vec<u8>,
+        target: SocketAddr,
+    ) -> (io::Result<usize>, Vec<u8>) {
+        let res = sock.send_to(packet, target).await;
+        (res.0, res.1)
+    }
+
+    async fn mdns_recv_from(
+        sock: &Self::UdpSocket,
+        mut buf: Vec<u8>,
+    ) -> (io::Result<(usize, SocketAddr)>, Vec<u8>) {
+        buf.clear();
+        if buf.capacity() < MDNS_MAX_RECV_BUF_LEN {
+            buf.reserve_exact(MDNS_MAX_RECV_BUF_LEN);
+        }
+        let res = sock.recv_from(buf).await;
         (res.0, res.1)
     }
 
@@ -771,6 +1037,42 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
         buf.resize(UDP_RECV_BUF_LEN, 0);
         let res = sock.read_with(|inner| inner.recv(&mut buf)).await;
         if let Ok(n) = res {
+            buf.truncate(n);
+        }
+        (res, buf)
+    }
+
+    async fn mdns_bind(family: IpFamily) -> io::Result<Self::UdpSocket> {
+        let std_sock = bind_mdns_std_socket(family, SocketBlockingMode::NonBlocking)?;
+        async_io::Async::new(std_sock)
+    }
+
+    fn mdns_set_multicast_if_v4(sock: &Self::UdpSocket, iface: Ipv4Addr) -> io::Result<()> {
+        socket2::SockRef::from(sock.get_ref()).set_multicast_if_v4(&iface)
+    }
+
+    fn mdns_set_multicast_if_v6(sock: &Self::UdpSocket, if_index: u32) -> io::Result<()> {
+        socket2::SockRef::from(sock.get_ref()).set_multicast_if_v6(if_index)
+    }
+
+    async fn mdns_send_to(
+        sock: &Self::UdpSocket,
+        packet: Vec<u8>,
+        target: SocketAddr,
+    ) -> (io::Result<usize>, Vec<u8>) {
+        let res = sock
+            .write_with(|inner| inner.send_to(&packet, target))
+            .await;
+        (res, packet)
+    }
+
+    async fn mdns_recv_from(
+        sock: &Self::UdpSocket,
+        mut buf: Vec<u8>,
+    ) -> (io::Result<(usize, SocketAddr)>, Vec<u8>) {
+        buf.resize(MDNS_MAX_RECV_BUF_LEN, 0);
+        let res = sock.read_with(|inner| inner.recv_from(&mut buf)).await;
+        if let Ok((n, _)) = res {
             buf.truncate(n);
         }
         (res, buf)
@@ -1739,5 +2041,89 @@ mod tests {
         compio_runtime::Runtime::new()
             .unwrap()
             .block_on(verify_transport::<CompioTransport>());
+    }
+
+    #[test]
+    fn bind_mdns_std_socket_avoids_port_5353_and_sets_ttl_255() {
+        //= references/rfc/rfc6762.txt#section-5.1
+        //= type=test
+        //# These queries are typically
+        //# done using a high-numbered ephemeral UDP source port, but regardless
+        //# of whether they are sent from a dynamic port or from a fixed port,
+        //# these queries MUST NOT be sent using UDP source port 5353, since
+        //# using UDP source port 5353 signals the presence of a fully compliant
+        //# Multicast DNS querier, as described below.
+        let v4 = bind_mdns_std_socket(IpFamily::V4, SocketBlockingMode::NonBlocking)
+            .expect("binding ephemeral IPv4 mDNS UDP socket must succeed");
+        let v4_port = v4.local_addr().unwrap().port();
+        assert_ne!(v4_port, 0);
+        assert_ne!(v4_port, DEFAULT_MDNS_PORT);
+        let v4_ref = socket2::SockRef::from(&v4);
+        assert_eq!(v4_ref.ttl_v4().unwrap(), MDNS_IP_TTL);
+        assert_eq!(v4_ref.multicast_ttl_v4().unwrap(), MDNS_IP_TTL);
+        assert!(v4_ref.multicast_loop_v4().unwrap());
+
+        if let Ok(v6) = bind_mdns_std_socket(IpFamily::V6, SocketBlockingMode::NonBlocking) {
+            let v6_port = v6.local_addr().unwrap().port();
+            assert_ne!(v6_port, 0);
+            assert_ne!(v6_port, DEFAULT_MDNS_PORT);
+            let v6_ref = socket2::SockRef::from(&v6);
+            assert!(v6_ref.only_v6().unwrap());
+            assert_eq!(v6_ref.unicast_hops_v6().unwrap(), MDNS_IP_TTL);
+            assert_eq!(v6_ref.multicast_hops_v6().unwrap(), MDNS_IP_TTL);
+            assert!(v6_ref.multicast_loop_v6().unwrap());
+        }
+    }
+
+    #[test]
+    fn mdns_transport_adapters_roundtrip_and_configure_multicast_if() {
+        async fn verify_mdns<T: DnsTransport>() {
+            let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let peer_addr = peer.local_addr().unwrap();
+            let sock = T::mdns_bind(IpFamily::V4).await.unwrap();
+            let _ = T::mdns_set_multicast_if_v4(&sock, Ipv4Addr::LOCALHOST);
+            let (sent, mut buf) = T::mdns_send_to(&sock, b"mdns-ping".to_vec(), peer_addr).await;
+            assert_eq!(sent.unwrap(), 9);
+            assert_eq!(buf, b"mdns-ping");
+
+            let mut recv_buf = [0u8; 32];
+            let (n, from) = peer.recv_from(&mut recv_buf).unwrap();
+            assert_eq!(&recv_buf[..n], b"mdns-ping");
+            assert_ne!(from.port(), DEFAULT_MDNS_PORT);
+            peer.send_to(b"mdns-pong", from).unwrap();
+
+            buf.clear();
+            let (recv_res, returned) = T::mdns_recv_from(&sock, buf).await;
+            let (len, reply_from) = recv_res.unwrap();
+            assert_eq!(&returned[..len], b"mdns-pong");
+            assert_eq!(reply_from, peer_addr);
+            assert!(returned.capacity() >= MDNS_MAX_RECV_BUF_LEN);
+
+            if let Ok(v6_sock) = T::mdns_bind(IpFamily::V6).await {
+                // Exercise `IPV6_MULTICAST_IF` wiring (index 0 resets to OS default).
+                let _ = T::mdns_set_multicast_if_v6(&v6_sock, 0);
+            }
+        }
+
+        FakeRuntime::enter(|rt| {
+            rt.block_on(verify_mdns::<TestAsyncIoTransport>());
+        });
+
+        #[cfg(feature = "tokio")]
+        {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(verify_mdns::<TokioTransport>());
+        }
+
+        #[cfg(feature = "smol")]
+        smol::block_on(verify_mdns::<SmolTransport>());
+
+        #[cfg(feature = "compio")]
+        compio_runtime::Runtime::new()
+            .unwrap()
+            .block_on(verify_mdns::<CompioTransport>());
     }
 }

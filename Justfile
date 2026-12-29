@@ -227,8 +227,8 @@ miri:
         happy_eyeballs::driver::tests happy_eyeballs::machine::tests runtime::read_buf::tests \
         runtime::fake::tests runtime::time::tests clock::tests \
         observer::tests observer::transport::tests observer::continuation::tests \
-        dns::addr_select::tests dns::wire::tests dns::cache::tests dns::hosts::tests dns::doh_response::tests \
-        dns::system_conf::macos_resolver::tests dns::system_conf::nsswitch::tests \
+        dns::addr_select::tests dns::mdns::tests dns::wire::tests dns::cache::tests dns::hosts::tests dns::doh_response::tests \
+        dns::system_conf::macos_resolver::tests dns::system_conf::mdns_if::tests dns::system_conf::nsswitch::tests \
         dns::system_conf::resolv_conf::tests dns::system_conf::windows_parse::tests \
         dns::system_conf::windows_ffi::tests
 

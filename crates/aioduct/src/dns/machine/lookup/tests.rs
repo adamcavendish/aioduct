@@ -1,5 +1,5 @@
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,18 +9,20 @@ use crate::core::time::MonoTime;
 use crate::dns::DnsError;
 use crate::dns::addr_select::{AddressSelectionPolicy, SourceAddressInfo, SourceMobility};
 use crate::dns::cache::{
-    CacheEntryMeta, CacheKey, CacheScope, DnsCache, DnsCacheConfig, NegativeEntryInput,
+    CacheEntry, CacheEntryMeta, CacheKey, CacheScope, DnsCache, DnsCacheConfig, NegativeEntryInput,
     NegativeKind, PositiveEntryInput,
 };
 use crate::dns::config::{
-    CurrentSystemConfig, DomainRoute, LookupSource, NameServer, SystemConfigSnapshot,
+    CurrentSystemConfig, DnsConfig, DomainRoute, LookupSource, MdnsPolicy, NameServer,
+    NameServerProtocol, SystemConfigSnapshot, parse_doh_endpoint_url,
 };
 use crate::dns::hosts::HostsTable;
 use crate::dns::machine::exchange::{QueryTransport, QueryTransportKind, SeededDnsRng};
+use crate::dns::mdns::MDNS_IPV4_ADDR;
 use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{
-    DnsClass, Header, Message, Name, Opcode, Rcode, Rdata, Record, RecordType, SoaRecord, WireMode,
-    decode_message, encode_message,
+    DnsClass, Header, Message, Name, NsecRecord, Opcode, Rcode, Rdata, Record, RecordType,
+    SoaRecord, WireMode, decode_message, encode_message,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::endpoint_discovery::membership::{Membership, Publication};
@@ -3936,4 +3938,541 @@ fn mono_time_pre_zero_crossing_and_clock_overflow_valid_until() {
     ));
     assert_eq!(aaaa2_ans.valid_until, Some(MonoTime::MAX));
     assert!(env_max.cache.is_empty());
+}
+
+#[test]
+fn mdns_policy_routing_domain_route_precedence_and_search_list_security() {
+    //= references/rfc/rfc6762.txt#section-21
+    //= type=test
+    //# To avoid this, a host MUST NOT append the search suffix ".local.", if
+    //# present, to any relative (partially qualified) host name containing
+    //# two or more labels.
+    let take_for = |acts: Vec<LookupAction>, host: &str, rtype: RecordType| -> SentQuery {
+        let q = take_single_query(acts);
+        assert_eq!(q.qname(), &name(host));
+        assert_eq!(q.qtype(), rtype);
+        q
+    };
+
+    let unicast_srv: SocketAddr = "198.51.100.53:53".parse().unwrap();
+    let cluster_srv: SocketAddr = "198.51.100.99:53".parse().unwrap();
+
+    // 1. Default `MdnsPolicy::Disabled` sends `.local.` to unicast upstream.
+    let mut env_off = TestEnv::new(false);
+    assert_eq!(env_off.snapshot.config.mdns_policy(), MdnsPolicy::Disabled);
+    let (_m_off, acts_off) = env_off.start_resolve(
+        ResolveRequest::new("api.svc.cluster.local.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let q_off = take_for(acts_off, "api.svc.cluster.local.", RecordType::A);
+    assert_eq!(q_off.transport, QueryTransport::Udp);
+
+    // 2. `MdnsPolicy::Rfc6762` routes `.local.` and link-local reverse domains
+    //    to `QueryTransport::Mdns` with zero unicast leak, even when unicast
+    //    `name_servers` are configured or empty.
+    let mut env = TestEnv::new(false);
+    env.snapshot.config = DnsConfig::from_name_servers([NameServer::udp(unicast_srv).unwrap()])
+        .with_lookup_order([LookupSource::Dns])
+        .with_domain_route(
+            DomainRoute::new("cluster.local", [NameServer::udp(cluster_srv).unwrap()]).unwrap(),
+        )
+        .with_search(["local"])
+        .with_mdns(MdnsPolicy::Rfc6762);
+
+    // 2a. Explicit `DomainRoute("cluster.local")` overrides mDNS.
+    let (_m_route, acts_route) = env.start_resolve(
+        ResolveRequest::new("api.svc.cluster.local.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let q_route = take_for(acts_route, "api.svc.cluster.local.", RecordType::A);
+    assert_eq!(q_route.transport, QueryTransport::Udp);
+    assert_eq!(q_route.server.addr, cluster_srv);
+
+    // 2b. Sibling `.local.` routes to mDNS and NEVER falls back to unicast.
+    let (mut m_mdns, acts_mdns) = env.start_resolve(
+        ResolveRequest::new("printer.local.", 80).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let q_mdns = take_for(acts_mdns, "printer.local.", RecordType::A);
+    assert_eq!(q_mdns.transport, QueryTransport::Mdns);
+    assert_eq!(q_mdns.server.addr, MDNS_IPV4_ADDR);
+
+    // Timeout round 1 -> retry mDNS; timeout round 2 -> fail without ever querying unicast.
+    env.advance(Duration::from_secs(1));
+    m_mdns.handle_event(
+        LookupEvent::ExchangeTimeout {
+            id: q_mdns.id,
+            now: env.now,
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+    );
+    let q_retry = take_for(drain_actions(&mut m_mdns), "printer.local.", RecordType::A);
+    assert_eq!(q_retry.transport, QueryTransport::Mdns);
+    env.advance(Duration::from_secs(1));
+    m_mdns.handle_event(
+        LookupEvent::ExchangeTimeout {
+            id: q_retry.id,
+            now: env.now,
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+    );
+    let err = expect_finish_addresses(drain_actions(&mut m_mdns)).unwrap_err();
+    assert_eq!(err.dns(), Some(&DnsError::TimedOut));
+
+    // 2c. Link-local reverse domains (`254.169.in-addr.arpa.` and `8.e.f.ip6.arpa.`)
+    //     route to mDNS as well.
+    for rev in ["1.2.254.169.in-addr.arpa.", "1.0.0.0.8.e.f.ip6.arpa."] {
+        let (_m_rev, acts_rev) = env.start_resolve(
+            ResolveRequest::new(rev, 80).with_address_family(AddressFamily::Ipv4Only),
+        );
+        let q_rev = take_for(acts_rev, rev, RecordType::A);
+        assert_eq!(q_rev.transport, QueryTransport::Mdns);
+    }
+
+    // 2d. RFC 6762 §21: multi-label relative name (`www.example.com`) MUST NOT
+    //     append `.local.` from the search list; single-label `printer` MAY.
+    let (mut m_multi, acts_multi) = env.start_resolve(
+        ResolveRequest::new("www.example.com", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let q_multi = take_for(acts_multi, "www.example.com.", RecordType::A);
+    assert_eq!(q_multi.transport, QueryTransport::Udp);
+    let nx_acts = env.respond(
+        &mut m_multi,
+        &q_multi,
+        Rcode::NxDomain,
+        vec![],
+        vec![soa_rr("com.", 60, 60)],
+    );
+    // Must finish without issuing `www.example.com.local.` to mDNS!
+    assert!(expect_finish_addresses(nx_acts).is_err());
+
+    let (_m_single, acts_single) = env.start_resolve(
+        ResolveRequest::new("printer", 80).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let q_single = take_for(acts_single, "printer.local.", RecordType::A);
+    assert_eq!(q_single.transport, QueryTransport::Mdns);
+
+    // 2e. Works even with zero unicast name servers configured.
+    let mut env_empty = TestEnv::new(false);
+    env_empty.snapshot.config = DnsConfig::default()
+        .with_lookup_order([LookupSource::Dns])
+        .with_mdns(MdnsPolicy::Rfc6762);
+    let (_m_e, acts_e) = env_empty.start_resolve(
+        ResolveRequest::new("solo.local.", 80).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let q_e = take_for(acts_e, "solo.local.", RecordType::A);
+    assert_eq!(q_e.transport, QueryTransport::Mdns);
+}
+
+#[test]
+fn mdns_cache_scope_cname_boundary_ipv6_scope_id_and_protection_isolation() {
+    let take_for = |acts: Vec<LookupAction>, host: &str, rtype: RecordType| -> SentQuery {
+        let q = take_single_query(acts);
+        assert_eq!(q.qname(), &name(host));
+        assert_eq!(q.qtype(), rtype);
+        q
+    };
+
+    let doh_server = NameServer::new(
+        "198.51.100.44:443".parse().unwrap(),
+        NameServerProtocol::DoH {
+            endpoint: Arc::new(
+                parse_doh_endpoint_url("https://dns.example.test/dns-query").unwrap(),
+            ),
+        },
+    );
+
+    let mut env =
+        TestEnv::new(false).with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env.snapshot.config = DnsConfig::from_name_servers([doh_server])
+        .with_lookup_order([LookupSource::Dns])
+        .with_trust_ad(true)
+        .with_mdns(MdnsPolicy::Rfc6762);
+
+    // 1. Even with global DoH + `trust_ad(true)`, `.local.` is NEVER considered
+    //    cryptographically protected DNS (RFC 9460 §3.1 + RFC 6762 §18.9).
+    let local_req = ResolveRequest::new("device.local.", 443);
+    assert!(!is_resolve_pre_query_protected(
+        &local_req,
+        &env.snapshot,
+        &env.view
+    ));
+    let global_req = ResolveRequest::new("api.example.com.", 443);
+    assert!(is_resolve_pre_query_protected(
+        &global_req,
+        &env.snapshot,
+        &env.view
+    ));
+
+    // 2. Link-local IPv6 `AAAA` answer over mDNS inherits responder's `scope_id`
+    //    on BOTH the initial live response AND subsequent cached hits (clamped
+    //    to <= 10s per RFC 6762 §6.7).
+    let (mut m, acts) = env.start_resolve(
+        ResolveRequest::new("fe80host.local.", 8080).with_address_family(AddressFamily::Ipv6Only),
+    );
+    let q = take_for(acts, "fe80host.local.", RecordType::Aaaa);
+    assert_eq!(q.transport, QueryTransport::Mdns);
+
+    let link_local_responder =
+        SocketAddr::V6(SocketAddrV6::new("fe80::1234".parse().unwrap(), 5353, 0, 7));
+    let v6_reply = encode_message(
+        &Message {
+            header: crate::dns::wire::Header {
+                id: q.message.header.id,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: true,
+                tc: false,
+                rd: false,
+                ra: false,
+                z: false,
+                ad: true, // MUST be ignored on mDNS
+                cd: false,
+                rcode: Rcode::NoError,
+                qdcount: 1,
+                ancount: 1,
+                nscount: 0,
+                arcount: 0,
+            },
+            questions: q.message.questions.clone(),
+            answers: vec![aaaa_rr("fe80host.local.", 3600, "fe80::1234")],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+            edns: None,
+        },
+        WireMode::Multicast,
+    )
+    .unwrap();
+    m.handle_event(
+        LookupEvent::ExchangeResponse {
+            id: q.id,
+            from: link_local_responder,
+            transport: QueryTransportKind::Mdns,
+            packet: &v6_reply,
+            now: env.now,
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+    );
+    let addrs = expect_finish_addresses(drain_actions(&mut m)).unwrap();
+    let expected_sa = SocketAddr::V6(SocketAddrV6::new("fe80::1234".parse().unwrap(), 8080, 0, 7));
+    assert_eq!(addrs, vec![expected_sa]);
+
+    // Cache hit at t+5s preserves scope_id and `authenticated_data == false`,
+    // and expires at t+10s due to RFC 6762 §6.7 clamping.
+    let cached_key = CacheKey::new(name("fe80host.local."), RecordType::Aaaa, CacheScope::Mdns);
+    let entry = env
+        .cache
+        .lookup(&cached_key, env.now.plus(Duration::from_secs(5)))
+        .expect("mDNS answer must be cached under CacheScope::Mdns");
+    match entry {
+        CacheEntry::Positive(pos) => {
+            assert!(!pos.authenticated_data, "mDNS must never set AD=true");
+            assert_eq!(pos.valid_until, env.now.plus(Duration::from_secs(10)));
+        }
+        other => panic!("expected positive cache entry, got {other:?}"),
+    }
+    env.advance(Duration::from_secs(5));
+    let (_m_cached, acts_cached) = env.start_resolve(
+        ResolveRequest::new("fe80host.local.", 8080).with_address_family(AddressFamily::Ipv6Only),
+    );
+    assert_eq!(
+        expect_finish_addresses(acts_cached).unwrap(),
+        vec![expected_sa]
+    );
+    assert!(
+        env.cache
+            .lookup(&cached_key, env.now.plus(Duration::from_secs(5)))
+            .is_none(),
+        "RFC 6762 §6.7 clamped 10s mDNS entry must expire at t+10s"
+    );
+
+    // 3. CNAME boundary isolation: an mDNS responder answering
+    //    `evil.local. CNAME bank.example.com.` + forged `bank.example.com. A`
+    //    MUST NOT poison `CacheScope::Global` and must chase `bank.example.com.`
+    //    over the configured upstream instead.
+    let (mut m_cname, acts_cname) = env.start_resolve(
+        ResolveRequest::new("evil.local.", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let q_cname = take_for(acts_cname, "evil.local.", RecordType::A);
+    assert_eq!(q_cname.transport, QueryTransport::Mdns);
+
+    let poison_reply = encode_message(
+        &Message {
+            header: crate::dns::wire::Header {
+                id: q_cname.message.header.id,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: true,
+                tc: false,
+                rd: false,
+                ra: false,
+                z: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qdcount: 1,
+                ancount: 2,
+                nscount: 0,
+                arcount: 0,
+            },
+            questions: q_cname.message.questions.clone(),
+            answers: vec![
+                cname_rr("evil.local.", 120, "bank.example.com."),
+                a_rr("bank.example.com.", 120, "192.168.1.250"),
+            ],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+            edns: None,
+        },
+        WireMode::Multicast,
+    )
+    .unwrap();
+    m_cname.handle_event(
+        LookupEvent::ExchangeResponse {
+            id: q_cname.id,
+            from: "192.168.1.250:5353".parse().unwrap(),
+            transport: QueryTransportKind::Mdns,
+            packet: &poison_reply,
+            now: env.now,
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+    );
+    let follow_up = take_for(
+        drain_actions(&mut m_cname),
+        "bank.example.com.",
+        RecordType::A,
+    );
+    assert!(
+        matches!(follow_up.transport, QueryTransport::DoH { .. }),
+        "cross-scope CNAME from mDNS must chase global target on upstream DoH, got {:?}",
+        follow_up.transport
+    );
+    assert!(
+        env.cache
+            .lookup(
+                &CacheKey::new(name("bank.example.com."), RecordType::A, CacheScope::Global),
+                env.now,
+            )
+            .is_none(),
+        "forged global A record inside mDNS packet must not poison Global cache"
+    );
+
+    // 4. Unqualified `printer.local` (no trailing dot!) with `search = ["corp.example.com"]`
+    //    and `ndots = 5` MUST NOT expand to `printer.local.corp.example.com.` or
+    //    falsely claim protected DNS (RFC 6762 §§3, 22.1).
+    env.snapshot.config = env
+        .snapshot
+        .config
+        .clone()
+        .with_search(["corp.example.com"])
+        .with_ndots(5);
+    assert!(!is_resolve_pre_query_protected(
+        &ResolveRequest::new("printer.local", 443),
+        &env.snapshot,
+        &env.view,
+    ));
+    let (_m_unqual, acts_unqual) = env.start_resolve(
+        ResolveRequest::new("printer.local", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let q_unqual = take_for(acts_unqual, "printer.local.", RecordType::A);
+    assert_eq!(q_unqual.transport, QueryTransport::Mdns);
+
+    // 5. Synthesized RFC 6762 §6.1 NSEC under `EndpointQuery` yields `EndpointOutcome::NoData`
+    //    (NOT `Failed`), caches for <= 10s, and settles in-packet `CNAME + NSEC` in one RTT.
+    let mut eq = endpoint_query("v4only-device.local.");
+    eq.address_family = AddressFamily::Ipv6Only;
+    let (mut m_ep, acts_ep) = env.start_endpoints(eq.clone());
+    let q_ep = take_for(acts_ep, "v4only-device.local.", RecordType::Aaaa);
+    let nsec_reply = encode_message(
+        &Message {
+            header: Header {
+                id: q_ep.message.header.id,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: true,
+                tc: false,
+                rd: false,
+                ra: false,
+                z: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qdcount: 1,
+                ancount: 1,
+                nscount: 0,
+                arcount: 0,
+            },
+            questions: q_ep.message.questions.clone(),
+            answers: vec![Record::new(
+                name("v4only-device.local."),
+                DnsClass::In,
+                120,
+                Rdata::Nsec(NsecRecord::from_types(
+                    name("v4only-device.local."),
+                    &[RecordType::A],
+                )),
+            )],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+            edns: None,
+        },
+        WireMode::Multicast,
+    )
+    .unwrap();
+    m_ep.handle_event(
+        LookupEvent::ExchangeMdnsResponse {
+            id: q_ep.id,
+            from: "192.168.1.40:5353".parse().unwrap(),
+            scope_id: 4,
+            packet: &nsec_reply,
+            now: env.now,
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+    );
+    let ep_ans = expect_single_answer_and_finish(drain_actions(&mut m_ep));
+    assert!(
+        matches!(ep_ans.outcome, EndpointOutcome::NoData),
+        "mDNS synthesized NSEC must yield EndpointOutcome::NoData, got {:?}",
+        ep_ans.outcome
+    );
+    assert_eq!(
+        ep_ans.valid_until,
+        Some(env.now.plus(Duration::from_secs(10)))
+    );
+    // Subsequent lookup within 10s hits cached mDNS NoData with 0 wire queries.
+    let (_m_ep2, acts_ep2) = env.start_endpoints(eq);
+    let ep_ans2 = expect_single_answer_and_finish(acts_ep2);
+    assert!(matches!(ep_ans2.outcome, EndpointOutcome::NoData));
+
+    // 6. IPv4 mDNS responder answering `AAAA fe80::...` with inferred `scope_id`
+    //    preserves `scope_id` on both live and cached answers.
+    let (mut m_v4s, acts_v4s) = env.start_resolve(
+        ResolveRequest::new("dual-v4reply.local.", 8080)
+            .with_address_family(AddressFamily::Ipv6Only),
+    );
+    let q_v4s = take_for(acts_v4s, "dual-v4reply.local.", RecordType::Aaaa);
+    let v4_v6_reply = encode_message(
+        &Message {
+            header: Header {
+                id: q_v4s.message.header.id,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: true,
+                tc: false,
+                rd: false,
+                ra: false,
+                z: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qdcount: 1,
+                ancount: 1,
+                nscount: 0,
+                arcount: 0,
+            },
+            questions: q_v4s.message.questions.clone(),
+            answers: vec![aaaa_rr("dual-v4reply.local.", 120, "fe80::5555")],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+            edns: None,
+        },
+        WireMode::Multicast,
+    )
+    .unwrap();
+    m_v4s.handle_event(
+        LookupEvent::ExchangeMdnsResponse {
+            id: q_v4s.id,
+            from: "192.168.1.55:5353".parse().unwrap(),
+            scope_id: 6,
+            packet: &v4_v6_reply,
+            now: env.now,
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+    );
+    let expected_v4s = SocketAddr::V6(SocketAddrV6::new("fe80::5555".parse().unwrap(), 8080, 0, 6));
+    assert_eq!(
+        expect_finish_addresses(drain_actions(&mut m_v4s)).unwrap(),
+        vec![expected_v4s]
+    );
+    let (_m_v4s_cached, acts_v4s_cached) = env.start_resolve(
+        ResolveRequest::new("dual-v4reply.local.", 8080)
+            .with_address_family(AddressFamily::Ipv6Only),
+    );
+    assert_eq!(
+        expect_finish_addresses(acts_v4s_cached).unwrap(),
+        vec![expected_v4s]
+    );
+
+    // 7. When caching is disabled (`max_entries = 0`) and `min_positive_ttl` > 10s,
+    //    mDNS `EndpointAnswer::valid_until` still honors the RFC 6762 §6.7 10s
+    //    cap and never extends `TTL == 0` goodbye records.
+    let mut disabled_env = TestEnv::new(true);
+    disabled_env.snapshot.config = env.snapshot.config.clone();
+    disabled_env.cache = DnsCache::new(
+        DnsCacheConfig::default()
+            .with_max_entries(0)
+            .with_min_positive_ttl(Duration::from_secs(60)),
+    );
+    for (host, ttl, expected_delta) in [
+        ("goodbye-disabled.local.", 0u32, Duration::ZERO),
+        ("clamped-disabled.local.", 120u32, Duration::from_secs(10)),
+    ] {
+        let mut eq = endpoint_query(host);
+        eq.address_family = AddressFamily::Ipv4Only;
+        let (mut m, acts) = disabled_env.start_endpoints(eq);
+        let q = take_for(acts, host, RecordType::A);
+        let reply = encode_message(
+            &Message {
+                header: Header {
+                    id: q.message.header.id,
+                    qr: true,
+                    opcode: Opcode::Query,
+                    aa: true,
+                    tc: false,
+                    rd: false,
+                    ra: false,
+                    z: false,
+                    ad: false,
+                    cd: false,
+                    rcode: Rcode::NoError,
+                    qdcount: 1,
+                    ancount: 1,
+                    nscount: 0,
+                    arcount: 0,
+                },
+                questions: q.message.questions,
+                answers: vec![a_rr(host, ttl, "192.168.1.88")],
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
+            },
+            WireMode::Multicast,
+        )
+        .unwrap();
+        m.handle_event(
+            LookupEvent::ExchangeMdnsResponse {
+                id: q.id,
+                from: "192.168.1.88:5353".parse().unwrap(),
+                scope_id: 0,
+                packet: &reply,
+                now: disabled_env.now,
+            },
+            &mut disabled_env.cache,
+            &mut disabled_env.tracker,
+            &mut disabled_env.rng,
+        );
+        let ans = expect_single_answer_and_finish(drain_actions(&mut m));
+        assert_eq!(ans.valid_until, Some(disabled_env.now.plus(expected_delta)));
+    }
 }

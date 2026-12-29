@@ -22,7 +22,7 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `brotli`              | brotli                                      | Stable       | Brotli response decompression                                                                                      |
 | `zstd`                | zstd                                        | Stable       | Zstd response decompression                                                                                        |
 | `blocking`            | selected native runtime                     | Stable       | Synchronous wrapper for Tokio, smol, or compio clients                                                             |
-| `dns`                 | none                                        | Stable       | Runtime-agnostic Sans-IO DNS resolver (UDP and TCP; works across tokio, smol, compio, and blocking)                |
+| `dns`                 | socket2 (native)                            | Stable       | Runtime-agnostic Sans-IO DNS resolver (UDP, TCP, and opt-in RFC 6762 mDNS; works across tokio, smol, compio, and blocking) |
 | `doh`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-HTTPS (RFC 8484; requires one rustls provider, works across all native runtimes) |
 | `dot`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-TLS (RFC 7858; requires one rustls provider, works across all native runtimes)   |
 | `tower`               | tower-service, tower-layer                  | Stable       | Tower Service/Layer integration                                                                                    |

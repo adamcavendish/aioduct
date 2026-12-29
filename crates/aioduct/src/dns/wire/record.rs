@@ -176,6 +176,120 @@ pub(crate) struct SoaRecord {
     pub(crate) minimum: u32,
 }
 
+/// Next Secure (`NSEC`, `TYPE47`) record payload used for RFC 6762 §6.1
+/// Multicast DNS negative assertions (and RFC 4034 §4.1 Type Bit Maps).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NsecRecord {
+    /// Next Domain Name field (ignored on reception in Multicast DNS per
+    /// RFC 6762 §6.1).
+    pub(crate) next_domain_name: Name,
+    /// Ordered `(window_block, bitmap)` pairs where `bitmap.len()` is in
+    /// `1..=32` and `window_block` is strictly increasing (RFC 4034 §4.1.2).
+    pub(crate) type_bit_maps: Vec<(u8, Vec<u8>)>,
+}
+
+impl NsecRecord {
+    /// Construct an [`NsecRecord`] encoding the given `types` in canonical
+    /// strictly-increasing window-block order (RFC 4034 §4.1.2).
+    #[cfg(test)]
+    pub(crate) fn from_types(next_domain_name: Name, types: &[RecordType]) -> Self {
+        let mut windows: std::collections::BTreeMap<u8, Vec<u8>> =
+            std::collections::BTreeMap::new();
+        for &rtype in types {
+            let code = rtype.to_u16();
+            let window = (code >> 8) as u8;
+            let low = (code & 0xFF) as u8;
+            let byte_idx = usize::from(low / 8);
+            let bit_mask = 0x80u8 >> (low % 8);
+            let bitmap = windows.entry(window).or_default();
+            if bitmap.len() <= byte_idx {
+                bitmap.resize(byte_idx + 1, 0);
+            }
+            bitmap[byte_idx] |= bit_mask;
+        }
+        Self {
+            next_domain_name,
+            type_bit_maps: windows.into_iter().collect(),
+        }
+    }
+
+    /// Decode RFC 4034 §4.1.2 / RFC 6762 §6.1 Type Bit Maps from `bytes`,
+    /// returning `None` if any window block is malformed, out of order,
+    /// empty, exceeds 32 octets, has trailing zero octets, or truncates.
+    pub(crate) fn decode_type_bit_maps(bytes: &[u8]) -> Option<Vec<(u8, Vec<u8>)>> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut blocks = Vec::new();
+        let mut pos = 0usize;
+        let mut prev_window: Option<u8> = None;
+        while pos < bytes.len() {
+            let window = *bytes.get(pos)?;
+            let len = usize::from(*bytes.get(pos + 1)?);
+            if len == 0 || len > 32 {
+                return None;
+            }
+            if prev_window.is_some_and(|prev| window <= prev) {
+                return None;
+            }
+            let bitmap_start = pos + 2;
+            let bitmap_end = bitmap_start.checked_add(len)?;
+            let bitmap = bytes.get(bitmap_start..bitmap_end)?;
+            // RFC 4034 §4.1.2: trailing zero octets are disallowed in a bitmap.
+            if *bitmap.last()? == 0 {
+                return None;
+            }
+            blocks.push((window, bitmap.to_vec()));
+            prev_window = Some(window);
+            pos = bitmap_end;
+        }
+        Some(blocks)
+    }
+
+    /// Return `true` if `rtype`'s bit is set in this NSEC record's Type Bit
+    /// Maps (RFC 4034 §4.1.2).
+    pub(crate) fn contains_type(&self, rtype: RecordType) -> bool {
+        let code = rtype.to_u16();
+        let target_window = (code >> 8) as u8;
+        let low = (code & 0xFF) as u8;
+        let byte_idx = usize::from(low / 8);
+        let bit_mask = 0x80u8 >> (low % 8);
+        self.type_bit_maps
+            .iter()
+            .find(|(window, _)| *window == target_window)
+            .and_then(|(_, bitmap)| bitmap.get(byte_idx))
+            .is_some_and(|&byte| (byte & bit_mask) != 0)
+    }
+
+    /// Return `true` if at least one non-pseudo RR type bit is set in any
+    /// window block, ignoring RFC 4034 §4.1.2 / RFC 6895 §3.1 pseudo-types and
+    /// reserved QTYPE/Meta-TYPE ranges (`TYPE0`, `OPT=41`, `128..=255`, and
+    /// `65535`).
+    pub(crate) fn has_any_non_pseudo_type(&self) -> bool {
+        for &(window, ref bitmap) in &self.type_bit_maps {
+            for (byte_idx, &byte) in bitmap.iter().enumerate() {
+                if byte == 0 {
+                    continue;
+                }
+                if window != 0 && window != 255 {
+                    return true;
+                }
+                for bit in 0..8u8 {
+                    if (byte & (0x80u8 >> bit)) == 0 {
+                        continue;
+                    }
+                    let code = (u16::from(window) << 8) | ((byte_idx as u16) * 8 + u16::from(bit));
+                    let is_pseudo_or_reserved = matches!(code, 0 | 41 | 128..=255 | 65535);
+                    if !is_pseudo_or_reserved {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
 /// Single TLV option carried inside an EDNS0 OPT record (RFC 6891 §6.1.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EdnsOption {
@@ -248,6 +362,8 @@ pub(crate) enum Rdata {
     Aaaa(Ipv6Addr),
     Cname(Name),
     Soa(SoaRecord),
+    /// Next Secure (`TYPE47`) RR decoded in Multicast DNS mode (RFC 6762 §6.1).
+    Nsec(NsecRecord),
     /// General-purpose Service Binding RR (`TYPE64`, RFC 9460 §2).
     Svcb(SvcbRecord),
     /// HTTP-specific SVCB-compatible RR (`TYPE65`, RFC 9460 §9).
@@ -276,6 +392,7 @@ impl Rdata {
             Self::Aaaa(_) => RecordType::Aaaa,
             Self::Cname(_) => RecordType::Cname,
             Self::Soa(_) => RecordType::Soa,
+            Self::Nsec(_) => RecordType::Nsec,
             Self::Svcb(_) => RecordType::Svcb,
             Self::Https(_) => RecordType::Https,
             Self::MalformedSvcb { rtype } => *rtype,

@@ -897,15 +897,130 @@ SPECIFICATION: references/rfc/rfc6761.txt
     TEXT[!SHOULD,implementation,test]:        localhost names to their configured caching DNS server(s).
 
 SPECIFICATION: references/rfc/rfc6762.txt
+  SECTION: [Multicast DNS Names](#section-3)
+    TEXT[implementation,test]:    Any DNS query for a name ending with ".local." MUST be sent to the
+    TEXT[implementation,test]:    mDNS IPv4 link-local multicast address 224.0.0.251 (or its IPv6
+    TEXT[implementation,test]:    equivalent FF02::FB).
+
+  SECTION: [Reverse Address Mapping](#section-4)
+    TEXT[implementation,test]:       Any DNS query for a name ending with "254.169.in-addr.arpa." MUST
+    TEXT[implementation,test]:       be sent to the mDNS IPv4 link-local multicast address 224.0.0.251
+    TEXT[implementation,test]:       or the mDNS IPv6 multicast address FF02::FB.
+    TEXT[implementation,test]:       Likewise, any DNS query for a name within the reverse mapping
+    TEXT[implementation,test]:       domains for IPv6 link-local addresses ("8.e.f.ip6.arpa.",
+    TEXT[implementation,test]:       "9.e.f.ip6.arpa.", "a.e.f.ip6.arpa.", and "b.e.f.ip6.arpa.") MUST
+    TEXT[implementation,test]:       be sent to the mDNS IPv6 link-local multicast address FF02::FB or
+    TEXT[implementation,test]:       the mDNS IPv4 link-local multicast address 224.0.0.251.
+
+  SECTION: [One-Shot Multicast DNS Queries](#section-5.1)
+    TEXT[implementation,test]: These queries are typically
+    TEXT[implementation,test]:    done using a high-numbered ephemeral UDP source port, but regardless
+    TEXT[implementation,test]:    of whether they are sent from a dynamic port or from a fixed port,
+    TEXT[implementation,test]:    these queries MUST NOT be sent using UDP source port 5353, since
+    TEXT[implementation,test]:    using UDP source port 5353 signals the presence of a fully compliant
+    TEXT[implementation,test]:    Multicast DNS querier, as described below.
+
   SECTION: [Questions Requesting Unicast Responses](#section-5.4)
     TEXT[implementation,test]: Multicast DNS defines the top bit in the class field of a DNS
     TEXT[implementation,test]:    question as the unicast-response bit.
+
+  SECTION: [Responding](#section-6)
+    TEXT[implementation,test]:    The source UDP port in all Multicast DNS responses MUST be 5353 (the
+    TEXT[implementation,test]:    well-known port assigned to mDNS).  Multicast DNS implementations
+    TEXT[implementation,test]:    MUST silently ignore any Multicast DNS responses they receive where
+    TEXT[implementation,test]:    the source UDP port is not 5353.
+
+  SECTION: [Negative Responses](#section-6.1)
+    TEXT[implementation,test]: A Multicast DNS implementation MUST NOT ignore an entire
+    TEXT[implementation,test]:    message just because that message contains one or more NSEC record(s)
+    TEXT[implementation,test]:    that the Multicast DNS implementation cannot parse.
+    TEXT[implementation,test]:    To help differentiate these synthesized NSEC records (generated
+    TEXT[implementation,test]:    programmatically on-the-fly) from conventional Unicast DNS NSEC
+    TEXT[implementation,test]:    records (which actually exist in a signed DNS zone), the synthesized
+    TEXT[implementation,test]:    Multicast DNS NSEC records MUST NOT have the NSEC bit set in the Type
+    TEXT[implementation,test]:    Bit Map, whereas conventional Unicast DNS NSEC records do have the
+    TEXT[implementation,test]:    NSEC bit set.
+
+  SECTION: [Legacy Unicast Responses](#section-6.7)
+    TEXT[implication,test]:    The resource record TTL given in a legacy unicast response SHOULD NOT
+    TEXT[implication,test]:    be greater than ten seconds, even if the true TTL of the Multicast
+    TEXT[implication,test]:    DNS resource record is higher.
 
   SECTION: [Announcements to Flush Outdated Cache Entries](#section-10.2)
     TEXT[implementation,test]: the host sets the most
     TEXT[implementation,test]:    significant bit of the rrclass field of the resource record.  This
     TEXT[implementation,test]:    bit, the cache-flush bit, tells neighboring hosts that this is not a
     TEXT[implementation,test]:    shared record type.
+
+  SECTION: [Source Address Check](#section-11)
+    TEXT[implementation,test]:    A host sending Multicast DNS queries to a link-local destination
+    TEXT[implementation,test]:    address (including the 224.0.0.251 and FF02::FB link-local multicast
+    TEXT[implementation,test]:    addresses) MUST only accept responses to that query that originate
+    TEXT[implementation,test]:    from the local link, and silently discard any other response packets.
+
+  SECTION: [Multicast DNS Message Size](#section-17)
+    TEXT[implementation,test]:    Even when fragmentation is used, a Multicast DNS packet, including IP
+    TEXT[implementation,test]:    and UDP headers, MUST NOT exceed 9000 bytes.
+
+  SECTION: [ID (Query Identifier)](#section-18.1)
+    TEXT[implementation,test]:    In legacy unicast response messages generated specifically in
+    TEXT[implementation,test]:    response to a particular (unicast or multicast) query, the Query
+    TEXT[implementation,test]:    Identifier MUST match the ID from the query message.
+
+  SECTION: [OPCODE](#section-18.3)
+    TEXT[implementation,test]: Multicast DNS messages received with an
+    TEXT[implementation,test]:    OPCODE other than zero MUST be silently ignored.
+
+  SECTION: [RD (Recursion Desired) Bit](#section-18.6)
+    TEXT[implementation,test]:    In both multicast query and multicast response messages, the
+    TEXT[implementation,test]:    Recursion Desired bit SHOULD be zero on transmission, and MUST be
+    TEXT[implementation,test]:    ignored on reception.
+
+  SECTION: [AD (Authentic Data) Bit](#section-18.9)
+    TEXT[implementation,test]:    In both multicast query and multicast response messages, the
+    TEXT[implementation,test]:    Authentic Data bit [RFC2535] MUST be zero on transmission, and MUST
+    TEXT[implementation,test]:    be ignored on reception.
+
+  SECTION: [CD (Checking Disabled) Bit](#section-18.10)
+    TEXT[implementation,test]:    In both multicast query and multicast response messages, the Checking
+    TEXT[implementation,test]:    Disabled bit [RFC2535] MUST be zero on transmission, and MUST be
+    TEXT[implementation,test]:    ignored on reception.
+
+  SECTION: [RCODE (Response Code)](#section-18.11)
+    TEXT[implementation,test]: Multicast DNS messages received
+    TEXT[implementation,test]:    with non-zero Response Codes MUST be silently ignored.
+
+  SECTION: [Name Compression](#section-18.14)
+    TEXT[implementation,test]:    Implementations receiving Multicast DNS messages MUST correctly
+    TEXT[implementation,test]:    decode compressed names appearing in the Question Section, and
+    TEXT[implementation,test]:    compressed names of resource records appearing in other sections.
+    TEXT[implementation,test,todo]:    In addition, implementations MUST correctly decode compressed names
+    TEXT[implementation,test,todo]:    appearing within the *rdata* of the rrtypes listed above.
+
+  SECTION: [IPv6 Considerations](#section-20)
+    TEXT[implementation,test]:    A dual-stack (v4/v6) host can participate in both ".local." zones,
+    TEXT[implementation,test]:    and should register its name(s) and perform its lookups both using
+    TEXT[implementation,test]:    IPv4 and IPv6.  This enables it to reach, and be reached by, both
+    TEXT[implementation,test]:    IPv4-only and IPv6-only hosts.
+
+  SECTION: [Security Considerations](#section-21)
+    TEXT[implementation,test]: To
+    TEXT[implementation,test]:    avoid this, a host MUST NOT append the search suffix ".local.", if
+    TEXT[implementation,test]:    present, to any relative (partially qualified) host name containing
+    TEXT[implementation,test]:    two or more labels.
+
+  SECTION: [IANA Considerations](#section-22)
+    TEXT[implementation,test]:    IANA has allocated the UDP port 5353 for the Multicast DNS protocol
+    TEXT[implementation,test]:    described in this document [SN].
+    TEXT[implementation,test]:    IANA has allocated the IPv4 link-local multicast address 224.0.0.251
+    TEXT[implementation,test]:    for the use described in this document [MC4].
+    TEXT[implementation,test]:    IANA has allocated the IPv6 multicast address set FF0X::FB (where "X"
+    TEXT[implementation,test]:    indicates any hexadecimal digit from '1' to 'F') for the use
+    TEXT[implementation,test]:    described in this document [MC6].  Only address FF02::FB (link-local
+    TEXT[implementation,test]:    scope) is currently in use by deployed software, but it is possible
+    TEXT[implementation,test]:    that in the future implementers may experiment with Multicast DNS
+    TEXT[implementation,test]:    using larger-scoped addresses, such as FF05::FB (site-local scope)
+    TEXT[implementation,test]:    [RFC4291].
 
 SPECIFICATION: references/rfc/rfc6797.txt
   SECTION: [Strict-Transport-Security HTTP Response Header Field](#section-6.1)

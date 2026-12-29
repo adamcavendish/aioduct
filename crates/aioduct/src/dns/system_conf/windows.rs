@@ -4,29 +4,24 @@
 
 use std::env;
 use std::ffi::c_void;
-use std::io;
 use std::iter;
-use std::mem::{align_of, offset_of, size_of};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS};
+use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_FRIENDLY_NAME, GAA_FLAG_SKIP_MULTICAST,
-    GAA_FLAG_SKIP_UNICAST, GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
-    IP_ADAPTER_DNS_SERVER_ADDRESS_XP, IP_ADAPTER_DNS_SUFFIX, IP_ADAPTER_IPV4_ENABLED,
-    IP_ADAPTER_IPV6_ENABLED,
+    GAA_FLAG_SKIP_UNICAST, IP_ADAPTER_ADDRESSES_LH, IP_ADAPTER_DNS_SERVER_ADDRESS_XP,
+    IP_ADAPTER_DNS_SUFFIX, IP_ADAPTER_IPV4_ENABLED, IP_ADAPTER_IPV6_ENABLED,
 };
 use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
-use windows_sys::Win32::Networking::WinSock::{
-    AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6, SOCKET_ADDRESS,
-};
+use windows_sys::Win32::Networking::WinSock::SOCKET_ADDRESS;
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 
 use super::windows_ffi::{
-    MAX_LINKED_LIST_NODES, MAX_PWSTR_UNITS, RawSockAddrIn, RawSockAddrIn6, WINSOCK_AF_INET,
-    WINSOCK_AF_INET6, parse_raw_sockaddr, read_pwstr_bounded, walk_linked_list,
+    MAX_LINKED_LIST_NODES, MAX_PWSTR_UNITS, fetch_adapter_addresses_buf, parse_raw_sockaddr,
+    read_pwstr_bounded, walk_linked_list,
 };
 use super::windows_parse::{
     WindowsAdapterDns, build_windows_search_domains, decode_utf16_nul_terminated,
@@ -36,9 +31,6 @@ use super::{ReloadOutcome, ReloadStamp, read_hosts_file_optional};
 use crate::AioductError;
 use crate::dns::config::{DnsConfig, SystemConfigSnapshot};
 
-const INITIAL_ADAPTER_BUF_BYTES: u32 = 16 * 1024;
-const MAX_ADAPTER_BUF_BYTES: u32 = 16 * 1024 * 1024;
-const MAX_ADAPTER_RETRIES: usize = 5;
 const MAX_REGISTRY_VALUE_BYTES: u32 = 64 * 1024;
 
 const GP_DNS_CLIENT_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows NT\DNSClient";
@@ -81,64 +73,19 @@ pub(super) fn reload_system_conf_if_changed(
 }
 
 fn load_windows_adapters() -> Result<Vec<WindowsAdapterDns>, AioductError> {
-    const {
-        assert!(align_of::<IP_ADAPTER_ADDRESSES_LH>() <= align_of::<u64>());
-    }
-
     let flags = GAA_FLAG_SKIP_UNICAST
         | GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
         | GAA_FLAG_SKIP_FRIENDLY_NAME;
+    let Some(storage) = fetch_adapter_addresses_buf(flags)? else {
+        return Ok(Vec::new());
+    };
 
-    let mut requested_bytes = INITIAL_ADAPTER_BUF_BYTES;
-    for _ in 0..MAX_ADAPTER_RETRIES {
-        if requested_bytes == 0 || requested_bytes > MAX_ADAPTER_BUF_BYTES {
-            return Err(AioductError::from(io::Error::other(format!(
-                "GetAdaptersAddresses requested invalid buffer size ({requested_bytes} bytes)"
-            ))));
-        }
-
-        let word_len = (requested_bytes as usize).div_ceil(size_of::<u64>());
-        let mut storage = vec![0u64; word_len];
-        let mut buf_len = (word_len * size_of::<u64>()) as u32;
-
-        // SAFETY: `storage` is a writable heap buffer of `buf_len` bytes aligned
-        // to `align_of::<u64>()`, which is verified at compile time to satisfy
-        // `align_of::<IP_ADAPTER_ADDRESSES_LH>()`. `buf_len` points to valid
-        // writable memory for the duration of the call.
-        let status = unsafe {
-            GetAdaptersAddresses(
-                u32::from(AF_UNSPEC),
-                flags,
-                ptr::null(),
-                storage.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
-                &mut buf_len,
-            )
-        };
-
-        if status == ERROR_BUFFER_OVERFLOW {
-            requested_bytes = buf_len;
-            continue;
-        }
-        if status == ERROR_NO_DATA {
-            return Ok(Vec::new());
-        }
-        if status != ERROR_SUCCESS {
-            return Err(AioductError::Io(crate::error::IoError::from_raw_os_error(
-                status as i32,
-            )));
-        }
-
-        // SAFETY: `GetAdaptersAddresses` returned `ERROR_SUCCESS` and wrote a
-        // valid linked list of `IP_ADAPTER_ADDRESSES_LH` records inside `storage`.
-        // Every pointer in the list remains valid until `storage` is dropped.
-        let adapters = unsafe { parse_adapter_list(storage.as_ptr().cast()) };
-        return Ok(adapters);
-    }
-
-    Err(AioductError::from(io::Error::other(
-        "GetAdaptersAddresses buffer kept growing across retries",
-    )))
+    // SAFETY: `fetch_adapter_addresses_buf` succeeded and returned an aligned
+    // buffer holding at least one `IP_ADAPTER_ADDRESSES_LH` record populated
+    // by `GetAdaptersAddresses`; every pointer stays live until `storage` drops.
+    let adapters = unsafe { parse_adapter_list(storage.as_ptr().cast()) };
+    Ok(adapters)
 }
 
 /// # Safety
@@ -249,29 +196,15 @@ unsafe fn parse_adapter_entry(adapter: &IP_ADAPTER_ADDRESSES_LH) -> WindowsAdapt
     }
 }
 
-const _: () = {
-    assert!(WINSOCK_AF_INET == AF_INET);
-    assert!(WINSOCK_AF_INET6 == AF_INET6);
-    assert!(offset_of!(SOCKADDR, sa_family) == 0);
-    assert!(size_of::<RawSockAddrIn>() == size_of::<SOCKADDR_IN>());
-    assert!(align_of::<RawSockAddrIn>() == align_of::<SOCKADDR_IN>());
-    assert!(offset_of!(RawSockAddrIn, sin_family) == offset_of!(SOCKADDR_IN, sin_family));
-    assert!(offset_of!(RawSockAddrIn, sin_addr) == offset_of!(SOCKADDR_IN, sin_addr));
-    assert!(size_of::<RawSockAddrIn6>() == size_of::<SOCKADDR_IN6>());
-    assert!(align_of::<RawSockAddrIn6>() == align_of::<SOCKADDR_IN6>());
-    assert!(offset_of!(RawSockAddrIn6, sin6_family) == offset_of!(SOCKADDR_IN6, sin6_family));
-    assert!(offset_of!(RawSockAddrIn6, sin6_addr) == offset_of!(SOCKADDR_IN6, sin6_addr));
-};
-
 /// # Safety
 ///
 /// If `socket_addr.lpSockaddr` is non-null, it must be readable for at least
 /// `socket_addr.iSockaddrLength` bytes (when positive).
 unsafe fn parse_socket_address(socket_addr: &SOCKET_ADDRESS) -> Option<IpAddr> {
     // SAFETY: Caller guarantees `lpSockaddr`, when non-null, is readable for
-    // `iSockaddrLength` bytes, and the module-level compile-time assertions
-    // above guarantee exact layout equivalence between `RawSockAddr*` and
-    // WinSock `SOCKADDR*`.
+    // `iSockaddrLength` bytes, and `windows_ffi`'s compile-time assertions
+    // guarantee exact layout equivalence between `RawSockAddr*` and WinSock
+    // `SOCKADDR*`.
     unsafe {
         parse_raw_sockaddr(
             socket_addr.lpSockaddr.cast::<u8>().cast_const(),

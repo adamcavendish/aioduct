@@ -3130,3 +3130,320 @@ fn svcb_https_compression_class_alias_compatibility_and_encode_validation() {
         assert!(encode_message(&raw_msg, WireMode::Unicast).is_err());
     }
 }
+
+#[test]
+fn mdns_nsec_wire_round_trips_compressed_and_survives_malformed_nsec() {
+    //= references/rfc/rfc6762.txt#section-6.1
+    //= type=test
+    //# A Multicast DNS implementation MUST NOT ignore an entire message just
+    //# because that message contains one or more NSEC record(s) that the
+    //# Multicast DNS implementation cannot parse.
+    //
+    //= references/rfc/rfc6762.txt#section-18.14
+    //= type=test
+    //# Implementations receiving Multicast DNS messages MUST correctly
+    //# decode compressed names appearing in the Question Section, and
+    //# compressed names of resource records appearing in other sections.
+    //
+    //= references/rfc/rfc6762.txt#section-18.14
+    //= type=test
+    //# In addition, implementations MUST correctly decode compressed names
+    //# appearing within the *rdata* of the rrtypes listed above.
+    let owner = Name::from_ascii("printer.local.").unwrap();
+    let nsec = NsecRecord::from_types(owner.clone(), &[RecordType::A, RecordType::Https]);
+    assert!(nsec.contains_type(RecordType::A));
+    assert!(nsec.contains_type(RecordType::Https));
+    assert!(!nsec.contains_type(RecordType::Aaaa));
+    assert!(!nsec.contains_type(RecordType::Nsec));
+
+    let msg = Message {
+        header: Header {
+            id: 0x4242,
+            qr: true,
+            opcode: Opcode::Query,
+            aa: true,
+            tc: false,
+            rd: false,
+            ra: false,
+            z: false,
+            ad: false,
+            cd: false,
+            rcode: Rcode::NoError,
+            qdcount: 1,
+            ancount: 2,
+            nscount: 0,
+            arcount: 0,
+        },
+        questions: vec![Question::new(owner.clone(), RecordType::Aaaa, DnsClass::In)],
+        answers: vec![
+            Record::new(owner.clone(), DnsClass::In, 120, Rdata::Nsec(nsec.clone())),
+            Record::new(
+                owner.clone(),
+                DnsClass::In,
+                120,
+                Rdata::A(Ipv4Addr::new(192, 168, 1, 50)),
+            ),
+        ],
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: None,
+    };
+
+    // Compressed Multicast encoding compresses NSEC's Next Domain Name and
+    // decodes back to the exact `Rdata::Nsec` payload.
+    let compressed = encode_message_compressed(&msg, WireMode::Multicast).unwrap();
+    let uncompressed = encode_message(&msg, WireMode::Multicast).unwrap();
+    assert!(compressed.len() < uncompressed.len());
+
+    let decoded = decode_message(&compressed, WireMode::Multicast).unwrap();
+    assert_eq!(decoded.answers[0].rdata, Rdata::Nsec(nsec));
+    assert_eq!(
+        decoded.answers[1].rdata,
+        Rdata::A(Ipv4Addr::new(192, 168, 1, 50))
+    );
+
+    // Unicast decode keeps NSEC as opaque `Rdata::Unknown` so unicast behavior
+    // stays unchanged.
+    let decoded_unicast = decode_message(&uncompressed, WireMode::Unicast).unwrap();
+    assert!(matches!(
+        decoded_unicast.answers[0].rdata,
+        Rdata::Unknown {
+            rtype: RecordType::Nsec,
+            ..
+        }
+    ));
+
+    // Malformed NSEC bitmap (window len 0 / trailing zero byte) in Multicast
+    // mode MUST fall back to `Rdata::Unknown` without dropping the rest of the
+    // message.
+    let mut bad_nsec_msg = msg.clone();
+    bad_nsec_msg.answers[0] = Record::new(
+        owner.clone(),
+        DnsClass::In,
+        120,
+        Rdata::Unknown {
+            rtype: RecordType::Nsec,
+            data: vec![0x00, 0x00, 0x01, 0x00], // root name + window 0 + len 1 + trailing 0x00
+        },
+    );
+    let bad_wire = encode_message(&bad_nsec_msg, WireMode::Multicast).unwrap();
+    let survived = decode_message(&bad_wire, WireMode::Multicast).unwrap();
+    assert!(matches!(
+        survived.answers[0].rdata,
+        Rdata::Unknown {
+            rtype: RecordType::Nsec,
+            ..
+        }
+    ));
+    assert_eq!(
+        survived.answers[1].rdata,
+        Rdata::A(Ipv4Addr::new(192, 168, 1, 50))
+    );
+
+    // `clamp_ttl_secs` normalizes RFC 2181 §8 MSB-set TTLs to 0 and caps larger
+    // TTLs at the supplied limit (RFC 6762 §6.7 10-second cap).
+    let mut ttl_msg = msg;
+    ttl_msg.answers[0].raw_ttl = 0x8000_003C; // MSB-set -> effective 0
+    ttl_msg.answers[1].raw_ttl = 4500;
+    ttl_msg.clamp_ttl_secs(10);
+    assert_eq!(ttl_msg.answers[0].ttl(), 0);
+    assert_eq!(ttl_msg.answers[1].ttl(), 10);
+
+    // Multi-window NSEC (window 0 + window 1, RFC 4034 §4.1.2) round-trips
+    // cleanly in compressed Multicast mode.
+    let multi_nsec = NsecRecord::from_types(
+        owner.clone(),
+        &[
+            RecordType::A,
+            RecordType::Unknown(257),
+            RecordType::Unknown(513),
+        ],
+    );
+    assert!(multi_nsec.contains_type(RecordType::A));
+    assert!(multi_nsec.contains_type(RecordType::Unknown(257)));
+    assert!(multi_nsec.contains_type(RecordType::Unknown(513)));
+    assert!(!multi_nsec.contains_type(RecordType::Unknown(258)));
+    let multi_msg = Message {
+        header: Header::new_query(0x4243),
+        questions: vec![Question::new(owner.clone(), RecordType::Aaaa, DnsClass::In)],
+        answers: vec![Record::new(
+            owner.clone(),
+            DnsClass::In,
+            10,
+            Rdata::Nsec(multi_nsec.clone()),
+        )],
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: None,
+    };
+    let multi_wire = encode_message_compressed(&multi_msg, WireMode::Multicast).unwrap();
+    let multi_dec = decode_message(&multi_wire, WireMode::Multicast).unwrap();
+    assert_eq!(multi_dec.answers[0].rdata, Rdata::Nsec(multi_nsec));
+
+    // `encode_message` rejects malformed NSEC Type Bit Maps (RFC 4034 §4.1.2)
+    // with distinct structured `DnsWireKind` variants comparing unequal.
+    let wrap_nsec = |nsec: NsecRecord| Message {
+        header: Header::new_query(1),
+        questions: Vec::new(),
+        answers: vec![Record::new(
+            owner.clone(),
+            DnsClass::In,
+            10,
+            Rdata::Nsec(nsec),
+        )],
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: None,
+    };
+    let err_empty_maps = encode_message(
+        &wrap_nsec(NsecRecord {
+            next_domain_name: owner.clone(),
+            type_bit_maps: vec![],
+        }),
+        WireMode::Multicast,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_empty_maps,
+        DnsError::Wire(DnsWireKind::NsecEmptyTypeBitMaps)
+    );
+
+    let err_empty_block = encode_message(
+        &wrap_nsec(NsecRecord {
+            next_domain_name: owner.clone(),
+            type_bit_maps: vec![(0, vec![])],
+        }),
+        WireMode::Multicast,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_empty_block,
+        DnsError::Wire(DnsWireKind::NsecInvalidBitmapBlock { window: 0, len: 0 })
+    );
+
+    let err_too_large = encode_message(
+        &wrap_nsec(NsecRecord {
+            next_domain_name: owner.clone(),
+            type_bit_maps: vec![(0, vec![0x80; 33])],
+        }),
+        WireMode::Multicast,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_too_large,
+        DnsError::Wire(DnsWireKind::NsecInvalidBitmapBlock { window: 0, len: 33 })
+    );
+
+    let err_trailing_zero = encode_message(
+        &wrap_nsec(NsecRecord {
+            next_domain_name: owner.clone(),
+            type_bit_maps: vec![(0, vec![0x80, 0x00])],
+        }),
+        WireMode::Multicast,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_trailing_zero,
+        DnsError::Wire(DnsWireKind::NsecInvalidBitmapBlock { window: 0, len: 2 })
+    );
+
+    let err_dup_window = encode_message(
+        &wrap_nsec(NsecRecord {
+            next_domain_name: owner.clone(),
+            type_bit_maps: vec![(1, vec![0x80]), (1, vec![0x40])],
+        }),
+        WireMode::Multicast,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_dup_window,
+        DnsError::Wire(DnsWireKind::NsecWindowsNotAscending {
+            previous: 1,
+            current: 1,
+        })
+    );
+
+    let err_desc_window = encode_message(
+        &wrap_nsec(NsecRecord {
+            next_domain_name: owner.clone(),
+            type_bit_maps: vec![(2, vec![0x80]), (1, vec![0x40])],
+        }),
+        WireMode::Multicast,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_desc_window,
+        DnsError::Wire(DnsWireKind::NsecWindowsNotAscending {
+            previous: 2,
+            current: 1,
+        })
+    );
+
+    // Multi-question Multicast DNS message with compressed Question Section
+    // names (`printer.local.` + `scanner.local.` sharing `.local.`) decodes
+    // cleanly per RFC 6762 §18.14.
+    let scanner = Name::from_ascii("scanner.local.").unwrap();
+    let multi_q = Message {
+        header: Header {
+            id: 0,
+            qr: false,
+            opcode: Opcode::Query,
+            aa: false,
+            tc: false,
+            rd: false,
+            ra: false,
+            z: false,
+            ad: false,
+            cd: false,
+            rcode: Rcode::NoError,
+            qdcount: 2,
+            ancount: 0,
+            nscount: 0,
+            arcount: 0,
+        },
+        questions: vec![
+            Question {
+                qname: owner.clone(),
+                qtype: RecordType::A,
+                qclass: DnsClass::In,
+                unicast_response: false,
+            },
+            Question {
+                qname: scanner.clone(),
+                qtype: RecordType::Aaaa,
+                qclass: DnsClass::In,
+                unicast_response: true,
+            },
+        ],
+        answers: Vec::new(),
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: None,
+    };
+    let q_uncompressed = encode_message(&multi_q, WireMode::Multicast).unwrap();
+    let q_compressed = encode_message_compressed(&multi_q, WireMode::Multicast).unwrap();
+    assert!(
+        q_compressed.len() < q_uncompressed.len(),
+        "second multicast question must compress shared `.local.` suffix"
+    );
+    let q_decoded = decode_message(&q_compressed, WireMode::Multicast).unwrap();
+    assert_eq!(q_decoded.questions.len(), 2);
+    assert_eq!(q_decoded.questions[0].qname, owner);
+    assert_eq!(q_decoded.questions[1].qname, scanner);
+    assert!(q_decoded.questions[1].unicast_response);
+
+    let distinct = [
+        err_empty_maps.clone(),
+        err_empty_block,
+        err_too_large,
+        err_trailing_zero,
+        err_dup_window,
+        err_desc_window,
+    ];
+    for (i, a) in distinct.iter().enumerate() {
+        assert_eq!(a, &a.clone());
+        for b in &distinct[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+}

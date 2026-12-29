@@ -37,6 +37,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_urlencoded",
+ "socket2",
  "system-configuration",
  "thiserror",
  "url",
