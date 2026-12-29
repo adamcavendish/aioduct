@@ -277,9 +277,9 @@ pub mod h3_uni_stream {
 pub mod happy_eyeballs {
     pub use crate::happy_eyeballs::fuzz_harness::{
         FuzzAddrSpec, FuzzAdmissionSpec, FuzzAttemptOutcome, FuzzCandidateSpec, FuzzDialMode,
-        FuzzParallelGate, FuzzSupervisedCandidateSpec, check_interleave,
-        check_pending_tcp_and_attempt_start, run_race_candidates_scenario,
-        run_race_supervised_scenario,
+        FuzzMachineAdmission, FuzzMachineOp, FuzzParallelGate, FuzzSupervisedCandidateSpec,
+        check_interleave, check_pending_tcp_and_attempt_start, run_machine_sequence,
+        run_race_candidates_scenario, run_race_supervised_scenario,
     };
 }
 

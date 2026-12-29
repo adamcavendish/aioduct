@@ -331,13 +331,17 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   `H2cProbeCache` probe tokens, coalesced `421` `RejectedAlias` attachment,
   and bounded/deduplicated RFC 9460 service-binding plans.
 - `fuzz_happy_eyeballs`: fuzzes internal Sans-IO `aioduct::happy_eyeballs`
-  (`interleave`, `race_candidates`, `race`, `race_while`, `AttemptStart`,
-  `PendingTcp`, `Attempt`, `Admission`, and supervised `DialTicket` disposal)
-  under a deterministic virtual-clock runtime verifying RFC 8305 §4 canonical
-  IPv4/IPv6/IPv4-mapped interleaving, RFC 8305 §5 immediate start, 250 ms
-  stagger while pending, 10 ms minimum spacing on fast failure, `allow_parallel`
-  gating, observer lifecycle ordering, and zero leaked handles/timers/sockets
-  across normal wins, all-fail, route withdrawal, and mid-flight cancellation.
+  across five track-dispatched modes (`data[0] % 5`): (0) RFC 8305 §4
+  canonical IPv4/IPv6/IPv4-mapped `interleave`; (1) `PendingTcp` and
+  `AttemptStart` interval/fallback-clock invariants; (2) `race_candidates`
+  under a deterministic virtual-clock runtime checking reserve-time 250 ms
+  stagger, 10 ms min spacing, lazy `allow_parallel` gating, `failure` out-slot
+  semantics, and zero handle/slot/timer leaks; (3) supervised `race` and
+  `race_while` with `DialTicket` disposal and observer lifecycle ordering; and
+  (4) direct synchronous `HappyEyeballsMachine` `MonoTime` sequences verifying
+  `MonoTime::MAX` saturation, signed start-timestamp skew, `ActiveAttempts::Many`
+  / `ActionQueue::Many` cancellation, and out-of-order/duplicate/post-terminal
+  event idempotence.
 - `fuzz_chunk_download`: fuzzes `aioduct::chunk_download` across five
   track-dispatched modes (`data[0] % 5`): (0) `validator`, range planning,
   `HEAD`/`GET` probe classification, `206` header validation,

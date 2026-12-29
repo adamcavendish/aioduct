@@ -223,7 +223,8 @@ coverage-lcov:
 miri:
     cargo +nightly miri test -p aioduct --features tokio,json --lib -- \
         core::entropy::tests core::time::tests entropy::tests \
-        h2_proto::hpack::tests h2_proto::tests h2_transport::tests runtime::read_buf::tests \
+        h2_proto::hpack::tests h2_proto::tests h2_transport::tests \
+        happy_eyeballs::driver::tests happy_eyeballs::machine::tests runtime::read_buf::tests \
         runtime::fake::tests runtime::time::tests clock::tests \
         observer::tests observer::transport::tests observer::continuation::tests \
         dns::addr_select::tests dns::wire::tests dns::cache::tests dns::hosts::tests dns::doh_response::tests \

@@ -1,4 +1,4 @@
-//! Runtime-coherent monotonic deadline timers shared across the crate.
+//! Runtime-coherent monotonic clocks and deadline timers shared across the crate.
 //!
 //! All helpers here read time exclusively through the runtime's own clock
 //! (`R::now()`, `R::sleep_until(...)`) so virtual-clock runtimes (paused Tokio,
@@ -7,6 +7,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(debug_assertions)]
+use std::any::TypeId;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -16,6 +18,78 @@ use pin_project_lite::pin_project;
 
 use super::RuntimeCompletion;
 use crate::core::time::{MonoTime, Timeline};
+
+fn runtime_mono_now<R: RuntimeCompletion>(timeline: Timeline) -> MonoTime {
+    timeline.at(R::now())
+}
+
+/// Runtime-coherent monotonic clock anchored to one [`Timeline`], sampling
+/// [`MonoTime`] values directly without exposing raw `std::time::Instant` to
+/// callers.
+///
+/// Pairing the [`Timeline`] origin with its owning runtime's clock function at
+/// construction guarantees every [`MonoTime`] sample and [`Self::at`]
+/// conversion shares one monotonic clock source.
+#[derive(Clone, Copy)]
+pub(crate) struct MonoClock {
+    timeline: Timeline,
+    now: fn(Timeline) -> MonoTime,
+    #[cfg(debug_assertions)]
+    runtime_type: TypeId,
+}
+
+impl std::fmt::Debug for MonoClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MonoClock")
+            .field("timeline", &self.timeline)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MonoClock {
+    /// Anchor a new [`MonoClock`] at `R::now()` (`MonoTime::ZERO`).
+    #[inline]
+    pub(crate) fn for_runtime<R: RuntimeCompletion>() -> Self {
+        Self {
+            timeline: Timeline::new(R::now()),
+            now: runtime_mono_now::<R>,
+            #[cfg(debug_assertions)]
+            runtime_type: TypeId::of::<R>(),
+        }
+    }
+
+    /// Sample the current monotonic point on this clock's timeline.
+    #[inline]
+    pub(crate) fn now(self) -> MonoTime {
+        (self.now)(self.timeline)
+    }
+
+    /// Map a platform `instant` sampled from this same runtime clock onto this
+    /// clock's timeline.
+    #[inline]
+    pub(crate) fn at(self, instant: Instant) -> MonoTime {
+        self.timeline.at(instant)
+    }
+
+    /// Assert in debug builds that this clock was anchored for runtime `R`.
+    #[inline]
+    pub(crate) fn assert_runtime<R: RuntimeCompletion>(self) {
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            self.runtime_type,
+            TypeId::of::<R>(),
+            "MonoClock must match the driving RuntimeCompletion"
+        );
+    }
+
+    /// Arm a [`SleepUntilMono`] timer on runtime `R` anchored to this clock's
+    /// timeline.
+    #[inline]
+    pub(crate) fn sleep_until<R: RuntimeCompletion>(self, end: MonoTime) -> SleepUntilMono<R> {
+        self.assert_runtime::<R>();
+        SleepUntilMono::new(self.timeline, end)
+    }
+}
 
 /// Maximum duration armed in a single OS/runtime timer registration.
 ///
@@ -246,7 +320,6 @@ pin_project! {
 
 impl<R: RuntimeCompletion> SleepUntilMono<R> {
     /// Create a timer resolving once `timeline.at(R::now()) >= end`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) const fn new(timeline: Timeline, end: MonoTime) -> Self {
         Self {
             timeline,
@@ -413,8 +486,9 @@ mod tests {
     use std::task::{Context, Poll, Wake, Waker};
     use std::time::{Duration, Instant};
 
-    use super::{DeadlineSleep, RaceDeadline, SleepUntil, poll_until_deadline};
+    use super::{DeadlineSleep, MonoClock, RaceDeadline, SleepUntil, poll_until_deadline};
     use crate::AioductError;
+    use crate::core::time::MonoTime;
     use crate::mode::SendMode;
     use crate::runtime::RuntimeCompletion;
     use crate::runtime::fake::{FakeClock, FakeLocalRuntime, FakeRuntime};
@@ -854,5 +928,42 @@ mod tests {
         assert!(max_sleep.as_mut().poll(&mut cx).is_pending());
         tokio::time::advance(Duration::from_secs(31 * 365 * 86_400)).await;
         assert!(max_sleep.as_mut().poll(&mut cx).is_pending());
+    }
+
+    fn assert_mono_clock_basics<R: RuntimeCompletion>(rt: &crate::runtime::fake::FakeHandle) {
+        let earlier = R::now();
+        rt.advance(Duration::from_millis(40));
+        let clock = MonoClock::for_runtime::<R>();
+        assert_eq!(clock.now(), MonoTime::ZERO);
+        assert_eq!(
+            clock.at(earlier),
+            MonoTime::ZERO.minus(Duration::from_millis(40))
+        );
+
+        let target = MonoTime::ZERO.plus(Duration::from_millis(25));
+        let mut sleep = pin!(clock.sleep_until::<R>(target));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(sleep.as_mut().poll(&mut cx).is_pending());
+        rt.advance(Duration::from_millis(24));
+        assert!(sleep.as_mut().poll(&mut cx).is_pending());
+        rt.advance(Duration::from_millis(1));
+        assert!(sleep.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(clock.now(), target);
+    }
+
+    #[test]
+    fn mono_clock_anchors_samples_and_sleeps_coherently() {
+        FakeRuntime::enter(assert_mono_clock_basics::<FakeRuntime>);
+        FakeLocalRuntime::enter(assert_mono_clock_basics::<FakeLocalRuntime>);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MonoClock must match the driving RuntimeCompletion")]
+    fn mono_clock_detects_mismatched_runtime_in_debug_builds() {
+        FakeRuntime::enter(|_| {
+            let clock = MonoClock::for_runtime::<FakeRuntime>();
+            drop(clock.sleep_until::<FakeLocalRuntime>(MonoTime::ZERO));
+        });
     }
 }
