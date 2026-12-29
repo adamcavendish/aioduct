@@ -23,11 +23,12 @@ use crate::dns::cache::{
     MAX_DNS_TTL_DURATION, NegativeEntryInput, NegativeKind, PositiveEntryInput,
 };
 use crate::dns::config::{
-    CurrentSystemConfig, DnsConfig, DomainRoute, LookupOptions, LookupSource, NameServer,
-    NameServerProtocol, SystemConfigSnapshot, canonicalize_domain, parse_doh_endpoint_url,
-    parse_tls_server_name,
+    CurrentSystemConfig, DnsConfig, DomainRoute, LookupOptions, LookupSource, MdnsPolicy,
+    NameServer, NameServerProtocol, SystemConfigSnapshot, canonicalize_domain,
+    parse_doh_endpoint_url, parse_tls_server_name,
 };
 use crate::dns::hosts::HostsTable;
+use crate::dns::mdns::is_mdns_name;
 use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{
     DnsClass, Header, Message, Name, Opcode, OptRecord, Question, Rcode, Rdata, Record, RecordType,
@@ -879,6 +880,202 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                             .to_owned(),
                     );
                 }
+            }
+        }
+    }
+
+    // 4. Raw mDNS ExchangeMachine + LookupMachine fuzzing (`MdnsPolicy::Rfc6762`).
+    {
+        let mdns_cfg = DnsConfig {
+            name_servers: vec![s1.clone()],
+            options: LookupOptions {
+                attempts: 2,
+                timeout: Duration::from_secs(1),
+                trust_ad: true,
+                ..Default::default()
+            },
+            mdns_policy: MdnsPolicy::Rfc6762,
+            ..Default::default()
+        };
+        let mdns_current = CurrentSystemConfig {
+            snapshot: Arc::new(SystemConfigSnapshot {
+                config: mdns_cfg,
+                hosts: HostsTable::default(),
+            }),
+            view: EndpointView::new(),
+            generation: 2,
+        };
+        let mut cache = DnsCache::new(DnsCacheConfig::default().with_max_entries(8));
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(derive_seed(data, 6762));
+        let mut machine = LookupMachine::new(
+            LookupMode::Resolve {
+                host: "printer.local.".to_owned(),
+                port: 80,
+                address_family: AddressFamily::Any,
+            },
+            Some(base_now.saturating_add(Duration::from_secs(3))),
+            mdns_current,
+            LookupMachineConfig::default(),
+        );
+        machine.start(&mut cache, &mut tracker, &mut rng, base_now);
+
+        let mut now = base_now;
+        let mut in_flight: BTreeMap<ExchangeId, (QueryTransportKind, MonoTime)> = BTreeMap::new();
+        let mut in_flight_probes: BTreeMap<RouteProbeId, Vec<SocketAddr>> = BTreeMap::new();
+        let mut finish_count = 0usize;
+        let mut steps = 0usize;
+
+        loop {
+            steps += 1;
+            if steps > MAX_LOOKUP_STEPS {
+                return Err("raw mDNS LookupMachine exceeded step bound".to_owned());
+            }
+
+            while let Some(action) = machine.poll_action() {
+                match action {
+                    LookupAction::SendQuery {
+                        id,
+                        transport,
+                        packet,
+                        deadline: q_deadline,
+                        ..
+                    } => {
+                        let decode_mode = if transport == QueryTransport::Mdns {
+                            WireMode::Multicast
+                        } else {
+                            WireMode::Unicast
+                        };
+                        let wire_q = decode_message(&packet, decode_mode).map_err(|err| {
+                            format!("raw mDNS LookupMachine emitted invalid query: {err}")
+                        })?;
+                        let q_is_mdns = wire_q
+                            .questions
+                            .first()
+                            .is_some_and(|q| is_mdns_name(&q.qname));
+                        if q_is_mdns {
+                            if transport != QueryTransport::Mdns {
+                                return Err(format!(
+                                    "raw mDNS LookupMachine leaked link-local name to {transport:?}"
+                                ));
+                            }
+                            if wire_q.header.rd
+                                || wire_q.header.ad
+                                || wire_q.header.cd
+                                || wire_q.edns.is_some()
+                            {
+                                return Err(
+                                    "raw mDNS query violated RFC 6762 flags/EDNS invariants"
+                                        .to_owned(),
+                                );
+                            }
+                        } else if transport == QueryTransport::Mdns {
+                            return Err(
+                                "raw mDNS LookupMachine sent non-mDNS name over mDNS transport"
+                                    .to_owned(),
+                            );
+                        }
+                        in_flight.insert(id, (transport.kind(), q_deadline));
+                    }
+                    LookupAction::CancelExchange { id } => {
+                        in_flight.remove(&id);
+                    }
+                    LookupAction::ProbeRoutes { id, destinations } => {
+                        in_flight_probes.insert(id, destinations);
+                    }
+                    LookupAction::CancelRouteProbe { id } => {
+                        in_flight_probes.remove(&id);
+                    }
+                    LookupAction::EmitAnswer(_) => {}
+                    LookupAction::Finish(_) => {
+                        if !in_flight.is_empty() || !in_flight_probes.is_empty() {
+                            return Err(
+                                "raw mDNS LookupMachine emitted Finish with active work".to_owned()
+                            );
+                        }
+                        finish_count += 1;
+                    }
+                }
+            }
+
+            if machine.is_complete() {
+                if finish_count != 1 {
+                    return Err(format!(
+                        "raw mDNS LookupMachine completed with finish_count={finish_count}"
+                    ));
+                }
+                break;
+            }
+
+            if let Some((&probe_id, destinations)) = in_flight_probes.iter().next() {
+                let sources: Vec<Option<SourceAddressInfo>> = destinations
+                    .iter()
+                    .map(|dst| Some(SourceAddressInfo::from_ip(dst.ip())))
+                    .collect();
+                in_flight_probes.remove(&probe_id);
+                machine.handle_event(
+                    LookupEvent::RouteProbed {
+                        id: probe_id,
+                        sources: &sources,
+                        now,
+                    },
+                    &mut cache,
+                    &mut tracker,
+                    &mut rng,
+                );
+            } else if let Some((&id, &(_, q_deadline))) = in_flight.iter().next() {
+                // Feed raw bytes from both a wrong-port source (must be ignored)
+                // and a valid local-link port-5353 source with inferred scope_id,
+                // then expire if still active.
+                machine.handle_event(
+                    LookupEvent::ExchangeMdnsResponse {
+                        id,
+                        from: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 5354),
+                        scope_id: 3,
+                        packet: data,
+                        now,
+                    },
+                    &mut cache,
+                    &mut tracker,
+                    &mut rng,
+                );
+                if machine.is_exchange_active(id) {
+                    machine.handle_event(
+                        LookupEvent::ExchangeMdnsResponse {
+                            id,
+                            from: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 5353),
+                            scope_id: 3,
+                            packet: data,
+                            now,
+                        },
+                        &mut cache,
+                        &mut tracker,
+                        &mut rng,
+                    );
+                }
+                if machine.is_exchange_active(id) {
+                    now = q_deadline.max(now);
+                    machine.handle_event(
+                        LookupEvent::ExchangeTimeout { id, now },
+                        &mut cache,
+                        &mut tracker,
+                        &mut rng,
+                    );
+                }
+                in_flight.remove(&id);
+            } else if let Some(next_dl) = machine.next_deadline() {
+                now = next_dl.max(now);
+                machine.handle_event(
+                    LookupEvent::DeadlineExpired { now },
+                    &mut cache,
+                    &mut tracker,
+                    &mut rng,
+                );
+            } else {
+                return Err(
+                    "raw mDNS LookupMachine stalled with no active exchanges or deadline"
+                        .to_owned(),
+                );
             }
         }
     }
@@ -4440,8 +4637,8 @@ fn map_selection(
     }
 }
 
-fn derive_seed(data: &[u8], salt: u64) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ salt;
+fn derive_seed(data: &[u8], domain_tag: u64) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64 ^ domain_tag;
     for &byte in data.iter().take(128) {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);

@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use self::lru::BoundedLru;
 use super::config::{DomainRoute, canonicalize_domain};
+use super::mdns::{MAX_MDNS_CACHE_TTL_SECS, socket_addr_scope_id};
 use super::wire::{DnsClass, MAX_TTL, Name, Record, RecordType, effective_ttl, negative_ttl};
 use crate::core::time::MonoTime;
 
@@ -34,7 +35,8 @@ pub(crate) const DEFAULT_STALE_GRACE: Duration = Duration::ZERO;
 /// Upper bound on any DNS TTL permitted by RFC 2181 §8 (`2^31 - 1` seconds).
 pub(crate) const MAX_DNS_TTL_DURATION: Duration = Duration::from_secs(MAX_TTL as u64);
 
-/// Canonical scope isolating split-DNS domain routes from global answers.
+/// Canonical scope isolating split-DNS domain routes and Multicast DNS from
+/// global answers.
 #[derive(Clone, Debug)]
 pub(crate) enum CacheScope {
     /// Default global upstream resolution scope.
@@ -42,6 +44,8 @@ pub(crate) enum CacheScope {
     /// Split-DNS domain route scope carrying the canonical lowercase domain
     /// suffix (without a leading or trailing `.`).
     Route(Box<str>),
+    /// Link-local Multicast DNS scope (RFC 6762).
+    Mdns,
 }
 
 impl CacheScope {
@@ -67,7 +71,7 @@ impl CacheScope {
     /// Returns the split-DNS domain suffix when this scope is [`Self::Route`].
     pub(crate) fn as_route(&self) -> Option<&str> {
         match self {
-            Self::Global => None,
+            Self::Global | Self::Mdns => None,
             Self::Route(domain) => Some(domain),
         }
     }
@@ -80,7 +84,7 @@ fn normalize_scope_label(domain: &str) -> &str {
 impl PartialEq for CacheScope {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Global, Self::Global) => true,
+            (Self::Global, Self::Global) | (Self::Mdns, Self::Mdns) => true,
             (Self::Route(a), Self::Route(b)) => {
                 normalize_scope_label(a).eq_ignore_ascii_case(normalize_scope_label(b))
             }
@@ -102,6 +106,7 @@ impl Hash for CacheScope {
                 }
                 state.write_u8(0);
             }
+            Self::Mdns => state.write_u8(2),
         }
     }
 }
@@ -218,6 +223,24 @@ impl DnsCacheConfig {
     pub(crate) const fn with_stale_grace(mut self, stale_grace: Duration) -> Self {
         self.stale_grace = stale_grace;
         self
+    }
+
+    /// Computes the effective positive TTL for `scope` given a raw minimum
+    /// RRset TTL in seconds.
+    ///
+    /// For [`CacheScope::Mdns`], enforces RFC 6762 §6.7's 10-second upper
+    /// bound and never overrides `TTL == 0` goodbye records via
+    /// `min_positive_ttl`.
+    pub(crate) fn effective_positive_ttl(&self, scope: &CacheScope, min_ttl_secs: u32) -> Duration {
+        let ttl = effective_ttl(min_ttl_secs);
+        if *scope == CacheScope::Mdns {
+            let clamped = ttl.min(MAX_MDNS_CACHE_TTL_SECS);
+            Duration::from_secs(u64::from(clamped)).min(self.max_positive_ttl)
+        } else {
+            Duration::from_secs(u64::from(ttl))
+                .max(self.min_positive_ttl)
+                .min(self.max_positive_ttl)
+        }
     }
 
     fn normalized(mut self) -> Self {
@@ -382,6 +405,9 @@ pub(crate) struct CachedPositive {
     pub(crate) records: Vec<Record>,
     /// Upstream name server that supplied this answer.
     pub(crate) responder: SocketAddr,
+    /// Effective IPv6 interface `scope_id` for link-local `fe80::` answers
+    /// returned over Multicast DNS (`0` when unscoped or non-mDNS).
+    pub(crate) responder_scope_id: u32,
     /// Whether negative answers from `responder` are trusted.
     pub(crate) trust_negative_responses: bool,
     /// Whether the upstream response carried the DNSSEC Authenticated Data
@@ -931,7 +957,27 @@ impl DnsCache {
         input: PositiveEntryInput,
         now: MonoTime,
     ) -> CacheInsertOutcome {
-        self.insert_positive_with_rank(key, input, CacheRank::Answer, now)
+        let scope_id = socket_addr_scope_id(input.meta.responder);
+        self.insert_positive_with_rank_and_scope(key, input, CacheRank::Answer, scope_id, now)
+    }
+
+    /// Inserts a validated positive RRset for `key` at `now` with an explicit
+    /// IPv6 link-local interface `scope_id` (used for mDNS answers where an
+    /// IPv4 or global-IPv6 responder answers with an `fe80::` `AAAA` record).
+    pub(crate) fn insert_positive_with_scope(
+        &mut self,
+        key: CacheKey,
+        input: PositiveEntryInput,
+        responder_scope_id: u32,
+        now: MonoTime,
+    ) -> CacheInsertOutcome {
+        self.insert_positive_with_rank_and_scope(
+            key,
+            input,
+            CacheRank::Answer,
+            responder_scope_id,
+            now,
+        )
     }
 
     /// Opportunistically inserts a validated Additional-section positive RRset
@@ -957,12 +1003,14 @@ impl DnsCache {
         // Answer and Authority sections; unvalidated Additional records must
         // never be marked DNSSEC-authenticated.
         input.meta.authenticated_data = false;
-        self.insert_positive_with_rank(
+        let scope_id = socket_addr_scope_id(input.meta.responder);
+        self.insert_positive_with_rank_and_scope(
             key,
             input,
             CacheRank::Additional {
                 referred_by: referred_by.to_lowercase(),
             },
+            scope_id,
             now,
         )
     }
@@ -1173,11 +1221,12 @@ impl DnsCache {
         }
     }
 
-    fn insert_positive_with_rank(
+    fn insert_positive_with_rank_and_scope(
         &mut self,
         key: CacheKey,
         mut input: PositiveEntryInput,
         rank: CacheRank,
+        responder_scope_id: u32,
         now: MonoTime,
     ) -> CacheInsertOutcome {
         if input.records.is_empty() {
@@ -1211,9 +1260,9 @@ impl DnsCache {
         //# received, and treat any larger values as if they were that upper
         //# bound.  The TTL specifies a maximum time to live, not a mandatory
         //# time to live.
-        let effective = Duration::from_secs(u64::from(min_ttl_secs))
-            .max(self.config.min_positive_ttl)
-            .min(self.config.max_positive_ttl);
+        let effective = self
+            .config
+            .effective_positive_ttl(key.scope(), min_ttl_secs);
 
         //= references/rfc/rfc8767.txt#section-7
         //# The continuing prohibition against using data with a 0-second TTL
@@ -1258,6 +1307,7 @@ impl DnsCache {
         let entry = CacheEntry::Positive(CachedPositive {
             records: input.records,
             responder: input.meta.responder,
+            responder_scope_id,
             trust_negative_responses: input.meta.trust_negative_responses,
             authenticated_data: input.meta.authenticated_data,
             rank,
@@ -1336,6 +1386,9 @@ impl DnsCache {
         if let Some(bound) = input.chain_min_ttl {
             neg_ttl_secs = neg_ttl_secs.min(effective_ttl(bound));
         }
+        if *key.scope() == CacheScope::Mdns {
+            neg_ttl_secs = neg_ttl_secs.min(MAX_MDNS_CACHE_TTL_SECS);
+        }
 
         let effective =
             Duration::from_secs(u64::from(neg_ttl_secs)).min(self.config.max_negative_ttl);
@@ -1356,6 +1409,54 @@ impl DnsCache {
             responder: input.meta.responder,
             trust_negative_responses: input.meta.trust_negative_responses,
             authenticated_data: input.meta.authenticated_data,
+            inserted_at: now,
+            valid_until,
+        });
+        self.store_entry(key, entry);
+        CacheInsertOutcome::Cached { valid_until }
+    }
+
+    /// Inserts an RFC 6762 §6.1 synthesized `NSEC`-proven `NODATA` entry strictly
+    /// under [`CacheScope::Mdns`] (mDNS zones have no SOA record per RFC 6762 §12).
+    ///
+    /// Clamps TTL to `min(effective_ttl(nsec_ttl_secs), MAX_MDNS_CACHE_TTL_SECS)`
+    /// and [`DnsCacheConfig::max_negative_ttl`], marks
+    /// `trust_negative_responses = true` and `authenticated_data = false`, and
+    /// evicts any contradicted lower-rank Additional CNAME entry.
+    pub(crate) fn insert_mdns_nsec_negative(
+        &mut self,
+        name: Name,
+        rtype: RecordType,
+        nsec_ttl_secs: u32,
+        responder: SocketAddr,
+        now: MonoTime,
+    ) -> CacheInsertOutcome {
+        if self.config.max_entries == 0 {
+            return CacheInsertOutcome::Disabled;
+        }
+        let key = CacheKey::new(name.clone(), rtype, CacheScope::Mdns);
+        if rtype != RecordType::Cname {
+            self.invalidate_lower_rank_conflicts(&key);
+        }
+
+        let clamped_secs = effective_ttl(nsec_ttl_secs).min(MAX_MDNS_CACHE_TTL_SECS);
+        let effective =
+            Duration::from_secs(u64::from(clamped_secs)).min(self.config.max_negative_ttl);
+        if effective.is_zero() {
+            self.remove_key(&key);
+            return CacheInsertOutcome::NotCachedZeroTtl;
+        }
+        let Some(valid_until) = now.checked_add(effective) else {
+            self.remove_key(&key);
+            return CacheInsertOutcome::NotCachedClockOverflow;
+        };
+
+        let entry = CacheEntry::Negative(CachedNegative {
+            kind: NegativeKind::NoData,
+            soa_owner: name,
+            responder,
+            trust_negative_responses: true,
+            authenticated_data: false,
             inserted_at: now,
             valid_until,
         });

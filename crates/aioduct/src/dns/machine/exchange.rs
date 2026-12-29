@@ -13,7 +13,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,10 +22,14 @@ use crate::core::time::MonoTime;
 use crate::dns::config::{
     LookupOptions, NameServer, NameServerProtocol, ValidatedDohEndpoint, ValidatedTlsServerName,
 };
+use crate::dns::mdns::{
+    DEFAULT_MDNS_ATTEMPT_TIMEOUT, DEFAULT_MDNS_MAX_ATTEMPTS, MAX_MDNS_CACHE_TTL_SECS,
+    has_mdns_nsec_negative_proof, is_mdns_name, mdns_nsec_contradicts_answer, socket_addr_scope_id,
+};
 use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{
-    DEFAULT_EDNS_UDP_PAYLOAD_SIZE, DnsClass, Message, Name, OptRecord, QueryOptions, Rcode,
-    RecordType, WireMode, build_query, decode_message_resilient, encode_message,
+    DEFAULT_EDNS_UDP_PAYLOAD_SIZE, DnsClass, Message, Name, Opcode, OptRecord, QueryOptions, Rcode,
+    Rdata, RecordType, WireMode, build_query, decode_message_resilient, encode_message,
     validate_response_matches_query,
 };
 use crate::dns::{DnsError, DnsResponseMismatchKind};
@@ -232,6 +236,7 @@ impl QueryTransport {
             NameServerProtocol::DoQ { tls_server_name } => Self::DoQ {
                 tls_server_name: tls_server_name.clone(),
             },
+            NameServerProtocol::Mdns => Self::Mdns,
         }
     }
 }
@@ -267,6 +272,14 @@ pub(crate) struct ExchangeResponse {
     pub(crate) message: Message,
     /// Upstream server that answered (preserving `trust_negative_responses`).
     pub(crate) server: NameServer,
+    /// Concrete sender socket address that delivered this response (equals
+    /// `server.addr` for unicast transports; carries the responder's unicast
+    /// address including any IPv6 `scope_id` for Multicast DNS).
+    pub(crate) responder_addr: SocketAddr,
+    /// Resolved IPv6 interface `scope_id` for link-local `fe80::` answers
+    /// returned over Multicast DNS (`0` when unavailable, ambiguous, or
+    /// non-mDNS).
+    pub(crate) responder_scope_id: u32,
     /// Measured round-trip time of the successful transmission.
     pub(crate) rtt: Duration,
     /// `true` if the response arrived over plain DNS-over-TCP.
@@ -310,6 +323,15 @@ pub(crate) enum ExchangeEvent<'a> {
         from: SocketAddr,
         packet: &'a [u8],
         age_secs: u32,
+        now: MonoTime,
+    },
+    /// A Multicast DNS wire message arrived from `from` with resolved IPv6
+    /// link-local interface `scope_id` (`0` if unavailable or ambiguous) at
+    /// `now`.
+    MdnsResponse {
+        from: SocketAddr,
+        scope_id: u32,
+        packet: &'a [u8],
         now: MonoTime,
     },
     /// The active attempt deadline elapsed at `now`.
@@ -385,7 +407,11 @@ impl ExchangeMachine {
         deadline: Option<MonoTime>,
     ) -> Self {
         let server_count = servers.len();
-        let max_rounds = usize::from(config.options.attempts.max(1));
+        let max_rounds = if is_all_mdns_servers(&servers) {
+            usize::from(config.options.attempts.clamp(1, DEFAULT_MDNS_MAX_ATTEMPTS))
+        } else {
+            usize::from(config.options.attempts.max(1))
+        };
         Self {
             name,
             qtype,
@@ -454,7 +480,9 @@ impl ExchangeMachine {
         match event {
             ExchangeEvent::Timeout { now } => {
                 let server_idx = attempt.server_idx;
-                tracker.record_failure(&self.servers[server_idx], now);
+                if attempt.transport != QueryTransport::Mdns {
+                    tracker.record_failure(&self.servers[server_idx], now);
+                }
                 self.record_attempt_failure(server_idx, DnsError::TimedOut);
                 Some(self.dispatch_next_server(tracker, rng, now))
             }
@@ -472,7 +500,9 @@ impl ExchangeMachine {
                 if err_addr != expected_addr || err_transport != attempt.transport.kind() {
                     return None;
                 }
-                tracker.record_failure(&self.servers[server_idx], now);
+                if attempt.transport != QueryTransport::Mdns {
+                    tracker.record_failure(&self.servers[server_idx], now);
+                }
                 self.record_attempt_failure(server_idx, error);
                 Some(self.dispatch_next_server(tracker, rng, now))
             }
@@ -481,7 +511,10 @@ impl ExchangeMachine {
                 transport,
                 packet,
                 now,
-            } => self.handle_response(from, transport, packet, 0, now, tracker, rng),
+            } => {
+                let scope_id = socket_addr_scope_id(from);
+                self.handle_response(from, scope_id, transport, packet, 0, now, tracker, rng)
+            }
             ExchangeEvent::DohResponse {
                 from,
                 packet,
@@ -489,6 +522,7 @@ impl ExchangeMachine {
                 now,
             } => self.handle_response(
                 from,
+                0,
                 QueryTransportKind::DoH,
                 packet,
                 age_secs,
@@ -496,6 +530,26 @@ impl ExchangeMachine {
                 tracker,
                 rng,
             ),
+            ExchangeEvent::MdnsResponse {
+                from,
+                scope_id,
+                packet,
+                now,
+            } => {
+                // Respect the driver's validated `scope_id` verbatim so an
+                // explicitly cleared `0` (ambiguous or excluded interface) is
+                // never overwritten with raw unvalidated `from.scope_id()`.
+                self.handle_response(
+                    from,
+                    scope_id,
+                    QueryTransportKind::Mdns,
+                    packet,
+                    0,
+                    now,
+                    tracker,
+                    rng,
+                )
+            }
         }
     }
 
@@ -503,6 +557,7 @@ impl ExchangeMachine {
     fn handle_response(
         &mut self,
         from: SocketAddr,
+        responder_scope_id: u32,
         transport: QueryTransportKind,
         packet: &[u8],
         age_secs: u32,
@@ -521,32 +576,66 @@ impl ExchangeMachine {
         let server_idx = attempt.server_idx;
         let expected_addr = self.servers[server_idx].addr;
         let expected_transport = attempt.transport.kind();
+        let is_mdns = attempt.transport == QueryTransport::Mdns;
 
-        //= references/rfc/rfc5452.txt#section-9.1
-        //# A resolver implementation MUST match responses to all of the
-        //# following attributes of the query:
-        //#
-        //# o  Source address against query destination address
-        //#
-        //# o  Destination address against query source address
-        //#
-        //# o  Destination port against query source port
-        //#
-        //# o  Query ID
-        //#
-        //# o  Query name
-        //#
-        //# o  Query class and type
-        //#
-        //# before applying DNS trustworthiness rules (see Section 5.4.1 of
-        //# [RFC2181]).
-        //#
-        //# A mismatch and the response MUST be considered invalid.
-        if from != expected_addr || transport != expected_transport {
-            return None;
+        if is_mdns {
+            //= references/rfc/rfc6762.txt#section-6
+            //# The source UDP port in all Multicast DNS responses MUST be 5353 (the
+            //# well-known port assigned to mDNS).  Multicast DNS implementations
+            //# MUST silently ignore any Multicast DNS responses they receive where
+            //# the source UDP port is not 5353.
+            if transport != QueryTransportKind::Mdns
+                || from.port() != expected_addr.port()
+                || from.ip().is_unspecified()
+                || from.ip().is_multicast()
+            {
+                return None;
+            }
+            if expected_addr.ip().is_loopback() {
+                if !from.ip().is_loopback() || from.is_ipv4() != expected_addr.is_ipv4() {
+                    return None;
+                }
+            } else if !expected_addr.ip().is_multicast() {
+                if from != expected_addr {
+                    return None;
+                }
+            } else if from.ip().is_loopback()
+                || matches!(from.ip(), IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some())
+            {
+                return None;
+            }
+        } else {
+            //= references/rfc/rfc5452.txt#section-9.1
+            //# A resolver implementation MUST match responses to all of the
+            //# following attributes of the query:
+            //#
+            //# o  Source address against query destination address
+            //#
+            //# o  Destination address against query source address
+            //#
+            //# o  Destination port against query source port
+            //#
+            //# o  Query ID
+            //#
+            //# o  Query name
+            //#
+            //# o  Query class and type
+            //#
+            //# before applying DNS trustworthiness rules (see Section 5.4.1 of
+            //# [RFC2181]).
+            //#
+            //# A mismatch and the response MUST be considered invalid.
+            if from != expected_addr || transport != expected_transport {
+                return None;
+            }
         }
 
-        let mut response = match decode_message_resilient(packet, self.config.wire_mode) {
+        let decode_mode = if is_mdns {
+            WireMode::Multicast
+        } else {
+            self.config.wire_mode
+        };
+        let mut response = match decode_message_resilient(packet, decode_mode) {
             Ok(msg) => msg,
             Err(wire_err) => {
                 if attempt.transport.is_datagram() {
@@ -562,16 +651,38 @@ impl ExchangeMachine {
             }
         };
 
+        if is_mdns {
+            //= references/rfc/rfc6762.txt#section-18.3
+            //# Multicast DNS messages received with an OPCODE other than zero MUST
+            //# be silently ignored.
+            //
+            //= references/rfc/rfc6762.txt#section-18.11
+            //# Multicast DNS messages received with non-zero Response Codes MUST be
+            //# silently ignored.
+            //
+            // RFC 6762 §18.5 / RFC 2181 §9: never cache partial RRsets or
+            // accept empty truncated (`TC=1`) legacy unicast replies as NODATA.
+            if !response.header.qr
+                || response.header.tc
+                || response.header.opcode != Opcode::Query
+                || response.rcode() != Rcode::NoError
+            {
+                return None;
+            }
+        }
+
         //= references/rfc/rfc7858.txt#section-3.3
         //# Since pipelined responses can arrive out of order, clients MUST match
         //# responses to outstanding queries on the same TLS connection using the
         //# Message ID.  If the response contains a Question Section, the client
         //# MUST match the QNAME, QCLASS, and QTYPE fields.
         // Outbound DoH queries skip 0x20 randomization for HTTP cache
-        // friendliness (RFC 8484 §4.1), and DoQ uses stream-level correlation
-        // with Message ID 0 (RFC 9250 §4.2.1); both enforce standard RFC 4343
-        // case-insensitive QNAME matching.
-        let enforce_0x20 = self.config.use_0x20 && !attempt.transport.uses_zero_message_id();
+        // friendliness (RFC 8484 §4.1), DoQ uses stream-level correlation with
+        // Message ID 0 (RFC 9250 §4.2.1), and mDNS responders routinely echo
+        // their canonical capitalization (RFC 6762 §16); all enforce standard
+        // RFC 4343 case-insensitive QNAME matching.
+        let enforce_0x20 =
+            self.config.use_0x20 && !is_mdns && !attempt.transport.uses_zero_message_id();
         if let Err(mismatch) = validate_exchange_response(&attempt.query, &response, enforce_0x20) {
             if attempt.transport.is_datagram() {
                 return None;
@@ -584,6 +695,12 @@ impl ExchangeMachine {
         if age_secs > 0 {
             response.apply_age_secs(age_secs);
         }
+        if is_mdns {
+            // RFC 6762 §6.7: clamp all RR TTLs in legacy unicast responses to
+            // at most 10 seconds so one-shot clients without a continuous port
+            // 5353 listener never retain long-lived stale records.
+            response.clamp_ttl_secs(MAX_MDNS_CACHE_TTL_SECS);
+        }
 
         let sent_at = attempt.sent_at;
         let attempt_deadline = attempt.attempt_deadline;
@@ -592,6 +709,44 @@ impl ExchangeMachine {
         let tcp_fallback_used = attempt.tcp_fallback_used;
         let active_transport = attempt.transport.clone();
         let rcode = response.rcode();
+
+        if is_mdns {
+            let rtt = now.saturating_duration_since(sent_at);
+            let negative = is_negative_response(&response, &self.name, self.qtype, self.qclass);
+            let exchange_response = ExchangeResponse {
+                message: response,
+                server: self.servers[server_idx].clone(),
+                responder_addr: from,
+                responder_scope_id,
+                rtt,
+                used_tcp: false,
+                edns0_used: false,
+            };
+            if !negative {
+                // Reject contradictory packets that pair any matching positive
+                // answer RR (`qtype` or `CNAME`, or any non-NSEC/pseudo RR for
+                // `QTYPE=ANY`, including across in-packet mDNS CNAME hops) with
+                // a synthesized RFC 6762 §6.1/§6.2 `NSEC` asserting that same
+                // record type does not exist.
+                if mdns_answer_chain_contradicted_by_nsec(
+                    &exchange_response.message,
+                    &self.name,
+                    self.qtype,
+                    self.qclass,
+                ) {
+                    return None;
+                }
+                return Some(self.finish_ok(exchange_response));
+            }
+            if has_mdns_nsec_negative_proof(&exchange_response.message, &self.name, self.qtype) {
+                return Some(self.finish_ok(exchange_response));
+            }
+            // RFC 6762 §§6, 6.1: mDNS responders only emit positive records or
+            // synthesized NSEC negative proofs; silently discard empty or
+            // unrelated non-NSEC packets so timeout / RFC 8767 serve-stale
+            // semantics remain intact.
+            return None;
+        }
 
         // RFC 6891 §6.2.2 / §7: if EDNS0 was advertised and the server returns
         // FORMERR, BADVERS, or NOTIMP, cache EDNS0 downgrade and retry the same
@@ -673,6 +828,8 @@ impl ExchangeMachine {
         let exchange_response = ExchangeResponse {
             message: response,
             server: self.servers[server_idx].clone(),
+            responder_addr: from,
+            responder_scope_id: 0,
             rtt,
             used_tcp: active_transport == QueryTransport::Tcp,
             edns0_used,
@@ -733,11 +890,18 @@ impl ExchangeMachine {
         let server = &self.servers[server_idx];
         let transport =
             QueryTransport::from_server(server, self.config.options.use_vc, self.config.wire_mode);
-        let edns0_used = self.config.options.edns0 && tracker.edns0_allowed(server, now);
-        let attempt_deadline = clamp_deadline(
-            now.saturating_add(self.config.options.timeout),
-            self.deadline,
-        );
+        let edns0_used = transport != QueryTransport::Mdns
+            && self.config.options.edns0
+            && tracker.edns0_allowed(server, now);
+        let attempt_timeout = if transport == QueryTransport::Mdns {
+            self.config
+                .options
+                .timeout
+                .min(DEFAULT_MDNS_ATTEMPT_TIMEOUT)
+        } else {
+            self.config.options.timeout
+        };
+        let attempt_deadline = clamp_deadline(now.saturating_add(attempt_timeout), self.deadline);
         self.emit_transmission(
             TransmissionPlan {
                 server_idx,
@@ -762,7 +926,13 @@ impl ExchangeMachine {
             return self.finish_deadline_expired();
         }
 
-        let edns = if plan.edns0_used {
+        let is_mdns = plan.transport == QueryTransport::Mdns;
+        let encode_mode = if is_mdns {
+            WireMode::Multicast
+        } else {
+            self.config.wire_mode
+        };
+        let edns = if plan.edns0_used && !is_mdns {
             let effective_size =
                 OptRecord::new(self.config.edns_udp_payload_size).effective_udp_payload_size();
             Some(OptRecord::new(effective_size).with_dnssec_ok(self.config.dnssec_ok))
@@ -770,12 +940,26 @@ impl ExchangeMachine {
             None
         };
 
+        //= references/rfc/rfc6762.txt#section-18.6
+        //# In both multicast query and multicast response messages, the
+        //# Recursion Desired bit SHOULD be zero on transmission, and MUST be
+        //# ignored on reception.
+        //
+        //= references/rfc/rfc6762.txt#section-18.9
+        //# In both multicast query and multicast response messages, the
+        //# Authentic Data bit [RFC2535] MUST be zero on transmission, and MUST
+        //# be ignored on reception.
+        //
+        //= references/rfc/rfc6762.txt#section-18.10
+        //# In both multicast query and multicast response messages, the Checking
+        //# Disabled bit [RFC2535] MUST be zero on transmission, and MUST be
+        //# ignored on reception.
         let query_options = QueryOptions {
-            rd: true,
+            rd: !is_mdns,
             cd: false,
-            ad: self.config.options.trust_ad,
+            ad: !is_mdns && self.config.options.trust_ad,
             edns,
-            mode: self.config.wire_mode,
+            mode: encode_mode,
             unicast_response: false,
         };
 
@@ -792,6 +976,19 @@ impl ExchangeMachine {
             //# correlation of queries and responses, so the Message ID field is not
             //# required.
             (0, self.name.clone())
+        } else if is_mdns {
+            //= references/rfc/rfc6762.txt#section-18.1
+            //# In legacy unicast response messages generated specifically in
+            //# response to a particular (unicast or multicast) query, the Query
+            //# Identifier MUST match the ID from the query message.
+            // Use a non-zero random ID so unsolicited multicast responses
+            // (which carry ID = 0 per RFC 6762 §18.1) can never match.
+            let txid = match rng.next_u16() {
+                Ok(0) => 1,
+                Ok(id) => id,
+                Err(err) => return self.finish_err(err),
+            };
+            (txid, self.name.clone())
         } else {
             let txid = match rng.next_u16() {
                 Ok(id) => id,
@@ -809,7 +1006,7 @@ impl ExchangeMachine {
         };
 
         let query = build_query(txid, qname, self.qtype, self.qclass, &query_options);
-        let packet = match encode_message(&query, self.config.wire_mode) {
+        let packet = match encode_message(&query, encode_mode) {
             Ok(packet) => packet,
             Err(err) => return self.finish_err(err),
         };
@@ -843,7 +1040,8 @@ impl ExchangeMachine {
     fn record_attempt_failure(&mut self, server_idx: usize, failure: DnsError) {
         let server = &self.servers[server_idx];
         let server_addr = server.addr;
-        let protected_attempt = self.config.options.trust_ad || server.is_encrypted();
+        let is_mdns = server.protocol == NameServerProtocol::Mdns;
+        let protected_attempt = !is_mdns && (self.config.options.trust_ad || server.is_encrypted());
         if protected_attempt && failure.is_fatal_service_binding_error(true) {
             self.fatal_protected_failure = Some((server_addr, failure.clone()));
         }
@@ -865,7 +1063,14 @@ impl ExchangeMachine {
         ExchangeAction::Complete(Err(err))
     }
 
+    fn is_all_mdns(&self) -> bool {
+        is_all_mdns_servers(&self.servers)
+    }
+
     fn has_unanswered_protected_server(&self) -> bool {
+        if self.is_all_mdns() {
+            return false;
+        }
         self.config.options.trust_ad
             || self
                 .servers
@@ -913,6 +1118,13 @@ impl ExchangeMachine {
             None => ExchangeAction::Complete(Err(DnsError::NoNameServers)),
         }
     }
+}
+
+fn is_all_mdns_servers(servers: &[NameServer]) -> bool {
+    !servers.is_empty()
+        && servers
+            .iter()
+            .all(|server| server.protocol == NameServerProtocol::Mdns)
 }
 
 fn clamp_deadline(candidate: MonoTime, overall: Option<MonoTime>) -> MonoTime {
@@ -970,6 +1182,63 @@ fn validate_exchange_response(
         }
         Err(mismatch) => Err(mismatch),
     }
+}
+
+/// Return `true` if any matching answer record along `qname` or an in-packet
+/// mDNS `CNAME` chain (bounded to 8 hops) is contradicted by a synthesized
+/// RFC 6762 §6.1/§6.2 `NSEC` record in `message`.
+fn mdns_answer_chain_contradicted_by_nsec(
+    message: &Message,
+    qname: &Name,
+    qtype: RecordType,
+    qclass: DnsClass,
+) -> bool {
+    const MAX_CHAIN_HOPS: usize = 8;
+    let mut visited: Vec<Name> = Vec::with_capacity(MAX_CHAIN_HOPS + 1);
+    let mut owner = qname.clone();
+
+    for _ in 0..=MAX_CHAIN_HOPS {
+        let mut next_cname: Option<Name> = None;
+        for rr in &message.answers {
+            if rr.class != qclass || !rr.name.eq_ignore_ascii_case(&owner) {
+                continue;
+            }
+            let rtype = rr.rtype();
+            let matches_query = if qtype == RecordType::Any {
+                !matches!(rtype, RecordType::Nsec | RecordType::Any | RecordType::Opt)
+            } else {
+                rtype == qtype || rtype == RecordType::Cname
+            };
+            if matches_query && mdns_nsec_contradicts_answer(message, &owner, rtype) {
+                return true;
+            }
+            if let Rdata::Cname(target) = &rr.rdata {
+                if let Some(existing) = &next_cname
+                    && !existing.eq_ignore_ascii_case(target)
+                {
+                    // RFC 1034 §3.6.2 forbids multiple distinct CNAME targets
+                    // at one owner; reject the malformed mDNS packet so a
+                    // compliant responder can still win.
+                    return true;
+                }
+                next_cname = Some(target.clone());
+            }
+        }
+        let Some(target) = next_cname else {
+            break;
+        };
+        if !is_mdns_name(&target)
+            || target.eq_ignore_ascii_case(&owner)
+            || visited
+                .iter()
+                .any(|seen| seen.eq_ignore_ascii_case(&target))
+        {
+            break;
+        }
+        visited.push(owner);
+        owner = target;
+    }
+    false
 }
 
 /// Returns `true` if `message` is a negative DNS response (`NXDOMAIN`, or
@@ -4467,6 +4736,894 @@ mod tests {
         assert_eq!(
             back_tracker.health(&server).and_then(|h| h.srtt),
             Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn mdns_exchange_enforces_rfc6762_wire_flags_filters_and_ttl_clamping() {
+        //= references/rfc/rfc6762.txt#section-6
+        //= type=test
+        //# The source UDP port in all Multicast DNS responses MUST be 5353 (the
+        //# well-known port assigned to mDNS).  Multicast DNS implementations
+        //# MUST silently ignore any Multicast DNS responses they receive where
+        //# the source UDP port is not 5353.
+        //
+        //= references/rfc/rfc6762.txt#section-6.7
+        //= type=test
+        //# The resource record TTL given in a legacy unicast response SHOULD NOT
+        //# be greater than ten seconds, even if the true TTL of the Multicast
+        //# DNS resource record is higher.
+        //
+        //= references/rfc/rfc6762.txt#section-18.1
+        //= type=test
+        //# In legacy unicast response messages generated specifically in
+        //# response to a particular (unicast or multicast) query, the Query
+        //# Identifier MUST match the ID from the query message.
+        //
+        //= references/rfc/rfc6762.txt#section-18.3
+        //= type=test
+        //# Multicast DNS messages received with an OPCODE other than zero MUST
+        //# be silently ignored.
+        //
+        //= references/rfc/rfc6762.txt#section-18.6
+        //= type=test
+        //# In both multicast query and multicast response messages, the
+        //# Recursion Desired bit SHOULD be zero on transmission, and MUST be
+        //# ignored on reception.
+        //
+        //= references/rfc/rfc6762.txt#section-18.9
+        //= type=test
+        //# In both multicast query and multicast response messages, the
+        //# Authentic Data bit [RFC2535] MUST be zero on transmission, and MUST
+        //# be ignored on reception.
+        //
+        //= references/rfc/rfc6762.txt#section-18.10
+        //= type=test
+        //# In both multicast query and multicast response messages, the Checking
+        //# Disabled bit [RFC2535] MUST be zero on transmission, and MUST be
+        //# ignored on reception.
+        //
+        //= references/rfc/rfc6762.txt#section-18.11
+        //= type=test
+        //# Multicast DNS messages received with non-zero Response Codes MUST be
+        //# silently ignored.
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(0x6762);
+        let t0 = MonoTime::ZERO;
+        let qname = Name::from_ascii("printer.local.").unwrap();
+        let opts = LookupOptions {
+            trust_ad: true,
+            edns0: true,
+            timeout: Duration::from_secs(1),
+            attempts: 5, // mDNS caps attempts at DEFAULT_MDNS_MAX_ATTEMPTS (2)
+            ..LookupOptions::default()
+        };
+
+        let mdns_server = NameServer::mdns();
+        let mut machine = ExchangeMachine::new(
+            qname.clone(),
+            RecordType::A,
+            DnsClass::In,
+            vec![mdns_server.clone()],
+            ExchangeConfig::from_options(opts),
+            None,
+        );
+        let (server, transport, packet, dl) =
+            expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(server, mdns_server);
+        assert_eq!(transport, QueryTransport::Mdns);
+        assert_eq!(dl, t0.plus(Duration::from_secs(1)));
+
+        let query = decode_message(&packet, WireMode::Multicast).unwrap();
+        assert_ne!(
+            query.header.id, 0,
+            "one-shot mDNS query must use non-zero TXID"
+        );
+        assert!(!query.header.rd, "RFC 6762 §18.6 requires RD=0");
+        assert!(!query.header.ad, "RFC 6762 §18.9 requires AD=0");
+        assert!(!query.header.cd, "RFC 6762 §18.10 requires CD=0");
+        assert!(query.edns.is_none(), "one-shot mDNS omits EDNS0 OPT");
+        assert!(
+            query.questions[0].qname.eq_exact_case(&qname),
+            "mDNS must not apply DNS 0x20 case randomization"
+        );
+        assert!(!query.questions[0].unicast_response);
+
+        let responder: SocketAddr = "192.168.1.50:5353".parse().unwrap();
+
+        // 1. Non-5353 source port silently ignored.
+        let canonical_qname = Name::from_ascii("Printer.Local.").unwrap();
+        let build_mdns_reply = |id: u16, opcode: Opcode, rcode: Rcode, answers: Vec<Record>| {
+            let msg = Message {
+                header: crate::dns::wire::Header {
+                    id,
+                    qr: true,
+                    opcode,
+                    aa: true,
+                    tc: false,
+                    rd: true, // ignored on reception per §18.6
+                    ra: true, // ignored on reception per §18.7
+                    z: true,  // ignored on reception per §18.8
+                    ad: true, // ignored on reception per §18.9
+                    cd: true, // ignored on reception per §18.10
+                    rcode,
+                    qdcount: 1,
+                    ancount: answers.len() as u16,
+                    nscount: 0,
+                    arcount: 0,
+                },
+                questions: vec![crate::dns::wire::Question::new(
+                    canonical_qname.clone(),
+                    RecordType::A,
+                    DnsClass::In,
+                )],
+                answers,
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
+            };
+            encode_message(&msg, WireMode::Multicast).unwrap()
+        };
+
+        let valid_reply = build_mdns_reply(
+            query.header.id,
+            Opcode::Query,
+            Rcode::NoError,
+            vec![a_record(
+                &canonical_qname,
+                Ipv4Addr::new(192, 168, 1, 50),
+                4500,
+            )],
+        );
+
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: "192.168.1.50:5354".parse().unwrap(),
+                        transport: QueryTransportKind::Mdns,
+                        packet: &valid_reply,
+                        now: t0.plus(Duration::from_millis(5)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+        // 2. Non-zero RCODE (NXDOMAIN/SERVFAIL) silently ignored per §18.11.
+        let nxdomain_reply =
+            build_mdns_reply(query.header.id, Opcode::Query, Rcode::NxDomain, vec![]);
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: responder,
+                        transport: QueryTransportKind::Mdns,
+                        packet: &nxdomain_reply,
+                        now: t0.plus(Duration::from_millis(6)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+        // 3. Non-zero OPCODE silently ignored per §18.3.
+        let bad_opcode = build_mdns_reply(query.header.id, Opcode::Status, Rcode::NoError, vec![]);
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: responder,
+                        transport: QueryTransportKind::Mdns,
+                        packet: &bad_opcode,
+                        now: t0.plus(Duration::from_millis(7)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+        // 4. Unsolicited ID=0 multicast reply ignored per §18.1.
+        let id_zero = build_mdns_reply(
+            0,
+            Opcode::Query,
+            Rcode::NoError,
+            vec![a_record(
+                &canonical_qname,
+                Ipv4Addr::new(192, 168, 1, 99),
+                120,
+            )],
+        );
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: responder,
+                        transport: QueryTransportKind::Mdns,
+                        packet: &id_zero,
+                        now: t0.plus(Duration::from_millis(8)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+        // 5. Empty non-NSEC NOERROR and contradictory positive/CNAME + synthesized
+        //    NSEC packets are silently ignored without stopping listening or
+        //    being saved as fallback.
+        let empty_noerror =
+            build_mdns_reply(query.header.id, Opcode::Query, Rcode::NoError, vec![]);
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: responder,
+                        transport: QueryTransportKind::Mdns,
+                        packet: &empty_noerror,
+                        now: t0.plus(Duration::from_millis(9)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+        let contradictory_a_nsec = build_mdns_reply(
+            query.header.id,
+            Opcode::Query,
+            Rcode::NoError,
+            vec![
+                a_record(&canonical_qname, Ipv4Addr::new(192, 168, 1, 50), 120),
+                Record::new(
+                    canonical_qname.clone(),
+                    DnsClass::In,
+                    120,
+                    Rdata::Nsec(crate::dns::wire::NsecRecord::from_types(
+                        canonical_qname.clone(),
+                        &[RecordType::Aaaa],
+                    )),
+                ),
+            ],
+        );
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: responder,
+                        transport: QueryTransportKind::Mdns,
+                        packet: &contradictory_a_nsec,
+                        now: t0.plus(Duration::from_millis(10)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none(),
+            "positive A paired with synthesized NSEC omitting A must be ignored"
+        );
+        let contradictory_cname_nsec = build_mdns_reply(
+            query.header.id,
+            Opcode::Query,
+            Rcode::NoError,
+            vec![
+                Record::new(
+                    canonical_qname.clone(),
+                    DnsClass::In,
+                    120,
+                    Rdata::Cname(Name::from_ascii("target.local.").unwrap()),
+                ),
+                Record::new(
+                    canonical_qname.clone(),
+                    DnsClass::In,
+                    120,
+                    Rdata::Nsec(crate::dns::wire::NsecRecord::from_types(
+                        canonical_qname.clone(),
+                        &[RecordType::Aaaa],
+                    )),
+                ),
+            ],
+        );
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: responder,
+                        transport: QueryTransportKind::Mdns,
+                        packet: &contradictory_cname_nsec,
+                        now: t0.plus(Duration::from_millis(11)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none(),
+            "CNAME paired with synthesized NSEC omitting CNAME must be ignored"
+        );
+
+        // 6. Genuine reply with canonical mixed-case QNAME (`Printer.Local.`)
+        //    and large TTL (4500s) completes immediately with TTL clamped to 10s
+        //    and concrete `responder_addr` preserved, without polluting tracker.
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: responder,
+                        transport: QueryTransportKind::Mdns,
+                        packet: &valid_reply,
+                        now: t0.plus(Duration::from_millis(12)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp.responder_addr, responder);
+        assert_eq!(resp.message.answers[0].ttl(), MAX_MDNS_CACHE_TTL_SECS);
+        assert!(tracker.health(&mdns_server).is_none());
+    }
+
+    #[test]
+    fn mdns_exchange_settles_fast_on_nsec_and_caps_retries_at_two_rounds() {
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(0x1234);
+        let t0 = MonoTime::ZERO;
+        let qname = Name::from_ascii("ipv4only.local.").unwrap();
+        let opts = LookupOptions {
+            timeout: Duration::from_secs(1),
+            attempts: 5,
+            ..LookupOptions::default()
+        };
+
+        // 1. RFC 6762 §6.1 synthesized NSEC negative proof settles immediately.
+        let mut m_nsec = ExchangeMachine::new(
+            qname.clone(),
+            RecordType::Aaaa,
+            DnsClass::In,
+            vec![NameServer::mdns()],
+            ExchangeConfig::from_options(opts.clone()),
+            None,
+        );
+        let (_, _, pkt, _) = expect_send(m_nsec.start(&mut tracker, &mut rng, t0));
+        let req = decode_message(&pkt, WireMode::Multicast).unwrap();
+        let nsec = crate::dns::wire::NsecRecord::from_types(qname.clone(), &[RecordType::A]);
+        let nsec_reply = encode_message(
+            &Message {
+                header: crate::dns::wire::Header {
+                    id: req.header.id,
+                    qr: true,
+                    opcode: Opcode::Query,
+                    aa: true,
+                    tc: false,
+                    rd: false,
+                    ra: false,
+                    z: false,
+                    ad: false,
+                    cd: false,
+                    rcode: Rcode::NoError,
+                    qdcount: 1,
+                    ancount: 1,
+                    nscount: 0,
+                    arcount: 0,
+                },
+                questions: vec![crate::dns::wire::Question::new(
+                    qname.clone(),
+                    RecordType::Aaaa,
+                    DnsClass::In,
+                )],
+                answers: vec![Record::new(
+                    qname.clone(),
+                    DnsClass::In,
+                    120,
+                    Rdata::Nsec(nsec),
+                )],
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
+            },
+            WireMode::Multicast,
+        )
+        .unwrap();
+        let resp = expect_complete(
+            m_nsec
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: "192.168.1.50:5353".parse().unwrap(),
+                        transport: QueryTransportKind::Mdns,
+                        packet: &nsec_reply,
+                        now: t0.plus(Duration::from_millis(3)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp.message.answers[0].ttl(), MAX_MDNS_CACHE_TTL_SECS);
+
+        // 2. Unanswered mDNS query retries once at 1s and times out after 2 rounds (2s),
+        //    and truncated (`TC=1`) legacy unicast replies (both partial and empty)
+        //    are silently ignored without caching or turning into `fallback_negative`.
+        let mut m_to = ExchangeMachine::new(
+            qname.clone(),
+            RecordType::A,
+            DnsClass::In,
+            vec![NameServer::mdns()],
+            ExchangeConfig::from_options(opts.clone()),
+            None,
+        );
+        let (_, _, pkt1, dl1) = expect_send(m_to.start(&mut tracker, &mut rng, t0));
+        assert_eq!(dl1, t0.plus(Duration::from_secs(1)));
+        let req1 = decode_message(&pkt1, WireMode::Multicast).unwrap();
+        for tc_answers in [
+            vec![a_record(&qname, Ipv4Addr::new(192, 168, 1, 77), 120)],
+            Vec::new(),
+        ] {
+            let tc_pkt = encode_message(
+                &Message {
+                    header: crate::dns::wire::Header {
+                        id: req1.header.id,
+                        qr: true,
+                        opcode: Opcode::Query,
+                        aa: true,
+                        tc: true,
+                        rd: false,
+                        ra: false,
+                        z: false,
+                        ad: false,
+                        cd: false,
+                        rcode: Rcode::NoError,
+                        qdcount: 1,
+                        ancount: tc_answers.len() as u16,
+                        nscount: 0,
+                        arcount: 0,
+                    },
+                    questions: req1.questions.clone(),
+                    answers: tc_answers,
+                    authorities: Vec::new(),
+                    additionals: Vec::new(),
+                    edns: None,
+                },
+                WireMode::Multicast,
+            )
+            .unwrap();
+            assert!(
+                m_to.handle_event(
+                    ExchangeEvent::Response {
+                        from: "192.168.1.77:5353".parse().unwrap(),
+                        transport: QueryTransportKind::Mdns,
+                        packet: &tc_pkt,
+                        now: t0.plus(Duration::from_millis(20)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none(),
+                "truncated TC=1 mDNS reply must be ignored rather than cached or saved"
+            );
+        }
+        let (_, _, pkt2, dl2) = expect_send(
+            m_to.handle_event(ExchangeEvent::Timeout { now: dl1 }, &mut tracker, &mut rng)
+                .unwrap(),
+        );
+        assert_eq!(dl2, t0.plus(Duration::from_secs(2)));
+        assert_ne!(
+            req1.header.id,
+            decode_message(&pkt2, WireMode::Multicast)
+                .unwrap()
+                .header
+                .id
+        );
+        let err = expect_complete(
+            m_to.handle_event(ExchangeEvent::Timeout { now: dl2 }, &mut tracker, &mut rng)
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err, DnsError::TimedOut);
+
+        // 3. Contradictory `[CNAME, A, NSEC[CNAME]]` packet (NSEC omits `A`)
+        //    MUST be silently discarded so a genuine reply can still win;
+        //    `QTYPE=ANY` accepts `[A, NSEC[A]]` and rejects `[A, NSEC[AAAA]]`.
+        let mut m_cname_a = ExchangeMachine::new(
+            qname.clone(),
+            RecordType::A,
+            DnsClass::In,
+            vec![NameServer::mdns()],
+            ExchangeConfig::from_options(opts.clone()),
+            None,
+        );
+        let (_, _, pkt_ca, _) = expect_send(m_cname_a.start(&mut tracker, &mut rng, t0));
+        let req_ca = decode_message(&pkt_ca, WireMode::Multicast).unwrap();
+        let bad_ca = encode_message(
+            &Message {
+                header: crate::dns::wire::Header {
+                    id: req_ca.header.id,
+                    qr: true,
+                    opcode: Opcode::Query,
+                    aa: true,
+                    tc: false,
+                    rd: false,
+                    ra: false,
+                    z: false,
+                    ad: false,
+                    cd: false,
+                    rcode: Rcode::NoError,
+                    qdcount: 1,
+                    ancount: 3,
+                    nscount: 0,
+                    arcount: 0,
+                },
+                questions: req_ca.questions.clone(),
+                answers: vec![
+                    cname_record(&qname, "alias.local.", 10),
+                    a_record(&qname, Ipv4Addr::new(192, 168, 1, 50), 10),
+                    Record::new(
+                        qname.clone(),
+                        DnsClass::In,
+                        10,
+                        Rdata::Nsec(crate::dns::wire::NsecRecord::from_types(
+                            qname.clone(),
+                            &[RecordType::Cname],
+                        )),
+                    ),
+                ],
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
+            },
+            WireMode::Multicast,
+        )
+        .unwrap();
+        assert!(
+            m_cname_a
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: "192.168.1.50:5353".parse().unwrap(),
+                        transport: QueryTransportKind::Mdns,
+                        packet: &bad_ca,
+                        now: t0.plus(Duration::from_millis(5)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none(),
+            "CNAME+A paired with NSEC[CNAME] omitting A must be silently discarded"
+        );
+        let good_a = encode_message(
+            &Message {
+                header: crate::dns::wire::Header {
+                    id: req_ca.header.id,
+                    qr: true,
+                    opcode: Opcode::Query,
+                    aa: true,
+                    tc: false,
+                    rd: false,
+                    ra: false,
+                    z: false,
+                    ad: false,
+                    cd: false,
+                    rcode: Rcode::NoError,
+                    qdcount: 1,
+                    ancount: 1,
+                    nscount: 0,
+                    arcount: 0,
+                },
+                questions: req_ca.questions,
+                answers: vec![a_record(&qname, Ipv4Addr::new(192, 168, 1, 51), 10)],
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
+            },
+            WireMode::Multicast,
+        )
+        .unwrap();
+        let accepted = expect_complete(
+            m_cname_a
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: "192.168.1.51:5353".parse().unwrap(),
+                        transport: QueryTransportKind::Mdns,
+                        packet: &good_a,
+                        now: t0.plus(Duration::from_millis(10)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            accepted.message.answers[0].rdata,
+            Rdata::A(Ipv4Addr::new(192, 168, 1, 51))
+        );
+
+        let mut m_any = ExchangeMachine::new(
+            qname.clone(),
+            RecordType::Any,
+            DnsClass::In,
+            vec![NameServer::mdns()],
+            ExchangeConfig::from_options(opts.clone()),
+            None,
+        );
+        let (_, _, pkt_any, _) = expect_send(m_any.start(&mut tracker, &mut rng, t0));
+        let req_any = decode_message(&pkt_any, WireMode::Multicast).unwrap();
+        let bad_any = encode_message(
+            &Message {
+                header: crate::dns::wire::Header {
+                    id: req_any.header.id,
+                    qr: true,
+                    opcode: Opcode::Query,
+                    aa: true,
+                    tc: false,
+                    rd: false,
+                    ra: false,
+                    z: false,
+                    ad: false,
+                    cd: false,
+                    rcode: Rcode::NoError,
+                    qdcount: 1,
+                    ancount: 2,
+                    nscount: 0,
+                    arcount: 0,
+                },
+                questions: req_any.questions.clone(),
+                answers: vec![
+                    a_record(&qname, Ipv4Addr::new(192, 168, 1, 52), 10),
+                    Record::new(
+                        qname.clone(),
+                        DnsClass::In,
+                        10,
+                        Rdata::Nsec(crate::dns::wire::NsecRecord::from_types(
+                            qname.clone(),
+                            &[RecordType::Aaaa],
+                        )),
+                    ),
+                ],
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
+            },
+            WireMode::Multicast,
+        )
+        .unwrap();
+        assert!(
+            m_any
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: "192.168.1.52:5353".parse().unwrap(),
+                        transport: QueryTransportKind::Mdns,
+                        packet: &bad_any,
+                        now: t0.plus(Duration::from_millis(5)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none(),
+            "QTYPE=ANY reply with [A, NSEC[AAAA]] contradicts A and must be discarded"
+        );
+        let good_any = encode_message(
+            &Message {
+                header: crate::dns::wire::Header {
+                    id: req_any.header.id,
+                    qr: true,
+                    opcode: Opcode::Query,
+                    aa: true,
+                    tc: false,
+                    rd: false,
+                    ra: false,
+                    z: false,
+                    ad: false,
+                    cd: false,
+                    rcode: Rcode::NoError,
+                    qdcount: 1,
+                    ancount: 2,
+                    nscount: 0,
+                    arcount: 0,
+                },
+                questions: req_any.questions,
+                answers: vec![
+                    a_record(&qname, Ipv4Addr::new(192, 168, 1, 52), 10),
+                    Record::new(
+                        qname.clone(),
+                        DnsClass::In,
+                        10,
+                        Rdata::Nsec(crate::dns::wire::NsecRecord::from_types(
+                            qname.clone(),
+                            &[RecordType::A],
+                        )),
+                    ),
+                ],
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
+            },
+            WireMode::Multicast,
+        )
+        .unwrap();
+        let any_resp = expect_complete(
+            m_any
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: "192.168.1.52:5353".parse().unwrap(),
+                        transport: QueryTransportKind::Mdns,
+                        packet: &good_any,
+                        now: t0.plus(Duration::from_millis(10)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            any_resp.message.answers[0].rdata,
+            Rdata::A(Ipv4Addr::new(192, 168, 1, 52))
+        );
+
+        // 4. Contradictory in-packet CNAME target (`alias.local. CNAME target.local.`,
+        //    `target.local. A`, `target.local. NSEC[AAAA]`) MUST be silently
+        //    discarded by `ExchangeMachine` so a genuine reply can still win.
+        let alias = Name::from_ascii("alias.local.").unwrap();
+        let target = Name::from_ascii("target.local.").unwrap();
+        let mut m_chain = ExchangeMachine::new(
+            alias.clone(),
+            RecordType::A,
+            DnsClass::In,
+            vec![NameServer::mdns()],
+            ExchangeConfig::from_options(opts),
+            None,
+        );
+        let (_, _, pkt_chain, _) = expect_send(m_chain.start(&mut tracker, &mut rng, t0));
+        let req_chain = decode_message(&pkt_chain, WireMode::Multicast).unwrap();
+        let bad_chain = encode_message(
+            &Message {
+                header: crate::dns::wire::Header {
+                    id: req_chain.header.id,
+                    qr: true,
+                    opcode: Opcode::Query,
+                    aa: true,
+                    tc: false,
+                    rd: false,
+                    ra: false,
+                    z: false,
+                    ad: false,
+                    cd: false,
+                    rcode: Rcode::NoError,
+                    qdcount: 1,
+                    ancount: 3,
+                    nscount: 0,
+                    arcount: 0,
+                },
+                questions: req_chain.questions.clone(),
+                answers: vec![
+                    cname_record(&alias, "target.local.", 10),
+                    a_record(&target, Ipv4Addr::new(192, 168, 1, 60), 10),
+                    Record::new(
+                        target.clone(),
+                        DnsClass::In,
+                        10,
+                        Rdata::Nsec(crate::dns::wire::NsecRecord::from_types(
+                            target.clone(),
+                            &[RecordType::Aaaa],
+                        )),
+                    ),
+                ],
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
+            },
+            WireMode::Multicast,
+        )
+        .unwrap();
+        assert!(
+            m_chain
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: "192.168.1.60:5353".parse().unwrap(),
+                        transport: QueryTransportKind::Mdns,
+                        packet: &bad_chain,
+                        now: t0.plus(Duration::from_millis(5)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none(),
+            "in-packet CNAME target contradicted by synthesized NSEC must be silently discarded"
+        );
+        // Conflicting multiple distinct CNAME targets at `alias.local.` MUST
+        // also be silently discarded before aborting the listening window.
+        let conflicting_cnames = encode_message(
+            &Message {
+                header: crate::dns::wire::Header {
+                    id: req_chain.header.id,
+                    qr: true,
+                    opcode: Opcode::Query,
+                    aa: true,
+                    tc: false,
+                    rd: false,
+                    ra: false,
+                    z: false,
+                    ad: false,
+                    cd: false,
+                    rcode: Rcode::NoError,
+                    qdcount: 1,
+                    ancount: 2,
+                    nscount: 0,
+                    arcount: 0,
+                },
+                questions: req_chain.questions.clone(),
+                answers: vec![
+                    cname_record(&alias, "target.local.", 10),
+                    cname_record(&alias, "other.local.", 10),
+                ],
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
+            },
+            WireMode::Multicast,
+        )
+        .unwrap();
+        assert!(
+            m_chain
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: "192.168.1.60:5353".parse().unwrap(),
+                        transport: QueryTransportKind::Mdns,
+                        packet: &conflicting_cnames,
+                        now: t0.plus(Duration::from_millis(6)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none(),
+            "conflicting distinct CNAME targets in mDNS reply must be silently discarded"
+        );
+        let good_chain = encode_message(
+            &Message {
+                header: crate::dns::wire::Header {
+                    id: req_chain.header.id,
+                    qr: true,
+                    opcode: Opcode::Query,
+                    aa: true,
+                    tc: false,
+                    rd: false,
+                    ra: false,
+                    z: false,
+                    ad: false,
+                    cd: false,
+                    rcode: Rcode::NoError,
+                    qdcount: 1,
+                    ancount: 2,
+                    nscount: 0,
+                    arcount: 0,
+                },
+                questions: req_chain.questions,
+                answers: vec![
+                    cname_record(&alias, "target.local.", 10),
+                    a_record(&target, Ipv4Addr::new(192, 168, 1, 61), 10),
+                ],
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
+            },
+            WireMode::Multicast,
+        )
+        .unwrap();
+        let chain_resp = expect_complete(
+            m_chain
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: "192.168.1.61:5353".parse().unwrap(),
+                        transport: QueryTransportKind::Mdns,
+                        packet: &good_chain,
+                        now: t0.plus(Duration::from_millis(10)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            chain_resp.message.answers[1].rdata,
+            Rdata::A(Ipv4Addr::new(192, 168, 1, 61))
         );
     }
 }

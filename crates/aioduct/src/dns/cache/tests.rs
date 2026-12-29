@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -2835,5 +2836,190 @@ fn mono_time_pre_zero_crossing_and_clock_overflow_boundaries() {
     assert_eq!(cache.purge_expired(t_later), 1);
     assert!(cache.lookup(&short_key, t_later).is_none());
     assert!(cache.lookup(&back_key, t_later).is_some());
+    cache.lru.assert_invariants();
+}
+
+#[test]
+fn mdns_cache_scope_isolation_scope_id_and_nsec_negative_caching() {
+    let t0 = MonoTime::ZERO;
+    let host = name("printer.local.");
+    let mdns_key = CacheKey::new(host.clone(), RecordType::Aaaa, CacheScope::Mdns);
+    let global_key = CacheKey::global(host.clone(), RecordType::Aaaa);
+    let route_key = CacheKey::new(
+        host.clone(),
+        RecordType::Aaaa,
+        CacheScope::Route("local".into()),
+    );
+    let mut keys = HashSet::new();
+    assert!(keys.insert(mdns_key.clone()));
+    assert!(keys.insert(global_key.clone()));
+    assert!(keys.insert(route_key.clone()));
+    assert_eq!(keys.len(), 3);
+
+    let mut cache = DnsCache::new(DnsCacheConfig::default().with_max_entries(16));
+    let responder: SocketAddr = "192.168.1.50:5353".parse().unwrap();
+    let m = CacheEntryMeta {
+        responder,
+        trust_negative_responses: false,
+        authenticated_data: false,
+    };
+
+    // 1. `insert_positive_with_scope` preserves explicit IPv6 `scope_id` for
+    //    IPv4-delivered mDNS AAAA records without leaking to Global scope.
+    let v6_rr = Record::new(
+        host.clone(),
+        DnsClass::In,
+        10,
+        Rdata::Aaaa("fe80::1".parse().unwrap()),
+    );
+    assert_eq!(
+        cache.insert_positive_with_scope(
+            mdns_key.clone(),
+            positive_input(vec![v6_rr], None, m),
+            7,
+            t0,
+        ),
+        CacheInsertOutcome::Cached {
+            valid_until: t0.plus(Duration::from_secs(10))
+        }
+    );
+    assert!(cache.lookup(&global_key, t0).is_none());
+    match cache.lookup(&mdns_key, t0).unwrap() {
+        CacheEntry::Positive(pos) => assert_eq!(pos.responder_scope_id, 7),
+        other => panic!("expected positive entry, got {other:?}"),
+    }
+
+    // 2. `insert_mdns_nsec_negative` clamps TTL to <= 10s, marks trusted/non-AD,
+    //    evicts conflicting lower-rank Additional CNAME, and rejects TTL=0/MSB-set.
+    let nsec_host = name("nsec-device.local.");
+    let nsec_mdns_key = CacheKey::new(nsec_host.clone(), RecordType::Aaaa, CacheScope::Mdns);
+    let add_cname = CacheKey::new(nsec_host.clone(), RecordType::Cname, CacheScope::Mdns);
+    assert!(
+        cache
+            .insert_additional_positive(
+                add_cname.clone(),
+                positive_input(
+                    vec![Record::new(
+                        nsec_host.clone(),
+                        DnsClass::In,
+                        10,
+                        Rdata::Cname(name("other.local.")),
+                    )],
+                    None,
+                    m,
+                ),
+                &nsec_host,
+                t0,
+            )
+            .is_cached()
+    );
+    assert_eq!(
+        cache.insert_mdns_nsec_negative(nsec_host.clone(), RecordType::Aaaa, 3600, responder, t0),
+        CacheInsertOutcome::Cached {
+            valid_until: t0.plus(Duration::from_secs(10))
+        }
+    );
+    assert!(
+        cache
+            .lookup_for_origin(&add_cname, &nsec_host, t0)
+            .is_none(),
+        "mDNS NSEC NoData must evict conflicting Additional CNAME"
+    );
+    match cache
+        .lookup(&nsec_mdns_key, t0.plus(Duration::from_secs(5)))
+        .unwrap()
+    {
+        CacheEntry::Negative(neg) => {
+            assert_eq!(neg.kind, NegativeKind::NoData);
+            assert!(neg.trust_negative_responses);
+            assert!(!neg.authenticated_data);
+            assert_eq!(neg.valid_until, t0.plus(Duration::from_secs(10)));
+        }
+        other => panic!("expected negative NSEC entry, got {other:?}"),
+    }
+    assert_eq!(
+        cache.insert_mdns_nsec_negative(nsec_host.clone(), RecordType::Aaaa, 0, responder, t0),
+        CacheInsertOutcome::NotCachedZeroTtl
+    );
+    assert!(cache.lookup(&nsec_mdns_key, t0).is_none());
+    assert_eq!(
+        cache.insert_mdns_nsec_negative(nsec_host, RecordType::Aaaa, 0x8000_0005, responder, t0),
+        CacheInsertOutcome::NotCachedZeroTtl
+    );
+
+    // 3. Non-default `min_positive_ttl` > 10s never extends mDNS TTL beyond
+    //    10s or revives `TTL == 0` goodbye records, and SOA negative TTL under
+    //    `CacheScope::Mdns` is also bounded to <= 10s.
+    let min_cfg = DnsCacheConfig::default()
+        .with_max_entries(16)
+        .with_min_positive_ttl(Duration::from_secs(30));
+    assert_eq!(
+        min_cfg.effective_positive_ttl(&CacheScope::Mdns, 0),
+        Duration::ZERO
+    );
+    assert_eq!(
+        min_cfg.effective_positive_ttl(&CacheScope::Mdns, 120),
+        Duration::from_secs(10)
+    );
+    assert_eq!(
+        min_cfg.effective_positive_ttl(&CacheScope::Global, 0),
+        Duration::from_secs(30)
+    );
+    let mut min_cache = DnsCache::new(min_cfg);
+    let goodbye_key = CacheKey::new(name("goodbye.local."), RecordType::A, CacheScope::Mdns);
+    assert_eq!(
+        min_cache.insert_positive(
+            goodbye_key.clone(),
+            positive_input(
+                vec![a_record(
+                    "goodbye.local.",
+                    0,
+                    Ipv4Addr::new(192, 168, 1, 90)
+                )],
+                None,
+                m,
+            ),
+            t0,
+        ),
+        CacheInsertOutcome::NotCachedZeroTtl
+    );
+    assert!(min_cache.lookup(&goodbye_key, t0).is_none());
+    assert_eq!(
+        min_cache.insert_positive(
+            goodbye_key,
+            positive_input(
+                vec![a_record(
+                    "goodbye.local.",
+                    120,
+                    Ipv4Addr::new(192, 168, 1, 90)
+                )],
+                None,
+                m,
+            ),
+            t0,
+        ),
+        CacheInsertOutcome::Cached {
+            valid_until: t0.plus(Duration::from_secs(10)),
+        }
+    );
+    let local_soa = soa_record("local.", DnsClass::In, 120, 120);
+    let neg_owner = name("soa-clamped.local.");
+    assert_eq!(
+        min_cache.insert_negative(
+            CacheKey::new(neg_owner.clone(), RecordType::A, CacheScope::Mdns),
+            NegativeEntryInput {
+                kind: NegativeKind::NoData,
+                target_name: &neg_owner,
+                soa_record: Some(&local_soa),
+                chain_min_ttl: None,
+                meta: m,
+            },
+            t0,
+        ),
+        CacheInsertOutcome::Cached {
+            valid_until: t0.plus(Duration::from_secs(10)),
+        }
+    );
+    min_cache.lru.assert_invariants();
     cache.lru.assert_invariants();
 }

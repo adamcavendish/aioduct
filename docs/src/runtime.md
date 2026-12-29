@@ -174,9 +174,23 @@ hostname resolution) without pulling in Tokio:
   service-binding queries automatically.
 
 - Configure a client with `.dns(config)` (using `DnsConfig`, `NameServer`,
-  `DomainRoute`, `LookupSource`, and `AddressSelectionPolicy` from
-  `aioduct::dns`) or `.dns_from_system()?` to load the host resolver
+  `DomainRoute`, `LookupSource`, `MdnsPolicy`, and `AddressSelectionPolicy`
+  from `aioduct::dns`) or `.dns_from_system()?` to load the host resolver
   configuration.
+- Opt into Multicast DNS (RFC 6762) with `DnsConfig::with_mdns(MdnsPolicy::Rfc6762)`
+  (defaults to `MdnsPolicy::Disabled`, including on `DnsConfig::from_system()`
+  and `DnsResolver::from_system()`, so Kubernetes `*.svc.cluster.local.` and
+  enterprise unicast `.local` zones are never hijacked). When enabled, queries
+  for `.local.` and link-local reverse domains (`254.169.in-addr.arpa.` and
+  `[89ab].e.f.ip6.arpa.`) use RFC 6762 §5.1 / §6.7 one-shot queries from
+  ephemeral non-5353 UDP ports across active IPv4 (`224.0.0.251:5353`) and IPv6
+  (`[ff02::fb]:5353`) multicast interfaces with RFC 6762 §11 local-link
+  source-address verification, IP TTL / hop limit 255, RFC 6762 §6.1 NSEC
+  negative-response handling, 10-second legacy-unicast TTL clamping, IPv6
+  link-local `scope_id` propagation, and RFC 6762 §21 search-list protection
+  (multi-label relative names never append `.local.`). Explicit `DomainRoute`
+  rules always override mDNS, and mDNS queries never leak to configured unicast
+  upstream servers or inherit global `trust_ad` / encrypted-DNS protection.
 - By default (`DnsConfig::with_address_selection(true)`), `DnsResolver` applies
   RFC 6724 §6 destination address selection whenever a lookup yields two or more
   addresses: the runtime driver probes kernel source-address selection via a

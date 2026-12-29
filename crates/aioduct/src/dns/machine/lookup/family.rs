@@ -7,7 +7,7 @@
 
 use std::io;
 use std::mem;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::time::Duration;
 
 use super::plan::{is_localhost, is_onion, onion_forbidden_error, push_unique_addr};
@@ -19,12 +19,18 @@ use crate::dns::cache::{
     CacheEntry, CacheEntryMeta, CacheInsertOutcome, CacheKey, CacheScope, DnsCache,
     NegativeEntryInput, NegativeKind, PositiveEntryInput, select_negative_soa,
 };
-use crate::dns::config::{DnsConfig, NameServer};
+use crate::dns::config::{DnsConfig, DnsRouteTarget, NameServer};
 use crate::dns::machine::exchange::{
     DnsRng, ExchangeAction, ExchangeEvent, ExchangeMachine, ExchangeResponse, QueryTransport,
 };
+use crate::dns::mdns::{
+    DEFAULT_MDNS_ATTEMPT_TIMEOUT, MAX_MDNS_CACHE_TTL_SECS, is_ipv6_link_local,
+    mdns_nsec_contradicts_answer, mdns_nsec_negative_proof_ttl, socket_addr_scope_id,
+};
 use crate::dns::servers::ServerTracker;
-use crate::dns::wire::{DnsClass, Name, Rcode, Rdata, Record, RecordType, negative_ttl};
+use crate::dns::wire::{
+    DnsClass, Name, Rcode, Rdata, Record, RecordType, effective_ttl, negative_ttl,
+};
 
 /// Settled outcome for a single address family (`A` or `AAAA`).
 #[derive(Debug)]
@@ -185,14 +191,20 @@ impl FamilyTask {
             }
 
             let (scope, servers, route_timeout) =
-                resolve_route(ctx.dns_config, &self.current_owner);
+                resolve_route(ctx.dns_config, ctx.machine_config, &self.current_owner);
 
             // 1. Check fresh cache for `(current_owner, qtype, scope)`.
             let target_key = CacheKey::new(self.current_owner.clone(), self.qtype, scope.clone());
             if let Some(entry) = ctx.cache.lookup(&target_key, now).cloned() {
                 match entry {
                     CacheEntry::Positive(pos) => {
-                        let addrs = extract_socket_addrs(&pos.records, self.qtype, self.port);
+                        let addrs = extract_socket_addrs(
+                            &pos.records,
+                            self.qtype,
+                            self.port,
+                            pos.responder_scope_id,
+                            &scope,
+                        );
                         if !addrs.is_empty() {
                             self.clamp_valid_until(pos.valid_until);
                             self.settled = true;
@@ -364,9 +376,11 @@ impl FamilyTask {
         let DnssecPolicy::Unchecked = ctx.machine_config.dnssec_policy;
 
         let meta = CacheEntryMeta {
-            responder: response.server.addr,
+            responder: response.responder_addr,
             trust_negative_responses: response.server.trust_negative_responses,
-            authenticated_data: ctx.dns_config.options.trust_ad && response.message.header.ad,
+            authenticated_data: response_scope != CacheScope::Mdns
+                && ctx.dns_config.options.trust_ad
+                && response.message.header.ad,
         };
         let rcode = response.message.rcode();
         let mut probe_owner = self.current_owner.clone();
@@ -385,6 +399,17 @@ impl FamilyTask {
 
             match step {
                 OwnerStep::Cname { target, records } => {
+                    if response_scope == CacheScope::Mdns
+                        && mdns_nsec_contradicts_answer(
+                            &response.message,
+                            &probe_owner,
+                            RecordType::Cname,
+                        )
+                    {
+                        return ResponseStep::Settled(FamilySettlement::Failed(
+                            inconsistent_response_error(),
+                        ));
+                    }
                     let next_owner =
                         match self.validate_staged_cname(&probe_owner, &staged_hops, &target) {
                             Ok(next) => next,
@@ -411,12 +436,25 @@ impl FamilyTask {
                     }
                 }
                 OwnerStep::Addresses { records } => {
-                    if rcode != Rcode::NoError {
+                    if rcode != Rcode::NoError
+                        || (response_scope == CacheScope::Mdns
+                            && mdns_nsec_contradicts_answer(
+                                &response.message,
+                                &probe_owner,
+                                self.qtype,
+                            ))
+                    {
                         return ResponseStep::Settled(FamilySettlement::Failed(
                             inconsistent_response_error(),
                         ));
                     }
-                    let addrs = extract_socket_addrs(&records, self.qtype, self.port);
+                    let addrs = extract_socket_addrs(
+                        &records,
+                        self.qtype,
+                        self.port,
+                        response.responder_scope_id,
+                        &response_scope,
+                    );
                     if addrs.is_empty() {
                         return ResponseStep::Settled(FamilySettlement::Failed(
                             inconsistent_response_error(),
@@ -460,13 +498,16 @@ impl FamilyTask {
         }
 
         if let Some((addrs, records)) = terminal_addresses {
-            let target_valid_until = cache_positive_and_valid_until(
+            let target_valid_until = cache_positive_and_valid_until_with_scope(
                 ctx.cache,
-                &self.current_owner,
-                self.qtype,
-                response_scope.clone(),
+                CacheKey::new(
+                    self.current_owner.clone(),
+                    self.qtype,
+                    response_scope.clone(),
+                ),
                 records,
                 meta,
+                response.responder_scope_id,
                 now,
             );
             ctx.cache.invalidate(&CacheKey::new(
@@ -488,6 +529,23 @@ impl FamilyTask {
         let soa = select_negative_soa(&response.message.authorities, &self.current_owner);
         match rcode {
             Rcode::NoError => {
+                if response_scope == CacheScope::Mdns
+                    && let Some(nsec_ttl) = mdns_nsec_negative_proof_ttl(
+                        &response.message,
+                        &self.current_owner,
+                        self.qtype,
+                    )
+                {
+                    // RFC 6762 §6.1 / §12: synthesized mDNS NSEC proves NODATA
+                    // for `current_owner` without an SOA record and carries its
+                    // own negative-cache TTL (clamped to <= 10s per §6.7).
+                    return ResponseStep::Settled(self.finalize_mdns_nsec_nodata(
+                        nsec_ttl,
+                        meta.responder,
+                        ctx.cache,
+                        now,
+                    ));
+                }
                 if advanced_in_packet && (soa.is_none() || !meta.trust_negative_responses) {
                     // Split CNAME reply without a trusted enclosing SOA for the
                     // terminal target: chase the target explicitly so normal
@@ -668,6 +726,27 @@ impl FamilyTask {
         }
     }
 
+    fn finalize_mdns_nsec_nodata(
+        &mut self,
+        nsec_ttl_secs: u32,
+        responder: SocketAddr,
+        cache: &mut DnsCache,
+        now: MonoTime,
+    ) -> FamilySettlement {
+        let neg_valid_until = cache_mdns_nsec_negative_and_valid_until(
+            cache,
+            &self.current_owner,
+            self.qtype,
+            nsec_ttl_secs,
+            responder,
+            now,
+        );
+        self.clamp_valid_until(neg_valid_until);
+        FamilySettlement::NoData {
+            valid_until: self.chain_valid_until,
+        }
+    }
+
     fn handle_exchange_error<R: DnsRng + ?Sized>(
         &self,
         err: DnsError,
@@ -757,7 +836,8 @@ fn lookup_stale_from<R: DnsRng + ?Sized>(
         let scope = route_scope_for(ctx.dns_config, &owner);
         let addr_key = CacheKey::new(owner.clone(), qtype, scope.clone());
         if let Some(CacheEntry::Positive(pos)) = lookup_fresh_or_stale(ctx.cache, &addr_key, now) {
-            let addrs = extract_socket_addrs(&pos.records, qtype, port);
+            let addrs =
+                extract_socket_addrs(&pos.records, qtype, port, pos.responder_scope_id, &scope);
             if !addrs.is_empty() {
                 return Some(addrs);
             }
@@ -795,23 +875,48 @@ pub(super) fn lookup_fresh_or_stale(
 
 pub(super) fn resolve_route(
     config: &DnsConfig,
+    machine_config: &LookupMachineConfig,
     owner: &Name,
 ) -> (CacheScope, Vec<NameServer>, Option<Duration>) {
-    if let Some(route) = config.route_for_name(owner) {
-        (
+    match config.route_target(owner) {
+        DnsRouteTarget::Domain(route) => (
             CacheScope::from_route(route),
             route.name_servers.clone(),
             route.timeout,
-        )
-    } else {
-        (CacheScope::Global, config.name_servers.clone(), None)
+        ),
+        DnsRouteTarget::Mdns => {
+            //= references/rfc/rfc6762.txt#section-3
+            //# Any DNS query for a name ending with ".local." MUST be sent to the
+            //# mDNS IPv4 link-local multicast address 224.0.0.251 (or its IPv6
+            //# equivalent FF02::FB).
+            //
+            //= references/rfc/rfc6762.txt#section-4
+            //# Any DNS query for a name ending with "254.169.in-addr.arpa." MUST
+            //# be sent to the mDNS IPv4 link-local multicast address 224.0.0.251
+            //# or the mDNS IPv6 multicast address FF02::FB.
+            #[cfg(all(test, feature = "dns", not(target_arch = "wasm32")))]
+            let servers = machine_config
+                .mdns_servers
+                .clone()
+                .unwrap_or_else(|| vec![NameServer::mdns()]);
+            #[cfg(not(all(test, feature = "dns", not(target_arch = "wasm32"))))]
+            let servers = {
+                let _ = machine_config;
+                vec![NameServer::mdns()]
+            };
+            let timeout = Some(config.options.timeout.min(DEFAULT_MDNS_ATTEMPT_TIMEOUT));
+            (CacheScope::Mdns, servers, timeout)
+        }
+        DnsRouteTarget::Global => (CacheScope::Global, config.name_servers.clone(), None),
     }
 }
 
 pub(super) fn route_scope_for(config: &DnsConfig, owner: &Name) -> CacheScope {
-    config
-        .route_for_name(owner)
-        .map_or(CacheScope::Global, CacheScope::from_route)
+    match config.route_target(owner) {
+        DnsRouteTarget::Domain(route) => CacheScope::from_route(route),
+        DnsRouteTarget::Mdns => CacheScope::Mdns,
+        DnsRouteTarget::Global => CacheScope::Global,
+    }
 }
 
 pub(super) fn is_dnssec_record_type(rtype: RecordType) -> bool {
@@ -892,19 +997,41 @@ pub(super) fn extract_cached_cname_target(
     }
 }
 
-fn extract_socket_addrs(records: &[Record], qtype: RecordType, port: u16) -> Vec<SocketAddr> {
+fn extract_socket_addrs(
+    records: &[Record],
+    qtype: RecordType,
+    port: u16,
+    responder_scope_id: u32,
+    scope: &CacheScope,
+) -> Vec<SocketAddr> {
+    let mdns_v6_scope_id = if *scope == CacheScope::Mdns {
+        responder_scope_id
+    } else {
+        0
+    };
     let mut addrs = Vec::with_capacity(records.len());
     for record in records {
         if record.class != DnsClass::In {
             continue;
         }
-        let ip = match (qtype, &record.rdata) {
-            (RecordType::A, Rdata::A(v4)) => Some(IpAddr::V4(*v4)),
-            (RecordType::Aaaa, Rdata::Aaaa(v6)) => Some(IpAddr::V6(*v6)),
+        let socket_addr = match (qtype, &record.rdata) {
+            (RecordType::A, Rdata::A(v4)) => Some(SocketAddr::new(IpAddr::V4(*v4), port)),
+            (RecordType::Aaaa, Rdata::Aaaa(v6)) => {
+                if mdns_v6_scope_id != 0 && is_ipv6_link_local(*v6) {
+                    Some(SocketAddr::V6(SocketAddrV6::new(
+                        *v6,
+                        port,
+                        0,
+                        mdns_v6_scope_id,
+                    )))
+                } else {
+                    Some(SocketAddr::new(IpAddr::V6(*v6), port))
+                }
+            }
             _ => None,
         };
-        if let Some(ip) = ip {
-            push_unique_addr(&mut addrs, SocketAddr::new(ip, port));
+        if let Some(addr) = socket_addr {
+            push_unique_addr(&mut addrs, addr);
         }
     }
     addrs
@@ -919,15 +1046,37 @@ pub(super) fn cache_positive_and_valid_until(
     meta: CacheEntryMeta,
     now: MonoTime,
 ) -> MonoTime {
+    let scope_id = socket_addr_scope_id(meta.responder);
+    cache_positive_and_valid_until_with_scope(
+        cache,
+        CacheKey::new(owner.clone(), rtype, scope),
+        records,
+        meta,
+        scope_id,
+        now,
+    )
+}
+
+fn cache_positive_and_valid_until_with_scope(
+    cache: &mut DnsCache,
+    key: CacheKey,
+    records: Vec<Record>,
+    meta: CacheEntryMeta,
+    responder_scope_id: u32,
+    now: MonoTime,
+) -> MonoTime {
     let min_ttl_secs = records.iter().map(Record::ttl).min().unwrap_or(0);
-    let key = CacheKey::new(owner.clone(), rtype, scope);
-    let outcome = cache.insert_positive(
+    let fallback_ttl = cache
+        .config()
+        .effective_positive_ttl(key.scope(), min_ttl_secs);
+    let outcome = cache.insert_positive_with_scope(
         key,
         PositiveEntryInput {
             records,
             chain_min_ttl: None,
             meta,
         },
+        responder_scope_id,
         now,
     );
     match outcome {
@@ -938,11 +1087,40 @@ pub(super) fn cache_positive_and_valid_until(
         | CacheInsertOutcome::RejectedEmptyRrset
         | CacheInsertOutcome::RejectedLowerRank
         | CacheInsertOutcome::NotCachedCapacityFull
-        | CacheInsertOutcome::NotCachedInvalidSoa => {
-            let cfg = cache.config();
-            let effective = Duration::from_secs(u64::from(min_ttl_secs))
-                .max(cfg.min_positive_ttl)
-                .min(cfg.max_positive_ttl);
+        | CacheInsertOutcome::NotCachedInvalidSoa => now.saturating_add(fallback_ttl),
+    }
+}
+
+/// Cache an RFC 6762 §6.1 synthesized `NSEC`-proven `NODATA` entry strictly
+/// under [`CacheScope::Mdns`], invalidate any superseded `CNAME` at `owner`,
+/// and return its effective monotonic expiration timestamp.
+pub(super) fn cache_mdns_nsec_negative_and_valid_until(
+    cache: &mut DnsCache,
+    owner: &Name,
+    rtype: RecordType,
+    nsec_ttl_secs: u32,
+    responder: SocketAddr,
+    now: MonoTime,
+) -> MonoTime {
+    let outcome =
+        cache.insert_mdns_nsec_negative(owner.clone(), rtype, nsec_ttl_secs, responder, now);
+    cache.invalidate(&CacheKey::new(
+        owner.clone(),
+        RecordType::Cname,
+        CacheScope::Mdns,
+    ));
+    match outcome {
+        CacheInsertOutcome::Cached { valid_until } => valid_until,
+        CacheInsertOutcome::NotCachedZeroTtl => now,
+        CacheInsertOutcome::Disabled
+        | CacheInsertOutcome::NotCachedClockOverflow
+        | CacheInsertOutcome::NotCachedInvalidSoa
+        | CacheInsertOutcome::RejectedEmptyRrset
+        | CacheInsertOutcome::RejectedLowerRank
+        | CacheInsertOutcome::NotCachedCapacityFull => {
+            let clamped = effective_ttl(nsec_ttl_secs).min(MAX_MDNS_CACHE_TTL_SECS);
+            let effective =
+                Duration::from_secs(u64::from(clamped)).min(cache.config().max_negative_ttl);
             now.saturating_add(effective)
         }
     }

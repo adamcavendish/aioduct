@@ -16,6 +16,7 @@ mod doh_http;
 #[cfg(feature = "dot")]
 mod dot;
 mod engine;
+pub(crate) use engine::MdnsInterfaceCache;
 pub(crate) mod pool;
 #[cfg(any(feature = "dot", feature = "doh"))]
 pub(crate) mod tls;

@@ -20,8 +20,8 @@ rustls = ["dep:rustls", "dep:webpki-roots", "dep:rustls-pemfile", "dep:x509-pars
 rustls-ring = ["rustls?/ring", "quinn?/rustls-ring"]
 rustls-aws-lc-rs = ["rustls?/aws-lc-rs", "quinn?/rustls-aws-lc-rs"]
 rustls-native-roots = ["rustls", "dep:rustls-native-certs"]
-# Runtime-agnostic Sans-IO DNS resolver (UDP + TCP; works across tokio, smol, compio)
-dns = []
+# Runtime-agnostic Sans-IO DNS resolver (UDP + TCP + mDNS; works across tokio, smol, compio)
+dns = ["dep:socket2"]
 # Runtime-agnostic Sans-IO DNS-over-HTTPS (RFC 8484) and DNS-over-TLS (RFC 7858)
 doh = ["dns", "rustls"]
 dot = ["dns", "rustls"]

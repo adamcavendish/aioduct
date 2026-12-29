@@ -12,6 +12,27 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr;
 use std::slice;
 
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS};
+#[cfg(windows)]
+use windows_sys::Win32::NetworkManagement::IpHelper::{
+    GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+};
+#[cfg(windows)]
+use windows_sys::Win32::Networking::WinSock::{
+    AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6,
+};
+
+#[cfg(windows)]
+use crate::AioductError;
+
+#[cfg(windows)]
+const INITIAL_ADAPTER_BUF_BYTES: u32 = 16 * 1024;
+#[cfg(windows)]
+const MAX_ADAPTER_BUF_BYTES: u32 = 16 * 1024 * 1024;
+#[cfg(windows)]
+const MAX_ADAPTER_RETRIES: usize = 5;
+
 /// Maximum linked-list nodes traversed per Windows IP Helper list to guard
 /// against corrupted or cyclic OS buffers.
 pub(super) const MAX_LINKED_LIST_NODES: usize = 4096;
@@ -62,6 +83,81 @@ const _: () = {
     assert!(offset_of!(RawSockAddrIn6, sin6_family) == 0);
     assert!(offset_of!(RawSockAddrIn6, sin6_addr) == 8);
 };
+
+#[cfg(windows)]
+const _: () = {
+    assert!(align_of::<IP_ADAPTER_ADDRESSES_LH>() <= align_of::<u64>());
+    assert!(WINSOCK_AF_INET == AF_INET);
+    assert!(WINSOCK_AF_INET6 == AF_INET6);
+    assert!(offset_of!(SOCKADDR, sa_family) == 0);
+    assert!(size_of::<RawSockAddrIn>() == size_of::<SOCKADDR_IN>());
+    assert!(align_of::<RawSockAddrIn>() == align_of::<SOCKADDR_IN>());
+    assert!(offset_of!(RawSockAddrIn, sin_family) == offset_of!(SOCKADDR_IN, sin_family));
+    assert!(offset_of!(RawSockAddrIn, sin_addr) == offset_of!(SOCKADDR_IN, sin_addr));
+    assert!(size_of::<RawSockAddrIn6>() == size_of::<SOCKADDR_IN6>());
+    assert!(align_of::<RawSockAddrIn6>() == align_of::<SOCKADDR_IN6>());
+    assert!(offset_of!(RawSockAddrIn6, sin6_family) == offset_of!(SOCKADDR_IN6, sin6_family));
+    assert!(offset_of!(RawSockAddrIn6, sin6_addr) == offset_of!(SOCKADDR_IN6, sin6_addr));
+};
+
+/// Call Win32 `GetAdaptersAddresses(AF_UNSPEC, flags, ...)` with bounded
+/// exponential buffer growth, returning an aligned `Vec<u64>` backing buffer
+/// holding at least `size_of::<IP_ADAPTER_ADDRESSES_LH>()` valid bytes (or
+/// `Ok(None)` when the OS reports `ERROR_NO_DATA` or an empty result).
+#[cfg(windows)]
+#[cfg_attr(all(not(feature = "dns"), miri), allow(dead_code))]
+pub(super) fn fetch_adapter_addresses_buf(flags: u32) -> Result<Option<Vec<u64>>, AioductError> {
+    let mut requested_bytes = INITIAL_ADAPTER_BUF_BYTES;
+    for _ in 0..MAX_ADAPTER_RETRIES {
+        if requested_bytes == 0 || requested_bytes > MAX_ADAPTER_BUF_BYTES {
+            return Err(AioductError::from(std::io::Error::other(format!(
+                "GetAdaptersAddresses requested invalid buffer size ({requested_bytes} bytes)"
+            ))));
+        }
+
+        let word_len = (requested_bytes as usize).div_ceil(size_of::<u64>());
+        let mut storage = vec![0u64; word_len];
+        let allocated_bytes = word_len * size_of::<u64>();
+        let mut buf_len = allocated_bytes as u32;
+
+        // SAFETY: `storage` is a writable heap buffer of `buf_len` bytes
+        // aligned to `align_of::<u64>()`, verified at compile time above to
+        // satisfy `align_of::<IP_ADAPTER_ADDRESSES_LH>()`. `buf_len` points to
+        // valid writable memory for the duration of the call.
+        let status = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_UNSPEC),
+                flags,
+                ptr::null(),
+                storage.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>(),
+                &mut buf_len,
+            )
+        };
+
+        if status == ERROR_BUFFER_OVERFLOW {
+            requested_bytes = buf_len;
+            continue;
+        }
+        if status == ERROR_NO_DATA {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(AioductError::Io(crate::error::IoError::from_raw_os_error(
+                status as i32,
+            )));
+        }
+        if (buf_len as usize) < size_of::<IP_ADAPTER_ADDRESSES_LH>()
+            || allocated_bytes < size_of::<IP_ADAPTER_ADDRESSES_LH>()
+        {
+            return Ok(None);
+        }
+        return Ok(Some(storage));
+    }
+
+    Err(AioductError::from(std::io::Error::other(
+        "GetAdaptersAddresses buffer kept growing across retries",
+    )))
+}
 
 /// Read a `Copy` C struct from `ptr`, taking an aligned `ptr::read` when
 /// `ptr` satisfies `align_of::<T>()` and falling back to `ptr::read_unaligned`

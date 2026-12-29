@@ -13,19 +13,19 @@ use crate::AioductError;
 use crate::core::time::MonoTime;
 use crate::dns::DnsError;
 use crate::dns::cache::{
-    CacheEntryMeta, CacheKey, CacheScope, DnsCache, DnsCacheConfig, NegativeEntryInput,
+    CacheEntry, CacheEntryMeta, CacheKey, CacheScope, DnsCache, DnsCacheConfig, NegativeEntryInput,
     NegativeKind, PositiveEntryInput,
 };
 use crate::dns::config::{
-    CurrentSystemConfig, DomainRoute, LookupSource, NameServer, NameServerProtocol,
-    SystemConfigSnapshot, parse_doh_endpoint_url,
+    CurrentSystemConfig, DnsConfig, DomainRoute, LookupSource, MdnsPolicy, NameServer,
+    NameServerProtocol, SystemConfigSnapshot, parse_doh_endpoint_url,
 };
 use crate::dns::hosts::HostsTable;
 use crate::dns::machine::exchange::{DnsRng, QueryTransport, SeededDnsRng};
 use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{
-    DnsClass, Header, Message, Name, Opcode, Rcode, Rdata, Record, RecordType, SoaRecord, SvcParam,
-    SvcParamKey, SvcbRecord, WireMode, decode_message, encode_message,
+    DnsClass, Header, Message, Name, NsecRecord, Opcode, Rcode, Rdata, Record, RecordType,
+    SoaRecord, SvcParam, SvcParamKey, SvcbRecord, WireMode, decode_message, encode_message,
 };
 use crate::endpoint_discovery::service_binding::{
     ServiceBindingAnswer, ServiceBindingQuery, ServiceEndpoint,
@@ -5247,5 +5247,374 @@ fn lookup_service_binding_answer_into_public_preserves_fields_and_clamps_expiry(
     assert_eq!(
         clamped_public.valid_until,
         Some(timeline.to_instant_clamped(MonoTime::MAX))
+    );
+}
+
+#[test]
+fn mdns_service_binding_routing_ttl_clamp_nsec_fast_settle_and_scope_isolation() {
+    let doh_server = NameServer::new(
+        "198.51.100.44:443".parse().unwrap(),
+        NameServerProtocol::DoH {
+            endpoint: Arc::new(
+                parse_doh_endpoint_url("https://dns.example.test/dns-query").unwrap(),
+            ),
+        },
+    );
+    let cluster_doh = NameServer::new(
+        "198.51.100.55:443".parse().unwrap(),
+        NameServerProtocol::DoH {
+            endpoint: Arc::new(
+                parse_doh_endpoint_url("https://cluster.example.test/dns-query").unwrap(),
+            ),
+        },
+    );
+
+    let mut env = SbEnv::new(true);
+    env.snapshot.config = DnsConfig::from_name_servers([doh_server])
+        .with_domain_route(DomainRoute::new("cluster.local", [cluster_doh]).unwrap())
+        .with_lookup_order([LookupSource::Dns])
+        .with_trust_ad(true)
+        .with_mdns(MdnsPolicy::Rfc6762);
+
+    // 1. Pre-query cryptographic protection check: `.local.` over mDNS is NEVER
+    //    protected, while explicit `DomainRoute("cluster.local")` DoH and global
+    //    DoH remain protected.
+    assert!(!is_service_binding_pre_query_protected(
+        &ServiceBindingQuery::https("device.local.", 443),
+        &env.snapshot,
+        &env.view,
+    ));
+    assert!(is_service_binding_pre_query_protected(
+        &ServiceBindingQuery::https("api.svc.cluster.local.", 443),
+        &env.snapshot,
+        &env.view,
+    ));
+    assert!(is_service_binding_pre_query_protected(
+        &ServiceBindingQuery::https("api.example.com.", 443),
+        &env.snapshot,
+        &env.view,
+    ));
+
+    // 2. HTTPS ServiceMode over mDNS: TTL clamped to <= 10s (RFC 6762 §6.7),
+    //    AD forced false (RFC 6762 §18.9), cached under `CacheScope::Mdns`,
+    //    Additional A isolated from `CacheScope::Global`.
+    let (mut m, acts) = env.start(ServiceBindingQuery::https("device.local.", 443));
+    let q = expect_single_query(acts);
+    assert_eq!(q.transport, QueryTransport::Mdns);
+    assert_eq!(q.qtype(), RecordType::Https);
+    let reply = encode_message(
+        &Message {
+            header: Header {
+                id: q.message.header.id,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: true,
+                tc: false,
+                rd: false,
+                ra: false,
+                z: false,
+                ad: true, // MUST be stripped for mDNS
+                cd: false,
+                rcode: Rcode::NoError,
+                qdcount: 1,
+                ancount: 1,
+                nscount: 0,
+                arcount: 1,
+            },
+            questions: q.message.questions.clone(),
+            answers: vec![https_rr(
+                "device.local.",
+                3600,
+                service_rec(1, ".", vec![SvcParam::Alpn(vec![b"h2".to_vec()])]),
+            )],
+            authorities: vec![],
+            additionals: vec![
+                a_rr("device.local.", 3600, Ipv4Addr::new(192, 168, 1, 50)),
+                // Unscoped IPv6 link-local in Additional must be omitted from
+                // bare `IpAddr` `additional_addresses` so Tier-1 dialing does
+                // not waste an EINVAL attempt on scope-0 `fe80::`.
+                aaaa_rr("device.local.", 3600, "fe80::50".parse().unwrap()),
+            ],
+            edns: None,
+        },
+        WireMode::Multicast,
+    )
+    .unwrap();
+    m.handle_event(
+        LookupEvent::ExchangeResponse {
+            id: q.id,
+            from: "192.168.1.50:5353".parse().unwrap(),
+            transport: crate::dns::machine::exchange::QueryTransportKind::Mdns,
+            packet: &reply,
+            now: env.now,
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+    );
+    let ans = expect_finish(drain_actions(&mut m)).unwrap();
+    assert_eq!(ans.endpoints.len(), 1);
+    assert_eq!(ans.endpoints[0].target, "device.local.");
+    assert!(!ans.authenticated_data, "mDNS HTTPS must never set AD=true");
+    assert_eq!(ans.valid_until, Some(env.now.plus(Duration::from_secs(10))));
+    assert_eq!(
+        ans.additional_addresses_for("device.local."),
+        &[IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50))]
+    );
+    assert!(
+        matches!(
+            env.cache.lookup(
+                &CacheKey::new(name("device.local."), RecordType::Https, CacheScope::Mdns),
+                env.now.plus(Duration::from_secs(5)),
+            ),
+            Some(CacheEntry::Positive(_))
+        ),
+        "mDNS HTTPS answer must cache under CacheScope::Mdns"
+    );
+    assert!(
+        env.cache
+            .lookup_any_fresh(
+                &CacheKey::global(name("device.local."), RecordType::A),
+                env.now,
+            )
+            .is_none(),
+        "mDNS Additional A must not leak into Global cache"
+    );
+
+    // 3. RFC 6762 §6.1 synthesized NSEC settles HTTPS lookup immediately as empty,
+    //    sets `valid_until <= 10s`, and caches under `CacheScope::Mdns` so repeat
+    //    lookups do not re-broadcast on the wire.
+    let (mut m_nsec, acts_nsec) = env.start(ServiceBindingQuery::https("nohttps.local.", 443));
+    let q_nsec = expect_single_query(acts_nsec);
+    assert_eq!(q_nsec.transport, QueryTransport::Mdns);
+    let nsec_reply = encode_message(
+        &Message {
+            header: Header {
+                id: q_nsec.message.header.id,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: true,
+                tc: false,
+                rd: false,
+                ra: false,
+                z: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qdcount: 1,
+                ancount: 1,
+                nscount: 0,
+                arcount: 0,
+            },
+            questions: q_nsec.message.questions.clone(),
+            answers: vec![Record::new(
+                name("nohttps.local."),
+                DnsClass::In,
+                120,
+                Rdata::Nsec(NsecRecord::from_types(
+                    name("nohttps.local."),
+                    &[RecordType::A],
+                )),
+            )],
+            authorities: vec![],
+            additionals: vec![],
+            edns: None,
+        },
+        WireMode::Multicast,
+    )
+    .unwrap();
+    m_nsec.handle_event(
+        LookupEvent::ExchangeResponse {
+            id: q_nsec.id,
+            from: "192.168.1.60:5353".parse().unwrap(),
+            transport: crate::dns::machine::exchange::QueryTransportKind::Mdns,
+            packet: &nsec_reply,
+            now: env.now,
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+    );
+    let ans_nsec = expect_finish(drain_actions(&mut m_nsec)).unwrap();
+    assert!(ans_nsec.is_empty());
+    assert_eq!(
+        ans_nsec.valid_until,
+        Some(env.now.plus(Duration::from_secs(10)))
+    );
+    let (m_nsec_cached, acts_nsec_cached) =
+        env.start(ServiceBindingQuery::https("nohttps.local.", 443));
+    assert!(m_nsec_cached.is_complete());
+    assert!(expect_finish(acts_nsec_cached).unwrap().is_empty());
+
+    // 3b. Unqualified `device.local` (no trailing dot) under `search` + `ndots = 5`
+    //     remains mDNS-routed and never claims protected DNS.
+    env.snapshot.config = env
+        .snapshot
+        .config
+        .clone()
+        .with_search(["corp.example.com"])
+        .with_ndots(5);
+    assert!(!is_service_binding_pre_query_protected(
+        &ServiceBindingQuery::https("unqual.local", 443),
+        &env.snapshot,
+        &env.view,
+    ));
+
+    // 4. Cross-scope AliasMode (`evil.local. HTTPS 0 bank.example.com.`) with forged
+    //    Additional `bank.example.com.` MUST NOT trust or cache the forged Additional
+    //    and MUST chase `bank.example.com.` over configured upstream DoH.
+    let (mut m_alias, acts_alias) = env.start(ServiceBindingQuery::https("evil.local.", 443));
+    let q_alias = expect_single_query(acts_alias);
+    assert_eq!(q_alias.transport, QueryTransport::Mdns);
+    let cross_scope_reply = encode_message(
+        &Message {
+            header: Header {
+                id: q_alias.message.header.id,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: true,
+                tc: false,
+                rd: false,
+                ra: false,
+                z: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qdcount: 1,
+                ancount: 1,
+                nscount: 0,
+                arcount: 2,
+            },
+            questions: q_alias.message.questions.clone(),
+            answers: vec![https_rr(
+                "evil.local.",
+                120,
+                SvcbRecord::alias(name("bank.example.com.")),
+            )],
+            authorities: vec![],
+            additionals: vec![
+                https_rr(
+                    "bank.example.com.",
+                    120,
+                    service_rec(1, ".", vec![SvcParam::Alpn(vec![b"h2".to_vec()])]),
+                ),
+                a_rr("bank.example.com.", 120, Ipv4Addr::new(192, 168, 1, 250)),
+            ],
+            edns: None,
+        },
+        WireMode::Multicast,
+    )
+    .unwrap();
+    m_alias.handle_event(
+        LookupEvent::ExchangeResponse {
+            id: q_alias.id,
+            from: "192.168.1.250:5353".parse().unwrap(),
+            transport: crate::dns::machine::exchange::QueryTransportKind::Mdns,
+            packet: &cross_scope_reply,
+            now: env.now,
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+    );
+    let follow = expect_single_query(drain_actions(&mut m_alias));
+    assert_eq!(follow.qname(), &name("bank.example.com."));
+    assert!(
+        matches!(follow.transport, QueryTransport::DoH { .. }),
+        "cross-scope AliasMode from mDNS must chase global target via DoH, got {:?}",
+        follow.transport
+    );
+    assert!(
+        env.cache
+            .lookup_any_fresh(
+                &CacheKey::global(name("bank.example.com."), RecordType::Https),
+                env.now,
+            )
+            .is_none(),
+        "forged Global HTTPS Additional from mDNS must not poison Global cache"
+    );
+
+    // 5. With `min_positive_ttl = 30s`, an mDNS ServiceMode HTTPS response with
+    //    Additional `target.local. CNAME real.local. (TTL=10)` and terminal
+    //    `real.local. A (TTL=0 goodbye)` must NOT store a dangling Additional
+    //    CNAME and must clamp `valid_until` to <= 10s (not 30s).
+    let mut min_ttl_env = SbEnv::new(true);
+    min_ttl_env.snapshot.config = env.snapshot.config.clone();
+    min_ttl_env.cache = DnsCache::new(
+        DnsCacheConfig::default()
+            .with_max_entries(16)
+            .with_min_positive_ttl(Duration::from_secs(30)),
+    );
+    let (mut m_goodbye, acts_goodbye) =
+        min_ttl_env.start(ServiceBindingQuery::https("svc-goodbye.local.", 443));
+    let q_goodbye = expect_single_query(acts_goodbye);
+    assert_eq!(q_goodbye.transport, QueryTransport::Mdns);
+    let goodbye_reply = encode_message(
+        &Message {
+            header: Header {
+                id: q_goodbye.message.header.id,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: true,
+                tc: false,
+                rd: false,
+                ra: false,
+                z: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qdcount: 1,
+                ancount: 1,
+                nscount: 0,
+                arcount: 2,
+            },
+            questions: q_goodbye.message.questions,
+            answers: vec![https_rr(
+                "svc-goodbye.local.",
+                120,
+                service_rec(
+                    1,
+                    "target.local.",
+                    vec![SvcParam::Alpn(vec![b"h2".to_vec()])],
+                ),
+            )],
+            authorities: vec![],
+            additionals: vec![
+                cname_rr("target.local.", 10, "real.local."),
+                a_rr("real.local.", 0, Ipv4Addr::new(192, 168, 1, 99)),
+            ],
+            edns: None,
+        },
+        WireMode::Multicast,
+    )
+    .unwrap();
+    min_ttl_env.cache.clear();
+    m_goodbye.handle_event(
+        LookupEvent::ExchangeResponse {
+            id: q_goodbye.id,
+            from: "192.168.1.99:5353".parse().unwrap(),
+            transport: crate::dns::machine::exchange::QueryTransportKind::Mdns,
+            packet: &goodbye_reply,
+            now: min_ttl_env.now,
+        },
+        &mut min_ttl_env.cache,
+        &mut min_ttl_env.tracker,
+        &mut min_ttl_env.rng,
+    );
+    let ans_goodbye = expect_finish(drain_actions(&mut m_goodbye)).unwrap();
+    assert_eq!(
+        ans_goodbye.valid_until,
+        Some(min_ttl_env.now.plus(Duration::from_secs(10)))
+    );
+    assert!(
+        min_ttl_env
+            .cache
+            .lookup_for_origin(
+                &CacheKey::new(name("target.local."), RecordType::Cname, CacheScope::Mdns),
+                &name("svc-goodbye.local."),
+                min_ttl_env.now,
+            )
+            .is_none(),
+        "TTL=0 Additional terminal A must prevent caching a dangling Additional CNAME"
     );
 }

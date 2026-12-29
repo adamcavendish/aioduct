@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use super::cache::{DnsCache, DnsCacheConfig, SharedDnsCache};
 use super::config::{DnsConfig, SystemConfigSnapshot};
+use super::driver::MdnsInterfaceCache;
 use super::driver::pool::DnsConnPool;
 #[cfg(any(feature = "dot", feature = "doh"))]
 use super::driver::tls::DnsTlsConfig;
@@ -35,6 +36,7 @@ pub(crate) struct DnsResolverState {
     pub(crate) tracker: SharedServerTracker,
     pub(crate) machine_config: LookupMachineConfig,
     pub(crate) pool: Arc<DnsConnPool>,
+    pub(crate) mdns_interfaces: Arc<MdnsInterfaceCache>,
     timeline: OnceLock<Timeline>,
     #[cfg(any(feature = "dot", feature = "doh"))]
     pub(crate) tls: Arc<DnsTlsConfig>,
@@ -66,6 +68,7 @@ impl DnsResolverState {
             tracker: SharedServerTracker::new(),
             machine_config: LookupMachineConfig::default(),
             pool: Arc::new(DnsConnPool::new()),
+            mdns_interfaces: Arc::new(MdnsInterfaceCache::new()),
             timeline: OnceLock::new(),
             #[cfg(any(feature = "dot", feature = "doh"))]
             tls: Arc::new(DnsTlsConfig::default_lazy()),
@@ -218,6 +221,7 @@ impl DnsResolver {
             tracker,
             machine_config: LookupMachineConfig::default(),
             pool: Arc::new(DnsConnPool::new()),
+            mdns_interfaces: Arc::new(MdnsInterfaceCache::new()),
             timeline: OnceLock::new(),
             #[cfg(any(feature = "dot", feature = "doh"))]
             tls: Arc::new(DnsTlsConfig::default_lazy()),
@@ -252,6 +256,7 @@ impl DnsResolver {
                 owned.cache.sync_generation(0);
                 owned.tracker = SharedServerTracker::new();
                 owned.pool = Arc::new(DnsConnPool::new());
+                owned.mdns_interfaces = Arc::new(MdnsInterfaceCache::new());
                 owned.timeline = OnceLock::new();
                 owned.tls = tls;
                 Arc::new(owned)
@@ -271,6 +276,7 @@ impl DnsResolver {
                     tracker: SharedServerTracker::new(),
                     machine_config: shared.machine_config.clone(),
                     pool: Arc::new(DnsConnPool::new()),
+                    mdns_interfaces: Arc::new(MdnsInterfaceCache::new()),
                     timeline: OnceLock::new(),
                     tls,
                 })
@@ -287,6 +293,7 @@ impl fmt::Debug for DnsResolver {
             .field("name_servers", &current.snapshot.config.name_servers)
             .field("search", &current.snapshot.config.search)
             .field("domain_routes", &current.snapshot.config.domain_routes)
+            .field("mdns_policy", &current.snapshot.config.mdns_policy)
             .field("generation", &current.generation)
             .field("cached_entries", &self.state.cache.len())
             .finish()
@@ -438,6 +445,10 @@ mod tests {
         );
         assert_eq!(base.state.system_config.current().view, base_view);
         assert!(!Arc::ptr_eq(&cloned_with_tls.state.pool, &base.state.pool));
+        assert!(!Arc::ptr_eq(
+            &cloned_with_tls.state.mdns_interfaces,
+            &base.state.mdns_interfaces
+        ));
 
         // 2. Unique/owned Static Arc path: also resets cache/tracker/pool/timeline and rotates EndpointView.
         let unique = DnsResolver::from_config(DnsConfig::from_name_servers([server.clone()]));
@@ -445,6 +456,7 @@ mod tests {
         assert!(unique.state.anchored_timeline().is_some());
         let unique_view = unique.state.system_config.current().view;
         let unique_pool = Arc::clone(&unique.state.pool);
+        let unique_mdns_if = Arc::clone(&unique.state.mdns_interfaces);
         unique.state.cache.insert_positive(key, input, now);
         unique.state.tracker.record_failure(&server, now);
         assert_eq!(unique.state.cache.len(), 1);
@@ -458,6 +470,10 @@ mod tests {
             "owned with_tls must reset lazy timeline anchor"
         );
         assert!(!Arc::ptr_eq(&updated.state.pool, &unique_pool));
+        assert!(!Arc::ptr_eq(
+            &updated.state.mdns_interfaces,
+            &unique_mdns_if
+        ));
         assert_ne!(updated.state.system_config.current().view, unique_view);
         assert_eq!(updated.state.system_config.current().generation, 0);
         assert!(format!("{updated:?}").contains("192.0.2.1:53"));
@@ -479,12 +495,17 @@ mod tests {
             let _ = sys_base.state.timeline(|| anchor_origin);
             let sys_base_view = sys_base.state.system_config.current().view;
             let sys_base_pool = Arc::clone(&sys_base.state.pool);
+            let sys_base_mdns_if = Arc::clone(&sys_base.state.mdns_interfaces);
             let sys_cloned = sys_base
                 .clone()
                 .with_tls(crate::tls::RustlsConnector::with_webpki_roots());
             assert!(sys_cloned.state.anchored_timeline().is_none());
             assert_ne!(sys_cloned.state.system_config.current().view, sys_base_view);
             assert!(!Arc::ptr_eq(&sys_cloned.state.pool, &sys_base_pool));
+            assert!(!Arc::ptr_eq(
+                &sys_cloned.state.mdns_interfaces,
+                &sys_base_mdns_if
+            ));
             assert_eq!(sys_cloned.state.system_config.current().generation, 0);
             assert_eq!(sys_base.state.system_config.current().view, sys_base_view);
             assert_eq!(
@@ -497,6 +518,14 @@ mod tests {
             assert_ne!(sys_owned.state.system_config.current().view, sys_base_view);
             assert!(!Arc::ptr_eq(&sys_owned.state.pool, &sys_base_pool));
             assert!(!Arc::ptr_eq(&sys_owned.state.pool, &sys_cloned.state.pool));
+            assert!(!Arc::ptr_eq(
+                &sys_owned.state.mdns_interfaces,
+                &sys_base_mdns_if
+            ));
+            assert!(!Arc::ptr_eq(
+                &sys_owned.state.mdns_interfaces,
+                &sys_cloned.state.mdns_interfaces
+            ));
             assert_ne!(
                 sys_owned.state.system_config.current().view,
                 sys_cloned.state.system_config.current().view

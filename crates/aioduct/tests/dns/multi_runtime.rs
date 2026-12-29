@@ -79,7 +79,7 @@ macro_rules! dns_contract_suite {
 
                 use aioduct::dns::{
                     AddressSelectionPolicy, DnsConfig, DnsResolver, DomainRoute, LookupSource,
-                    NameServer,
+                    MdnsPolicy, NameServer,
                 };
                 use aioduct::runtime::$runtime;
                 use aioduct::{
@@ -2117,6 +2117,187 @@ macro_rules! dns_contract_suite {
                     })
                     .unwrap();
                 }
+
+                #[test]
+                fn mdns_policy_default_disabled_and_rfc6762_routing_with_domain_route_override() {
+                    let unicast = MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype) {
+                        ("api.svc.cluster.local.", TYPE_A) => {
+                            MockReply::noerror(vec![MockRecord::A {
+                                name: "api.svc.cluster.local.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(198, 51, 100, 10),
+                            }])
+                        }
+                        ("www.example.com.", TYPE_A) => MockReply::noerror(vec![MockRecord::A {
+                            name: "www.example.com.".to_owned(),
+                            ttl: 60,
+                            ip: Ipv4Addr::new(198, 51, 100, 20),
+                        }]),
+                        _ => MockReply::nxdomain_with_soa("example.test.", 30),
+                    });
+
+                    let cluster = MockDnsServer::spawn(|q| match (q.qname_lower.as_str(), q.qtype) {
+                        ("api.svc.cluster.local.", TYPE_A) => {
+                            MockReply::noerror(vec![MockRecord::A {
+                                name: "api.svc.cluster.local.".to_owned(),
+                                ttl: 60,
+                                ip: Ipv4Addr::new(198, 51, 100, 99),
+                            }])
+                        }
+                        _ => MockReply::nxdomain_with_soa("cluster.local.", 30),
+                    });
+
+                    // 1. Default `MdnsPolicy::Disabled` keeps `.local.` on unicast DNS
+                    //    (no hijacking of Kubernetes `*.svc.cluster.local.`).
+                    let default_cfg =
+                        DnsConfig::from_name_servers([NameServer::udp(unicast.addr()).unwrap()])
+                            .with_lookup_order([LookupSource::Dns]);
+                    assert_eq!(default_cfg.mdns_policy(), MdnsPolicy::Disabled);
+
+                    // 2. `MdnsPolicy::Rfc6762` with explicit `DomainRoute("cluster.local")`
+                    //    and `search = ["local"]`.
+                    let mdns_cfg =
+                        DnsConfig::from_name_servers([NameServer::udp(unicast.addr()).unwrap()])
+                            .with_domain_route(
+                                DomainRoute::new(
+                                    "cluster.local",
+                                    [NameServer::udp(cluster.addr()).unwrap()],
+                                )
+                                .unwrap(),
+                            )
+                            .with_search(["corp.example.test", "local"])
+                            .with_ndots(5)
+                            .with_lookup_order([LookupSource::Files, LookupSource::Dns])
+                            .with_hosts_text("127.0.0.42 hosts-override.local\n")
+                            .with_timeout(Duration::from_millis(80))
+                            .with_attempts(1)
+                            .with_mdns(MdnsPolicy::Rfc6762);
+
+                    let default_resolver = DnsResolver::from_config(default_cfg);
+                    let mdns_resolver = DnsResolver::from_config(mdns_cfg);
+
+                    $runtime::block_on(async {
+                        // 1. Disabled -> unicast server resolves `api.svc.cluster.local.`.
+                        let default_addrs = default_resolver
+                            .resolve(
+                                ResolveRequest::new("api.svc.cluster.local.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            default_addrs,
+                            vec!["198.51.100.10:443".parse::<SocketAddr>().unwrap()]
+                        );
+
+                        // 2. Explicit `DomainRoute("cluster.local")` overrides `MdnsPolicy::Rfc6762`.
+                        let cluster_addrs = mdns_resolver
+                            .resolve(
+                                ResolveRequest::new("api.svc.cluster.local.", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            cluster_addrs,
+                            vec!["198.51.100.99:443".parse::<SocketAddr>().unwrap()]
+                        );
+
+                        // 3. `/etc/hosts` (`Files`) still takes precedence for `.local.`.
+                        let hosts_addrs = mdns_resolver
+                            .resolve(
+                                ResolveRequest::new("hosts-override.local.", 80)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            hosts_addrs,
+                            vec!["127.0.0.42:80".parse::<SocketAddr>().unwrap()]
+                        );
+
+                        // 4. Non-overridden `.local.` (including unqualified `printer.local`
+                        //    under `ndots = 5` + `search = ["corp.example.test", "local"]`)
+                        //    and link-local reverse domains NEVER leak to configured unicast
+                        //    servers across `resolve`, `resolve_endpoints`, and
+                        //    `resolve_service_binding`.
+                        for name in [
+                            "no-such-device-aioduct.local",
+                            "254.255.254.169.in-addr.arpa",
+                            "1.0.0.0.8.e.f.ip6.arpa",
+                        ] {
+                            let res = mdns_resolver
+                                .resolve(
+                                    ResolveRequest::new(name, 80)
+                                        .with_address_family(AddressFamily::Ipv4Only)
+                                        .with_deadline(Some(
+                                            $runtime::now() + Duration::from_millis(25),
+                                        )),
+                                )
+                                .drive::<$runtime>()
+                                .await;
+                            assert!(res.is_err());
+                        }
+
+                        // Endpoint discovery and ServiceBinding obey the same routing precedence:
+                        // `DomainRoute("cluster.local")` overrides mDNS while `.local` never leaks
+                        // to unicast.
+                        let mut ep_q = endpoint_query("api.svc.cluster.local.");
+                        ep_q.address_family = AddressFamily::Ipv4Only;
+                        ep_q.deadline = Some($runtime::now() + Duration::from_secs(2));
+                        let ep_items: Vec<_> = mdns_resolver
+                            .resolve_endpoints(ep_q)
+                            .drive::<$runtime>()
+                            .collect()
+                            .await;
+                        assert!(ep_items.iter().any(|item| matches!(
+                            item,
+                            Ok(ans) if matches!(&ans.outcome, EndpointOutcome::Addresses(addrs) if addrs == &["198.51.100.99:8443".parse::<SocketAddr>().unwrap()])
+                        )));
+
+                        let sb_res = mdns_resolver
+                            .resolve_service_binding(
+                                ServiceBindingQuery::https("no-such-sb-aioduct.local", 443)
+                                    .with_deadline(Some(
+                                        $runtime::now() + Duration::from_millis(25),
+                                    )),
+                            )
+                            .drive::<$runtime>()
+                            .await;
+                        assert!(sb_res.is_err());
+
+                        // 5. Multi-label relative name (`missing.example.test`) under
+                        //    `search = ["corp.example.test", "local"]` MUST NOT append `.local.`
+                        //    (RFC 6762 §21).
+                        let _ = mdns_resolver
+                            .resolve(
+                                ResolveRequest::new("missing.example.test", 443)
+                                    .with_address_family(AddressFamily::Ipv4Only),
+                            )
+                            .drive::<$runtime>()
+                            .await;
+                    })
+                    .unwrap();
+
+                    let unicast_qnames: Vec<String> = unicast
+                        .queries()
+                        .into_iter()
+                        .map(|q| q.qname_lower)
+                        .collect();
+                    assert!(
+                        !unicast_qnames
+                            .iter()
+                            .any(|q| q.starts_with("no-such-device-aioduct.local")
+                                || q.starts_with("no-such-sb-aioduct.local")
+                                || q.contains("254.169.in-addr.arpa")
+                                || q.contains("8.e.f.ip6.arpa")
+                                || q == "missing.example.test.local."),
+                        "RFC 6762 link-local queries must never leak to unicast DNS: {unicast_qnames:?}"
+                    );
+                }
             }
         }
     };
@@ -2306,6 +2487,39 @@ mod blocking_dns {
                         .unwrap();
                     assert_eq!(resp.status(), StatusCode::OK);
                     assert_eq!(resp.text().unwrap(), "hello aioduct");
+                }
+
+                // 3. Blocking client honors `MdnsPolicy::Rfc6762` with `/etc/hosts`
+                //    precedence and explicit `DomainRoute` override cleanly.
+                let mdns_blocking_resolver = aioduct::dns::DnsResolver::from_config(
+                    dns_config(dns.addr())
+                        .with_mdns(aioduct::dns::MdnsPolicy::Rfc6762)
+                        .with_domain_route(
+                            aioduct::dns::DomainRoute::new(
+                                "cluster.local",
+                                [aioduct::dns::NameServer::udp(dns.addr()).unwrap()],
+                            )
+                            .unwrap(),
+                        )
+                        .with_lookup_order([
+                            aioduct::dns::LookupSource::Files,
+                            aioduct::dns::LookupSource::Dns,
+                        ])
+                        .with_hosts_text("127.0.0.1 blocking-device.local\n"),
+                );
+                let mdns_inner = aioduct::$client::builder()
+                    .resolver(mdns_blocking_resolver)
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                    .unwrap();
+                let mdns_client = aioduct::$blocking::new(mdns_inner).unwrap();
+                for url in [
+                    format!("http://blocking-device.local:{origin_port}/mdns-hosts"),
+                    format!("http://api.svc.cluster.local:{origin_port}/mdns-route"),
+                ] {
+                    let mdns_resp = mdns_client.get(&url).unwrap().send().unwrap();
+                    assert_eq!(mdns_resp.status(), StatusCode::OK);
+                    assert_eq!(mdns_resp.text().unwrap(), "hello aioduct");
                 }
             }
         };

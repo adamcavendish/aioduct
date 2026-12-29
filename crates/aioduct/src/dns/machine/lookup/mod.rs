@@ -57,7 +57,7 @@ use crate::core::time::MonoTime;
 use crate::dns::DnsError;
 use crate::dns::addr_select::{SourceAddressInfo, sort_destinations};
 use crate::dns::cache::DnsCache;
-#[cfg(feature = "dns")]
+#[cfg(any(feature = "dns", test))]
 use crate::dns::config::SystemConfigSnapshot;
 use crate::dns::config::{CurrentSystemConfig, LookupSource, NameServer};
 use crate::dns::machine::exchange::{
@@ -65,13 +65,13 @@ use crate::dns::machine::exchange::{
 };
 use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{Name, RecordType};
-#[cfg(feature = "dns")]
+#[cfg(any(feature = "dns", test))]
 use crate::endpoint_discovery::service_binding::ServiceBindingQuery;
 use crate::endpoint_discovery::service_binding::{ServiceBindingScheme, ServiceEndpoint};
 use crate::endpoint_discovery::types::{
     EndpointFamilies, EndpointOutcome, EndpointScope, EndpointSelection,
 };
-#[cfg(feature = "dns")]
+#[cfg(any(feature = "dns", test))]
 use crate::endpoint_discovery::types::{EndpointView, ResolveRequest};
 use crate::{AddressFamily, AioductError};
 
@@ -151,6 +151,10 @@ pub(crate) struct LookupMachineConfig {
     /// Optional destination address sorter (default `None`, equivalent to
     /// [`IdentityAddressSorter`]).
     pub(crate) address_sorter: Option<Arc<dyn AddressSorter>>,
+    /// Test override replacing the default RFC 6762 link-local multicast
+    /// endpoint(s) with explicit mDNS target server(s).
+    #[cfg(all(test, feature = "dns", not(target_arch = "wasm32")))]
+    pub(crate) mdns_servers: Option<Vec<NameServer>>,
 }
 
 impl fmt::Debug for LookupMachineConfig {
@@ -179,6 +183,14 @@ impl LookupMachineConfig {
     /// Attaches a custom destination [`AddressSorter`].
     pub(crate) fn with_address_sorter(mut self, sorter: Arc<dyn AddressSorter>) -> Self {
         self.address_sorter = Some(sorter);
+        self
+    }
+
+    /// Overrides the Multicast DNS target server list for deterministic
+    /// loopback unit tests.
+    #[cfg(all(test, feature = "dns", not(target_arch = "wasm32")))]
+    pub(crate) fn with_mdns_servers(mut self, servers: Vec<NameServer>) -> Self {
+        self.mdns_servers = Some(servers);
         self
     }
 }
@@ -348,6 +360,15 @@ pub(crate) enum LookupEvent<'a> {
         from: SocketAddr,
         packet: &'a [u8],
         age_secs: u32,
+        now: MonoTime,
+    },
+    /// Multicast DNS wire response arrived for `id` from `from` with resolved
+    /// IPv6 link-local interface `scope_id` (`0` if unavailable or ambiguous).
+    ExchangeMdnsResponse {
+        id: ExchangeId,
+        from: SocketAddr,
+        scope_id: u32,
+        packet: &'a [u8],
         now: MonoTime,
     },
     /// Per-attempt timeout elapsed for `id` at `now`.
@@ -529,6 +550,8 @@ pub(crate) struct LookupMachine {
     actions: VecDeque<LookupAction>,
     next_exchange_id: u64,
     next_route_probe_id: u64,
+    candidate_epoch: u64,
+    active_candidate_protected: bool,
 }
 
 impl LookupMachine {
@@ -549,7 +572,30 @@ impl LookupMachine {
             actions: VecDeque::new(),
             next_exchange_id: 1,
             next_route_probe_id: 1,
+            candidate_epoch: 0,
+            active_candidate_protected: false,
         }
+    }
+
+    /// Monotonically incremented whenever the machine's active search
+    /// candidate updates its RFC 9460 §3.1 cryptographic protection state.
+    ///
+    /// Drivers use this epoch to reset per-candidate `protected_dns` latching
+    /// when a protected candidate cleanly proves `NXDOMAIN` and resolution
+    /// advances to an unprotected candidate (such as link-local mDNS), while
+    /// preserving protection across terminal `Completed` / `ProbingRoutes`
+    /// transitions and latching `true` when advancing onto a protected
+    /// candidate.
+    #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+    pub(crate) const fn candidate_epoch(&self) -> u64 {
+        self.candidate_epoch
+    }
+
+    /// Return `true` if the latest search candidate's protection state is
+    /// cryptographically protected (`trust_ad`, DoT, DoH, or DoQ).
+    #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+    pub(crate) const fn current_candidate_is_protected(&self) -> bool {
+        self.active_candidate_protected
     }
 
     fn alloc_route_probe_id(&mut self) -> RouteProbeId {
@@ -932,6 +978,31 @@ impl LookupMachine {
                         from,
                         packet,
                         age_secs,
+                        now,
+                    },
+                    now,
+                    cache,
+                    tracker,
+                    rng,
+                );
+            }
+            LookupEvent::ExchangeMdnsResponse {
+                id,
+                from,
+                scope_id,
+                packet,
+                now,
+            } => {
+                if self.deadline.is_some_and(|end| now >= end) {
+                    self.expire_deadline();
+                    return;
+                }
+                self.dispatch_exchange_event(
+                    id,
+                    ExchangeEvent::MdnsResponse {
+                        from,
+                        scope_id,
+                        packet,
                         now,
                     },
                     now,
@@ -1494,15 +1565,24 @@ impl LookupMachine {
                             failure: None,
                         }
                     };
+                    let is_protected = self.current.snapshot.config.is_qname_route_protected(&name);
                     running.current_candidate = Some(CandidateState { name, tasks, mode });
-                    Some(running.query_types.len())
+                    let reset_protection = running.last_error.is_none();
+                    Some((running.query_types.len(), reset_protection, is_protected))
                 }
             };
 
-            let Some(task_count) = next_candidate else {
+            let Some((task_count, reset_protection, is_protected)) = next_candidate else {
                 self.finish_dns_exhausted();
                 return;
             };
+            if reset_protection {
+                self.active_candidate_protected = is_protected;
+                self.candidate_epoch = self.candidate_epoch.saturating_add(1);
+            } else if is_protected {
+                self.active_candidate_protected = true;
+                self.candidate_epoch = self.candidate_epoch.saturating_add(1);
+            }
 
             // 3. Kick off all family tasks for this candidate concurrently.
             for slot in 0..task_count {
@@ -1842,6 +1922,12 @@ impl LookupMachine {
             let Some(qname) = running.candidates.pop_front() else {
                 return;
             };
+            self.active_candidate_protected = self
+                .current
+                .snapshot
+                .config
+                .is_qname_route_protected(&qname);
+            self.candidate_epoch = self.candidate_epoch.saturating_add(1);
             let task = running
                 .current_task
                 .insert(ServiceBindingTask::new(qname, running.qtype));
@@ -1975,7 +2061,7 @@ fn apply_explicit_family_preference(
 /// unrelated split-DNS routes, IP literals, `.localhost.`, `.onion.`, and
 /// `/etc/hosts` overrides do not falsely latch protected-DNS fail-closed
 /// semantics on pre-query deadline expiry.
-#[cfg(feature = "dns")]
+#[cfg(any(feature = "dns", test))]
 pub(crate) fn is_resolve_pre_query_protected(
     request: &ResolveRequest,
     snapshot: &SystemConfigSnapshot,
@@ -2024,7 +2110,7 @@ pub(crate) fn is_resolve_pre_query_protected(
 /// Return `true` when an RFC 9460 SVCB/HTTPS service-binding lookup
 /// (`ServiceBindingQuery`) will initially target a cryptographically protected
 /// DNS route (`trust_ad`, DoT, DoH, or DoQ) per RFC 9460 §3.1.
-#[cfg(feature = "dns")]
+#[cfg(any(feature = "dns", test))]
 pub(crate) fn is_service_binding_pre_query_protected(
     query: &ServiceBindingQuery,
     snapshot: &SystemConfigSnapshot,

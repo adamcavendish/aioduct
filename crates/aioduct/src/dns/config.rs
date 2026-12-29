@@ -10,6 +10,7 @@ use std::time::Duration;
 use super::addr_select::AddressSelectionPolicy;
 use super::cache::DEFAULT_MAX_ENTRIES;
 use super::hosts::HostsTable;
+use super::mdns::{MDNS_IPV4_ADDR, is_mdns_name};
 use super::wire::Name;
 use crate::AioductError;
 use crate::endpoint_discovery::types::EndpointView;
@@ -90,6 +91,17 @@ pub(crate) struct ValidatedDohEndpoint {
     pub(crate) http2_uri: http::Uri,
 }
 
+/// Resolved routing target for a canonical wire domain name.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DnsRouteTarget<'a> {
+    /// Explicit split-DNS [`DomainRoute`] override (highest precedence).
+    Domain(&'a DomainRoute),
+    /// RFC 6762 Multicast DNS link-local route.
+    Mdns,
+    /// Global unicast/encrypted `name_servers` list.
+    Global,
+}
+
 /// Transport protocol for an upstream DNS name server.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum NameServerProtocol {
@@ -112,6 +124,8 @@ pub(crate) enum NameServerProtocol {
         /// TLS server name (SNI / certificate identity) for verification.
         tls_server_name: String,
     },
+    /// Multicast DNS (RFC 6762 §5.1 one-shot over link-local UDP multicast).
+    Mdns,
 }
 
 /// Configuration for a single upstream DNS name server.
@@ -234,6 +248,27 @@ impl NameServer {
         Self::new(addr, NameServerProtocol::DoQ { tls_server_name })
     }
 
+    /// Create the standard RFC 6762 Multicast DNS server entry targeting the
+    /// link-local multicast groups (`224.0.0.251:5353` and `[ff02::fb]:5353`).
+    pub(crate) fn mdns() -> Self {
+        Self {
+            addr: MDNS_IPV4_ADDR,
+            protocol: NameServerProtocol::Mdns,
+            trust_negative_responses: false,
+        }
+    }
+
+    /// Create an RFC 6762 Multicast DNS server entry directed at an explicit
+    /// socket address (for deterministic loopback unit tests).
+    #[cfg(all(test, feature = "dns", not(target_arch = "wasm32")))]
+    pub(crate) fn mdns_at(addr: SocketAddr) -> Self {
+        Self {
+            addr,
+            protocol: NameServerProtocol::Mdns,
+            trust_negative_responses: false,
+        }
+    }
+
     /// Override whether negative responses (`NXDOMAIN` / `NODATA`) from this
     /// server are trusted.
     ///
@@ -298,9 +333,10 @@ impl NameServer {
         match &self.protocol {
             NameServerProtocol::DoT { tls_server_name } => Some(tls_server_name.as_str()),
             NameServerProtocol::DoQ { tls_server_name } => Some(tls_server_name.as_str()),
-            NameServerProtocol::Udp | NameServerProtocol::Tcp | NameServerProtocol::DoH { .. } => {
-                None
-            }
+            NameServerProtocol::Udp
+            | NameServerProtocol::Tcp
+            | NameServerProtocol::DoH { .. }
+            | NameServerProtocol::Mdns => None,
         }
     }
 
@@ -312,7 +348,8 @@ impl NameServer {
             NameServerProtocol::Udp
             | NameServerProtocol::Tcp
             | NameServerProtocol::DoT { .. }
-            | NameServerProtocol::DoQ { .. } => None,
+            | NameServerProtocol::DoQ { .. }
+            | NameServerProtocol::Mdns => None,
         }
     }
 }
@@ -419,6 +456,33 @@ pub enum LookupSource {
     Dns,
 }
 
+/// Policy controlling Multicast DNS (RFC 6762) resolution for link-local
+/// special-use domains.
+///
+/// Defaults to [`MdnsPolicy::Disabled`] (including on
+/// [`DnsConfig::from_system`] and
+/// [`DnsResolver::from_system`](super::DnsResolver::from_system)) so
+/// Kubernetes (`*.svc.cluster.local.`) and enterprise unicast `.local` zones
+/// are never intercepted unexpectedly.
+///
+/// When set to [`MdnsPolicy::Rfc6762`], queries for `.local.` (RFC 6762 §3)
+/// and link-local reverse domains (`254.169.in-addr.arpa.` and
+/// `[89ab].e.f.ip6.arpa.`, RFC 6762 §4) are sent via RFC 6762 §5.1 / §6.7
+/// one-shot Multicast DNS across active IPv4 (`224.0.0.251:5353`) and IPv6
+/// (`[ff02::fb]:5353`) multicast interfaces unless overridden by a matching
+/// [`DomainRoute`], and never leak to configured unicast upstream servers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum MdnsPolicy {
+    /// Never route queries to Multicast DNS (default).
+    #[default]
+    Disabled,
+    /// Route RFC 6762 §§3–4 link-local domains (`.local.`,
+    /// `254.169.in-addr.arpa.`, and `[89ab].e.f.ip6.arpa.`) to Multicast DNS
+    /// using RFC 6762 §5.1 / §6.7 one-shot queries.
+    Rfc6762,
+}
+
 /// Stub resolver query options parsed from system configuration or supplied
 /// explicitly.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -463,8 +527,8 @@ impl Default for LookupOptions {
     }
 }
 
-/// Deterministic fingerprint of DNS upstream topology (`name_servers` and
-/// `domain_routes`).
+/// Deterministic fingerprint of DNS upstream topology (`name_servers`,
+/// `domain_routes`, and `mdns_policy`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TopologyFingerprint(u64);
 
@@ -494,6 +558,9 @@ pub struct DnsConfig {
     pub(crate) address_selection: bool,
     /// RFC 6724 §2.1 address selection policy table and IPv4 scope rules.
     pub(crate) address_selection_policy: AddressSelectionPolicy,
+    /// Multicast DNS (RFC 6762) policy for link-local special-use domains
+    /// (default [`MdnsPolicy::Disabled`]).
+    pub(crate) mdns_policy: MdnsPolicy,
     /// Optional static hosts entries attached to this configuration snapshot.
     pub(crate) hosts: HostsTable,
 }
@@ -508,6 +575,7 @@ impl Default for DnsConfig {
             cache_max_entries: DEFAULT_MAX_ENTRIES,
             address_selection: true,
             address_selection_policy: AddressSelectionPolicy::default(),
+            mdns_policy: MdnsPolicy::Disabled,
             hosts: HostsTable::default(),
         }
     }
@@ -711,6 +779,23 @@ impl DnsConfig {
         self
     }
 
+    /// Configure Multicast DNS (RFC 6762) resolution policy (default
+    /// [`MdnsPolicy::Disabled`]).
+    ///
+    /// When set to [`MdnsPolicy::Rfc6762`], lookups for `.local.` and
+    /// link-local reverse domains (`254.169.in-addr.arpa.` and
+    /// `[89ab].e.f.ip6.arpa.`) use RFC 6762 §5.1 / §6.7 one-shot Multicast DNS
+    /// over active IPv4 (`224.0.0.251:5353`) and IPv6 (`[ff02::fb]:5353`)
+    /// interfaces and never leak to configured unicast name servers. Explicit
+    /// [`DomainRoute`] rules always take precedence over mDNS (for example to
+    /// exempt `cluster.local` for unicast Kubernetes DNS while resolving
+    /// sibling `.local` names over mDNS).
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_mdns(mut self, policy: MdnsPolicy) -> Self {
+        self.mdns_policy = policy;
+        self
+    }
+
     /// Parse static host entries in standard `hosts(5)` format into this
     /// configuration, replacing any prior hosts table.
     #[must_use = "returns the modified DnsConfig without mutating in place"]
@@ -795,6 +880,31 @@ impl DnsConfig {
         &self.address_selection_policy
     }
 
+    /// Return the configured Multicast DNS (RFC 6762) policy.
+    pub fn mdns_policy(&self) -> MdnsPolicy {
+        self.mdns_policy
+    }
+
+    /// Resolve routing precedence for wire domain `name` in a single scan:
+    /// explicit [`DomainRoute`] > RFC 6762 Multicast DNS > global servers.
+    pub(crate) fn route_target(&self, name: &Name) -> DnsRouteTarget<'_> {
+        if let Some(route) = self.route_for_name(name) {
+            DnsRouteTarget::Domain(route)
+        } else if self.mdns_policy == MdnsPolicy::Rfc6762 && is_mdns_name(name) {
+            DnsRouteTarget::Mdns
+        } else {
+            DnsRouteTarget::Global
+        }
+    }
+
+    /// Return `true` when wire domain `name` routes to Multicast DNS under
+    /// [`Self::mdns_policy`] (i.e. `MdnsPolicy::Rfc6762`, matches an RFC 6762
+    /// §§3–4 link-local domain, and is not overridden by an explicit
+    /// [`DomainRoute`]).
+    pub(crate) fn is_mdns_routed(&self, name: &Name) -> bool {
+        matches!(self.route_target(name), DnsRouteTarget::Mdns)
+    }
+
     /// Returns the most specific matching split-DNS [`DomainRoute`] for wire
     /// domain [`Name`] `host`, matching whole wire labels ASCII
     /// case-insensitively without lossy string escaping or heap allocation
@@ -821,16 +931,21 @@ impl DnsConfig {
     /// protected DNS (`trust_ad`, or an encrypted DoT/DoH/DoQ server on the
     /// matching split-DNS route or fallback global name server list) per
     /// RFC 9460 §3.1.
-    #[cfg(feature = "dns")]
+    ///
+    /// Names routed to link-local Multicast DNS (RFC 6762) are never
+    /// cryptographically protected because mDNS runs over unencrypted link-local
+    /// UDP multicast and forbids relying on the `AD` bit (RFC 6762 §18.9).
+    #[cfg(any(feature = "dns", test))]
     pub(crate) fn is_qname_route_protected(&self, name: &Name) -> bool {
-        if self.options.trust_ad {
-            return true;
+        match self.route_target(name) {
+            DnsRouteTarget::Domain(route) => {
+                self.options.trust_ad || route.name_servers.iter().any(NameServer::is_encrypted)
+            }
+            DnsRouteTarget::Mdns => false,
+            DnsRouteTarget::Global => {
+                self.options.trust_ad || self.name_servers.iter().any(NameServer::is_encrypted)
+            }
         }
-        let servers = match self.route_for_name(name) {
-            Some(route) => route.name_servers.as_slice(),
-            None => self.name_servers.as_slice(),
-        };
-        servers.iter().any(NameServer::is_encrypted)
     }
 
     /// Returns the most specific matching split-DNS [`DomainRoute`] for `host`,
@@ -857,13 +972,15 @@ impl DnsConfig {
     }
 
     /// Returns `true` if `self` and `other` have identical upstream server
-    /// lists and split-DNS domain routes.
+    /// lists, split-DNS domain routes, and Multicast DNS routing policy.
     pub(crate) fn topology_matches(&self, other: &Self) -> bool {
-        self.name_servers == other.name_servers && self.domain_routes == other.domain_routes
+        self.name_servers == other.name_servers
+            && self.domain_routes == other.domain_routes
+            && self.mdns_policy == other.mdns_policy
     }
 
-    /// Computes a deterministic fingerprint over `name_servers` and
-    /// `domain_routes`.
+    /// Computes a deterministic fingerprint over `name_servers`,
+    /// `domain_routes`, and `mdns_policy`.
     pub(crate) fn topology_fingerprint(&self) -> TopologyFingerprint {
         let mut hasher = Fnv1a64::new();
         hasher.write_usize(self.name_servers.len());
@@ -893,6 +1010,10 @@ impl DnsConfig {
                 None => hasher.write_u8(0),
             }
         }
+        hasher.write_u8(match self.mdns_policy {
+            MdnsPolicy::Disabled => 0,
+            MdnsPolicy::Rfc6762 => 1,
+        });
         TopologyFingerprint(hasher.finish())
     }
 }
@@ -1365,6 +1486,7 @@ impl Fnv1a64 {
                 self.write_u8(5);
                 self.write_str(tls_server_name);
             }
+            NameServerProtocol::Mdns => self.write_u8(6),
         }
         self.write_u8(u8::from(ns.trust_negative_responses));
     }
@@ -2147,5 +2269,30 @@ mod tests {
                 "pure DNS name validator disagreed with rustls-pki-types for {sample:?}"
             );
         }
+    }
+
+    #[test]
+    fn mdns_policy_defaults_disabled_and_participates_in_topology_and_protection() {
+        let srv = NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap();
+        let cfg_off = DnsConfig::from_name_servers([srv.clone()]);
+        assert_eq!(cfg_off.mdns_policy(), MdnsPolicy::Disabled);
+        assert!(!cfg_off.is_mdns_routed(&Name::from_ascii("printer.local.").unwrap()));
+
+        let cfg_on = cfg_off.clone().with_mdns(MdnsPolicy::Rfc6762);
+        assert_eq!(cfg_on.mdns_policy(), MdnsPolicy::Rfc6762);
+        assert!(!cfg_off.topology_matches(&cfg_on));
+        assert_ne!(
+            cfg_off.topology_fingerprint(),
+            cfg_on.topology_fingerprint()
+        );
+        assert!(cfg_on.is_mdns_routed(&Name::from_ascii("printer.local.").unwrap()));
+        assert!(cfg_on.is_mdns_routed(&Name::from_ascii("1.2.254.169.in-addr.arpa.").unwrap()));
+        assert!(cfg_on.is_mdns_routed(&Name::from_ascii("1.0.0.0.a.e.f.ip6.arpa.").unwrap()));
+        assert!(!cfg_on.is_mdns_routed(&Name::from_ascii("example.com.").unwrap()));
+
+        let cfg_override =
+            cfg_on.with_domain_route(DomainRoute::new("cluster.local", [srv]).unwrap());
+        assert!(!cfg_override.is_mdns_routed(&Name::from_ascii("api.svc.cluster.local.").unwrap()));
+        assert!(cfg_override.is_mdns_routed(&Name::from_ascii("printer.local.").unwrap()));
     }
 }
