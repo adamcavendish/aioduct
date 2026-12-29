@@ -1,7 +1,12 @@
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use super::*;
+use crate::core::time::MonoTime;
+use crate::runtime::RuntimeCompletion;
+use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+use crate::runtime::time::MonoClock;
 
 #[test]
 fn retained_wait_cannot_hold_a_ready_socket_after_revocation() {
@@ -76,12 +81,14 @@ fn close_is_sticky_across_cancelled_and_repeated_waits() {
     ));
 }
 
-#[test]
-fn socket_setup_can_defer_both_clocks_until_connect() {
+fn assert_socket_setup_defers_both_clocks<R: RuntimeCompletion>(
+    rt: &crate::runtime::fake::FakeHandle,
+) {
+    let clock = MonoClock::for_runtime::<R>();
     let (ticket, _receipt) = DialTicket::new();
-    let (mut start, mut stagger) = AttemptStart::channel();
-    let mut fallback = start.fallback_clock();
-    let tcp = start.track_tcp();
+    let (mut start, mut stagger) = AttemptStart::channel_for(clock);
+    let mut fallback = start.fallback_clock().unwrap();
+    let tcp = start.track_tcp().unwrap();
     let (ready, setup) = oneshot::channel();
     let (done, connect) = oneshot::channel();
     let (task, _wait) = supervise(ticket.with_start(start), |lifetime| async move {
@@ -96,24 +103,39 @@ fn socket_setup_can_defer_both_clocks_until_connect() {
     assert!(task.as_mut().poll(&mut cx).is_pending());
     assert_eq!(stagger.try_recv().unwrap(), None);
     assert_eq!(fallback.try_recv().unwrap(), None);
+    rt.advance(Duration::from_millis(15));
     ready.send(()).unwrap();
     assert!(task.as_mut().poll(&mut cx).is_pending());
     let at = stagger.try_recv().unwrap().unwrap();
+    assert_eq!(at, MonoTime::ZERO.plus(Duration::from_millis(15)));
     assert_eq!(fallback.try_recv().unwrap(), Some(at));
-    let cutoff = at + crate::happy_eyeballs::HAPPY_EYEBALLS_DELAY;
+    let cutoff = at.plus(crate::happy_eyeballs::HAPPY_EYEBALLS_DELAY);
+    assert!(!tcp.stalled_at(cutoff.minus(Duration::from_nanos(1))));
     assert!(tcp.stalled_at(cutoff));
+    rt.advance(Duration::from_millis(5));
     done.send(()).unwrap();
     assert!(task.as_mut().poll(&mut cx).is_ready());
-    assert!(
-        !tcp.stalled_at(std::time::Instant::now() + crate::happy_eyeballs::HAPPY_EYEBALLS_DELAY)
-    );
+    let end = clock.now();
+    assert_eq!(end, MonoTime::ZERO.plus(Duration::from_millis(20)));
+    assert!(tcp.pending_at(end.minus(Duration::from_nanos(1))));
+    assert!(!tcp.pending_at(end));
+    assert!(!tcp.stalled_at(end));
+    assert!(!tcp.stalled_at(end.plus(crate::happy_eyeballs::HAPPY_EYEBALLS_DELAY)));
 }
 
 #[test]
-fn revocation_during_socket_setup_unblocks_the_race_before_disposal() {
+fn socket_setup_can_defer_both_clocks_until_connect() {
+    FakeRuntime::enter(assert_socket_setup_defers_both_clocks::<FakeRuntime>);
+    FakeLocalRuntime::enter(assert_socket_setup_defers_both_clocks::<FakeLocalRuntime>);
+}
+
+fn assert_revocation_during_socket_setup_unblocks_race<R: RuntimeCompletion>(
+    _rt: &crate::runtime::fake::FakeHandle,
+) {
+    let clock = MonoClock::for_runtime::<R>();
     let (ticket, receipt) = DialTicket::new();
-    let (mut start, mut stagger) = AttemptStart::channel();
-    let mut fallback = start.fallback_clock();
+    let (mut start, mut stagger) = AttemptStart::channel_for(clock);
+    let mut fallback = start.fallback_clock().unwrap();
     let (lifetime, returned) = ticket.with_start(start).start().unwrap();
     let native = lifetime.defer_start();
     let mut receipt = std::pin::pin!(receipt.disposed());
@@ -130,4 +152,12 @@ fn revocation_during_socket_setup_unblocks_the_race_before_disposal() {
         receipt.as_mut().poll(&mut cx),
         Poll::Ready(Ok(()))
     ));
+}
+
+#[test]
+fn revocation_during_socket_setup_unblocks_the_race_before_disposal() {
+    FakeRuntime::enter(assert_revocation_during_socket_setup_unblocks_race::<FakeRuntime>);
+    FakeLocalRuntime::enter(
+        assert_revocation_during_socket_setup_unblocks_race::<FakeLocalRuntime>,
+    );
 }

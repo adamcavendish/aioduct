@@ -21,6 +21,7 @@ use crate::h3_transport::{HandshakeFailure, handshake_failure, identity_failure}
 use crate::happy_eyeballs::{self, Attempt};
 use crate::observer::{ConnectAttemptObserver, TransportKind};
 use crate::runtime::RuntimePoll;
+use crate::runtime::time::MonoClock;
 use crate::runtime::transport::DialTicket;
 
 impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
@@ -126,6 +127,7 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
         let outcome = {
             let mut failure = None;
             let race = happy_eyeballs::race_candidates::<R, _, _, _, _, _>(
+                MonoClock::for_runtime::<R>(),
                 &order,
                 &mut failure,
                 async {

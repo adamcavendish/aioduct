@@ -19,6 +19,7 @@ use parking_lot::{Mutex, MutexGuard};
 use super::{DialCandidates, DialProtocol};
 use crate::AioductError;
 use crate::client::{ConnectionDeadline, DispatchDeadline};
+use crate::core::time::MonoTime;
 use crate::error::is_retryable_endpoint_io_kind;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::h3_transport::{HandshakeFailure, handshake_failure};
@@ -33,7 +34,7 @@ use crate::pool::scheduler::{
 };
 use crate::pool::{ActiveReservation, PoolKey, PooledConnection};
 use crate::runtime::RuntimeCompletion;
-use crate::runtime::time::{DeadlineSleep, RaceDeadline, SleepUntil};
+use crate::runtime::time::{DeadlineSleep, MonoClock, RaceDeadline, SleepUntil};
 use crate::runtime::transport::{DialTicket, TransportControl};
 use crate::timeout::race_deadline;
 
@@ -594,10 +595,11 @@ struct Running<'a, T, Report: Fn(PoolMember, PhysicalId, io::ErrorKind)> {
     member: PoolMember,
     id: PhysicalId,
     negotiation: Option<PhysicalId>,
+    clock: MonoClock,
     tcp: Option<PendingTcp>,
     control: Option<&'a TransportControl>,
-    connect_end: Option<Instant>,
-    won: &'a OnceLock<Instant>,
+    connect_end: Option<MonoTime>,
+    won: &'a OnceLock<MonoTime>,
     report: &'a Report,
 }
 
@@ -613,9 +615,9 @@ impl<T, Report: Fn(PoolMember, PhysicalId, io::ErrorKind)> Drop for Running<'_, 
         let failure = self.control.and_then(|control| control.tcp_failure(None));
         let stalled = self.tcp.as_ref().is_some_and(|tcp| match self.won.get() {
             Some(at) => tcp.stalled_at(*at),
-            None => self.connect_end.is_some_and(|end| {
-                tcp.pending_at(end) && self.dials.pool.lock_state().now() >= end
-            }),
+            None => self
+                .connect_end
+                .is_some_and(|end| tcp.pending_at(end) && self.clock.now() >= end),
         });
         if let Some(control) = self.control {
             if let Some(kind) = failure {
@@ -659,22 +661,22 @@ impl<B> DialCandidates<PooledConnection<B>> {
     async fn connect_or_reuse<R: RuntimeCompletion, S>(
         &self,
         member: PoolMember,
-        fallback: Option<(futures_channel::oneshot::Receiver<Instant>, &PendingTcp)>,
+        clock: MonoClock,
+        fallback: Option<(futures_channel::oneshot::Receiver<MonoTime>, &PendingTcp)>,
         connect: impl Future<Output = S>,
     ) -> ControlFlow<Acquired<PooledConnection<B>>, S> {
         let mut connect = pin!(connect);
         if let Some((started, tcp)) = fallback {
             let delay = async {
-                if let Ok(at) = started.await
-                    && let Some(sleep) = DeadlineSleep::<R>::for_elapsed(at, HAPPY_EYEBALLS_DELAY)
-                {
-                    sleep.await;
+                if let Ok(at) = started.await {
+                    let deadline = at.saturating_add(HAPPY_EYEBALLS_DELAY);
+                    clock.sleep_until::<R>(deadline).await;
                 }
             };
             match race_deadline(connect.as_mut(), delay).await {
                 Some(result) => return ControlFlow::Continue(result),
                 None => {
-                    if tcp.stalled_at(R::now())
+                    if tcp.stalled_at(clock.now())
                         && let Some(sender) = self.warm(member, None)
                     {
                         return ControlFlow::Break(sender);
@@ -729,7 +731,8 @@ impl<B> DialCandidates<PooledConnection<B>> {
                 |_| true,
             )
         };
-        let connect_end = budget.connect_end();
+        let clock = MonoClock::for_runtime::<R>();
+        let connect_end = budget.connect_end().map(|end| clock.at(end));
         let track = fallback || order.len() > 1 || connect_end.is_some();
         // An H1 redial leaves the original h2c negotiation on the active
         // request until establishment succeeds or the request drops.
@@ -745,12 +748,12 @@ impl<B> DialCandidates<PooledConnection<B>> {
         let dial = |resource, member: PoolMember, index, mut started: AttemptStart| {
             let (won, spawn, connect, report) = (&won, &spawn, &connect, &report);
             let Acquired::Dial(reservation) = resource else {
-                let _ = won.set(R::now());
+                let _ = won.set(clock.now());
                 return ControlFlow::Break(Winner::Warm(resource));
             };
             ControlFlow::Continue(async move {
                 let solo = fallback && member == first;
-                let fallback_start = solo.then(|| started.fallback_clock());
+                let fallback_start = solo.then(|| started.fallback_clock()).flatten();
                 let id = reservation.id;
                 let (candidate, ticket, observe) = match reservation.begin() {
                     Ok(parts) => parts,
@@ -762,7 +765,8 @@ impl<B> DialCandidates<PooledConnection<B>> {
                     member,
                     id,
                     negotiation: negotiate.then_some(id),
-                    tcp: track.then(|| started.track_tcp()),
+                    clock,
+                    tcp: track.then(|| started.track_tcp()).flatten(),
                     control: Some(&control),
                     connect_end,
                     won,
@@ -790,6 +794,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
                 );
                 let attempt = dials.connect_or_reuse::<R, _>(
                     member,
+                    clock,
                     fallback_start.zip(running.tcp.as_ref()),
                     tcp,
                 );
@@ -857,7 +862,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
                     }
                 };
                 if track && !solo {
-                    let _ = won.set(R::now());
+                    let _ = won.set(clock.now());
                 }
                 Attempt::Connected(winner)
             })
@@ -865,6 +870,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
         let mut failure = None;
         let result = {
             let race = happy_eyeballs::race_candidates::<R, _, _, _, _, _>(
+                clock,
                 &order,
                 &mut failure,
                 async {
