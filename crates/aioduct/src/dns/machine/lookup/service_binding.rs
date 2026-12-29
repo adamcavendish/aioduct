@@ -3,7 +3,7 @@
 //!
 //! Strictly internal (`pub(crate)`), `#![forbid(unsafe_code)]`, and portable
 //! across all targets including `wasm32-wasip2`. All time-dependent operations
-//! accept an explicit `now: Instant` and all randomness flows through
+//! accept an explicit `now: MonoTime` and all randomness flows through
 //! [`DnsRng`].
 
 #![forbid(unsafe_code)]
@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::family::{
     StepContext, cache_positive_and_valid_until, cname_loop_error, conflicting_cname_error,
@@ -22,9 +22,10 @@ use super::plan::{
     is_localhost, is_onion, lookup_hosts_raw_candidates, normalize_lookup_order,
     onion_forbidden_error, parse_ip_literal, plan_candidates,
 };
-use super::{DnssecPolicy, ExchangeId, MAX_CNAME_HOPS};
+use super::{DnssecPolicy, ExchangeId, LookupServiceBindingAnswer, MAX_CNAME_HOPS};
 use crate::AioductError;
 use crate::core::entropy::SplitMix64;
+use crate::core::time::MonoTime;
 use crate::dns::DnsError;
 use crate::dns::cache::{
     CacheEntry, CacheEntryMeta, CacheInsertOutcome, CacheKey, CacheRank, CacheScope, DnsCache,
@@ -34,13 +35,10 @@ use crate::dns::config::{DnsConfig, LookupSource, NameServer, SystemConfigSnapsh
 use crate::dns::machine::exchange::{
     DnsRng, ExchangeAction, ExchangeEvent, ExchangeMachine, ExchangeResponse, QueryTransport,
 };
-use crate::dns::servers::add_duration_clamped;
 use crate::dns::wire::{
     DnsClass, Name, Rcode, Rdata, Record, RecordType, SvcParam, SvcbRecord, negative_ttl,
 };
-use crate::endpoint_discovery::service_binding::{
-    ServiceBindingAnswer, ServiceBindingQuery, ServiceBindingScheme, ServiceEndpoint,
-};
+use crate::endpoint_discovery::service_binding::{ServiceBindingScheme, ServiceEndpoint};
 use crate::endpoint_discovery::types::{EndpointFamilies, EndpointView};
 
 /// Maximum cumulative alias hops (CNAME + AliasMode combined) followed during
@@ -62,10 +60,11 @@ pub(super) const MAX_ADDITIONAL_TARGETS_PER_RESPONSE: usize = 32;
 /// Default HTTPS authority port (RFC 9460 §9.1).
 const DEFAULT_HTTPS_PORT: u16 = 443;
 
-/// Planned initial execution path for a [`ServiceBindingQuery`].
+/// Planned initial execution path for a
+/// [`ServiceBindingQuery`](crate::endpoint_discovery::service_binding::ServiceBindingQuery).
 pub(super) enum ServiceBindingPlanInit {
     /// Complete immediately without emitting any DNS wire query.
-    Immediate(Result<ServiceBindingAnswer, AioductError>),
+    Immediate(Result<LookupServiceBindingAnswer, AioductError>),
     /// Execute DNS queries across `candidates` with record type `qtype`.
     Query {
         qtype: RecordType,
@@ -78,11 +77,11 @@ pub(super) enum ServiceBindingPlanInit {
 pub(super) enum ServiceBindingSettlement {
     /// Final answer (ServiceMode endpoints, AliasMode target, advisory
     /// `service_unavailable`, chain-length-limit fallback, or `NODATA`).
-    Resolved(ServiceBindingAnswer),
+    Resolved(LookupServiceBindingAnswer),
     /// `NXDOMAIN` on the initial candidate before any AliasMode hop; when
     /// additional search candidates remain, the outer machine advances to the
     /// next candidate.
-    NxDomain(ServiceBindingAnswer),
+    NxDomain(LookupServiceBindingAnswer),
     /// Hard resolution failure (`SERVFAIL`, timeout, transport error, `.onion.`,
     /// conflicting CNAME, pure CNAME loop, etc.).
     Failed(AioductError),
@@ -97,7 +96,7 @@ pub(super) enum ServiceBindingProgress {
         server: NameServer,
         transport: QueryTransport,
         packet: Vec<u8>,
-        deadline: Instant,
+        deadline: MonoTime,
     },
     /// This candidate reached its terminal outcome.
     Settled(ServiceBindingSettlement),
@@ -111,7 +110,7 @@ struct ActiveServiceExchange {
     id: ExchangeId,
     machine: ExchangeMachine,
     scope: CacheScope,
-    attempt_deadline: Instant,
+    attempt_deadline: MonoTime,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -145,29 +144,31 @@ struct StagedCnameHop {
     records: Vec<Record>,
 }
 
-/// Validate `query` and compute either an immediate local outcome (IP literal,
-/// `.onion.`, `.localhost.`, local `/etc/hosts` override, or DNS disabled) or
-/// the Port Prefix Named candidate QNAMEs and target `RecordType` (RFC 9460
-/// §§2.3, 9, 9.1; RFC 9461 §3).
+/// Validate `(host, port, scheme)` and compute either an immediate local
+/// outcome (IP literal, `.onion.`, `.localhost.`, local `/etc/hosts` override,
+/// or DNS disabled) or the Port Prefix Named candidate QNAMEs and target
+/// `RecordType` (RFC 9460 §§2.3, 9, 9.1; RFC 9461 §3).
 pub(super) fn plan_service_binding(
-    query: &ServiceBindingQuery,
+    host: &str,
+    port: Option<u16>,
+    scheme: &ServiceBindingScheme,
     snapshot: &SystemConfigSnapshot,
     current_view: &EndpointView,
 ) -> ServiceBindingPlanInit {
     // 1. Validate scheme and compute Port Prefix Naming labels (RFC 9460 §§2.3, 9, 9.1).
-    let (qtype, prefix_labels) = match validate_scheme_and_prefixes(&query.scheme, query.port) {
+    let (qtype, prefix_labels) = match validate_scheme_and_prefixes(scheme, port) {
         Ok(pair) => pair,
         Err(err) => return ServiceBindingPlanInit::Immediate(Err(err)),
     };
 
     // 2. Short-circuit IP literals with zero wire traffic (RFC 9460 §1.3).
-    if parse_ip_literal(&query.host).is_some() {
-        return ServiceBindingPlanInit::Immediate(Ok(ServiceBindingAnswer::empty()));
+    if parse_ip_literal(host).is_some() {
+        return ServiceBindingPlanInit::Immediate(Ok(LookupServiceBindingAnswer::empty()));
     }
 
     // 3. Validate hostname and expand search-list candidates.
     let (raw_name, host_candidates) =
-        match plan_candidates(&query.host, &snapshot.config, None, current_view) {
+        match plan_candidates(host, &snapshot.config, None, current_view) {
             Ok(pair) => pair,
             Err(err) => return ServiceBindingPlanInit::Immediate(Err(err)),
         };
@@ -186,26 +187,32 @@ pub(super) fn plan_service_binding(
         //# for address queries and negative responses for all other query
         //# types.  Name resolution APIs SHOULD NOT send queries for
         //# localhost names to their configured caching DNS server(s).
-        return ServiceBindingPlanInit::Immediate(Ok(ServiceBindingAnswer::empty()));
+        return ServiceBindingPlanInit::Immediate(Ok(LookupServiceBindingAnswer::empty()));
     }
 
     // 6. Honor configured `lookup_order`: if local `/etc/hosts` takes priority
     //    and matches this hostname, or if DNS is disabled, do not query DNS.
     let lookup_order = normalize_lookup_order(&snapshot.config.options.lookup_order);
     if !lookup_order.contains(&LookupSource::Dns) {
-        return ServiceBindingPlanInit::Immediate(Ok(ServiceBindingAnswer::empty()));
+        return ServiceBindingPlanInit::Immediate(Ok(LookupServiceBindingAnswer::empty()));
     }
     if lookup_order.first() == Some(&LookupSource::Files) {
-        let port = query.port.unwrap_or(DEFAULT_HTTPS_PORT);
+        let effective_port = port.unwrap_or(DEFAULT_HTTPS_PORT);
         let families = if snapshot.config.options.no_aaaa {
             EndpointFamilies::Ipv4
         } else {
             EndpointFamilies::Both
         };
-        if lookup_hosts_raw_candidates(&snapshot.hosts, &raw_name, &host_candidates, port, families)
-            .is_some()
+        if lookup_hosts_raw_candidates(
+            &snapshot.hosts,
+            &raw_name,
+            &host_candidates,
+            effective_port,
+            families,
+        )
+        .is_some()
         {
-            return ServiceBindingPlanInit::Immediate(Ok(ServiceBindingAnswer::empty()));
+            return ServiceBindingPlanInit::Immediate(Ok(LookupServiceBindingAnswer::empty()));
         }
     }
 
@@ -312,7 +319,7 @@ pub(super) struct ServiceBindingTask {
     total_hops: usize,
     alias_hops: usize,
     last_alias_target: Option<Name>,
-    chain_valid_until: Option<Instant>,
+    chain_valid_until: Option<MonoTime>,
     saw_dns_response: bool,
     all_hops_authenticated: bool,
     /// Per-target ephemeral Additional-section addresses (keyed by canonical
@@ -352,7 +359,7 @@ impl ServiceBindingTask {
         self.active.as_ref().map(|active| active.id)
     }
 
-    pub(super) fn active_deadline(&self) -> Option<Instant> {
+    pub(super) fn active_deadline(&self) -> Option<MonoTime> {
         self.active.as_ref().map(|active| active.attempt_deadline)
     }
 
@@ -366,7 +373,7 @@ impl ServiceBindingTask {
     pub(super) fn start_or_continue<R: DnsRng + ?Sized>(
         &mut self,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
+        now: MonoTime,
     ) -> ServiceBindingProgress {
         loop {
             if is_onion(&self.current_owner) {
@@ -447,7 +454,7 @@ impl ServiceBindingTask {
                             CnameAdvance::ChainLimitFallback => {
                                 return ServiceBindingProgress::Settled(
                                     ServiceBindingSettlement::Resolved(
-                                        ServiceBindingAnswer::empty(),
+                                        LookupServiceBindingAnswer::empty(),
                                     ),
                                 );
                             }
@@ -542,7 +549,7 @@ impl ServiceBindingTask {
     pub(super) fn handle_exchange_event<R: DnsRng + ?Sized>(
         &mut self,
         event: ExchangeEvent<'_>,
-        now: Instant,
+        now: MonoTime,
         ctx: &mut StepContext<'_, R>,
     ) -> Option<ServiceBindingProgress> {
         let active = self.active.as_mut()?;
@@ -589,7 +596,7 @@ impl ServiceBindingTask {
         response: ExchangeResponse,
         response_scope: CacheScope,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
+        now: MonoTime,
     ) -> SvcbStepOutcome {
         let DnssecPolicy::Unchecked = ctx.machine_config.dnssec_policy;
 
@@ -637,7 +644,7 @@ impl ServiceBindingTask {
                         }
                         Err(CnameValidationRejection::ChainLimitFallback) => {
                             return SvcbStepOutcome::Settled(ServiceBindingSettlement::Resolved(
-                                ServiceBindingAnswer::empty(),
+                                LookupServiceBindingAnswer::empty(),
                             ));
                         }
                         Err(CnameValidationRejection::HardError(err)) => {
@@ -711,7 +718,7 @@ impl ServiceBindingTask {
                 response_scope,
             ));
             return SvcbStepOutcome::Settled(ServiceBindingSettlement::Resolved(
-                ServiceBindingAnswer::empty(),
+                LookupServiceBindingAnswer::empty(),
             ));
         }
 
@@ -837,7 +844,7 @@ impl ServiceBindingTask {
         mut additional_ctx: Option<&mut AdditionalPacketContext<'_>>,
         scope: &CacheScope,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
+        now: MonoTime,
     ) -> SvcbStepOutcome {
         let (alias_records, service_records) = partition_svcb_records(self.qtype, records);
 
@@ -861,7 +868,7 @@ impl ServiceBindingTask {
             //# advisory: clients encountering this indication MAY ignore it and
             //# attempt to connect without the use of SVCB.
             let Some(target) = chosen.effective_target(&self.current_owner) else {
-                let answer = ServiceBindingAnswer {
+                let answer = LookupServiceBindingAnswer {
                     endpoints: Vec::new(),
                     alias_target: None,
                     service_unavailable: true,
@@ -897,7 +904,7 @@ impl ServiceBindingTask {
                 || self.visited_names.contains(&next_owner)
             {
                 return SvcbStepOutcome::Settled(ServiceBindingSettlement::Resolved(
-                    ServiceBindingAnswer::empty(),
+                    LookupServiceBindingAnswer::empty(),
                 ));
             }
 
@@ -963,16 +970,16 @@ impl ServiceBindingTask {
     }
 
     /// Sort, tie-shuffle, opportunistically harvest Additional-section glue,
-    /// and construct the terminal `ServiceBindingAnswer` for a `ServiceMode`
-    /// RRset at `self.current_owner`.
+    /// and construct the terminal `LookupServiceBindingAnswer` for a
+    /// `ServiceMode` RRset at `self.current_owner`.
     fn finalize_service_mode_records<R: DnsRng + ?Sized>(
         &mut self,
         service_records: &[&SvcbRecord],
         additional_ctx: Option<&mut AdditionalPacketContext<'_>>,
         scope: &CacheScope,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
-    ) -> Result<ServiceBindingAnswer, DnsError> {
+        now: MonoTime,
+    ) -> Result<LookupServiceBindingAnswer, DnsError> {
         let mut pairs: Vec<(Name, ServiceEndpoint)> = service_records
             .iter()
             .filter_map(|record| svcb_to_service_endpoint(record, &self.current_owner))
@@ -1064,10 +1071,10 @@ impl ServiceBindingTask {
     fn try_staged_cached_additional_chain<R: DnsRng + ?Sized>(
         &mut self,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
-    ) -> Result<Option<ServiceBindingAnswer>, DnsError> {
+        now: MonoTime,
+    ) -> Result<Option<LookupServiceBindingAnswer>, DnsError> {
         let mut cursor = StagedChainCursor::from_task(self);
-        let mut staged_keys: Vec<(CacheKey, Instant, bool)> = Vec::new();
+        let mut staged_keys: Vec<(CacheKey, MonoTime, bool)> = Vec::new();
         let origin = self.initial_qname.clone();
 
         let (final_scope, terminal_records) = loop {
@@ -1177,8 +1184,8 @@ impl ServiceBindingTask {
         &mut self,
         add_ctx: &mut AdditionalPacketContext<'_>,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
-    ) -> Result<Option<ServiceBindingAnswer>, DnsError> {
+        now: MonoTime,
+    ) -> Result<Option<LookupServiceBindingAnswer>, DnsError> {
         let mut cursor = StagedChainCursor::from_task(self);
         let mut staged_cache_ops: Vec<(Name, RecordType, Vec<Record>)> = Vec::new();
 
@@ -1286,7 +1293,7 @@ impl ServiceBindingTask {
         also_bind_alias: Option<&Name>,
         add_ctx: &mut AdditionalPacketContext<'_>,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
+        now: MonoTime,
     ) {
         let canonical_target = target.to_lowercase();
         if canonical_target.is_root()
@@ -1353,7 +1360,7 @@ impl ServiceBindingTask {
         target: &Name,
         add_ctx: &mut AdditionalPacketContext<'_>,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
+        now: MonoTime,
     ) {
         let canonical_target = target.to_lowercase();
         if add_ctx.harvested_targets.len() >= MAX_ADDITIONAL_TARGETS_PER_RESPONSE
@@ -1536,7 +1543,7 @@ impl ServiceBindingTask {
         (aaaa, a): (Vec<Record>, Vec<Record>),
         add_ctx: &mut AdditionalPacketContext<'_>,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
+        now: MonoTime,
     ) {
         let mut eph = EphemeralTargetAddrs::default();
 
@@ -1644,10 +1651,10 @@ impl ServiceBindingTask {
             .retain(|(name, _)| name != target);
     }
 
-    fn build_nxdomain_answer(&self, dns_config: &DnsConfig) -> ServiceBindingAnswer {
+    fn build_nxdomain_answer(&self, dns_config: &DnsConfig) -> LookupServiceBindingAnswer {
         // RFC 2308 §2.1: NXDOMAIN asserts that `current_owner` does not exist;
         // never surface cached or ephemeral Additional addresses for it.
-        ServiceBindingAnswer {
+        LookupServiceBindingAnswer {
             endpoints: Vec::new(),
             alias_target: self.last_alias_target.as_ref().map(Name::to_fqdn),
             service_unavailable: false,
@@ -1663,8 +1670,8 @@ impl ServiceBindingTask {
         endpoint_targets: &[Name],
         dns_config: &DnsConfig,
         cache: &mut DnsCache,
-        now: Instant,
-    ) -> ServiceBindingAnswer {
+        now: MonoTime,
+    ) -> LookupServiceBindingAnswer {
         let alias_target = self.last_alias_target.as_ref().map(Name::to_fqdn);
 
         let mut additional_addresses = BTreeMap::new();
@@ -1747,7 +1754,7 @@ impl ServiceBindingTask {
             }
         }
 
-        ServiceBindingAnswer {
+        LookupServiceBindingAnswer {
             endpoints,
             alias_target,
             service_unavailable: false,
@@ -1764,7 +1771,7 @@ impl ServiceBindingTask {
         soa: Option<&Record>,
         meta: CacheEntryMeta,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
+        now: MonoTime,
     ) -> ServiceBindingSettlement {
         let key = CacheKey::new(self.current_owner.clone(), self.qtype, scope.clone());
 
@@ -1799,7 +1806,7 @@ impl ServiceBindingTask {
                         negative_ttl(soa_record, &self.current_owner).map(|ttl_secs| {
                             let effective = Duration::from_secs(u64::from(ttl_secs))
                                 .min(ctx.cache.config().max_negative_ttl);
-                            add_duration_clamped(now, effective)
+                            now.saturating_add(effective)
                         })
                     }
                 };
@@ -1843,7 +1850,7 @@ impl ServiceBindingTask {
         &mut self,
         err: DnsError,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
+        now: MonoTime,
     ) -> ServiceBindingProgress {
         if err.is_entropy() {
             return ServiceBindingProgress::Fatal(AioductError::Dns(err));
@@ -1881,8 +1888,8 @@ impl ServiceBindingTask {
     fn lookup_stale_service_binding<R: DnsRng + ?Sized>(
         &mut self,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
-    ) -> Result<Option<ServiceBindingAnswer>, DnsError> {
+        now: MonoTime,
+    ) -> Result<Option<LookupServiceBindingAnswer>, DnsError> {
         let current_cursor = StagedChainCursor::from_task(self);
         if let Some(answer) = self.lookup_stale_svcb_from(current_cursor, ctx, now)? {
             return Ok(Some(answer));
@@ -1898,21 +1905,23 @@ impl ServiceBindingTask {
         &mut self,
         mut cursor: StagedChainCursor,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
-    ) -> Result<Option<ServiceBindingAnswer>, DnsError> {
+        now: MonoTime,
+    ) -> Result<Option<LookupServiceBindingAnswer>, DnsError> {
         loop {
             if cursor.owner.is_root() || is_onion(&cursor.owner) {
                 return Ok(None);
             }
             if is_localhost(&cursor.owner) {
-                return Ok(cursor.last_alias_target.map(|alias| ServiceBindingAnswer {
-                    endpoints: Vec::new(),
-                    alias_target: Some(alias.to_fqdn()),
-                    service_unavailable: false,
-                    valid_until: None,
-                    authenticated_data: false,
-                    additional_addresses: BTreeMap::new(),
-                }));
+                return Ok(cursor
+                    .last_alias_target
+                    .map(|alias| LookupServiceBindingAnswer {
+                        endpoints: Vec::new(),
+                        alias_target: Some(alias.to_fqdn()),
+                        service_unavailable: false,
+                        valid_until: None,
+                        authenticated_data: false,
+                        additional_addresses: BTreeMap::new(),
+                    }));
             }
 
             let scope = route_scope_for(ctx.dns_config, &cursor.owner);
@@ -1925,7 +1934,7 @@ impl ServiceBindingTask {
                 && let Some(CacheEntry::Negative(neg)) = ctx.cache.lookup(&svcb_key, now)
                 && neg.trust_negative_responses
             {
-                return Ok(Some(ServiceBindingAnswer {
+                return Ok(Some(LookupServiceBindingAnswer {
                     endpoints: Vec::new(),
                     alias_target: cursor.last_alias_target.map(|alias| alias.to_fqdn()),
                     service_unavailable: false,
@@ -1944,7 +1953,7 @@ impl ServiceBindingTask {
                 if let Some((&first, rest)) = alias_records.split_first() {
                     let chosen = self.pick_alias_record(ctx.rng, first, rest)?;
                     let Some(target) = chosen.effective_target(&cursor.owner) else {
-                        return Ok(Some(ServiceBindingAnswer {
+                        return Ok(Some(LookupServiceBindingAnswer {
                             endpoints: Vec::new(),
                             alias_target: None,
                             service_unavailable: true,
@@ -1975,7 +1984,7 @@ impl ServiceBindingTask {
                         self.shuffle_equal_priority_pairs(&mut pairs, ctx.rng)?;
                         let endpoints: Vec<ServiceEndpoint> =
                             pairs.into_iter().map(|(_, ep)| ep).collect();
-                        return Ok(Some(ServiceBindingAnswer {
+                        return Ok(Some(LookupServiceBindingAnswer {
                             endpoints,
                             alias_target: cursor.last_alias_target.map(|alias| alias.to_fqdn()),
                             service_unavailable: false,
@@ -2024,7 +2033,7 @@ impl ServiceBindingTask {
         shuffle_equal_priority_with_prng(&mut self.local_prng, endpoints, rng)
     }
 
-    fn advance_cname(&mut self, target: Name, link_valid_until: Instant) -> CnameAdvance {
+    fn advance_cname(&mut self, target: Name, link_valid_until: MonoTime) -> CnameAdvance {
         match self.validate_staged_cname(&self.current_owner, &[], &target) {
             Ok(next_owner) => {
                 self.commit_cname_advance(next_owner, link_valid_until);
@@ -2071,7 +2080,7 @@ impl ServiceBindingTask {
         Ok(next_owner)
     }
 
-    fn commit_cname_advance(&mut self, next_owner: Name, link_valid_until: Instant) {
+    fn commit_cname_advance(&mut self, next_owner: Name, link_valid_until: MonoTime) {
         self.clamp_valid_until(link_valid_until);
         let previous = mem::replace(&mut self.current_owner, next_owner);
         self.remove_ephemeral_target(&previous);
@@ -2080,7 +2089,7 @@ impl ServiceBindingTask {
         self.total_hops += 1;
     }
 
-    fn clamp_valid_until(&mut self, expiry: Instant) {
+    fn clamp_valid_until(&mut self, expiry: MonoTime) {
         self.chain_valid_until = Some(
             self.chain_valid_until
                 .map_or(expiry, |prior| prior.min(expiry)),
@@ -2482,7 +2491,7 @@ fn is_additional_rrset_cacheable(
     cache: &DnsCache,
     key: &CacheKey,
     records: &[Record],
-    now: Instant,
+    now: MonoTime,
 ) -> bool {
     let cfg = cache.config();
     if cfg.max_entries == 0 || records.is_empty() {
@@ -2504,8 +2513,8 @@ fn cache_additional_and_valid_until(
     owner: &Name,
     rtype: RecordType,
     records: Vec<Record>,
-    now: Instant,
-) -> Instant {
+    now: MonoTime,
+) -> MonoTime {
     let min_ttl_secs = records.iter().map(Record::ttl).min().unwrap_or(0);
     let outcome = if add_ctx.insert_budget > 0 {
         add_ctx.insert_budget -= 1;
@@ -2542,7 +2551,7 @@ fn cache_additional_and_valid_until(
             let effective = Duration::from_secs(u64::from(min_ttl_secs))
                 .max(cfg.min_positive_ttl)
                 .min(cfg.max_positive_ttl);
-            add_duration_clamped(now, effective)
+            now.saturating_add(effective)
         }
     }
 }
@@ -2552,7 +2561,7 @@ fn lookup_cached_target_family_addrs(
     origin: &Name,
     dns_config: &DnsConfig,
     cache: &mut DnsCache,
-    now: Instant,
+    now: MonoTime,
 ) -> CachedTargetFamilyAddrs {
     let mut owner = target.to_lowercase();
     let mut visited: Vec<Name> = Vec::new();

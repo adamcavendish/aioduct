@@ -1,7 +1,8 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::*;
+use crate::core::time::MonoTime;
 use crate::dns::config::NameServer;
 use crate::dns::wire::{Rdata, SoaRecord, SvcbRecord};
 
@@ -87,7 +88,7 @@ fn cache_types_are_send_and_sync() {
 
 #[test]
 fn positive_hit_miss_metadata_and_whole_rrset_replacement() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut cache = DnsCache::default();
     let key_a = CacheKey::global(name("api.example.com."), RecordType::A);
     let key_aaaa = CacheKey::global(name("api.example.com."), RecordType::Aaaa);
@@ -108,22 +109,25 @@ fn positive_hit_miss_metadata_and_whole_rrset_replacement() {
     assert_eq!(
         outcome,
         CacheInsertOutcome::Cached {
-            valid_until: t0 + Duration::from_secs(120),
+            valid_until: t0.plus(Duration::from_secs(120)),
         }
     );
     assert!(outcome.is_cached());
-    assert_eq!(outcome.valid_until(), Some(t0 + Duration::from_secs(120)));
+    assert_eq!(
+        outcome.valid_until(),
+        Some(t0.plus(Duration::from_secs(120)))
+    );
     assert_eq!(cache.len(), 1);
 
     // Distinct record type does not collide.
     assert_eq!(cache.lookup(&key_aaaa, t0), None);
 
-    let t1 = t0 + Duration::from_secs(20);
+    let t1 = t0.plus(Duration::from_secs(20));
     let hit = cache
         .lookup(&key_a, t1)
         .expect("expected fresh positive hit");
     assert_eq!(hit.inserted_at(), t0);
-    assert_eq!(hit.valid_until(), t0 + Duration::from_secs(120));
+    assert_eq!(hit.valid_until(), t0.plus(Duration::from_secs(120)));
     assert_eq!(hit.remaining_ttl(t1), Duration::from_secs(100));
     assert_eq!(hit.responder(), addr("1.1.1.1:53"));
     assert!(hit.trust_negative_responses());
@@ -154,7 +158,7 @@ fn positive_hit_miss_metadata_and_whole_rrset_replacement() {
     assert_eq!(
         replaced,
         CacheInsertOutcome::Cached {
-            valid_until: t1 + Duration::from_secs(60),
+            valid_until: t1.plus(Duration::from_secs(60)),
         }
     );
     assert_eq!(cache.len(), 1);
@@ -183,7 +187,7 @@ fn positive_hit_miss_metadata_and_whole_rrset_replacement() {
 
 #[test]
 fn rfc4343_ascii_case_folding_and_non_ascii_isolation() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut cache = DnsCache::default();
 
     let mixed_key = CacheKey::global(name("WWW.Example.COM."), RecordType::A);
@@ -238,7 +242,7 @@ fn rfc4343_ascii_case_folding_and_non_ascii_isolation() {
 
 #[test]
 fn split_dns_scope_isolation_and_route_canonicalization() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut cache = DnsCache::default();
 
     let route = DomainRoute {
@@ -341,7 +345,7 @@ fn split_dns_scope_isolation_and_route_canonicalization() {
 
 #[test]
 fn sync_generation_clears_entries_on_topology_change() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut cache = DnsCache::with_generation(DnsCacheConfig::default(), 5);
     assert_eq!(cache.generation(), 5);
 
@@ -429,7 +433,7 @@ fn sync_generation_clears_entries_on_topology_change() {
 
 #[test]
 fn positive_rrset_uniform_ttl_chain_clamp_bit31_and_policy_caps() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut cache = DnsCache::new(
         DnsCacheConfig::default()
             .with_max_positive_ttl(Duration::from_secs(3600))
@@ -457,7 +461,7 @@ fn positive_rrset_uniform_ttl_chain_clamp_bit31_and_policy_caps() {
     assert_eq!(
         outcome,
         CacheInsertOutcome::Cached {
-            valid_until: t0 + Duration::from_secs(45),
+            valid_until: t0.plus(Duration::from_secs(45)),
         }
     );
     match cache.lookup(&key, t0).unwrap() {
@@ -488,7 +492,7 @@ fn positive_rrset_uniform_ttl_chain_clamp_bit31_and_policy_caps() {
     assert_eq!(
         chained,
         CacheInsertOutcome::Cached {
-            valid_until: t0 + Duration::from_secs(25),
+            valid_until: t0.plus(Duration::from_secs(25)),
         }
     );
     match cache.lookup(&alias_key, t0).unwrap() {
@@ -522,7 +526,7 @@ fn positive_rrset_uniform_ttl_chain_clamp_bit31_and_policy_caps() {
     assert_eq!(
         capped,
         CacheInsertOutcome::Cached {
-            valid_until: t0 + Duration::from_secs(3600),
+            valid_until: t0.plus(Duration::from_secs(3600)),
         }
     );
     match cache.lookup(&long_key, t0).unwrap() {
@@ -564,7 +568,7 @@ fn positive_rrset_uniform_ttl_chain_clamp_bit31_and_policy_caps() {
     assert!(cache.lookup(&key, t0).is_none());
     assert!(
         cache
-            .lookup_stale(&key, t0 + Duration::from_secs(50))
+            .lookup_stale(&key, t0.plus(Duration::from_secs(50)))
             .is_none()
     );
 
@@ -589,7 +593,7 @@ fn positive_rrset_uniform_ttl_chain_clamp_bit31_and_policy_caps() {
 
 #[test]
 fn ttl_zero_evicts_prior_and_stale_entries_while_min_positive_ttl_overrides() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut cache =
         DnsCache::new(DnsCacheConfig::default().with_stale_grace(Duration::from_secs(120)));
     let key = CacheKey::global(name("volatile.example.com."), RecordType::A);
@@ -609,7 +613,7 @@ fn ttl_zero_evicts_prior_and_stale_entries_while_min_positive_ttl_overrides() {
     );
 
     // Move into stale grace window; stale entry is initially retrievable.
-    let t_stale = t0 + Duration::from_secs(45);
+    let t_stale = t0.plus(Duration::from_secs(45));
     assert!(cache.lookup_stale(&key, t_stale).is_some());
 
     //= references/rfc/rfc8767.txt#section-7
@@ -658,11 +662,19 @@ fn ttl_zero_evicts_prior_and_stale_entries_while_min_positive_ttl_overrides() {
     assert_eq!(
         capped_floor,
         CacheInsertOutcome::Cached {
-            valid_until: t0 + Duration::from_secs(10),
+            valid_until: t0.plus(Duration::from_secs(10)),
         }
     );
-    assert!(floored.lookup(&key, t0 + Duration::from_secs(9)).is_some());
-    assert!(floored.lookup(&key, t0 + Duration::from_secs(10)).is_none());
+    assert!(
+        floored
+            .lookup(&key, t0.plus(Duration::from_secs(9)))
+            .is_some()
+    );
+    assert!(
+        floored
+            .lookup(&key, t0.plus(Duration::from_secs(10)))
+            .is_none()
+    );
 
     // `max_positive_ttl == 0` disables positive caching cleanly.
     let mut zero_cap = DnsCache::new(
@@ -691,7 +703,7 @@ fn ttl_zero_evicts_prior_and_stale_entries_while_min_positive_ttl_overrides() {
 
 #[test]
 fn negative_caching_rfc2308_ttl_soa_validation_and_trust_preservation() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut cache = DnsCache::new(
         DnsCacheConfig::default()
             .with_min_positive_ttl(Duration::from_secs(60))
@@ -721,7 +733,7 @@ fn negative_caching_rfc2308_ttl_soa_validation_and_trust_preservation() {
     assert_eq!(
         nx_outcome,
         CacheInsertOutcome::Cached {
-            valid_until: t0 + Duration::from_secs(45),
+            valid_until: t0.plus(Duration::from_secs(45)),
         }
     );
 
@@ -737,10 +749,10 @@ fn negative_caching_rfc2308_ttl_soa_validation_and_trust_preservation() {
             assert!(!neg.trust_negative_responses);
             assert!(neg.authenticated_data);
             assert_eq!(neg.inserted_at, t0);
-            assert_eq!(neg.valid_until, t0 + Duration::from_secs(45));
+            assert_eq!(neg.valid_until, t0.plus(Duration::from_secs(45)));
             assert!(neg.is_fresh(t0));
             assert_eq!(
-                neg.remaining_ttl(t0 + Duration::from_secs(5)),
+                neg.remaining_ttl(t0.plus(Duration::from_secs(5))),
                 Duration::from_secs(40)
             );
         }
@@ -763,7 +775,7 @@ fn negative_caching_rfc2308_ttl_soa_validation_and_trust_preservation() {
     assert_eq!(
         nodata_outcome,
         CacheInsertOutcome::Cached {
-            valid_until: t0 + Duration::from_secs(90),
+            valid_until: t0.plus(Duration::from_secs(90)),
         }
     );
     match cache.lookup(&nodata_key, t0).unwrap() {
@@ -791,7 +803,7 @@ fn negative_caching_rfc2308_ttl_soa_validation_and_trust_preservation() {
             t0,
         ),
         CacheInsertOutcome::Cached {
-            valid_until: t0 + Duration::from_secs(180),
+            valid_until: t0.plus(Duration::from_secs(180)),
         }
     );
 
@@ -813,7 +825,7 @@ fn negative_caching_rfc2308_ttl_soa_validation_and_trust_preservation() {
             t0,
         ),
         CacheInsertOutcome::Cached {
-            valid_until: t0 + Duration::from_secs(30),
+            valid_until: t0.plus(Duration::from_secs(30)),
         }
     );
     match cache.lookup(&cname_nx_key, t0).unwrap() {
@@ -1014,7 +1026,7 @@ fn negative_caching_rfc2308_ttl_soa_validation_and_trust_preservation() {
 
 #[test]
 fn exact_expiry_boundary_and_rfc8767_stale_grace_window() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let one_ns = Duration::from_nanos(1);
 
     // 1. Default (`stale_grace == 0`): exact `now < valid_until` freshness
@@ -1049,12 +1061,12 @@ fn exact_expiry_boundary_and_rfc8767_stale_grace_window() {
         t0,
     );
 
-    let valid_until = t0 + Duration::from_secs(30);
-    assert!(strict.lookup(&pos_key, valid_until - one_ns).is_some());
-    assert!(strict.lookup(&neg_key, valid_until - one_ns).is_some());
+    let valid_until = t0.plus(Duration::from_secs(30));
+    assert!(strict.lookup(&pos_key, valid_until.minus(one_ns)).is_some());
+    assert!(strict.lookup(&neg_key, valid_until.minus(one_ns)).is_some());
     assert!(
         strict
-            .lookup_stale(&pos_key, valid_until - one_ns)
+            .lookup_stale(&pos_key, valid_until.minus(one_ns))
             .is_none()
     );
 
@@ -1083,7 +1095,7 @@ fn exact_expiry_boundary_and_rfc8767_stale_grace_window() {
     );
     assert!(
         strict
-            .lookup_stale(&pos_key, t0 + Duration::from_secs(10))
+            .lookup_stale(&pos_key, t0.plus(Duration::from_secs(10)))
             .is_none()
     );
     assert!(strict.is_empty());
@@ -1108,10 +1120,14 @@ fn exact_expiry_boundary_and_rfc8767_stale_grace_window() {
     // Before expiry: fresh `lookup` hits; `lookup_stale` returns None and retains entry.
     assert!(
         stale_cache
-            .lookup_stale(&pos_key, valid_until - one_ns)
+            .lookup_stale(&pos_key, valid_until.minus(one_ns))
             .is_none()
     );
-    assert!(stale_cache.lookup(&pos_key, valid_until - one_ns).is_some());
+    assert!(
+        stale_cache
+            .lookup(&pos_key, valid_until.minus(one_ns))
+            .is_some()
+    );
 
     //= references/rfc/rfc8767.txt#section-4
     //= type=test
@@ -1127,11 +1143,15 @@ fn exact_expiry_boundary_and_rfc8767_stale_grace_window() {
         .expect("expected stale hit at valid_until");
     assert_eq!(stale_hit.remaining_ttl(valid_until), Duration::ZERO);
 
-    let grace_end = valid_until + Duration::from_secs(20);
-    assert!(stale_cache.lookup(&pos_key, grace_end - one_ns).is_none());
+    let grace_end = valid_until.plus(Duration::from_secs(20));
     assert!(
         stale_cache
-            .lookup_stale(&pos_key, grace_end - one_ns)
+            .lookup(&pos_key, grace_end.minus(one_ns))
+            .is_none()
+    );
+    assert!(
+        stale_cache
+            .lookup_stale(&pos_key, grace_end.minus(one_ns))
             .is_some()
     );
 
@@ -1192,7 +1212,7 @@ fn exact_expiry_boundary_and_rfc8767_stale_grace_window() {
     );
     assert!(
         stale_cache
-            .lookup(&k_stale, t0 + Duration::from_secs(15))
+            .lookup(&k_stale, t0.plus(Duration::from_secs(15)))
             .is_none()
     );
     assert_eq!(
@@ -1201,7 +1221,7 @@ fn exact_expiry_boundary_and_rfc8767_stale_grace_window() {
     );
     assert!(
         stale_cache
-            .lookup_stale(&k_stale, t0 + Duration::from_secs(15))
+            .lookup_stale(&k_stale, t0.plus(Duration::from_secs(15)))
             .is_some()
     );
     assert_eq!(
@@ -1226,7 +1246,10 @@ fn exact_expiry_boundary_and_rfc8767_stale_grace_window() {
     );
     // At t0 + 25s: k_dead (5 + 20 = 25) is expired past grace; k_stale (10 + 20 = 30)
     // is still in grace; k_fresh (100) is fresh.
-    assert_eq!(stale_cache.purge_expired(t0 + Duration::from_secs(25)), 1);
+    assert_eq!(
+        stale_cache.purge_expired(t0.plus(Duration::from_secs(25))),
+        1
+    );
     assert_eq!(stale_cache.lru.keys_mru_to_lru(), vec![k_stale, k_fresh]);
 
     // Stale negative entry obeys exact grace window boundaries and preserves trust flag.
@@ -1263,7 +1286,7 @@ fn exact_expiry_boundary_and_rfc8767_stale_grace_window() {
 
 #[test]
 fn bounded_lru_promotion_eviction_overwrite_free_list_and_disabled_mode() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
 
     // 1. Disabled mode (`max_entries == 0`).
     let mut disabled = DnsCache::new(DnsCacheConfig::default().with_max_entries(0));
@@ -1447,7 +1470,7 @@ fn bounded_lru_promotion_eviction_overwrite_free_list_and_disabled_mode() {
 
     let iters = if cfg!(miri) { 40u64 } else { 250u64 };
     for iter in 0..iters {
-        let now = t0 + Duration::from_secs(iter / 5);
+        let now = t0.plus(Duration::from_secs(iter / 5));
         let key = keys[next_rand() % keys.len()].clone();
         match next_rand() % 6 {
             0 | 1 => {
@@ -1487,7 +1510,7 @@ fn bounded_lru_promotion_eviction_overwrite_free_list_and_disabled_mode() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn shared_dns_cache_coordinates_operations_and_generation_sync() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let shared = SharedDnsCache::new(
         DnsCacheConfig::default()
             .with_max_entries(16)
@@ -1516,14 +1539,22 @@ fn shared_dns_cache_coordinates_operations_and_generation_sync() {
     );
     assert!(inserted.is_cached());
     assert_eq!(clone.len(), 1);
-    assert!(clone.lookup(&key, t0 + Duration::from_secs(10)).is_some());
-    assert!(clone.lookup(&key, t0 + Duration::from_secs(30)).is_none());
     assert!(
         clone
-            .lookup_stale(&key, t0 + Duration::from_secs(35))
+            .lookup(&key, t0.plus(Duration::from_secs(10)))
             .is_some()
     );
-    assert_eq!(clone.purge_expired(t0 + Duration::from_secs(40)), 1);
+    assert!(
+        clone
+            .lookup(&key, t0.plus(Duration::from_secs(30)))
+            .is_none()
+    );
+    assert!(
+        clone
+            .lookup_stale(&key, t0.plus(Duration::from_secs(35)))
+            .is_some()
+    );
+    assert_eq!(clone.purge_expired(t0.plus(Duration::from_secs(40))), 1);
     assert!(shared.is_empty());
 
     let neg_key = CacheKey::global(name("missing.example.com."), RecordType::A);
@@ -1571,7 +1602,7 @@ fn shared_dns_cache_coordinates_operations_and_generation_sync() {
 
 #[test]
 fn additional_rank_respects_rfc2181_trust_isolation_and_answer_supersession() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let mut cache = DnsCache::new(
         DnsCacheConfig::default()
             .with_max_entries(16)
@@ -1600,21 +1631,25 @@ fn additional_rank_respects_rfc2181_trust_isolation_and_answer_supersession() {
     );
     assert!(add_out.is_cached());
     assert_eq!(cache.additional_len(), 1);
-    assert!(cache.lookup(&key, t0 + Duration::from_secs(5)).is_none());
-    assert!(cache.peek(&key, t0 + Duration::from_secs(5)).is_none());
     assert!(
         cache
-            .lookup_stale(&key, t0 + Duration::from_secs(5))
+            .lookup(&key, t0.plus(Duration::from_secs(5)))
+            .is_none()
+    );
+    assert!(cache.peek(&key, t0.plus(Duration::from_secs(5))).is_none());
+    assert!(
+        cache
+            .lookup_stale(&key, t0.plus(Duration::from_secs(5)))
             .is_none()
     );
     assert!(
         cache
-            .lookup_for_origin(&key, &other_origin, t0 + Duration::from_secs(5))
+            .lookup_for_origin(&key, &other_origin, t0.plus(Duration::from_secs(5)))
             .is_none(),
         "cross-origin lookup must never see another domain's Additional-rank entry"
     );
     let found = cache
-        .lookup_for_origin(&key, &origin, t0 + Duration::from_secs(5))
+        .lookup_for_origin(&key, &origin, t0.plus(Duration::from_secs(5)))
         .expect("Additional entry should be visible to same-origin lookup_for_origin");
     assert!(matches!(
         found,
@@ -1624,13 +1659,13 @@ fn additional_rank_respects_rfc2181_trust_isolation_and_answer_supersession() {
     // Past TTL (35s > 30s), Additional entry is not retained for stale fallback and is evicted.
     assert!(
         cache
-            .lookup_stale(&key, t0 + Duration::from_secs(35))
+            .lookup_stale(&key, t0.plus(Duration::from_secs(35)))
             .is_none()
     );
     assert_eq!(cache.additional_len(), 0);
     assert!(
         cache
-            .lookup_for_origin(&key, &origin, t0 + Duration::from_secs(35))
+            .lookup_for_origin(&key, &origin, t0.plus(Duration::from_secs(35)))
             .is_none()
     );
     // Re-insert fresh Additional entry to verify Answer-rank supersession.
@@ -1670,7 +1705,7 @@ fn additional_rank_respects_rfc2181_trust_isolation_and_answer_supersession() {
     assert!(ans_out.is_cached());
     assert_eq!(cache.additional_len(), 0);
     assert!(matches!(
-        cache.lookup(&key, t0 + Duration::from_secs(5)),
+        cache.lookup(&key, t0.plus(Duration::from_secs(5))),
         Some(CacheEntry::Positive(p)) if p.rank == CacheRank::Answer
     ));
 
@@ -1688,7 +1723,7 @@ fn additional_rank_respects_rfc2181_trust_isolation_and_answer_supersession() {
             m,
         ),
         &origin,
-        t0 + Duration::from_secs(5),
+        t0.plus(Duration::from_secs(5)),
     );
     assert_eq!(rej_fresh, CacheInsertOutcome::RejectedLowerRank);
 
@@ -1700,7 +1735,7 @@ fn additional_rank_respects_rfc2181_trust_isolation_and_answer_supersession() {
             m,
         ),
         &origin,
-        t0 + Duration::from_secs(5),
+        t0.plus(Duration::from_secs(5)),
     );
     assert_eq!(rej_zero, CacheInsertOutcome::RejectedLowerRank);
 
@@ -1717,12 +1752,12 @@ fn additional_rank_respects_rfc2181_trust_isolation_and_answer_supersession() {
             m,
         ),
         &origin,
-        t0 + Duration::from_secs(70),
+        t0.plus(Duration::from_secs(70)),
     );
     assert_eq!(rej_stale, CacheInsertOutcome::RejectedLowerRank);
     assert!(
         cache
-            .lookup_stale(&key, t0 + Duration::from_secs(70))
+            .lookup_stale(&key, t0.plus(Duration::from_secs(70)))
             .is_some()
     );
 
@@ -1757,7 +1792,7 @@ fn additional_rank_respects_rfc2181_trust_isolation_and_answer_supersession() {
                 m,
             ),
             &origin,
-            t0 + Duration::from_secs(5),
+            t0.plus(Duration::from_secs(5)),
         ),
         CacheInsertOutcome::RejectedLowerRank
     );
@@ -1792,7 +1827,7 @@ fn additional_rank_respects_rfc2181_trust_isolation_and_answer_supersession() {
                 m,
             ),
             &origin,
-            t0 + Duration::from_secs(5),
+            t0.plus(Duration::from_secs(5)),
         ),
         CacheInsertOutcome::RejectedLowerRank
     );
@@ -1800,7 +1835,7 @@ fn additional_rank_respects_rfc2181_trust_isolation_and_answer_supersession() {
 
 #[test]
 fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_exclusivity() {
-    let t0 = Instant::now();
+    let t0 = MonoTime::ZERO;
     let origin = name("origin.example.com.");
     let mut cache = DnsCache::new(
         DnsCacheConfig::default()
@@ -1831,7 +1866,7 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
             .is_cached()
     );
     match cache
-        .lookup_for_origin(&add_key, &origin, t0 + Duration::from_secs(5))
+        .lookup_for_origin(&add_key, &origin, t0.plus(Duration::from_secs(5)))
         .expect("fresh Additional entry must be visible")
     {
         CacheEntry::Positive(pos) => {
@@ -1851,7 +1886,7 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
     // Exactly at expiry (`t0 + 10s`), Additional entry is NOT retained despite 60s stale_grace.
     assert!(
         cache
-            .lookup_for_origin(&add_key, &origin, t0 + Duration::from_secs(10))
+            .lookup_for_origin(&add_key, &origin, t0.plus(Duration::from_secs(10)))
             .is_none()
     );
     assert!(
@@ -1897,14 +1932,14 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
             )
             .is_cached()
     );
-    assert_eq!(cache.purge_expired(t0 + Duration::from_secs(15)), 1);
+    assert_eq!(cache.purge_expired(t0.plus(Duration::from_secs(15))), 1);
     // Repeated purge at the exact same timestamp is an O(1) no-op.
-    assert_eq!(cache.purge_expired(t0 + Duration::from_secs(15)), 0);
+    assert_eq!(cache.purge_expired(t0.plus(Duration::from_secs(15))), 0);
     assert_eq!(cache.len(), 1);
     assert_eq!(cache.additional_len(), 0);
     assert!(
         cache
-            .lookup_stale(&ans_key1, t0 + Duration::from_secs(15))
+            .lookup_stale(&ans_key1, t0.plus(Duration::from_secs(15)))
             .is_some()
     );
 
@@ -1943,18 +1978,18 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
                 m_ad,
             ),
             &origin,
-            t0 + Duration::from_secs(15),
+            t0.plus(Duration::from_secs(15)),
         ),
         CacheInsertOutcome::NotCachedCapacityFull
     );
     assert!(
         cache
-            .lookup_stale(&ans_key1, t0 + Duration::from_secs(15))
+            .lookup_stale(&ans_key1, t0.plus(Duration::from_secs(15)))
             .is_some()
     );
     assert!(
         cache
-            .lookup(&ans_key2, t0 + Duration::from_secs(15))
+            .lookup(&ans_key2, t0.plus(Duration::from_secs(15)))
             .is_some()
     );
 
@@ -1977,7 +2012,7 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
                     m_ad,
                 ),
                 &origin,
-                t0 + Duration::from_secs(16),
+                t0.plus(Duration::from_secs(16)),
             )
             .is_cached()
     );
@@ -1995,23 +2030,23 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
                     m_ad,
                 ),
                 &origin,
-                t0 + Duration::from_secs(17),
+                t0.plus(Duration::from_secs(17)),
             )
             .is_cached()
     );
     assert!(
         cache
-            .lookup(&ans_key2, t0 + Duration::from_secs(17))
+            .lookup(&ans_key2, t0.plus(Duration::from_secs(17)))
             .is_some()
     );
     assert!(
         cache
-            .lookup_for_origin(&add_slot1, &origin, t0 + Duration::from_secs(17))
+            .lookup_for_origin(&add_slot1, &origin, t0.plus(Duration::from_secs(17)))
             .is_none()
     );
     assert!(
         cache
-            .lookup_for_origin(&add_slot2, &origin, t0 + Duration::from_secs(17))
+            .lookup_for_origin(&add_slot2, &origin, t0.plus(Duration::from_secs(17)))
             .is_some()
     );
 
@@ -2032,20 +2067,20 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
                     None,
                     m_ad,
                 ),
-                t0 + Duration::from_secs(18),
+                t0.plus(Duration::from_secs(18)),
             )
             .is_cached()
     );
     assert_eq!(cache.additional_len(), 0);
     assert!(
         cache
-            .lookup(&ans_key2, t0 + Duration::from_secs(18))
+            .lookup(&ans_key2, t0.plus(Duration::from_secs(18)))
             .is_some(),
         "Answer-rank insert must evict MRU Additional slot before LRU Answer slot"
     );
     assert!(
         cache
-            .lookup_for_origin(&add_slot2, &origin, t0 + Duration::from_secs(18))
+            .lookup_for_origin(&add_slot2, &origin, t0.plus(Duration::from_secs(18)))
             .is_none()
     );
 
@@ -2085,7 +2120,7 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
                 m_ad,
             ),
             &origin,
-            t0 + Duration::from_secs(1),
+            t0.plus(Duration::from_secs(1)),
         ),
         CacheInsertOutcome::RejectedLowerRank
     );
@@ -2122,7 +2157,7 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
                 m_ad,
             ),
             &origin,
-            t0 + Duration::from_secs(1),
+            t0.plus(Duration::from_secs(1)),
         ),
         CacheInsertOutcome::RejectedLowerRank
     );
@@ -2165,13 +2200,13 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
                     m_ad,
                 ),
                 &origin,
-                t0 + Duration::from_secs(1),
+                t0.plus(Duration::from_secs(1)),
             )
             .is_cached()
     );
     assert!(
         cname_cache
-            .lookup_for_origin(&add_a_key, &origin, t0 + Duration::from_secs(1))
+            .lookup_for_origin(&add_a_key, &origin, t0.plus(Duration::from_secs(1)))
             .is_none(),
         "inserting Additional CNAME must evict stale lower-rank Additional A"
     );
@@ -2189,13 +2224,13 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
                     m_ad,
                 ),
                 &origin,
-                t0 + Duration::from_secs(2),
+                t0.plus(Duration::from_secs(2)),
             )
             .is_cached()
     );
     assert!(
         cname_cache
-            .lookup_for_origin(&add_cname_key, &origin, t0 + Duration::from_secs(2))
+            .lookup_for_origin(&add_cname_key, &origin, t0.plus(Duration::from_secs(2)))
             .is_none(),
         "inserting Additional A must evict stale lower-rank Additional CNAME"
     );
@@ -2221,7 +2256,7 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
     );
     assert!(cname_cache.has_fresh_answer_rank_conflict(
         &CacheKey::global(nx_owner.clone(), RecordType::Aaaa),
-        t0 + Duration::from_secs(1)
+        t0.plus(Duration::from_secs(1))
     ));
     assert_eq!(
         cname_cache.insert_additional_positive(
@@ -2237,14 +2272,14 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
                 m_ad,
             ),
             &origin,
-            t0 + Duration::from_secs(1),
+            t0.plus(Duration::from_secs(1)),
         ),
         CacheInsertOutcome::RejectedLowerRank
     );
     cname_cache.invalidate_additional_for_owner(&add_owner, &CacheScope::Global);
     assert!(
         cname_cache
-            .lookup_for_origin(&add_a_key, &origin, t0 + Duration::from_secs(2))
+            .lookup_for_origin(&add_a_key, &origin, t0.plus(Duration::from_secs(2)))
             .is_none()
     );
 
@@ -2305,18 +2340,18 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
                 chain_min_ttl: None,
                 meta: m_ad,
             },
-            t0 + Duration::from_secs(1),
+            t0.plus(Duration::from_secs(1)),
         ),
         CacheInsertOutcome::NotCachedInvalidSoa
     );
     assert!(
         cname_cache
-            .lookup_for_origin(&pre_https, &origin, t0 + Duration::from_secs(1))
+            .lookup_for_origin(&pre_https, &origin, t0.plus(Duration::from_secs(1)))
             .is_none()
     );
     assert!(
         cname_cache
-            .lookup_for_origin(&pre_aaaa, &origin, t0 + Duration::from_secs(1))
+            .lookup_for_origin(&pre_aaaa, &origin, t0.plus(Duration::from_secs(1)))
             .is_none()
     );
 
@@ -2377,7 +2412,7 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
                     m_ad,
                 ),
                 &origin,
-                t0 + Duration::from_secs(1),
+                t0.plus(Duration::from_secs(1)),
             )
             .is_cached()
     );
@@ -2385,18 +2420,18 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
     assert_eq!(two_slot.additional_len(), 2);
     assert!(
         two_slot
-            .lookup_for_origin(&bar_a, &origin, t0 + Duration::from_secs(1))
+            .lookup_for_origin(&bar_a, &origin, t0.plus(Duration::from_secs(1)))
             .is_some(),
         "unrelated LRU Additional slot must not be evicted when reclaiming conflicting slot"
     );
     assert!(
         two_slot
-            .lookup_for_origin(&foo_a, &origin, t0 + Duration::from_secs(1))
+            .lookup_for_origin(&foo_a, &origin, t0.plus(Duration::from_secs(1)))
             .is_none()
     );
     assert!(
         two_slot
-            .lookup_for_origin(&foo_cname, &origin, t0 + Duration::from_secs(1))
+            .lookup_for_origin(&foo_cname, &origin, t0.plus(Duration::from_secs(1)))
             .is_some()
     );
 
@@ -2433,13 +2468,13 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
                     chain_min_ttl: None,
                     meta: m_ad,
                 },
-                t0 + Duration::from_secs(1),
+                t0.plus(Duration::from_secs(1)),
             )
             .is_cached()
     );
     assert!(
         cname_cache
-            .lookup_for_origin(&cn_nodata_a, &origin, t0 + Duration::from_secs(1))
+            .lookup_for_origin(&cn_nodata_a, &origin, t0.plus(Duration::from_secs(1)))
             .is_some(),
         "CNAME NODATA must not evict non-conflicting Additional A records"
     );
@@ -2452,13 +2487,13 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
                 m_ad,
             ),
             &origin,
-            t0 + Duration::from_secs(2),
+            t0.plus(Duration::from_secs(2)),
         ),
         CacheInsertOutcome::NotCachedZeroTtl
     );
     assert!(
         two_slot
-            .lookup_for_origin(&foo_cname, &origin, t0 + Duration::from_secs(2))
+            .lookup_for_origin(&foo_cname, &origin, t0.plus(Duration::from_secs(2)))
             .is_none(),
         "TTL=0 Additional A must evict conflicting lower-rank Additional CNAME"
     );
@@ -2506,7 +2541,7 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
                     m_ad,
                 ),
                 &origin,
-                t0 + Duration::from_secs(1),
+                t0.plus(Duration::from_secs(1)),
             )
             .is_cached()
     );
@@ -2526,24 +2561,24 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
                     m_ad,
                 ),
                 &origin,
-                t0 + Duration::from_secs(2),
+                t0.plus(Duration::from_secs(2)),
             )
             .is_cached()
     );
     assert!(
         mixed_lru
-            .lookup(&k_ans_tail, t0 + Duration::from_secs(2))
+            .lookup(&k_ans_tail, t0.plus(Duration::from_secs(2)))
             .is_some()
     );
     assert!(
         mixed_lru
-            .lookup_for_origin(&k_add_mid, &origin, t0 + Duration::from_secs(2))
+            .lookup_for_origin(&k_add_mid, &origin, t0.plus(Duration::from_secs(2)))
             .is_none()
     );
     // At t0 + 15s (`k_add_new` expired), `lookup` evicts it immediately.
     assert!(
         mixed_lru
-            .lookup(&k_add_new, t0 + Duration::from_secs(15))
+            .lookup(&k_add_new, t0.plus(Duration::from_secs(15)))
             .is_none()
     );
     assert_eq!(mixed_lru.len(), 1);
@@ -2582,13 +2617,13 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
             )
             .is_cached()
     );
-    assert!(txt_cache.has_fresh_answer_rank_conflict(&txt_key, t0 + Duration::from_secs(1)));
+    assert!(txt_cache.has_fresh_answer_rank_conflict(&txt_key, t0.plus(Duration::from_secs(1))));
     assert_eq!(
         txt_cache.insert_additional_positive(
             txt_key.clone(),
             positive_input(vec![txt_add], None, m_ad),
             &origin,
-            t0 + Duration::from_secs(1),
+            t0.plus(Duration::from_secs(1)),
         ),
         CacheInsertOutcome::RejectedLowerRank
     );
@@ -2596,4 +2631,209 @@ fn additional_rank_never_retains_stale_never_evicts_answer_and_enforces_cname_ex
 
     cache.lru.assert_invariants();
     cname_cache.lru.assert_invariants();
+}
+
+#[test]
+fn mono_time_pre_zero_crossing_and_clock_overflow_boundaries() {
+    let mut cache = DnsCache::new(
+        DnsCacheConfig::default()
+            .with_max_entries(16)
+            .with_stale_grace(Duration::from_secs(60)),
+    );
+    let m_ok = meta("1.1.1.1:53", true, false);
+    let origin = name("origin.example.com.");
+
+    // 1. Pre-ZERO insertion crossing `MonoTime::ZERO` into positive timeline.
+    let pre_zero = MonoTime::ZERO.minus(Duration::from_secs(10));
+    let key = CacheKey::global(name("pre-zero.example.com."), RecordType::A);
+    let expected_expiry = MonoTime::ZERO.plus(Duration::from_secs(20));
+    assert_eq!(
+        cache.insert_positive(
+            key.clone(),
+            positive_input(
+                vec![a_record(
+                    "pre-zero.example.com.",
+                    30,
+                    Ipv4Addr::new(192, 0, 2, 11),
+                )],
+                None,
+                m_ok,
+            ),
+            pre_zero,
+        ),
+        CacheInsertOutcome::Cached {
+            valid_until: expected_expiry,
+        }
+    );
+    assert!(
+        cache
+            .lookup(&key, MonoTime::ZERO.minus(Duration::from_nanos(1)))
+            .is_some()
+    );
+    assert_eq!(
+        cache
+            .lookup(&key, MonoTime::ZERO)
+            .unwrap()
+            .remaining_ttl(MonoTime::ZERO),
+        Duration::from_secs(20)
+    );
+    assert!(cache.lookup(&key, expected_expiry).is_none());
+    assert!(cache.lookup_stale(&key, expected_expiry).is_some());
+    assert!(
+        cache
+            .lookup_stale(&key, expected_expiry.plus(Duration::from_secs(60)))
+            .is_none()
+    );
+
+    // 2. Deterministic `NotCachedClockOverflow` near `MonoTime::MAX` for
+    //    positive, negative, and Additional-rank entries.
+    let near_max = MonoTime::MAX.minus(Duration::from_secs(5));
+    let pos_overflow_key = CacheKey::global(name("overflow-pos.example.com."), RecordType::A);
+    assert_eq!(
+        cache.insert_positive(
+            pos_overflow_key.clone(),
+            positive_input(
+                vec![a_record(
+                    "overflow-pos.example.com.",
+                    10,
+                    Ipv4Addr::new(192, 0, 2, 12),
+                )],
+                None,
+                m_ok,
+            ),
+            near_max,
+        ),
+        CacheInsertOutcome::NotCachedClockOverflow
+    );
+    assert!(cache.lookup(&pos_overflow_key, near_max).is_none());
+
+    let neg_overflow_key = CacheKey::global(name("overflow-neg.example.com."), RecordType::A);
+    let soa = soa_record("example.com.", DnsClass::In, 60, 60);
+    assert_eq!(
+        cache.insert_negative(
+            neg_overflow_key.clone(),
+            NegativeEntryInput {
+                kind: NegativeKind::NxDomain,
+                target_name: neg_overflow_key.name(),
+                soa_record: Some(&soa),
+                chain_min_ttl: None,
+                meta: m_ok,
+            },
+            MonoTime::MAX,
+        ),
+        CacheInsertOutcome::NotCachedClockOverflow
+    );
+    assert!(cache.lookup(&neg_overflow_key, MonoTime::MAX).is_none());
+
+    let add_overflow_key = CacheKey::global(name("overflow-add.example.com."), RecordType::A);
+    assert_eq!(
+        cache.insert_additional_positive(
+            add_overflow_key.clone(),
+            positive_input(
+                vec![a_record(
+                    "overflow-add.example.com.",
+                    10,
+                    Ipv4Addr::new(192, 0, 2, 13),
+                )],
+                None,
+                m_ok,
+            ),
+            &origin,
+            near_max,
+        ),
+        CacheInsertOutcome::NotCachedClockOverflow
+    );
+    assert!(
+        cache
+            .lookup_for_origin(&add_overflow_key, &origin, near_max)
+            .is_none()
+    );
+
+    // 3. Wide span (`MonoTime::MIN` -> `MonoTime::MAX`) purges cleanly without panicking.
+    let min_key = CacheKey::global(name("min-span.example.com."), RecordType::A);
+    assert!(
+        cache
+            .insert_positive(
+                min_key.clone(),
+                positive_input(
+                    vec![a_record(
+                        "min-span.example.com.",
+                        60,
+                        Ipv4Addr::new(192, 0, 2, 14),
+                    )],
+                    None,
+                    m_ok,
+                ),
+                MonoTime::MIN,
+            )
+            .is_cached()
+    );
+    assert_eq!(
+        cache
+            .lookup(&min_key, MonoTime::MIN)
+            .unwrap()
+            .remaining_ttl(MonoTime::MIN),
+        Duration::from_secs(60)
+    );
+    assert_eq!(cache.purge_expired(MonoTime::MAX), 1);
+    assert!(cache.is_empty());
+    cache.lru.assert_invariants();
+
+    // 4. Backward clock steps (`now < inserted_at`) keep entries fresh, never
+    //    surface them as stale, and invalidate `last_purge_at` so a subsequent
+    //    shorter-TTL insert still expires on time.
+    let t_later = MonoTime::ZERO.plus(Duration::from_secs(100));
+    let t_earlier = MonoTime::ZERO.plus(Duration::from_secs(20));
+    let back_key = CacheKey::global(name("backward.example.com."), RecordType::A);
+    assert!(
+        cache
+            .insert_positive(
+                back_key.clone(),
+                positive_input(
+                    vec![a_record(
+                        "backward.example.com.",
+                        60,
+                        Ipv4Addr::new(192, 0, 2, 15),
+                    )],
+                    None,
+                    m_ok,
+                ),
+                t_later,
+            )
+            .is_cached()
+    );
+    assert_eq!(
+        cache
+            .lookup(&back_key, t_earlier)
+            .unwrap()
+            .remaining_ttl(t_earlier),
+        Duration::from_secs(140)
+    );
+    assert!(cache.lookup_stale(&back_key, t_earlier).is_none());
+
+    // Purge at `t_later`, then insert a shorter-lived entry at `t_earlier`
+    // whose `valid_until` (`t_earlier + 10s = 30s`) is <= `last_purge_at` (100s).
+    assert_eq!(cache.purge_expired(t_later), 0);
+    let short_key = CacheKey::global(name("backward-short.example.com."), RecordType::A);
+    assert!(
+        cache
+            .insert_positive(
+                short_key.clone(),
+                positive_input(
+                    vec![a_record(
+                        "backward-short.example.com.",
+                        10,
+                        Ipv4Addr::new(192, 0, 2, 16),
+                    )],
+                    None,
+                    m_ok,
+                ),
+                t_earlier,
+            )
+            .is_cached()
+    );
+    assert_eq!(cache.purge_expired(t_later), 1);
+    assert!(cache.lookup(&short_key, t_later).is_none());
+    assert!(cache.lookup(&back_key, t_later).is_some());
+    cache.lru.assert_invariants();
 }

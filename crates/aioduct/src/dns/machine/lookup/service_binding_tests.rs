@@ -4,11 +4,13 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::service_binding::MAX_ADDITIONAL_TARGETS_PER_RESPONSE;
+use super::tests::resolve_mode;
 use super::*;
 use crate::AioductError;
+use crate::core::time::MonoTime;
 use crate::dns::DnsError;
 use crate::dns::cache::{
     CacheEntryMeta, CacheKey, CacheScope, DnsCache, DnsCacheConfig, NegativeEntryInput,
@@ -28,7 +30,7 @@ use crate::dns::wire::{
 use crate::endpoint_discovery::service_binding::{
     ServiceBindingAnswer, ServiceBindingQuery, ServiceEndpoint,
 };
-use crate::endpoint_discovery::types::EndpointView;
+use crate::endpoint_discovery::types::{EndpointView, ResolveRequest};
 
 fn name(s: &str) -> Name {
     Name::from_ascii(s).unwrap()
@@ -134,11 +136,20 @@ impl SentQuery {
     }
 }
 
+fn sb_mode(query: ServiceBindingQuery) -> LookupMode {
+    assert_eq!(query.deadline, None);
+    LookupMode::ServiceBinding {
+        host: query.host,
+        port: query.port,
+        scheme: query.scheme,
+    }
+}
+
 struct SbEnv {
     cache: DnsCache,
     tracker: ServerTracker,
     rng: SeededDnsRng,
-    now: Instant,
+    now: MonoTime,
     snapshot: SystemConfigSnapshot,
     view: EndpointView,
     generation: u64,
@@ -160,12 +171,16 @@ impl SbEnv {
             cache: DnsCache::new(DnsCacheConfig::default().with_max_entries(64)),
             tracker: ServerTracker::new(),
             rng: SeededDnsRng::new(0x9460_cafe_0000_0001),
-            now: Instant::now(),
+            now: MonoTime::ZERO,
             snapshot,
             view: EndpointView::new(),
             generation: 0,
             machine_config: LookupMachineConfig::default(),
         }
+    }
+
+    fn advance(&mut self, delta: Duration) {
+        self.now = self.now.plus(delta);
     }
 
     fn current(&self) -> CurrentSystemConfig {
@@ -177,8 +192,20 @@ impl SbEnv {
     }
 
     fn start(&mut self, query: ServiceBindingQuery) -> (LookupMachine, Vec<LookupAction>) {
-        let mut machine =
-            LookupMachine::new_service_binding(query, self.current(), self.machine_config.clone());
+        self.start_with_deadline(query, None)
+    }
+
+    fn start_with_deadline(
+        &mut self,
+        query: ServiceBindingQuery,
+        deadline: Option<MonoTime>,
+    ) -> (LookupMachine, Vec<LookupAction>) {
+        let mut machine = LookupMachine::new(
+            sb_mode(query),
+            deadline,
+            self.current(),
+            self.machine_config.clone(),
+        );
         machine.start(&mut self.cache, &mut self.tracker, &mut self.rng, self.now);
         let actions = drain_actions(&mut machine);
         (machine, actions)
@@ -242,7 +269,7 @@ fn expect_single_query(actions: Vec<LookupAction>) -> SentQuery {
     }
 }
 
-fn expect_finish(actions: Vec<LookupAction>) -> Result<ServiceBindingAnswer, AioductError> {
+fn expect_finish(actions: Vec<LookupAction>) -> Result<LookupServiceBindingAnswer, AioductError> {
     assert_eq!(actions.len(), 1, "expected 1 Finish, got {actions:?}");
     match actions.into_iter().next().unwrap() {
         LookupAction::Finish(LookupResult::ServiceBinding(result)) => result,
@@ -397,8 +424,10 @@ fn special_use_domains_ip_literals_hosts_and_deadline_short_circuit_zero_wire() 
     // 6. Already-expired deadline -> immediate Timeout, zero wire traffic.
     env.snapshot.config.options.lookup_order = vec![LookupSource::Dns];
     let past = env.now;
-    let (m_dl, acts_dl) = env
-        .start(ServiceBindingQuery::https("timeout.example.test.", 443).with_deadline(Some(past)));
+    let (m_dl, acts_dl) = env.start_with_deadline(
+        ServiceBindingQuery::https("timeout.example.test.", 443),
+        Some(past),
+    );
     assert!(m_dl.is_complete());
     assert!(matches!(expect_finish(acts_dl), Err(AioductError::Timeout)));
 }
@@ -465,7 +494,10 @@ fn service_mode_priority_sort_tie_shuffle_params_and_helpers() {
     assert!(ans.authenticated_data);
     assert_eq!(ans.alias_target, None);
     assert!(!ans.service_unavailable);
-    assert_eq!(ans.valid_until, Some(env.now + Duration::from_secs(120)));
+    assert_eq!(
+        ans.valid_until,
+        Some(env.now.plus(Duration::from_secs(120)))
+    );
 
     //= references/rfc/rfc9460.txt#section-2.4.1
     //= type=test
@@ -691,7 +723,7 @@ fn alias_mode_mixed_rrset_random_selection_and_dot_unavailable() {
     assert!(ans_unavail.authenticated_data);
     assert_eq!(
         ans_unavail.valid_until,
-        Some(env.now + Duration::from_secs(90))
+        Some(env.now.plus(Duration::from_secs(90)))
     );
 }
 
@@ -751,7 +783,10 @@ fn alias_chain_limit_loops_and_same_qtype_invariance() {
     assert_eq!(ans8.endpoints[0].target, "hop-8.example.test.");
     assert_eq!(ans8.endpoints[0].port, Some(9000));
     assert_eq!(ans8.alias_target.as_deref(), Some("hop-8.example.test."));
-    assert_eq!(ans8.valid_until, Some(env8.now + Duration::from_secs(40)));
+    assert_eq!(
+        ans8.valid_until,
+        Some(env8.now.plus(Duration::from_secs(40)))
+    );
     assert!(ans8.authenticated_data);
 
     // 2. 9th AliasMode hop exceeds limit -> MUST fall back cleanly to authority
@@ -931,10 +966,11 @@ fn additional_section_one_rtt_rfc9460_example_and_rfc2181_isolation() {
             )
             .is_none()
     );
-    // 2. Ordinary `LookupMachine::new_resolve("svc2.example.net.")` MUST NOT use
+    // 2. Ordinary resolve of `"svc2.example.net."` MUST NOT use
     //    unauthenticated Additional-rank A/AAAA from cache (must emit wire queries).
-    let mut ord = LookupMachine::new_resolve(
-        ResolveRequest::new("svc2.example.net.", 443),
+    let mut ord = LookupMachine::new(
+        resolve_mode(ResolveRequest::new("svc2.example.net.", 443)),
+        None,
         env.current(),
         env.machine_config.clone(),
     );
@@ -1138,7 +1174,10 @@ fn negative_caching_serve_stale_rng_failure_and_deadline_cancellation() {
     let ans_neg = expect_finish(done_neg).unwrap();
     assert!(ans_neg.is_empty());
     assert!(ans_neg.authenticated_data);
-    assert_eq!(ans_neg.valid_until, Some(env.now + Duration::from_secs(60)));
+    assert_eq!(
+        ans_neg.valid_until,
+        Some(env.now.plus(Duration::from_secs(60)))
+    );
 
     let (m_neg2, acts_neg2) = env.start(ServiceBindingQuery::https("nodata.example.test.", 443));
     assert!(m_neg2.is_complete());
@@ -1189,7 +1228,7 @@ fn negative_caching_serve_stale_rng_failure_and_deadline_cancellation() {
     assert_eq!(expect_finish(done_s).unwrap().endpoints.len(), 1);
 
     // Advance past TTL (10s) into stale_grace window (20s < 310s); SERVFAIL falls back to stale!
-    env_stale.now += Duration::from_secs(20);
+    env_stale.advance(Duration::from_secs(20));
     let (mut ms2, acts_s2) =
         env_stale.start(ServiceBindingQuery::https("stale.example.test.", 443));
     let qs2 = expect_single_query(acts_s2);
@@ -1229,8 +1268,12 @@ fn negative_caching_serve_stale_rng_failure_and_deadline_cancellation() {
     );
     assert!(env.cache.lookup(&https_key, env.now).is_some());
     // Ordinary A lookup returning a CNAME for `swap.example.test.` must invalidate `HTTPS`!
-    let mut ord = LookupMachine::new_resolve(
-        ResolveRequest::new("swap.example.test.", 443).with_address_family(AddressFamily::Ipv4Only),
+    let mut ord = LookupMachine::new(
+        resolve_mode(
+            ResolveRequest::new("swap.example.test.", 443)
+                .with_address_family(AddressFamily::Ipv4Only),
+        ),
+        None,
         env.current(),
         env.machine_config.clone(),
     );
@@ -1254,9 +1297,11 @@ fn negative_caching_serve_stale_rng_failure_and_deadline_cancellation() {
     );
 
     // 4. Overall deadline expiry cancels in-flight exchange cleanly.
-    let dl = env.now + Duration::from_secs(2);
-    let (mut m_dl, acts_dl) =
-        env.start(ServiceBindingQuery::https("cancel.example.test.", 443).with_deadline(Some(dl)));
+    let dl = env.now.plus(Duration::from_secs(2));
+    let (mut m_dl, acts_dl) = env.start_with_deadline(
+        ServiceBindingQuery::https("cancel.example.test.", 443),
+        Some(dl),
+    );
     let q_dl = expect_single_query(acts_dl);
     assert!(m_dl.is_exchange_active(q_dl.id));
     assert_eq!(m_dl.next_deadline(), Some(dl));
@@ -1293,8 +1338,9 @@ fn negative_caching_serve_stale_rng_failure_and_deadline_cancellation() {
             })
         }
     }
-    let mut m_rng = LookupMachine::new_service_binding(
-        ServiceBindingQuery::https("rng-fail.example.test.", 443),
+    let mut m_rng = LookupMachine::new(
+        sb_mode(ServiceBindingQuery::https("rng-fail.example.test.", 443)),
+        None,
         env.current(),
         env.machine_config.clone(),
     );
@@ -1721,7 +1767,7 @@ fn svcb_ad_propagation_search_errors_rank_isolation_malformed_additional_and_doh
         },
         env_stale_alias.now,
     );
-    env_stale_alias.now += Duration::from_secs(20);
+    env_stale_alias.advance(Duration::from_secs(20));
     let (mut msa, acts_sa) =
         env_stale_alias.start(ServiceBindingQuery::https("alias-stale.example.test.", 443));
     let qsa = expect_single_query(acts_sa);
@@ -2272,7 +2318,7 @@ fn svcb_staged_additional_rank_nxdomain_malformed_ad_and_search_provenance_invar
     );
     assert_eq!(
         ans_fold.valid_until,
-        Some(env_fold.now + Duration::from_secs(5))
+        Some(env_fold.now.plus(Duration::from_secs(5)))
     );
 
     // 9. `trust_ad = false` (default) clears `authenticated_data` even when upstream
@@ -2334,9 +2380,12 @@ fn svcb_cross_family_nxdomain_trust_ad_reload_root_cname_no_aaaa_and_alias_cname
     assert_eq!(expect_finish(done1).unwrap().endpoints.len(), 1);
 
     // Ordinary `A` lookup receives trusted authoritative NXDOMAIN for `ghost.example.test.`.
-    let mut ord = LookupMachine::new_resolve(
-        ResolveRequest::new("ghost.example.test.", 443)
-            .with_address_family(AddressFamily::Ipv4Only),
+    let mut ord = LookupMachine::new(
+        resolve_mode(
+            ResolveRequest::new("ghost.example.test.", 443)
+                .with_address_family(AddressFamily::Ipv4Only),
+        ),
+        None,
         env.current(),
         env.machine_config.clone(),
     );
@@ -2592,7 +2641,7 @@ fn svcb_cross_family_nxdomain_trust_ad_reload_root_cname_no_aaaa_and_alias_cname
         },
         env_sg.now,
     );
-    env_sg.now += Duration::from_secs(15); // inside stale_grace (10s < 15s < 70s)
+    env_sg.advance(Duration::from_secs(15)); // inside stale_grace (10s < 15s < 70s)
     let (mut msg, acts_sg) = env_sg.start(ServiceBindingQuery::https("sg.example.test.", 443));
     let qsg = expect_single_query(acts_sg);
     let done_sg = env_sg.respond(
@@ -2702,9 +2751,12 @@ fn svcb_cross_family_nxdomain_trust_ad_reload_root_cname_no_aaaa_and_alias_cname
 
     // 10. Ordinary `ResolveRequest` (`FamilyTask`) rejects wire `CNAME .` root target.
     let mut env_fam_root = SbEnv::new(true);
-    let mut fam_root = LookupMachine::new_resolve(
-        ResolveRequest::new("root-fam.example.test.", 443)
-            .with_address_family(AddressFamily::Ipv4Only),
+    let mut fam_root = LookupMachine::new(
+        resolve_mode(
+            ResolveRequest::new("root-fam.example.test.", 443)
+                .with_address_family(AddressFamily::Ipv4Only),
+        ),
+        None,
         env_fam_root.current(),
         env_fam_root.machine_config.clone(),
     );
@@ -3071,7 +3123,7 @@ fn svcb_plan_errors_cached_chains_inconsistent_replies_retries_and_stale_branche
     let (mut mr, acts_r1) = env_retry.start(ServiceBindingQuery::https("retry.example.test.", 443));
     let qr1 = expect_single_query(acts_r1);
     assert_eq!(qr1.server.addr, s1.addr);
-    env_retry.now += Duration::from_secs(6);
+    env_retry.advance(Duration::from_secs(6));
     mr.handle_event(
         LookupEvent::ExchangeTimeout {
             id: qr1.id,
@@ -3171,7 +3223,7 @@ fn svcb_plan_errors_cached_chains_inconsistent_replies_retries_and_stale_branche
         },
         env_st.now,
     );
-    env_st.now += Duration::from_secs(20);
+    env_st.advance(Duration::from_secs(20));
 
     let (mut mst1, acts_st1) =
         env_st.start(ServiceBindingQuery::https("st-start.example.test.", 443));
@@ -3619,9 +3671,11 @@ fn svcb_boundary_guard_stale_and_error_paths() {
 
     // 8. Overall deadline expiration during Exchange maps TimedOut -> AioductError::Timeout.
     let mut env_dl = SbEnv::new(true);
-    let dl = env_dl.now + Duration::from_millis(50);
-    let (mut m_dl, acts_dl) =
-        env_dl.start(ServiceBindingQuery::https("dl.example.test.", 443).with_deadline(Some(dl)));
+    let dl = env_dl.now.plus(Duration::from_millis(50));
+    let (mut m_dl, acts_dl) = env_dl.start_with_deadline(
+        ServiceBindingQuery::https("dl.example.test.", 443),
+        Some(dl),
+    );
     let q_dl = expect_single_query(acts_dl);
     env_dl.now = dl;
     m_dl.handle_event(
@@ -3657,7 +3711,7 @@ fn svcb_boundary_guard_stale_and_error_paths() {
         },
         env_mid_st.now,
     );
-    env_mid_st.now += Duration::from_secs(20);
+    env_mid_st.advance(Duration::from_secs(20));
     let (mut m_mst, acts_mst) =
         env_mid_st.start(ServiceBindingQuery::https("mid-init.example.test.", 443));
     let q_mst = expect_single_query(acts_mst);
@@ -3676,7 +3730,7 @@ fn svcb_boundary_guard_stale_and_error_paths() {
     );
     // Overwrite `mid-init` back to stale service mode so mid-chain failure exercises
     // the `self.current_owner != self.initial_qname` fallback path.
-    let stale_t0 = env_mid_st.now - Duration::from_secs(20);
+    let stale_t0 = env_mid_st.now.minus(Duration::from_secs(20));
     let _ = env_mid_st.cache.insert_positive(
         CacheKey::global(name("mid-init.example.test."), RecordType::Https),
         PositiveEntryInput {
@@ -3855,7 +3909,7 @@ fn svcb_boundary_guard_stale_and_error_paths() {
         },
         env_rng.now,
     );
-    env_rng.now += Duration::from_secs(20);
+    env_rng.advance(Duration::from_secs(20));
     let (mut m_r4, acts_r4) =
         env_rng.start(ServiceBindingQuery::https("rng-stale.example.test.", 443));
     let q_r4 = expect_single_query(acts_r4);
@@ -3997,7 +4051,7 @@ fn svcb_origin_isolation_atomic_additional_and_cache_exclusivity() {
     assert_eq!(ans1.endpoints[0].port, Some(8443));
 
     // Advance past hop2's 10s TTL so hop1 survives as a dangling Additional hop.
-    env_dangling.now += Duration::from_secs(20);
+    env_dangling.advance(Duration::from_secs(20));
     let (mut m1_again, acts1_again) =
         env_dangling.start(ServiceBindingQuery::https("q1.example.test.", 443));
     let q1_hop1 = expect_single_query(acts1_again);
@@ -5087,5 +5141,111 @@ fn svcb_origin_isolation_atomic_additional_and_cache_exclusivity() {
         ans_an.additional_addresses_for("ephem-t.example.test."),
         &[IpAddr::V6("2001:db8::99".parse().unwrap())],
         "Answer-rank negative reached only via lower-rank Additional CNAME must not suppress fresher ephemeral addresses"
+    );
+}
+
+#[test]
+fn mono_time_clock_overflow_handles_service_binding_and_additional_gracefully() {
+    let mut env = SbEnv::new(true);
+    env.now = MonoTime::MAX.minus(Duration::from_secs(5));
+
+    let (mut m, acts) = env.start(ServiceBindingQuery::https("overflow.example.test.", 443));
+    let q = expect_single_query(acts);
+    let done = env.respond(
+        &mut m,
+        &q,
+        Rcode::NoError,
+        true,
+        vec![https_rr(
+            "overflow.example.test.",
+            60,
+            service_rec(
+                1,
+                "edge.example.test.",
+                vec![SvcParam::Alpn(vec![b"h2".to_vec()])],
+            ),
+        )],
+        vec![],
+        vec![a_rr("edge.example.test.", 60, Ipv4Addr::new(192, 0, 2, 88))],
+    );
+    let ans = expect_finish(done).unwrap();
+    assert_eq!(ans.endpoints.len(), 1);
+    assert_eq!(ans.endpoints[0].target, "edge.example.test.");
+    assert_eq!(ans.valid_until, Some(MonoTime::MAX));
+    assert_eq!(
+        ans.additional_addresses_for("edge.example.test."),
+        &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 88))]
+    );
+    assert!(
+        env.cache.is_empty(),
+        "clock overflow past MonoTime::MAX must skip caching without panicking"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn lookup_service_binding_answer_into_public_preserves_fields_and_clamps_expiry() {
+    let origin = std::time::Instant::now();
+    let timeline = crate::core::time::Timeline::new(origin);
+
+    // 1. Empty answer preserves `is_empty()` parity and `valid_until: None`.
+    let empty_lookup = LookupServiceBindingAnswer::empty();
+    let empty_public = empty_lookup.clone().into_public(timeline);
+    assert!(empty_lookup.is_empty());
+    assert_eq!(empty_lookup.is_empty(), empty_public.is_empty());
+    assert_eq!(empty_public.valid_until, None);
+
+    // 2. Populated answer preserves all fields and translates exact + clamped expiries.
+    let mut env = SbEnv::new(true);
+    env.now = MonoTime::ZERO;
+    env.snapshot.config.options.trust_ad = true;
+    let (mut m, acts) = env.start(ServiceBindingQuery::https("boundary.example.test.", 443));
+    let q = expect_single_query(acts);
+    let done = env.respond(
+        &mut m,
+        &q,
+        Rcode::NoError,
+        true,
+        vec![https_rr(
+            "boundary.example.test.",
+            90,
+            service_rec(
+                1,
+                "edge.example.test.",
+                vec![SvcParam::Alpn(vec![b"h2".to_vec()])],
+            ),
+        )],
+        vec![],
+        vec![a_rr("edge.example.test.", 90, Ipv4Addr::new(192, 0, 2, 55))],
+    );
+    let lookup_ans = expect_finish(done).unwrap();
+    let expected_endpoints = lookup_ans.endpoints.clone();
+    let expected_additional = lookup_ans.additional_addresses.clone();
+    let public_ans = lookup_ans.clone().into_public(timeline);
+    assert_eq!(lookup_ans.is_empty(), public_ans.is_empty());
+    assert_eq!(public_ans.endpoints, expected_endpoints);
+    assert_eq!(public_ans.alias_target, lookup_ans.alias_target);
+    assert_eq!(
+        public_ans.service_unavailable,
+        lookup_ans.service_unavailable
+    );
+    assert!(public_ans.authenticated_data);
+    assert_eq!(public_ans.additional_addresses, expected_additional);
+    assert_eq!(
+        public_ans.additional_addresses_for("EDGE.EXAMPLE.TEST"),
+        lookup_ans.additional_addresses_for("EDGE.EXAMPLE.TEST")
+    );
+    assert_eq!(
+        public_ans.valid_until,
+        Some(origin + Duration::from_secs(90))
+    );
+
+    // 3. Extreme `MonoTime::MAX` expiry clamps monotonically without panicking.
+    let mut overflow_ans = lookup_ans;
+    overflow_ans.valid_until = Some(MonoTime::MAX);
+    let clamped_public = overflow_ans.into_public(timeline);
+    assert_eq!(
+        clamped_public.valid_until,
+        Some(timeline.to_instant_clamped(MonoTime::MAX))
     );
 }

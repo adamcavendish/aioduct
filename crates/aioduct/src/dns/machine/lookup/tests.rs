@@ -1,10 +1,11 @@
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::*;
 use crate::EndpointDiscoveryErrorKind;
+use crate::core::time::MonoTime;
 use crate::dns::DnsError;
 use crate::dns::addr_select::{AddressSelectionPolicy, SourceAddressInfo, SourceMobility};
 use crate::dns::cache::{
@@ -24,8 +25,8 @@ use crate::dns::wire::{
 #[cfg(not(target_arch = "wasm32"))]
 use crate::endpoint_discovery::membership::{Membership, Publication};
 use crate::endpoint_discovery::types::{
-    EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointQuery, EndpointScope,
-    EndpointSelection, EndpointView, ResolveRequest,
+    EndpointFamilies, EndpointOutcome, EndpointQuery, EndpointScope, EndpointSelection,
+    EndpointView, ResolveRequest,
 };
 use crate::{AddressFamily, AioductError};
 
@@ -35,6 +36,9 @@ const _: fn() = || {
     fn assert_send_static<T: Send + 'static>() {}
     assert_send_static::<LookupMachine>();
     assert_send_static::<LookupMachineConfig>();
+    assert_send_static::<LookupMode>();
+    assert_send_static::<LookupEndpointAnswer>();
+    assert_send_static::<LookupServiceBindingAnswer>();
     assert_send_static::<LookupAction>();
     assert_send_static::<LookupResult>();
     assert_send_static::<ExchangeId>();
@@ -45,13 +49,32 @@ const _: fn() = || {
 
 // ── Deterministic zero-socket test harness ───────────────────────────────────
 
+pub(super) fn resolve_mode(request: ResolveRequest) -> LookupMode {
+    assert_eq!(request.deadline, None);
+    LookupMode::Resolve {
+        host: request.host,
+        port: request.port,
+        address_family: request.address_family,
+    }
+}
+
+fn endpoints_mode(query: EndpointQuery) -> LookupMode {
+    assert_eq!(query.deadline, None);
+    LookupMode::Endpoints {
+        host: query.host,
+        port: query.port,
+        address_family: query.address_family,
+        selection: query.selection,
+    }
+}
+
 #[derive(Debug)]
 struct SentQuery {
     id: ExchangeId,
     server: NameServer,
     transport: QueryTransport,
     message: Message,
-    deadline: Instant,
+    deadline: MonoTime,
 }
 
 impl SentQuery {
@@ -68,7 +91,7 @@ struct TestEnv {
     cache: DnsCache,
     tracker: ServerTracker,
     rng: SeededDnsRng,
-    now: Instant,
+    now: MonoTime,
     snapshot: SystemConfigSnapshot,
     view: EndpointView,
     generation: u64,
@@ -89,12 +112,16 @@ impl TestEnv {
             cache: DnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
             tracker: ServerTracker::new(),
             rng: SeededDnsRng::new(0x5eed_cafe_1234_5678),
-            now: Instant::now(),
+            now: MonoTime::ZERO,
             snapshot,
             view: EndpointView::new(),
             generation: 0,
             machine_config: LookupMachineConfig::default(),
         }
+    }
+
+    fn advance(&mut self, delta: Duration) {
+        self.now = self.now.plus(delta);
     }
 
     fn with_search(mut self, search: &[&str]) -> Self {
@@ -205,16 +232,40 @@ impl TestEnv {
     }
 
     fn start_endpoints(&mut self, query: EndpointQuery) -> (LookupMachine, Vec<LookupAction>) {
-        let mut machine =
-            LookupMachine::new_endpoints(query, self.current(), self.machine_config.clone());
+        self.start_endpoints_with_deadline(query, None)
+    }
+
+    fn start_endpoints_with_deadline(
+        &mut self,
+        query: EndpointQuery,
+        deadline: Option<MonoTime>,
+    ) -> (LookupMachine, Vec<LookupAction>) {
+        let mut machine = LookupMachine::new(
+            endpoints_mode(query),
+            deadline,
+            self.current(),
+            self.machine_config.clone(),
+        );
         machine.start(&mut self.cache, &mut self.tracker, &mut self.rng, self.now);
         let actions = drain_actions(&mut machine);
         (machine, actions)
     }
 
     fn start_resolve(&mut self, request: ResolveRequest) -> (LookupMachine, Vec<LookupAction>) {
-        let mut machine =
-            LookupMachine::new_resolve(request, self.current(), self.machine_config.clone());
+        self.start_resolve_with_deadline(request, None)
+    }
+
+    fn start_resolve_with_deadline(
+        &mut self,
+        request: ResolveRequest,
+        deadline: Option<MonoTime>,
+    ) -> (LookupMachine, Vec<LookupAction>) {
+        let mut machine = LookupMachine::new(
+            resolve_mode(request),
+            deadline,
+            self.current(),
+            self.machine_config.clone(),
+        );
         machine.start(&mut self.cache, &mut self.tracker, &mut self.rng, self.now);
         let actions = drain_actions(&mut machine);
         (machine, actions)
@@ -372,7 +423,7 @@ fn expect_finish_endpoints_err(actions: Vec<LookupAction>) -> AioductError {
     }
 }
 
-fn expect_single_answer_and_finish(actions: Vec<LookupAction>) -> EndpointAnswer {
+fn expect_single_answer_and_finish(actions: Vec<LookupAction>) -> LookupEndpointAnswer {
     assert_eq!(
         actions.len(),
         2,
@@ -389,7 +440,7 @@ fn expect_single_answer_and_finish(actions: Vec<LookupAction>) -> EndpointAnswer
     }
 }
 
-fn expect_single_answer(actions: Vec<LookupAction>) -> EndpointAnswer {
+fn expect_single_answer(actions: Vec<LookupAction>) -> LookupEndpointAnswer {
     assert_eq!(
         actions.len(),
         1,
@@ -762,7 +813,7 @@ fn localhost_honors_hosts_override_and_resolves_loopback_without_upstream_dns() 
     assert_eq!(ans.scope.fqdn.as_deref(), Some("alias.test."));
     assert_eq!(
         ans.valid_until,
-        Some(env_cname.now + Duration::from_secs(7))
+        Some(env_cname.now.plus(Duration::from_secs(7)))
     );
     assert!(
         matches!(ans.outcome, EndpointOutcome::Addresses(addrs) if addrs == ["127.0.0.1:8443".parse().unwrap()])
@@ -886,7 +937,10 @@ fn endpoint_resolution_returns_first_family_and_pins_selected_search_name() {
     assert_eq!(ipv4.families, EndpointFamilies::Ipv4);
     assert_eq!(ipv4.scope.families, EndpointFamilies::Both);
     assert_eq!(ipv4.scope.fqdn.as_deref(), Some("infer.first.test."));
-    assert_eq!(ipv4.valid_until, Some(env.now + Duration::from_secs(30)));
+    assert_eq!(
+        ipv4.valid_until,
+        Some(env.now.plus(Duration::from_secs(30)))
+    );
     assert!(
         matches!(ipv4.outcome, EndpointOutcome::Addresses(addrs) if addrs == ["192.0.2.80:8443".parse().unwrap()])
     );
@@ -904,7 +958,7 @@ fn endpoint_resolution_returns_first_family_and_pins_selected_search_name() {
     assert!(matches!(negative.outcome, EndpointOutcome::NoData));
     assert_eq!(
         negative.valid_until,
-        Some(env.now + Duration::from_secs(30))
+        Some(env.now.plus(Duration::from_secs(30)))
     );
     assert!(machine.is_complete());
 
@@ -926,7 +980,10 @@ fn endpoint_resolution_returns_first_family_and_pins_selected_search_name() {
     assert_eq!(gone.scope, ipv4.scope);
     assert_eq!(gone.families, EndpointFamilies::Ipv4);
     assert!(matches!(gone.outcome, EndpointOutcome::NxDomain));
-    assert_eq!(gone.valid_until, Some(env.now + Duration::from_secs(20)));
+    assert_eq!(
+        gone.valid_until,
+        Some(env.now.plus(Duration::from_secs(20)))
+    );
 }
 
 #[test]
@@ -1047,7 +1104,7 @@ fn endpoint_resolution_does_not_promote_untrusted_negatives_even_when_cached() {
         assert!(env.cache.is_empty());
 
         // Subsequent lookup after trusted secondary recovers MUST query wire & succeed.
-        env.now += Duration::from_secs(2);
+        env.advance(Duration::from_secs(2));
         let (mut m2, actions) = env.start_endpoints(q);
         let retry1 = take_single_query(actions);
         let actions = if retry1.server == untrusted {
@@ -1136,7 +1193,7 @@ fn endpoint_resolution_does_not_promote_untrusted_negatives_even_when_cached() {
         },
         env_stale.now,
     );
-    env_stale.now += Duration::from_secs(5);
+    env_stale.advance(Duration::from_secs(5));
     let mut q = endpoint_query("gone.test.");
     q.address_family = AddressFamily::Ipv4Only;
     let (mut m, actions) = env_stale.start_endpoints(q);
@@ -1191,14 +1248,17 @@ fn endpoint_resolution_accepts_cname_and_expires_with_alias_across_cache_modes()
         assert_eq!(answer.scope.fqdn.as_deref(), Some("alias.test."));
         assert_eq!(answer.scope.families, EndpointFamilies::Ipv4);
         assert_eq!(answer.families, EndpointFamilies::Ipv4);
-        assert_eq!(answer.valid_until, Some(env.now + Duration::from_secs(5)));
+        assert_eq!(
+            answer.valid_until,
+            Some(env.now.plus(Duration::from_secs(5)))
+        );
         assert!(
             matches!(answer.outcome, EndpointOutcome::Addresses(addrs) if addrs == ["192.0.2.80:8443".parse().unwrap()])
         );
 
         if max_entries > 0 {
-            let expected_expiry = env.now + Duration::from_secs(5);
-            env.now += Duration::from_secs(1);
+            let expected_expiry = env.now.plus(Duration::from_secs(5));
+            env.advance(Duration::from_secs(1));
             let (_, cached) = env.start_endpoints(q);
             let cached_answer = expect_single_answer_and_finish(cached);
             assert_eq!(cached_answer.valid_until, Some(expected_expiry));
@@ -1246,13 +1306,13 @@ fn endpoint_resolution_rechecks_alias_when_cname_expires_while_target_remains_ca
     );
     let ans1 = expect_single_answer_and_finish(actions);
     assert_eq!(ans1.scope.fqdn.as_deref(), Some("alias.test."));
-    assert_eq!(ans1.valid_until, Some(env.now + Duration::from_secs(5)));
+    assert_eq!(ans1.valid_until, Some(env.now.plus(Duration::from_secs(5))));
     assert!(
         matches!(ans1.outcome, EndpointOutcome::Addresses(addrs) if addrs == ["192.0.2.80:8443".parse().unwrap()])
     );
 
     // Advance 5s: `alias.test.` CNAME expired while `old.test.` A is still cached for 25s.
-    env.now += Duration::from_secs(5);
+    env.advance(Duration::from_secs(5));
     let (mut m, actions) = env.start_endpoints(alias_q);
     let recheck = take_single_query(actions);
     assert_eq!(recheck.qname(), &name("alias.test."));
@@ -1274,7 +1334,7 @@ fn endpoint_resolution_rechecks_alias_when_cname_expires_while_target_remains_ca
     );
     let ans2 = expect_single_answer_and_finish(actions);
     assert_eq!(ans2.scope.fqdn.as_deref(), Some("alias.test."));
-    assert_eq!(ans2.valid_until, Some(env.now + Duration::from_secs(5)));
+    assert_eq!(ans2.valid_until, Some(env.now.plus(Duration::from_secs(5))));
     assert!(
         matches!(ans2.outcome, EndpointOutcome::Addresses(addrs) if addrs == ["192.0.2.81:8443".parse().unwrap()])
     );
@@ -1358,7 +1418,7 @@ fn verified_target_negatives_keep_alias_scope_queried_family_and_clamped_expiry(
         assert_eq!(answer.families, expected_family);
         assert_eq!(
             answer.valid_until,
-            Some(env.now + Duration::from_secs(expected_secs))
+            Some(env.now.plus(Duration::from_secs(expected_secs)))
         );
         assert!(matches!(
             (rcode, answer.outcome),
@@ -1548,7 +1608,7 @@ fn cname_exclusivity_and_loop_detection_enforce_rfc1034() {
             },
             env.now,
         );
-        env.now += Duration::from_secs(5);
+        env.advance(Duration::from_secs(5));
 
         let mut q = endpoint_query("alias.test.");
         q.address_family = AddressFamily::Ipv4Only;
@@ -1653,7 +1713,7 @@ fn cname_chain_allows_eight_links_but_rejects_ninth_in_packet_and_split() {
             },
             env.now,
         );
-        env.now += Duration::from_secs(5);
+        env.advance(Duration::from_secs(5));
 
         let mut q = endpoint_query("hop0.test.");
         q.address_family = AddressFamily::Ipv4Only;
@@ -1672,7 +1732,7 @@ fn cname_chain_allows_eight_links_but_rejects_ninth_in_packet_and_split() {
         let ans = expect_single_answer_and_finish(actions);
         if depth == MAX_CNAME_HOPS {
             assert!(matches!(ans.outcome, EndpointOutcome::NxDomain));
-            assert_eq!(ans.valid_until, Some(env.now + Duration::from_secs(5)));
+            assert_eq!(ans.valid_until, Some(env.now.plus(Duration::from_secs(5))));
         } else {
             assert!(matches!(ans.outcome, EndpointOutcome::Failed(_)));
             // Rejected 9-hop chain must not cache earlier hops or evict prior entry.
@@ -1739,7 +1799,10 @@ fn cname_chain_allows_eight_links_but_rejects_ninth_in_packet_and_split() {
         assert_eq!(answer.scope.fqdn.as_deref(), Some("hop0.test."));
         if recover {
             assert!(matches!(answer.outcome, EndpointOutcome::Addresses(_)));
-            assert_eq!(answer.valid_until, Some(env.now + Duration::from_secs(5)));
+            assert_eq!(
+                answer.valid_until,
+                Some(env.now.plus(Duration::from_secs(5)))
+            );
         } else if zone == "test." || depth > MAX_CNAME_HOPS {
             assert!(
                 matches!(answer.outcome, EndpointOutcome::Failed(_)),
@@ -1985,7 +2048,7 @@ fn split_dns_routes_select_servers_timeout_cache_scope_and_cname_crossings() {
     );
     let sent = take_single_query(actions);
     assert_eq!(sent.server, vpn_server);
-    assert_eq!(sent.deadline, env.now + Duration::from_secs(2));
+    assert_eq!(sent.deadline, env.now.plus(Duration::from_secs(2)));
     let actions = env.respond(
         &mut m,
         &sent,
@@ -2025,7 +2088,7 @@ fn split_dns_routes_select_servers_timeout_cache_scope_and_cname_crossings() {
     );
     let sent = take_single_query(actions);
     assert_eq!(sent.server, global_server);
-    assert_eq!(sent.deadline, env.now + Duration::from_secs(5));
+    assert_eq!(sent.deadline, env.now.plus(Duration::from_secs(5)));
     // Global server returns CNAME into `corp.internal` plus a poisoned global A / NXDOMAIN!
     let actions = env.respond(
         &mut m,
@@ -2095,7 +2158,7 @@ fn cache_hits_expiry_generation_sync_and_rfc8767_serve_stale() {
         ResolveRequest::new("cached.example.", 443).with_address_family(AddressFamily::Ipv4Only),
     );
     let sent = take_single_query(actions);
-    env.now += Duration::from_millis(10);
+    env.advance(Duration::from_millis(10));
     let actions = env.respond(
         &mut m,
         &sent,
@@ -2110,7 +2173,7 @@ fn cache_hits_expiry_generation_sync_and_rfc8767_serve_stale() {
     assert!(!env.tracker.is_empty());
 
     // At +29s: fresh cache hit with ZERO wire packets.
-    env.now += Duration::from_secs(29);
+    env.advance(Duration::from_secs(29));
     let (_, actions) = env.start_resolve(
         ResolveRequest::new("cached.example.", 443).with_address_family(AddressFamily::Ipv4Only),
     );
@@ -2120,7 +2183,7 @@ fn cache_hits_expiry_generation_sync_and_rfc8767_serve_stale() {
     );
 
     // At +30s: expired, inside 60s stale_grace.
-    env.now += Duration::from_secs(1);
+    env.advance(Duration::from_secs(1));
 
     // Ordinary mode: upstream SERVFAIL falls back to stale positive data!
     let (mut m, actions) = env.start_resolve(
@@ -2165,9 +2228,8 @@ fn endpoint_and_ordinary_deadlines_cancel_active_exchanges_accurately() {
     let t0 = env.now;
 
     // 1. Already-expired deadline at `start` fails immediately with Timeout and zero packets.
-    let mut expired_q = endpoint_query("slow.test.");
-    expired_q.deadline = Some(t0);
-    let (_, actions) = env.start_endpoints(expired_q);
+    let expired_q = endpoint_query("slow.test.");
+    let (_, actions) = env.start_endpoints_with_deadline(expired_q, Some(t0));
     assert!(matches!(
         expect_finish_endpoints_err(actions),
         AioductError::Timeout
@@ -2175,15 +2237,15 @@ fn endpoint_and_ordinary_deadlines_cancel_active_exchanges_accurately() {
 
     // 2. Early/spurious DeadlineExpired before `deadline` is a safe no-op that
     //    keeps active exchanges alive; expiry at `deadline` cancels both and fails.
-    let mut q = endpoint_query("slow.test.");
-    q.deadline = Some(t0 + Duration::from_secs(2));
-    let (mut m, actions) = env.start_endpoints(q);
+    let q = endpoint_query("slow.test.");
+    let dl = t0.plus(Duration::from_secs(2));
+    let (mut m, actions) = env.start_endpoints_with_deadline(q, Some(dl));
     let (a, aaaa) = take_dual_queries(actions, "slow.test.");
     assert!(m.is_exchange_active(a.id));
     assert!(m.is_exchange_active(aaaa.id));
-    assert_eq!(m.next_deadline(), Some(t0 + Duration::from_secs(2)));
+    assert_eq!(m.next_deadline(), Some(dl));
 
-    env.now = t0 + Duration::from_secs(2) - Duration::from_millis(1);
+    env.now = dl.minus(Duration::from_millis(1));
     assert!(
         env.expire_deadline(&mut m).is_empty(),
         "spurious early DeadlineExpired before deadline must be a no-op"
@@ -2192,7 +2254,7 @@ fn endpoint_and_ordinary_deadlines_cancel_active_exchanges_accurately() {
     assert!(m.is_exchange_active(a.id));
     assert!(m.is_exchange_active(aaaa.id));
 
-    env.now = t0 + Duration::from_secs(2);
+    env.now = dl;
     let actions = env.expire_deadline(&mut m);
     assert_eq!(actions.len(), 3);
     assert!(matches!(actions[0], LookupAction::CancelExchange { id } if id == aaaa.id));
@@ -2207,9 +2269,8 @@ fn endpoint_and_ordinary_deadlines_cancel_active_exchanges_accurately() {
 
     // 3. Endpoint deadline expires AFTER one family delivered -> CancelExchange remaining + Ok(()).
     env.now = t0;
-    let mut q2 = endpoint_query("partial.test.");
-    q2.deadline = Some(t0 + Duration::from_secs(2));
-    let (mut m, actions) = env.start_endpoints(q2);
+    let q2 = endpoint_query("partial.test.");
+    let (mut m, actions) = env.start_endpoints_with_deadline(q2, Some(dl));
     let (a, aaaa) = take_dual_queries(actions, "partial.test.");
 
     let actions = env.respond(
@@ -2224,7 +2285,7 @@ fn endpoint_and_ordinary_deadlines_cancel_active_exchanges_accurately() {
     assert!(!m.is_exchange_active(a.id));
     assert!(m.is_exchange_active(aaaa.id));
 
-    env.now = t0 + Duration::from_secs(2);
+    env.now = dl;
     let actions = env.expire_deadline(&mut m);
     assert_eq!(actions.len(), 2);
     assert!(matches!(actions[0], LookupAction::CancelExchange { id } if id == aaaa.id));
@@ -2235,11 +2296,10 @@ fn endpoint_and_ordinary_deadlines_cancel_active_exchanges_accurately() {
 
     // 4. Ordinary mode deadline expiry cancels all active exchanges and returns Err(Timeout).
     env.now = t0;
-    let req =
-        ResolveRequest::new("slow.test.", 443).with_deadline(Some(t0 + Duration::from_secs(2)));
-    let (mut m, actions) = env.start_resolve(req);
+    let req = ResolveRequest::new("slow.test.", 443);
+    let (mut m, actions) = env.start_resolve_with_deadline(req, Some(dl));
     let (a, aaaa) = take_dual_queries(actions, "slow.test.");
-    env.now = t0 + Duration::from_secs(2);
+    env.now = dl;
     let actions = env.expire_deadline(&mut m);
     assert_eq!(actions.len(), 3);
     assert!(matches!(actions[0], LookupAction::CancelExchange { id } if id == aaaa.id));
@@ -2355,7 +2415,12 @@ fn post_completion_spoofed_and_stale_exchange_events_are_safe_noops() {
     let mut q = endpoint_query("robust.test.");
     q.address_family = AddressFamily::Ipv4Only;
 
-    let mut machine = LookupMachine::new_endpoints(q, env.current(), env.machine_config.clone());
+    let mut machine = LookupMachine::new(
+        endpoints_mode(q),
+        None,
+        env.current(),
+        env.machine_config.clone(),
+    );
     // Event before `start` is a safe no-op.
     assert!(env.timeout(&mut machine, ExchangeId(999)).is_empty());
 
@@ -2436,6 +2501,7 @@ fn post_completion_spoofed_and_stale_exchange_events_are_safe_noops() {
 #[test]
 fn membership_corroboration_integrates_with_lookup_machine() {
     let mut env = TestEnv::new(true).with_search(&["first.test.", "second.test."]);
+    let timeline = crate::core::time::Timeline::new(std::time::Instant::now());
     let mut table = Membership::new(AddressFamily::Any, None).unwrap();
     let mut query = endpoint_query("infer");
 
@@ -2452,7 +2518,14 @@ fn membership_corroboration_integrates_with_lookup_machine() {
         Vec::new(),
     ));
     let scope = ipv4.scope.clone();
-    assert_eq!(table.observe(id, env.now, Ok(ipv4)), Publication::Published);
+    assert_eq!(
+        table.observe(
+            id,
+            timeline.to_instant(env.now).unwrap(),
+            Ok(ipv4.into_public(timeline))
+        ),
+        Publication::Published
+    );
     assert_eq!(table.members().len(), 1);
 
     let ipv6 = expect_single_answer_and_finish(env.respond(
@@ -2462,7 +2535,11 @@ fn membership_corroboration_integrates_with_lookup_machine() {
         vec![aaaa_rr("infer.first.test.", 30, "2001:db8::1")],
         Vec::new(),
     ));
-    table.observe(id, env.now, Ok(ipv6));
+    table.observe(
+        id,
+        timeline.to_instant(env.now).unwrap(),
+        Ok(ipv6.into_public(timeline)),
+    );
     assert!(table.finish(id).unwrap().retry.is_none());
     let initial = table.members().to_vec();
     assert_eq!(initial.len(), 2);
@@ -2482,7 +2559,14 @@ fn membership_corroboration_integrates_with_lookup_machine() {
             Vec::new(),
             vec![soa_rr("first.test.", 30, 30)],
         ));
-        assert_eq!(table.observe(id, env.now, Ok(nx)), Publication::Pending);
+        assert_eq!(
+            table.observe(
+                id,
+                timeline.to_instant(env.now).unwrap(),
+                Ok(nx.into_public(timeline))
+            ),
+            Publication::Pending
+        );
         assert_eq!(table.members(), initial);
 
         let other = expect_single_answer_and_finish(env.respond(
@@ -2492,7 +2576,11 @@ fn membership_corroboration_integrates_with_lookup_machine() {
             Vec::new(),
             vec![soa_rr("first.test.", 30, 30)],
         ));
-        table.observe(id, env.now, Ok(other));
+        table.observe(
+            id,
+            timeline.to_instant(env.now).unwrap(),
+            Ok(other.into_public(timeline)),
+        );
         let result = table.finish(id).unwrap();
         if a_rcode == Rcode::ServFail {
             assert_eq!(result.retry, Some(EndpointFamilies::Both));
@@ -2559,10 +2647,10 @@ fn search_candidate_buffering_flushes_on_lock_and_times_out_if_unemitted() {
 
     // 2. If deadline expires while only buffered (unemitted!) answers exist -> Err(Timeout)!
     let t0 = env.now;
-    let mut q = endpoint_query("infer");
-    q.deadline = Some(t0 + Duration::from_secs(2));
-    let (mut m, actions) = env.start_endpoints(q);
-    assert_eq!(m.deadline(), Some(t0 + Duration::from_secs(2)));
+    let q = endpoint_query("infer");
+    let dl = t0.plus(Duration::from_secs(2));
+    let (mut m, actions) = env.start_endpoints_with_deadline(q, Some(dl));
+    assert_eq!(m.deadline(), Some(dl));
     let (a, aaaa) = take_dual_queries(actions, "infer.first.test.");
     assert!(
         env.respond(
@@ -2574,7 +2662,7 @@ fn search_candidate_buffering_flushes_on_lock_and_times_out_if_unemitted() {
         )
         .is_empty()
     );
-    env.now = t0 + Duration::from_secs(2);
+    env.now = t0.plus(Duration::from_secs(2));
     let actions = env.expire_deadline(&mut m);
     assert_eq!(actions.len(), 2);
     assert!(matches!(actions[0], LookupAction::CancelExchange { id } if id == a.id));
@@ -2620,19 +2708,19 @@ fn zero_ttl_cached_negatives_and_stale_cname_chain_invariants() {
         vec![cname_rr("neg-alias.test.", 5, "neg-target.other.")],
         vec![soa_rr("other.", 30, 30)],
     );
-    let first_expiry = env.now + Duration::from_secs(5);
+    let first_expiry = env.now.plus(Duration::from_secs(5));
     let ans1 = expect_single_answer_and_finish(actions);
     assert!(matches!(ans1.outcome, EndpointOutcome::NoData));
     assert_eq!(ans1.valid_until, Some(first_expiry));
 
-    env.now += Duration::from_secs(1);
+    env.advance(Duration::from_secs(1));
     let (_, cached_actions) = env.start_endpoints(q);
     let ans2 = expect_single_answer_and_finish(cached_actions);
     assert!(matches!(ans2.outcome, EndpointOutcome::NoData));
     assert_eq!(ans2.valid_until, Some(first_expiry));
 
     // 3. Stale negative in cache is NEVER promoted as verified negative on upstream failure.
-    env.now += Duration::from_secs(30); // Both CNAME and NoData expired, within stale_grace.
+    env.advance(Duration::from_secs(30)); // Both CNAME and NoData expired, within stale_grace.
     let mut q_neg = endpoint_query("neg-target.other.");
     q_neg.address_family = AddressFamily::Ipv6Only;
     let (mut m, actions) = env.start_endpoints(q_neg);
@@ -2661,7 +2749,7 @@ fn zero_ttl_cached_negatives_and_stale_cname_chain_invariants() {
         vec!["192.0.2.77:443".parse().unwrap()]
     );
 
-    env.now += Duration::from_secs(15); // Expired by 5s, inside 60s stale_grace.
+    env.advance(Duration::from_secs(15)); // Expired by 5s, inside 60s stale_grace.
     let (mut m, actions) = env.start_resolve(
         ResolveRequest::new("stale-alias.test.", 443).with_address_family(AddressFamily::Ipv4Only),
     );
@@ -2802,17 +2890,17 @@ fn doh_age_header_reduces_positive_and_negative_cache_lifetimes() {
         &mut env.rng,
     );
     let ans1 = expect_single_answer_and_finish(drain_actions(&mut m1));
-    let expected_expiry = env.now + Duration::from_secs(20);
+    let expected_expiry = env.now.plus(Duration::from_secs(20));
     assert_eq!(ans1.valid_until, Some(expected_expiry));
 
     // At t0 + 19s, cache hit returns the same valid_until without issuing a query.
-    env.now += Duration::from_secs(19);
+    env.advance(Duration::from_secs(19));
     let (_, cached_actions) = env.start_endpoints(q1.clone());
     let ans1_cached = expect_single_answer_and_finish(cached_actions);
     assert_eq!(ans1_cached.valid_until, Some(expected_expiry));
 
     // At t0 + 21s, entry has expired and a new wire query is emitted.
-    env.now += Duration::from_secs(2);
+    env.advance(Duration::from_secs(2));
     let (_, miss_actions) = env.start_endpoints(q1);
     let _ = take_single_query(miss_actions);
 
@@ -2871,7 +2959,10 @@ fn doh_age_header_reduces_positive_and_negative_cache_lifetimes() {
     );
     let ans3 = expect_single_answer_and_finish(drain_actions(&mut m3));
     assert!(matches!(ans3.outcome, EndpointOutcome::NxDomain));
-    assert_eq!(ans3.valid_until, Some(env.now + Duration::from_secs(60)));
+    assert_eq!(
+        ans3.valid_until,
+        Some(env.now.plus(Duration::from_secs(60)))
+    );
 }
 
 #[test]
@@ -2928,7 +3019,7 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
         },
         env.now,
     );
-    env.now += Duration::from_secs(20);
+    env.advance(Duration::from_secs(20));
 
     // Allow AAAA (1x u16 + 1x u64 = 2 draws) to build, then fail on A.
     // LookupMachine must strip the unsent AAAA SendQuery and finish fatally.
@@ -2936,8 +3027,11 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
         remaining: 2,
         inner: SeededDnsRng::new(99),
     };
-    let mut m = LookupMachine::new_resolve(
-        ResolveRequest::new("dual-rng.test.", 443).with_address_family(AddressFamily::Any),
+    let mut m = LookupMachine::new(
+        resolve_mode(
+            ResolveRequest::new("dual-rng.test.", 443).with_address_family(AddressFamily::Any),
+        ),
+        None,
         env.current(),
         env.machine_config.clone(),
     );
@@ -2992,8 +3086,9 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
         remaining: 0,
         inner: SeededDnsRng::new(7),
     };
-    let mut m_ep = LookupMachine::new_endpoints(
-        endpoint_query("ep-fatal.test."),
+    let mut m_ep = LookupMachine::new(
+        endpoints_mode(endpoint_query("ep-fatal.test.")),
+        None,
         env_ep.current(),
         env_ep.machine_config.clone(),
     );
@@ -3023,8 +3118,9 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
         remaining: 4, // 2 draws for initial AAAA + 2 draws for initial A; CNAME follow-up fails
         inner: SeededDnsRng::new(13),
     };
-    let mut m_step2 = LookupMachine::new_endpoints(
-        endpoint_query("step2-fatal.test."),
+    let mut m_step2 = LookupMachine::new(
+        endpoints_mode(endpoint_query("step2-fatal.test.")),
+        None,
         env_step2.current(),
         env_step2.machine_config.clone(),
     );
@@ -3387,9 +3483,9 @@ fn endpoint_discovery_probe_routes_sorts_multi_address_family_and_locks_search_c
 fn deadline_expiry_cancels_active_route_probes_in_both_ordinary_and_endpoint_modes() {
     // 1. Ordinary resolve deadline expiry during ProbingRoutes emits CancelRouteProbe + Timeout.
     let mut env = TestEnv::new(true);
-    let dl = env.now + Duration::from_secs(2);
+    let dl = env.now.plus(Duration::from_secs(2));
     let (mut m, actions) =
-        env.start_resolve(ResolveRequest::new("localhost", 443).with_deadline(Some(dl)));
+        env.start_resolve_with_deadline(ResolveRequest::new("localhost", 443), Some(dl));
     let LookupAction::ProbeRoutes { id, .. } = actions[0] else {
         panic!("expected ProbeRoutes for dual-stack localhost, got {actions:?}");
     };
@@ -3408,9 +3504,9 @@ fn deadline_expiry_cancels_active_route_probes_in_both_ordinary_and_endpoint_mod
     ));
 
     // 2. Endpoint discovery deadline after emitting A while AAAA ProbeRoutes is pending returns Ok(()).
-    let mut q = endpoint_query("half-probe.test.");
-    q.deadline = Some(env.now + Duration::from_secs(2));
-    let (mut m, actions) = env.start_endpoints(q);
+    let q = endpoint_query("half-probe.test.");
+    let (mut m, actions) =
+        env.start_endpoints_with_deadline(q, Some(env.now.plus(Duration::from_secs(2))));
     let (a, aaaa) = take_dual_queries(actions, "half-probe.test.");
     let a_actions = env.respond(
         &mut m,
@@ -3433,7 +3529,7 @@ fn deadline_expiry_cancels_active_route_probes_in_both_ordinary_and_endpoint_mod
     let LookupAction::ProbeRoutes { id: v6_probe, .. } = probe_actions[0] else {
         panic!("expected ProbeRoutes for AAAA, got {probe_actions:?}");
     };
-    env.now += Duration::from_secs(2);
+    env.advance(Duration::from_secs(2));
     let actions = env.expire_deadline(&mut m);
     assert!(m.is_complete());
     assert!(!m.is_route_probe_active(v6_probe));
@@ -3565,9 +3661,9 @@ fn route_probe_edge_cases_hosts_fallback_concurrent_probes_and_malformed_sources
     ));
 
     // 3. RouteProbed arriving at `now >= deadline` triggers expiry and CancelRouteProbe.
-    let dl = env.now + Duration::from_secs(1);
+    let dl = env.now.plus(Duration::from_secs(1));
     let (mut m3, actions) =
-        env.start_resolve(ResolveRequest::new("localhost", 443).with_deadline(Some(dl)));
+        env.start_resolve_with_deadline(ResolveRequest::new("localhost", 443), Some(dl));
     let LookupAction::ProbeRoutes { id: id3, .. } = actions[0] else {
         panic!("expected ProbeRoutes");
     };
@@ -3670,8 +3766,9 @@ fn route_probe_edge_cases_hosts_fallback_concurrent_probes_and_malformed_sources
     //    - stale `RouteProbeId` during `ProbingRoutes`
     //    - `expire_deadline` during `ProbingRoutes(LocalEndpoints)` (`[Dns, Files]` fallback)
     //    - `filter_allowed_family` deduplicating IPv4 + mapped IPv4 under `Ipv4Only`.
-    let mut idle_m = LookupMachine::new_resolve(
-        ResolveRequest::new("localhost", 443),
+    let mut idle_m = LookupMachine::new(
+        resolve_mode(ResolveRequest::new("localhost", 443)),
+        None,
         env.current(),
         env.machine_config.clone(),
     );
@@ -3710,10 +3807,9 @@ fn route_probe_edge_cases_hosts_fallback_concurrent_probes_and_malformed_sources
     let mut env_fb = TestEnv::new(true)
         .with_lookup_order(vec![LookupSource::Dns, LookupSource::Files])
         .with_hosts("198.51.100.10 fb-dl.test\n2001:db8::10 fb-dl.test\n");
-    let mut fb_q = endpoint_query("fb-dl.test.");
-    let fb_dl = env_fb.now + Duration::from_secs(2);
-    fb_q.deadline = Some(fb_dl);
-    let (mut fb_m, fb_acts) = env_fb.start_endpoints(fb_q);
+    let fb_q = endpoint_query("fb-dl.test.");
+    let fb_dl = env_fb.now.plus(Duration::from_secs(2));
+    let (mut fb_m, fb_acts) = env_fb.start_endpoints_with_deadline(fb_q, Some(fb_dl));
     let (fb_a, fb_aaaa) = take_dual_queries(fb_acts, "fb-dl.test.");
     assert!(
         env_fb
@@ -3771,4 +3867,73 @@ fn family_cname_pointing_to_root_fails_inconsistent() {
             AioductError::Io(_)
         )))]
     ));
+}
+
+#[test]
+fn mono_time_pre_zero_crossing_and_clock_overflow_valid_until() {
+    // 1. Pre-ZERO start crossing `MonoTime::ZERO` computes exact positive `valid_until`.
+    let mut env =
+        TestEnv::new(true).with_cache_config(DnsCacheConfig::default().with_max_entries(16));
+    env.now = MonoTime::ZERO.minus(Duration::from_secs(10));
+    let dl = MonoTime::ZERO.plus(Duration::from_secs(10));
+    let (mut m, actions) =
+        env.start_endpoints_with_deadline(endpoint_query("prezero.test."), Some(dl));
+    let (a, aaaa) = take_dual_queries(actions, "prezero.test.");
+    assert_eq!(
+        m.next_deadline(),
+        Some(MonoTime::ZERO.minus(Duration::from_secs(5)))
+    );
+
+    let a_ans = expect_single_answer(env.respond(
+        &mut m,
+        &a,
+        Rcode::NoError,
+        vec![a_rr("prezero.test.", 30, "192.0.2.50")],
+        vec![],
+    ));
+    assert_eq!(
+        a_ans.valid_until,
+        Some(MonoTime::ZERO.plus(Duration::from_secs(20)))
+    );
+
+    let aaaa_ans = expect_single_answer_and_finish(env.respond(
+        &mut m,
+        &aaaa,
+        Rcode::NoError,
+        vec![],
+        vec![soa_rr("test.", 25, 25)],
+    ));
+    assert_eq!(
+        aaaa_ans.valid_until,
+        Some(MonoTime::ZERO.plus(Duration::from_secs(15)))
+    );
+
+    // 2. Near-`MonoTime::MAX` triggers `NotCachedClockOverflow` in `DnsCache`
+    //    while `FamilyTask` still settles cleanly with clamped `valid_until == MonoTime::MAX`.
+    let mut env_max =
+        TestEnv::new(true).with_cache_config(DnsCacheConfig::default().with_max_entries(16));
+    env_max.now = MonoTime::MAX.minus(Duration::from_secs(5));
+    let (mut m2, actions2) = env_max.start_endpoints(endpoint_query("maxclock.test."));
+    let (a2, aaaa2) = take_dual_queries(actions2, "maxclock.test.");
+    assert_eq!(a2.deadline, MonoTime::MAX);
+    assert_eq!(aaaa2.deadline, MonoTime::MAX);
+
+    let a2_ans = expect_single_answer(env_max.respond(
+        &mut m2,
+        &a2,
+        Rcode::NoError,
+        vec![a_rr("maxclock.test.", 30, "192.0.2.51")],
+        vec![],
+    ));
+    assert_eq!(a2_ans.valid_until, Some(MonoTime::MAX));
+
+    let aaaa2_ans = expect_single_answer_and_finish(env_max.respond(
+        &mut m2,
+        &aaaa2,
+        Rcode::NoError,
+        vec![],
+        vec![soa_rr("test.", 30, 30)],
+    ));
+    assert_eq!(aaaa2_ans.valid_until, Some(MonoTime::MAX));
+    assert!(env_max.cache.is_empty());
 }

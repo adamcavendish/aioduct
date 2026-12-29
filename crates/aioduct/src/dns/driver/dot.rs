@@ -29,7 +29,7 @@ pub(super) fn validate_dot_port(server_addr: SocketAddr) -> Result<(), DnsError>
 /// Execute one RFC 7858 DNS-over-TLS exchange over transport `T` using a
 /// pre-validated [`ValidatedTlsServerName`].
 ///
-/// The caller (`engine.rs`) wraps this future in `race_until_deadline` so TCP
+/// The caller (`engine.rs`) wraps this future in `MonoDeadline::race` so TCP
 /// connect, TLS handshake, framed query write, and framed response read are
 /// all bounded by the active attempt deadline.
 pub(super) async fn exchange_dot<T: DnsTransport>(

@@ -44,7 +44,7 @@ use crate::dns::{DnsError, DnsWireKind};
 /// Execute one RFC 8484 DNS-over-HTTPS exchange over transport `T` using a
 /// pre-validated [`ValidatedDohEndpoint`].
 ///
-/// The caller (`engine.rs`) wraps this future in `race_until_deadline` so TCP
+/// The caller (`engine.rs`) wraps this future in `MonoDeadline::race` so TCP
 /// connect, TLS handshake, HTTP handshake, request transmission, response head,
 /// and bounded body reading are all strictly bounded by the attempt deadline.
 pub(super) async fn exchange_doh<T: DnsTransport>(

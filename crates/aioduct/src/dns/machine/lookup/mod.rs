@@ -4,7 +4,7 @@
 //! Strictly internal (`pub(crate)`), `#![forbid(unsafe_code)]`, `Send + 'static`,
 //! and portable across all targets including `wasm32-unknown-unknown`,
 //! `wasm32-wasip2`, and `__internal-no-runtime`. Every time-dependent operation
-//! accepts an explicit `now: Instant` with zero hidden clock reads.
+//! accepts an explicit `now: MonoTime` with zero hidden clock reads.
 //!
 //! Serves ordinary address resolution (`ResolveRequest`), streaming endpoint
 //! discovery (`EndpointQuery`), and RFC 9460 / RFC 9461 SVCB / HTTPS
@@ -34,11 +34,10 @@ mod service_binding_tests;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Instant;
 
 use self::family::{FamilyProgress, FamilySettlement, FamilyTask, StepContext};
 use self::plan::{
@@ -54,6 +53,7 @@ use self::service_binding::{
     ServiceBindingPlanInit, ServiceBindingProgress, ServiceBindingSettlement, ServiceBindingTask,
     plan_service_binding,
 };
+use crate::core::time::MonoTime;
 use crate::dns::DnsError;
 use crate::dns::addr_select::{SourceAddressInfo, sort_destinations};
 use crate::dns::cache::DnsCache;
@@ -65,13 +65,14 @@ use crate::dns::machine::exchange::{
 };
 use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{Name, RecordType};
-use crate::endpoint_discovery::service_binding::{ServiceBindingAnswer, ServiceBindingQuery};
 #[cfg(feature = "dns")]
-use crate::endpoint_discovery::types::EndpointView;
+use crate::endpoint_discovery::service_binding::ServiceBindingQuery;
+use crate::endpoint_discovery::service_binding::{ServiceBindingScheme, ServiceEndpoint};
 use crate::endpoint_discovery::types::{
-    EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointQuery, EndpointScope,
-    EndpointSelection, ResolveRequest,
+    EndpointFamilies, EndpointOutcome, EndpointScope, EndpointSelection,
 };
+#[cfg(feature = "dns")]
+use crate::endpoint_discovery::types::{EndpointView, ResolveRequest};
 use crate::{AddressFamily, AioductError};
 
 /// Maximum cumulative CNAME links permitted in a single family resolution
@@ -182,12 +183,109 @@ impl LookupMachineConfig {
     }
 }
 
+/// Pure `MonoTime`-domain endpoint discovery observation emitted by
+/// [`LookupMachine`], converted at the driver boundary into public
+/// `EndpointAnswer`.
+#[derive(Debug)]
+pub(crate) struct LookupEndpointAnswer {
+    pub(crate) scope: EndpointScope,
+    pub(crate) families: EndpointFamilies,
+    pub(crate) outcome: EndpointOutcome,
+    pub(crate) valid_until: Option<MonoTime>,
+}
+
+impl LookupEndpointAnswer {
+    /// Convert this pure `MonoTime` observation into a public `EndpointAnswer`
+    /// by clamping `valid_until` monotonically onto `timeline`.
+    #[cfg(all(any(feature = "dns", test), not(target_arch = "wasm32")))]
+    pub(crate) fn into_public(
+        self,
+        timeline: crate::core::time::Timeline,
+    ) -> crate::endpoint_discovery::types::EndpointAnswer {
+        let Self {
+            scope,
+            families,
+            outcome,
+            valid_until,
+        } = self;
+        crate::endpoint_discovery::types::EndpointAnswer {
+            scope,
+            families,
+            outcome,
+            valid_until: valid_until.map(|vu| timeline.to_instant_clamped(vu)),
+        }
+    }
+}
+
+/// Pure `MonoTime`-domain RFC 9460 SVCB / HTTPS service-binding answer emitted
+/// by [`LookupMachine`], converted at the driver boundary into public
+/// `ServiceBindingAnswer`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LookupServiceBindingAnswer {
+    pub(crate) endpoints: Vec<ServiceEndpoint>,
+    pub(crate) alias_target: Option<String>,
+    pub(crate) service_unavailable: bool,
+    pub(crate) valid_until: Option<MonoTime>,
+    pub(crate) authenticated_data: bool,
+    pub(crate) additional_addresses: BTreeMap<String, Vec<IpAddr>>,
+}
+
+impl LookupServiceBindingAnswer {
+    /// Construct an empty service-binding answer with no endpoints, no alias
+    /// target, and no expiry.
+    pub(crate) fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Return `true` when this answer carries no ServiceMode endpoints, no
+    /// AliasMode fallback target, and no `service_unavailable` advisory signal.
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.endpoints.is_empty() && self.alias_target.is_none() && !self.service_unavailable
+    }
+
+    /// Look up Additional-section or cached addresses for `target`
+    /// (case-insensitive, with or without a trailing dot).
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(crate) fn additional_addresses_for(&self, target: &str) -> &[IpAddr] {
+        crate::endpoint_discovery::service_binding::lookup_additional_addresses(
+            &self.additional_addresses,
+            target,
+        )
+    }
+
+    /// Convert this pure `MonoTime` answer into a public `ServiceBindingAnswer`
+    /// by clamping `valid_until` monotonically onto `timeline`.
+    #[cfg(all(any(feature = "dns", test), not(target_arch = "wasm32")))]
+    pub(crate) fn into_public(
+        self,
+        timeline: crate::core::time::Timeline,
+    ) -> crate::endpoint_discovery::service_binding::ServiceBindingAnswer {
+        let Self {
+            endpoints,
+            alias_target,
+            service_unavailable,
+            valid_until,
+            authenticated_data,
+            additional_addresses,
+        } = self;
+        crate::endpoint_discovery::service_binding::ServiceBindingAnswer {
+            endpoints,
+            alias_target,
+            service_unavailable,
+            valid_until: valid_until.map(|vu| timeline.to_instant_clamped(vu)),
+            authenticated_data,
+            additional_addresses,
+        }
+    }
+}
+
 /// Terminal outcome emitted via [`LookupAction::Finish`].
 #[derive(Debug)]
 pub(crate) enum LookupResult {
-    /// Result of an ordinary address resolution ([`ResolveRequest`]).
+    /// Result of an ordinary address resolution (`ResolveRequest`).
     Addresses(Result<Vec<SocketAddr>, AioductError>),
-    /// Result of a streaming endpoint discovery lookup ([`EndpointQuery`]).
+    /// Result of a streaming endpoint discovery lookup (`EndpointQuery`).
     ///
     /// Scoped family answers were delivered via [`LookupAction::EmitAnswer`].
     /// `Ok(())` indicates clean stream termination (including deadline expiry
@@ -195,8 +293,8 @@ pub(crate) enum LookupResult {
     /// unscoped failure or deadline expiry before any answer was delivered.
     Endpoints(Result<(), AioductError>),
     /// Result of an RFC 9460 SVCB / HTTPS service-binding resolution
-    /// ([`ServiceBindingQuery`]).
-    ServiceBinding(Result<ServiceBindingAnswer, AioductError>),
+    /// (`ServiceBindingQuery`).
+    ServiceBinding(Result<LookupServiceBindingAnswer, AioductError>),
 }
 
 /// Action emitted by [`LookupMachine`] for the runtime I/O driver to execute.
@@ -210,7 +308,7 @@ pub(crate) enum LookupAction {
         server: NameServer,
         transport: QueryTransport,
         packet: Vec<u8>,
-        deadline: Instant,
+        deadline: MonoTime,
     },
     /// Abandon an active sub-exchange so the driver releases its socket/task
     /// immediately.
@@ -227,7 +325,7 @@ pub(crate) enum LookupAction {
     /// expiry.
     CancelRouteProbe { id: RouteProbeId },
     /// Deliver a settled per-family endpoint discovery observation immediately.
-    EmitAnswer(EndpointAnswer),
+    EmitAnswer(LookupEndpointAnswer),
     /// The lookup reached its terminal outcome.
     Finish(LookupResult),
 }
@@ -241,7 +339,7 @@ pub(crate) enum LookupEvent<'a> {
         from: SocketAddr,
         transport: QueryTransportKind,
         packet: &'a [u8],
-        now: Instant,
+        now: MonoTime,
     },
     /// DNS-over-HTTPS wire response arrived for `id` with HTTP `Age` value
     /// `age_secs` (RFC 8484 §5.1).
@@ -250,49 +348,68 @@ pub(crate) enum LookupEvent<'a> {
         from: SocketAddr,
         packet: &'a [u8],
         age_secs: u32,
-        now: Instant,
+        now: MonoTime,
     },
     /// Per-attempt timeout elapsed for `id` at `now`.
-    ExchangeTimeout { id: ExchangeId, now: Instant },
+    ExchangeTimeout { id: ExchangeId, now: MonoTime },
     /// Transport-layer failure occurred for `id` at `now`.
     ExchangeTransportError {
         id: ExchangeId,
         server: SocketAddr,
         transport: QueryTransportKind,
         error: DnsError,
-        now: Instant,
+        now: MonoTime,
     },
     /// Kernel route-probe results corresponding 1:1 with `destinations` from
     /// [`LookupAction::ProbeRoutes`].
     RouteProbed {
         id: RouteProbeId,
         sources: &'a [Option<SourceAddressInfo>],
-        now: Instant,
+        now: MonoTime,
     },
     /// Overall lookup deadline elapsed at `now`.
-    DeadlineExpired { now: Instant },
+    DeadlineExpired { now: MonoTime },
 }
 
+/// Pure `MonoTime`-domain lookup target passed to [`LookupMachine::new`],
+/// keeping caller platform `Instant` deadlines strictly at the driver boundary.
 #[derive(Debug)]
-enum LookupMode {
-    Resolve(ResolveRequest),
-    Endpoints(EndpointQuery),
-    ServiceBinding(ServiceBindingQuery),
+pub(crate) enum LookupMode {
+    /// Ordinary hostname resolution (`ResolveRequest` -> `Vec<SocketAddr>`).
+    Resolve {
+        host: String,
+        port: u16,
+        address_family: AddressFamily,
+    },
+    /// Streaming endpoint discovery (`EndpointQuery` -> per-family
+    /// [`LookupEndpointAnswer`]s).
+    Endpoints {
+        host: String,
+        port: u16,
+        address_family: AddressFamily,
+        selection: EndpointSelection,
+    },
+    /// RFC 9460 SVCB / HTTPS service-binding resolution (`ServiceBindingQuery`).
+    ServiceBinding {
+        host: String,
+        port: Option<u16>,
+        scheme: ServiceBindingScheme,
+    },
 }
 
 impl LookupMode {
     const fn is_endpoints(&self) -> bool {
-        matches!(self, Self::Endpoints(_))
+        matches!(self, Self::Endpoints { .. })
     }
 
     const fn is_service_binding(&self) -> bool {
-        matches!(self, Self::ServiceBinding(_))
+        matches!(self, Self::ServiceBinding { .. })
     }
 
-    fn selection(&self) -> Option<&EndpointSelection> {
+    const fn selection(&self) -> Option<&EndpointSelection> {
         match self {
-            Self::Endpoints(query) => Some(&query.selection),
-            Self::Resolve(_) | Self::ServiceBinding(_) => None,
+            Self::Endpoints { selection, .. } => Some(selection),
+            Self::Resolve { .. } | Self::ServiceBinding { .. } => None,
         }
     }
 }
@@ -312,7 +429,7 @@ enum CandidateMode {
         locked: bool,
         /// Non-address answers buffered before locking on a multi-candidate
         /// search or when a `[Dns, Files]` fallback is available.
-        buffered: Vec<EndpointAnswer>,
+        buffered: Vec<LookupEndpointAnswer>,
         /// In-flight RFC 6724 kernel route probes for settled multi-address
         /// family results on this candidate.
         pending_probes: Vec<PendingEndpointProbe>,
@@ -325,7 +442,7 @@ struct PendingEndpointProbe {
     scope: EndpointScope,
     families: EndpointFamilies,
     destinations: Vec<SocketAddr>,
-    valid_until: Option<Instant>,
+    valid_until: Option<MonoTime>,
 }
 
 #[derive(Debug)]
@@ -386,7 +503,7 @@ struct ServiceBindingRunningState {
     /// `authenticated_data` and minimum `valid_until`, `None` if any candidate
     /// lacked a verified expiry). Only returned if EVERY candidate returned
     /// `NXDOMAIN` with zero failures.
-    nxdomain_summary: Option<ServiceBindingAnswer>,
+    nxdomain_summary: Option<LookupServiceBindingAnswer>,
 }
 
 #[derive(Debug)]
@@ -407,7 +524,7 @@ pub(crate) struct LookupMachine {
     mode: LookupMode,
     current: CurrentSystemConfig,
     config: LookupMachineConfig,
-    deadline: Option<Instant>,
+    deadline: Option<MonoTime>,
     phase: MachinePhase,
     actions: VecDeque<LookupAction>,
     next_exchange_id: u64,
@@ -415,57 +532,16 @@ pub(crate) struct LookupMachine {
 }
 
 impl LookupMachine {
-    /// Creates an idle [`LookupMachine`] for an ordinary address resolution
-    /// (`ResolveRequest` -> `Vec<SocketAddr>`).
-    pub(crate) fn new_resolve(
-        request: ResolveRequest,
+    /// Creates an idle [`LookupMachine`] for the given [`LookupMode`] and
+    /// optional monotonic overall deadline.
+    pub(crate) fn new(
+        mode: LookupMode,
+        deadline: Option<MonoTime>,
         current: CurrentSystemConfig,
         config: LookupMachineConfig,
     ) -> Self {
-        let deadline = request.deadline;
         Self {
-            mode: LookupMode::Resolve(request),
-            current,
-            config,
-            deadline,
-            phase: MachinePhase::Idle,
-            actions: VecDeque::new(),
-            next_exchange_id: 1,
-            next_route_probe_id: 1,
-        }
-    }
-
-    /// Creates an idle [`LookupMachine`] for streaming endpoint discovery
-    /// (`EndpointQuery` -> per-family [`EndpointAnswer`]s).
-    pub(crate) fn new_endpoints(
-        query: EndpointQuery,
-        current: CurrentSystemConfig,
-        config: LookupMachineConfig,
-    ) -> Self {
-        let deadline = query.deadline;
-        Self {
-            mode: LookupMode::Endpoints(query),
-            current,
-            config,
-            deadline,
-            phase: MachinePhase::Idle,
-            actions: VecDeque::new(),
-            next_exchange_id: 1,
-            next_route_probe_id: 1,
-        }
-    }
-
-    /// Creates an idle [`LookupMachine`] for RFC 9460 SVCB / HTTPS
-    /// service-binding resolution (`ServiceBindingQuery` ->
-    /// [`ServiceBindingAnswer`]).
-    pub(crate) fn new_service_binding(
-        query: ServiceBindingQuery,
-        current: CurrentSystemConfig,
-        config: LookupMachineConfig,
-    ) -> Self {
-        let deadline = query.deadline;
-        Self {
-            mode: LookupMode::ServiceBinding(query),
+            mode,
             current,
             config,
             deadline,
@@ -498,13 +574,13 @@ impl LookupMachine {
     }
 
     /// Returns the overall lookup deadline, if configured.
-    pub(crate) const fn deadline(&self) -> Option<Instant> {
+    pub(crate) const fn deadline(&self) -> Option<MonoTime> {
         self.deadline
     }
 
     /// Returns the earliest pending timer deadline across the overall lookup
     /// deadline and all active in-flight sub-exchanges.
-    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+    pub(crate) fn next_deadline(&self) -> Option<MonoTime> {
         match &self.phase {
             MachinePhase::Running(running) => {
                 let mut earliest = self.deadline;
@@ -583,7 +659,7 @@ impl LookupMachine {
         cache: &mut DnsCache,
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
-        now: Instant,
+        now: MonoTime,
     ) {
         if !matches!(self.phase, MachinePhase::Idle) {
             return;
@@ -598,8 +674,14 @@ impl LookupMachine {
         }
 
         let (host, port, address_family, is_endpoints) = match &self.mode {
-            LookupMode::ServiceBinding(query) => {
-                match plan_service_binding(query, &self.current.snapshot, &self.current.view) {
+            LookupMode::ServiceBinding { host, port, scheme } => {
+                match plan_service_binding(
+                    host,
+                    *port,
+                    scheme,
+                    &self.current.snapshot,
+                    &self.current.view,
+                ) {
                     ServiceBindingPlanInit::Immediate(result) => {
                         self.phase = MachinePhase::Completed;
                         self.actions
@@ -619,10 +701,17 @@ impl LookupMachine {
                 }
                 return;
             }
-            LookupMode::Resolve(req) => (req.host.clone(), req.port, req.address_family, false),
-            LookupMode::Endpoints(query) => {
-                (query.host.clone(), query.port, query.address_family, true)
-            }
+            LookupMode::Resolve {
+                host,
+                port,
+                address_family,
+            } => (host.clone(), *port, *address_family, false),
+            LookupMode::Endpoints {
+                host,
+                port,
+                address_family,
+                ..
+            } => (host.clone(), *port, *address_family, true),
         };
 
         // 1. Short-circuit IP literals without DNS queries.
@@ -999,7 +1088,7 @@ impl LookupMachine {
                 families: scope_families,
             };
             self.actions
-                .push_back(LookupAction::EmitAnswer(EndpointAnswer {
+                .push_back(LookupAction::EmitAnswer(LookupEndpointAnswer {
                     scope,
                     families: answer_families,
                     outcome: EndpointOutcome::Addresses(addrs),
@@ -1151,7 +1240,7 @@ impl LookupMachine {
         &mut self,
         id: RouteProbeId,
         sources: &[Option<SourceAddressInfo>],
-        now: Instant,
+        now: MonoTime,
         cache: &mut DnsCache,
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
@@ -1227,7 +1316,7 @@ impl LookupMachine {
             |idx, _| sources.get(idx).copied().flatten(),
         );
         let destinations = apply_explicit_family_preference(destinations, address_family);
-        let answer = EndpointAnswer {
+        let answer = LookupEndpointAnswer {
             scope: completed_probe.scope,
             families: completed_probe.families,
             outcome: EndpointOutcome::Addresses(destinations),
@@ -1241,7 +1330,7 @@ impl LookupMachine {
         &mut self,
         id: ExchangeId,
         event: ExchangeEvent<'_>,
-        now: Instant,
+        now: MonoTime,
         cache: &mut DnsCache,
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
@@ -1338,7 +1427,7 @@ impl LookupMachine {
         cache: &mut DnsCache,
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
-        now: Instant,
+        now: MonoTime,
     ) {
         let is_endpoints = self.mode.is_endpoints();
 
@@ -1520,7 +1609,7 @@ impl LookupMachine {
                                     deduped,
                                     running.address_family,
                                 );
-                                Ok(EndpointAnswer {
+                                Ok(LookupEndpointAnswer {
                                     scope,
                                     families,
                                     outcome: EndpointOutcome::Addresses(deduped),
@@ -1528,20 +1617,20 @@ impl LookupMachine {
                                 })
                             }
                         }
-                        FamilySettlement::NoData { valid_until } => Ok(EndpointAnswer {
+                        FamilySettlement::NoData { valid_until } => Ok(LookupEndpointAnswer {
                             scope,
                             families,
                             outcome: EndpointOutcome::NoData,
                             valid_until,
                         }),
-                        FamilySettlement::NxDomain { valid_until } => Ok(EndpointAnswer {
+                        FamilySettlement::NxDomain { valid_until } => Ok(LookupEndpointAnswer {
                             scope,
                             families,
                             outcome: EndpointOutcome::NxDomain,
                             valid_until,
                         }),
                         FamilySettlement::UnverifiedNegative(err)
-                        | FamilySettlement::Failed(err) => Ok(EndpointAnswer {
+                        | FamilySettlement::Failed(err) => Ok(LookupEndpointAnswer {
                             scope,
                             families,
                             outcome: EndpointOutcome::Failed(err),
@@ -1574,7 +1663,7 @@ impl LookupMachine {
         }
     }
 
-    fn deliver_endpoint_answer(&mut self, answer: EndpointAnswer) {
+    fn deliver_endpoint_answer(&mut self, answer: LookupEndpointAnswer) {
         let MachinePhase::Running(running) = &mut self.phase else {
             return;
         };
@@ -1747,7 +1836,7 @@ impl LookupMachine {
         cache: &mut DnsCache,
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
-        now: Instant,
+        now: MonoTime,
     ) {
         while let MachinePhase::RunningServiceBinding(running) = &mut self.phase {
             let Some(qname) = running.candidates.pop_front() else {
@@ -1853,7 +1942,10 @@ impl LookupMachine {
     }
 }
 
-fn fold_nxdomain_provenance(answer: &mut ServiceBindingAnswer, prior: &ServiceBindingAnswer) {
+fn fold_nxdomain_provenance(
+    answer: &mut LookupServiceBindingAnswer,
+    prior: &LookupServiceBindingAnswer,
+) {
     answer.authenticated_data &= prior.authenticated_data;
     answer.valid_until = match (answer.valid_until, prior.valid_until) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -1938,7 +2030,13 @@ pub(crate) fn is_service_binding_pre_query_protected(
     snapshot: &SystemConfigSnapshot,
     current_view: &EndpointView,
 ) -> bool {
-    match plan_service_binding(query, snapshot, current_view) {
+    match plan_service_binding(
+        &query.host,
+        query.port,
+        &query.scheme,
+        snapshot,
+        current_view,
+    ) {
         ServiceBindingPlanInit::Immediate(_) => false,
         ServiceBindingPlanInit::Query { candidates, .. } => candidates
             .first()

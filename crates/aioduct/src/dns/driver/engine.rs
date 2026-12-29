@@ -32,6 +32,7 @@ use super::pool::DnsConnPool;
 use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, FramedDnsQuery, UDP_RECV_BUF_LEN};
 use crate::AioductError;
+use crate::core::time::{MonoTime, Timeline};
 use crate::dns::DnsError;
 use crate::dns::addr_select::SourceAddressInfo;
 #[cfg(feature = "doh")]
@@ -41,12 +42,22 @@ use crate::dns::config::ValidatedTlsServerName;
 use crate::dns::config::{CurrentSystemConfig, NameServer};
 use crate::dns::machine::exchange::{QueryTransport, QueryTransportKind};
 use crate::dns::machine::lookup::{
-    ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupResult, RouteProbeId,
+    ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupMode, LookupResult, RouteProbeId,
     is_resolve_pre_query_protected, is_service_binding_pre_query_protected,
 };
 use crate::dns::resolver::DnsResolverState;
 use crate::endpoint_discovery::service_binding::{ServiceBindingAnswer, ServiceBindingQuery};
 use crate::endpoint_discovery::types::{EndpointAnswer, EndpointQuery, ResolveRequest};
+#[cfg(any(
+    feature = "doh",
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
+use crate::runtime::time::poll_until_deadline;
+use crate::runtime::time::poll_until_mono_deadline;
 
 /// Maximum number of consecutive immediate UDP continuation / retry cycles
 /// before cooperatively yielding back to the executor so a rapid burst of
@@ -74,7 +85,7 @@ pub(super) async fn run_resolve<T: DnsTransport>(
     )
     .await
     {
-        LookupResult::Addresses(result) => result,
+        DriverResult::Addresses(result) => result,
         _ => Err(AioductError::Internal {
             message: "DNS lookup completed without address result",
         }),
@@ -97,7 +108,7 @@ pub(super) async fn run_service_binding<T: DnsTransport>(
     )
     .await
     {
-        LookupResult::ServiceBinding(result) => result,
+        DriverResult::ServiceBinding(result) => result,
         _ => Err(AioductError::Internal {
             message: "DNS lookup completed without service-binding result",
         }),
@@ -140,6 +151,13 @@ enum DriverKind {
     ServiceBinding,
 }
 
+#[derive(Debug)]
+enum DriverResult {
+    Addresses(Result<Vec<SocketAddr>, AioductError>),
+    Endpoints,
+    ServiceBinding(Result<ServiceBindingAnswer, AioductError>),
+}
+
 impl DriverMode {
     const fn deadline(&self) -> Option<Instant> {
         match self {
@@ -154,6 +172,39 @@ impl DriverMode {
             Self::Resolve(_) => DriverKind::Resolve,
             Self::Endpoints(_) => DriverKind::Endpoints,
             Self::ServiceBinding(_) => DriverKind::ServiceBinding,
+        }
+    }
+
+    fn into_lookup_mode(self) -> LookupMode {
+        match self {
+            Self::Resolve(ResolveRequest {
+                host,
+                port,
+                address_family,
+                deadline: _,
+            }) => LookupMode::Resolve {
+                host,
+                port,
+                address_family,
+            },
+            Self::Endpoints(EndpointQuery {
+                host,
+                port,
+                address_family,
+                selection,
+                deadline: _,
+            }) => LookupMode::Endpoints {
+                host,
+                port,
+                address_family,
+                selection,
+            },
+            Self::ServiceBinding(ServiceBindingQuery {
+                host,
+                port,
+                scheme,
+                deadline: _,
+            }) => LookupMode::ServiceBinding { host, port, scheme },
         }
     }
 }
@@ -251,9 +302,18 @@ where
 
 // ── Deadline timers parameterized over `DnsTransport` ────────────────────────
 
+#[cfg(any(
+    feature = "doh",
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 pin_project! {
     /// Sleep until an absolute monotonic `end` on transport `T`, re-arming if
-    /// `T::sleep` wakes early.
+    /// `T::sleep_until` wakes early.
+    #[must_use = "futures do nothing unless you `.await` or poll them"]
     pub(super) struct SleepUntil<T: DnsTransport> {
         end: Instant,
         #[pin]
@@ -261,38 +321,122 @@ pin_project! {
     }
 }
 
+#[cfg(any(
+    feature = "doh",
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 impl<T: DnsTransport> SleepUntil<T> {
     pub(super) const fn new(end: Instant) -> Self {
         Self { end, sleep: None }
     }
 }
 
+#[cfg(any(
+    feature = "doh",
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
 impl<T: DnsTransport> Future for SleepUntil<T> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        crate::runtime::time::poll_until_deadline(T::now, T::sleep_until, *this.end, this.sleep, cx)
+        poll_until_deadline(T::now, T::sleep_until, *this.end, this.sleep, cx)
+    }
+}
+
+/// Anchored [`MonoTime`] deadline carried through driver exchange and route
+/// probe steps so `timeline` and `end` stay paired without argument bloat.
+#[derive(Clone, Copy, Debug)]
+struct MonoDeadline {
+    timeline: Timeline,
+    end: MonoTime,
+}
+
+impl MonoDeadline {
+    const fn new(timeline: Timeline, end: MonoTime) -> Self {
+        Self { timeline, end }
+    }
+
+    fn is_expired<T: DnsTransport>(self) -> bool {
+        self.timeline.at(T::now()) >= self.end
+    }
+
+    const fn sleep<T: DnsTransport>(self) -> SleepUntilMono<T> {
+        SleepUntilMono::new(self)
+    }
+
+    const fn race<T: DnsTransport, F: Future>(self, fut: F) -> RaceMonoDeadline<T, F> {
+        RaceMonoDeadline {
+            fut,
+            timer: SleepUntilMono::new(self),
+        }
     }
 }
 
 pin_project! {
-    /// Race an operation future `F` against an absolute monotonic `deadline`
-    /// on transport `T`, returning `None` if `deadline` elapses first.
-    struct RaceDeadline<T: DnsTransport, F> {
+    /// Sleep until a [`MonoDeadline`] on transport `T`, segmenting far-future
+    /// waits at [`MAX_SLEEP_SEGMENT`](crate::runtime::time::MAX_SLEEP_SEGMENT),
+    /// parking cleanly if unreachable on host `Instant`, and re-arming on early
+    /// wakes.
+    #[must_use = "futures do nothing unless you `.await` or poll them"]
+    struct SleepUntilMono<T: DnsTransport> {
+        deadline: MonoDeadline,
         #[pin]
-        fut: F,
-        #[pin]
-        timer: SleepUntil<T>,
+        sleep: Option<T::Sleep>,
     }
 }
 
-impl<T: DnsTransport, F: Future> Future for RaceDeadline<T, F> {
+impl<T: DnsTransport> SleepUntilMono<T> {
+    const fn new(deadline: MonoDeadline) -> Self {
+        Self {
+            deadline,
+            sleep: None,
+        }
+    }
+}
+
+impl<T: DnsTransport> Future for SleepUntilMono<T> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.project();
+        poll_until_mono_deadline(
+            T::now,
+            T::sleep_until,
+            this.deadline.timeline,
+            this.deadline.end,
+            this.sleep,
+            cx,
+        )
+    }
+}
+
+pin_project! {
+    /// Race an operation future `F` against a [`MonoDeadline`] on transport
+    /// `T`, returning `None` if `deadline` elapses first.
+    #[must_use = "futures do nothing unless you `.await` or poll them"]
+    struct RaceMonoDeadline<T: DnsTransport, F> {
+        #[pin]
+        fut: F,
+        #[pin]
+        timer: SleepUntilMono<T>,
+    }
+}
+
+impl<T: DnsTransport, F: Future> Future for RaceMonoDeadline<T, F> {
     type Output = Option<F::Output>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        if T::now() >= this.timer.end {
+        if this.timer.deadline.is_expired::<T>() {
             return Poll::Ready(None);
         }
         if let Poll::Ready(output) = this.fut.poll(cx) {
@@ -302,16 +446,6 @@ impl<T: DnsTransport, F: Future> Future for RaceDeadline<T, F> {
             return Poll::Ready(None);
         }
         Poll::Pending
-    }
-}
-
-fn race_until_deadline<T: DnsTransport, F: Future>(
-    deadline: Instant,
-    fut: F,
-) -> RaceDeadline<T, F> {
-    RaceDeadline {
-        fut,
-        timer: SleepUntil::new(deadline),
     }
 }
 
@@ -339,7 +473,7 @@ enum ExchangeStep<T: DnsTransport> {
         server: NameServer,
         transport: QueryTransport,
         packet: Vec<u8>,
-        deadline: Instant,
+        deadline: MonoDeadline,
         pool: Arc<DnsConnPool>,
         #[cfg(any(feature = "dot", feature = "doh"))]
         tls: Arc<DnsTlsConfig>,
@@ -352,7 +486,7 @@ enum ExchangeStep<T: DnsTransport> {
         server_addr: SocketAddr,
         sock: T::UdpSocket,
         buf: Vec<u8>,
-        deadline: Instant,
+        deadline: MonoDeadline,
     },
 }
 
@@ -363,7 +497,7 @@ enum ExchangeStepOutcome<T: DnsTransport> {
         sock: T::UdpSocket,
         buf: Vec<u8>,
         len: usize,
-        deadline: Instant,
+        deadline: MonoDeadline,
     },
     StreamPacket {
         id: ExchangeId,
@@ -416,7 +550,7 @@ enum DriverWake<T: DnsTransport> {
 async fn run_route_probe<T: DnsTransport>(
     id: RouteProbeId,
     destinations: Vec<SocketAddr>,
-    deadline: Option<Instant>,
+    deadline: Option<MonoDeadline>,
 ) -> RouteProbeOutcome {
     // Re-probe kernel routes on every lookup (even DNS cache hits) so
     // destination ordering reflects live routing/source-address state with zero
@@ -437,7 +571,7 @@ async fn run_route_probe<T: DnsTransport>(
         if idx > 0 && idx % MAX_CONSECUTIVE_ROUTE_PROBES == 0 {
             YieldToExecutor::new().await;
         }
-        if deadline.is_some_and(|end| T::now() >= end) {
+        if deadline.is_some_and(MonoDeadline::is_expired::<T>) {
             return RouteProbeOutcome::TimedOut;
         }
         sources.push(T::probe_route(dst).await);
@@ -571,9 +705,9 @@ async fn run_udp_start<T: DnsTransport>(
     id: ExchangeId,
     server_addr: SocketAddr,
     packet: Vec<u8>,
-    deadline: Instant,
+    deadline: MonoDeadline,
 ) -> ExchangeStepOutcome<T> {
-    if T::now() >= deadline {
+    if deadline.is_expired::<T>() {
         return ExchangeStepOutcome::Timeout { id };
     }
     if let Err(error) = validate_server_target(server_addr) {
@@ -585,7 +719,7 @@ async fn run_udp_start<T: DnsTransport>(
         };
     }
 
-    let sock = match race_until_deadline::<T, _>(deadline, T::udp_connect(server_addr)).await {
+    let sock = match deadline.race::<T, _>(T::udp_connect(server_addr)).await {
         Some(Ok(sock)) => sock,
         Some(Err(err)) => {
             return ExchangeStepOutcome::TransportError {
@@ -599,7 +733,10 @@ async fn run_udp_start<T: DnsTransport>(
     };
 
     let expected_len = packet.len();
-    match race_until_deadline::<T, _>(deadline, send_udp_retrying_eintr::<T>(&sock, packet)).await {
+    match deadline
+        .race::<T, _>(send_udp_retrying_eintr::<T>(&sock, packet))
+        .await
+    {
         Some(Ok(sent)) if sent == expected_len => {}
         Some(Ok(_)) => {
             return ExchangeStepOutcome::TransportError {
@@ -633,13 +770,16 @@ async fn recv_udp_once<T: DnsTransport>(
     server_addr: SocketAddr,
     sock: T::UdpSocket,
     buf: Vec<u8>,
-    deadline: Instant,
+    deadline: MonoDeadline,
 ) -> ExchangeStepOutcome<T> {
-    if T::now() >= deadline {
+    if deadline.is_expired::<T>() {
         return ExchangeStepOutcome::Timeout { id };
     }
 
-    match race_until_deadline::<T, _>(deadline, recv_udp_resilient::<T>(&sock, buf)).await {
+    match deadline
+        .race::<T, _>(recv_udp_resilient::<T>(&sock, buf))
+        .await
+    {
         Some((Ok(len), buf)) => ExchangeStepOutcome::UdpPacket {
             id,
             server_addr,
@@ -662,10 +802,10 @@ async fn run_tcp_exchange<T: DnsTransport>(
     id: ExchangeId,
     server_addr: SocketAddr,
     packet: Vec<u8>,
-    deadline: Instant,
+    deadline: MonoDeadline,
     pool: Arc<DnsConnPool>,
 ) -> ExchangeStepOutcome<T> {
-    if T::now() >= deadline {
+    if deadline.is_expired::<T>() {
         return ExchangeStepOutcome::Timeout { id };
     }
     if let Err(error) = validate_server_target(server_addr) {
@@ -689,7 +829,8 @@ async fn run_tcp_exchange<T: DnsTransport>(
         }
     };
 
-    match race_until_deadline::<T, _>(deadline, T::pooled_tcp_exchange(&pool, server_addr, query))
+    match deadline
+        .race::<T, _>(T::pooled_tcp_exchange(&pool, server_addr, query))
         .await
     {
         Some(Ok(response)) => ExchangeStepOutcome::StreamPacket {
@@ -714,11 +855,11 @@ async fn run_dot_exchange<T: DnsTransport>(
     server_addr: SocketAddr,
     tls_server_name: Arc<ValidatedTlsServerName>,
     packet: Vec<u8>,
-    deadline: Instant,
+    deadline: MonoDeadline,
     tls: Arc<DnsTlsConfig>,
     pool: Arc<DnsConnPool>,
 ) -> ExchangeStepOutcome<T> {
-    if T::now() >= deadline {
+    if deadline.is_expired::<T>() {
         return ExchangeStepOutcome::Timeout { id };
     }
     if let Err(error) = validate_server_target(server_addr) {
@@ -730,11 +871,15 @@ async fn run_dot_exchange<T: DnsTransport>(
         };
     }
 
-    match race_until_deadline::<T, _>(
-        deadline,
-        T::pooled_dot_exchange(&pool, server_addr, &tls_server_name, &packet, &tls),
-    )
-    .await
+    match deadline
+        .race::<T, _>(T::pooled_dot_exchange(
+            &pool,
+            server_addr,
+            &tls_server_name,
+            &packet,
+            &tls,
+        ))
+        .await
     {
         Some(Ok(response)) => ExchangeStepOutcome::StreamPacket {
             id,
@@ -758,11 +903,11 @@ async fn run_doh_exchange<T: DnsTransport>(
     server_addr: SocketAddr,
     endpoint: Arc<ValidatedDohEndpoint>,
     packet: Vec<u8>,
-    deadline: Instant,
+    deadline: MonoDeadline,
     tls: Arc<DnsTlsConfig>,
     pool: Arc<DnsConnPool>,
 ) -> ExchangeStepOutcome<T> {
-    if T::now() >= deadline {
+    if deadline.is_expired::<T>() {
         return ExchangeStepOutcome::Timeout { id };
     }
     if let Err(error) = validate_server_target(server_addr) {
@@ -774,11 +919,15 @@ async fn run_doh_exchange<T: DnsTransport>(
         };
     }
 
-    match race_until_deadline::<T, _>(
-        deadline,
-        T::pooled_doh_exchange(&pool, server_addr, &endpoint, &packet, &tls),
-    )
-    .await
+    match deadline
+        .race::<T, _>(T::pooled_doh_exchange(
+            &pool,
+            server_addr,
+            &endpoint,
+            &packet,
+            &tls,
+        ))
+        .await
     {
         Some(Ok(reply)) => ExchangeStepOutcome::DohPacket {
             id,
@@ -802,16 +951,16 @@ async fn finish_error(
     kind: DriverKind,
     err: AioductError,
     answer_sink: &mut Option<InlineSink<Result<EndpointAnswer, AioductError>>>,
-) -> LookupResult {
+) -> DriverResult {
     match kind {
         DriverKind::Endpoints => {
             if let Some(sink) = answer_sink.as_mut() {
                 sink.emit(Err(err)).await;
             }
-            LookupResult::Endpoints(Ok(()))
+            DriverResult::Endpoints
         }
-        DriverKind::Resolve => LookupResult::Addresses(Err(err)),
-        DriverKind::ServiceBinding => LookupResult::ServiceBinding(Err(err)),
+        DriverKind::Resolve => DriverResult::Addresses(Err(err)),
+        DriverKind::ServiceBinding => DriverResult::ServiceBinding(Err(err)),
     }
 }
 
@@ -819,7 +968,7 @@ async fn drive_lookup_machine<T: DnsTransport>(
     state: Arc<DnsResolverState>,
     mode: DriverMode,
     answer_sink: Option<InlineSink<Result<EndpointAnswer, AioductError>>>,
-) -> LookupResult {
+) -> DriverResult {
     drive_lookup_machine_inner::<T>(state, mode, answer_sink, GetrandomDnsRng::new(), None).await
 }
 
@@ -829,7 +978,7 @@ async fn drive_lookup_machine_with_rng<T: DnsTransport>(
     mode: DriverMode,
     answer_sink: Option<InlineSink<Result<EndpointAnswer, AioductError>>>,
     rng: GetrandomDnsRng,
-) -> LookupResult {
+) -> DriverResult {
     drive_lookup_machine_inner::<T>(state, mode, answer_sink, rng, None).await
 }
 
@@ -861,7 +1010,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
     mut answer_sink: Option<InlineSink<Result<EndpointAnswer, AioductError>>>,
     mut rng: GetrandomDnsRng,
     protected_dns: Option<Arc<AtomicBool>>,
-) -> LookupResult {
+) -> DriverResult {
     // Latch route-scoped pre-query cryptographic protection up front so an
     // outer deadline expiring before or during `reload_if_needed` still fails
     // closed per RFC 9460 §3.1 without false positives from unrelated
@@ -873,14 +1022,25 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
     let overall_deadline = mode.deadline();
     let kind = mode.kind();
 
-    let now = T::now();
-    if overall_deadline.is_some_and(|end| now >= end) {
-        return finish_error(kind, AioductError::Timeout, &mut answer_sink).await;
-    }
-
-    let current = match overall_deadline {
+    let (timeline, overall_mono_deadline) = match overall_deadline {
         Some(end) => {
-            match race_until_deadline::<T, _>(end, state.system_config.reload_if_needed(T::now))
+            let now = T::now();
+            if now >= end {
+                return finish_error(kind, AioductError::Timeout, &mut answer_sink).await;
+            }
+            let timeline = state.timeline(|| now);
+            (
+                timeline,
+                Some(MonoDeadline::new(timeline, timeline.at(end))),
+            )
+        }
+        None => (state.timeline(T::now), None),
+    };
+
+    let current = match overall_mono_deadline {
+        Some(dl) => {
+            match dl
+                .race::<T, _>(state.system_config.reload_if_needed(T::now))
                 .await
             {
                 Some(current) => current,
@@ -896,18 +1056,6 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
     let trust_ad = current.snapshot.config.trust_ad();
     let route_snapshot = Arc::clone(&current.snapshot);
 
-    let mut machine = match mode {
-        DriverMode::Resolve(request) => {
-            LookupMachine::new_resolve(request, current, state.machine_config.clone())
-        }
-        DriverMode::Endpoints(query) => {
-            LookupMachine::new_endpoints(query, current, state.machine_config.clone())
-        }
-        DriverMode::ServiceBinding(query) => {
-            LookupMachine::new_service_binding(query, current, state.machine_config.clone())
-        }
-    };
-
     // Refill OS entropy OUTSIDE `state.with_shared_state` so `getrandom::fill`
     // syscalls never execute while holding the shared `cache` + `tracker` locks.
     // Any OS entropy error is deferred inside `rng` and only surfaced if this
@@ -915,14 +1063,21 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
     // and DoH (`id = 0`) still succeed cleanly.
     rng.prefill();
 
-    let start_now = T::now();
+    let start_mono = timeline.at(T::now());
+    let mut machine = LookupMachine::new(
+        mode.into_lookup_mode(),
+        overall_mono_deadline.map(|dl| dl.end),
+        current,
+        state.machine_config.clone(),
+    );
+
     state.with_shared_state(|cache, tracker| {
-        machine.start(cache, tracker, &mut rng, start_now);
+        machine.start(cache, tracker, &mut rng, start_mono);
     });
 
     let mut in_flight = Vec::new();
     let mut in_flight_probes = Vec::new();
-    let mut overall_timer = overall_deadline.map(|end| Box::pin(SleepUntil::<T>::new(end)));
+    let mut overall_timer = overall_mono_deadline.map(|dl| Box::pin(dl.sleep::<T>()));
     let mut poll_cursor: usize = 0;
     let mut consecutive_udp_continues: u8 = 0;
 
@@ -964,7 +1119,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                             server,
                             transport,
                             packet,
-                            deadline,
+                            deadline: MonoDeadline::new(timeline, deadline),
                             pool: Arc::clone(&state.pool),
                             #[cfg(any(feature = "dot", feature = "doh"))]
                             tls: Arc::clone(&state.tls),
@@ -977,7 +1132,11 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                 LookupAction::ProbeRoutes { id, destinations } => {
                     in_flight_probes.push(InFlightRouteProbe {
                         id,
-                        fut: Box::pin(run_route_probe::<T>(id, destinations, overall_deadline)),
+                        fut: Box::pin(run_route_probe::<T>(
+                            id,
+                            destinations,
+                            overall_mono_deadline,
+                        )),
                     });
                 }
                 LookupAction::CancelRouteProbe { id } => {
@@ -986,19 +1145,27 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                 LookupAction::EmitAnswer(answer) => {
                     consecutive_udp_continues = 0;
                     if let Some(sink) = answer_sink.as_mut() {
-                        sink.emit(Ok(answer)).await;
+                        sink.emit(Ok(answer.into_public(timeline))).await;
                     }
                 }
                 LookupAction::Finish(result) => {
                     in_flight.clear();
                     in_flight_probes.clear();
-                    if let LookupResult::Endpoints(Err(err)) = result {
-                        if let Some(sink) = answer_sink.as_mut() {
-                            sink.emit(Err(err)).await;
+                    match result {
+                        LookupResult::Addresses(res) => return DriverResult::Addresses(res),
+                        LookupResult::Endpoints(Ok(())) => return DriverResult::Endpoints,
+                        LookupResult::Endpoints(Err(err)) => {
+                            if let Some(sink) = answer_sink.as_mut() {
+                                sink.emit(Err(err)).await;
+                            }
+                            return DriverResult::Endpoints;
                         }
-                        return LookupResult::Endpoints(Ok(()));
+                        LookupResult::ServiceBinding(res) => {
+                            return DriverResult::ServiceBinding(
+                                res.map(|answer| answer.into_public(timeline)),
+                            );
+                        }
                     }
-                    return result;
                 }
             }
         }
@@ -1007,7 +1174,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
             in_flight.clear();
             in_flight_probes.clear();
             if kind == DriverKind::Endpoints {
-                return LookupResult::Endpoints(Ok(()));
+                return DriverResult::Endpoints;
             }
             return finish_error(
                 kind,
@@ -1029,7 +1196,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
         }
 
         let wake = poll_fn(|cx| {
-            if overall_deadline.is_some_and(|end| T::now() >= end) {
+            if overall_mono_deadline.is_some_and(MonoDeadline::is_expired::<T>) {
                 return Poll::Ready(DriverWake::OverallDeadline);
             }
             for idx in 0..in_flight_probes.len() {
@@ -1063,7 +1230,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
         })
         .await;
 
-        let event_now = T::now();
+        let event_now = timeline.at(T::now());
         if matches!(wake, DriverWake::Exchange(_)) {
             rng.prefill();
         }
@@ -1231,20 +1398,51 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
 
 #[cfg(test)]
 mod tests {
-    use std::net::{IpAddr, UdpSocket};
+    use std::future::pending;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
+    use std::pin::pin;
+    use std::sync::atomic::AtomicUsize;
+    use std::task::{Wake, Waker};
     use std::time::Duration;
 
     use futures_util::StreamExt;
 
     use super::*;
-    use crate::dns::cache::{DnsCacheConfig, SharedDnsCache};
+    use crate::dns::cache::{CacheEntryMeta, CacheKey, CacheScope, PositiveEntryInput};
     use crate::dns::config::{DnsConfig, LookupSource, NameServerProtocol, SystemConfigSnapshot};
-    use crate::dns::driver::transport::TestAsyncIoTransport;
-    use crate::dns::machine::lookup::LookupMachineConfig;
-    use crate::dns::servers::SharedServerTracker;
-    use crate::dns::system_conf::reloader::SystemConfig;
-    use crate::endpoint_discovery::types::EndpointSelection;
+    use crate::dns::driver::transport::{AsyncIoTcpStream, TestAsyncIoTransport};
+    use crate::dns::hosts::HostsTable;
+    use crate::dns::wire::{
+        DnsClass, Header, Message, Name, Opcode, Rcode, Rdata, Record, RecordType, SvcParam,
+        SvcbRecord, WireMode, decode_message, encode_message,
+    };
+    use crate::endpoint_discovery::types::{EndpointOutcome, EndpointSelection};
+    use crate::runtime::RuntimeCompletion;
+    use crate::runtime::fake::{FakeRuntime, FakeSleep};
+    use crate::runtime::time::MAX_SLEEP_SEGMENT;
     use crate::{AddressFamily, EndpointDiscoveryErrorKind};
+
+    struct CountingWaker(AtomicUsize);
+
+    impl CountingWaker {
+        fn new() -> Arc<Self> {
+            Arc::new(Self(AtomicUsize::new(0)))
+        }
+
+        fn count(&self) -> usize {
+            self.0.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     fn test_state(server_addr: SocketAddr) -> Arc<DnsResolverState> {
         let config = DnsConfig::from_name_servers([NameServer::udp(server_addr).unwrap()])
@@ -1256,15 +1454,7 @@ mod tests {
             config,
             hosts: Default::default(),
         };
-        Arc::new(DnsResolverState {
-            system_config: SystemConfig::from_snapshot(snapshot),
-            cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
-            tracker: SharedServerTracker::new(),
-            machine_config: LookupMachineConfig::default(),
-            pool: Arc::new(DnsConnPool::new()),
-            #[cfg(any(feature = "dot", feature = "doh"))]
-            tls: Arc::new(DnsTlsConfig::default_lazy()),
-        })
+        DnsResolverState::from_snapshot_for_harness(snapshot, 0)
     }
 
     fn assert_rng_permanent_dns_error(err: &AioductError) {
@@ -1305,7 +1495,7 @@ mod tests {
             GetrandomDnsRng::with_error(getrandom::Error::UNSUPPORTED),
         ));
         match res {
-            LookupResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
+            DriverResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
             other => panic!("expected RNG failure, got {other:?}"),
         }
 
@@ -1379,15 +1569,7 @@ mod tests {
                 config,
                 hosts: Default::default(),
             };
-            let state = Arc::new(DnsResolverState {
-                system_config: SystemConfig::from_snapshot(snapshot),
-                cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
-                tracker: SharedServerTracker::new(),
-                machine_config: LookupMachineConfig::default(),
-                pool: Arc::new(DnsConnPool::new()),
-                #[cfg(any(feature = "dot", feature = "doh"))]
-                tls: Arc::new(DnsTlsConfig::default_lazy()),
-            });
+            let state = DnsResolverState::from_snapshot_for_harness(snapshot, 0);
 
             let res = smol::block_on(drive_lookup_machine::<TestAsyncIoTransport>(
                 state,
@@ -1400,7 +1582,7 @@ mod tests {
             assert!(
                 matches!(
                     res,
-                    LookupResult::Addresses(Err(ref err))
+                    DriverResult::Addresses(Err(ref err))
                         if err.to_string().contains("invalid DNS name server target")
                 ),
                 "expected deterministic connect failure, got {res:?}"
@@ -1427,15 +1609,7 @@ mod tests {
             config,
             hosts: Default::default(),
         };
-        let state = Arc::new(DnsResolverState {
-            system_config: SystemConfig::from_snapshot(snapshot),
-            cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
-            tracker: SharedServerTracker::new(),
-            machine_config: LookupMachineConfig::default(),
-            pool: Arc::new(DnsConnPool::new()),
-            #[cfg(any(feature = "dot", feature = "doh"))]
-            tls: Arc::new(DnsTlsConfig::default_lazy()),
-        });
+        let state = DnsResolverState::from_snapshot_for_harness(snapshot, 0);
 
         // First query draws 1x u16 TXID + 1x u64 0x20 word (2 calls), then
         // `Timeout` failover to `secondary` hits `UNSUPPORTED` before sending.
@@ -1449,7 +1623,7 @@ mod tests {
             GetrandomDnsRng::failing_after_calls(2, getrandom::Error::UNSUPPORTED),
         ));
         match res {
-            LookupResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
+            DriverResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
             other => panic!("expected mid-lookup RNG failure, got {other:?}"),
         }
 
@@ -1512,15 +1686,7 @@ mod tests {
             config,
             hosts: Default::default(),
         };
-        let state = Arc::new(DnsResolverState {
-            system_config: SystemConfig::from_snapshot(snapshot),
-            cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
-            tracker: SharedServerTracker::new(),
-            machine_config: LookupMachineConfig::default(),
-            pool: Arc::new(DnsConnPool::new()),
-            #[cfg(any(feature = "dot", feature = "doh"))]
-            tls: Arc::new(DnsTlsConfig::default_lazy()),
-        });
+        let state = DnsResolverState::from_snapshot_for_harness(snapshot, 0);
 
         let started = Instant::now();
         let res = smol::block_on(drive_lookup_machine::<TestAsyncIoTransport>(
@@ -1535,7 +1701,7 @@ mod tests {
         responder.join().unwrap();
 
         match res {
-            LookupResult::Addresses(Ok(addrs)) => {
+            DriverResult::Addresses(Ok(addrs)) => {
                 assert_eq!(addrs, vec!["192.0.2.99:443".parse::<SocketAddr>().unwrap()]);
             }
             other => panic!("expected failover A record, got {other:?}"),
@@ -1547,9 +1713,6 @@ mod tests {
     }
 
     // ── Single unified scripted transport for error/retry/timer paths ───────
-
-    use crate::runtime::RuntimeCompletion;
-    use crate::runtime::fake::{FakeRuntime, FakeSleep};
 
     #[derive(Clone, Copy)]
     enum ScriptedSleepMode {
@@ -1627,7 +1790,7 @@ mod tests {
     impl DnsTransport for ScriptedTransport {
         type UdpSocket = ScriptedUdpSocket;
         type Sleep = ScriptedSleep;
-        type TcpStream = super::super::transport::AsyncIoTcpStream;
+        type TcpStream = AsyncIoTcpStream;
 
         fn now() -> Instant {
             FakeRuntime::now()
@@ -1728,14 +1891,19 @@ mod tests {
     fn sample_exchange_id() -> ExchangeId {
         let state = test_state("127.0.0.1:5353".parse().unwrap());
         let current = state.system_config.current();
-        let mut machine = LookupMachine::new_resolve(
-            ResolveRequest::new("id.test.", 443).with_address_family(AddressFamily::Ipv4Only),
+        let mut machine = LookupMachine::new(
+            LookupMode::Resolve {
+                host: "id.test.".to_owned(),
+                port: 443,
+                address_family: AddressFamily::Ipv4Only,
+            },
+            None,
             current,
             state.machine_config.clone(),
         );
         let mut rng = GetrandomDnsRng::new();
         state.with_shared_state(|cache, tracker| {
-            machine.start(cache, tracker, &mut rng, Instant::now());
+            machine.start(cache, tracker, &mut rng, MonoTime::ZERO);
         });
         let Some(LookupAction::SendQuery { id, .. }) = machine.poll_action() else {
             unreachable!("first action is SendQuery")
@@ -1755,11 +1923,11 @@ mod tests {
                     send: ScriptedSendMode::RetryEintr,
                 },
                 || {
-                    let mut cx = Context::from_waker(std::task::Waker::noop());
+                    let mut cx = Context::from_waker(Waker::noop());
                     // Already-elapsed deadline finishes immediately.
                     let past = FakeRuntime::now() - Duration::from_millis(5);
                     assert!(
-                        std::pin::pin!(SleepUntil::<ScriptedTransport>::new(past))
+                        pin!(SleepUntil::<ScriptedTransport>::new(past))
                             .poll(&mut cx)
                             .is_ready()
                     );
@@ -1767,7 +1935,7 @@ mod tests {
                     // Early-waking underlying timer re-arms and cooperatively yields
                     // until virtual clock passes `end` (zero busy-spin).
                     let end = FakeRuntime::now() + Duration::from_millis(10);
-                    let mut sleep = std::pin::pin!(SleepUntil::<ScriptedTransport>::new(end));
+                    let mut sleep = pin!(SleepUntil::<ScriptedTransport>::new(end));
                     assert!(sleep.as_mut().poll(&mut cx).is_pending());
                     rt.advance(Duration::from_millis(10));
                     assert!(sleep.as_mut().poll(&mut cx).is_ready());
@@ -1775,7 +1943,7 @@ mod tests {
                 },
             );
 
-            // `race_until_deadline` returns `None` when FakeClock reaches deadline.
+            // `MonoDeadline::race` returns `None` when FakeClock reaches deadline.
             with_scripted_cfg(
                 ScriptedConfig {
                     sleep: ScriptedSleepMode::FakeClock,
@@ -1783,12 +1951,12 @@ mod tests {
                     send: ScriptedSendMode::RetryEintr,
                 },
                 || {
+                    let timeline = Timeline::new(FakeRuntime::now());
                     let end = FakeRuntime::now() + Duration::from_secs(5);
-                    let timed_out: Option<()> =
-                        rt.block_on(race_until_deadline::<ScriptedTransport, _>(
-                            end,
-                            std::future::pending(),
-                        ));
+                    let timed_out: Option<()> = rt.block_on(
+                        MonoDeadline::new(timeline, timeline.at(end))
+                            .race::<ScriptedTransport, _>(pending()),
+                    );
                     assert!(timed_out.is_none());
                     assert_eq!(FakeRuntime::now(), end);
                     assert_eq!(rt.pending_timers(), 0);
@@ -1817,7 +1985,8 @@ mod tests {
     fn unsupported_transports_return_unsupported_transport_error() {
         let id = sample_exchange_id();
         let server = NameServer::udp("127.0.0.1:5353".parse().unwrap()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let timeline = Timeline::new(Instant::now());
+        let deadline = MonoDeadline::new(timeline, MonoTime::ZERO.plus(Duration::from_secs(2)));
         let transports = vec![
             #[cfg(not(feature = "dot"))]
             QueryTransport::DoT {
@@ -1875,7 +2044,11 @@ mod tests {
             let id = sample_exchange_id();
             let addr: SocketAddr = "127.0.0.1:8853".parse().unwrap();
             let invalid: SocketAddr = "0.0.0.0:8853".parse().unwrap();
-            let past = FakeRuntime::now() - Duration::from_millis(5);
+            let timeline = Timeline::new(FakeRuntime::now());
+            let past = MonoDeadline::new(
+                timeline,
+                timeline.at(FakeRuntime::now() - Duration::from_millis(5)),
+            );
             let tls = Arc::new(DnsTlsConfig::default_lazy());
             let pool = Arc::new(DnsConnPool::new());
 
@@ -1903,7 +2076,10 @@ mod tests {
                             invalid,
                             Arc::clone(&dot_sni),
                             vec![0u8; 12],
-                            FakeRuntime::now() + Duration::from_secs(2),
+                            MonoDeadline::new(
+                                timeline,
+                                timeline.at(FakeRuntime::now() + Duration::from_secs(2)),
+                            ),
                             Arc::clone(&tls),
                             Arc::clone(&pool),
                         )
@@ -1921,7 +2097,7 @@ mod tests {
                             addr,
                             dot_sni,
                             vec![0u8; 12],
-                            dot_deadline,
+                            MonoDeadline::new(timeline, timeline.at(dot_deadline)),
                             Arc::clone(&tls),
                             Arc::clone(&pool),
                         )
@@ -1956,7 +2132,10 @@ mod tests {
                             invalid,
                             Arc::clone(&doh_ep),
                             vec![0u8; 12],
-                            FakeRuntime::now() + Duration::from_secs(2),
+                            MonoDeadline::new(
+                                timeline,
+                                timeline.at(FakeRuntime::now() + Duration::from_secs(2)),
+                            ),
                             Arc::clone(&tls),
                             Arc::clone(&pool),
                         )
@@ -1974,7 +2153,7 @@ mod tests {
                             addr,
                             doh_ep,
                             vec![0u8; 12],
-                            doh_deadline,
+                            MonoDeadline::new(timeline, timeline.at(doh_deadline)),
                             Arc::clone(&tls),
                             Arc::clone(&pool),
                         )
@@ -1996,7 +2175,11 @@ mod tests {
         let pool = Arc::new(DnsConnPool::new());
         // 1. Past deadlines short-circuit immediately on real TestAsyncIoTransport too.
         smol::block_on(async {
-            let wall_past = Instant::now() - Duration::from_millis(5);
+            let wall_timeline = Timeline::new(Instant::now());
+            let wall_past = MonoDeadline::new(
+                wall_timeline,
+                MonoTime::ZERO.minus(Duration::from_millis(5)),
+            );
             assert!(matches!(
                 run_udp_start::<TestAsyncIoTransport>(id, addr, vec![1, 2, 3], wall_past).await,
                 ExchangeStepOutcome::Timeout { .. }
@@ -2016,8 +2199,15 @@ mod tests {
 
         FakeRuntime::enter(|rt| {
             rt.advance(Duration::from_millis(10));
-            let past = FakeRuntime::now() - Duration::from_millis(5);
-            let future = FakeRuntime::now() + Duration::from_secs(10);
+            let timeline = Timeline::new(FakeRuntime::now());
+            let past = MonoDeadline::new(
+                timeline,
+                timeline.at(FakeRuntime::now() - Duration::from_millis(5)),
+            );
+            let future = MonoDeadline::new(
+                timeline,
+                timeline.at(FakeRuntime::now() + Duration::from_secs(10)),
+            );
 
             // Past deadline short-circuits on UDP continue as well.
             let dummy_sock = rt.block_on(ScriptedTransport::udp_connect(addr)).unwrap();
@@ -2067,7 +2257,7 @@ mod tests {
                             id,
                             addr,
                             vec![1, 2, 3],
-                            deadline,
+                            MonoDeadline::new(timeline, timeline.at(deadline)),
                         )),
                         ExchangeStepOutcome::Timeout { .. }
                     ));
@@ -2088,7 +2278,10 @@ mod tests {
                             id,
                             addr,
                             vec![1, 2, 3],
-                            FakeRuntime::now() + Duration::from_secs(10),
+                            MonoDeadline::new(
+                                timeline,
+                                timeline.at(FakeRuntime::now() + Duration::from_secs(10)),
+                            ),
                         )),
                         ExchangeStepOutcome::TransportError {
                             error: DnsError::Io {
@@ -2112,7 +2305,10 @@ mod tests {
                             id,
                             addr,
                             vec![1, 2, 3],
-                            FakeRuntime::now() + Duration::from_secs(10),
+                            MonoDeadline::new(
+                                timeline,
+                                timeline.at(FakeRuntime::now() + Duration::from_secs(10)),
+                            ),
                         )),
                         ExchangeStepOutcome::TransportError {
                             error: DnsError::Io { .. },
@@ -2134,7 +2330,7 @@ mod tests {
                             id,
                             addr,
                             vec![1, 2, 3],
-                            deadline,
+                            MonoDeadline::new(timeline, timeline.at(deadline)),
                         )),
                         ExchangeStepOutcome::Timeout { .. }
                     ));
@@ -2154,7 +2350,10 @@ mod tests {
                         id,
                         addr,
                         vec![1, 2, 3, 4],
-                        FakeRuntime::now() + Duration::from_secs(10),
+                        MonoDeadline::new(
+                            timeline,
+                            timeline.at(FakeRuntime::now() + Duration::from_secs(10)),
+                        ),
                     ));
                     assert!(matches!(
                         eintr_outcome,
@@ -2170,7 +2369,10 @@ mod tests {
                     id,
                     addr,
                     vec![0u8; usize::from(u16::MAX) + 1],
-                    FakeRuntime::now() + Duration::from_secs(10),
+                    MonoDeadline::new(
+                        timeline,
+                        timeline.at(FakeRuntime::now() + Duration::from_secs(10)),
+                    ),
                     Arc::clone(&pool),
                 )),
                 ExchangeStepOutcome::TransportError {
@@ -2184,7 +2386,7 @@ mod tests {
                     id,
                     addr,
                     vec![1, 2, 3, 4],
-                    tcp_deadline,
+                    MonoDeadline::new(timeline, timeline.at(tcp_deadline)),
                     Arc::clone(&pool),
                 )),
                 ExchangeStepOutcome::Timeout { .. }
@@ -2214,7 +2416,7 @@ mod tests {
             .await;
             assert!(matches!(
                 expired_resolve,
-                LookupResult::Addresses(Err(AioductError::Timeout))
+                DriverResult::Addresses(Err(AioductError::Timeout))
             ));
 
             let mut expired_stream = drive_endpoints::<TestAsyncIoTransport>(
@@ -2290,7 +2492,7 @@ mod tests {
         ));
         responder.join().unwrap();
         match res {
-            LookupResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
+            DriverResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
             other => panic!("expected RNG failure on TC=1 TCP fallback, got {other:?}"),
         }
     }
@@ -2323,7 +2525,7 @@ mod tests {
                             GetrandomDnsRng::with_error(getrandom::Error::UNSUPPORTED),
                         ));
                     match resolve_res {
-                        LookupResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
+                        DriverResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
                         other => panic!("expected immediate RNG error, got {other:?}"),
                     }
                     assert_eq!(FakeRuntime::now(), start);
@@ -2341,7 +2543,7 @@ mod tests {
                         GetrandomDnsRng::failing_after_calls(2, getrandom::Error::UNSUPPORTED),
                     ));
                     match dual_res {
-                        LookupResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
+                        DriverResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
                         other => panic!("expected dual-stack mid-step RNG error, got {other:?}"),
                     }
                     assert_eq!(FakeRuntime::now(), start);
@@ -2391,13 +2593,6 @@ mod tests {
     #[test]
     fn fake_runtime_deferred_prefill_error_preserves_zero_entropy_paths_and_aborts_post_wake_followups()
      {
-        use std::net::{Ipv4Addr, Ipv6Addr};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        use crate::dns::cache::{CacheEntryMeta, CacheKey, CacheScope, PositiveEntryInput};
-        use crate::dns::hosts::HostsTable;
-        use crate::dns::wire::{DnsClass, Name, Rdata, Record, RecordType};
-
         #[derive(Clone, Copy)]
         enum MockReplyKind {
             Answer,
@@ -2469,7 +2664,7 @@ mod tests {
         impl DnsTransport for MockReplyTransport {
             type UdpSocket = MockUdpSocket;
             type Sleep = FakeSleep;
-            type TcpStream = super::super::transport::AsyncIoTcpStream;
+            type TcpStream = AsyncIoTcpStream;
 
             fn now() -> Instant {
                 FakeRuntime::now()
@@ -2568,16 +2763,9 @@ mod tests {
                 .with_attempts(1)
                 .with_cache_max_entries(16);
             let snapshot = SystemConfigSnapshot { config, hosts };
-            let state = Arc::new(DnsResolverState {
-                system_config: SystemConfig::from_snapshot(snapshot),
-                cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(16)),
-                tracker: SharedServerTracker::new(),
-                machine_config: LookupMachineConfig::default(),
-                pool: Arc::new(DnsConnPool::new()),
-                #[cfg(any(feature = "dot", feature = "doh"))]
-                tls: Arc::new(DnsTlsConfig::default_lazy()),
-            });
+            let state = DnsResolverState::from_snapshot_for_harness(snapshot, 16);
             let cached_name = Name::from_ascii("cached-hit.test.").unwrap();
+            let timeline = state.timeline(|| start);
             state.cache.insert_positive(
                 CacheKey::new(cached_name.clone(), RecordType::A, CacheScope::Global),
                 PositiveEntryInput {
@@ -2594,7 +2782,7 @@ mod tests {
                         authenticated_data: false,
                     },
                 },
-                start,
+                timeline.at(start),
             );
 
             // (a) Entropy-free lookups succeed even when `prefill()` fails.
@@ -2608,7 +2796,7 @@ mod tests {
                 ));
                 assert_eq!(
                     match ip_res {
-                        LookupResult::Addresses(Ok(addrs)) => addrs,
+                        DriverResult::Addresses(Ok(addrs)) => addrs,
                         other => panic!("expected IP literal success, got {other:?}"),
                     },
                     vec!["192.0.2.1:443".parse::<SocketAddr>().unwrap()]
@@ -2626,7 +2814,7 @@ mod tests {
                 ));
                 assert_eq!(
                     match hosts_res {
-                        LookupResult::Addresses(Ok(addrs)) => addrs,
+                        DriverResult::Addresses(Ok(addrs)) => addrs,
                         other => panic!("expected hosts hit success, got {other:?}"),
                     },
                     vec!["192.0.2.42:443".parse::<SocketAddr>().unwrap()]
@@ -2644,7 +2832,7 @@ mod tests {
                 ));
                 assert_eq!(
                     match cache_res {
-                        LookupResult::Addresses(Ok(addrs)) => addrs,
+                        DriverResult::Addresses(Ok(addrs)) => addrs,
                         other => panic!("expected cache hit success, got {other:?}"),
                     },
                     vec!["192.0.2.99:443".parse::<SocketAddr>().unwrap()]
@@ -2664,17 +2852,13 @@ mod tests {
                         .with_timeout(Duration::from_secs(2))
                         .with_attempts(1)
                         .with_cache_max_entries(0);
-                    let doh_state = Arc::new(DnsResolverState {
-                        system_config: SystemConfig::from_snapshot(SystemConfigSnapshot {
+                    let doh_state = DnsResolverState::from_snapshot_for_harness(
+                        SystemConfigSnapshot {
                             config: doh_config,
                             hosts: Default::default(),
-                        }),
-                        cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
-                        tracker: SharedServerTracker::new(),
-                        machine_config: LookupMachineConfig::default(),
-                        pool: Arc::new(DnsConnPool::new()),
-                        tls: Arc::new(DnsTlsConfig::default_lazy()),
-                    });
+                        },
+                        0,
+                    );
                     let doh_res = rt.block_on(drive_lookup_machine_with_rng::<MockReplyTransport>(
                         doh_state,
                         DriverMode::Resolve(
@@ -2686,7 +2870,7 @@ mod tests {
                     ));
                     assert_eq!(st.tcp_connects.load(Ordering::SeqCst), 1);
                     match doh_res {
-                        LookupResult::Addresses(Err(err)) => {
+                        DriverResult::Addresses(Err(err)) => {
                             assert!(
                                 !err.to_string().contains("DNS cryptographic RNG failed"),
                                 "DoH (id = 0) must not fail on RNG error: {err:?}"
@@ -2723,7 +2907,7 @@ mod tests {
                     GetrandomDnsRng::failing_after_refills(1, getrandom::Error::UNSUPPORTED),
                 ));
                 let addrs = match res {
-                    LookupResult::Addresses(Ok(addrs)) => addrs,
+                    DriverResult::Addresses(Ok(addrs)) => addrs,
                     other => panic!("expected final answers to survive prefill error: {other:?}"),
                 };
                 assert_eq!(addrs.len(), 2);
@@ -2747,7 +2931,7 @@ mod tests {
                     GetrandomDnsRng::failing_after_refills(1, getrandom::Error::UNSUPPORTED),
                 ));
                 match res {
-                    LookupResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
+                    DriverResult::Addresses(Err(err)) => assert_rng_permanent_dns_error(&err),
                     other => panic!("expected post-wake TC=1 RNG failure, got {other:?}"),
                 }
                 assert_eq!(
@@ -2775,16 +2959,6 @@ mod tests {
         //# if the ordering of a cached list of destination addresses is possibly
         //# stale, then it MUST ensure that the destination address ordering
         //# returned to the application is no more than one second out of date.
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-        use crate::dns::config::{DnsConfig, LookupSource, NameServer, SystemConfigSnapshot};
-        use crate::dns::wire::{
-            DnsClass, Header, Message, Opcode, Rcode, Rdata, Record, RecordType, WireMode,
-            decode_message, encode_message,
-        };
-        use crate::runtime::RuntimeCompletion;
-        use crate::runtime::fake::{FakeRuntime, FakeSleep};
-
         struct ProbeTestState {
             v6_reachable: AtomicBool,
             hang_probe: AtomicBool,
@@ -2806,7 +2980,7 @@ mod tests {
         impl DnsTransport for RouteProbeMockTransport {
             type UdpSocket = RouteProbeMockUdp;
             type Sleep = FakeSleep;
-            type TcpStream = crate::dns::driver::transport::AsyncIoTcpStream;
+            type TcpStream = AsyncIoTcpStream;
 
             fn now() -> Instant {
                 FakeRuntime::now()
@@ -2942,18 +3116,13 @@ mod tests {
                 .with_timeout(Duration::from_secs(2))
                 .with_attempts(1)
                 .with_cache_max_entries(64);
-            let state = Arc::new(DnsResolverState {
-                system_config: SystemConfig::from_snapshot(SystemConfigSnapshot {
+            let state = DnsResolverState::from_snapshot_for_harness(
+                SystemConfigSnapshot {
                     config,
                     hosts: Default::default(),
-                }),
-                cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(64)),
-                tracker: SharedServerTracker::new(),
-                machine_config: LookupMachineConfig::default(),
-                pool: Arc::new(DnsConnPool::new()),
-                #[cfg(any(feature = "dot", feature = "doh"))]
-                tls: Arc::new(DnsTlsConfig::default_lazy()),
-            });
+                },
+                64,
+            );
 
             // 1. Cold dual-stack lookup while IPv6 is unreachable: IPv4 sorts first (Rule 1).
             let first = rt.block_on(drive_lookup_machine::<RouteProbeMockTransport>(
@@ -2963,7 +3132,7 @@ mod tests {
             ));
             assert!(matches!(
                 first,
-                LookupResult::Addresses(Ok(ref addrs))
+                DriverResult::Addresses(Ok(ref addrs))
                     if addrs == &[
                         "198.51.100.10:443".parse().unwrap(),
                         "[2001:db8::10]:443".parse().unwrap(),
@@ -2982,7 +3151,7 @@ mod tests {
             ));
             assert!(matches!(
                 second,
-                LookupResult::Addresses(Ok(ref addrs))
+                DriverResult::Addresses(Ok(ref addrs))
                     if addrs == &[
                         "[2001:db8::10]:443".parse().unwrap(),
                         "198.51.100.10:443".parse().unwrap(),
@@ -3013,7 +3182,7 @@ mod tests {
             rt.advance_and_drive(Duration::from_millis(50));
             assert!(matches!(
                 rt.poll_until_stalled(timed_fut.as_mut()),
-                Poll::Ready(LookupResult::Addresses(Err(AioductError::Timeout)))
+                Poll::Ready(DriverResult::Addresses(Err(AioductError::Timeout)))
             ));
             assert_eq!(rt.pending_timers(), 0);
 
@@ -3023,24 +3192,19 @@ mod tests {
             let disabled_cfg = DnsConfig::from_name_servers([server])
                 .with_lookup_order([LookupSource::Dns])
                 .with_address_selection(false);
-            let disabled_state = Arc::new(DnsResolverState {
-                system_config: SystemConfig::from_snapshot(SystemConfigSnapshot {
+            let disabled_state = DnsResolverState::from_snapshot_for_harness(
+                SystemConfigSnapshot {
                     config: disabled_cfg,
                     hosts: Default::default(),
-                }),
-                cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
-                tracker: SharedServerTracker::new(),
-                machine_config: LookupMachineConfig::default(),
-                pool: Arc::new(DnsConnPool::new()),
-                #[cfg(any(feature = "dot", feature = "doh"))]
-                tls: Arc::new(DnsTlsConfig::default_lazy()),
-            });
+                },
+                0,
+            );
             let disabled_res = rt.block_on(drive_lookup_machine::<RouteProbeMockTransport>(
                 disabled_state,
                 DriverMode::Resolve(ResolveRequest::new("fresh.example.", 443)),
                 None,
             ));
-            assert!(matches!(disabled_res, LookupResult::Addresses(Ok(ref a)) if a.len() == 2));
+            assert!(matches!(disabled_res, DriverResult::Addresses(Ok(ref a)) if a.len() == 2));
             assert_eq!(
                 probe_state.route_probes.load(Ordering::SeqCst),
                 before_probes
@@ -3058,18 +3222,13 @@ mod tests {
                 ])
                 .with_lookup_order([LookupSource::Files])
                 .with_address_selection(true);
-            let big_state = Arc::new(DnsResolverState {
-                system_config: SystemConfig::from_snapshot(SystemConfigSnapshot {
+            let big_state = DnsResolverState::from_snapshot_for_harness(
+                SystemConfigSnapshot {
                     config: big_cfg,
-                    hosts: crate::dns::hosts::HostsTable::parse(&big_hosts_text),
-                }),
-                cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
-                tracker: SharedServerTracker::new(),
-                machine_config: LookupMachineConfig::default(),
-                pool: Arc::new(DnsConnPool::new()),
-                #[cfg(any(feature = "dot", feature = "doh"))]
-                tls: Arc::new(DnsTlsConfig::default_lazy()),
-            });
+                    hosts: HostsTable::parse(&big_hosts_text),
+                },
+                0,
+            );
             let probes_before_big = probe_state.route_probes.load(Ordering::SeqCst);
             let mut big_fut = std::pin::pin!(drive_lookup_machine::<RouteProbeMockTransport>(
                 Arc::clone(&big_state),
@@ -3090,7 +3249,7 @@ mod tests {
             // Subsequent poll completes the remaining 4 destinations cleanly.
             assert!(matches!(
                 rt.poll_until_stalled(big_fut.as_mut()),
-                Poll::Ready(LookupResult::Addresses(Ok(ref a))) if a.len() == 20
+                Poll::Ready(DriverResult::Addresses(Ok(ref a))) if a.len() == 20
             ));
             assert_eq!(
                 probe_state.route_probes.load(Ordering::SeqCst) - probes_before_big,
@@ -3110,17 +3269,17 @@ mod tests {
             rt.advance_and_drive(Duration::from_millis(10));
             assert!(matches!(
                 rt.poll_until_stalled(mid_fut.as_mut()),
-                Poll::Ready(LookupResult::Addresses(Err(AioductError::Timeout)))
+                Poll::Ready(DriverResult::Addresses(Err(AioductError::Timeout)))
             ));
             assert_eq!(rt.pending_timers(), 0);
 
             // Direct `run_route_probe` check when deadline is already reached returns TimedOut.
-            let past = FakeRuntime::now();
+            let probe_timeline = Timeline::new(FakeRuntime::now());
             assert!(matches!(
                 rt.block_on(run_route_probe::<RouteProbeMockTransport>(
                     RouteProbeId::from_raw(1),
                     vec!["198.51.100.1:443".parse().unwrap()],
-                    Some(past),
+                    Some(MonoDeadline::new(probe_timeline, MonoTime::ZERO)),
                 )),
                 RouteProbeOutcome::TimedOut
             ));
@@ -3130,15 +3289,14 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[tokio::test(start_paused = true)]
     async fn tokio_paused_time_advances_dns_driver_without_busy_spin() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         use crate::dns::driver::transport::TokioTransport;
 
-        // 1. SleepUntil<TokioTransport> advances cleanly with zero busy-spin.
+        // 1. SleepUntil<TokioTransport> and SleepUntilMono<TokioTransport>
+        //    advance cleanly with zero busy-spin.
         let polls = Arc::new(AtomicUsize::new(0));
         let polls_check = Arc::clone(&polls);
         let end = TokioTransport::now() + Duration::from_secs(30);
-        let mut timer = std::pin::pin!(SleepUntil::<TokioTransport>::new(end));
+        let mut timer = pin!(SleepUntil::<TokioTransport>::new(end));
         poll_fn(|cx| {
             polls_check.fetch_add(1, Ordering::SeqCst);
             timer.as_mut().poll(cx)
@@ -3151,15 +3309,35 @@ mod tests {
             polls.load(Ordering::SeqCst)
         );
 
-        // 2. race_until_deadline::<TokioTransport, _> fires at virtual deadline.
-        let race_end = TokioTransport::now() + Duration::from_secs(10);
-        let timed_out: Option<()> =
-            race_until_deadline::<TokioTransport, _>(race_end, std::future::pending()).await;
-        assert!(timed_out.is_none());
-        assert_eq!(TokioTransport::now(), race_end);
+        let timeline = Timeline::new(TokioTransport::now());
+        let mono_polls = Arc::new(AtomicUsize::new(0));
+        let mono_polls_check = Arc::clone(&mono_polls);
+        let mono_end_instant = TokioTransport::now() + Duration::from_secs(20);
+        let mono_deadline = MonoDeadline::new(timeline, timeline.at(mono_end_instant));
+        let mut mono_timer = pin!(mono_deadline.sleep::<TokioTransport>());
+        poll_fn(|cx| {
+            mono_polls_check.fetch_add(1, Ordering::SeqCst);
+            mono_timer.as_mut().poll(cx)
+        })
+        .await;
+        assert_eq!(TokioTransport::now(), mono_end_instant);
+        assert!(
+            mono_polls.load(Ordering::SeqCst) <= 2,
+            "SleepUntilMono<TokioTransport> must not busy-spin under paused Tokio time (polled {} times)",
+            mono_polls.load(Ordering::SeqCst)
+        );
 
-        // 3. Full DNS driver loop (resolve + endpoints) times out cleanly on a
-        //    silent socket under paused Tokio time without spinning on wall clock.
+        // 2. MonoDeadline::race fires at virtual deadline.
+        let mono_race_end = TokioTransport::now() + Duration::from_secs(10);
+        let mono_timed_out: Option<()> = MonoDeadline::new(timeline, timeline.at(mono_race_end))
+            .race::<TokioTransport, _>(pending())
+            .await;
+        assert!(mono_timed_out.is_none());
+        assert_eq!(TokioTransport::now(), mono_race_end);
+
+        // 3. Full DNS driver loop (resolve + endpoints + service binding) times
+        //    out cleanly on a silent socket under paused Tokio time without
+        //    spinning on wall clock.
         let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
         let config =
             DnsConfig::from_name_servers([NameServer::udp(silent.local_addr().unwrap()).unwrap()])
@@ -3171,15 +3349,7 @@ mod tests {
             config,
             hosts: Default::default(),
         };
-        let state = Arc::new(DnsResolverState {
-            system_config: SystemConfig::from_snapshot(snapshot),
-            cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(0)),
-            tracker: SharedServerTracker::new(),
-            machine_config: LookupMachineConfig::default(),
-            pool: Arc::new(DnsConnPool::new()),
-            #[cfg(any(feature = "dot", feature = "doh"))]
-            tls: Arc::new(DnsTlsConfig::default_lazy()),
-        });
+        let state = DnsResolverState::from_snapshot_for_harness(snapshot, 0);
 
         let resolve_deadline = TokioTransport::now() + Duration::from_secs(5);
         let resolve_res = drive_lookup_machine::<TokioTransport>(
@@ -3194,13 +3364,13 @@ mod tests {
         .await;
         assert!(matches!(
             resolve_res,
-            LookupResult::Addresses(Err(AioductError::Timeout))
+            DriverResult::Addresses(Err(AioductError::Timeout))
         ));
         assert!(TokioTransport::now() >= resolve_deadline);
 
         let ep_deadline = TokioTransport::now() + Duration::from_secs(5);
         let mut stream = drive_endpoints::<TokioTransport>(
-            state,
+            Arc::clone(&state),
             EndpointQuery {
                 host: "paused-tokio-ep.test.".to_owned(),
                 port: 443,
@@ -3215,6 +3385,394 @@ mod tests {
         ));
         assert!(stream.next().await.is_none());
         assert!(TokioTransport::now() >= ep_deadline);
+
+        let sb_deadline = TokioTransport::now() + Duration::from_secs(5);
+        let sb_res = run_service_binding::<TokioTransport>(
+            state,
+            ServiceBindingQuery::https("paused-tokio-sb.test.", 443)
+                .with_deadline(Some(sb_deadline)),
+            None,
+        )
+        .await;
+        assert!(matches!(sb_res, Err(AioductError::Timeout)));
+        assert!(TokioTransport::now() >= sb_deadline);
+    }
+
+    #[test]
+    fn sleep_until_mono_segments_far_future_handles_early_wake_and_parks_mono_max() {
+        FakeRuntime::enter(|rt| {
+            // 1. Early-waking underlying timer re-arms and cooperatively yields
+            //    until virtual clock reaches target (zero busy-spin).
+            with_scripted_cfg(
+                ScriptedConfig {
+                    sleep: ScriptedSleepMode::ImmediateEarlyWake,
+                    connect: ScriptedConnectMode::Ok,
+                    send: ScriptedSendMode::RetryEintr,
+                },
+                || {
+                    let timeline = Timeline::new(FakeRuntime::now());
+                    let target = MonoTime::ZERO.plus(Duration::from_millis(10));
+                    let dl = MonoDeadline::new(timeline, target);
+                    let waker_counter = CountingWaker::new();
+                    let waker = Waker::from(Arc::clone(&waker_counter));
+                    let mut cx = Context::from_waker(&waker);
+
+                    let mut timer = pin!(dl.sleep::<ScriptedTransport>());
+                    assert!(timer.as_mut().poll(&mut cx).is_pending());
+                    assert_eq!(waker_counter.count(), 1);
+                    rt.advance(Duration::from_millis(10));
+                    assert!(timer.as_mut().poll(&mut cx).is_ready());
+                },
+            );
+
+            // 2. Reachable far-future deadline (> MAX_SLEEP_SEGMENT) fires at
+            //    the exact target across bounded segments, while unreachable
+            //    `MonoTime::MAX` parks with zero timer and zero waker wakes.
+            with_scripted_cfg(
+                ScriptedConfig {
+                    sleep: ScriptedSleepMode::FakeClock,
+                    connect: ScriptedConnectMode::Ok,
+                    send: ScriptedSendMode::RetryEintr,
+                },
+                || {
+                    let start = FakeRuntime::now();
+                    let timeline = Timeline::new(start);
+                    let waker_counter = CountingWaker::new();
+                    let waker = Waker::from(Arc::clone(&waker_counter));
+                    let mut cx = Context::from_waker(&waker);
+
+                    let long_dur = MAX_SLEEP_SEGMENT + Duration::from_secs(37);
+                    let target = MonoTime::ZERO.plus(long_dur);
+                    let mut timer =
+                        pin!(MonoDeadline::new(timeline, target).sleep::<ScriptedTransport>());
+                    assert!(timer.as_mut().poll(&mut cx).is_pending());
+                    assert_eq!(rt.pending_timers(), 1);
+
+                    rt.advance(MAX_SLEEP_SEGMENT);
+                    assert!(timer.as_mut().poll(&mut cx).is_pending());
+                    assert_eq!(rt.pending_timers(), 1);
+
+                    rt.advance(Duration::from_secs(36));
+                    assert!(timer.as_mut().poll(&mut cx).is_pending());
+
+                    rt.advance(Duration::from_secs(1));
+                    assert!(timer.as_mut().poll(&mut cx).is_ready());
+                    assert_eq!(FakeRuntime::now(), start + long_dur);
+                    assert_eq!(rt.pending_timers(), 0);
+
+                    {
+                        let mut race = pin!(
+                            MonoDeadline::new(timeline, MonoTime::MAX)
+                                .race::<ScriptedTransport, _>(pending::<u32>())
+                        );
+                        assert!(race.as_mut().poll(&mut cx).is_pending());
+                        assert_eq!(rt.pending_timers(), 1);
+                        rt.advance(MAX_SLEEP_SEGMENT);
+                        assert!(race.as_mut().poll(&mut cx).is_pending());
+                        rt.advance(Duration::MAX);
+                        let wakes_before_park = waker_counter.count();
+                        assert!(race.as_mut().poll(&mut cx).is_pending());
+                        assert_eq!(
+                            rt.pending_timers(),
+                            0,
+                            "unreachable deadline at Instant::MAX must park without arming"
+                        );
+                        assert_eq!(
+                            waker_counter.count(),
+                            wakes_before_park,
+                            "parking on unreachable deadline must not self-wake or busy-spin"
+                        );
+                    }
+                    assert_eq!(rt.pending_timers(), 0);
+                },
+            );
+        });
+    }
+
+    #[test]
+    fn lazy_timeline_anchors_inside_fake_runtime_and_materializes_valid_until() {
+        static UDP_SENDS: AtomicUsize = AtomicUsize::new(0);
+
+        struct TimedMockSocket {
+            pending_reply: Mutex<Vec<u8>>,
+        }
+
+        struct TimedMockTransport;
+
+        impl DnsTransport for TimedMockTransport {
+            type UdpSocket = TimedMockSocket;
+            type Sleep = FakeSleep;
+            type TcpStream = AsyncIoTcpStream;
+
+            fn now() -> Instant {
+                FakeRuntime::now()
+            }
+
+            fn sleep_until(deadline: Instant) -> Self::Sleep {
+                FakeRuntime::sleep_until(deadline)
+            }
+
+            async fn udp_connect(_server: SocketAddr) -> io::Result<Self::UdpSocket> {
+                Ok(TimedMockSocket {
+                    pending_reply: Mutex::new(Vec::new()),
+                })
+            }
+
+            async fn udp_send(
+                sock: &Self::UdpSocket,
+                packet: Vec<u8>,
+            ) -> (io::Result<usize>, Vec<u8>) {
+                UDP_SENDS.fetch_add(1, Ordering::SeqCst);
+                let req = decode_message(&packet, WireMode::Unicast).unwrap();
+                let q = &req.questions[0];
+                let answer = match q.qtype {
+                    RecordType::A => Record::new(
+                        q.qname.clone(),
+                        DnsClass::In,
+                        45,
+                        Rdata::A(Ipv4Addr::new(192, 0, 2, 77)),
+                    ),
+                    RecordType::Https => Record::new(
+                        q.qname.clone(),
+                        DnsClass::In,
+                        75,
+                        Rdata::Https(SvcbRecord {
+                            priority: 1,
+                            target_name: Name::root(),
+                            params: vec![SvcParam::Alpn(vec![b"h2".to_vec()])],
+                        }),
+                    ),
+                    other => panic!("unexpected qtype {other:?}"),
+                };
+                let mut hdr = Header::new_query(req.header.id);
+                hdr.qr = true;
+                hdr.rd = true;
+                hdr.ra = true;
+                hdr.opcode = Opcode::Query;
+                hdr.rcode = Rcode::NoError;
+                let reply = encode_message(
+                    &Message {
+                        header: hdr,
+                        questions: req.questions.clone(),
+                        answers: vec![answer],
+                        authorities: vec![],
+                        additionals: vec![],
+                        edns: None,
+                    },
+                    WireMode::Unicast,
+                )
+                .unwrap();
+                *sock.pending_reply.lock() = reply;
+                (Ok(packet.len()), packet)
+            }
+
+            async fn udp_recv(
+                sock: &Self::UdpSocket,
+                mut buf: Vec<u8>,
+            ) -> (io::Result<usize>, Vec<u8>) {
+                let data = sock.pending_reply.lock().clone();
+                buf.clear();
+                buf.extend_from_slice(&data);
+                (Ok(buf.len()), buf)
+            }
+
+            async fn tcp_exchange(
+                _server: SocketAddr,
+                _query: FramedDnsQuery,
+            ) -> Result<Vec<u8>, DnsError> {
+                Err(DnsError::UnsupportedTransport)
+            }
+
+            async fn tcp_connect(_server: SocketAddr) -> io::Result<Self::TcpStream> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+        }
+
+        // Construct resolver state OUTSIDE `FakeRuntime::enter` — timeline must
+        // stay unanchored (never sampling wall-clock `Instant::now()`).
+        let server = NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap();
+        let config = DnsConfig::from_name_servers([server])
+            .with_lookup_order([LookupSource::Dns])
+            .with_timeout(Duration::from_secs(5))
+            .with_attempts(1)
+            .with_cache_max_entries(16);
+        let state = DnsResolverState::from_snapshot_for_harness(
+            SystemConfigSnapshot {
+                config,
+                hosts: Default::default(),
+            },
+            16,
+        );
+        assert!(
+            state.anchored_timeline().is_none(),
+            "constructing DnsResolverState must not eagerly sample an ambient clock"
+        );
+
+        UDP_SENDS.store(0, Ordering::SeqCst);
+
+        FakeRuntime::enter(|rt| {
+            // Advance virtual clock far ahead of wall clock so any ambient-clock
+            // leak would fail exact `valid_until` assertions immediately.
+            rt.advance(Duration::from_secs(120));
+            let t_ep = FakeRuntime::now();
+
+            // 0. An already-expired deadline short-circuits with `Timeout`
+            //    without anchoring `state.timeline`.
+            let expired = rt.block_on(drive_lookup_machine::<TimedMockTransport>(
+                Arc::clone(&state),
+                DriverMode::Resolve(
+                    ResolveRequest::new("already-expired.test.", 443)
+                        .with_address_family(AddressFamily::Ipv4Only)
+                        .with_deadline(Some(t_ep - Duration::from_secs(1))),
+                ),
+                None,
+            ));
+            assert!(matches!(
+                expired,
+                DriverResult::Addresses(Err(AioductError::Timeout))
+            ));
+            assert!(
+                state.anchored_timeline().is_none(),
+                "pre-expired deadline must not anchor DnsResolverState::timeline"
+            );
+            assert_eq!(UDP_SENDS.load(Ordering::SeqCst), 0);
+
+            // 1. Streaming endpoint lookup anchors `state.timeline` at `t_ep`
+            //    and materializes exact virtual `valid_until == t_ep + 45s`.
+            let mut stream = drive_endpoints::<TimedMockTransport>(
+                Arc::clone(&state),
+                EndpointQuery {
+                    host: "timeline-ep.test.".to_owned(),
+                    port: 443,
+                    address_family: AddressFamily::Ipv4Only,
+                    selection: EndpointSelection::Initial,
+                    deadline: Some(t_ep + Duration::from_secs(10)),
+                },
+            );
+            let first = rt.block_on(stream.next()).unwrap().unwrap();
+            assert!(rt.block_on(stream.next()).is_none());
+            assert_eq!(state.anchored_timeline().unwrap().origin(), t_ep);
+            assert!(matches!(
+                first.outcome,
+                EndpointOutcome::Addresses(ref addrs)
+                    if addrs == &["192.0.2.77:443".parse::<SocketAddr>().unwrap()]
+            ));
+            assert_eq!(first.valid_until, Some(t_ep + Duration::from_secs(45)));
+            assert_eq!(UDP_SENDS.load(Ordering::SeqCst), 1);
+
+            // 2. Advance 10s -> ServiceBinding lookup reuses the same anchored
+            //    timeline and materializes exact virtual `valid_until == t_sb + 75s`.
+            rt.advance(Duration::from_secs(10));
+            let t_sb = FakeRuntime::now();
+            let sb_ans = rt
+                .block_on(run_service_binding::<TimedMockTransport>(
+                    Arc::clone(&state),
+                    ServiceBindingQuery::https("timeline-sb.test.", 443)
+                        .with_deadline(Some(t_sb + Duration::from_secs(10))),
+                    None,
+                ))
+                .unwrap();
+            assert_eq!(sb_ans.endpoints.len(), 1);
+            assert_eq!(sb_ans.valid_until, Some(t_sb + Duration::from_secs(75)));
+            assert_eq!(UDP_SENDS.load(Ordering::SeqCst), 2);
+
+            // 3. Cached repeat of both lookups after another 10s sends zero
+            //    additional packets and preserves the exact original `valid_until`.
+            rt.advance(Duration::from_secs(10));
+            let mut cached_stream = drive_endpoints::<TimedMockTransport>(
+                Arc::clone(&state),
+                EndpointQuery {
+                    host: "timeline-ep.test.".to_owned(),
+                    port: 443,
+                    address_family: AddressFamily::Ipv4Only,
+                    selection: EndpointSelection::Initial,
+                    deadline: None,
+                },
+            );
+            let cached_ep = rt.block_on(cached_stream.next()).unwrap().unwrap();
+            assert!(rt.block_on(cached_stream.next()).is_none());
+            assert_eq!(cached_ep.valid_until, Some(t_ep + Duration::from_secs(45)));
+
+            let cached_sb = rt
+                .block_on(run_service_binding::<TimedMockTransport>(
+                    Arc::clone(&state),
+                    ServiceBindingQuery::https("timeline-sb.test.", 443),
+                    None,
+                ))
+                .unwrap();
+            assert_eq!(cached_sb.valid_until, Some(t_sb + Duration::from_secs(75)));
+            assert_eq!(UDP_SENDS.load(Ordering::SeqCst), 2);
+            assert_eq!(rt.pending_timers(), 0);
+
+            // 4. Advance virtual clock within 5s of host `Instant::MAX`:
+            //    TTL = 45s / 75s overflow host `Instant` and must clamp
+            //    monotonically to `host_max` via `to_instant_clamped` without
+            //    panicking; at `host_max`, a hanging query parks cleanly with
+            //    zero timers and zero self-wakes.
+            let anchored = state.anchored_timeline().unwrap();
+            let host_max = anchored.to_instant_clamped(MonoTime::MAX);
+            let near_max = host_max - Duration::from_secs(5);
+            rt.advance(near_max.saturating_duration_since(FakeRuntime::now()));
+            assert_eq!(FakeRuntime::now(), near_max);
+
+            let mut max_stream = drive_endpoints::<TimedMockTransport>(
+                Arc::clone(&state),
+                EndpointQuery {
+                    host: "near-max-ep.test.".to_owned(),
+                    port: 443,
+                    address_family: AddressFamily::Ipv4Only,
+                    selection: EndpointSelection::Initial,
+                    deadline: None,
+                },
+            );
+            let clamped_ep = rt.block_on(max_stream.next()).unwrap().unwrap();
+            assert!(rt.block_on(max_stream.next()).is_none());
+            assert_eq!(clamped_ep.valid_until, Some(host_max));
+
+            let clamped_sb = rt
+                .block_on(run_service_binding::<TimedMockTransport>(
+                    Arc::clone(&state),
+                    ServiceBindingQuery::https("near-max-sb.test.", 443),
+                    None,
+                ))
+                .unwrap();
+            assert_eq!(clamped_sb.valid_until, Some(host_max));
+
+            rt.advance(Duration::from_secs(5));
+            assert_eq!(FakeRuntime::now(), host_max);
+            with_scripted_cfg(
+                ScriptedConfig {
+                    sleep: ScriptedSleepMode::FakeClock,
+                    connect: ScriptedConnectMode::Hang,
+                    send: ScriptedSendMode::Hang,
+                },
+                || {
+                    let waker_counter = CountingWaker::new();
+                    let waker = Waker::from(Arc::clone(&waker_counter));
+                    let mut cx = Context::from_waker(&waker);
+                    let mut hanging = pin!(drive_lookup_machine::<ScriptedTransport>(
+                        Arc::clone(&state),
+                        DriverMode::Resolve(
+                            ResolveRequest::new("at-host-max.test.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        ),
+                        None,
+                    ));
+                    assert!(hanging.as_mut().poll(&mut cx).is_pending());
+                    assert_eq!(
+                        rt.pending_timers(),
+                        0,
+                        "unreachable attempt timeout at Instant::MAX must park without arming"
+                    );
+                    assert_eq!(
+                        waker_counter.count(),
+                        0,
+                        "parking at Instant::MAX must not self-wake or busy-spin"
+                    );
+                },
+            );
+            assert_eq!(rt.pending_timers(), 0);
+        });
     }
 }
 
@@ -3237,14 +3795,10 @@ pub(crate) mod fuzz_harness {
     use crate::AddressFamily;
     use crate::dns::DnsError;
     use crate::dns::addr_select::SourceAddressInfo;
-    use crate::dns::cache::{DnsCacheConfig, SharedDnsCache};
     use crate::dns::config::{
         DnsConfig, LookupSource, NameServer, NameServerProtocol, SystemConfigSnapshot,
     };
-    use crate::dns::machine::lookup::LookupMachineConfig;
     use crate::dns::resolver::DnsResolverState;
-    use crate::dns::servers::SharedServerTracker;
-    use crate::dns::system_conf::reloader::SystemConfig;
     use crate::dns::wire::{
         DnsClass, Header, Message, Name, Rcode, Rdata, Record, RecordType, SoaRecord, WireMode,
         decode_message, encode_message,
@@ -3941,15 +4495,7 @@ pub(crate) mod fuzz_harness {
             config,
             hosts: Default::default(),
         };
-        Arc::new(DnsResolverState {
-            system_config: SystemConfig::from_snapshot(snapshot),
-            cache: SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(max_entries)),
-            tracker: SharedServerTracker::new(),
-            machine_config: LookupMachineConfig::default(),
-            pool: Arc::new(super::DnsConnPool::new()),
-            #[cfg(any(feature = "dot", feature = "doh"))]
-            tls: Arc::new(super::DnsTlsConfig::default_lazy()),
-        })
+        DnsResolverState::from_snapshot_for_harness(snapshot, max_entries)
     }
 
     fn verify_addr_consistency(addrs: &[SocketAddr], port: u16, family: AddressFamily) {

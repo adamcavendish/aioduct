@@ -411,17 +411,31 @@ impl ServiceBindingAnswer {
     /// Look up Additional-section or cached addresses for `target`
     /// (case-insensitive, with or without a trailing dot).
     pub fn additional_addresses_for(&self, target: &str) -> &[IpAddr] {
-        if let Some(addrs) = self.additional_addresses.get(target) {
-            return addrs.as_slice();
-        }
-        let mut normalized = target.to_ascii_lowercase();
-        if !has_unescaped_trailing_dot(&normalized) {
-            normalized.push('.');
-        }
-        self.additional_addresses
-            .get(&normalized)
-            .map_or(&[], Vec::as_slice)
+        lookup_additional_addresses(&self.additional_addresses, target)
     }
+}
+
+/// Case-insensitive lookup for Additional-section or cached addresses in an
+/// `additional_addresses` map, normalizing missing trailing dots while
+/// preserving escaped trailing dots (`\.`).
+///
+/// Shared between public [`ServiceBindingAnswer::additional_addresses_for`] and
+/// internal `dns::machine::lookup::LookupServiceBindingAnswer` test/fuzz
+/// assertions.
+pub(crate) fn lookup_additional_addresses<'a>(
+    additional_addresses: &'a BTreeMap<String, Vec<IpAddr>>,
+    target: &str,
+) -> &'a [IpAddr] {
+    if let Some(addrs) = additional_addresses.get(target) {
+        return addrs.as_slice();
+    }
+    let mut normalized = target.to_ascii_lowercase();
+    if !has_unescaped_trailing_dot(&normalized) {
+        normalized.push('.');
+    }
+    additional_addresses
+        .get(&normalized)
+        .map_or(&[], Vec::as_slice)
 }
 
 fn has_unescaped_trailing_dot(s: &str) -> bool {

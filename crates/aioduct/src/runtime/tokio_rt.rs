@@ -16,6 +16,7 @@ use super::{
     BlockingRuntime, ConnectorLocal, EndpointPlan, EndpointQuery, Resolve, ResolvePlan,
     ResolveRequest, RuntimeCompletion, RuntimePoll, TransportLifetime,
 };
+use crate::core::time::{MonoTime, Timeline};
 
 /// Tokio async runtime implementation.
 ///
@@ -66,10 +67,8 @@ impl RuntimeCompletion for TokioRuntime {
     }
 
     fn sleep(duration: Duration) -> Self::Sleep {
-        let timeline = crate::core::time::Timeline::new(Self::now());
-        let end = crate::core::time::MonoTime::ZERO
-            .checked_add(duration)
-            .unwrap_or(crate::core::time::MonoTime::MAX);
+        let timeline = Timeline::new(Self::now());
+        let end = MonoTime::ZERO.saturating_add(duration);
         TokioSleep {
             timeline,
             end,
@@ -78,7 +77,7 @@ impl RuntimeCompletion for TokioRuntime {
     }
 
     fn sleep_until(deadline: Instant) -> Self::Sleep {
-        let timeline = crate::core::time::Timeline::new(Self::now());
+        let timeline = Timeline::new(Self::now());
         let end = timeline.at(deadline);
         TokioSleep {
             timeline,
@@ -356,8 +355,8 @@ pin_project! {
     /// Tokio-backed sleep future using bounded segments so far-future and
     /// `Duration::MAX` waits never panic or hit OS IOCP/epoll/kqueue ceilings.
     pub struct TokioSleep {
-        timeline: crate::core::time::Timeline,
-        end: crate::core::time::MonoTime,
+        timeline: Timeline,
+        end: MonoTime,
         #[pin]
         inner: Option<tokio::time::Sleep>,
     }

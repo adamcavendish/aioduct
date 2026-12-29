@@ -76,13 +76,13 @@ pub(crate) fn poll_until_deadline<S: Future>(
 }
 
 /// Poll an optional timer future until `timeline.at(now())` reaches `end`,
-/// arming bounded segments of at most [`MAX_SLEEP_SEGMENT`] so unreachable or
-/// far-future [`MonoTime`] deadlines never overflow platform `Instant` or hit
-/// OS reactor timeout ceilings.
+/// arming bounded segments of at most [`MAX_SLEEP_SEGMENT`] so far-future
+/// [`MonoTime`] deadlines never overflow platform `Instant` or hit OS reactor
+/// timeout ceilings, and parking cleanly without arming or spinning if `end`
+/// exceeds the host platform's representable [`Instant`] range.
 pub(crate) fn poll_until_mono_deadline<S: Future>(
     mut now: impl FnMut() -> Instant,
     mut arm_until: impl FnMut(Instant) -> S,
-    mut arm_relative: impl FnMut(Duration) -> S,
     timeline: Timeline,
     end: MonoTime,
     mut timer: Pin<&mut Option<S>>,
@@ -98,18 +98,21 @@ pub(crate) fn poll_until_mono_deadline<S: Future>(
         }
         if timer.is_none() {
             let remaining = end.saturating_duration_since(now_mono);
-            let armed = if remaining <= MAX_SLEEP_SEGMENT
-                && let Some(target) = timeline.to_instant(end)
+            let target = if remaining <= MAX_SLEEP_SEGMENT
+                && let Some(exact) = timeline.to_instant(end)
             {
-                arm_until(target)
+                exact
             } else {
                 let segment = remaining.min(MAX_SLEEP_SEGMENT);
-                now_instant
-                    .checked_add(segment)
-                    .map(&mut arm_until)
-                    .unwrap_or_else(|| arm_relative(segment))
+                let Some(next_target) = now_instant.checked_add(segment) else {
+                    // Since `segment <= remaining`, `now_instant + remaining`
+                    // also overflows host `Instant`: `end` is unreachable on
+                    // this clock, so park cleanly with zero timer and zero wake.
+                    return Poll::Pending;
+                };
+                next_target
             };
-            timer.set(Some(armed));
+            timer.set(Some(arm_until(target)));
         }
         if let Some(sleep) = timer.as_mut().as_pin_mut() {
             if sleep.poll(cx).is_pending() {
@@ -139,9 +142,7 @@ pub(crate) struct SegmentedAsyncIoSleep {
 impl SegmentedAsyncIoSleep {
     pub(crate) fn after(duration: Duration) -> Self {
         let timeline = Timeline::new(Instant::now());
-        let end = MonoTime::ZERO
-            .checked_add(duration)
-            .unwrap_or(MonoTime::MAX);
+        let end = MonoTime::ZERO.saturating_add(duration);
         Self {
             timeline,
             end,
@@ -258,9 +259,7 @@ impl<R: RuntimeCompletion> SleepUntilMono<R> {
     pub(crate) fn after_from(origin: Instant, duration: Duration) -> Self {
         Self {
             timeline: Timeline::new(origin),
-            end: MonoTime::ZERO
-                .checked_add(duration)
-                .unwrap_or(MonoTime::MAX),
+            end: MonoTime::ZERO.saturating_add(duration),
             sleep: None,
         }
     }
@@ -279,7 +278,6 @@ impl<R: RuntimeCompletion> Future for SleepUntilMono<R> {
         poll_until_mono_deadline(
             R::now,
             R::sleep_until,
-            R::sleep,
             *this.timeline,
             *this.end,
             this.sleep,
@@ -695,18 +693,23 @@ mod tests {
 
             // Overflowing duration falls back cleanly to segmented `SleepUntilMono`.
             {
+                let wake_hits = Arc::new(CountingWaker::default());
+                let waker = Waker::from(Arc::clone(&wake_hits));
+                let mut wake_cx = Context::from_waker(&waker);
                 let mut overflowing = pin!(DeadlineSleep::<FakeRuntime>::after(Duration::MAX));
-                assert!(overflowing.as_mut().poll(&mut cx).is_pending());
+                assert!(overflowing.as_mut().poll(&mut wake_cx).is_pending());
                 // Advancing multiple `MAX_SLEEP_SEGMENT` chunks re-arms cleanly
                 // without completing early.
                 rt.advance(super::MAX_SLEEP_SEGMENT);
-                assert!(overflowing.as_mut().poll(&mut cx).is_pending());
+                assert!(overflowing.as_mut().poll(&mut wake_cx).is_pending());
                 rt.advance(super::MAX_SLEEP_SEGMENT);
-                assert!(overflowing.as_mut().poll(&mut cx).is_pending());
+                assert!(overflowing.as_mut().poll(&mut wake_cx).is_pending());
                 // Even if virtual clock clamps at host `Instant::MAX`, polling
-                // remains Pending without panicking or busy-spinning.
+                // parks cleanly with zero spurious wakes and zero busy-spin.
                 rt.advance(Duration::MAX);
-                assert!(overflowing.as_mut().poll(&mut cx).is_pending());
+                let before_wakes = wake_hits.0.load(Ordering::SeqCst);
+                assert!(overflowing.as_mut().poll(&mut wake_cx).is_pending());
+                assert_eq!(wake_hits.0.load(Ordering::SeqCst), before_wakes);
             }
             assert_eq!(rt.pending_timers(), 0);
         });
@@ -751,10 +754,6 @@ mod tests {
             let armed_count = std::cell::Cell::new(0usize);
             let poll = poll_until_mono_deadline(
                 || now,
-                |_| {
-                    armed_count.set(armed_count.get() + 1);
-                    std::future::ready(())
-                },
                 |_| {
                     armed_count.set(armed_count.get() + 1);
                     std::future::ready(())
