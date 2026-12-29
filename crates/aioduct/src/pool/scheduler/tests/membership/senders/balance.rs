@@ -5,6 +5,7 @@ use http_body_util::{BodyExt, Full};
 use tokio::task::yield_now;
 
 use super::*;
+use crate::core::time::MonoTime;
 use crate::error::PoolLimitKind;
 use crate::pool::ActiveStreamPermit;
 use crate::pool::scheduler::{AcquireRejection, Balance, WaiterId};
@@ -14,14 +15,14 @@ pub(super) fn scheduler(pool: &Pool) -> Scheduler<Connection> {
     pool.inner.lock().unwrap().physical.clone()
 }
 
-pub(super) fn deadlines(physical: &Scheduler<Connection>) -> BTreeSet<(Instant, WaiterId)> {
+pub(super) fn deadlines(physical: &Scheduler<Connection>) -> BTreeSet<(MonoTime, WaiterId)> {
     physical.lock().waiter_deadlines.clone()
 }
 
 pub(super) fn balanced_ticket(
     physical: &Scheduler<Connection>,
     key: &PoolKey,
-    deadline: Option<Instant>,
+    deadline: Option<MonoTime>,
 ) -> Acquire<Connection> {
     let mut request = physical.acquire_tcp(
         key.clone(),
@@ -40,8 +41,8 @@ pub(super) fn balanced_ticket(
 // Advance only the scheduler clock, between entering the lock and claiming the offer.
 pub(super) fn poll_across_cutoff(
     request: &mut Acquire<Connection>,
-    start: Instant,
-    cutoff: Instant,
+    start: MonoTime,
+    cutoff: MonoTime,
 ) -> Poll<Result<Acquired<Connection>, AcquireRejection>> {
     let mut first = Some(start);
     request.poll_with_clock(&mut Context::from_waker(Waker::noop()), || {
@@ -320,7 +321,7 @@ async fn tokio_balanced_h1_followers_require_the_same_member_generation() {
         assert!(poll(&mut waiting).is_pending());
         let _held = attach(&pool, &key, dial, make_h1_conn().await).await;
         let current = if renewed { a } else { member(1, 2) };
-        let cutoff = Instant::now() + Duration::from_secs(60);
+        let cutoff = TokioRuntime::now() + Duration::from_secs(60);
         pool.member_publisher(&key.origin)
             .publish([(&current, Some(cutoff))].into_iter())
             .run();
@@ -339,9 +340,9 @@ async fn tokio_balanced_h1_followers_require_the_same_member_generation() {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn tokio_balanced_checkout_retires_expired_h1_before_the_reaper_runs() {
-    let pool = Pool::new()
+    let pool = Pool::for_runtime::<TokioRuntime>()
         .with_idle_timeout(Duration::from_secs(10))
         .with_max_active_per_host(NonZeroUsize::new(1))
         .with_tcp_wait(None, 1, 8, |_| {})
@@ -352,14 +353,7 @@ async fn tokio_balanced_checkout_retires_expired_h1_before_the_reaper_runs() {
     pool.publish_members(&key.origin, &[a]);
     let (group, lifetime, receipt) = cache_h1(&pool, &key, a).await;
     let physical = scheduler(&pool);
-    physical
-        .lock()
-        .cached
-        .get_mut(&key)
-        .unwrap()
-        .back_mut()
-        .unwrap()
-        .idle_since = Instant::now() - Duration::from_secs(12);
+    tokio::time::advance(Duration::from_secs(12)).await;
 
     // Closing requests disposal. The physical slot stays charged until confirmed.
     let result =
@@ -431,10 +425,12 @@ async fn tokio_balanced_expired_claim_returns_cached_h1_to_the_pool() {
     let mut key = key();
     key.protocol = ProtocolHint::Http1;
     let a = member(1, 1);
-    let start = Instant::now();
-    let cutoff = start + Duration::from_secs(60);
+    let start_instant = TokioRuntime::now();
+    let cutoff_instant = start_instant + Duration::from_secs(60);
+    let start = pool.clock().at(start_instant);
+    let cutoff = pool.clock().at(cutoff_instant);
     pool.member_publisher(&key.origin)
-        .publish([(&a, Some(cutoff))].into_iter())
+        .publish([(&a, Some(cutoff_instant))].into_iter())
         .run();
     let held = open(&pool, &key).await;
     let original = held.physical_id;
@@ -456,10 +452,12 @@ async fn tokio_balanced_claim_rechecks_expiry_after_reserving_a_stream() {
         let pool = pool(1, 1, 1);
         let key = key();
         let a = member(1, 1);
-        let start = Instant::now();
-        let cutoff = start + Duration::from_secs(60);
+        let start_instant = TokioRuntime::now();
+        let cutoff_instant = start_instant + Duration::from_secs(60);
+        let start = pool.clock().at(start_instant);
+        let cutoff = pool.clock().at(cutoff_instant);
         pool.member_publisher(&key.origin)
-            .publish([(&a, Some(cutoff))].into_iter())
+            .publish([(&a, Some(cutoff_instant))].into_iter())
             .run();
         let held = open(&pool, &key).await;
         let budget = held.exchange_budget.clone().unwrap();
@@ -484,11 +482,13 @@ async fn tokio_balanced_expiry_at_claim_preserves_the_ticket_and_deadline() {
     let pool = pool(2, 1, 1);
     let key = key();
     let (a, b) = (member(1, 1), member(2, 2));
-    let start = Instant::now();
-    let cutoff = start + Duration::from_secs(30);
-    let deadline = cutoff + Duration::from_secs(30);
+    let start_instant = TokioRuntime::now();
+    let cutoff_instant = start_instant + Duration::from_secs(30);
+    let start = pool.clock().at(start_instant);
+    let cutoff = pool.clock().at(cutoff_instant);
+    let deadline = cutoff.saturating_add(Duration::from_secs(30));
     pool.member_publisher(&key.origin)
-        .publish([(&a, Some(cutoff)), (&b, None)].into_iter())
+        .publish([(&a, Some(cutoff_instant)), (&b, None)].into_iter())
         .run();
     let first = establish(&pool, &key, a, make_h2_conn().await).await;
     let second = establish(&pool, &key, b, make_h2_conn().await).await;
@@ -799,7 +799,7 @@ async fn tokio_simultaneous_h1_expiry_returns_all_offers_before_reselection() {
 
     // Returning A keeps its physical slot. Only B's unstarted dial can
     // immediately make room for C, and the oldest ticket gets first refusal.
-    let expired = Some(Instant::now());
+    let expired = Some(TokioRuntime::now());
     pool.member_publisher(&key.origin)
         .publish([(&a, expired), (&b, expired), (&c, None)].into_iter())
         .run();

@@ -339,7 +339,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                         .await?;
                     (stream, candidate, addr)
                 };
-                let handoff = dials.member_generation().map(|_| R::now());
+                let handoff = dials.member_generation().map(|_| dials.now());
                 phases.complete();
                 if let Some(owner) = &observation {
                     owner.emit_establishment_phase_completed(

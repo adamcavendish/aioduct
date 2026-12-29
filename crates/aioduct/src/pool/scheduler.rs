@@ -14,11 +14,14 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::h2_exchange::ExchangeUnavailable;
 use super::{IdleConnection, PoolKey, PoolOrigin, ProxyRoute};
+use crate::core::time::MonoTime;
+use crate::runtime::RuntimeCompletion;
 use crate::runtime::task_group::TaskGroup;
+use crate::runtime::time::{LazyMonoClock, MonoClock};
 use crate::runtime::transport::{DialTicket, DisposalReceipt};
 
 #[cfg(feature = "rustls")]
@@ -91,7 +94,7 @@ pub(crate) struct PhysicalId(u64);
 
 type WaiterId = u64;
 
-type DiscoveryTicket = (Option<Instant>, WaiterId);
+type DiscoveryTicket = (Option<MonoTime>, WaiterId);
 
 struct DiscoveryWait<T> {
     pool: Weak<Mutex<State<T>>>,
@@ -206,8 +209,8 @@ struct PhysicalRecord<T> {
     capacity: CapacityKey,
     lookup: PoolKey,
     phase: Phase,
-    created: Instant,
-    idle_since: Instant,
+    created: MonoTime,
+    idle_since: MonoTime,
     value: Option<T>,
     group: TaskGroup,
     setup_owned: bool,
@@ -217,7 +220,7 @@ struct PhysicalRecord<T> {
 }
 
 impl<T> PhysicalRecord<T> {
-    fn expired(&self, limits: &Limits, native: Option<&NativeAdmission<T>>, now: Instant) -> bool {
+    fn expired(&self, limits: &Limits, native: Option<&NativeAdmission<T>>, now: MonoTime) -> bool {
         self.group.is_closing()
             || native.is_some_and(|cache| self.value.as_ref().is_some_and(|v| !(cache.ready)(v)))
             || limits.expired(self.created, self.idle_since, now)
@@ -225,11 +228,14 @@ impl<T> PhysicalRecord<T> {
 }
 
 impl Limits {
-    fn expired(&self, created: Instant, since: Instant, now: Instant) -> bool {
-        now.saturating_duration_since(since) >= self.idle_timeout
+    fn expired(&self, created: MonoTime, since: MonoTime, now: MonoTime) -> bool {
+        since
+            .checked_add(self.idle_timeout)
+            .is_some_and(|end| now >= end)
             || self
                 .lifetime
-                .is_some_and(|limit| now.saturating_duration_since(created) >= limit)
+                .and_then(|limit| created.checked_add(limit))
+                .is_some_and(|end| now >= end)
     }
 }
 
@@ -259,7 +265,7 @@ struct Waiter<T> {
     #[cfg(feature = "rustls")]
     discover_alternate: Option<bool>,
     // None means no applicable finite deadline.
-    deadline: Option<Instant>,
+    deadline: Option<MonoTime>,
     assignment: Option<Assignment<T>>,
     waker: Option<Waker>,
 }
@@ -285,7 +291,7 @@ enum ReuseTarget {
 /// Ordered waiters retain their original ticket through pre-claim invalidation.
 /// There is no request/body owner in this table.
 pub(super) struct State<T> {
-    now: fn() -> Instant,
+    clock: LazyMonoClock,
     #[cfg(feature = "rustls")]
     this: Weak<Mutex<Self>>,
     #[cfg(feature = "rustls")]
@@ -313,14 +319,14 @@ pub(super) struct State<T> {
     idle: HashMap<PoolKey, VecDeque<PhysicalId>>,
     waiters: BTreeMap<WaiterId, Waiter<T>>,
     discovery: BTreeMap<DiscoveryTicket, PoolKey>,
-    waiter_deadlines: BTreeSet<(Instant, WaiterId)>,
+    waiter_deadlines: BTreeSet<(MonoTime, WaiterId)>,
     deadline_changed: Option<Arc<event_listener::Event>>,
     waiting: HashMap<CapacityKey, VecDeque<WaiterId>>,
 }
 
 impl<T> State<T> {
-    pub(super) fn now(&self) -> Instant {
-        (self.now)()
+    pub(super) fn now(&self) -> MonoTime {
+        self.clock.now()
     }
 }
 
@@ -328,7 +334,7 @@ impl<T> State<T> {
 /// idle timestamp. Only an assigned sender lives in the physical registry.
 pub(super) struct NativeAdmission<T> {
     pub(super) queue_h1: bool,
-    pub(super) put: fn(T, PoolKey, Instant),
+    pub(super) put: fn(T, PoolKey, MonoTime),
     pub(super) ready: fn(&T) -> bool,
     pub(super) h1_id: fn(&T) -> Option<PhysicalId>,
     pub(super) stream: fn(&T, Option<WaiterId>) -> Result<T, ExchangeUnavailable>,
@@ -336,10 +342,10 @@ pub(super) struct NativeAdmission<T> {
 }
 
 struct CacheReturn<T> {
-    put: fn(T, PoolKey, Instant),
+    put: fn(T, PoolKey, MonoTime),
     value: T,
     key: PoolKey,
-    since: Instant,
+    since: MonoTime,
 }
 
 struct EffectsInner<T> {
@@ -517,15 +523,41 @@ impl<T> Effects<T> {
     }
 }
 
-pub(super) struct Scheduler<T>(Arc<Mutex<State<T>>>);
+pub(super) struct Scheduler<T>(Arc<Mutex<State<T>>>, LazyMonoClock);
 
 impl<T> Clone for Scheduler<T> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self(self.0.clone(), self.1.clone())
     }
 }
 
+fn retire_state<T>(pool: &Mutex<State<T>>, id: PhysicalId) {
+    let mut effects = Effects::default();
+    {
+        let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let now = state.now();
+        state.retire(id, &mut effects);
+        state.schedule(now, &mut effects);
+    }
+    effects.run();
+}
+
 impl<T> Scheduler<T> {
+    #[inline]
+    pub(super) fn assert_runtime<R: RuntimeCompletion>(&self) {
+        self.1.assert_runtime::<R>();
+    }
+
+    #[inline]
+    pub(super) fn clock_for_runtime<R: RuntimeCompletion>(&self) -> MonoClock {
+        self.1.clock_for_runtime::<R>()
+    }
+
+    #[inline]
+    pub(super) fn now(&self) -> MonoTime {
+        self.1.now()
+    }
+
     fn lock_state(&self) -> MutexGuard<'_, State<T>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -535,40 +567,39 @@ impl<T> Scheduler<T> {
         self.lock_state()
     }
 
-    #[cfg(test)]
-    pub(in crate::pool) fn set_clock(&self, now: fn() -> Instant) {
-        self.lock_state().now = now;
-    }
-
-    pub(super) fn new(limits: Limits, now: fn() -> Instant) -> Self {
-        Self(Arc::new_cyclic(|_this| {
-            Mutex::new(State {
-                now,
-                #[cfg(feature = "rustls")]
-                this: _this.clone(),
-                #[cfg(feature = "rustls")]
-                aliases: Default::default(),
-                limits,
-                native: None,
-                cached: HashMap::new(),
-                recycled_queue: None,
-                h2_limit: NonZeroUsize::MIN,
-                members: membership::PoolMembership::default(),
-                negotiating: HashMap::new(),
-                closed: false,
-                next_id: 0,
-                latest_ticket: Default::default(),
-                physical: HashMap::new(),
-                counts: HashMap::new(),
-                dial_capacity: HashMap::new(),
-                idle: HashMap::new(),
-                waiters: BTreeMap::new(),
-                discovery: BTreeMap::new(),
-                waiter_deadlines: BTreeSet::new(),
-                deadline_changed: None,
-                waiting: HashMap::new(),
-            })
-        }))
+    pub(super) fn new(limits: Limits, clock: impl Into<LazyMonoClock>) -> Self {
+        let clock = clock.into();
+        Self(
+            Arc::new_cyclic(|_this| {
+                Mutex::new(State {
+                    clock: clock.clone(),
+                    #[cfg(feature = "rustls")]
+                    this: _this.clone(),
+                    #[cfg(feature = "rustls")]
+                    aliases: Default::default(),
+                    limits,
+                    native: None,
+                    cached: HashMap::new(),
+                    recycled_queue: None,
+                    h2_limit: NonZeroUsize::MIN,
+                    members: membership::PoolMembership::default(),
+                    negotiating: HashMap::new(),
+                    closed: false,
+                    next_id: 0,
+                    latest_ticket: Default::default(),
+                    physical: HashMap::new(),
+                    counts: HashMap::new(),
+                    dial_capacity: HashMap::new(),
+                    idle: HashMap::new(),
+                    waiters: BTreeMap::new(),
+                    discovery: BTreeMap::new(),
+                    waiter_deadlines: BTreeSet::new(),
+                    deadline_changed: None,
+                    waiting: HashMap::new(),
+                })
+            }),
+            clock,
+        )
     }
 
     // A DNS follower consumes the same budget as a FIFO waiter, but cannot
@@ -576,7 +607,7 @@ impl<T> Scheduler<T> {
     pub(super) fn wait_for_discovery(
         &self,
         key: PoolKey,
-        deadline: Option<Instant>,
+        deadline: Option<MonoTime>,
     ) -> Option<impl Drop + use<T>> {
         let mut effects = Effects::default();
         let ticket = {
@@ -597,7 +628,7 @@ impl<T> Scheduler<T> {
 
     /// Native admission selects queueing separately from the deadline.
     /// The reaper also expires finite tickets when the caller stops polling.
-    pub(super) fn acquire(&self, key: PoolKey, deadline: Option<Instant>) -> Acquire<T> {
+    pub(super) fn acquire(&self, key: PoolKey, deadline: Option<MonoTime>) -> Acquire<T> {
         Acquire {
             balance: None,
             member: None,
@@ -614,7 +645,7 @@ impl<T> Scheduler<T> {
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(super) fn expire(&self, now: Instant) {
+    pub(super) fn expire(&self, now: MonoTime) {
         let mut effects = Effects::default();
         self.expire_handoffs(now, &mut effects);
         effects.run();
@@ -623,9 +654,9 @@ impl<T> Scheduler<T> {
     #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn expire_handoffs(
         &self,
-        now: Instant,
+        now: MonoTime,
         effects: &mut Effects<T>,
-    ) -> Option<Instant> {
+    ) -> Option<MonoTime> {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let next = state.expire(now, effects);
         state.schedule(now, effects);
@@ -640,7 +671,7 @@ impl<T> Scheduler<T> {
 
     /// Take a consistent snapshot for the pool's single reaper. The listener owns
     /// only the notification, so sleeping never keeps a physical record alive.
-    pub(super) fn listen_for_deadline(&self) -> (Option<Instant>, event_listener::EventListener) {
+    pub(super) fn listen_for_deadline(&self) -> (Option<MonoTime>, event_listener::EventListener) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let listener = state
             .deadline_changed
@@ -665,7 +696,7 @@ impl<T> Scheduler<T> {
     }
 
     /// A FIFO timeout only needs to visit due tickets and their capacity keys.
-    pub(super) fn expire_waiters(&self, now: Instant) {
+    pub(super) fn expire_waiters(&self, now: MonoTime) {
         let mut effects = Effects::default();
         {
             let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -677,14 +708,7 @@ impl<T> Scheduler<T> {
 
     /// Remove eligibility immediately; capacity survives until actual cleanup.
     pub(super) fn retire(&self, id: PhysicalId) {
-        let mut effects = Effects::default();
-        {
-            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            let now = state.now();
-            state.retire(id, &mut effects);
-            state.schedule(now, &mut effects);
-        }
-        effects.run();
+        retire_state(&self.0, id);
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
@@ -742,7 +766,7 @@ impl<T> State<T> {
         key: &PoolKey,
         member: Option<PoolMember>,
         protocol: DialProtocol,
-        now: Instant,
+        now: MonoTime,
         effects: &mut Effects<T>,
     ) -> Option<PhysicalId> {
         let capacity = CapacityKey::from(key);
@@ -867,7 +891,7 @@ impl<T> State<T> {
         key: &PoolKey,
         member: Option<PoolMember>,
         ticket: Option<WaiterId>,
-        now: Instant,
+        now: MonoTime,
         effects: &mut Effects<T>,
     ) -> Result<Assignment<T>, usize> {
         #[cfg(not(feature = "rustls"))]
@@ -933,7 +957,7 @@ impl<T> State<T> {
         &mut self,
         key: &PoolKey,
         member: Option<PoolMember>,
-        now: Instant,
+        now: MonoTime,
         effects: &mut Effects<T>,
         ticket: Option<WaiterId>,
     ) -> Result<Assignment<T>, usize> {
@@ -974,7 +998,7 @@ impl<T> State<T> {
         &mut self,
         key: &PoolKey,
         member: Option<PoolMember>,
-        now: Instant,
+        now: MonoTime,
         effects: &mut Effects<T>,
         reuse: bool,
         ticket: Option<WaiterId>,
@@ -1016,7 +1040,7 @@ impl<T> State<T> {
         Ok(Assignment::Dial(id))
     }
 
-    fn expired(&self, record: &PhysicalRecord<T>, now: Instant) -> bool {
+    fn expired(&self, record: &PhysicalRecord<T>, now: MonoTime) -> bool {
         record.expired(&self.limits, self.native.as_ref(), now)
     }
 
@@ -1223,7 +1247,7 @@ impl<T> State<T> {
         Some(waiter)
     }
 
-    fn waiters_full(&mut self, now: Instant, effects: &mut Effects<T>) -> bool {
+    fn waiters_full(&mut self, now: MonoTime, effects: &mut Effects<T>) -> bool {
         if self.waiters.len() + self.discovery.len() < self.limits.waiters {
             return false;
         }
@@ -1245,7 +1269,7 @@ impl<T> State<T> {
         self.waiters.len() + self.discovery.len() >= self.limits.waiters
     }
 
-    fn expire_waiters(&mut self, now: Instant, effects: &mut Effects<T>) {
+    fn expire_waiters(&mut self, now: MonoTime, effects: &mut Effects<T>) {
         while let Some(&(end, id)) = self.waiter_deadlines.first()
             && end <= now
         {
@@ -1253,7 +1277,7 @@ impl<T> State<T> {
         }
     }
 
-    fn handoff_deadline(&self, record: &PhysicalRecord<T>) -> Option<Instant> {
+    fn handoff_deadline(&self, record: &PhysicalRecord<T>) -> Option<MonoTime> {
         record
             .idle_since
             .checked_add(self.limits.idle_timeout)
@@ -1266,7 +1290,7 @@ impl<T> State<T> {
             .min()
     }
 
-    fn expire(&mut self, now: Instant, effects: &mut Effects<T>) -> Option<Instant> {
+    fn expire(&mut self, now: MonoTime, effects: &mut Effects<T>) -> Option<MonoTime> {
         self.expire_waiters(now, effects);
         let mut next = None;
         let mut expired = Vec::new();
@@ -1275,7 +1299,7 @@ impl<T> State<T> {
                 if self.expired(record, now) {
                     expired.push(*id);
                 } else if let Some(end) = self.handoff_deadline(record) {
-                    next = Some(next.map_or(end, |at: Instant| at.min(end)));
+                    next = Some(next.map_or(end, |at: MonoTime| at.min(end)));
                 }
             }
         }
@@ -1343,7 +1367,7 @@ impl<T> State<T> {
         id: WaiterId,
         dial: PhysicalId,
         capacity: &CapacityKey,
-        now: Instant,
+        now: MonoTime,
         effects: &mut Effects<T>,
     ) -> ControlFlow<()> {
         let waiter = &self.waiters[&id];
@@ -1424,7 +1448,7 @@ impl<T> State<T> {
         ControlFlow::Continue(())
     }
 
-    fn schedule(&mut self, now: Instant, effects: &mut Effects<T>) {
+    fn schedule(&mut self, now: MonoTime, effects: &mut Effects<T>) {
         if self.closed {
             return;
         }
@@ -1639,10 +1663,10 @@ pub(super) enum Acquired<T> {
 pub(super) struct Acquire<T> {
     pub(super) balance: Option<Balance>,
     pub(super) member: Option<PoolMember>,
-    pub(super) member_until: Option<Instant>,
+    pub(super) member_until: Option<MonoTime>,
     pool: Weak<Mutex<State<T>>>,
     key: PoolKey,
-    deadline: Option<Instant>,
+    deadline: Option<MonoTime>,
     reuse: bool,
     queue: bool,
     pub(super) join_recovery: bool,
@@ -1673,7 +1697,7 @@ impl<T> Acquire<T> {
     fn poll_with_clock(
         &mut self,
         cx: &mut Context<'_>,
-        mut clock: impl FnMut() -> Instant,
+        mut clock: impl FnMut() -> MonoTime,
     ) -> Poll<Result<Acquired<T>, AcquireRejection>> {
         let mut waker = Some(cx.waker().clone());
         let mut effects = Effects::default();
@@ -1693,17 +1717,16 @@ impl<T> Acquire<T> {
     /// capacity so the new member's cached H1 gets the same chance at reuse.
     pub(super) fn poll_deferred(
         &mut self,
-        mut clock: impl FnMut() -> Instant,
         waker: &mut Option<Waker>,
         effects: &mut Effects<T>,
         auto_h1: Option<&PoolKey>,
     ) -> ControlFlow<Poll<Result<Acquired<T>, AcquireRejection>>> {
-        self.poll_deferred_with(Some(&mut clock), waker, effects, auto_h1)
+        self.poll_deferred_with(None, waker, effects, auto_h1)
     }
 
     fn poll_deferred_with(
         &mut self,
-        mut clock: Option<&mut dyn FnMut() -> Instant>,
+        clock: Option<&mut dyn FnMut() -> MonoTime>,
         waker: &mut Option<Waker>,
         effects: &mut Effects<T>,
         auto_h1: Option<&PoolKey>,
@@ -1714,11 +1737,18 @@ impl<T> Acquire<T> {
             return ControlFlow::Break(Poll::Ready(Err(AcquireRejection::Closed)));
         };
         let result = {
+            enum PollClock<'a> {
+                Custom(&'a mut dyn FnMut() -> MonoTime),
+                Pool(MonoClock),
+            }
             let mut state = pool.lock().unwrap_or_else(|e| e.into_inner());
-            let state_now = state.now;
-            let mut sample = || match clock.as_deref_mut() {
-                Some(clock) => clock(),
-                None => state_now(),
+            let mut source = match clock {
+                Some(clock) => PollClock::Custom(clock),
+                None => PollClock::Pool(state.clock.resolve()),
+            };
+            let mut sample = || match &mut source {
+                PollClock::Custom(clock) => clock(),
+                PollClock::Pool(clock) => clock.now(),
             };
             // Time spent waiting for the scheduler lock cannot extend a DNS permission.
             let now = sample();
@@ -1882,7 +1912,7 @@ impl<T> Acquire<T> {
     fn initial_assignment(
         &self,
         state: &mut State<T>,
-        now: Instant,
+        now: MonoTime,
         effects: &mut Effects<T>,
         auto_h1: Option<&PoolKey>,
     ) -> Result<Assignment<T>, AcquireRejection> {
@@ -2078,7 +2108,7 @@ impl<T> Drop for Reservation<T> {
         if self.armed
             && let Some(pool) = self.pool.upgrade()
         {
-            Scheduler(pool).retire(self.id);
+            retire_state(&pool, self.id);
         }
     }
 }
@@ -2263,7 +2293,8 @@ impl<T> Lease<T> {
                 if !record.capacity.matches(&key)
                     || record.group.is_closing()
                     || lifetime
-                        .is_some_and(|limit| now.saturating_duration_since(record.created) >= limit)
+                        .and_then(|limit| record.created.checked_add(limit))
+                        .is_some_and(|end| now >= end)
                 {
                     // Exclusive H1 reuse cannot create cross-origin aliases.
                     state.retire(self.id, &mut effects);
@@ -2289,7 +2320,7 @@ impl<T> Drop for Lease<T> {
         if self.owned.is_some()
             && let Some(pool) = self.pool.upgrade()
         {
-            Scheduler(pool).retire(self.id);
+            retire_state(&pool, self.id);
         }
     }
 }
@@ -2304,7 +2335,7 @@ pub(crate) mod fuzz_harness {
     use std::num::NonZeroUsize;
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use http::uri::{Authority, Scheme};
 
@@ -2315,6 +2346,7 @@ pub(crate) mod fuzz_harness {
     };
     use crate::AddressFamily;
     use crate::body::BoxBodySend;
+    use crate::core::time::MonoTime;
     use crate::endpoint_discovery::membership::Member;
     use crate::pool::fuzz_mock::{MockDriver, make_h1_conn, make_h2_conn};
     use crate::pool::scheduler::SpareDemand;
@@ -2323,6 +2355,7 @@ pub(crate) mod fuzz_harness {
         TcpReuse,
     };
     use crate::runtime::endpoint_resolution::evidence::FamilyCoverage;
+    use crate::runtime::time::MonoClock;
 
     pub use super::supervisor_fuzz_harness::{FuzzSupervisorOp, run_supervisor_sequence};
     pub use super::tcp_wait_fuzz_harness::{
@@ -2330,27 +2363,20 @@ pub(crate) mod fuzz_harness {
     };
 
     thread_local! {
-        static SCHEDULER_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+        static SCHEDULER_CLOCK: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
     }
 
-    fn fuzz_now() -> Instant {
-        SCHEDULER_CLOCK.with(|cell| {
-            let current = cell.get().unwrap_or_else(Instant::now);
-            cell.set(Some(current));
-            current
-        })
+    fn fuzz_now() -> MonoTime {
+        SCHEDULER_CLOCK.with(Cell::get)
     }
 
     fn reset_clock() {
-        SCHEDULER_CLOCK.with(|cell| cell.set(Some(Instant::now())));
+        SCHEDULER_CLOCK.with(|cell| cell.set(MonoTime::ZERO));
     }
 
     fn advance_clock(delta: Duration) {
         SCHEDULER_CLOCK.with(|cell| {
-            let base = cell.get().unwrap_or_else(Instant::now);
-            if let Some(next) = base.checked_add(delta) {
-                cell.set(Some(next));
-            }
+            cell.set(cell.get().saturating_add(delta));
         });
     }
 
@@ -2640,7 +2666,7 @@ pub(crate) mod fuzz_harness {
                     .lifetime_ms
                     .map(|ms| Duration::from_millis(ms.clamp(1, 60_000))),
             },
-            fuzz_now,
+            MonoClock::from_mono_fn(fuzz_now),
         );
 
         let keys = [
@@ -2681,9 +2707,8 @@ pub(crate) mod fuzz_harness {
                     deadline_ms,
                 } => {
                     let k_idx = usize::from(key_idx) % keys.len();
-                    let deadline = deadline_ms.and_then(|ms| {
-                        fuzz_now().checked_add(Duration::from_millis(ms.min(60_000)))
-                    });
+                    let deadline = deadline_ms
+                        .map(|ms| fuzz_now().saturating_add(Duration::from_millis(ms.min(60_000))));
                     let mut acq = pool.acquire(keys[k_idx].clone(), deadline);
                     match poll_once(&mut acq) {
                         Poll::Pending => {
@@ -2808,9 +2833,8 @@ pub(crate) mod fuzz_harness {
                     deadline_ms,
                 } => {
                     let k_idx = usize::from(key_idx) % keys.len();
-                    let deadline = deadline_ms.and_then(|ms| {
-                        fuzz_now().checked_add(Duration::from_millis(ms.min(60_000)))
-                    });
+                    let deadline = deadline_ms
+                        .map(|ms| fuzz_now().saturating_add(Duration::from_millis(ms.min(60_000))));
                     if let Some(guard) = pool.wait_for_discovery(keys[k_idx].clone(), deadline)
                         && discovery_guards.len() < 16
                     {
@@ -3019,12 +3043,13 @@ pub(crate) mod fuzz_harness {
             .wait_timeout_ms
             .map(|ms| Duration::from_millis(ms.min(30_000)));
 
-        let mut pool = ConnectionPool::<BoxBodySend>::new_with_clock(fuzz_now)
-            .without_reaper()
-            .with_max_idle_per_host(max_idle)
-            .with_idle_timeout(idle_timeout)
-            .with_max_active_per_host(max_connections)
-            .with_max_active_streams_per_connection(stream_limit);
+        let mut pool =
+            ConnectionPool::<BoxBodySend>::new_with_clock(MonoClock::from_mono_fn(fuzz_now))
+                .without_reaper()
+                .with_max_idle_per_host(max_idle)
+                .with_idle_timeout(idle_timeout)
+                .with_max_active_per_host(max_connections)
+                .with_max_active_streams_per_connection(stream_limit);
         if let Some(life) = limits.lifetime_ms {
             pool = pool.with_max_lifetime(Duration::from_millis(life.clamp(25, 30_000)));
         }
@@ -3080,9 +3105,8 @@ pub(crate) mod fuzz_harness {
                     let (_, _, origin) = native_origin(origin_idx);
                     let port = NATIVE_ORIGINS[o_idx].2;
                     let addrs = member_addrs(port);
-                    let until = until_ms.and_then(|ms| {
-                        fuzz_now().checked_add(Duration::from_millis(ms.min(30_000)))
-                    });
+                    let until = until_ms
+                        .map(|ms| fuzz_now().saturating_add(Duration::from_millis(ms.min(30_000))));
                     let mut members = Vec::new();
                     for slot in 0..4usize {
                         if (bump_gen_mask & (1u8 << slot)) != 0 {
@@ -3097,7 +3121,7 @@ pub(crate) mod fuzz_harness {
                         }
                     }
                     pool.member_publisher(&origin)
-                        .publish(members.iter().map(|m| (m, until)))
+                        .publish_mono(members.iter().map(|m| (m, until)))
                         .run();
                     active_members[o_idx] = members;
                     poll_trackers(&mut exchange_trackers);
@@ -3114,9 +3138,8 @@ pub(crate) mod fuzz_harness {
                 } => {
                     let o_idx = usize::from(origin_idx) % NATIVE_ORIGINS.len();
                     let key = native_key(origin_idx, hint_idx);
-                    let deadline = deadline_ms.and_then(|ms| {
-                        fuzz_now().checked_add(Duration::from_millis(ms.min(30_000)))
-                    });
+                    let deadline = deadline_ms
+                        .map(|ms| fuzz_now().saturating_add(Duration::from_millis(ms.min(30_000))));
                     let mut acq = scheduler.acquire_tcp(key.clone(), reuse, deadline, queue);
                     if balanced {
                         let mut recovery_peers = RecoveryPeers::default();
@@ -3448,17 +3471,16 @@ pub(crate) mod fuzz_harness {
                         entry.dispose();
                     }
                     let (_, _, origin) = native_origin(origin_idx);
-                    let _ = pool.discovery_activity()(&origin, fuzz_now());
+                    let _ = scheduler.discovery_activity_mono()(&origin, fuzz_now());
                 }
                 FuzzNativeOp::WaitForDiscovery {
                     origin_idx,
                     deadline_ms,
                 } => {
                     let key = native_key(origin_idx, 0);
-                    let deadline = deadline_ms.and_then(|ms| {
-                        fuzz_now().checked_add(Duration::from_millis(ms.min(30_000)))
-                    });
-                    if let Ok(guard) = pool.wait_for_discovery(key, deadline)
+                    let deadline = deadline_ms
+                        .map(|ms| fuzz_now().saturating_add(Duration::from_millis(ms.min(30_000))));
+                    if let Ok(guard) = pool.wait_for_discovery_mono(key, deadline)
                         && discovery_guards.len() < 12
                     {
                         discovery_guards.push(Box::new(guard));

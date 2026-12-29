@@ -3,7 +3,6 @@ use std::future::ready;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::Instant;
 
 #[cfg(feature = "rustls")]
 use aioduct_test_server::tls::generate_self_signed;
@@ -25,7 +24,7 @@ type Pool = ConnectionPool<BoxBodySend>;
 type Connection = PooledConnection<BoxBodySend>;
 
 fn pool(cap: usize, expand: usize, streams: usize) -> Pool {
-    Pool::new_with_clock(TokioRuntime::now)
+    Pool::for_runtime::<TokioRuntime>()
         .with_max_active_per_host(NonZeroUsize::new(cap))
         .with_max_active_streams_per_connection(NonZeroUsize::new(streams))
         .with_tcp_wait(Some(Duration::from_secs(30)), expand, 8, |_| {})
@@ -423,7 +422,7 @@ async fn tokio_alias_credit_skips_an_owner_waiter_for_a_different_member() {
     let _busy = pool.reserve_tcp(&alias).unwrap();
     let mut managed = Box::pin(acquire::<TokioRuntime, _>(&pool, &owner, selected));
     assert!(poll(&mut managed).is_pending());
-    let mut timeout = AttemptTimeouts::default().start_connection();
+    let mut timeout = AttemptTimeouts::for_runtime::<TokioRuntime>(None, None).start_connection();
     let mut other = Box::pin(pool.acquire_routed::<TokioRuntime>(
         &alias,
         true,
@@ -468,7 +467,7 @@ async fn tokio_stale_h1_stops_checkout_and_reconfirmation_preserves_the_sender()
     assert_eq!(pool.snapshot().reusable_connections, 1);
     let publisher = pool.member_publisher(&key.origin);
     publisher
-        .publish([(&a, Some(Instant::now()))].into_iter())
+        .publish([(&a, Some(TokioRuntime::now()))].into_iter())
         .run();
     assert_eq!(pool.snapshot().reusable_connections, 0);
     assert!(matches!(
@@ -494,7 +493,7 @@ async fn tokio_stale_initial_selection_reuses_the_replacements_cached_h1() {
     tokio::task::yield_now().await;
     pool.checkin(key.clone(), conn);
     pool.member_publisher(&key.origin)
-        .publish([(&a, Some(Instant::now())), (&b, None)].into_iter())
+        .publish([(&a, Some(TokioRuntime::now())), (&b, None)].into_iter())
         .run();
     let mut request = Box::pin(acquire::<TokioRuntime, _>(&pool, &key, a));
     let Poll::Ready(Ok(TcpAdmission::Reuse(conn))) = poll(&mut request) else {
@@ -558,7 +557,7 @@ async fn tokio_expired_h2_offer_keeps_ticket_and_skips_another_stale_address() {
             .assignment,
         Some(Assignment::Stream(..))
     ));
-    let expired = Some(Instant::now());
+    let expired = Some(TokioRuntime::now());
     pool.member_publisher(&key.origin)
         .publish([(&c, expired), (&b, expired), (&a, None)].into_iter())
         .run();
@@ -588,7 +587,7 @@ async fn tokio_stale_dial_rejects_start_and_first_exchange_after_handshake() {
         };
         let expire = || {
             pool.member_publisher(&key.origin)
-                .publish([(&a, Some(Instant::now()))].into_iter())
+                .publish([(&a, Some(TokioRuntime::now()))].into_iter())
                 .run()
         };
         if started {

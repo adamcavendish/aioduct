@@ -1,6 +1,5 @@
 use super::*;
 use crate::h3_transport::test_peer::{accept_sse, endpoint};
-use crate::runtime::RuntimeCompletion;
 use crate::{AioductError, Response, SseEvent, TokioClient};
 use bytes::{Buf, Bytes};
 use futures_util::{FutureExt, future::join};
@@ -313,18 +312,25 @@ async fn exercise(action: BeforeClaim) {
         }
         // Neither caller is polled while the pool returns C's unused dial and wakes D.
         // D's own request timer can also wake it at the deadline.
-        let next_dial = tokio::time::timeout_at(younger.1.into(), async {
-            loop {
-                wake.0.notified().await;
-                assert!(
-                    crate::runtime::TokioRuntime::now() < younger.1,
-                    "the next upload first woke after its deadline"
-                );
-                if let Some(id) = assigned_dial(younger.0) {
-                    return id;
+        let next_dial = crate::timeout::race_deadline(
+            async {
+                loop {
+                    wake.0.notified().await;
+                    assert!(
+                        client.core.pool.now() < younger.1,
+                        "the next upload first woke after its deadline"
+                    );
+                    if let Some(id) = assigned_dial(younger.0) {
+                        return id;
+                    }
                 }
-            }
-        })
+            },
+            client
+                .core
+                .pool
+                .clock()
+                .sleep_until::<crate::runtime::TokioRuntime>(younger.1),
+        )
         .await
         .expect("the next upload must be woken for its dial before its own deadline");
         assert_ne!(next_dial, first_dial);
@@ -333,7 +339,7 @@ async fn exercise(action: BeforeClaim) {
         assert_eq!(charged(&physical), 1);
         assert_eq!(c_polls.load(Ordering::SeqCst), 0);
         if let Some(expired) = survivor.take() {
-            assert!(crate::runtime::TokioRuntime::now() >= oldest.1);
+            assert!(client.core.pool.now() >= oldest.1);
             assert_eq!(Arc::strong_count(&c_polls), 2);
             let expired_error = expired.await.unwrap_err();
             tokio::time::resume();
@@ -482,7 +488,7 @@ async fn claimed_at_lifetime_opens_after_quic_credit_returns() {
                 let physical = client.core.pool.inner.lock().unwrap().physical.clone();
                 let mut state = physical.0.lock().unwrap();
                 for record in state.physical.values_mut() {
-                    record.created -= Duration::from_secs(5);
+                    record.created = record.created.minus(Duration::from_secs(5));
                 }
             }
             accept_sse(&server).await

@@ -5,13 +5,13 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::mem;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
 
 use rustls::pki_types::CertificateDer;
 
 use super::{
     Acquire, Assignment, CapacityKey, Effects, PhysicalId, Scheduler, State, Waiter, WaiterId,
 };
+use crate::core::time::MonoTime;
 use crate::pool::coalescing::{AliasAdmission, Rejections};
 use crate::pool::{PoolInner, PoolKey, PooledConnection};
 
@@ -308,7 +308,7 @@ impl<T> State<T> {
     pub(super) fn retry_alias_assignment(
         &mut self,
         ticket: WaiterId,
-        now: Instant,
+        now: MonoTime,
         effects: &mut Effects<T>,
     ) -> bool {
         if let Some(sub) = self.aliases.requests.get_mut(&ticket)
@@ -356,7 +356,7 @@ impl<T> State<T> {
         &mut self,
         id: PhysicalId,
         before: Option<WaiterId>,
-        now: Instant,
+        now: MonoTime,
         effects: &mut Effects<T>,
     ) {
         let Some(aliases) = self.aliases.sources.get(&id) else {

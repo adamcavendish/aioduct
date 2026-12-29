@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use http::Version;
 
 use super::{Assignment, CapacityKey, Effects, H1Offer, PhysicalId, PoolMember, Scheduler, State};
+use crate::core::time::MonoTime;
 #[cfg(feature = "rustls")]
 use crate::pool::coalescing::AliasRoute;
 #[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
@@ -83,8 +84,8 @@ impl H1Waiters {
 impl<T> State<T> {
     fn schedule_expiry_locked(
         &self,
-        end: Option<Instant>,
-        next_expiry: &mut Option<Instant>,
+        end: Option<MonoTime>,
+        next_expiry: &mut Option<MonoTime>,
         effects: &mut Effects<T>,
     ) {
         if let Some(end) = end
@@ -95,7 +96,7 @@ impl<T> State<T> {
         }
     }
 
-    fn h1_waiters(&self, capacity: &CapacityKey, hint: ProtocolHint, now: Instant) -> H1Waiters {
+    fn h1_waiters(&self, capacity: &CapacityKey, hint: ProtocolHint, now: MonoTime) -> H1Waiters {
         let mut eligible = H1Waiters::default();
         for id in self.waiting.get(capacity).into_iter().flatten() {
             let waiter = &self.waiters[id];
@@ -170,7 +171,7 @@ pub(in crate::pool) struct CacheCheckout<'a, B, M, L> {
     pub(in crate::pool) pool_weak: &'a Weak<Mutex<PoolInner<B>>>,
     pub(in crate::pool) meta: CacheMetadata<'a>,
     pub(in crate::pool) active: &'a mut HashMap<PoolKey, usize>,
-    pub(in crate::pool) next_expiry: &'a mut Option<Instant>,
+    pub(in crate::pool) next_expiry: &'a mut Option<MonoTime>,
     pub(in crate::pool) matches: M,
     pub(in crate::pool) exchange_limit: L,
 }
@@ -188,7 +189,7 @@ pub(in crate::pool) enum CheckinResult<B> {
 #[cfg(any(feature = "rustls", test, feature = "__bench", feature = "__fuzz"))]
 pub(in crate::pool) struct AliasCheckout<'a, B, L> {
     pub(in crate::pool) target: &'a PoolKey,
-    pub(in crate::pool) now: Instant,
+    pub(in crate::pool) now: MonoTime,
     pub(in crate::pool) policy: CachePolicy,
     pub(in crate::pool) at_capacity: bool,
     pub(in crate::pool) pool_weak: &'a Weak<Mutex<PoolInner<B>>>,
@@ -206,25 +207,51 @@ enum KeyMatch {
 }
 
 impl<B> Scheduler<PooledConnection<B>> {
+    fn origin_active_locked(
+        state: &State<PooledConnection<B>>,
+        origin: &PoolOrigin,
+        now: MonoTime,
+    ) -> bool {
+        state.cached.iter().any(|(key, entries)| {
+            &key.origin == origin
+                && key.proxy_route == ProxyRoute::DIRECT
+                && key.forced_addr.is_none()
+                && entries.iter().any(|entry| {
+                    entry
+                        .expiry(now, state.limits.idle_timeout, state.limits.lifetime)
+                        .is_none()
+                })
+        })
+    }
+
     pub(in crate::pool) fn discovery_activity(
         &self,
     ) -> impl Fn(&PoolOrigin, Instant) -> bool + use<B> {
+        let pool = Arc::downgrade(&self.0);
+        let clock = self.1.clone();
+        move |origin, now| {
+            let Some(pool) = pool.upgrade() else {
+                return false;
+            };
+            let state = pool.lock().unwrap_or_else(|e| e.into_inner());
+            if state.cached.is_empty() {
+                return false;
+            }
+            Self::origin_active_locked(&state, origin, clock.at(now))
+        }
+    }
+
+    #[cfg(feature = "__fuzz")]
+    pub(super) fn discovery_activity_mono(
+        &self,
+    ) -> impl Fn(&PoolOrigin, MonoTime) -> bool + use<B> {
         let pool = Arc::downgrade(&self.0);
         move |origin, now| {
             let Some(pool) = pool.upgrade() else {
                 return false;
             };
             let state = pool.lock().unwrap_or_else(|e| e.into_inner());
-            state.cached.iter().any(|(key, entries)| {
-                &key.origin == origin
-                    && key.proxy_route == ProxyRoute::DIRECT
-                    && key.forced_addr.is_none()
-                    && entries.iter().any(|entry| {
-                        entry
-                            .expiry(now, state.limits.idle_timeout, state.limits.lifetime)
-                            .is_none()
-                    })
-            })
+            Self::origin_active_locked(&state, origin, now)
         }
     }
 
@@ -268,7 +295,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         key: &PoolKey,
         pool_weak: &Weak<Mutex<PoolInner<B>>>,
         meta: &mut CacheMetadata<'_>,
-        next_expiry: &mut Option<Instant>,
+        next_expiry: &mut Option<MonoTime>,
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut Effects<PooledConnection<B>>,
     ) {
@@ -346,10 +373,10 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         pool: &Arc<Mutex<PoolInner<B>>>,
         key: PoolKey,
         mut connection: PooledConnection<B>,
-        since: Instant,
-        now: Instant,
+        since: MonoTime,
+        now: MonoTime,
         meta: &mut CacheMetadata<'_>,
-        next_expiry: &mut Option<Instant>,
+        next_expiry: &mut Option<MonoTime>,
         #[cfg(feature = "rustls")] rejections: &mut Rejections,
         effects: &mut Effects<PooledConnection<B>>,
     ) -> CheckinResult<B> {
@@ -591,13 +618,14 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         budget: &Arc<ExchangeBudget>,
         withdraw: bool,
         meta: &mut CacheMetadata<'_>,
-        next_expiry: &mut Option<Instant>,
+        next_expiry: &mut Option<MonoTime>,
         effects: &mut Effects<PooledConnection<B>>,
     ) -> Option<RetiredIdle<B>> {
         let mut state = self.lock_state();
         state.schedule_key(key, id, effects);
         let now = state.now();
         let mut queue_len = 0;
+        let mut present_in_cache = false;
         let entry = state.cached.get_mut(key).and_then(|queue| {
             let removed = if withdraw
                 && let Some(i) = queue.iter().position(|entry| {
@@ -621,6 +649,13 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
                         .capacity_evictions
                         .fetch_add(1, Ordering::Relaxed);
                 }
+                present_in_cache = queue.iter().any(|entry| {
+                    entry
+                        .connection
+                        .exchange_budget
+                        .as_ref()
+                        .is_some_and(|existing| Arc::ptr_eq(existing, budget))
+                });
                 evicted
             };
             queue_len = queue.len();
@@ -632,23 +667,21 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         {
             recycle_queue(queue, &mut state.recycled_queue);
         }
-        if !withdraw {
-            if let Some(since) = budget.idle_since() {
-                state.schedule_expiry_locked(
-                    since.checked_add(meta.policy.idle_timeout),
-                    next_expiry,
-                    effects,
-                );
-            }
-            if meta.policy.max_active_per_host.is_none()
-                && meta.policy.max_idle_per_host > 0
-                && !meta.policy.idle_timeout.is_zero()
-                && meta.policy.max_lifetime.is_none()
-                && next_expiry.is_some()
-                && state.waiting.is_empty()
-                && queue_len <= meta.policy.max_idle_per_host
-            {
-                budget.clear_reconcile_on_idle();
+        if !withdraw && present_in_cache {
+            let idle_end = budget
+                .idle_since()
+                .and_then(|since| since.checked_add(meta.policy.idle_timeout));
+            if let Some(end) = idle_end {
+                state.schedule_expiry_locked(Some(end), next_expiry, effects);
+                if meta.policy.max_active_per_host.is_none()
+                    && meta.policy.max_idle_per_host > 0
+                    && !meta.policy.idle_timeout.is_zero()
+                    && meta.policy.max_lifetime.is_none()
+                    && state.waiting.is_empty()
+                    && queue_len <= meta.policy.max_idle_per_host
+                {
+                    budget.clear_reconcile_on_idle();
+                }
             }
         }
         entry.map(|entry| entry.retire(key, meta.san_index, self))
@@ -657,9 +690,9 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
     fn prune_expired_locked(
         &self,
         state: &mut State<PooledConnection<B>>,
-        now: Instant,
+        now: MonoTime,
         meta: &mut CacheMetadata<'_>,
-        next_expiry: &mut Option<Instant>,
+        next_expiry: &mut Option<MonoTime>,
         retired: &mut Vec<RetiredIdle<B>>,
     ) {
         let State {
@@ -677,10 +710,10 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
                     Some(budget) => budget.idle_since_and_mark_reconcile(),
                     None => Some(entry.idle_since),
                 };
+                let idle_end =
+                    idle_since.and_then(|since| since.checked_add(meta.policy.idle_timeout));
                 let lifetime_end = entry.connection.lifetime_deadline(meta.policy.max_lifetime);
-                let expiry = if idle_since.is_some_and(|since| {
-                    now.saturating_duration_since(since) >= meta.policy.idle_timeout
-                }) {
+                let expiry = if idle_end.is_some_and(|end| now >= end) {
                     Some(Expiry::Idle)
                 } else if lifetime_end.is_some_and(|end| now >= end) {
                     Some(Expiry::Lifetime)
@@ -691,11 +724,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
                     expiry.record(meta.counters);
                     retired.push(entry.retire(key, meta.san_index, self));
                 } else {
-                    let deadline = idle_since
-                        .and_then(|since| since.checked_add(meta.policy.idle_timeout))
-                        .into_iter()
-                        .chain(lifetime_end)
-                        .min();
+                    let deadline = idle_end.into_iter().chain(lifetime_end).min();
                     *next_expiry = (*next_expiry).into_iter().chain(deadline).min();
                     queue.push_back(entry);
                 }
@@ -710,9 +739,9 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
     #[cfg(any(all(test, feature = "tokio"), feature = "__fuzz"))]
     pub(in crate::pool) fn prune_expired(
         &self,
-        now: Instant,
+        now: MonoTime,
         meta: &mut CacheMetadata<'_>,
-        next_expiry: &mut Option<Instant>,
+        next_expiry: &mut Option<MonoTime>,
         retired: &mut Vec<RetiredIdle<B>>,
     ) {
         let mut state = self.lock_state();
@@ -723,9 +752,9 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
     /// due waiters in one scheduler lock acquisition using one consistent `now`.
     pub(in crate::pool) fn reap_expired(
         &self,
-        now: Instant,
+        now: MonoTime,
         meta: &mut CacheMetadata<'_>,
-        next_expiry: &mut Option<Instant>,
+        next_expiry: &mut Option<MonoTime>,
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut Effects<PooledConnection<B>>,
     ) {
@@ -1007,7 +1036,7 @@ impl<B: 'static> State<PooledConnection<B>> {
         meta: &mut CacheMetadata<'_>,
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut Effects<PooledConnection<B>>,
-    ) -> Option<Instant> {
+    ) -> Option<MonoTime> {
         if self.waiting.is_empty() {
             return None;
         }
@@ -1111,13 +1140,12 @@ impl<B: 'static> State<PooledConnection<B>> {
 
         let (result, remove_idle_key) = {
             let Self {
-                now: clock,
+                clock,
                 cached,
                 recycled_queue,
                 members,
                 ..
             } = self;
-            let clock = *clock;
             let queue = cached.get_mut(owner)?;
 
             // Fast path: check out a ready multiplexed sender in place without
@@ -1135,7 +1163,7 @@ impl<B: 'static> State<PooledConnection<B>> {
                     && (ctx.matches)(&entry.connection)
                     && !(legacy_at_capacity && entry.connection.physical_id.is_none());
                 if matched && entry.connection.is_ready() {
-                    let now = clock();
+                    let now = clock.now();
                     let stream = if let Some(budget) = &entry.connection.exchange_budget {
                         let lifetime_end = entry
                             .connection
@@ -1188,7 +1216,7 @@ impl<B: 'static> State<PooledConnection<B>> {
                 let ready = matched && entry.connection.is_ready();
                 // Readiness can observe the budget's deadline. Sample expiry afterwards
                 // so a boundary crossing keeps its time-based eviction reason.
-                let now = clock();
+                let now = clock.now();
                 if let Some(expiry) = entry.expiry(
                     now,
                     ctx.meta.policy.idle_timeout,

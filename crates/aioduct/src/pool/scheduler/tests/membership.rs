@@ -172,14 +172,14 @@ async fn cold_queue<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) 
         );
     }
     pool.member_publisher(&key.origin)
-        .publish([(&a, Some(Instant::now())), (&b, None)].into_iter())
+        .publish([(&a, Some(R::now())), (&b, None)].into_iter())
         .run();
     let only_b = next().await.unwrap();
     assert_eq!(address(&only_b), b.address);
     let mut parked = Box::pin(next());
     assert!(poll(&mut parked).is_pending());
     pool.member_publisher(&key.origin)
-        .publish([(&a, Some(Instant::now()))].into_iter())
+        .publish([(&a, Some(R::now()))].into_iter())
         .run();
     assert!(matches!(
         parked.await,
@@ -344,7 +344,7 @@ async fn redial_expiry<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B
 fn expiry_wakes_a_queued_ticket_without_an_additional_dns_answer() {
     FakeRuntime::enter(|rt| {
         rt.block_on(async {
-            let pool = ConnectionPool::<BoxBodySend>::new_with_clock(FakeRuntime::now)
+            let pool = ConnectionPool::<BoxBodySend>::for_runtime::<FakeRuntime>()
                 .with_max_active_per_host(NonZeroUsize::new(2))
                 .with_tcp_wait(None, 1, 2, |_| {})
                 .unwrap();
@@ -353,7 +353,7 @@ fn expiry_wakes_a_queued_ticket_without_an_additional_dns_answer() {
     });
     FakeLocalRuntime::enter(|rt| {
         rt.block_on(async {
-            let pool = ConnectionPool::<BoxBodyLocal>::new_with_clock(FakeLocalRuntime::now)
+            let pool = ConnectionPool::<BoxBodyLocal>::for_runtime::<FakeLocalRuntime>()
                 .with_max_active_per_host(NonZeroUsize::new(2))
                 .with_tcp_wait(None, 1, 2, |_| {})
                 .unwrap();
@@ -366,7 +366,7 @@ fn expiry_wakes_a_queued_ticket_without_an_additional_dns_answer() {
 fn a_redial_waiting_for_capacity_observes_a_shortened_cutoff() {
     FakeRuntime::enter(|rt| {
         rt.block_on(async {
-            let pool = ConnectionPool::<BoxBodySend>::new_with_clock(FakeRuntime::now)
+            let pool = ConnectionPool::<BoxBodySend>::for_runtime::<FakeRuntime>()
                 .with_max_active_per_host(NonZeroUsize::new(1))
                 .with_tcp_wait(None, 1, 2, |_| {})
                 .unwrap();
@@ -375,7 +375,7 @@ fn a_redial_waiting_for_capacity_observes_a_shortened_cutoff() {
     });
     FakeLocalRuntime::enter(|rt| {
         rt.block_on(async {
-            let pool = ConnectionPool::<BoxBodyLocal>::new_with_clock(FakeLocalRuntime::now)
+            let pool = ConnectionPool::<BoxBodyLocal>::for_runtime::<FakeLocalRuntime>()
                 .with_max_active_per_host(NonZeroUsize::new(1))
                 .with_tcp_wait(None, 1, 2, |_| {})
                 .unwrap();
@@ -412,7 +412,7 @@ fn a_live_renewal_keeps_waiters_asleep_but_shortening_wakes_them() {
     publish(Some(until));
     assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
     assert!(poll(&mut parked).is_pending());
-    assert_eq!(parked.member_until, Some(until));
+    assert_eq!(parked.member_until, Some(pool.clock().at(until)));
 }
 
 #[test]
@@ -475,8 +475,11 @@ mod contract {
                                 panic!("expected cold admission")
                             };
                             pool.publish_members(&key.origin, &[b]);
-                            let budget = AttemptTimeouts::new(Some(Duration::from_secs(5)), None)
-                                .start_connection();
+                            let budget = AttemptTimeouts::for_runtime::<$runtime>(
+                                Some(Duration::from_secs(5)),
+                                None,
+                            )
+                            .start_connection();
                             let uri = "https://service.test/".parse().unwrap();
                             let result = client
                                 .dial_balanced(&mut dials, &mut active, budget, &uri, None)

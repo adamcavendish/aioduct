@@ -140,7 +140,7 @@ impl Service {
                 dials,
                 &mut active,
                 DialTarget {
-                    deadline: Default::default(),
+                    deadline: DispatchDeadline::none_for_runtime::<TokioRuntime>(),
                     addrs: &[self.a.address],
                     server_name: "localhost",
                     is_current: || true,
@@ -265,7 +265,7 @@ async fn tokio_h3_withdrawal_during_route_check_reselects_before_quic() {
             dials,
             &mut active,
             DialTarget {
-                deadline: Default::default(),
+                deadline: DispatchDeadline::none_for_runtime::<TokioRuntime>(),
                 addrs: &[service.a.address],
                 server_name: "localhost",
                 is_current: || {
@@ -297,7 +297,7 @@ async fn tokio_h3_dial_cannot_spend_a_reservation_on_another_address() {
         dials,
         &mut active,
         DialTarget {
-            deadline: Default::default(),
+            deadline: DispatchDeadline::none_for_runtime::<TokioRuntime>(),
             addrs: &[other],
             server_name: "localhost",
             is_current: || panic!("the route has no authorized address to dial"),
@@ -341,7 +341,7 @@ async fn tokio_h3_reservation_ignores_ipv6_flowinfo_but_requires_the_same_scope_
             dials,
             &mut active,
             DialTarget {
-                deadline: Default::default(),
+                deadline: DispatchDeadline::none_for_runtime::<TokioRuntime>(),
                 addrs: &[peer.into()],
                 server_name: "service.test",
                 is_current: || {
@@ -387,7 +387,7 @@ async fn tokio_h3_expiry_between_quic_and_first_claim_rejects_the_connection() {
     let (first, _peer) = service
         .connect(|| {
             pool.member_publisher(&service.key.origin)
-                .publish([(&service.a, Some(Instant::now()))].into_iter())
+                .publish([(&service.a, Some(TokioRuntime::now()))].into_iter())
                 .run();
         })
         .await;
@@ -440,10 +440,12 @@ async fn tokio_h3_cutoff_rechecks_fast_and_queued_streams_and_refunds_credit() {
     let (first, _peer) = service.open().await;
     let budget = first.exchange_budget.clone().unwrap();
     let physical = scheduler(pool);
-    let start = Instant::now();
-    let cutoff = start + Duration::from_secs(60);
+    let start_instant = TokioRuntime::now();
+    let cutoff_instant = start_instant + Duration::from_secs(60);
+    let start = pool.clock().at(start_instant);
+    let cutoff = pool.clock().at(cutoff_instant);
     pool.member_publisher(&key.origin)
-        .publish([(&service.a, Some(cutoff))].into_iter())
+        .publish([(&service.a, Some(cutoff_instant))].into_iter())
         .run();
     let mut queued = balanced_ticket(&physical, key, None);
     assert!(poll(&mut queued).is_pending());
@@ -650,7 +652,7 @@ async fn tokio_h3_parked_handshake_wakes_on_removal_or_shortened_cutoff() {
             dials,
             &mut active,
             DialTarget {
-                deadline: Default::default(),
+                deadline: DispatchDeadline::none_for_runtime::<TokioRuntime>(),
                 addrs: &addresses,
                 server_name: "localhost",
                 is_current: || true,
@@ -673,7 +675,7 @@ async fn tokio_h3_parked_handshake_wakes_on_removal_or_shortened_cutoff() {
             pool.publish_members(&key.origin, &[]);
         } else {
             pool.member_publisher(&key.origin)
-                .publish([(&service.a, Some(Instant::now()))].into_iter())
+                .publish([(&service.a, Some(TokioRuntime::now()))].into_iter())
                 .run();
         }
         assert!(wakes.0.load(Ordering::SeqCst) > before);
@@ -814,7 +816,7 @@ async fn tokio_h3_no_wait_reclaims_a_stale_idle_sender_without_queueing() {
         };
         drop(first);
         pool.member_publisher(&key.origin)
-            .publish([(&service.a, Some(Instant::now())), (&other, None)].into_iter())
+            .publish([(&service.a, Some(TokioRuntime::now())), (&other, None)].into_iter())
             .run();
         let mut request = pin!(balanced::<TokioRuntime, _>(
             &pool,
@@ -850,7 +852,7 @@ async fn tokio_h3_expired_idle_member_makes_room_for_a_live_member_at_cap_one() 
     assert_eq!(reused(pool, key).await.physical_id, first.physical_id);
     drop(first);
     pool.member_publisher(&key.origin)
-        .publish([(&service.a, Some(Instant::now())), (&other, None)].into_iter())
+        .publish([(&service.a, Some(TokioRuntime::now())), (&other, None)].into_iter())
         .run();
     let admission = next(pool, key).await;
     assert_eq!(address(&admission), other.address);

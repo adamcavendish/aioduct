@@ -2,9 +2,10 @@
 //! transport. DNS publication can renew an existing permit without releasing
 //! a recovery dial. No timer or background probe owns a connection slot.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{Permit, PoolMember, PoolMembership};
+use crate::core::time::MonoTime;
 use crate::pool::scheduler::{
     AcquireRejection, CapacityKey, Effects, PhysicalId, Scheduler, State,
 };
@@ -25,7 +26,7 @@ enum Passive {
     Healthy,
     Suspect,
     Isolated {
-        until: Instant,
+        until: MonoTime,
         delay: Duration,
         owner: Option<PhysicalId>,
     },
@@ -35,7 +36,7 @@ enum Passive {
 pub(in crate::pool::scheduler) enum Eligibility {
     Ready,
     Cooling,
-    Due(Instant),
+    Due(MonoTime),
     Recovering(PhysicalId),
 }
 
@@ -47,7 +48,7 @@ pub(in crate::pool::scheduler) enum Failure {
 }
 
 impl Passive {
-    fn eligibility(self, now: Instant) -> Eligibility {
+    fn eligibility(self, now: MonoTime) -> Eligibility {
         match self {
             Self::Healthy | Self::Suspect => Eligibility::Ready,
             Self::Isolated {
@@ -60,7 +61,7 @@ impl Passive {
 
     // Only the owner can extend a cooldown. Concurrent failures from the
     // previous cohort must not advance backoff or steal a recovery.
-    fn failed(&mut self, cause: Failure, owner: Option<PhysicalId>, now: Instant) -> bool {
+    fn failed(&mut self, cause: Failure, owner: Option<PhysicalId>, now: MonoTime) -> bool {
         let delay = match *self {
             Self::Healthy if cause == Failure::Transport => {
                 *self = Self::Suspect;
@@ -75,7 +76,7 @@ impl Passive {
             Self::Isolated { .. } => return false,
         };
         *self = Self::Isolated {
-            until: now.checked_add(delay).unwrap_or(now),
+            until: now.saturating_add(delay),
             delay,
             owner: None,
         };
@@ -92,7 +93,7 @@ impl Permit {
         }
     }
 
-    pub(super) fn eligibility(&self, key: &PoolKey, now: Instant) -> Eligibility {
+    pub(super) fn eligibility(&self, key: &PoolKey, now: MonoTime) -> Eligibility {
         if key.h3_endpoint.is_some() {
             self.health.quic
         } else {
@@ -117,7 +118,7 @@ impl PoolMembership {
         &self,
         key: &PoolKey,
         member: PoolMember,
-        now: Instant,
+        now: MonoTime,
     ) -> Eligibility {
         self.view(key)
             .and_then(|view| view.permits.get(&member))
@@ -128,9 +129,9 @@ impl PoolMembership {
         &self,
         key: &PoolKey,
         member: PoolMember,
-        now: Instant,
+        now: MonoTime,
         owner: Option<PhysicalId>,
-    ) -> Result<Option<Instant>, AcquireRejection> {
+    ) -> Result<Option<MonoTime>, AcquireRejection> {
         let permit = self.permit(key, member, now)?;
         match permit.eligibility(key, now) {
             Eligibility::Ready => Ok(permit.until),
@@ -282,14 +283,14 @@ mod tests {
 
     #[test]
     fn consecutive_failures_back_off_only_after_the_recovery_owner_fails() {
-        let mut now = Instant::now();
+        let mut now = MonoTime::ZERO;
         let mut health = Passive::default();
         assert!(!health.failed(Failure::Transport, None, now));
         assert!(health.failed(Failure::Transport, None, now));
         for delay in [250, 500, 1000, 2000, 4000, 5000, 5000] {
-            let end = now + Duration::from_millis(delay);
+            let end = now.plus(Duration::from_millis(delay));
             assert!(matches!(
-                health.eligibility(end - Duration::from_nanos(1)),
+                health.eligibility(end.minus(Duration::from_nanos(1))),
                 Eligibility::Cooling
             ));
             assert!(matches!(health.eligibility(end), Eligibility::Due(t) if t == end));
@@ -302,5 +303,31 @@ mod tests {
             assert!(!health.failed(Failure::Identity, Some(PhysicalId(2)), now));
             assert!(health.failed(Failure::Transport, Some(PhysicalId(1)), now));
         }
+    }
+
+    #[test]
+    fn cooldown_near_mono_time_max_saturates_without_immediate_bypass() {
+        let near_max = MonoTime::MAX.minus(Duration::from_millis(10));
+        let mut health = Passive::default();
+        assert!(health.failed(Failure::Identity, None, near_max));
+        // Saturated cooldown must remain Cooling until MonoTime::MAX rather
+        // than falling back to `now` and bypassing isolation immediately.
+        assert!(matches!(health.eligibility(near_max), Eligibility::Cooling));
+        assert!(matches!(
+            health.eligibility(MonoTime::MAX.minus(Duration::from_nanos(1))),
+            Eligibility::Cooling
+        ));
+        assert!(matches!(
+            health.eligibility(MonoTime::MAX),
+            Eligibility::Due(t) if t == MonoTime::MAX
+        ));
+
+        // Failing at exact MonoTime::MAX saturates without panicking.
+        let mut at_max = Passive::default();
+        assert!(at_max.failed(Failure::Identity, None, MonoTime::MAX));
+        assert!(matches!(
+            at_max.eligibility(MonoTime::MAX),
+            Eligibility::Due(t) if t == MonoTime::MAX
+        ));
     }
 }

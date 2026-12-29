@@ -22,6 +22,8 @@ use crate::body::BoxBodySend;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::client::DispatchDeadline;
 #[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::core::time::MonoTime;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::endpoint_discovery::membership::canonical_address;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::error::{AioductError, NoEndpointsReason};
@@ -170,6 +172,7 @@ mod transport_impl {
                 observation,
                 TaskGroup::default(),
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+                MonoTime::ZERO,
             )
             .await?;
             match prepared.activate::<R>()? {
@@ -284,6 +287,7 @@ mod transport_impl {
         observation: Option<ConnectionObservationOwner>,
         tasks: TaskGroup,
         max_field_section_size: u64,
+        created_at: MonoTime,
     ) -> Result<PreparedH3Connection, AioductError> {
         let lifecycle = Arc::new(lifecycle::Lifecycle::new(
             handshake.connection.driver.clone(),
@@ -315,7 +319,7 @@ mod transport_impl {
         let pooled = PooledConnection::new_h3_with_observation(
             H3Connection::new(send_request, admission, lifecycle.clone()),
             observation,
-            R::now(),
+            created_at,
         );
         Ok(PreparedH3Connection {
             pooled,
@@ -642,6 +646,7 @@ mod transport_impl {
                 observation,
                 candidate.group(),
                 max_field_section_size,
+                dials.now(),
             ));
             let mut setup = pin!(dials.while_current::<R, _>(id, target.deadline, setup));
             poll_fn(|cx| {
@@ -1072,6 +1077,7 @@ mod transport_impl {
                     observation,
                     tasks.clone(),
                     crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+                    MonoTime::ZERO,
                 )
                 .await
                 .unwrap();
@@ -1125,7 +1131,9 @@ mod transport_impl {
         #[tokio::test]
         async fn scheduler_retirement_of_non_member_candidate_marks_pool_retired_and_rejects_attach()
          {
-            let pool = crate::pool::ConnectionPool::<BoxBodySend>::new();
+            let pool = crate::pool::ConnectionPool::<BoxBodySend>::for_runtime::<
+                crate::runtime::TokioRuntime,
+            >();
             let key =
                 crate::pool::PoolKey::new(http::uri::Scheme::HTTPS, "localhost".parse().unwrap());
             let (dials, _active) = pool.shared_h3_dials(&key);
@@ -1159,6 +1167,7 @@ mod transport_impl {
                 None,
                 group,
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+                pool.now(),
             )
             .await
             .unwrap();
@@ -1210,6 +1219,7 @@ mod transport_impl {
                 None,
                 group.clone(),
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+                MonoTime::ZERO,
             )
             .await
             .unwrap();
@@ -1297,6 +1307,7 @@ mod transport_impl {
                 None,
                 group.clone(),
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+                MonoTime::ZERO,
             )
             .await
             .unwrap();
@@ -1379,6 +1390,7 @@ mod transport_impl {
                     None,
                     TaskGroup::default(),
                     crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+                    MonoTime::ZERO,
                 )
                 .await
                 .unwrap();

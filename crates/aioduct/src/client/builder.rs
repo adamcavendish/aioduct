@@ -411,9 +411,9 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     {
         let exchange_limit = self.pool_exchange_limit()?;
         let pool = if self.no_connection_reuse {
-            ConnectionPool::new_with_clock(R::now).without_connection_reuse()
+            ConnectionPool::for_runtime::<R>().without_connection_reuse()
         } else {
-            let pool = ConnectionPool::new_with_clock(R::now)
+            let pool = ConnectionPool::for_runtime::<R>()
                 .with_max_idle_per_host(self.pool_max_idle_connections_per_key)
                 .with_idle_timeout(self.pool_idle_timeout);
             if let Some(max_lifetime) = self.pool_max_lifetime {

@@ -3,10 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
-use std::time::Instant;
 
 use super::{Balance, Eligibility, Permit, PoolMember, PoolMembership, View};
 use crate::AddressFamily;
+use crate::core::time::MonoTime;
 use crate::pool::h2_exchange::ExchangeUnavailable;
 use crate::pool::scheduler::cache::recycle_queue;
 use crate::pool::scheduler::{
@@ -68,7 +68,7 @@ impl View {
         &self,
         key: &PoolKey,
         balance: &Balance,
-        now: Instant,
+        now: MonoTime,
     ) -> AcquireRejection {
         let mut unavailable = AcquireRejection::Stale;
         for (&member, permit) in &self.permits {
@@ -149,7 +149,7 @@ impl PoolMembership {
         key: &PoolKey,
         member: PoolMember,
         balance: &Balance,
-        now: Instant,
+        now: MonoTime,
     ) -> bool {
         let family = balance.family;
         member.is_fallback(family)
@@ -201,7 +201,7 @@ fn cached_h1<T>(
     native: &NativeAdmission<T>,
     physical: &HashMap<PhysicalId, PhysicalRecord<T>>,
     limits: &Limits,
-    now: Instant,
+    now: MonoTime,
 ) -> Option<CachedH1> {
     let id = (native.h1_id)(&entry.connection)?;
     let record = physical.get(&id)?;
@@ -223,7 +223,7 @@ impl<T> State<T> {
         &mut self,
         owner: Option<&PoolKey>,
         member: Option<PoolMember>,
-        now: Instant,
+        now: MonoTime,
         effects: &mut Effects<T>,
     ) -> Option<Assignment<T>> {
         let key = owner?;
@@ -339,7 +339,7 @@ impl<T> State<T> {
         key: &PoolKey,
         candidates: Candidates<'_>,
         ticket: Option<WaiterId>,
-        now: Instant,
+        now: MonoTime,
     ) -> Result<(), AcquireRejection> {
         let reuse = candidates != Candidates::Fresh;
         let native = self.native.as_ref().ok_or(AcquireRejection::Closed)?;
@@ -418,7 +418,7 @@ impl<T> State<T> {
         balance: &Balance,
         candidates: Candidates<'_>,
         ticket: Option<WaiterId>,
-        now: Instant,
+        now: MonoTime,
     ) -> Result<PoolMember, AcquireRejection> {
         let reuse = candidates != Candidates::Fresh;
         let family = balance.family;

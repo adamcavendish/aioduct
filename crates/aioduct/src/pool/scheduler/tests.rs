@@ -34,7 +34,7 @@ fn pool<T>(connections: usize, idle: usize, waiters: usize) -> Scheduler<T> {
             idle_timeout: Duration::from_secs(60),
             lifetime: None,
         },
-        std::time::Instant::now,
+        MonoClock::system(),
     )
 }
 
@@ -77,7 +77,10 @@ fn charged<T>(pool: &Scheduler<T>) -> usize {
 }
 
 fn wait<T>(pool: &Scheduler<T>, key: &PoolKey) -> Acquire<T> {
-    pool.acquire(key.clone(), Some(Instant::now() + Duration::from_secs(30)))
+    pool.acquire(
+        key.clone(),
+        Some(pool.now().saturating_add(Duration::from_secs(30))),
+    )
 }
 
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
@@ -95,7 +98,7 @@ impl Wake for WakeCount {
 #[tokio::test]
 async fn tokio_rejecting_a_provisional_alias_wakes_the_waiter_at_h1_capacity() {
     let one = NonZeroUsize::new(1);
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .with_max_active_per_host(one)
         .with_max_active_streams_per_connection(one)
         .with_tcp_wait(None, 1, 4, ConnectionPool::ensure_reaper::<TokioRuntime>)
@@ -155,7 +158,7 @@ async fn tokio_rejecting_a_provisional_alias_wakes_the_waiter_at_h1_capacity() {
     let mut check = Effects::default();
     scheduler
         .lock()
-        .offer_alias_streams(owner_id, None, Instant::now(), &mut check);
+        .offer_alias_streams(owner_id, None, pool.now(), &mut check);
     assert_eq!(check.alias_check_len(), 1);
     let mut attach = Effects::default();
     scheduler.attach_h1(target_id, &target, &mut attach);
@@ -353,10 +356,10 @@ fn full_waiter_budget_reclaims_an_expired_ticket_from_another_key() {
     let b = key("b.test");
     let _a = reserve(&pool, &a);
     let _b = reserve(&pool, &b);
-    let start = Instant::now();
-    let end = start + Duration::from_secs(10);
+    let start = pool.now();
+    let end = start.plus(Duration::from_secs(10));
     let mut expired = pool.acquire(a, Some(end));
-    let mut next = pool.acquire(b, Some(end + Duration::from_secs(5)));
+    let mut next = pool.acquire(b, Some(end.plus(Duration::from_secs(5))));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(expired.poll_with_clock(&mut cx, || start).is_pending());
     assert!(next.poll_with_clock(&mut cx, || end).is_pending());
@@ -372,8 +375,8 @@ fn deadline_listener_rearms_only_for_an_earlier_ticket() {
     let pool = pool::<()>(1, 0, 3);
     let key = key("clock.test");
     let _held = reserve(&pool, &key);
-    let later = Instant::now() + Duration::from_secs(60);
-    let earlier = later - Duration::from_secs(30);
+    let later = pool.now().plus(Duration::from_secs(60));
+    let earlier = later.minus(Duration::from_secs(30));
     let (end, mut changed) = pool.listen_for_deadline();
     assert!(end.is_none() && poll(&mut changed).is_pending());
     let mut first = pool.acquire(key.clone(), Some(later));
@@ -705,7 +708,16 @@ fn idle_reuse_is_lifo_and_eviction_closes_the_oldest() {
 
 #[test]
 fn expired_first_assignment_is_replaced_before_assigning_to_younger_waiter() {
-    let pool = pool(2, 2, 2);
+    let pool = Scheduler::new(
+        Limits {
+            connections: 2,
+            idle: 2,
+            waiters: 2,
+            idle_timeout: Duration::from_secs(60),
+            lifetime: None,
+        },
+        MonoClock::from_mono_fn(|| MonoTime::ZERO.saturating_add(Duration::from_secs(120))),
+    );
     let key = key("example.test");
     let a = dial(&pool, &key);
     let b = dial(&pool, &key);
@@ -725,7 +737,7 @@ fn expired_first_assignment_is_replaced_before_assigning_to_younger_waiter() {
         .physical
         .get_mut(&a_done.id)
         .unwrap()
-        .idle_since = Instant::now() - Duration::from_secs(120);
+        .idle_since = MonoTime::ZERO;
     second_lease.checkin(key);
     let Acquired::Reuse(mut lease) = take(&mut first) else {
         panic!("oldest must receive the remaining eligible connection")
@@ -836,7 +848,7 @@ fn discovery_and_fifo_waiters_compete_for_one_budget_and_release_on_drop_or_expi
     ));
     drop(follower);
     let expired = pool
-        .wait_for_discovery(key.clone(), Some(Instant::now()))
+        .wait_for_discovery(key.clone(), Some(pool.now()))
         .unwrap();
     let mut next = wait(&pool, &key);
     assert!(poll(&mut next).is_pending());
@@ -846,7 +858,7 @@ fn discovery_and_fifo_waiters_compete_for_one_budget_and_release_on_drop_or_expi
     let _unbounded = pool.wait_for_discovery(key.clone(), None).unwrap();
     drop(next);
     let _expired = pool
-        .wait_for_discovery(key.clone(), Some(Instant::now()))
+        .wait_for_discovery(key.clone(), Some(pool.now()))
         .unwrap();
     let _replacement = pool.wait_for_discovery(key.clone(), None).unwrap();
     assert!(pool.wait_for_discovery(key.clone(), None).is_none());

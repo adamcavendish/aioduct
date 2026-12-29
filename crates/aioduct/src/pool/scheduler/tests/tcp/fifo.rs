@@ -682,7 +682,7 @@ async fn cached_h1_goes_to_the_oldest_waiter_after_its_assignment_expires() {
                 .physical
                 .get_mut(&id)
                 .unwrap()
-                .idle_since = std::time::Instant::now() - Duration::from_secs(61);
+                .idle_since = physical.now().minus(Duration::from_secs(61));
             if disposal_completed {
                 physical.retire(id);
                 drop(held);

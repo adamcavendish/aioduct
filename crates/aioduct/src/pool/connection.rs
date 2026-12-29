@@ -3,9 +3,10 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::scheduler::PoolMember;
+use crate::core::time::MonoTime;
 
 /// Per-transport cumulative metrics shared across H2/H3 multiplex clones.
 ///
@@ -129,7 +130,7 @@ pub(crate) struct PooledConnection<B> {
     #[cfg(all(feature = "rustls", feature = "http3"))]
     pub(crate) alternative_service: bool,
     /// Physical reservation time for a managed sender, shared by every clone.
-    pub(super) created_at: Instant,
+    pub(super) created_at: MonoTime,
     /// Per-transport cumulative metrics. Shared across H2/H3 multiplex clones
     /// so observer events report transport totals, not per-handle values.
     pub(crate) metrics: Arc<ConnectionMetrics>,
@@ -255,13 +256,13 @@ impl<B> PooledConnection<B> {
     /// Wrap an HTTP/1.1 connection.
     #[cfg(test)]
     pub(crate) fn new_h1(sender: hyper::client::conn::http1::SendRequest<B>) -> Self {
-        Self::new_h1_with_observation(sender, None, Instant::now())
+        Self::new_h1_with_observation(sender, None, MonoTime::ZERO)
     }
 
     pub(crate) fn new_h1_with_observation(
         sender: hyper::client::conn::http1::SendRequest<B>,
         observation: Option<crate::observer::ConnectionObservationOwner>,
-        created_at: Instant,
+        created_at: MonoTime,
     ) -> Self {
         Self {
             conn: HttpConnection::H1(sender),
@@ -294,13 +295,13 @@ impl<B> PooledConnection<B> {
     /// Wrap an HTTP/2 connection.
     #[cfg(test)]
     pub(crate) fn new_h2(sender: crate::h2_transport::H2Connection<super::H2Body<B>>) -> Self {
-        Self::new_h2_with_observation(sender, None, Instant::now())
+        Self::new_h2_with_observation(sender, None, MonoTime::ZERO)
     }
 
     pub(crate) fn new_h2_with_observation(
         sender: crate::h2_transport::H2Connection<super::H2Body<B>>,
         observation: Option<crate::observer::ConnectionObservationOwner>,
-        created_at: Instant,
+        created_at: MonoTime,
     ) -> Self {
         Self {
             conn: HttpConnection::H2(sender),
@@ -334,7 +335,7 @@ impl<B> PooledConnection<B> {
     pub(crate) fn new_h3_with_observation(
         sender: crate::h3_transport::H3Connection,
         observation: Option<crate::observer::ConnectionObservationOwner>,
-        created_at: Instant,
+        created_at: MonoTime,
     ) -> Self {
         Self {
             conn: HttpConnection::H3(sender),
@@ -364,13 +365,13 @@ impl<B> PooledConnection<B> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_created_at(mut self, created_at: Instant) -> Self {
+    #[cfg(any(test, feature = "__bench"))]
+    pub(crate) fn with_created_at(mut self, created_at: MonoTime) -> Self {
         self.created_at = created_at;
         self
     }
 
-    pub(super) fn lifetime_deadline(&self, lifetime: Option<Duration>) -> Option<Instant> {
+    pub(super) fn lifetime_deadline(&self, lifetime: Option<Duration>) -> Option<MonoTime> {
         lifetime.and_then(|limit| self.created_at.checked_add(limit))
     }
 
@@ -393,7 +394,7 @@ impl<B> PooledConnection<B> {
 
     /// Returns true if the connection is ready at the caller-provided monotonic
     /// snapshot `now`, avoiding re-sampling clocks during inventory scans.
-    pub(crate) fn is_ready_at(&self, now: Instant) -> bool {
+    pub(crate) fn is_ready_at(&self, now: MonoTime) -> bool {
         if self.multiplex_retired.load(Ordering::Acquire)
             || self
                 .exchange_budget

@@ -518,7 +518,7 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
         .map(|ms| Duration::from_millis(ms.min(10_000)));
     let reaper_started = Arc::new(AtomicBool::new(false));
 
-    let mut base_pool = ConnectionPool::<BoxBodySend>::new_with_clock(FuzzRuntime::now)
+    let mut base_pool = ConnectionPool::<BoxBodySend>::for_runtime::<FuzzRuntime>()
         .without_reaper()
         .with_max_idle_per_host(max_idle)
         .with_idle_timeout(idle_timeout)
@@ -1068,9 +1068,7 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
                         .last()
                         .map(|c| c.id)
                         .unwrap_or(super::PhysicalId(0));
-                    dials[i]
-                        .dials
-                        .tcp_setup_failed(id, &err, FuzzRuntime::now());
+                    dials[i].dials.tcp_setup_failed(id, &err, pool.now());
                     let _ = dials[i].dials.member_generation();
                     let _ = dials[i].dials.member_withdrawn();
                     let _ = dials[i].dials.member_address();
@@ -1135,7 +1133,7 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
                 } else {
                     pending.key.allows_tcp_h2()
                 };
-                let created = FuzzRuntime::now();
+                let created = pool.now();
                 let built = if use_h2 {
                     make_h2_conn(created)
                 } else {
@@ -1248,7 +1246,7 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
                 clock
                     .borrow_mut()
                     .advance(Duration::from_millis(advance_ms.min(20_000)));
-                let now = FuzzRuntime::now();
+                let now = pool.now();
                 let mut retired = Vec::new();
                 {
                     let mut guard = pool.inner.lock().unwrap_or_else(|e| e.into_inner());

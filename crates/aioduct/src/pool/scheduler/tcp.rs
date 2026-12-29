@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 
@@ -24,11 +24,11 @@ use super::{
     Scheduler, State,
 };
 use crate::AioductError;
+use crate::core::time::MonoTime;
 use crate::error::PoolLimitKind;
 use crate::pool::{ActiveReservation, PoolKey, PooledConnection, ProtocolHint};
 use crate::runtime::RuntimeCompletion;
 use crate::runtime::task_group::TaskGroup;
-use crate::runtime::time::SleepUntil;
 use crate::runtime::transport::DialTicket;
 use crate::timeout::race_deadline;
 
@@ -82,7 +82,7 @@ impl<T> Scheduler<T> {
         &self,
         key: PoolKey,
         reuse: bool,
-        deadline: Option<Instant>,
+        deadline: Option<MonoTime>,
         queue: bool,
     ) -> Acquire<T> {
         let mut acquire = self.acquire(key, deadline);
@@ -388,8 +388,8 @@ impl<T> State<T> {
         id: PhysicalId,
         key: &PoolKey,
         mut value: T,
-        since: Instant,
-        now: Instant,
+        since: MonoTime,
+        now: MonoTime,
         prepare_handoff: impl FnOnce(&mut T),
         effects: &mut Effects<T>,
     ) -> H1Offer<T> {
@@ -402,7 +402,9 @@ impl<T> State<T> {
             || record.phase != Phase::Attached
             || !record.capacity.matches(key)
             || record.group.is_closing()
-            || now.saturating_duration_since(since) >= self.limits.idle_timeout
+            || since
+                .checked_add(self.limits.idle_timeout)
+                .is_some_and(|end| now >= end)
         {
             return H1Offer::Retire(value);
         }
@@ -462,7 +464,7 @@ impl<T> State<T> {
 }
 
 pub(in crate::pool) enum H1Offer<T> {
-    Transferred(Option<Instant>),
+    Transferred(Option<MonoTime>),
     Idle(T),
     Retire(T),
 }
@@ -497,6 +499,12 @@ pub(crate) struct DialCandidates<T> {
 }
 
 impl<T> DialCandidates<T> {
+    /// Sample the current [`MonoTime`] on this pool's [`MonoClock`].
+    #[inline]
+    pub(crate) fn now(&self) -> MonoTime {
+        self.pool.now()
+    }
+
     pub(in crate::pool) fn set_balance(&mut self, balance: Option<Balance>, reuse: bool) {
         self.reuse = reuse && balance.is_some();
         self.balance = balance.map(Mutex::new);
@@ -526,9 +534,11 @@ impl<T> DialCandidates<T> {
     }
 
     async fn reserve<R: RuntimeCompletion>(&self) -> io::Result<Reservation<T>> {
+        self.pool.assert_runtime::<R>();
         if let Some(first) = self.first.lock().take() {
             return Ok(first);
         }
+        let clock = self.pool.clock_for_runtime::<R>();
 
         loop {
             let mut effects = Effects::default();
@@ -537,7 +547,7 @@ impl<T> DialCandidates<T> {
                 if state.closed {
                     return Err(io::Error::other("connection pool is closed"));
                 }
-                let now = R::now();
+                let now = clock.now();
                 let until = match self.member {
                     Some(member) => state
                         .members
@@ -576,7 +586,7 @@ impl<T> DialCandidates<T> {
                 Err((listener, Some(until))) => {
                     // Renewal may have moved the cutoff. Recheck under the
                     // same lock as the reservation whichever wakes us first.
-                    let timer = SleepUntil::<R>::new(until);
+                    let timer = clock.sleep_until::<R>(until);
                     let _ = race_deadline(listener, timer).await;
                 }
             }
@@ -595,6 +605,13 @@ impl<T> DialCandidates<T> {
                 | AcquireRejection::Isolated => io::Error::from(io::ErrorKind::AddrNotAvailable),
                 _ => io::Error::other("connection pool is closed"),
             })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_first_for_test(
+        &self,
+    ) -> Option<(Candidate<T>, DialTicket, DialObservation<T>)> {
+        self.first.lock().take()?.begin().ok()
     }
 }
 

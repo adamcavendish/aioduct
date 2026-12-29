@@ -836,6 +836,7 @@ pub(crate) mod fuzz_harness {
     use crate::address_family::AddressFamily;
     use crate::client::HttpEngineCore;
     use crate::client::h2_peer_settings::H2PeerSettingsRequirement;
+    use crate::core::time::MonoTime;
     use crate::decompress::AcceptEncoding;
     use crate::error::{AioductError, classify_proxy_handshake_io_error};
     use crate::h2c_probe::{H2cProbeCache, H2cProbeKey, fuzz_harness::assert_cache_drained};
@@ -845,6 +846,7 @@ pub(crate) mod fuzz_harness {
         Socks5AuthFailure, Socks5ReplyCode,
     };
     use crate::redirect::RedirectPolicy;
+    use crate::runtime::time::MonoClock;
 
     #[derive(Clone, Copy, Debug)]
     pub enum FuzzProxyHopKind {
@@ -939,7 +941,7 @@ pub(crate) mod fuzz_harness {
     fn empty_core() -> HttpEngineCore<()> {
         FUZZ_RNG.with(|cell| cell.set(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)));
         HttpEngineCore {
-            pool: ConnectionPool::new_with_clock(std::time::Instant::now),
+            pool: ConnectionPool::new_with_clock(MonoClock::from_mono_fn(|| MonoTime::ZERO)),
             wall_now: || {
                 std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
             },

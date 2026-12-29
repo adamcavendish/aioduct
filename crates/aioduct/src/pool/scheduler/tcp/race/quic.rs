@@ -21,7 +21,6 @@ use crate::h3_transport::{HandshakeFailure, handshake_failure, identity_failure}
 use crate::happy_eyeballs::{self, Attempt};
 use crate::observer::{ConnectAttemptObserver, TransportKind};
 use crate::runtime::RuntimePoll;
-use crate::runtime::time::MonoClock;
 use crate::runtime::transport::DialTicket;
 
 impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
@@ -29,6 +28,7 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
     /// Withdrawal, expiry or losing the last stream credit lets cold backups
     /// join the race without imposing a TCP SYN timeout on QUIC.
     async fn wait_for_warm_loss<R: RuntimePoll>(&self, within: &HashSet<PoolMember>) {
+        let clock = self.pool.clock_for_runtime::<R>();
         let capacity = CapacityKey::from(&self.key);
         let warm = Candidates::Warm {
             auto_h1: None,
@@ -38,7 +38,7 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
         loop {
             let change = {
                 let mut state = self.pool.lock_state();
-                let now = R::now();
+                let now = clock.now();
                 if state.closed {
                     return;
                 }
@@ -74,9 +74,11 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
         connect: impl Fn(DialTicket, SocketAddr) -> Dial,
         deadline: DispatchDeadline,
     ) -> Result<BalancedDial<B, S>, AioductError> {
+        self.pool.assert_runtime::<R>();
         let Some(first) = self.member else {
             return Ok(BalancedDial::Reroute);
         };
+        let clock = self.pool.clock_for_runtime::<R>();
         // Admission, withdrawal and warm handoffs use one generation snapshot,
         // including the local UDP family restriction. A lone preferred address
         // has no alternative and its withdrawal always reroutes.
@@ -127,7 +129,7 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
         let outcome = {
             let mut failure = None;
             let race = happy_eyeballs::race_candidates::<R, _, _, _, _, _>(
-                MonoClock::for_runtime::<R>(),
+                clock,
                 &order,
                 &mut failure,
                 async {

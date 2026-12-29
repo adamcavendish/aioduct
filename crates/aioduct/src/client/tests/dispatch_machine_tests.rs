@@ -48,7 +48,7 @@ fn addr(value: &str) -> SocketAddr {
 
 fn empty_core_for<B: 'static>() -> HttpEngineCore<B> {
     HttpEngineCore {
-        pool: ConnectionPool::new(),
+        pool: ConnectionPool::for_runtime::<SyncTestRuntime>(),
         wall_now: std::time::SystemTime::now,
         capture_clock: crate::clock::capture_system_clock,
         fill_random: crate::entropy::fill_os_random,

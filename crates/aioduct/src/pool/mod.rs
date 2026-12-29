@@ -47,8 +47,9 @@ use self::scheduler::{
     CacheCheckout, CacheMetadata, CachePolicy, CheckinResult, Effects, PoolMember, Recovery,
     SpareDemand,
 };
-use crate::runtime::time::SleepUntil;
-use crate::runtime::{RuntimeCompletion, RuntimePoll};
+use crate::core::time::MonoTime;
+use crate::runtime::time::{LazyMonoClock, MonoClock};
+use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::timeout::race_deadline;
 
 pub(crate) const DEFAULT_MAX_WAITERS: usize = 256;
@@ -741,7 +742,7 @@ type SanIndex = HashMap<String, HashMap<PoolKey, usize>>;
 struct IdleConnection<T> {
     connection: T,
     stream_id: Option<PhysicalId>,
-    idle_since: Instant,
+    idle_since: MonoTime,
 }
 
 pub(super) enum Expiry {
@@ -760,7 +761,7 @@ impl Expiry {
 }
 
 impl<B> IdleConnection<PooledConnection<B>> {
-    fn idle_since(&self) -> Option<Instant> {
+    fn idle_since(&self) -> Option<MonoTime> {
         match &self.connection.exchange_budget {
             Some(budget) => budget.idle_since(),
             None => Some(self.idle_since),
@@ -769,13 +770,14 @@ impl<B> IdleConnection<PooledConnection<B>> {
 
     fn expiry(
         &self,
-        now: Instant,
+        now: MonoTime,
         idle_timeout: Duration,
         lifetime: Option<Duration>,
     ) -> Option<Expiry> {
         if self
             .idle_since()
-            .is_some_and(|since| now.saturating_duration_since(since) >= idle_timeout)
+            .and_then(|since| since.checked_add(idle_timeout))
+            .is_some_and(|end| now >= end)
         {
             Some(Expiry::Idle)
         } else if self
@@ -789,7 +791,7 @@ impl<B> IdleConnection<PooledConnection<B>> {
         }
     }
 
-    fn deadline(&self, idle_timeout: Duration, lifetime: Option<Duration>) -> Option<Instant> {
+    fn deadline(&self, idle_timeout: Duration, lifetime: Option<Duration>) -> Option<MonoTime> {
         self.idle_since()
             .and_then(|since| since.checked_add(idle_timeout))
             .into_iter()
@@ -862,10 +864,10 @@ impl<B> RetiredIdle<B> {
 
 pub(crate) struct PoolInner<B> {
     this: Weak<Mutex<Self>>,
-    now: fn() -> Instant,
+    clock: LazyMonoClock,
     // An early hint can survive checkout. A due sweep recomputes the earliest
     // deadline among surviving cache entries and exclusive H1 handoffs.
-    next_expiry: Option<Instant>,
+    next_expiry: Option<MonoTime>,
     counters: Arc<PoolCounters>,
     physical: scheduler::Scheduler<PooledConnection<B>>,
     san_index: SanIndex,
@@ -880,8 +882,8 @@ pub(crate) struct PoolInner<B> {
 }
 
 impl<B> PoolInner<B> {
-    pub(super) fn now(&self) -> Instant {
-        (self.now)()
+    pub(super) fn now(&self) -> MonoTime {
+        self.clock.now()
     }
 
     fn cache_policy(&self) -> CachePolicy {
@@ -1038,6 +1040,7 @@ pub(crate) fn decrement_active<B>(inner: &mut PoolInner<B>, key: &PoolKey) {
 
 /// Thread-safe pool of idle HTTP connections keyed by origin.
 pub(crate) struct ConnectionPool<B> {
+    clock: LazyMonoClock,
     has_physical_limit: bool,
     // Omitted waits indefinitely for H2. Explicit zero always fails fast.
     wait_timeout: Option<Duration>,
@@ -1055,6 +1058,7 @@ pub(crate) struct ConnectionPool<B> {
 impl<B> Clone for ConnectionPool<B> {
     fn clone(&self) -> Self {
         Self {
+            clock: self.clock.clone(),
             has_physical_limit: self.has_physical_limit,
             wait_timeout: self.wait_timeout,
             max_waiters: self.max_waiters,
@@ -1069,17 +1073,31 @@ impl<B> Clone for ConnectionPool<B> {
 }
 
 impl<B: 'static> ConnectionPool<B> {
-    /// Create a pool with default settings and wall-clock time (tests only).
+    /// Create a pool with default settings and the process-global OS monotonic
+    /// clock (for synchronous unit tests without a driving runtime).
     #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::new_with_clock(Instant::now)
+        Self::new_with_clock(MonoClock::system())
+    }
+
+    /// Create a pool bound to runtime `R`'s monotonic clock, anchoring its
+    /// [`Timeline`](crate::core::time::Timeline) lazily on first time access
+    /// so pool and engine builders can run outside an entered runtime context.
+    pub(crate) fn for_runtime<R: RuntimeCompletion>() -> Self {
+        Self::from_lazy_clock(LazyMonoClock::for_runtime::<R>())
     }
 
     /// Create a pool whose idle expiration, connection lifetimes, scheduler
-    /// membership checks, and background reaper all read monotonic time from `now`.
-    pub(crate) fn new_with_clock(now: fn() -> Instant) -> Self {
+    /// membership checks, and background reaper all read monotonic time from `clock`.
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(crate) fn new_with_clock(clock: MonoClock) -> Self {
+        Self::from_lazy_clock(LazyMonoClock::fixed(clock))
+    }
+
+    fn from_lazy_clock(clock: LazyMonoClock) -> Self {
         let counters = Arc::new(PoolCounters::new());
         Self {
+            clock: clock.clone(),
             has_physical_limit: false,
             wait_timeout: None,
             max_waiters: DEFAULT_MAX_WAITERS,
@@ -1087,7 +1105,7 @@ impl<B: 'static> ConnectionPool<B> {
             inner: Arc::new_cyclic(|this| {
                 Mutex::new(PoolInner {
                     this: this.clone(),
-                    now,
+                    clock: clock.clone(),
                     next_expiry: None,
                     counters: counters.clone(),
                     physical: scheduler::Scheduler::new(
@@ -1098,7 +1116,7 @@ impl<B: 'static> ConnectionPool<B> {
                             idle_timeout: DEFAULT_IDLE_TIMEOUT,
                             lifetime: None,
                         },
-                        now,
+                        clock,
                     ),
                     san_index: HashMap::new(),
                     rejected_aliases: Default::default(),
@@ -1117,15 +1135,17 @@ impl<B: 'static> ConnectionPool<B> {
         }
     }
 
-    /// Configure the monotonic clock shared by idle expiration, connection
-    /// lifetimes, scheduler membership checks, and the background reaper.
-    #[cfg(test)]
-    pub(crate) fn with_clock(self, now: fn() -> Instant) -> Self {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.now = now;
-            inner.physical.set_clock(now);
-        }
-        self
+    /// Return the immutable [`MonoClock`] shared by this pool and its scheduler.
+    #[inline]
+    pub(crate) fn clock(&self) -> MonoClock {
+        self.clock.resolve()
+    }
+
+    /// Sample the current [`MonoTime`] on this pool's monotonic timeline.
+    #[cfg(any(test, feature = "__fuzz"))]
+    #[inline]
+    pub(crate) fn now(&self) -> MonoTime {
+        self.clock.now()
     }
 
     pub(crate) fn discovery_activity(&self) -> impl Fn(&PoolOrigin, Instant) -> bool + use<B> {
@@ -1423,7 +1443,7 @@ impl<B: 'static> ConnectionPool<B> {
         pool: &Arc<Mutex<PoolInner<B>>>,
         key: PoolKey,
         mut connection: PooledConnection<B>,
-        previous_idle_since: Option<Instant>,
+        previous_idle_since: Option<MonoTime>,
     ) {
         let mut guard = pool.lock().unwrap_or_else(|error| error.into_inner());
         let inner = &mut *guard;
@@ -1455,8 +1475,11 @@ impl<B: 'static> ConnectionPool<B> {
         // An H2 sender can lack an exchange budget and still serve aliases.
         let expired_handoff = previous_idle_since.is_some()
             && connection.is_h1()
-            && now.saturating_duration_since(since) >= inner.idle_timeout;
-        if !multiplexed && (inner.idle_timeout.is_zero() || expired_handoff) {
+            && since
+                .checked_add(inner.idle_timeout)
+                .is_some_and(|end| now >= end);
+        let zero_idle = inner.idle_timeout.is_zero() && now >= since;
+        if !multiplexed && (zero_idle || expired_handoff) {
             Expiry::Idle.record(&inner.counters);
             let retired = RetiredIdle::new(connection, &inner.physical);
             drop(guard);
@@ -1539,7 +1562,7 @@ impl<B: 'static> ConnectionPool<B> {
         };
         let (budget, first) = ExchangeBudget::new(
             version,
-            inner.now,
+            inner.clock.resolve(),
             group.clone(),
             h2_transport,
             self.exchange_limit(version),
@@ -1726,6 +1749,7 @@ impl<B: 'static> ConnectionPool<B> {
     where
         B: Send,
     {
+        self.clock.assert_runtime::<R>();
         if !self.reaper_spawned.load(Ordering::Relaxed)
             && !self.reaper_spawned.swap(true, Ordering::AcqRel)
         {
@@ -1750,12 +1774,14 @@ impl<B: 'static> ConnectionPool<B> {
     #[must_use = "idle connections and waiting requests are not reaped unless this task runs"]
     fn reaper<R: RuntimeCompletion>(&self) -> impl Future<Output = ()> + use<R, B> {
         // A sleeping reaper must not keep the pool alive after its owners drop.
+        let clock = self.clock.clone();
+        clock.assert_runtime::<R>();
         let inner = Arc::downgrade(&self.inner);
         let counters = Arc::clone(&self.counters);
         let reap_idle = self.reap_idle;
         let watch_waiters = self.start_wait_reaper.is_some() && self.max_waiters != 0;
         async move {
-            let mut last_sweep: Option<Instant> = None;
+            let mut last_sweep: Option<MonoTime> = None;
             loop {
                 let (sweep, ticket, changed) = {
                     let Some(inner) = inner.upgrade() else { return };
@@ -1777,7 +1803,7 @@ impl<B: 'static> ConnectionPool<B> {
                             .min();
                         last_sweep
                             .zip(interval)
-                            .and_then(|(last, span)| last.checked_add(span))
+                            .map(|(last, span)| last.saturating_add(span))
                             .map_or(end, |earliest| earliest.max(end))
                     });
                     (sweep, ticket, listener)
@@ -1786,10 +1812,10 @@ impl<B: 'static> ConnectionPool<B> {
                     changed.await;
                     continue;
                 };
-                let mut now = R::now();
+                let mut now = clock.now();
                 if now < end {
-                    race_deadline(SleepUntil::<R>::new(end), changed).await;
-                    now = R::now();
+                    race_deadline(clock.sleep_until::<R>(end), changed).await;
+                    now = clock.now();
                     if now < end {
                         continue;
                     }
@@ -1828,7 +1854,8 @@ impl<B: 'static> ConnectionPool<B> {
     }
 
     /// Ensure the reaper is running on a local (single-threaded) runtime.
-    pub(crate) fn ensure_reaper_local<R: crate::runtime::RuntimeLocal>(&self) {
+    pub(crate) fn ensure_reaper_local<R: RuntimeLocal>(&self) {
+        self.clock.assert_runtime::<R>();
         if !self.reaper_spawned.load(Ordering::Relaxed)
             && !self.reaper_spawned.swap(true, Ordering::AcqRel)
         {
@@ -1843,13 +1870,22 @@ pub(super) mod fuzz_mock {
     use std::future::Future;
     use std::io;
     use std::pin::{Pin, pin};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
     use std::task::{Context, Poll, Waker};
     use std::time::Instant;
 
     use super::{H2Body, PooledConnection};
     use crate::body::BoxBodySend;
+    use crate::core::time::{MonoTime, Timeline};
+
+    static FUZZ_H2_TIMELINE: OnceLock<Timeline> = OnceLock::new();
+
+    pub(super) fn fuzz_h2_instant(at: MonoTime) -> Instant {
+        FUZZ_H2_TIMELINE
+            .get_or_init(|| Timeline::new(Instant::now()))
+            .to_instant_clamped(at)
+    }
 
     struct MockIo {
         read_buf: VecDeque<u8>,
@@ -1928,7 +1964,7 @@ pub(super) mod fuzz_mock {
     }
 
     pub(super) fn make_h1_conn(
-        created_at: Instant,
+        created_at: MonoTime,
     ) -> Option<(PooledConnection<BoxBodySend>, MockDriver)> {
         let closed = Arc::new(AtomicBool::new(false));
         let io = MockIo {
@@ -1952,7 +1988,7 @@ pub(super) mod fuzz_mock {
     }
 
     pub(super) fn make_h2_conn(
-        created_at: Instant,
+        created_at: MonoTime,
     ) -> Option<(PooledConnection<BoxBodySend>, MockDriver)> {
         let closed = Arc::new(AtomicBool::new(false));
         // Empty server SETTINGS frame followed by SETTINGS ACK so our H2
@@ -1968,7 +2004,7 @@ pub(super) mod fuzz_mock {
         };
         let (sender, conn) =
             crate::h2_transport::handshake_with_clock_instance::<_, _, H2Body<BoxBodySend>>(
-                crate::h2_transport::FixedH2Clock(created_at),
+                crate::h2_transport::FixedH2Clock(fuzz_h2_instant(created_at)),
                 io,
                 crate::h2_proto::settings::LocalSettings::default(),
             );

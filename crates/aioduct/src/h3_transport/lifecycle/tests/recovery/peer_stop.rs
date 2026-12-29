@@ -23,7 +23,7 @@ async fn stop_after_handoff<R: RuntimePoll>(
     let mut pooled = connect_h3::<R>(connection, None).await.unwrap();
     // A delivered upload would leave a second slot available. A stopped
     // upload retires the connection after the live response is released.
-    let pool = ConnectionPool::new()
+    let pool = ConnectionPool::for_runtime::<R>()
         .with_max_active_streams_per_connection(std::num::NonZeroUsize::new(2));
     let key = PoolKey::new(http::uri::Scheme::HTTPS, "localhost".parse().unwrap());
     R::spawn_send(pool.track_exchanges(&key, &mut pooled, true));

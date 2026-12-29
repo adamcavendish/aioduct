@@ -21,8 +21,8 @@ use crate::h2_proto::hpack::{Decoder, Encoder, Indexing};
 use crate::h2_proto::settings::LocalSettings;
 use crate::http2::Http2Config;
 use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
+use crate::runtime::TokioRuntime;
 use crate::runtime::tokio_rt::TokioIo;
-use crate::runtime::{RuntimeCompletion, TokioRuntime};
 
 pub struct BenchPool(ConnectionPool<BoxBodySend>);
 pub struct BenchConn(PooledConnection<BoxBodySend>);
@@ -30,7 +30,7 @@ pub struct BenchKey(PoolKey);
 
 pub fn new_pool(max_idle: usize, timeout: Duration) -> BenchPool {
     BenchPool(
-        ConnectionPool::new_with_clock(TokioRuntime::now)
+        ConnectionPool::for_runtime::<TokioRuntime>()
             .without_reaper()
             .with_max_idle_per_host(max_idle)
             .with_idle_timeout(timeout),
@@ -92,13 +92,13 @@ pub fn set_remote_addr(conn: &mut BenchConn, addr: SocketAddr) {
     conn.0.remote_addr = Some(addr);
 }
 
-pub fn checkin(pool: &BenchPool, key: BenchKey, mut conn: BenchConn) {
-    tokio::spawn(pool.0.track_exchanges(&key.0, &mut conn.0, true));
+pub fn checkin(pool: &BenchPool, key: BenchKey, conn: BenchConn) {
+    let mut conn = conn.0.with_created_at(pool.0.clock().now());
+    tokio::spawn(pool.0.track_exchanges(&key.0, &mut conn, true));
     let first = conn
-        .0
         .take_active_stream_permit()
         .expect("registered H2 exchange");
-    pool.0.checkin(key.0, conn.0);
+    pool.0.checkin(key.0, conn);
     drop(first);
 }
 

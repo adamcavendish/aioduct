@@ -36,6 +36,7 @@ use crate::client::request_replay::ReplayableRequestHead;
 use crate::client::{
     AttemptTimeouts, BodyReplayability, DispatchDeadline, HttpEngine, RetryDispatch,
 };
+use crate::core::time::MonoTime;
 use crate::decompress::AcceptEncoding;
 use crate::error::{AioductError, HttpProtocolError, IoError, PeerOrigin};
 use crate::h2c_probe::H2cProbeCache;
@@ -619,12 +620,12 @@ fn fuzz_deterministic_random(dest: &mut [u8]) -> Result<(), AioductError> {
     Ok(())
 }
 
-fn empty_core<B: 'static>(no_reuse: bool) -> HttpEngineCore<B> {
+fn empty_core<R: RuntimeCompletion, B: 'static>(no_reuse: bool) -> HttpEngineCore<B> {
     FUZZ_RNG.with(|cell| cell.set(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)));
     HttpEngineCore {
-        pool: ConnectionPool::new_with_clock(fuzz_now).without_reaper(),
-        wall_now: FuzzSendRuntime::system_time,
-        capture_clock: crate::clock::capture_runtime_clock::<FuzzSendRuntime>,
+        pool: ConnectionPool::for_runtime::<R>().without_reaper(),
+        wall_now: R::system_time,
+        capture_clock: crate::clock::capture_runtime_clock::<R>,
         fill_random: fuzz_deterministic_random,
         base_url: None,
         address_family: AddressFamily::default(),
@@ -684,7 +685,7 @@ fn empty_core<B: 'static>(no_reuse: bool) -> HttpEngineCore<B> {
 
 fn make_send_engine(no_reuse: bool) -> HttpEngine<FuzzSendRuntime, (), NoopObserver, SendMode> {
     HttpEngine {
-        core: empty_core(no_reuse),
+        core: empty_core::<FuzzSendRuntime, _>(no_reuse),
         discovery: None,
         h1_returns: SendH1Returns::default(),
         connector: (),
@@ -698,7 +699,7 @@ fn make_send_engine(no_reuse: bool) -> HttpEngine<FuzzSendRuntime, (), NoopObser
 
 fn make_local_engine(no_reuse: bool) -> HttpEngine<FuzzLocalRuntime, (), NoopObserver, LocalMode> {
     HttpEngine {
-        core: empty_core(no_reuse),
+        core: empty_core::<FuzzLocalRuntime, _>(no_reuse),
         discovery: None,
         h1_returns: LocalH1Returns::default(),
         connector: (),
@@ -711,7 +712,7 @@ fn make_local_engine(no_reuse: bool) -> HttpEngine<FuzzLocalRuntime, (), NoopObs
 }
 
 fn make_h1_conn<B: Body<Data = Bytes, Error = AioductError> + Unpin + Send + 'static>(
-    created_at: Instant,
+    created_at: MonoTime,
     with_task_group: bool,
     initial_read: &[u8],
 ) -> Option<(PooledConnection<B>, MockDriver, Option<TaskGroup>, MockIo)> {
@@ -763,7 +764,7 @@ impl LocalMockDriver {
 }
 
 fn make_h1_local_pair(
-    created_at: Instant,
+    created_at: MonoTime,
     with_task_group: bool,
     initial_read: &[u8],
 ) -> Option<(
@@ -801,7 +802,7 @@ fn make_h1_local_pair(
 
 type H2ConnFixture = (PooledConnection<BoxBodySend>, MockDriver, Option<TaskGroup>);
 
-fn make_h2_conn(created_at: Instant, with_task_group: bool) -> Option<H2ConnFixture> {
+fn make_h2_conn(created_at: MonoTime, with_task_group: bool) -> Option<H2ConnFixture> {
     // Empty server SETTINGS frame followed by SETTINGS ACK so the client
     // completes its synchronous preface exchange cleanly.
     const H2_INIT: [u8; 18] = [
@@ -1855,7 +1856,8 @@ pub fn run_h1_body_lifecycle_sequence(
 
     if local_mode {
         let engine = make_local_engine(no_reuse);
-        let Some((mut conn, mut driver, group, io)) = make_h1_local_pair(clock.now(), true, &[])
+        let Some((mut conn, mut driver, group, io)) =
+            make_h1_local_pair(engine.core.pool.now(), true, &[])
         else {
             return;
         };
@@ -1974,7 +1976,7 @@ pub fn run_h1_body_lifecycle_sequence(
     } else {
         let engine = make_send_engine(no_reuse);
         let Some((mut conn, mut driver, group, io)) =
-            make_h1_conn::<BoxBodySend>(clock.now(), true, &[])
+            make_h1_conn::<BoxBodySend>(engine.core.pool.now(), true, &[])
         else {
             return;
         };
@@ -2155,7 +2157,7 @@ pub fn run_h1_wire_lifecycle_scenario(
 
     let engine = make_send_engine(false);
     let Some((mut conn, mut driver, group, io)) =
-        make_h1_conn::<BoxBodySend>(clock.now(), true, &[])
+        make_h1_conn::<BoxBodySend>(engine.core.pool.now(), true, &[])
     else {
         return;
     };
@@ -2602,7 +2604,7 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                     ConnectionSource::Fresh
                 };
                 if is_h2 {
-                    if let Some((conn, mut driver, _)) = make_h2_conn(clock.now(), false) {
+                    if let Some((conn, mut driver, _)) = make_h2_conn(MonoTime::ZERO, false) {
                         let expected_assoc = conn.metrics.association();
                         let expected_endpoint = conn.endpoint();
                         observe_connection_acquired(&conn, source, attempt_obs);
@@ -2625,7 +2627,7 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                         driver.close();
                     }
                 } else if let Some((conn, mut driver, _, _)) =
-                    make_h1_conn::<BoxBodySend>(clock.now(), false, &[])
+                    make_h1_conn::<BoxBodySend>(MonoTime::ZERO, false, &[])
                 {
                     let expected_assoc = conn.metrics.association();
                     let expected_endpoint = conn.endpoint();
@@ -2756,7 +2758,8 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                 let Ok(recovery) = H2Recovery::new(err.clone(), head, replay_reason) else {
                     continue;
                 };
-                let pool = ConnectionPool::<BoxBodySend>::new_with_clock(fuzz_now).without_reaper();
+                let pool = ConnectionPool::<BoxBodySend>::for_runtime::<FuzzSendRuntime>()
+                    .without_reaper();
                 let mut budget = StaleReplayBudget::default();
                 let body = match body_kind % 3 {
                     0 => BodyReplayability::Empty,
@@ -2837,7 +2840,8 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                     expect_stale
                 );
                 if is_h2 {
-                    if let Some((mut conn, mut driver, _group)) = make_h2_conn(clock.now(), true) {
+                    if let Some((mut conn, mut driver, _group)) = make_h2_conn(MonoTime::ZERO, true)
+                    {
                         let is_goaway = matches!(error, FuzzLifecycleErrorKind::H2Goaway);
                         let is_refusal = matches!(error, FuzzLifecycleErrorKind::H2Refused);
                         assert_eq!(
@@ -2886,7 +2890,7 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                         driver.close();
                     }
                 } else if let Some((conn, mut driver, _, _)) =
-                    make_h1_conn::<BoxBodySend>(clock.now(), false, &[])
+                    make_h1_conn::<BoxBodySend>(MonoTime::ZERO, false, &[])
                 {
                     assert!(!HttpEngineCore::<BoxBodySend>::is_h2_goaway(&conn, &err));
                     assert!(!HttpEngineCore::<BoxBodySend>::is_h2_proven_unprocessed(
@@ -2935,7 +2939,7 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                     continue;
                 };
                 if is_h2 {
-                    if let Some((conn, mut driver, _)) = make_h2_conn(clock.now(), false) {
+                    if let Some((conn, mut driver, _)) = make_h2_conn(MonoTime::ZERO, false) {
                         let res =
                             HttpEngineCore::<BoxBodySend>::prepare_request_target_for_connection(
                                 &mut req, &conn, &uri,
@@ -2947,7 +2951,7 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                         driver.close();
                     }
                 } else if let Some((conn, mut driver, _, _)) =
-                    make_h1_conn::<BoxBodySend>(clock.now(), false, &[])
+                    make_h1_conn::<BoxBodySend>(MonoTime::ZERO, false, &[])
                 {
                     let res = HttpEngineCore::<BoxBodySend>::prepare_request_target_for_connection(
                         &mut req, &conn, &uri,
@@ -2974,7 +2978,7 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
             }
             FuzzLifecycleOp::ShareMultiplexH2 { reuse, no_reuse } => {
                 let engine = make_send_engine(no_reuse);
-                if let Some((conn, mut driver, _)) = make_h2_conn(clock.now(), true) {
+                if let Some((conn, mut driver, _)) = make_h2_conn(engine.core.pool.now(), true) {
                     let (first, _notify) = engine.core.share_multiplex(&key, conn, reuse);
                     if reuse {
                         assert!(first.is_multiplex_clone);
@@ -3014,7 +3018,7 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                     continue;
                 };
                 if is_h2 {
-                    if let Some((mut conn, mut driver, _)) = make_h2_conn(clock.now(), false) {
+                    if let Some((mut conn, mut driver, _)) = make_h2_conn(MonoTime::ZERO, false) {
                         driver.close();
                         let res =
                             poll_ready_fut(
@@ -3041,7 +3045,7 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                         }
                     }
                 } else if let Some((mut conn, mut driver, _, _)) =
-                    make_h1_conn::<BoxBodySend>(clock.now(), false, &[])
+                    make_h1_conn::<BoxBodySend>(MonoTime::ZERO, false, &[])
                 {
                     driver.close();
                     let res = poll_ready_fut(
