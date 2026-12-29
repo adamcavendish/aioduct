@@ -60,7 +60,7 @@ mod contract {
                     type Connection = PooledConnection<$body>;
 
                     fn pool(cap: usize, streams: usize) -> Pool {
-                        Pool::new_with_clock(R::now)
+                        Pool::for_runtime::<R>()
                             .with_max_active_per_host(NonZeroUsize::new(cap))
                             .with_max_active_streams_per_connection(NonZeroUsize::new(streams))
                             .with_tcp_wait(Some(Duration::from_secs(5)), 1, 8, |_| {})

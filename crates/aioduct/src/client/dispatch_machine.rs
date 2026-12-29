@@ -895,6 +895,7 @@ pub(crate) mod fuzz_harness {
     use crate::client::replay::{ReplayReason, RequestReplayPolicy, StaleReplayBudget};
     use crate::client::request_replay::ReplayableRequestHead;
     use crate::client::{AttemptTimeouts, BodyReplayability, HttpEngineCore};
+    use crate::core::time::MonoTime;
     use crate::decompress::AcceptEncoding;
     use crate::error::AioductError;
     use crate::h2c_probe::{
@@ -909,6 +910,7 @@ pub(crate) mod fuzz_harness {
     use crate::proxy::{ProxyConfig, ProxySettings};
     use crate::redirect::RedirectPolicy;
     use crate::response::{Response, ResponseBody};
+    use crate::runtime::time::MonoClock;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum FuzzDispatchProtocolHint {
@@ -993,7 +995,7 @@ pub(crate) mod fuzz_harness {
                 .ok()
         });
         HttpEngineCore {
-            pool: ConnectionPool::new_with_clock(Instant::now),
+            pool: ConnectionPool::new_with_clock(MonoClock::from_mono_fn(|| MonoTime::ZERO)),
             wall_now: || std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
             capture_clock: crate::clock::capture_system_clock,
             fill_random: fuzz_deterministic_random,
@@ -1306,7 +1308,7 @@ pub(crate) mod fuzz_harness {
             Some(PooledConnection::new_h1_with_observation(
                 sender,
                 None,
-                Instant::now(),
+                MonoTime::ZERO,
             ))
         } else {
             None

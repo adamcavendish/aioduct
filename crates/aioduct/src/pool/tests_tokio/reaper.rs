@@ -2,7 +2,8 @@ use super::*;
 
 #[tokio::test]
 async fn zero_idle_timeout_retires_h1_at_return_and_h2_after_its_last_exchange() {
-    let pool = ConnectionPool::<BoxBodySend>::new().with_idle_timeout(Duration::ZERO);
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+        .with_idle_timeout(Duration::ZERO);
     let key = key_https("example.com");
     let h1 = make_h1_conn().await;
     let h1_group = h1.task_group.clone().unwrap();
@@ -27,7 +28,7 @@ async fn zero_idle_timeout_retires_h1_at_return_and_h2_after_its_last_exchange()
 
 #[tokio::test]
 async fn reaper_removes_expired_connections() {
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .with_max_idle_per_host(1)
         .with_idle_timeout(Duration::from_millis(50));
     pool.ensure_reaper::<TokioRuntime>();
@@ -57,14 +58,14 @@ async fn reaper_removes_expired_connections() {
 
 #[tokio::test]
 async fn reaper_removes_connections_past_max_lifetime() {
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .with_max_idle_per_host(1)
         .with_idle_timeout(Duration::from_secs(30))
         .with_max_lifetime(Duration::from_millis(50));
     pool.ensure_reaper::<TokioRuntime>();
     let k = key("example.com:80");
 
-    let conn = make_h1_conn().await;
+    let conn = make_h1_conn().await.with_created_at(pool.now());
     pool.checkin(k.clone(), conn);
 
     tokio::time::sleep(Duration::from_millis(150)).await;
@@ -77,11 +78,11 @@ async fn reaper_removes_connections_past_max_lifetime() {
 
 #[tokio::test]
 async fn exchange_watcher_counts_lifetime_eviction_once() {
-    let pool = ConnectionPool::new()
+    let pool = ConnectionPool::for_runtime::<TokioRuntime>()
         .without_reaper()
         .with_max_lifetime(Duration::from_millis(75));
     let key = key_https("example.com");
-    let mut conn = make_h2_conn().await;
+    let mut conn = make_h2_conn().await.with_created_at(pool.now());
     let group = crate::runtime::task_group::TaskGroup::default();
     conn.task_group = Some(group.clone());
     let watch = pool.track_exchanges(&key, &mut conn, true);
@@ -117,7 +118,7 @@ async fn exchange_watcher_counts_lifetime_eviction_once() {
 
 #[tokio::test]
 async fn reaper_cleans_san_index_for_expired_connections() {
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .with_max_idle_per_host(1)
         .with_idle_timeout(Duration::from_millis(50));
     pool.ensure_reaper::<TokioRuntime>();
@@ -145,14 +146,18 @@ async fn reaper_cleans_san_index_for_expired_connections() {
 }
 
 #[cfg(feature = "rustls")]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reaper_removes_retired_certificate_names_from_a_live_key() {
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .with_max_idle_per_host(2)
+        .with_idle_timeout(Duration::from_secs(10))
         .without_reaper();
     let key = key_https("origin.example:443");
     let addr = "127.0.0.1:443".parse().unwrap();
     for generation in 0..24 {
+        if generation == 23 {
+            tokio::time::advance(Duration::from_secs(5)).await;
+        }
         let unique = format!("cert-{generation}.example");
         let cert = aioduct_test_server::tls::generate_self_signed(&[
             "origin.example",
@@ -176,9 +181,10 @@ async fn reaper_removes_retired_certificate_names_from_a_live_key() {
         assert_eq!(inner.san_index["cert-22.example"][&key], 1);
         assert_eq!(inner.san_index["cert-23.example"][&key], 1);
         assert!(retired.is_empty());
-
-        let expired = Instant::now() - inner.idle_timeout;
-        inner.physical.lock().cached.get_mut(&key).unwrap()[0].idle_since = expired;
+    }
+    tokio::time::advance(Duration::from_secs(5)).await;
+    {
+        let mut inner = pool.inner.lock().unwrap();
         ConnectionPool::prune_expired(&mut inner, &pool.counters, &mut retired);
         assert!(!inner.san_index.contains_key("cert-22.example"));
         assert_eq!(inner.san_index["shared.example"][&key], 1);
@@ -210,7 +216,7 @@ async fn reaper_removes_retired_certificate_names_from_a_live_key() {
 
 #[tokio::test]
 async fn reaper_retains_live_connections() {
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .with_max_idle_per_host(4)
         .with_idle_timeout(Duration::from_secs(10));
     pool.ensure_reaper::<TokioRuntime>();
@@ -232,7 +238,7 @@ async fn reaper_retains_live_connections() {
 
 #[tokio::test]
 async fn h2_becoming_idle_records_the_capacity_eviction_once() {
-    let pool = ConnectionPool::new()
+    let pool = ConnectionPool::for_runtime::<TokioRuntime>()
         .without_reaper()
         .with_max_idle_per_host(1);
     let key = key_https("example.test");
@@ -265,7 +271,7 @@ async fn h2_becoming_idle_records_the_capacity_eviction_once() {
 
 #[tokio::test]
 async fn h2_rearms_reaper_when_becoming_idle_after_sweep_during_active_exchange() {
-    let pool = ConnectionPool::new()
+    let pool = ConnectionPool::for_runtime::<TokioRuntime>()
         .with_max_idle_per_host(4)
         .with_idle_timeout(Duration::from_millis(80));
     pool.ensure_reaper::<TokioRuntime>();

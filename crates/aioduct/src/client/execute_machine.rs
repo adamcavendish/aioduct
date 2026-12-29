@@ -1465,6 +1465,7 @@ pub(crate) mod fuzz_harness {
         AttemptTimeouts, BodyReplayability, FinalizedRequestState, HttpEngineCore,
     };
     use crate::cookie::CookieJar;
+    use crate::core::time::MonoTime;
     use crate::decompress::AcceptEncoding;
     use crate::digest_auth::DigestAuth;
     use crate::error::AioductError;
@@ -1476,6 +1477,7 @@ pub(crate) mod fuzz_harness {
     use crate::redirect::RedirectPolicy;
     use crate::response::{Response, ResponseBody};
     use crate::retry::{RetryBudget, is_idempotent};
+    use crate::runtime::time::MonoClock;
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum FuzzBodySpec {
@@ -1617,7 +1619,7 @@ pub(crate) mod fuzz_harness {
         };
 
         HttpEngineCore {
-            pool: ConnectionPool::new_with_clock(Instant::now),
+            pool: ConnectionPool::new_with_clock(MonoClock::from_mono_fn(|| MonoTime::ZERO)),
             wall_now: || {
                 std::time::SystemTime::UNIX_EPOCH
                     + std::time::Duration::from_secs(FUZZ_WALL_SECS as u64)

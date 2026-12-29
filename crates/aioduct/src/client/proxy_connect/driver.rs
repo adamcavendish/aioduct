@@ -712,7 +712,7 @@ mod tests {
             .now_or_never()
             .expect("h1 handshake must not yield")
             .expect("h1 handshake");
-        PooledConnection::new_h1_with_observation(sender, None, FakeRuntime::now())
+        PooledConnection::new_h1_with_observation(sender, None, crate::core::time::MonoTime::ZERO)
     }
 
     #[test]
@@ -789,7 +789,7 @@ mod tests {
         FakeRuntime::enter(|rt| {
             rt.block_on(async {
                 let remote_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-                let pool = ConnectionPool::<BoxBodySend>::new().with_clock(FakeRuntime::now);
+                let pool = ConnectionPool::<BoxBodySend>::for_runtime::<FakeRuntime>();
                 let key = PoolKey::new(Scheme::HTTP, "origin.example".parse().unwrap());
                 let cache = H2cProbeCache::new_with_clock(FakeRuntime::now);
                 let probe_key = H2cProbeKey::new(
@@ -863,7 +863,7 @@ mod tests {
                 // (Some(connection), Some(candidate)) when pool has been dropped -> attach fails
                 let orphan_candidate = {
                     let ephemeral_pool =
-                        ConnectionPool::<BoxBodySend>::new().with_clock(FakeRuntime::now);
+                        ConnectionPool::<BoxBodySend>::for_runtime::<FakeRuntime>();
                     let (ephemeral_dials, _ephemeral_active) =
                         ephemeral_pool.reserve_tcp(&key).unwrap();
                     let (candidate, _ticket, _observe) =

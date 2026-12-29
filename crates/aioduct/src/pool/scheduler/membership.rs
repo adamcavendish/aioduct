@@ -17,12 +17,14 @@ use super::{
     Acquire, AcquireRejection, CapacityKey, Effects, HttpUse, Phase, Scheduler, State, WaiterId,
 };
 use crate::AddressFamily;
+use crate::core::time::MonoTime;
 use crate::endpoint_discovery::membership::Member;
 use crate::observer::{EndpointIdentity, TransportKind};
 use crate::pool::{
     ConnectionPool, PoolInner, PoolKey, PoolOrigin, PooledConnection, ProtocolHint, ProxyRoute,
     RetiredIdle,
 };
+use crate::runtime::time::LazyMonoClock;
 pub(super) use balance::Candidates;
 use balance::Slot;
 use isolation::Health;
@@ -84,7 +86,7 @@ pub(crate) struct TriedMembers(Option<Arc<DialHistory>>);
 #[derive(Clone, Default)]
 struct DialHistory {
     outcomes: HashMap<PoolMember, DialOutcome>,
-    last_handoff: Option<Instant>,
+    last_handoff: Option<MonoTime>,
 }
 
 impl TriedMembers {
@@ -95,11 +97,11 @@ impl TriedMembers {
             != Some(&DialOutcome::Failed)
     }
 
-    pub(super) fn last_handoff(&self) -> Option<Instant> {
+    pub(super) fn last_handoff(&self) -> Option<MonoTime> {
         self.0.as_ref()?.last_handoff
     }
 
-    pub(super) fn setup_failed(&mut self, member: PoolMember, handoff: Instant) {
+    pub(super) fn setup_failed(&mut self, member: PoolMember, handoff: MonoTime) {
         let history = Arc::make_mut(self.0.get_or_insert_default());
         history.outcomes.insert(member, DialOutcome::Failed);
         history.last_handoff = Some(handoff);
@@ -229,7 +231,7 @@ impl Balance {
 
 struct Permit {
     position: usize,
-    until: Option<Instant>,
+    until: Option<MonoTime>,
     // Only tickets already waiting when this generation negotiated H1
     // can follow that result, even if they were targeting another member.
     h1_followers: Option<(ProtocolHint, WaiterId)>,
@@ -238,7 +240,7 @@ struct Permit {
 }
 
 impl Permit {
-    fn valid(&self, now: Instant) -> bool {
+    fn valid(&self, now: MonoTime) -> bool {
         self.until.is_none_or(|end| now < end)
     }
 
@@ -315,8 +317,8 @@ impl PoolMembership {
         &self,
         key: &PoolKey,
         member: PoolMember,
-        now: Instant,
-    ) -> Result<Option<Instant>, AcquireRejection> {
+        now: MonoTime,
+    ) -> Result<Option<MonoTime>, AcquireRejection> {
         self.setup_window(key, member, now, None)
     }
 
@@ -324,7 +326,7 @@ impl PoolMembership {
         &self,
         key: &PoolKey,
         member: PoolMember,
-        now: Instant,
+        now: MonoTime,
     ) -> Result<&Permit, AcquireRejection> {
         let permit = self
             .view(key)
@@ -342,8 +344,8 @@ impl PoolMembership {
         &self,
         key: &PoolKey,
         member: PoolMember,
-        now: Instant,
-    ) -> Result<Option<Instant>, AcquireRejection> {
+        now: MonoTime,
+    ) -> Result<Option<MonoTime>, AcquireRejection> {
         let permit = self.permit(key, member, now)?;
         if permit.eligibility(key, now) == Eligibility::Cooling {
             return Err(AcquireRejection::Isolated);
@@ -353,7 +355,7 @@ impl PoolMembership {
 
     // A withdrawn QUIC dial must free its own slot for a due recovery,
     // even though a due member cannot join a race as a backup.
-    pub(in crate::pool::scheduler) fn can_redial(&self, key: &PoolKey, now: Instant) -> bool {
+    pub(in crate::pool::scheduler) fn can_redial(&self, key: &PoolKey, now: MonoTime) -> bool {
         self.view(key).is_some_and(|view| {
             view.permits.values().any(|permit| {
                 permit.valid(now)
@@ -365,7 +367,7 @@ impl PoolMembership {
         })
     }
 
-    pub(super) fn first_eligible(&self, key: &PoolKey, now: Instant) -> Option<PoolMember> {
+    pub(super) fn first_eligible(&self, key: &PoolKey, now: MonoTime) -> Option<PoolMember> {
         self.view(key)?
             .permits
             .iter()
@@ -384,9 +386,9 @@ impl<T> Acquire<T> {
         &mut self,
         state: &mut State<T>,
         capacity: &CapacityKey,
-        now: Instant,
+        now: MonoTime,
         auto_h1: Option<&PoolKey>,
-    ) -> Result<Option<Instant>, AcquireRejection> {
+    ) -> Result<Option<MonoTime>, AcquireRejection> {
         if self.ticket.is_none()
             && let Some(balance) = &self.balance
         {
@@ -432,7 +434,7 @@ impl<T> State<T> {
     pub(super) fn recheck_waiter(
         &mut self,
         id: WaiterId,
-        now: Instant,
+        now: MonoTime,
         effects: &mut Effects<T>,
     ) -> bool {
         let waiter = &self.waiters[&id];
@@ -485,6 +487,7 @@ impl<T> State<T> {
 /// A parked resolver must not keep the client's transports alive.
 pub(crate) struct MemberPublisher<B> {
     pool: Weak<Mutex<PoolInner<B>>>,
+    clock: LazyMonoClock,
     origin: PoolOrigin,
 }
 
@@ -492,6 +495,7 @@ impl<B> ConnectionPool<B> {
     pub(crate) fn member_publisher(&self, origin: &PoolOrigin) -> MemberPublisher<B> {
         MemberPublisher {
             pool: Arc::downgrade(&self.inner),
+            clock: self.clock.clone(),
             origin: origin.clone(),
         }
     }
@@ -499,7 +503,7 @@ impl<B> ConnectionPool<B> {
     #[cfg(test)]
     pub(crate) fn publish_members(&self, origin: &PoolOrigin, members: &[Member]) {
         self.member_publisher(origin)
-            .publish(members.iter().map(|member| (member, None)))
+            .publish_mono(members.iter().map(|member| (member, None)))
             .run();
     }
 }
@@ -514,6 +518,19 @@ impl<B> MemberPublisher<B> {
     pub(crate) fn publish<'a>(
         &self,
         members: impl Iterator<Item = (&'a Member, Option<Instant>)>,
+    ) -> Publication<B> {
+        if self.pool.strong_count() == 0 {
+            return Publication::empty();
+        }
+        let clock = &self.clock;
+        self.publish_mono(members.map(|(member, until)| (member, until.map(|end| clock.at(end)))))
+    }
+
+    /// Serialize publication using [`MonoTime`] cutoffs already anchored on
+    /// this pool's [`MonoClock`].
+    pub(in crate::pool) fn publish_mono<'a>(
+        &self,
+        members: impl Iterator<Item = (&'a Member, Option<MonoTime>)>,
     ) -> Publication<B> {
         let mut current = HashMap::with_capacity(members.size_hint().0);
         for (member, until) in members {
@@ -615,6 +632,14 @@ pub(crate) struct Publication<B> {
 }
 
 impl<B> Publication<B> {
+    fn empty() -> Self {
+        Self {
+            effects: Effects::default(),
+            retired: Vec::new(),
+            pool: None,
+        }
+    }
+
     pub(crate) fn run(self) {
         self.effects.run();
         for entry in self.retired {

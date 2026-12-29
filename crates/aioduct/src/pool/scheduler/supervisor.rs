@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex, Weak};
 use futures_channel::oneshot;
 
 use super::{AcquireRejection, Candidate, Completion, Lease};
-#[cfg(feature = "compio")]
+#[cfg(all(test, feature = "compio"))]
 use crate::runtime::RuntimeLocal;
-#[cfg(any(feature = "tokio", feature = "smol"))]
+#[cfg(all(test, any(feature = "tokio", feature = "smol")))]
 use crate::runtime::RuntimePoll;
 use crate::runtime::task_group::CloseOnDrop;
 
@@ -124,7 +124,7 @@ pub(super) async fn run<T, E, F, D, X>(
 }
 
 /// Spawn a Send setup supervisor on a poll-based runtime.
-#[cfg(any(feature = "tokio", feature = "smol"))]
+#[cfg(all(test, any(feature = "tokio", feature = "smol")))]
 pub(super) fn spawn_send<R, T, E, F, D, X>(
     candidate: Candidate<T>,
     setup: F,
@@ -146,7 +146,7 @@ where
 }
 
 /// Spawn a local setup supervisor for completion-based runtimes.
-#[cfg(feature = "compio")]
+#[cfg(all(test, feature = "compio"))]
 pub(super) fn spawn_local<R, T, E, F, D, X>(
     candidate: Candidate<T>,
     setup: F,
@@ -179,6 +179,20 @@ mod tests {
         super::super::PoolKey::new(http::uri::Scheme::HTTP, "example.test".parse().unwrap())
     }
 
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    fn make_runtime_pool<R: crate::runtime::RuntimeCompletion, T>() -> super::super::Scheduler<T> {
+        super::super::Scheduler::new(
+            super::super::Limits {
+                connections: 1,
+                idle: 1,
+                waiters: 4,
+                idle_timeout: Duration::from_secs(60),
+                lifetime: None,
+            },
+            crate::runtime::time::MonoClock::for_runtime::<R>(),
+        )
+    }
+
     fn make_pool<T>() -> super::super::Scheduler<T> {
         super::super::Scheduler::new(
             super::super::Limits {
@@ -188,7 +202,7 @@ mod tests {
                 idle_timeout: Duration::from_secs(60),
                 lifetime: None,
             },
-            std::time::Instant::now,
+            crate::runtime::time::MonoClock::system(),
         )
     }
 
@@ -216,12 +230,15 @@ mod tests {
     async fn wait_for_release<R: crate::runtime::RuntimeCompletion, T>(
         pool: &super::super::Scheduler<T>,
     ) {
-        let limit = Duration::from_secs(5);
-        let waiter = pool.acquire(key(), Some(std::time::Instant::now() + limit));
-        let acquired = crate::timeout::race_deadline(waiter, R::sleep(limit))
-            .await
-            .expect("candidate still charged")
-            .unwrap();
+        let deadline = pool.now().saturating_add(Duration::from_secs(5));
+        let waiter = pool.acquire(key(), Some(deadline));
+        let acquired = crate::timeout::race_deadline(
+            waiter,
+            pool.clock_for_runtime::<R>().sleep_until::<R>(deadline),
+        )
+        .await
+        .expect("candidate still charged")
+        .unwrap();
         assert!(matches!(acquired, super::super::Acquired::Dial(_)));
         drop(acquired);
         assert_eq!(charged(pool), 0);
@@ -376,7 +393,7 @@ mod tests {
     {
         // N=1 remains charged when the caller abandons its handoff. The
         // replacement cannot start until the supervised setup finishes.
-        let pool = make_pool::<Probe>();
+        let pool = make_runtime_pool::<R, Probe>();
         let candidate = dial(&pool);
         let completion = candidate.completion();
         let (send, receive) = futures_channel::oneshot::channel::<Result<Probe, &'static str>>();
@@ -397,7 +414,7 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
 
         // Abandon a notification that the caller has already received.
-        let pool = make_pool::<Probe>();
+        let pool = make_runtime_pool::<R, Probe>();
         let drops = Arc::new(AtomicUsize::new(0));
         let setup_drops = Arc::clone(&drops);
         let candidate = dial(&pool);
@@ -415,7 +432,7 @@ mod tests {
 
         // A close racing a ready result rejects the claim and invokes the
         // disposer exactly once.
-        let pool = make_pool::<Probe>();
+        let pool = make_runtime_pool::<R, Probe>();
         let drops = Arc::new(AtomicUsize::new(0));
         let dispose_calls = Arc::new(AtomicUsize::new(0));
         let setup_drops = Arc::clone(&drops);
@@ -439,7 +456,7 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
 
         // A setup failure has its own explicit no-resource receipt.
-        let pool = make_pool::<Probe>();
+        let pool = make_runtime_pool::<R, Probe>();
         let failures = Arc::new(AtomicUsize::new(0));
         let candidate = dial(&pool);
         let failure_count = Arc::clone(&failures);
@@ -461,7 +478,7 @@ mod tests {
 
         // An asynchronous disposer keeps the physical slot charged until its
         // receipt, even though the supervisor task has already joined.
-        let pool = make_pool::<Probe>();
+        let pool = make_runtime_pool::<R, Probe>();
         let drops = Arc::new(AtomicUsize::new(0));
         let setup_drops = Arc::clone(&drops);
         let candidate = dial(&pool);
@@ -505,7 +522,7 @@ mod tests {
     where
         R: RuntimeLocal,
     {
-        let pool = make_pool::<std::rc::Rc<()>>();
+        let pool = make_runtime_pool::<R, std::rc::Rc<()>>();
         let candidate = dial(&pool);
         let completion = candidate.completion();
         let (finish, pending) = oneshot::channel();
@@ -526,7 +543,7 @@ mod tests {
         wait_for_release::<R, _>(&pool).await;
         assert_eq!(std::rc::Rc::strong_count(&resource), 1);
 
-        let pool = make_pool::<Probe>();
+        let pool = make_runtime_pool::<R, Probe>();
         let drops = Arc::new(AtomicUsize::new(0));
         let setup_drops = Arc::clone(&drops);
         let candidate = dial(&pool);
@@ -542,7 +559,7 @@ mod tests {
         wait_for_release::<R, _>(&pool).await;
         assert_eq!(drops.load(Ordering::SeqCst), 1);
 
-        let pool = make_pool::<Probe>();
+        let pool = make_runtime_pool::<R, Probe>();
         let candidate = dial(&pool);
         let handoff = spawn_local::<R, _, _, _, _, _>(
             candidate,

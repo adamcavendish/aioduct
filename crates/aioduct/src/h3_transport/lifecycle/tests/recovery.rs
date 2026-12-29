@@ -436,7 +436,7 @@ fn smol_pool_observes_goaway_received_before_its_watcher_starts() {
         let (client, peer) = connect_pair(&endpoint).await;
         let mut pooled = connect_h3::<SmolRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
-        let pool = ConnectionPool::new();
+        let pool = ConnectionPool::for_runtime::<SmolRuntime>();
         let key = PoolKey::new(http::uri::Scheme::HTTPS, "localhost".parse().unwrap());
         let watch = pool.track_exchanges(&key, &mut pooled, true);
         let Some(ActiveStreamPermit::H3(lease)) = pooled.take_active_stream_permit() else {

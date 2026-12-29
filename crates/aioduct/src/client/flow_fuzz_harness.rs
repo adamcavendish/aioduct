@@ -298,7 +298,7 @@ fn fuzz_deterministic_random(dest: &mut [u8]) -> Result<(), AioductError> {
 fn build_empty_core() -> HttpEngineCore<()> {
     FUZZ_RNG.with(|cell| cell.set(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)));
     HttpEngineCore {
-        pool: ConnectionPool::new_with_clock(virtual_now),
+        pool: ConnectionPool::for_runtime::<FuzzRuntime>(),
         wall_now: FuzzRuntime::system_time,
         capture_clock: crate::clock::capture_runtime_clock::<FuzzRuntime>,
         fill_random: fuzz_deterministic_random,

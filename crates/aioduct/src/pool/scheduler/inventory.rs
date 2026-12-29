@@ -39,7 +39,7 @@ impl<B> Scheduler<PooledConnection<B>> {
     pub(in crate::pool) fn set_physical_created_at(
         &self,
         id: PhysicalId,
-        created: std::time::Instant,
+        created: crate::core::time::MonoTime,
     ) {
         if let Some(record) = self.lock_state().physical.get_mut(&id) {
             record.created = created;
@@ -127,10 +127,11 @@ impl<B> Scheduler<PooledConnection<B>> {
                     });
                     let expired = pool
                         .max_lifetime
-                        .is_some_and(|life| now.saturating_duration_since(record.created) >= life)
-                        || idle_since.is_some_and(|since| {
-                            now.saturating_duration_since(since) >= pool.idle_timeout
-                        });
+                        .and_then(|life| record.created.checked_add(life))
+                        .is_some_and(|end| now >= end)
+                        || idle_since
+                            .and_then(|since| since.checked_add(pool.idle_timeout))
+                            .is_some_and(|end| now >= end);
                     let ready = if let Some(entry) = entry {
                         entry.connection.is_ready_at(now)
                     } else if matches!(record.phase, Phase::Idle | Phase::Assigned) {

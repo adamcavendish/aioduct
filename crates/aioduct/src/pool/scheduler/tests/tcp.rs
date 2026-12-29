@@ -127,7 +127,7 @@ pub(super) fn make_waiters_due<T>(physical: &Scheduler<T>) {
     {
         let mut state = physical.0.lock().unwrap();
         assert_eq!(state.waiter_deadlines.len(), state.waiters.len());
-        let now = std::time::Instant::now();
+        let now = physical.now();
         for (deadline, id) in std::mem::take(&mut state.waiter_deadlines) {
             let waiter = state.waiters.get_mut(&id).unwrap();
             assert_eq!(waiter.deadline, Some(deadline));
@@ -150,7 +150,7 @@ pub(super) fn expire_lifetime_now<B: 'static>(pool: &ConnectionPool<B>) {
         let lifetime = inner
             .max_lifetime
             .expect("expire_lifetime_now requires pool_max_lifetime");
-        let past = now - lifetime - Duration::from_secs(1);
+        let past = now.minus(lifetime).minus(Duration::from_secs(1));
         {
             let mut state = inner.physical.0.lock().unwrap();
             for record in state.physical.values_mut() {
@@ -176,7 +176,7 @@ pub(super) fn expire_idle_now<B: 'static>(pool: &ConnectionPool<B>) {
     {
         let mut inner = pool.inner.lock().unwrap();
         let now = inner.now();
-        let past = now - inner.idle_timeout - Duration::from_secs(1);
+        let past = now.minus(inner.idle_timeout).minus(Duration::from_secs(1));
         {
             let mut state = inner.physical.0.lock().unwrap();
             for record in state.physical.values_mut() {

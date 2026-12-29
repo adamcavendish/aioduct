@@ -16,6 +16,7 @@ use crate::observer::transport::{ObservedIo, TransportObservation};
 use crate::observer::{ConnectionObservationOwner, Observer};
 use crate::pool::{H2Body, PooledConnection, ProtocolHint};
 use crate::runtime::task_group::TaskGroup;
+use crate::runtime::time::MonoClock;
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 #[cfg(feature = "rustls")]
 use crate::tls::{RustlsConnector, TlsStream};
@@ -191,6 +192,7 @@ async fn handshake_h1_shared<R, M, S>(
     observation: Option<ConnectionObservationOwner>,
     transport: Option<TransportObservation>,
     group: TaskGroup,
+    clock: MonoClock,
 ) -> Result<PooledConnection<M::BoxBody>, AioductError>
 where
     R: RuntimeCompletion,
@@ -204,7 +206,7 @@ where
             return Err(fail_group_establishment(&group, observation.as_ref(), error.into()).await);
         }
     };
-    let mut pooled = PooledConnection::new_h1_with_observation(sender, observation, R::now());
+    let mut pooled = PooledConnection::new_h1_with_observation(sender, observation, clock.now());
     M::spawn_h1(&mut pooled, conn, transport, &group);
     pooled.task_group = Some(group);
     close_guard.disarm();
@@ -215,6 +217,7 @@ async fn connect_h1_observed_shared<R, M, S>(
     stream: S,
     observation: Option<ConnectionObservationOwner>,
     group: TaskGroup,
+    clock: MonoClock,
 ) -> Result<PooledConnection<M::BoxBody>, AioductError>
 where
     R: RuntimeCompletion,
@@ -223,10 +226,16 @@ where
 {
     if let Some(transport) = observation.as_ref().and_then(TransportObservation::new) {
         let stream = ObservedIo::new(stream, transport.clone());
-        handshake_h1_shared::<R, M, ObservedIo<S>>(stream, observation, Some(transport), group)
-            .await
+        handshake_h1_shared::<R, M, ObservedIo<S>>(
+            stream,
+            observation,
+            Some(transport),
+            group,
+            clock,
+        )
+        .await
     } else {
-        handshake_h1_shared::<R, M, S>(stream, observation, None, group).await
+        handshake_h1_shared::<R, M, S>(stream, observation, None, group, clock).await
     }
 }
 
@@ -236,6 +245,7 @@ async fn handshake_h2_shared<R, M, S>(
     observation: Option<ConnectionObservationOwner>,
     settings: H2PeerSettingsRequirement,
     group: TaskGroup,
+    clock: MonoClock,
 ) -> Result<PooledConnection<M::BoxBody>, AioductError>
 where
     R: RuntimeCompletion,
@@ -273,7 +283,7 @@ where
         }
     }
 
-    let mut pooled = PooledConnection::new_h2_with_observation(sender, observation, R::now());
+    let mut pooled = PooledConnection::new_h2_with_observation(sender, observation, clock.now());
     pooled.observe_established();
     if let Some(mut driver) = driver {
         driver.set_metrics(Arc::clone(&pooled.metrics));
@@ -308,6 +318,7 @@ async fn handshake_negotiated_protocol<R, M, T>(
     stream: T,
     observation: Option<ConnectionObservationOwner>,
     group: TaskGroup,
+    clock: MonoClock,
 ) -> Result<PooledConnection<M::BoxBody>, AioductError>
 where
     R: RuntimeCompletion,
@@ -322,11 +333,12 @@ where
                 observation,
                 H2PeerSettingsRequirement::NotRequired,
                 group,
+                clock,
             )
             .await
         }
         NegotiatedTlsProtocol::Http1 => {
-            connect_h1_observed_shared::<R, M, T>(stream, observation, group).await
+            connect_h1_observed_shared::<R, M, T>(stream, observation, group, clock).await
         }
     }
 }
@@ -347,6 +359,7 @@ where
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
+        clock: MonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>;
 
     fn handshake_h2_with_observation(
@@ -355,6 +368,7 @@ where
         observation: Option<ConnectionObservationOwner>,
         settings: H2PeerSettingsRequirement,
         group: TaskGroup,
+        clock: MonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>;
 
     #[cfg(feature = "rustls")]
@@ -364,6 +378,7 @@ where
         tls_stream: TlsStream<S>,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
+        clock: MonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>;
 }
 
@@ -380,8 +395,9 @@ where
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
+        clock: MonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
-        connect_h1_observed_shared::<R, Self, S>(stream, observation, group)
+        connect_h1_observed_shared::<R, Self, S>(stream, observation, group, clock)
     }
 
     #[inline]
@@ -391,8 +407,9 @@ where
         observation: Option<ConnectionObservationOwner>,
         settings: H2PeerSettingsRequirement,
         group: TaskGroup,
+        clock: MonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
-        handshake_h2_shared::<R, Self, S>(http2, stream, observation, settings, group)
+        handshake_h2_shared::<R, Self, S>(http2, stream, observation, settings, group, clock)
     }
 
     #[cfg(feature = "rustls")]
@@ -403,6 +420,7 @@ where
         tls_stream: TlsStream<S>,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
+        clock: MonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
         handshake_negotiated_protocol::<R, Self, TlsStream<S>>(
             http2,
@@ -410,6 +428,7 @@ where
             tls_stream,
             observation,
             group,
+            clock,
         )
     }
 }
@@ -428,8 +447,9 @@ where
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
+        clock: MonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
-        connect_h1_observed_shared::<R, Self, S>(stream, observation, group)
+        connect_h1_observed_shared::<R, Self, S>(stream, observation, group, clock)
     }
 
     #[inline]
@@ -439,8 +459,9 @@ where
         observation: Option<ConnectionObservationOwner>,
         settings: H2PeerSettingsRequirement,
         group: TaskGroup,
+        clock: MonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
-        handshake_h2_shared::<R, Self, S>(http2, stream, observation, settings, group)
+        handshake_h2_shared::<R, Self, S>(http2, stream, observation, settings, group, clock)
     }
 
     #[cfg(feature = "rustls")]
@@ -451,6 +472,7 @@ where
         tls_stream: TlsStream<S>,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
+        clock: MonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
         handshake_negotiated_protocol::<R, Self, TlsStream<S>>(
             http2,
@@ -458,6 +480,7 @@ where
             tls_stream,
             observation,
             group,
+            clock,
         )
     }
 }
@@ -539,7 +562,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         S: Read + Write + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
     {
-        M::handshake_h1_with_observation(stream, observation, group)
+        M::handshake_h1_with_observation(stream, observation, group, self.core.pool.clock())
     }
 
     #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
@@ -601,6 +624,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             observation,
             settings,
             group,
+            self.core.pool.clock(),
         )
     }
 
@@ -710,6 +734,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             tls_stream,
             observation,
             group,
+            self.core.pool.clock(),
         )
         .await?;
         attach_tls_metadata(&mut pooled, completed);

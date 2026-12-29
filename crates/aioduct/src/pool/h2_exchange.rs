@@ -8,7 +8,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, ready};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use http_body::{Body, Frame, SizeHint};
@@ -16,12 +16,14 @@ use parking_lot::Mutex;
 
 use super::connection::ActiveStreamPermit;
 use super::scheduler::MemberLoad;
+use crate::core::time::MonoTime;
 use crate::error::AioductError;
 use crate::h2_transport::state::AdmissionPhase;
 use crate::h2_transport::{H2Control, H2KeepAlive};
 use crate::mode::ExecutionMode;
 use crate::response::ResponseBody;
 use crate::runtime::task_group::TaskGroup;
+use crate::runtime::time::MonoClock;
 
 /// Native HTTP/2 transport handles bound to a pooled [`ExchangeBudget`].
 ///
@@ -36,11 +38,11 @@ pub(super) struct H2BudgetHandle {
 
 pub(super) struct ExchangeBudget {
     protocol: http::Version,
-    now: fn() -> Instant,
+    clock: MonoClock,
     group: TaskGroup,
     pub(super) h2_control: Option<Arc<H2Control>>,
     limit: NonZeroUsize,
-    expires: Option<Instant>,
+    expires: Option<MonoTime>,
     idle_timeout: Duration,
     // With idle retention disabled, only tickets registered before the last
     // live owner finished may receive a handoff from an otherwise idle sender.
@@ -63,7 +65,7 @@ struct Counts {
     retire_on_idle: bool,
     force_retire_on_idle: bool,
     abandoned: bool,
-    idle_since: Instant,
+    idle_since: MonoTime,
     last_handoff: u64,
     reconcile_on_idle: bool,
 }
@@ -94,11 +96,11 @@ impl ExchangeBudget {
     )]
     pub(super) fn new(
         protocol: http::Version,
-        now: fn() -> Instant,
+        clock: MonoClock,
         group: TaskGroup,
         h2_transport: Option<H2BudgetHandle>,
         limit: NonZeroUsize,
-        expires: Option<Instant>,
+        expires: Option<MonoTime>,
         idle_timeout: Duration,
         handoff_only: Option<Arc<AtomicU64>>,
     ) -> (Arc<Self>, ActiveStreamPermit) {
@@ -108,7 +110,7 @@ impl ExchangeBudget {
         };
         let budget = Arc::new(Self {
             protocol,
-            now,
+            clock,
             h2_control,
             group,
             limit,
@@ -124,7 +126,7 @@ impl ExchangeBudget {
                 retire_on_idle: false,
                 force_retire_on_idle: false,
                 abandoned: false,
-                idle_since: now(),
+                idle_since: clock.now(),
                 last_handoff: 0,
                 reconcile_on_idle: true,
             }),
@@ -197,14 +199,17 @@ impl ExchangeBudget {
 
     pub(super) fn reserve_checked(
         self: &Arc<Self>,
-        now: Instant,
+        now: MonoTime,
         idle_timeout: Duration,
-        lifetime_deadline: Option<Instant>,
+        lifetime_deadline: Option<MonoTime>,
     ) -> Option<ActiveStreamPermit> {
         let mut state = self.state.lock();
         if (state.live == 0
             && state.accepting
-            && now.saturating_duration_since(state.idle_since) >= idle_timeout)
+            && state
+                .idle_since
+                .checked_add(idle_timeout)
+                .is_some_and(|end| now >= end))
             || lifetime_deadline.is_some_and(|end| now >= end)
             || !self.eligible_at(&state, Some(now))
             || (state.live == 0 && self.handoff_only.is_some())
@@ -217,7 +222,7 @@ impl ExchangeBudget {
         Some(self.lease())
     }
 
-    pub(super) fn idle_since(&self) -> Option<Instant> {
+    pub(super) fn idle_since(&self) -> Option<MonoTime> {
         let state = self.state.lock();
         (state.live == 0 && state.accepting).then_some(state.idle_since)
     }
@@ -225,7 +230,7 @@ impl ExchangeBudget {
     /// Sample `idle_since` during a reaper sweep, arming idle reconciliation
     /// whenever the connection is currently busy so the next idle transition
     /// re-registers an expiry deadline.
-    pub(super) fn idle_since_and_mark_reconcile(&self) -> Option<Instant> {
+    pub(super) fn idle_since_and_mark_reconcile(&self) -> Option<MonoTime> {
         let mut state = self.state.lock();
         if state.live == 0 && state.accepting {
             Some(state.idle_since)
@@ -245,13 +250,18 @@ impl ExchangeBudget {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn reconcile_on_idle(&self) -> bool {
+        self.state.lock().reconcile_on_idle
+    }
+
     // Sample the charge, admission state and spare capacity under one lock.
     #[cfg(any(all(test, feature = "tokio"), feature = "__fuzz"))]
     pub(super) fn inventory(&self) -> (usize, bool, bool) {
-        self.inventory_at((self.now)())
+        self.inventory_at(self.clock.now())
     }
 
-    pub(super) fn inventory_at(&self, now: Instant) -> (usize, bool, bool) {
+    pub(super) fn inventory_at(&self, now: MonoTime) -> (usize, bool, bool) {
         let state = self.state.lock();
         let accepting = self.eligible_at(&state, Some(now));
         let spare = accepting
@@ -264,7 +274,7 @@ impl ExchangeBudget {
         self.eligible(&self.state.lock())
     }
 
-    pub(super) fn accepting_at(&self, now: Instant) -> bool {
+    pub(super) fn accepting_at(&self, now: MonoTime) -> bool {
         self.eligible_at(&self.state.lock(), Some(now))
     }
 
@@ -272,7 +282,7 @@ impl ExchangeBudget {
         self.eligible_at(state, None)
     }
 
-    fn eligible_at(&self, state: &Counts, now: Option<Instant>) -> bool {
+    fn eligible_at(&self, state: &Counts, now: Option<MonoTime>) -> bool {
         if !state.accepting
             || self
                 .h2_control
@@ -284,10 +294,13 @@ impl ExchangeBudget {
         if self.expires.is_none() && state.live != 0 {
             return true;
         }
-        let now = now.unwrap_or_else(self.now);
+        let now = now.unwrap_or_else(|| self.clock.now());
         self.expires.is_none_or(|end| now < end)
             && (state.live != 0
-                || now.saturating_duration_since(state.idle_since) < self.idle_timeout)
+                || state
+                    .idle_since
+                    .checked_add(self.idle_timeout)
+                    .is_none_or(|end| now < end))
     }
 
     fn h2_transport_self_closing(&self) -> bool {
@@ -383,7 +396,7 @@ impl ExchangeBudget {
             Release::AwaitingRetirement => {}
         }
         if state.live == 0 {
-            state.idle_since = (self.now)();
+            state.idle_since = self.clock.now();
             if let Some(sequence) = &self.handoff_only {
                 state.last_handoff = sequence.load(Ordering::Acquire);
             }
@@ -784,7 +797,7 @@ pub(crate) mod fuzz_harness {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::task::{Context, Poll, Waker};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use bytes::{Buf, Bytes};
     use http::{HeaderMap, HeaderValue, Version};
@@ -794,34 +807,30 @@ pub(crate) mod fuzz_harness {
         ExchangeBudget, ExchangeUnavailable, H2Body, H2BudgetHandle, H2Lease, H3Lease, UploadData,
     };
     use crate::AioductError;
+    use crate::core::time::MonoTime;
     use crate::mode::SendMode;
     use crate::pool::connection::ActiveStreamPermit;
+    use crate::pool::fuzz_mock::fuzz_h2_instant;
     use crate::pool::scheduler::MemberLoad;
     use crate::response::ResponseBody;
     use crate::runtime::task_group::TaskGroup;
+    use crate::runtime::time::MonoClock;
 
     thread_local! {
-        static EXCHANGE_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+        static EXCHANGE_CLOCK: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
     }
 
-    fn fuzz_now() -> Instant {
-        EXCHANGE_CLOCK.with(|cell| {
-            let current = cell.get().unwrap_or_else(Instant::now);
-            cell.set(Some(current));
-            current
-        })
+    fn fuzz_now() -> MonoTime {
+        EXCHANGE_CLOCK.with(Cell::get)
     }
 
     fn reset_clock() {
-        EXCHANGE_CLOCK.with(|cell| cell.set(Some(Instant::now())));
+        EXCHANGE_CLOCK.with(|cell| cell.set(MonoTime::ZERO));
     }
 
     fn advance_clock(delta: Duration) {
         EXCHANGE_CLOCK.with(|cell| {
-            let base = cell.get().unwrap_or_else(Instant::now);
-            if let Some(next) = base.checked_add(delta) {
-                cell.set(Some(next));
-            }
+            cell.set(cell.get().saturating_add(delta));
         });
     }
 
@@ -1104,17 +1113,18 @@ pub(crate) mod fuzz_harness {
         };
         let idle_timeout =
             Duration::from_millis(u64::from(config.idle_timeout_ms).clamp(1, 30_000));
-        let expires = config.lifetime_ms.and_then(|ms| {
-            fuzz_now().checked_add(Duration::from_millis(u64::from(ms).clamp(1, 30_000)))
+        let expires = config.lifetime_ms.map(|ms| {
+            fuzz_now().saturating_add(Duration::from_millis(u64::from(ms).clamp(1, 30_000)))
         });
         let handoff_seq = config.handoff_only.then(|| Arc::new(AtomicU64::new(1)));
         let group = TaskGroup::default();
+        let h2_now = || fuzz_h2_instant(fuzz_now());
         let h2_control = (!config.is_h3 && config.register_h2_driver)
             .then(|| Arc::new(crate::h2_transport::H2Control::new(1024 * 1024, 256 * 1024)));
 
         let (budget, initial_permit) = ExchangeBudget::new(
             protocol,
-            fuzz_now,
+            MonoClock::from_mono_fn(fuzz_now),
             group.clone(),
             h2_control.clone().map(|control| H2BudgetHandle {
                 control,
@@ -1471,7 +1481,7 @@ pub(crate) mod fuzz_harness {
                 }
                 FuzzExchangeOp::StopH2DriverAdmission => {
                     if let Some(control) = &budget.h2_control {
-                        control.mark_transport_closing(None, fuzz_now());
+                        control.mark_transport_closing(None, h2_now());
                         stopped_h2_driver = true;
                         assert!(
                             !budget.accepting(),
@@ -1529,7 +1539,7 @@ pub(crate) mod fuzz_harness {
         if let Some(control) = &h2_control {
             control.finish_driver(
                 None,
-                fuzz_now(),
+                h2_now(),
                 crate::h2_transport::state::DriverExit::Natural,
             );
         }
@@ -1599,7 +1609,7 @@ pub(crate) fn fuzz_h2_permit(
     let group = TaskGroup::default();
     let (budget, mut permit) = ExchangeBudget::new(
         http::Version::HTTP_2,
-        Instant::now,
+        MonoClock::from_mono_fn(|| MonoTime::ZERO),
         group,
         Some(H2BudgetHandle {
             control,
@@ -1645,9 +1655,10 @@ mod tests {
     };
     use crate::pool::connection::{ActiveStreamPermit, ConnectionMetrics};
     use crate::response::ResponseBody;
+    use crate::runtime::RuntimePoll;
     use crate::runtime::fake::FakeRuntime;
     use crate::runtime::task_group::TaskGroup;
-    use crate::runtime::{RuntimeCompletion, RuntimePoll};
+    use crate::runtime::time::MonoClock;
 
     struct DuplexState {
         peer_to_client: VecDeque<u8>,
@@ -1839,7 +1850,7 @@ mod tests {
             let group = TaskGroup::default();
             let (budget, first_permit) = ExchangeBudget::new(
                 Version::HTTP_2,
-                FakeRuntime::now,
+                MonoClock::for_runtime::<FakeRuntime>(),
                 group.clone(),
                 Some(super::H2BudgetHandle {
                     control: Arc::clone(conn.control()),
@@ -2095,7 +2106,7 @@ mod tests {
             let group = TaskGroup::default();
             let (budget, first_permit) = ExchangeBudget::new(
                 Version::HTTP_2,
-                FakeRuntime::now,
+                MonoClock::for_runtime::<FakeRuntime>(),
                 group.clone(),
                 Some(super::H2BudgetHandle {
                     control: Arc::clone(conn.control()),
@@ -2207,7 +2218,7 @@ mod tests {
             let group = TaskGroup::default();
             let (budget, permit1) = ExchangeBudget::new(
                 Version::HTTP_2,
-                FakeRuntime::now,
+                MonoClock::for_runtime::<FakeRuntime>(),
                 group.clone(),
                 Some(super::H2BudgetHandle {
                     control: Arc::clone(conn.control()),
@@ -2360,7 +2371,7 @@ mod tests {
             let group = TaskGroup::default();
             let (budget, permit) = ExchangeBudget::new(
                 Version::HTTP_2,
-                FakeRuntime::now,
+                MonoClock::for_runtime::<FakeRuntime>(),
                 group.clone(),
                 Some(super::H2BudgetHandle {
                     control: Arc::clone(conn.control()),
@@ -2434,7 +2445,7 @@ mod tests {
             let group = TaskGroup::default();
             let (budget, permit) = ExchangeBudget::new(
                 Version::HTTP_2,
-                FakeRuntime::now,
+                MonoClock::for_runtime::<FakeRuntime>(),
                 group.clone(),
                 Some(super::H2BudgetHandle {
                     control: Arc::clone(conn.control()),

@@ -126,7 +126,8 @@ async fn version_fallback_rechecks_h1_returned_between_lookup_and_admission() {
             .acquire_tcp::<TokioRuntime>(
                 &h1,
                 TcpReuse::Http1Fallback(&auto),
-                &mut crate::client::AttemptTimeouts::default().start_connection(),
+                &mut crate::client::AttemptTimeouts::for_runtime::<TokioRuntime>(None, None)
+                    .start_connection(),
                 None,
             )
             .await
@@ -199,7 +200,7 @@ async fn checkin_checkout_is_lifo() {
 
 #[tokio::test]
 async fn checkout_expired_connection_returns_none() {
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_millis(50));
@@ -218,14 +219,14 @@ async fn checkout_expired_connection_returns_none() {
 
 #[tokio::test]
 async fn checkout_connection_past_max_lifetime_returns_none() {
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
         .with_max_lifetime(Duration::from_millis(50));
     let k = key("example.com:80");
 
-    let conn = make_h1_conn().await;
+    let conn = make_h1_conn().await.with_created_at(pool.now());
     pool.checkin(k.clone(), conn);
 
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -238,14 +239,14 @@ async fn checkout_connection_past_max_lifetime_returns_none() {
 
 #[tokio::test]
 async fn checkin_connection_past_max_lifetime_drops_it() {
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
         .with_max_lifetime(Duration::ZERO);
     let k = key("example.com:80");
 
-    let conn = make_h1_conn().await;
+    let conn = make_h1_conn().await.with_created_at(pool.now());
     let group = conn.task_group.clone().unwrap();
     pool.checkin(k.clone(), conn);
 
@@ -750,7 +751,7 @@ async fn expired_h2_sender_cannot_serve_an_alias_and_leaves_the_index_on_checkou
         &pool.inner,
         key.clone(),
         conn,
-        Some(Instant::now() - timeout),
+        Some(pool.now().minus(timeout)),
     );
     assert_eq!(
         pool.inner.lock().unwrap().san_index["stale.example.com"][&key],
@@ -1046,7 +1047,7 @@ async fn ensure_reaper_local_removes_expired() {
     // Actually TokioRuntime implements RuntimePoll, not RuntimeLocal.
     // The local reaper is tested in tests_compio.rs. Let's just verify the
     // send-path reaper cleans the SAN index properly.
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .with_max_idle_per_host(1)
         .with_idle_timeout(Duration::from_millis(50));
     pool.ensure_reaper::<TokioRuntime>();
@@ -1200,7 +1201,7 @@ async fn h1_certificate_names_never_enter_the_coalescing_index() {
 async fn reaper_loop_runs_multiple_cycles() {
     // Verify the reaper can run multiple cycles and correctly clean up connections
     // added at different times.
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .with_max_idle_per_host(4)
         .with_idle_timeout(Duration::from_millis(30));
     pool.ensure_reaper::<TokioRuntime>();
@@ -1233,7 +1234,7 @@ async fn reaper_loop_runs_multiple_cycles() {
 
 #[tokio::test]
 async fn reaper_cleans_san_index_keys_not_in_idle() {
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .with_max_idle_per_host(4)
         .with_idle_timeout(Duration::from_millis(30));
     pool.ensure_reaper::<TokioRuntime>();
@@ -1352,13 +1353,13 @@ mod max_active_per_host;
 
 #[test]
 fn tokio_discovery_waiter_stats_exclude_expired_tickets_before_their_owner_resumes() {
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .without_reaper()
         .with_tcp_wait(None, 1, 2, ConnectionPool::ensure_reaper::<TokioRuntime>)
         .unwrap();
     let _active = pool.wait_for_discovery(key("infer.test:80"), None).unwrap();
     let _expired = pool
-        .wait_for_discovery(key("other.test:80"), Some(Instant::now()))
+        .wait_for_discovery(key("other.test:80"), Some(TokioRuntime::now()))
         .unwrap();
     let stats = pool.snapshot();
     assert_eq!(stats.waiters, 1);
@@ -1369,7 +1370,7 @@ fn tokio_discovery_waiter_stats_exclude_expired_tickets_before_their_owner_resum
 
 #[tokio::test]
 async fn tokio_discovery_activity_counts_only_unexpired_direct_connections_of_this_origin() {
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .without_reaper()
         .with_idle_timeout(Duration::from_secs(10))
         .with_tcp_wait(None, 1, 2, ConnectionPool::ensure_reaper::<TokioRuntime>)
@@ -1379,9 +1380,9 @@ async fn tokio_discovery_activity_counts_only_unexpired_direct_connections_of_th
     let mut forced = k.clone();
     forced.forced_addr = Some("127.0.0.1:80".parse().unwrap());
     pool.checkin(forced, make_h1_conn().await);
-    assert!(!cached(&k.origin, Instant::now()));
+    assert!(!cached(&k.origin, TokioRuntime::now()));
     pool.checkin(k.clone(), make_h1_conn().await);
-    let now = Instant::now();
+    let now = TokioRuntime::now();
     assert!(cached(&k.origin, now));
     assert!(!cached(&key("infer.test:8080").origin, now));
     assert!(!cached(&k.origin, now + Duration::from_secs(11)));

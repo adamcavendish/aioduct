@@ -11,7 +11,6 @@ use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 
 use futures_util::future::{Either, select};
 use parking_lot::{Mutex, MutexGuard};
@@ -34,7 +33,7 @@ use crate::pool::scheduler::{
 };
 use crate::pool::{ActiveReservation, PoolKey, PooledConnection};
 use crate::runtime::RuntimeCompletion;
-use crate::runtime::time::{DeadlineSleep, MonoClock, RaceDeadline, SleepUntil};
+use crate::runtime::time::{MonoClock, RaceDeadline};
 use crate::runtime::transport::{DialTicket, TransportControl};
 use crate::timeout::race_deadline;
 
@@ -88,15 +87,12 @@ struct PendingSetup<'a, B> {
     dials: &'a DialCandidates<PooledConnection<B>>,
     id: PhysicalId,
     quic: Option<&'a TransportControl>,
-    end: Option<Instant>,
+    end: Option<MonoTime>,
 }
 
 impl<B> Drop for PendingSetup<'_, B> {
     fn drop(&mut self) {
-        if self
-            .end
-            .is_some_and(|end| self.dials.pool.lock_state().now() >= end)
-        {
+        if self.end.is_some_and(|end| self.dials.pool.now() >= end) {
             if self.quic.is_some_and(TransportControl::in_local_setup) {
                 return;
             }
@@ -107,22 +103,28 @@ impl<B> Drop for PendingSetup<'_, B> {
 
 struct Change {
     listener: event_listener::EventListener,
-    until: Option<Instant>,
+    clock: MonoClock,
+    until: Option<MonoTime>,
 }
 
 impl Change {
-    fn listen<T>(state: &mut State<T>, key: &PoolKey, until: Option<Instant>) -> Self {
+    fn listen<T>(state: &mut State<T>, key: &PoolKey, until: Option<MonoTime>) -> Self {
         let listener = state
             .dial_capacity
             .entry(CapacityKey::from(key))
             .or_default()
             .listen();
-        Self { listener, until }
+        Self {
+            listener,
+            clock: state.clock.resolve(),
+            until,
+        }
     }
 
     async fn wait<R: RuntimeCompletion>(self) {
+        self.clock.assert_runtime::<R>();
         if let Some(until) = self.until {
-            let timer = SleepUntil::<R>::new(until);
+            let timer = self.clock.sleep_until::<R>(until);
             let _ = race_deadline(self.listener, timer).await;
         } else {
             self.listener.await;
@@ -164,7 +166,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
 
     /// Only a managed TCP transport failure before the first claim can
     /// re-enter admission. A failed identity check always ends this request.
-    pub(crate) fn tcp_setup_failed(&self, id: PhysicalId, error: &AioductError, handoff: Instant) {
+    pub(crate) fn tcp_setup_failed(&self, id: PhysicalId, error: &AioductError, handoff: MonoTime) {
         let Some(member) = self.member else {
             return;
         };
@@ -177,7 +179,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
         }
     }
 
-    fn record_failed_setup(&self, member: PoolMember, id: PhysicalId, at: Instant) {
+    fn record_failed_setup(&self, member: PoolMember, id: PhysicalId, at: MonoTime) {
         if let Some(balance) = &self.balance {
             balance.lock().tried.setup_failed(member, at);
             let _ = self.failed_setup.set(id);
@@ -200,6 +202,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
         &self,
         deadline: ConnectionDeadline,
     ) -> Result<bool, AioductError> {
+        self.pool.assert_runtime::<R>();
         let Some(&id) = self.failed_setup.get() else {
             return Ok(false);
         };
@@ -218,6 +221,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
         deadline: DispatchDeadline,
         setup: F,
     ) -> Option<F::Output> {
+        self.pool.assert_runtime::<R>();
         let Some(member) = self.member else {
             return Some(setup.await);
         };
@@ -236,11 +240,12 @@ impl<B> DialCandidates<PooledConnection<B>> {
         // If both wake together, stop before polling a withdrawn transport.
         // Once setup reports an error, preserve it (including TLS failures).
         // A success is still subject to the atomic first claim in attach().
+        let clock = self.pool.clock_for_runtime::<R>();
         let mut pending = PendingSetup {
             dials: self,
             id,
             quic,
-            end: deadline.connect_end(),
+            end: deadline.connect_end().map(|end| clock.at(end)),
         };
         let result = match select(pin!(self.withdrawn::<R>(member)), pin!(setup)).await {
             Either::Left(_) => None,
@@ -269,6 +274,7 @@ impl<T> DialCandidates<T> {
         member: PoolMember,
         within: Option<&HashSet<PoolMember>>,
     ) -> io::Result<Admission<Acquired<T>>> {
+        self.pool.assert_runtime::<R>();
         if self.member == Some(member) {
             if self.dial_protocol == DialProtocol::Http1Only {
                 // An h2c redial has no initial reservation. Reserve a fresh
@@ -285,6 +291,7 @@ impl<T> DialCandidates<T> {
                 Admission::Ready(Acquired::Dial(slot))
             }));
         }
+        let clock = self.pool.clock_for_runtime::<R>();
         let reuse = self.reuse;
         let capacity = CapacityKey::from(&self.key);
         loop {
@@ -294,7 +301,7 @@ impl<T> DialCandidates<T> {
                 if state.closed {
                     return Err(io::Error::other("connection pool is closed"));
                 }
-                let now = R::now();
+                let now = clock.now();
                 let Ok(until) = state.members.claim_window(&self.key, member, now) else {
                     return Ok(self.skipped(&state, within, now));
                 };
@@ -332,7 +339,7 @@ impl<T> DialCandidates<T> {
                             let claimed =
                                 self.claim_current(&mut state, member, assignment, &mut effects);
                             Ok(claimed.map_or_else(
-                                || self.skipped(&state, within, R::now()),
+                                || self.skipped(&state, within, clock.now()),
                                 Admission::Ready,
                             ))
                         }
@@ -360,7 +367,7 @@ impl<T> DialCandidates<T> {
         &self,
         state: &State<T>,
         within: Option<&HashSet<PoolMember>>,
-        now: Instant,
+        now: MonoTime,
     ) -> bool {
         if self.recovery.is_some()
             && let Some(first) = self.member
@@ -384,7 +391,7 @@ impl<T> DialCandidates<T> {
         &self,
         state: &State<T>,
         within: Option<&HashSet<PoolMember>>,
-        now: Instant,
+        now: MonoTime,
     ) -> Admission<Acquired<T>> {
         if self.route_available(state, within, now) {
             Admission::SkipMember
@@ -396,13 +403,14 @@ impl<T> DialCandidates<T> {
     /// Membership changes and shortened cutoffs wake a dial even if its
     /// middleware or connector has not returned. Renewal can extend the timer.
     async fn withdrawn<R: RuntimeCompletion>(&self, member: PoolMember) {
+        let clock = self.pool.clock_for_runtime::<R>();
         loop {
             let change = {
                 let mut state = self.pool.lock_state();
                 let Ok(until) =
                     state
                         .members
-                        .setup_window(&self.key, member, R::now(), self.recovery)
+                        .setup_window(&self.key, member, clock.now(), self.recovery)
                 else {
                     return;
                 };
@@ -595,7 +603,6 @@ struct Running<'a, T, Report: Fn(PoolMember, PhysicalId, io::ErrorKind)> {
     member: PoolMember,
     id: PhysicalId,
     negotiation: Option<PhysicalId>,
-    clock: MonoClock,
     tcp: Option<PendingTcp>,
     control: Option<&'a TransportControl>,
     connect_end: Option<MonoTime>,
@@ -617,7 +624,7 @@ impl<T, Report: Fn(PoolMember, PhysicalId, io::ErrorKind)> Drop for Running<'_, 
             Some(at) => tcp.stalled_at(*at),
             None => self
                 .connect_end
-                .is_some_and(|end| tcp.pending_at(end) && self.clock.now() >= end),
+                .is_some_and(|end| tcp.pending_at(end) && self.dials.pool.now() >= end),
         });
         if let Some(control) = self.control {
             if let Some(kind) = failure {
@@ -661,12 +668,13 @@ impl<B> DialCandidates<PooledConnection<B>> {
     async fn connect_or_reuse<R: RuntimeCompletion, S>(
         &self,
         member: PoolMember,
-        clock: MonoClock,
         fallback: Option<(futures_channel::oneshot::Receiver<MonoTime>, &PendingTcp)>,
         connect: impl Future<Output = S>,
     ) -> ControlFlow<Acquired<PooledConnection<B>>, S> {
+        self.pool.assert_runtime::<R>();
         let mut connect = pin!(connect);
         if let Some((started, tcp)) = fallback {
+            let clock = self.pool.clock_for_runtime::<R>();
             let delay = async {
                 if let Ok(at) = started.await {
                     let deadline = at.saturating_add(HAPPY_EYEBALLS_DELAY);
@@ -698,9 +706,11 @@ impl<B> DialCandidates<PooledConnection<B>> {
         connect: impl Fn(SocketAddr, DialTicket) -> Dial,
         #[cfg(test)] report: impl Fn(SocketAddr, u64, io::ErrorKind),
     ) -> Result<BalancedDial<B, S>, AioductError> {
+        self.pool.assert_runtime::<R>();
         let Some(first) = self.member else {
             return Ok(BalancedDial::Reroute);
         };
+        let clock = self.pool.clock_for_runtime::<R>();
         let budget = deadline.acquisition_deadline();
         //= references/rfc/rfc8305.txt#section-5
         //# More specifically, a
@@ -713,10 +723,11 @@ impl<B> DialCandidates<PooledConnection<B>> {
             .balance
             .as_mut()
             .and_then(|b| b.get_mut().tried.last_handoff())
-            && let Some(delay) =
-                DeadlineSleep::<R>::for_elapsed(handoff, happy_eyeballs::MIN_ATTEMPT_DELAY)
         {
-            within_budget::<R, _>(budget, delay).await?;
+            let delay_end = handoff.saturating_add(happy_eyeballs::MIN_ATTEMPT_DELAY);
+            if clock.now() < delay_end {
+                within_budget::<R, _>(budget, clock.sleep_until::<R>(delay_end)).await?;
+            }
         }
         let (order, fallback) = if self.dial_protocol == DialProtocol::Http1Only {
             (vec![first], false)
@@ -731,7 +742,6 @@ impl<B> DialCandidates<PooledConnection<B>> {
                 |_| true,
             )
         };
-        let clock = MonoClock::for_runtime::<R>();
         let connect_end = budget.connect_end().map(|end| clock.at(end));
         let track = fallback || order.len() > 1 || connect_end.is_some();
         // An H1 redial leaves the original h2c negotiation on the active
@@ -765,7 +775,6 @@ impl<B> DialCandidates<PooledConnection<B>> {
                     member,
                     id,
                     negotiation: negotiate.then_some(id),
-                    clock,
                     tcp: track.then(|| started.track_tcp()).flatten(),
                     control: Some(&control),
                     connect_end,
@@ -794,7 +803,6 @@ impl<B> DialCandidates<PooledConnection<B>> {
                 );
                 let attempt = dials.connect_or_reuse::<R, _>(
                     member,
-                    clock,
                     fallback_start.zip(running.tcp.as_ref()),
                     tcp,
                 );
@@ -850,7 +858,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
                         // H1 followers and h2c downgrades are pinned to
                         // one generation. A real refusal releases that pin.
                         if dials.dial_protocol == DialProtocol::Http1Only {
-                            dials.record_failed_setup(member, id, R::now());
+                            dials.record_failed_setup(member, id, clock.now());
                             return Attempt::RetryableFailure(error.with_remote_addr(addr));
                         }
                         dials.record_outcome(member, DialOutcome::Failed);

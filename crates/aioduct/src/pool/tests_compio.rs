@@ -194,7 +194,7 @@ fn pool_respects_max_idle_per_host() {
 #[test]
 fn checkout_expired_connection_returns_none() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let pool = ConnectionPool::<BoxBodyLocal>::new()
+        let pool = ConnectionPool::<BoxBodyLocal>::for_runtime::<CompioRuntime>()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_millis(50));
@@ -215,7 +215,7 @@ fn checkout_expired_connection_returns_none() {
 #[test]
 fn idle_timeout_eviction_on_checkout() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let pool = ConnectionPool::<BoxBodyLocal>::new()
+        let pool = ConnectionPool::<BoxBodyLocal>::for_runtime::<CompioRuntime>()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_millis(1));
@@ -236,8 +236,8 @@ fn idle_timeout_eviction_on_checkout() {
 #[test]
 fn local_reaper_removes_expired_connections() {
     compio_runtime::Runtime::new().unwrap().block_on(async {
-        let pool =
-            ConnectionPool::<BoxBodyLocal>::new().with_idle_timeout(Duration::from_millis(50));
+        let pool = ConnectionPool::<BoxBodyLocal>::for_runtime::<CompioRuntime>()
+            .with_idle_timeout(Duration::from_millis(50));
         pool.ensure_reaper_local::<CompioRuntime>();
         let k = key("example.com:80");
         let conn = make_h1_conn().await;

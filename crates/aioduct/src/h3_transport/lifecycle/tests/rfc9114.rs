@@ -1043,7 +1043,7 @@ async fn graceful_shutdown_after_goaway_closes_with_h3_no_error() {
     let (_ep, client, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
     let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
     let group = pooled.task_group.clone().unwrap();
-    let pool = ConnectionPool::new();
+    let pool = ConnectionPool::for_runtime::<TokioRuntime>();
     let key = PoolKey::new(http::uri::Scheme::HTTPS, "localhost".parse().unwrap());
     let watch = pool.track_exchanges(&key, &mut pooled, true);
     let Some(ActiveStreamPermit::H3(lease)) = pooled.take_active_stream_permit() else {

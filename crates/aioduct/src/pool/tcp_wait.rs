@@ -26,11 +26,12 @@ use super::{
 #[cfg(feature = "rustls")]
 use super::{AliasResolution, AliasRoute};
 use crate::client::ConnectionDeadline;
+use crate::core::time::MonoTime;
 use crate::endpoint_discovery::membership::Member;
 use crate::error::{AioductError, PoolLimitKind};
 use crate::observer::{AttemptObserver, ConnectionAcquisitionPhase};
 use crate::runtime::RuntimeCompletion;
-use crate::runtime::time::SleepUntil;
+use crate::runtime::time::SleepUntilMono;
 use crate::{AddressFamily, NoEndpointsReason};
 
 pub(crate) enum TcpAdmission<B> {
@@ -110,6 +111,15 @@ impl<B: 'static> ConnectionPool<B> {
         &self,
         key: PoolKey,
         deadline: Option<Instant>,
+    ) -> Result<impl Drop + use<B>, AioductError> {
+        let deadline = deadline.map(|end| self.clock.at(end));
+        self.wait_for_discovery_mono(key, deadline)
+    }
+
+    pub(super) fn wait_for_discovery_mono(
+        &self,
+        key: PoolKey,
+        deadline: Option<MonoTime>,
     ) -> Result<impl Drop + use<B>, AioductError> {
         let scheduler = self
             .inner
@@ -245,6 +255,7 @@ impl<B: 'static> ConnectionPool<B> {
         #[cfg(feature = "rustls")] mut discovery: Option<AliasRoute<'_>>,
         #[cfg(feature = "rustls")] alias_dns: impl Future<Output = AliasResolution>,
     ) -> Result<Option<TcpAdmission<B>>, AioductError> {
+        self.clock.assert_runtime::<R>();
         let (physical, limit) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -293,14 +304,14 @@ impl<B: 'static> ConnectionPool<B> {
         // Use the attempt's absolute deadline for queued and unclaimed assignments.
         let pool_end = connection.pool_wait_deadline(wait);
         let admission = connection.admission_deadline(pool_end);
-        let deadline = admission.end;
+        let deadline = admission.end.map(|end| self.clock.at(end));
         let mut acquisition = physical.acquire_tcp(key.clone(), reuse, deadline, queue);
         acquisition.join_recovery = self.wait_timeout != Some(Duration::ZERO);
         acquisition.member = member;
         let balanced = balance.is_some();
         acquisition.balance = balance;
         let mut wake_at = None;
-        let mut timer = pin!(None::<SleepUntil<R>>);
+        let mut timer = pin!(None::<SleepUntilMono<R>>);
         #[cfg(feature = "rustls")]
         let mut alias_dns = Some(pin!(alias_dns));
         #[cfg(feature = "rustls")]
@@ -317,7 +328,7 @@ impl<B: 'static> ConnectionPool<B> {
             let initial = mem::take(&mut first_poll);
             let result = loop {
                 if initial
-                    && deadline.is_none_or(|end| R::now() < end)
+                    && deadline.is_none_or(|end| self.clock.now() < end)
                     && let Some(conn) = lookup.checkout(key, |owner, h1_only| {
                         self.checkout_locked(
                             &mut inner,
@@ -341,7 +352,7 @@ impl<B: 'static> ConnectionPool<B> {
                     Self::offer_cached_h1(&mut inner, h1_key, &mut retired, &mut effects);
                 }
                 let ControlFlow::Break(result) =
-                    acquisition.poll_deferred(R::now, &mut waker, &mut effects, auto_h1)
+                    acquisition.poll_deferred(&mut waker, &mut effects, auto_h1)
                 else {
                     continue;
                 };
@@ -449,7 +460,9 @@ impl<B: 'static> ConnectionPool<B> {
                 let end = deadline.into_iter().chain(acquisition.member_until).min();
                 if end != wake_at {
                     wake_at = end;
-                    timer.as_mut().set(end.map(SleepUntil::<R>::new));
+                    timer
+                        .as_mut()
+                        .set(end.map(|at| self.clock.sleep_until::<R>(at)));
                 }
                 if let Some(sleep) = timer.as_mut().as_pin_mut()
                     && sleep.poll(cx).is_ready()

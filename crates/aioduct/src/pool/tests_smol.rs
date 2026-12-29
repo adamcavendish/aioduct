@@ -146,7 +146,7 @@ fn checkin_checkout_is_lifo() {
 #[test]
 fn checkout_expired_connection_returns_none() {
     smol::block_on(async {
-        let pool = ConnectionPool::<BoxBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::for_runtime::<SmolRuntime>()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_millis(50));
@@ -167,7 +167,7 @@ fn checkout_expired_connection_returns_none() {
 #[test]
 fn reaper_removes_expired_connections() {
     smol::block_on(async {
-        let pool = ConnectionPool::<BoxBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::for_runtime::<SmolRuntime>()
             .with_max_idle_per_host(1)
             .with_idle_timeout(Duration::from_millis(50));
         pool.ensure_reaper::<SmolRuntime>();
@@ -322,14 +322,14 @@ fn per_host_isolation() {
 #[test]
 fn max_lifetime_checkin_drops_before_insert() {
     smol::block_on(async {
-        let pool = ConnectionPool::<BoxBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::for_runtime::<SmolRuntime>()
             .without_reaper()
             .with_max_idle_per_host(8)
             .with_idle_timeout(Duration::from_secs(30))
             .with_max_lifetime(Duration::from_millis(1));
         let k = key("example.com:80");
 
-        let conn = make_h1_conn().await;
+        let conn = make_h1_conn().await.with_created_at(pool.now());
         SmolRuntime::sleep(Duration::from_millis(50)).await;
 
         pool.checkin(k.clone(), conn);

@@ -403,7 +403,7 @@ pub(crate) mod fuzz_harness {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     use std::num::NonZeroUsize;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use http::uri::{Authority, Scheme};
 
@@ -411,6 +411,7 @@ pub(crate) mod fuzz_harness {
         MAX_REJECTED_ALIASES, RejectedAlias, Rejections, san_lookup_name, wildcard_san_suffix,
     };
     use crate::body::BoxBodySend;
+    use crate::core::time::MonoTime;
     use crate::endpoint_discovery::membership::Member;
     use crate::observer::ConnectionAssociation;
     use crate::pool::fuzz_mock::{MockDriver, make_h1_conn, make_h2_conn};
@@ -420,29 +421,23 @@ pub(crate) mod fuzz_harness {
     };
     use crate::proxy::ProxyConfig;
     use crate::runtime::endpoint_resolution::evidence::FamilyCoverage;
+    use crate::runtime::time::MonoClock;
 
     thread_local! {
-        static COALESCING_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+        static COALESCING_CLOCK: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
     }
 
-    fn fuzz_now() -> Instant {
-        COALESCING_CLOCK.with(|cell| {
-            let current = cell.get().unwrap_or_else(Instant::now);
-            cell.set(Some(current));
-            current
-        })
+    fn fuzz_now() -> MonoTime {
+        COALESCING_CLOCK.with(Cell::get)
     }
 
     fn reset_clock() {
-        COALESCING_CLOCK.with(|cell| cell.set(Some(Instant::now())));
+        COALESCING_CLOCK.with(|cell| cell.set(MonoTime::ZERO));
     }
 
     fn advance_clock(delta: Duration) {
         COALESCING_CLOCK.with(|cell| {
-            let base = cell.get().unwrap_or_else(Instant::now);
-            if let Some(next) = base.checked_add(delta) {
-                cell.set(Some(next));
-            }
+            cell.set(cell.get().saturating_add(delta));
         });
     }
 
@@ -905,11 +900,12 @@ pub(crate) mod fuzz_harness {
         ops: &[FuzzCoalescingOp],
     ) {
         reset_clock();
-        let mut pool = ConnectionPool::<BoxBodySend>::new_with_clock(fuzz_now)
-            .without_reaper()
-            .with_max_idle_per_host(max_idle.clamp(1, 6))
-            .with_idle_timeout(Duration::from_millis(idle_timeout_ms.clamp(50, 30_000)))
-            .with_max_active_streams_per_connection(NonZeroUsize::new(4));
+        let mut pool =
+            ConnectionPool::<BoxBodySend>::new_with_clock(MonoClock::from_mono_fn(fuzz_now))
+                .without_reaper()
+                .with_max_idle_per_host(max_idle.clamp(1, 6))
+                .with_idle_timeout(Duration::from_millis(idle_timeout_ms.clamp(50, 30_000)))
+                .with_max_active_streams_per_connection(NonZeroUsize::new(4));
         if let Some(life) = lifetime_ms {
             pool = pool.with_max_lifetime(Duration::from_millis(life.clamp(50, 30_000)));
         }
@@ -1350,7 +1346,7 @@ mod tests {
     async fn queued_alias_survives_certificate_failure_and_preclaim_withdrawal() {
         use crate::runtime::TokioRuntime;
         let one = NonZeroUsize::new(1).unwrap();
-        let pool = ConnectionPool::<BoxBodySend>::new()
+        let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
             .with_max_active_per_host(Some(one))
             .with_max_active_streams_per_connection(Some(one))
             .with_tcp_wait(
@@ -1379,7 +1375,9 @@ mod tests {
                 tls: tls.clone(),
             })))
         };
-        let mut older_deadline = crate::client::AttemptTimeouts::default().start_connection();
+        let mut older_deadline =
+            crate::client::AttemptTimeouts::for_runtime::<TokioRuntime>(None, None)
+                .start_connection();
         let mut younger_deadline = older_deadline;
         let mut older = Box::pin(pool.acquire_routed::<TokioRuntime>(
             &invalid,
@@ -1424,7 +1422,9 @@ mod tests {
             assert_eq!(inner.active[&owner], 2);
             assert_eq!(inner.active[&valid], 1);
         }
-        let mut next_deadline = crate::client::AttemptTimeouts::default().start_connection();
+        let mut next_deadline =
+            crate::client::AttemptTimeouts::for_runtime::<TokioRuntime>(None, None)
+                .start_connection();
         let mut next = Box::pin(pool.acquire_routed::<TokioRuntime>(
             &valid,
             true,

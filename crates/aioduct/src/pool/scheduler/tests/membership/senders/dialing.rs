@@ -964,7 +964,7 @@ async fn tokio_handshake_failover_rejects_terminal_errors_with_transport_causes(
         dials.tcp_setup_failed(
             candidate.physical_id(),
             &AioductError::Tls(crate::tls::TlsError::from_handshake_io_error(&error)),
-            TokioRuntime::now(),
+            pool.now(),
         );
         drop((candidate, ticket, active));
         observation.run().await;
@@ -1012,7 +1012,7 @@ async fn tokio_handshake_failover_requires_its_own_receipt_and_original_deadline
         dials.tcp_setup_failed(
             candidate.physical_id(),
             &AioductError::Io(io::ErrorKind::ConnectionReset.into()),
-            TokioRuntime::now(),
+            pool.now(),
         );
         drop((candidate, active));
         let mut released = pin!(dials.wait_for_failover::<TokioRuntime>(budget));
@@ -1099,9 +1099,7 @@ async fn tokio_handshake_failover_accepts_a_new_generation_but_preserves_dial_sp
     let key = key();
     let (a, replacement) = (member(1, 1), member(1, 3));
     let mut failover = TcpFailover::default();
-    failover
-        .tried
-        .setup_failed((&a).into(), TokioRuntime::now());
+    failover.tried.setup_failed((&a).into(), pool.now());
     let mut budget =
         AttemptTimeouts::for_runtime::<TokioRuntime>(Some(Duration::from_millis(5)), None)
             .start_connection();

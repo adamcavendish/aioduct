@@ -1108,7 +1108,7 @@ async fn retirement_with_buffered_upload<R: RuntimePoll>(runtime: Arc<dyn quinn:
         let controlled = ControlledRuntime::new(runtime.clone(), usize::MAX);
         let (_endpoint, connection, peer) = pair(controlled.clone(), 16).await;
         let mut pooled = connect_h3::<R>(connection, None).await.unwrap();
-        let pool = ConnectionPool::new()
+        let pool = ConnectionPool::for_runtime::<R>()
             .with_max_active_streams_per_connection(Some(std::num::NonZeroUsize::MIN));
         let key = PoolKey::new(http::uri::Scheme::HTTPS, "localhost".parse().unwrap());
         R::spawn_send(pool.track_exchanges(&key, &mut pooled, true));

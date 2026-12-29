@@ -84,7 +84,7 @@ impl<R: RuntimePoll, C: ConnectorSend + Default> Pair<R, C> {
             dials,
             &mut active,
             DialTarget {
-                deadline: Default::default(),
+                deadline: crate::client::DispatchDeadline::none_for_runtime::<R>(),
                 addrs,
                 server_name: "localhost",
                 is_current: || true,

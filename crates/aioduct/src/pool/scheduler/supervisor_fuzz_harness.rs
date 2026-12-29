@@ -10,14 +10,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_channel::oneshot;
 use http::uri::{Authority, Scheme};
 
 use super::supervisor::{Ready, handoff, run};
 use super::{AcquireRejection, Acquired, Candidate, Completion, Lease, Limits, Scheduler};
+use crate::core::time::MonoTime;
 use crate::pool::PoolKey;
+use crate::runtime::time::MonoClock;
 
 /// Scripted action applied inside the deterministic `supervisor` harness.
 #[allow(missing_docs)]
@@ -143,7 +145,7 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
             idle_timeout: Duration::from_secs(30),
             lifetime: None,
         },
-        Instant::now,
+        MonoClock::from_mono_fn(|| MonoTime::ZERO),
     );
 
     let mut attempts: Vec<AttemptAccounting> = Vec::new();

@@ -13,7 +13,7 @@ use crate::pool::scheduler::{Failure, FailureSource};
 use crate::pool::{BalancedDial, TcpFailover};
 
 fn service(waiters: usize) -> Pool {
-    Pool::new_with_clock(TokioRuntime::now)
+    Pool::for_runtime::<TokioRuntime>()
         .with_tcp_wait(None, 1, waiters, |_| {})
         .unwrap()
 }
@@ -55,9 +55,7 @@ async fn tokio_handshake_failover_distinguishes_exhaustion_from_a_cooling_replac
             pool.publish_members(&key.origin, &[b]);
         }
         let mut failover = TcpFailover::default();
-        failover
-            .tried
-            .setup_failed((&a).into(), TokioRuntime::now());
+        failover.tried.setup_failed((&a).into(), pool.now());
         failover.error = Some(Box::new(
             AioductError::Io(io::ErrorKind::UnexpectedEof.into()).with_remote_addr(a.address),
         ));
@@ -223,7 +221,7 @@ async fn tokio_isolation_failed_recovery_releases_waiters_and_extends_cooldown()
     dials.tcp_setup_failed(
         candidate.physical_id(),
         &AioductError::Io(io::ErrorKind::UnexpectedEof.into()),
-        TokioRuntime::now(),
+        pool.now(),
     );
     follower.await;
     drop((dials, active));
@@ -268,7 +266,7 @@ async fn tokio_recovery_racing_a_new_backup_releases_both_negotiations() {
     let result = dials
         .race::<TokioRuntime, _, _>(
             &mut active,
-            AttemptTimeouts::default().start_connection(),
+            AttemptTimeouts::for_runtime::<TokioRuntime>(None, None).start_connection(),
             None::<&ConnectionObservationOwner>,
             |observation| {
                 spawn(observation.run());

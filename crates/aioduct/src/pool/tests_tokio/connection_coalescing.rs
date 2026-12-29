@@ -191,7 +191,7 @@ async fn h2_coalescing_rejects_h3_endpoint_pool_entries() {
 
 #[tokio::test]
 async fn checkout_coalesced_skips_expired() {
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_millis(50));
@@ -233,14 +233,14 @@ fn checkout_coalesced_empty_pool_returns_none() {
 
 #[tokio::test]
 async fn coalesced_checkout_skips_past_max_lifetime() {
-    let pool = ConnectionPool::<BoxBodySend>::new()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
         .with_max_lifetime(Duration::from_millis(1));
     let k = key_https("origin.example.com:443");
 
-    let mut conn = make_h2_conn().await;
+    let mut conn = make_h2_conn().await.with_created_at(pool.now());
     conn.sans = std::sync::Arc::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
     conn.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
     pool.checkin(k, conn);
