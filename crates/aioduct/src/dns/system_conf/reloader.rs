@@ -324,7 +324,10 @@ impl SystemConfig {
                     snapshot: Arc::clone(&guard.snapshot),
                     view: EndpointView::new(),
                     generation: 0,
-                    last_checked: guard.last_checked,
+                    // Reset reload throttle alongside the resolver's reset
+                    // timeline so a forked resolver driven on another runtime
+                    // clock never suppresses OS config reloads.
+                    last_checked: None,
                     stamp: guard.stamp.clone(),
                     reload_in_flight: false,
                 };
@@ -1091,8 +1094,15 @@ mod tests {
             reloaded.snapshot.config.name_servers
         );
 
-        // Reloading `forked` does not mutate `original`'s view or generation.
-        let forked_reloaded = forked.reload_sync_if_needed(t0 + Duration::from_secs(10));
+        // First check on `forked` re-anchors its reload throttle on the new
+        // clock without triggering an immediate reload (even if that clock is
+        // behind `original`'s last check); once `reload_interval` elapses,
+        // `forked` reloads without mutating `original`'s view or generation.
+        let forked_anchored = forked.reload_sync_if_needed(t0);
+        assert_eq!(forked_anchored.generation, 0);
+        assert_eq!(forked_anchored.view, forked_cur.view);
+
+        let forked_reloaded = forked.reload_sync_if_needed(t0 + Duration::from_secs(5));
         assert_eq!(forked_reloaded.generation, 1);
         assert_ne!(forked_reloaded.view, forked_cur.view);
         assert_eq!(original.current().view, reloaded.view);

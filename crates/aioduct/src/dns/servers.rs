@@ -3,19 +3,20 @@
 //!
 //! Strictly internal (`pub(crate)`), `#![forbid(unsafe_code)]`, zero-I/O, and
 //! portable across all targets including `wasm32` and `__internal-no-runtime`.
-//! Every time-dependent operation takes an explicit `now: Instant` with zero
+//! Every time-dependent operation takes an explicit `now: MonoTime` with zero
 //! hidden clock reads.
 
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
 use parking_lot::Mutex;
 
 use super::config::{NameServer, NameServerProtocol};
+use crate::core::time::MonoTime;
 
 /// Initial backoff duration applied after a server's first consecutive failure.
 pub(crate) const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -64,23 +65,23 @@ pub(crate) struct ServerHealth {
     pub(crate) srtt: Option<Duration>,
     /// Number of consecutive failed attempts against this server.
     pub(crate) consecutive_failures: u32,
-    /// Instant until which this server is considered backed off (`now < until`).
-    pub(crate) backoff_until: Option<Instant>,
-    /// Instant until which EDNS0 OPT records should be omitted for this server
+    /// Monotonic time until which this server is considered backed off (`now < until`).
+    pub(crate) backoff_until: Option<MonoTime>,
+    /// Monotonic time until which EDNS0 OPT records should be omitted for this server
     /// (`now < until`).
-    pub(crate) edns0_disabled_until: Option<Instant>,
+    pub(crate) edns0_disabled_until: Option<MonoTime>,
 }
 
 impl ServerHealth {
     /// Returns `true` if this server is currently within its failure backoff
     /// window at `now`.
-    pub(crate) fn is_backed_off(&self, now: Instant) -> bool {
+    pub(crate) fn is_backed_off(&self, now: MonoTime) -> bool {
         self.backoff_until.is_some_and(|until| now < until)
     }
 
     /// Returns `true` if EDNS0 OPT records should be suppressed for this server
     /// at `now`.
-    pub(crate) fn is_edns0_disabled(&self, now: Instant) -> bool {
+    pub(crate) fn is_edns0_disabled(&self, now: MonoTime) -> bool {
         self.edns0_disabled_until.is_some_and(|until| now < until)
     }
 }
@@ -163,14 +164,14 @@ impl ServerTracker {
 
     /// Returns `true` if `server` is currently within its exponential backoff
     /// window at `now`.
-    pub(crate) fn is_backed_off(&self, server: &NameServer, now: Instant) -> bool {
+    pub(crate) fn is_backed_off(&self, server: &NameServer, now: MonoTime) -> bool {
         self.health(server)
             .is_some_and(|health| health.is_backed_off(now))
     }
 
     /// Returns `true` if EDNS0 OPT records may be advertised to `server` at
     /// `now` (i.e. not within an active EDNS0 downgrade window).
-    pub(crate) fn edns0_allowed(&self, server: &NameServer, now: Instant) -> bool {
+    pub(crate) fn edns0_allowed(&self, server: &NameServer, now: MonoTime) -> bool {
         !self
             .health(server)
             .is_some_and(|health| health.is_edns0_disabled(now))
@@ -181,7 +182,7 @@ impl ServerTracker {
     /// Seeds or updates the server's EWMA SRTT (`7/8 old + 1/8 sample`), clears
     /// consecutive failures and failure backoff, and clears an expired EDNS0
     /// downgrade timestamp while preserving an active downgrade window.
-    pub(crate) fn record_success(&mut self, server: &NameServer, rtt: Duration, now: Instant) {
+    pub(crate) fn record_success(&mut self, server: &NameServer, rtt: Duration, now: MonoTime) {
         let entry = self
             .servers
             .entry(ServerKey::from_server(server))
@@ -200,20 +201,20 @@ impl ServerTracker {
     /// Record a failed attempt against `server` at `now`, incrementing
     /// consecutive failures and applying capped exponential backoff
     /// (`1s, 2s, 4s, ..., 60s`).
-    pub(crate) fn record_failure(&mut self, server: &NameServer, now: Instant) {
+    pub(crate) fn record_failure(&mut self, server: &NameServer, now: MonoTime) {
         let entry = self
             .servers
             .entry(ServerKey::from_server(server))
             .or_default();
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         let backoff = backoff_duration(entry.consecutive_failures);
-        entry.backoff_until = Some(add_duration_clamped(now, backoff));
+        entry.backoff_until = Some(now.saturating_add(backoff));
     }
 
     /// Record that `server` rejected EDNS0 (`FORMERR`, `BADVERS`, or `NOTIMP`)
     /// at `now`, suppressing EDNS0 OPT records for the configured downgrade
     /// window without applying failure backoff.
-    pub(crate) fn record_edns0_failure(&mut self, server: &NameServer, now: Instant) {
+    pub(crate) fn record_edns0_failure(&mut self, server: &NameServer, now: MonoTime) {
         //= references/rfc/rfc6891.txt#section-6.2.2
         //# If a requestor detects that the remote end does not support EDNS(0),
         //# it MAY issue queries without an OPT record.  It MAY cache this
@@ -223,7 +224,7 @@ impl ServerTracker {
             .servers
             .entry(ServerKey::from_server(server))
             .or_default();
-        entry.edns0_disabled_until = Some(add_duration_clamped(now, self.edns0_disable_duration));
+        entry.edns0_disabled_until = Some(now.saturating_add(self.edns0_disable_duration));
     }
 
     /// Select the ordered list of indices into `servers` for a single DNS
@@ -244,7 +245,7 @@ impl ServerTracker {
         &mut self,
         servers: &[NameServer],
         rotate: bool,
-        now: Instant,
+        now: MonoTime,
     ) -> Vec<usize> {
         if servers.is_empty() {
             return Vec::new();
@@ -323,28 +324,28 @@ impl SharedServerTracker {
         &self,
         servers: &[NameServer],
         rotate: bool,
-        now: Instant,
+        now: MonoTime,
     ) -> Vec<usize> {
         self.with_tracker(|tracker| tracker.select_order(servers, rotate, now))
     }
 
     /// Record a successful exchange under the lock.
-    pub(crate) fn record_success(&self, server: &NameServer, rtt: Duration, now: Instant) {
+    pub(crate) fn record_success(&self, server: &NameServer, rtt: Duration, now: MonoTime) {
         self.with_tracker(|tracker| tracker.record_success(server, rtt, now));
     }
 
     /// Record a failed attempt under the lock.
-    pub(crate) fn record_failure(&self, server: &NameServer, now: Instant) {
+    pub(crate) fn record_failure(&self, server: &NameServer, now: MonoTime) {
         self.with_tracker(|tracker| tracker.record_failure(server, now));
     }
 
     /// Record an EDNS0 rejection under the lock.
-    pub(crate) fn record_edns0_failure(&self, server: &NameServer, now: Instant) {
+    pub(crate) fn record_edns0_failure(&self, server: &NameServer, now: MonoTime) {
         self.with_tracker(|tracker| tracker.record_edns0_failure(server, now));
     }
 
     /// Check whether EDNS0 is currently permitted for `server` at `now`.
-    pub(crate) fn edns0_allowed(&self, server: &NameServer, now: Instant) -> bool {
+    pub(crate) fn edns0_allowed(&self, server: &NameServer, now: MonoTime) -> bool {
         let guard = self.inner.lock();
         guard.edns0_allowed(server, now)
     }
@@ -369,21 +370,6 @@ fn backoff_duration(consecutive_failures: u32) -> Duration {
     INITIAL_BACKOFF.saturating_mul(multiplier).min(MAX_BACKOFF)
 }
 
-/// Add `duration` to `base` without panicking on [`Instant`] overflow.
-pub(crate) fn add_duration_clamped(base: Instant, duration: Duration) -> Instant {
-    if let Some(instant) = base.checked_add(duration) {
-        return instant;
-    }
-    let mut candidate = duration / 2;
-    while !candidate.is_zero() {
-        if let Some(instant) = base.checked_add(candidate) {
-            return instant;
-        }
-        candidate /= 2;
-    }
-    base
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,7 +380,7 @@ mod tests {
 
     #[test]
     fn ewma_srtt_seeds_on_first_success_and_converges_seven_eighths() {
-        let now = Instant::now();
+        let now = MonoTime::ZERO;
         let s1 = udp_server("1.1.1.1:53");
         let mut tracker = ServerTracker::new();
 
@@ -424,7 +410,7 @@ mod tests {
 
     #[test]
     fn exponential_backoff_doubles_caps_at_60s_and_resets_on_success() {
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let s1 = udp_server("1.1.1.1:53");
         let mut tracker = ServerTracker::new();
 
@@ -433,25 +419,27 @@ mod tests {
             tracker.record_failure(&s1, t0);
             let health = tracker.health(&s1).unwrap();
             assert_eq!(health.consecutive_failures, (idx + 1) as u32);
-            assert_eq!(health.backoff_until, Some(t0 + Duration::from_secs(secs)));
-            assert!(tracker.is_backed_off(
-                &s1,
-                t0 + Duration::from_secs(secs) - Duration::from_nanos(1)
-            ));
-            assert!(!tracker.is_backed_off(&s1, t0 + Duration::from_secs(secs)));
+            let expected_until = t0.plus(Duration::from_secs(secs));
+            assert_eq!(health.backoff_until, Some(expected_until));
+            assert!(tracker.is_backed_off(&s1, expected_until.minus(Duration::from_nanos(1))));
+            assert!(!tracker.is_backed_off(&s1, expected_until));
         }
 
         // Success clears failure streak and backoff immediately.
-        tracker.record_success(&s1, Duration::from_millis(12), t0 + Duration::from_secs(5));
+        tracker.record_success(
+            &s1,
+            Duration::from_millis(12),
+            t0.plus(Duration::from_secs(5)),
+        );
         let health = tracker.health(&s1).unwrap();
         assert_eq!(health.consecutive_failures, 0);
         assert_eq!(health.backoff_until, None);
-        assert!(!tracker.is_backed_off(&s1, t0 + Duration::from_secs(5)));
+        assert!(!tracker.is_backed_off(&s1, t0.plus(Duration::from_secs(5))));
     }
 
     #[test]
     fn server_key_distinguishes_protocols_and_ignores_trust_negative_flag() {
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let addr: SocketAddr = "1.1.1.1:53".parse().unwrap();
         let udp_trusted = NameServer::udp(addr)
             .unwrap()
@@ -487,7 +475,7 @@ mod tests {
         //# it MAY issue queries without an OPT record.  It MAY cache this
         //# knowledge for a brief time in order to avoid fallback delays in the
         //# future.
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let s1 = udp_server("9.9.9.9:53");
         let mut tracker = ServerTracker::new();
 
@@ -497,14 +485,21 @@ mod tests {
         assert!(!tracker.is_backed_off(&s1, t0));
 
         // Succeeding without EDNS0 during the downgrade window must not clear it early.
-        tracker.record_success(&s1, Duration::from_millis(15), t0 + Duration::from_secs(30));
-        assert!(!tracker.edns0_allowed(
+        tracker.record_success(
             &s1,
-            t0 + DEFAULT_EDNS0_DISABLE_DURATION - Duration::from_secs(1)
-        ));
+            Duration::from_millis(15),
+            t0.plus(Duration::from_secs(30)),
+        );
+        assert!(
+            !tracker.edns0_allowed(
+                &s1,
+                t0.plus(DEFAULT_EDNS0_DISABLE_DURATION)
+                    .minus(Duration::from_secs(1))
+            )
+        );
 
         // Once the window expires, EDNS0 is probed again and cleared on subsequent success.
-        let after_window = t0 + DEFAULT_EDNS0_DISABLE_DURATION;
+        let after_window = t0.plus(DEFAULT_EDNS0_DISABLE_DURATION);
         assert!(tracker.edns0_allowed(&s1, after_window));
         tracker.record_success(&s1, Duration::from_millis(14), after_window);
         assert_eq!(tracker.health(&s1).unwrap().edns0_disabled_until, None);
@@ -512,7 +507,7 @@ mod tests {
 
     #[test]
     fn select_order_ranks_by_srtt_without_starving_unmeasured_and_orders_backed_off_at_tail() {
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let servers = vec![
             udp_server("1.1.1.1:53"),
             udp_server("8.8.8.8:53"),
@@ -545,7 +540,7 @@ mod tests {
 
     #[test]
     fn select_order_all_backed_off_prefers_earliest_backoff_expiry() {
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let servers = vec![
             udp_server("1.1.1.1:53"),
             udp_server("8.8.8.8:53"),
@@ -571,7 +566,7 @@ mod tests {
 
     #[test]
     fn select_order_rotate_round_robins_healthy_servers_and_keeps_backed_off_at_tail() {
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let servers = vec![
             udp_server("1.1.1.1:53"),
             udp_server("8.8.8.8:53"),
@@ -593,7 +588,7 @@ mod tests {
 
     #[test]
     fn sync_generation_resets_health_and_rotation_only_on_change() {
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let servers = vec![udp_server("1.1.1.1:53"), udp_server("8.8.8.8:53")];
         let mut tracker = ServerTracker::new();
 
@@ -627,34 +622,51 @@ mod tests {
 
     #[test]
     fn custom_edns0_disable_duration_overrides_default_window() {
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let s1 = udp_server("1.1.1.1:53");
         let mut tracker = ServerTracker::new().with_edns0_disable_duration(Duration::from_secs(30));
 
         tracker.record_edns0_failure(&s1, t0);
-        assert!(!tracker.edns0_allowed(&s1, t0 + Duration::from_secs(29)));
-        assert!(tracker.edns0_allowed(&s1, t0 + Duration::from_secs(30)));
+        assert!(!tracker.edns0_allowed(&s1, t0.plus(Duration::from_secs(29))));
+        assert!(tracker.edns0_allowed(&s1, t0.plus(Duration::from_secs(30))));
     }
 
     #[test]
     fn select_order_empty_servers_returns_empty() {
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let mut tracker = ServerTracker::new();
         assert!(tracker.select_order(&[], false, t0).is_empty());
         assert!(tracker.select_order(&[], true, t0).is_empty());
     }
 
     #[test]
-    fn add_duration_clamped_handles_max_duration_without_panicking() {
-        let t0 = Instant::now();
-        let clamped = add_duration_clamped(t0, Duration::MAX);
-        assert!(clamped >= t0);
+    fn backoff_and_edns0_saturate_at_monotime_max_and_cross_zero() {
+        let s1 = udp_server("1.1.1.1:53");
+        let mut tracker = ServerTracker::new();
+        // Pre-`ZERO` backoff crosses `MonoTime::ZERO` cleanly.
+        let pre_zero = MonoTime::ZERO.minus(Duration::from_millis(500));
+        tracker.record_failure(&s1, pre_zero);
+        assert!(tracker.is_backed_off(&s1, MonoTime::ZERO));
+        assert!(!tracker.is_backed_off(&s1, MonoTime::ZERO.plus(Duration::from_millis(500))));
+
+        // Failure and EDNS0 disable near `MonoTime::MAX` saturate without panicking.
+        let s2 = udp_server("8.8.8.8:53");
+        tracker.record_failure(&s2, MonoTime::MAX);
+        tracker.record_edns0_failure(&s2, MonoTime::MAX);
+        assert_eq!(
+            tracker.health(&s2).unwrap().backoff_until,
+            Some(MonoTime::MAX)
+        );
+        assert_eq!(
+            tracker.health(&s2).unwrap().edns0_disabled_until,
+            Some(MonoTime::MAX)
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn shared_server_tracker_forwards_operations_cleanly() {
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let servers = vec![udp_server("1.1.1.1:53"), udp_server("8.8.8.8:53")];
         let shared = SharedServerTracker::new();
 

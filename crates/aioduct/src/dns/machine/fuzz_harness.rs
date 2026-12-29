@@ -4,17 +4,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::exchange::{
     DnsRng, ExchangeAction, ExchangeConfig, ExchangeEvent, ExchangeMachine, QueryTransport,
     QueryTransportKind, SeededDnsRng,
 };
 use super::lookup::{
-    ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupMachineConfig, LookupResult,
-    MAX_CNAME_HOPS, MAX_SVCB_CHAIN_HOPS, RouteProbeId,
+    ExchangeId, LookupAction, LookupEndpointAnswer, LookupEvent, LookupMachine,
+    LookupMachineConfig, LookupMode, LookupResult, LookupServiceBindingAnswer, MAX_CNAME_HOPS,
+    MAX_SVCB_CHAIN_HOPS, RouteProbeId,
 };
 use crate::AddressFamily;
+use crate::core::time::MonoTime;
 use crate::dns::addr_select::{AddressSelectionPolicy, SourceAddressInfo, SourceMobility};
 use crate::dns::cache::{
     CacheEntry, CacheEntryMeta, CacheInsertOutcome, CacheKey, CacheScope, DnsCache, DnsCacheConfig,
@@ -26,7 +28,7 @@ use crate::dns::config::{
     parse_tls_server_name,
 };
 use crate::dns::hosts::HostsTable;
-use crate::dns::servers::{ServerTracker, add_duration_clamped};
+use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{
     DnsClass, Header, Message, Name, Opcode, OptRecord, Question, Rcode, Rdata, Record, RecordType,
     SoaRecord, SvcParam, SvcbRecord, TcpFrameDecode, WireMode, decode_message,
@@ -34,12 +36,9 @@ use crate::dns::wire::{
     encode_message_compressed, validate_response_matches_query,
 };
 use crate::dns::{DnsError, DnsResponseMismatchKind};
-use crate::endpoint_discovery::service_binding::{
-    ServiceBindingAnswer, ServiceBindingQuery, ServiceEndpoint,
-};
+use crate::endpoint_discovery::service_binding::{ServiceBindingScheme, ServiceEndpoint};
 use crate::endpoint_discovery::types::{
-    EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointQuery, EndpointScope,
-    EndpointSelection, EndpointView, ResolveRequest,
+    EndpointFamilies, EndpointOutcome, EndpointScope, EndpointSelection, EndpointView,
 };
 
 const MAX_EXCHANGE_STEPS: usize = 256;
@@ -333,7 +332,7 @@ pub struct StructuredLookupInput {
 /// Raw fuzz entrypoint feeding arbitrary bytes directly into [`ExchangeMachine`]
 /// and [`LookupMachine`] (both UDP/TCP wire responses and raw host/hosts inputs).
 pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
-    let base_now = Instant::now();
+    let base_now = MonoTime::ZERO;
     let qname = Name::from_ascii("app.example.test.")
         .map_err(|err| format!("static fuzz name failed: {err}"))?;
     let s1 = NameServer::udp(SocketAddr::new(
@@ -372,7 +371,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
             DnsClass::In,
             servers,
             cfg,
-            Some(base_now + Duration::from_secs(5)),
+            Some(base_now.saturating_add(Duration::from_secs(5))),
         );
 
         let mut now = base_now;
@@ -571,31 +570,32 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                 data,
                 100 + (idx as u64) * 2 + u64::from(is_endpoints),
             ));
-            let deadline = Some(base_now + Duration::from_secs(2));
-            let mut machine = if is_endpoints {
-                LookupMachine::new_endpoints(
-                    EndpointQuery {
-                        host: host.to_owned(),
-                        port: 443,
-                        address_family: AddressFamily::Any,
-                        selection: EndpointSelection::Initial,
-                        deadline,
-                    },
-                    current.clone(),
-                    LookupMachineConfig::default(),
-                )
+            let deadline = Some(base_now.saturating_add(Duration::from_secs(2)));
+            let mode = if is_endpoints {
+                LookupMode::Endpoints {
+                    host: host.to_owned(),
+                    port: 443,
+                    address_family: AddressFamily::Any,
+                    selection: EndpointSelection::Initial,
+                }
             } else {
-                LookupMachine::new_resolve(
-                    ResolveRequest::new(host, 443).with_deadline(deadline),
-                    current.clone(),
-                    LookupMachineConfig::default(),
-                )
+                LookupMode::Resolve {
+                    host: host.to_owned(),
+                    port: 443,
+                    address_family: AddressFamily::Any,
+                }
             };
+            let mut machine = LookupMachine::new(
+                mode,
+                deadline,
+                current.clone(),
+                LookupMachineConfig::default(),
+            );
 
             machine.start(&mut cache, &mut tracker, &mut rng, base_now);
 
             let mut now = base_now;
-            let mut in_flight: BTreeMap<ExchangeId, (SocketAddr, QueryTransportKind, Instant)> =
+            let mut in_flight: BTreeMap<ExchangeId, (SocketAddr, QueryTransportKind, MonoTime)> =
                 BTreeMap::new();
             let mut in_flight_probes: BTreeMap<RouteProbeId, Vec<SocketAddr>> = BTreeMap::new();
             let mut finish_count = 0usize;
@@ -720,29 +720,41 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
         }
 
         // 3. Raw ServiceBinding LookupMachine fuzzing (HTTPS + generic SVCB).
-        for query in [
-            ServiceBindingQuery::https(host, 443)
-                .with_deadline(Some(add_duration_clamped(base_now, Duration::from_secs(2)))),
-            ServiceBindingQuery::https(host, 8443)
-                .with_deadline(Some(add_duration_clamped(base_now, Duration::from_secs(2)))),
-            ServiceBindingQuery::svcb("dns", host)
-                .with_default_port(53)
-                .with_port(9953)
-                .with_deadline(Some(add_duration_clamped(base_now, Duration::from_secs(2)))),
+        let sb_deadline = Some(base_now.saturating_add(Duration::from_secs(2)));
+        for mode in [
+            LookupMode::ServiceBinding {
+                host: host.to_owned(),
+                port: Some(443),
+                scheme: ServiceBindingScheme::Https,
+            },
+            LookupMode::ServiceBinding {
+                host: host.to_owned(),
+                port: Some(8443),
+                scheme: ServiceBindingScheme::Https,
+            },
+            LookupMode::ServiceBinding {
+                host: host.to_owned(),
+                port: Some(9953),
+                scheme: ServiceBindingScheme::Svcb {
+                    scheme: "dns".to_owned(),
+                    default_port: Some(53),
+                },
+            },
         ] {
             let max_entries = 8;
             let mut cache = DnsCache::new(DnsCacheConfig::default().with_max_entries(max_entries));
             let mut tracker = ServerTracker::new();
             let mut rng = SeededDnsRng::new(derive_seed(data, 500 + idx as u64));
-            let mut machine = LookupMachine::new_service_binding(
-                query,
+            let mut machine = LookupMachine::new(
+                mode,
+                sb_deadline,
                 current.clone(),
                 LookupMachineConfig::default(),
             );
             machine.start(&mut cache, &mut tracker, &mut rng, base_now);
 
             let mut now = base_now;
-            let mut in_flight: BTreeMap<ExchangeId, (SocketAddr, QueryTransportKind, Instant)> =
+            let mut in_flight: BTreeMap<ExchangeId, (SocketAddr, QueryTransportKind, MonoTime)> =
                 BTreeMap::new();
             let mut finish_count = 0usize;
             let mut steps = 0usize;
@@ -947,7 +959,7 @@ pub fn check_structured_service_binding(
         stale_grace_secs,
         scenario,
     } = input;
-    let base_now = Instant::now();
+    let base_now = MonoTime::ZERO;
     let global_server = NameServer::udp(SocketAddr::new(
         IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53)),
         53,
@@ -996,16 +1008,19 @@ pub fn check_structured_service_binding(
     } else {
         "svc.example.test."
     };
-    let make_query = || {
-        if use_https {
-            ServiceBindingQuery::https(host, port)
+    let make_mode = || LookupMode::ServiceBinding {
+        host: host.to_owned(),
+        port: Some(port),
+        scheme: if use_https {
+            ServiceBindingScheme::Https
         } else {
-            ServiceBindingQuery::svcb("dns", host)
-                .with_default_port(53)
-                .with_port(port)
-        }
-        .with_deadline(Some(add_duration_clamped(base_now, Duration::from_secs(5))))
+            ServiceBindingScheme::Svcb {
+                scheme: "dns".to_owned(),
+                default_port: Some(53),
+            }
+        },
     };
+    let sb_deadline = Some(base_now.saturating_add(Duration::from_secs(5)));
 
     let max_entries = cache_max_entries.clamp(1, 64);
     let mut cache = DnsCache::new(
@@ -1033,8 +1048,9 @@ pub fn check_structured_service_binding(
     // Run 2 passes against the same cache to verify cold resolution and warm
     // cache hit / RFC 2181 isolation invariants.
     for pass in 0..2 {
-        let mut machine = LookupMachine::new_service_binding(
-            make_query(),
+        let mut machine = LookupMachine::new(
+            make_mode(),
+            sb_deadline,
             current.clone(),
             LookupMachineConfig::default(),
         );
@@ -1597,7 +1613,7 @@ fn has_unescaped_top_label(fqdn: &str, top_label: &str) -> bool {
 }
 
 fn verify_service_binding_answer(
-    ans: &ServiceBindingAnswer,
+    ans: &LookupServiceBindingAnswer,
     trust_ad: bool,
     no_aaaa: bool,
 ) -> Result<(), String> {
@@ -1709,7 +1725,7 @@ fn verify_service_binding_answer(
 
 /// Structure-aware fuzz harness for [`ExchangeMachine`] and [`ServerTracker`].
 pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), String> {
-    let base_now = Instant::now();
+    let base_now = MonoTime::ZERO;
     let qname = match Name::from_ascii(&input.qname) {
         Ok(name) if !name.is_root() => name,
         _ => Name::from_ascii("www.example.test.")
@@ -1748,7 +1764,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
 
     let overall_deadline = input
         .overall_deadline_ms
-        .map(|ms| base_now + Duration::from_millis(ms.min(60_000)));
+        .map(|ms| base_now.saturating_add(Duration::from_millis(ms.min(60_000))));
     let max_rounds = usize::from(cfg.options.attempts.max(1));
     let max_transmissions = servers.len().saturating_mul(max_rounds).saturating_mul(3);
 
@@ -1795,7 +1811,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
         server: NameServer,
         transport: QueryTransport,
         query: Message,
-        deadline: Instant,
+        deadline: MonoTime,
         edns0_used: bool,
         edns0_retried: bool,
         tcp_fallback_used: bool,
@@ -1913,7 +1929,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
         if script_idx < input.steps.len() {
             let step = &input.steps[script_idx];
             script_idx += 1;
-            now = add_duration_clamped(now, Duration::from_millis(step.advance_ms.min(10_000)));
+            now = now.saturating_add(Duration::from_millis(step.advance_ms.min(10_000)));
             let expired_at_now = overall_deadline.is_some_and(|dl| now >= dl);
 
             match &step.kind {
@@ -2360,7 +2376,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
 /// Structure-aware fuzz harness for [`LookupMachine`], [`DnsCache`], and
 /// [`ServerTracker`].
 pub fn check_structured_lookup(input: StructuredLookupInput) -> Result<(), String> {
-    let base_now = Instant::now();
+    let base_now = MonoTime::ZERO;
 
     let servers: Vec<NameServer> = input
         .servers
@@ -2466,10 +2482,9 @@ pub fn check_structured_lookup(input: StructuredLookupInput) -> Result<(), Strin
     // Pre-populate DnsCache and assert strict cache insertion & TTL invariants.
     prepopulate_and_verify_cache(&mut cache, &input.pre_cache, base_now)?;
 
-    let first_now = add_duration_clamped(
-        base_now,
-        Duration::from_secs(input.pre_cache_advance_secs.min(MAX_SYNTHETIC_ADVANCE_SECS)),
-    );
+    let first_now = base_now.saturating_add(Duration::from_secs(
+        input.pre_cache_advance_secs.min(MAX_SYNTHETIC_ADVANCE_SECS),
+    ));
     let mut rng = SeededDnsRng::new(input.rng_seed);
 
     let address_family = map_address_family(input.address_family);
@@ -2497,14 +2512,11 @@ pub fn check_structured_lookup(input: StructuredLookupInput) -> Result<(), Strin
 
     // Second pass against the SAME DnsCache & ServerTracker to exercise cache
     // hits, expiration, serve-stale, EDNS0 cooldown, and generation invalidation.
-    let second_now = add_duration_clamped(
-        first_end_now,
-        Duration::from_secs(
-            input
-                .second_lookup_advance_secs
-                .min(MAX_SYNTHETIC_ADVANCE_SECS),
-        ),
-    );
+    let second_now = first_end_now.saturating_add(Duration::from_secs(
+        input
+            .second_lookup_advance_secs
+            .min(MAX_SYNTHETIC_ADVANCE_SECS),
+    ));
     if input.bump_generation_on_second {
         current.generation = current.generation.saturating_add(1);
         current.view = EndpointView::new();
@@ -2585,8 +2597,7 @@ pub fn check_structured_lookup(input: StructuredLookupInput) -> Result<(), Strin
 
     // Verify cache invariants & purge_expired cleanup at far future.
     verify_cache_bounds(&cache)?;
-    let far_future = add_duration_clamped(
-        second_end_now,
+    let far_future = second_end_now.saturating_add(
         cache.config().max_positive_ttl
             + cache.config().max_negative_ttl
             + cache.config().stale_grace
@@ -2611,33 +2622,28 @@ fn run_single_lookup_pass(
     cache: &mut DnsCache,
     tracker: &mut ServerTracker,
     rng: &mut impl DnsRng,
-    start_now: Instant,
-) -> Result<Instant, String> {
+    start_now: MonoTime,
+) -> Result<MonoTime, String> {
     let overall_deadline = input
         .overall_deadline_ms
-        .map(|ms| start_now + Duration::from_millis(ms.min(30_000)));
+        .map(|ms| start_now.saturating_add(Duration::from_millis(ms.min(30_000))));
 
-    let mut machine = if input.is_endpoints {
-        LookupMachine::new_endpoints(
-            EndpointQuery {
-                host: input.host.clone(),
-                port: input.port,
-                address_family,
-                selection: selection.clone(),
-                deadline: overall_deadline,
-            },
-            current.clone(),
-            machine_cfg.clone(),
-        )
+    let mode = if input.is_endpoints {
+        LookupMode::Endpoints {
+            host: input.host.clone(),
+            port: input.port,
+            address_family,
+            selection: selection.clone(),
+        }
     } else {
-        LookupMachine::new_resolve(
-            ResolveRequest::new(&input.host, input.port)
-                .with_address_family(address_family)
-                .with_deadline(overall_deadline),
-            current.clone(),
-            machine_cfg.clone(),
-        )
+        LookupMode::Resolve {
+            host: input.host.clone(),
+            port: input.port,
+            address_family,
+        }
     };
+    let mut machine =
+        LookupMachine::new(mode, overall_deadline, current.clone(), machine_cfg.clone());
 
     // Events before start must be safely ignored.
     machine.handle_event(
@@ -2661,7 +2667,7 @@ fn run_single_lookup_pass(
         server: NameServer,
         transport: QueryTransport,
         query: Message,
-        deadline: Instant,
+        deadline: MonoTime,
     }
 
     let mut in_flight: BTreeMap<ExchangeId, InFlightLookupQuery> = BTreeMap::new();
@@ -2672,7 +2678,7 @@ fn run_single_lookup_pass(
     let mut cancelled_probe_ids: BTreeSet<RouteProbeId> = BTreeSet::new();
     let mut max_id_seen: u64 = 0;
     let mut max_probe_id_seen: u64 = 0;
-    let mut emitted_answers: Vec<EndpointAnswer> = Vec::new();
+    let mut emitted_answers: Vec<LookupEndpointAnswer> = Vec::new();
     let mut finish_result: Option<LookupResult> = None;
     let mut total_queries_emitted = 0usize;
     let mut reply_cursor = 0usize;
@@ -3047,7 +3053,7 @@ fn run_single_lookup_pass(
                     }
                 }
                 Some(FuzzLookupReply::TransportError { kind }) => {
-                    now = add_duration_clamped(now, Duration::from_millis(5));
+                    now = now.saturating_add(Duration::from_millis(5));
                     machine.handle_event(
                         LookupEvent::ExchangeTransportError {
                             id: chosen_id,
@@ -3062,7 +3068,7 @@ fn run_single_lookup_pass(
                     );
                 }
                 Some(FuzzLookupReply::RawBytes { packet }) => {
-                    now = add_duration_clamped(now, Duration::from_millis(5));
+                    now = now.saturating_add(Duration::from_millis(5));
                     machine.handle_event(
                         LookupEvent::ExchangeResponse {
                             id: chosen_id,
@@ -3086,7 +3092,7 @@ fn run_single_lookup_pass(
                     }
                 }
                 Some(FuzzLookupReply::SpoofedThenTimeout { tamper_kind }) => {
-                    now = add_duration_clamped(now, Duration::from_millis(5));
+                    now = now.saturating_add(Duration::from_millis(5));
                     let (bad_from, bad_tr, bad_pkt) = build_spoofed_reply(
                         &active_q.query,
                         active_q.server.addr,
@@ -3116,7 +3122,7 @@ fn run_single_lookup_pass(
                     }
                 }
                 Some(other_reply) => {
-                    now = add_duration_clamped(now, Duration::from_millis(5));
+                    now = now.saturating_add(Duration::from_millis(5));
                     let wire = build_lookup_reply_wire(
                         &active_q.query,
                         &active_q.transport,
@@ -3191,7 +3197,7 @@ fn run_single_lookup_pass(
 fn prepopulate_and_verify_cache(
     cache: &mut DnsCache,
     specs: &[FuzzPreCacheSpec],
-    now: Instant,
+    now: MonoTime,
 ) -> Result<(), String> {
     let cfg = cache.config();
     let responder = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 53);
@@ -3397,7 +3403,7 @@ fn seed_tracker_health(
     tracker: &mut ServerTracker,
     specs: &[FuzzServerSpec],
     servers: &[NameServer],
-    now: Instant,
+    now: MonoTime,
 ) {
     for (spec, server) in specs.iter().zip(servers.iter()) {
         match spec.initial_health {
@@ -4092,21 +4098,23 @@ fn push_address_records(
 }
 
 fn verify_endpoint_answer(
-    ans: &EndpointAnswer,
+    ans: &LookupEndpointAnswer,
     current: &CurrentSystemConfig,
     port: u16,
     address_family: AddressFamily,
     selection: &EndpointSelection,
 ) -> Result<(), String> {
     if ans.scope.view != current.view {
-        return Err("EndpointAnswer scope view mismatch".to_owned());
+        return Err("LookupEndpointAnswer scope view mismatch".to_owned());
     }
     if !ans.scope.families.contains(ans.families) {
-        return Err("EndpointAnswer families not a subset of scope.families".to_owned());
+        return Err("LookupEndpointAnswer families not a subset of scope.families".to_owned());
     }
     if let EndpointSelection::Pinned(pinned) = selection {
         if ans.scope.view != pinned.view || ans.scope.families != pinned.families {
-            return Err("EndpointAnswer scope view/families violated Pinned selection".to_owned());
+            return Err(
+                "LookupEndpointAnswer scope view/families violated Pinned selection".to_owned(),
+            );
         }
         let fqdn_matches = match (&ans.scope.fqdn, &pinned.fqdn) {
             (None, None) => true,
@@ -4114,11 +4122,17 @@ fn verify_endpoint_answer(
             _ => false,
         };
         if !fqdn_matches {
-            return Err("EndpointAnswer scope fqdn violated Pinned selection".to_owned());
+            return Err("LookupEndpointAnswer scope fqdn violated Pinned selection".to_owned());
         }
     }
-    if let EndpointOutcome::Addresses(addrs) = &ans.outcome {
-        verify_socket_addrs(addrs, port, address_family)?;
+    match &ans.outcome {
+        EndpointOutcome::Addresses(addrs) => {
+            verify_socket_addrs(addrs, port, address_family)?;
+        }
+        EndpointOutcome::Failed(_) if ans.valid_until.is_some() => {
+            return Err("EndpointOutcome::Failed must not carry valid_until".to_owned());
+        }
+        EndpointOutcome::NoData | EndpointOutcome::NxDomain | EndpointOutcome::Failed(_) => {}
     }
     Ok(())
 }
@@ -4126,7 +4140,7 @@ fn verify_endpoint_answer(
 #[allow(clippy::too_many_arguments)]
 fn verify_lookup_result(
     result: &LookupResult,
-    emitted_answers: &[EndpointAnswer],
+    emitted_answers: &[LookupEndpointAnswer],
     host: &str,
     port: u16,
     address_family: AddressFamily,

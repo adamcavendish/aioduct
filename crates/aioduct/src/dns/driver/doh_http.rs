@@ -89,8 +89,8 @@ pub(super) const DOH_HTTP1_MAX_HEADER_BYTES: usize = 16 * 1024;
 pub(super) const DOH_HTTP1_MAX_BUF_BYTES: usize = 80 * 1024;
 
 /// Maximum consecutive body frames processed before yielding cooperatively to
-/// the executor so 1-byte-chunk floods cannot starve `RaceDeadline` or sibling
-/// tasks on single-threaded executors (`CompioRuntime`, `SmolRuntime`,
+/// the executor so 1-byte-chunk floods cannot starve `MonoDeadline::race` or
+/// sibling tasks on single-threaded executors (`CompioRuntime`, `SmolRuntime`,
 /// `AsyncIoTransport`).
 pub(super) const MAX_CONSECUTIVE_DOH_BODY_FRAMES: usize = 64;
 

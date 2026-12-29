@@ -3,7 +3,7 @@
 //! Strictly internal (`pub(crate)`), `#![forbid(unsafe_code)]`, and portable
 //! across all targets including `wasm32-unknown-unknown`, `wasm32-wasip2`, and
 //! `__internal-no-runtime`. All time-dependent operations accept an explicit
-//! `now: Instant` and never invoke `Instant::now()` or spawn background tasks.
+//! `now: MonoTime` and never invoke `Instant::now()` or spawn background tasks.
 
 #![forbid(unsafe_code)]
 
@@ -13,11 +13,12 @@ mod tests;
 
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use self::lru::BoundedLru;
 use super::config::{DomainRoute, canonicalize_domain};
 use super::wire::{DnsClass, MAX_TTL, Name, Record, RecordType, effective_ttl, negative_ttl};
+use crate::core::time::MonoTime;
 
 /// Default maximum number of cached entries (`positive` + `negative`).
 pub(crate) const DEFAULT_MAX_ENTRIES: usize = 1024;
@@ -315,8 +316,8 @@ pub(crate) enum CacheRank {
 pub(crate) enum CacheInsertOutcome {
     /// Entry was stored in the cache until `valid_until`.
     Cached {
-        /// Exclusive monotonic expiration instant (`now < valid_until`).
-        valid_until: Instant,
+        /// Exclusive monotonic expiration timestamp (`now < valid_until`).
+        valid_until: MonoTime,
     },
     /// Caching is disabled (`max_entries == 0`).
     Disabled,
@@ -337,8 +338,8 @@ pub(crate) enum CacheInsertOutcome {
     /// Negative insert lacked a valid enclosing `IN`-class SOA record, so the
     /// entry was not cached and any prior entry for the key was removed.
     NotCachedInvalidSoa,
-    /// Adding the computed TTL to `now` overflowed `Instant`, so the entry was
-    /// not cached and any prior entry for the key was removed.
+    /// Adding the computed TTL to `now` overflowed [`MonoTime`], so the entry
+    /// was not cached and any prior entry for the key was removed.
     NotCachedClockOverflow,
 }
 
@@ -348,8 +349,8 @@ impl CacheInsertOutcome {
         matches!(self, Self::Cached { .. })
     }
 
-    /// Returns the exclusive expiration instant when the entry was cached.
-    pub(crate) const fn valid_until(self) -> Option<Instant> {
+    /// Returns the exclusive expiration timestamp when the entry was cached.
+    pub(crate) const fn valid_until(self) -> Option<MonoTime> {
         match self {
             Self::Cached { valid_until } => Some(valid_until),
             Self::Disabled
@@ -388,22 +389,22 @@ pub(crate) struct CachedPositive {
     pub(crate) authenticated_data: bool,
     /// RFC 2181 §5.4.1 trustworthiness rank (`Answer` vs `Additional`).
     pub(crate) rank: CacheRank,
-    /// Monotonic instant when this entry was cached.
-    pub(crate) inserted_at: Instant,
-    /// Exclusive monotonic expiration instant (fresh strictly while
+    /// Monotonic timestamp when this entry was cached.
+    pub(crate) inserted_at: MonoTime,
+    /// Exclusive monotonic expiration timestamp (fresh strictly while
     /// `now < valid_until`).
-    pub(crate) valid_until: Instant,
+    pub(crate) valid_until: MonoTime,
 }
 
 impl CachedPositive {
     /// Returns `true` while `now` is strictly before [`Self::valid_until`].
-    pub(crate) fn is_fresh(&self, now: Instant) -> bool {
+    pub(crate) fn is_fresh(&self, now: MonoTime) -> bool {
         now < self.valid_until
     }
 
     /// Returns the remaining fresh lifetime at `now` (`Duration::ZERO` once
     /// expired).
-    pub(crate) fn remaining_ttl(&self, now: Instant) -> Duration {
+    pub(crate) fn remaining_ttl(&self, now: MonoTime) -> Duration {
         self.valid_until.saturating_duration_since(now)
     }
 }
@@ -429,22 +430,22 @@ pub(crate) struct CachedNegative {
     /// Whether the upstream response carried the DNSSEC Authenticated Data
     /// (`AD`) bit.
     pub(crate) authenticated_data: bool,
-    /// Monotonic instant when this entry was cached.
-    pub(crate) inserted_at: Instant,
-    /// Exclusive monotonic expiration instant (fresh strictly while
+    /// Monotonic timestamp when this entry was cached.
+    pub(crate) inserted_at: MonoTime,
+    /// Exclusive monotonic expiration timestamp (fresh strictly while
     /// `now < valid_until`).
-    pub(crate) valid_until: Instant,
+    pub(crate) valid_until: MonoTime,
 }
 
 impl CachedNegative {
     /// Returns `true` while `now` is strictly before [`Self::valid_until`].
-    pub(crate) fn is_fresh(&self, now: Instant) -> bool {
+    pub(crate) fn is_fresh(&self, now: MonoTime) -> bool {
         now < self.valid_until
     }
 
     /// Returns the remaining fresh lifetime at `now` (`Duration::ZERO` once
     /// expired).
-    pub(crate) fn remaining_ttl(&self, now: Instant) -> Duration {
+    pub(crate) fn remaining_ttl(&self, now: MonoTime) -> Duration {
         self.valid_until.saturating_duration_since(now)
     }
 }
@@ -460,13 +461,13 @@ pub(crate) enum CacheEntry {
 
 impl CacheEntry {
     /// Returns `true` while `now` is strictly before `valid_until`.
-    pub(crate) fn is_fresh(&self, now: Instant) -> bool {
+    pub(crate) fn is_fresh(&self, now: MonoTime) -> bool {
         now < self.valid_until()
     }
 
     /// Returns `true` when `now` lies within the half-open serve-stale window
     /// `[valid_until, valid_until + stale_grace)`.
-    pub(crate) fn is_within_stale_grace(&self, now: Instant, stale_grace: Duration) -> bool {
+    pub(crate) fn is_within_stale_grace(&self, now: MonoTime, stale_grace: Duration) -> bool {
         let valid_until = self.valid_until();
         now >= valid_until && now.saturating_duration_since(valid_until) < stale_grace
     }
@@ -476,7 +477,7 @@ impl CacheEntry {
     ///
     /// Expired [`CacheRank::Additional`] entries are never eligible for
     /// RFC 8767 serve-stale and are evicted immediately upon expiry.
-    pub(crate) fn is_retained(&self, now: Instant, stale_grace: Duration) -> bool {
+    pub(crate) fn is_retained(&self, now: MonoTime, stale_grace: Duration) -> bool {
         self.is_fresh(now)
             || (self.is_answer_rank() && self.is_within_stale_grace(now, stale_grace))
     }
@@ -504,16 +505,16 @@ impl CacheEntry {
         }
     }
 
-    /// Returns the monotonic instant when this entry was cached.
-    pub(crate) fn inserted_at(&self) -> Instant {
+    /// Returns the monotonic timestamp when this entry was cached.
+    pub(crate) fn inserted_at(&self) -> MonoTime {
         match self {
             Self::Positive(entry) => entry.inserted_at,
             Self::Negative(entry) => entry.inserted_at,
         }
     }
 
-    /// Returns the exclusive monotonic expiration instant (`now < valid_until`).
-    pub(crate) fn valid_until(&self) -> Instant {
+    /// Returns the exclusive monotonic expiration timestamp (`now < valid_until`).
+    pub(crate) fn valid_until(&self) -> MonoTime {
         match self {
             Self::Positive(entry) => entry.valid_until,
             Self::Negative(entry) => entry.valid_until,
@@ -522,7 +523,7 @@ impl CacheEntry {
 
     /// Returns the remaining fresh lifetime at `now` (`Duration::ZERO` once
     /// expired).
-    pub(crate) fn remaining_ttl(&self, now: Instant) -> Duration {
+    pub(crate) fn remaining_ttl(&self, now: MonoTime) -> Duration {
         self.valid_until().saturating_duration_since(now)
     }
 
@@ -579,7 +580,7 @@ pub(crate) struct DnsCache {
     additional_entries: usize,
     /// Last monotonic timestamp at which [`Self::purge_expired`] completed a
     /// full sweep, turning repeated purges at the same timestamp into O(1).
-    last_purge_at: Option<Instant>,
+    last_purge_at: Option<MonoTime>,
 }
 
 /// Freshness window used by [`DnsCache::check_answer_rank_conflict`].
@@ -744,7 +745,7 @@ impl DnsCache {
     /// Evicts all entries whose freshness and serve-stale grace window have
     /// elapsed at `now`, preserving the relative LRU order of remaining
     /// entries. Returns the number of evicted entries.
-    pub(crate) fn purge_expired(&mut self, now: Instant) -> usize {
+    pub(crate) fn purge_expired(&mut self, now: MonoTime) -> usize {
         if self.last_purge_at == Some(now) {
             return 0;
         }
@@ -772,7 +773,7 @@ impl DnsCache {
     /// - Expired entries (`now >= valid_until`) are never returned: if they lie
     ///   within `stale_grace`, they are retained without LRU promotion for
     ///   [`Self::lookup_stale`]; otherwise they are evicted immediately.
-    pub(crate) fn lookup(&mut self, key: &CacheKey, now: Instant) -> Option<&CacheEntry> {
+    pub(crate) fn lookup(&mut self, key: &CacheKey, now: MonoTime) -> Option<&CacheEntry> {
         let idx = self.lru.index_of(key)?;
         let entry = self.lru.get_by_index(idx)?;
 
@@ -813,7 +814,7 @@ impl DnsCache {
         &mut self,
         key: &CacheKey,
         origin: &Name,
-        now: Instant,
+        now: MonoTime,
     ) -> Option<&CacheEntry> {
         let idx = self.lru.index_of(key)?;
         let entry = self.lru.get_by_index(idx)?;
@@ -840,7 +841,7 @@ impl DnsCache {
         &self,
         key: &CacheKey,
         origin: &Name,
-        now: Instant,
+        now: MonoTime,
     ) -> Option<&CacheEntry> {
         let idx = self.lru.index_of(key)?;
         let entry = self.lru.get_by_index(idx)?;
@@ -850,7 +851,11 @@ impl DnsCache {
     /// Test-only helper returning any fresh entry regardless of origin so tests
     /// can assert complete absence of poisoned Additional entries.
     #[cfg(test)]
-    pub(crate) fn lookup_any_fresh(&mut self, key: &CacheKey, now: Instant) -> Option<&CacheEntry> {
+    pub(crate) fn lookup_any_fresh(
+        &mut self,
+        key: &CacheKey,
+        now: MonoTime,
+    ) -> Option<&CacheEntry> {
         let idx = self.lru.index_of(key)?;
         let entry = self.lru.get_by_index(idx)?;
         if entry.is_fresh(now) {
@@ -874,7 +879,7 @@ impl DnsCache {
     /// - Expired entries inside `stale_grace` are promoted to MRU and returned.
     /// - Expired entries past `valid_until + stale_grace` (or any expired entry
     ///   when `stale_grace == Duration::ZERO`) are evicted immediately.
-    pub(crate) fn lookup_stale(&mut self, key: &CacheKey, now: Instant) -> Option<&CacheEntry> {
+    pub(crate) fn lookup_stale(&mut self, key: &CacheKey, now: MonoTime) -> Option<&CacheEntry> {
         let idx = self.lru.index_of(key)?;
         let entry = self.lru.get_by_index(idx)?;
         if !entry.is_answer_rank() {
@@ -902,7 +907,7 @@ impl DnsCache {
 
     /// Non-mutating lookup returning a fresh (`now < valid_until`) Answer-rank
     /// entry without altering LRU recency or evicting expired entries.
-    pub(crate) fn peek(&self, key: &CacheKey, now: Instant) -> Option<&CacheEntry> {
+    pub(crate) fn peek(&self, key: &CacheKey, now: MonoTime) -> Option<&CacheEntry> {
         let idx = self.lru.index_of(key)?;
         let entry = self.lru.get_by_index(idx)?;
         (entry.is_answer_rank() && entry.is_fresh(now)).then_some(entry)
@@ -924,7 +929,7 @@ impl DnsCache {
         &mut self,
         key: CacheKey,
         input: PositiveEntryInput,
-        now: Instant,
+        now: MonoTime,
     ) -> CacheInsertOutcome {
         self.insert_positive_with_rank(key, input, CacheRank::Answer, now)
     }
@@ -946,7 +951,7 @@ impl DnsCache {
         key: CacheKey,
         mut input: PositiveEntryInput,
         referred_by: &Name,
-        now: Instant,
+        now: MonoTime,
     ) -> CacheInsertOutcome {
         // RFC 4035 §3.2.3 / RFC 9460 §4.3: the outer AD bit only attests to
         // Answer and Authority sections; unvalidated Additional records must
@@ -988,7 +993,7 @@ impl DnsCache {
         &self,
         name: &Name,
         scope: &CacheScope,
-        now: Instant,
+        now: MonoTime,
     ) -> bool {
         for check_type in ALL_CACHED_RECORD_TYPES {
             let check_key = CacheKey::new(name.clone(), check_type, scope.clone());
@@ -1002,7 +1007,7 @@ impl DnsCache {
     /// Returns `true` if `DnsCache` currently holds a **fresh** Answer-rank
     /// entry that conflicts with accepting a lower-rank Additional-section
     /// record for `key` (RFC 2181 §5.4.1, RFC 1034 §3.6.2, RFC 2308 §2.1).
-    pub(crate) fn has_fresh_answer_rank_conflict(&self, key: &CacheKey, now: Instant) -> bool {
+    pub(crate) fn has_fresh_answer_rank_conflict(&self, key: &CacheKey, now: MonoTime) -> bool {
         self.check_answer_rank_conflict(key, now, ConflictWindow::FreshOnly)
     }
 
@@ -1013,7 +1018,7 @@ impl DnsCache {
     pub(crate) fn additional_conflicts_with_answer_rank(
         &self,
         key: &CacheKey,
-        now: Instant,
+        now: MonoTime,
     ) -> bool {
         self.check_answer_rank_conflict(key, now, ConflictWindow::RetainedSlots)
     }
@@ -1023,7 +1028,7 @@ impl DnsCache {
     fn check_answer_rank_conflict(
         &self,
         key: &CacheKey,
-        now: Instant,
+        now: MonoTime,
         window: ConflictWindow,
     ) -> bool {
         let stale_grace = self.config.stale_grace;
@@ -1107,7 +1112,7 @@ impl DnsCache {
         false
     }
 
-    fn has_fresh_answer_rank_nxdomain(&self, key: &CacheKey, now: Instant) -> bool {
+    fn has_fresh_answer_rank_nxdomain(&self, key: &CacheKey, now: MonoTime) -> bool {
         self.lru
             .index_of(key)
             .and_then(|idx| self.lru.get_by_index(idx))
@@ -1173,7 +1178,7 @@ impl DnsCache {
         key: CacheKey,
         mut input: PositiveEntryInput,
         rank: CacheRank,
-        now: Instant,
+        now: MonoTime,
     ) -> CacheInsertOutcome {
         if input.records.is_empty() {
             return CacheInsertOutcome::RejectedEmptyRrset;
@@ -1281,7 +1286,7 @@ impl DnsCache {
         &mut self,
         key: CacheKey,
         input: NegativeEntryInput<'_>,
-        now: Instant,
+        now: MonoTime,
     ) -> CacheInsertOutcome {
         if self.config.max_entries == 0 {
             return CacheInsertOutcome::Disabled;
@@ -1436,19 +1441,19 @@ impl SharedDnsCache {
     }
 
     /// Evicts all entries past freshness and `stale_grace` at `now`.
-    pub(crate) fn purge_expired(&self, now: Instant) -> usize {
+    pub(crate) fn purge_expired(&self, now: MonoTime) -> usize {
         self.inner.lock().purge_expired(now)
     }
 
     /// Looks up a fresh (`now < valid_until`) entry for `key`, returning an
     /// owned clone after releasing the internal lock.
-    pub(crate) fn lookup(&self, key: &CacheKey, now: Instant) -> Option<CacheEntry> {
+    pub(crate) fn lookup(&self, key: &CacheKey, now: MonoTime) -> Option<CacheEntry> {
         self.inner.lock().lookup(key, now).cloned()
     }
 
     /// Looks up an expired entry inside the RFC 8767 serve-stale grace window,
     /// returning an owned clone after releasing the internal lock.
-    pub(crate) fn lookup_stale(&self, key: &CacheKey, now: Instant) -> Option<CacheEntry> {
+    pub(crate) fn lookup_stale(&self, key: &CacheKey, now: MonoTime) -> Option<CacheEntry> {
         self.inner.lock().lookup_stale(key, now).cloned()
     }
 
@@ -1457,7 +1462,7 @@ impl SharedDnsCache {
         &self,
         key: CacheKey,
         input: PositiveEntryInput,
-        now: Instant,
+        now: MonoTime,
     ) -> CacheInsertOutcome {
         self.inner.lock().insert_positive(key, input, now)
     }
@@ -1467,7 +1472,7 @@ impl SharedDnsCache {
         &self,
         key: CacheKey,
         input: NegativeEntryInput<'_>,
-        now: Instant,
+        now: MonoTime,
     ) -> CacheInsertOutcome {
         self.inner.lock().insert_negative(key, input, now)
     }

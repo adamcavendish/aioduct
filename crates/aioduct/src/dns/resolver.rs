@@ -4,7 +4,8 @@
 
 use std::fmt;
 use std::mem;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use super::cache::{DnsCache, DnsCacheConfig, SharedDnsCache};
 use super::config::{DnsConfig, SystemConfigSnapshot};
@@ -15,6 +16,7 @@ use super::machine::lookup::LookupMachineConfig;
 use super::servers::{ServerTracker, SharedServerTracker};
 use super::system_conf::reloader::SystemConfig;
 use crate::AioductError;
+use crate::core::time::Timeline;
 use crate::runtime::{
     EndpointPlan, EndpointQuery, Resolve, ResolvePlan, ResolveRequest, ServiceBindingPlan,
     ServiceBindingQuery,
@@ -33,11 +35,43 @@ pub(crate) struct DnsResolverState {
     pub(crate) tracker: SharedServerTracker,
     pub(crate) machine_config: LookupMachineConfig,
     pub(crate) pool: Arc<DnsConnPool>,
+    timeline: OnceLock<Timeline>,
     #[cfg(any(feature = "dot", feature = "doh"))]
     pub(crate) tls: Arc<DnsTlsConfig>,
 }
 
 impl DnsResolverState {
+    /// Return this resolver's monotonic [`Timeline`], lazily anchoring it at
+    /// `sample_now()` on first use so construction never reads an ambient
+    /// clock before entering a runtime.
+    pub(super) fn timeline(&self, sample_now: impl FnOnce() -> Instant) -> Timeline {
+        *self.timeline.get_or_init(|| Timeline::new(sample_now()))
+    }
+
+    #[cfg(test)]
+    pub(super) fn anchored_timeline(&self) -> Option<Timeline> {
+        self.timeline.get().copied()
+    }
+
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(super) fn from_snapshot_for_harness(
+        snapshot: SystemConfigSnapshot,
+        cache_max_entries: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            system_config: SystemConfig::from_snapshot(snapshot),
+            cache: SharedDnsCache::new(
+                DnsCacheConfig::default().with_max_entries(cache_max_entries),
+            ),
+            tracker: SharedServerTracker::new(),
+            machine_config: LookupMachineConfig::default(),
+            pool: Arc::new(DnsConnPool::new()),
+            timeline: OnceLock::new(),
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            tls: Arc::new(DnsTlsConfig::default_lazy()),
+        })
+    }
+
     /// Acquire cache and server-health locks in canonical order (`cache` then
     /// `tracker`) for a short synchronous state-machine step, dropping both
     /// guards immediately before any `.await`.
@@ -184,6 +218,7 @@ impl DnsResolver {
             tracker,
             machine_config: LookupMachineConfig::default(),
             pool: Arc::new(DnsConnPool::new()),
+            timeline: OnceLock::new(),
             #[cfg(any(feature = "dot", feature = "doh"))]
             tls: Arc::new(DnsTlsConfig::default_lazy()),
         });
@@ -217,6 +252,7 @@ impl DnsResolver {
                 owned.cache.sync_generation(0);
                 owned.tracker = SharedServerTracker::new();
                 owned.pool = Arc::new(DnsConnPool::new());
+                owned.timeline = OnceLock::new();
                 owned.tls = tls;
                 Arc::new(owned)
             }
@@ -235,6 +271,7 @@ impl DnsResolver {
                     tracker: SharedServerTracker::new(),
                     machine_config: shared.machine_config.clone(),
                     pool: Arc::new(DnsConnPool::new()),
+                    timeline: OnceLock::new(),
                     tls,
                 })
             }
@@ -308,6 +345,12 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use super::*;
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    use crate::core::time::MonoTime;
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    use crate::dns::cache::{CacheEntryMeta, CacheKey, CacheScope, PositiveEntryInput};
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    use crate::dns::wire::{DnsClass, Name, Rdata, Record, RecordType};
     use crate::dns::{DnsConfig, NameServer};
 
     #[test]
@@ -315,6 +358,10 @@ mod tests {
         let udp = NameServer::udp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53))).unwrap();
         let config = DnsConfig::from_name_servers([udp]);
         let resolver = DnsResolver::from_config(config);
+        assert!(
+            resolver.state.anchored_timeline().is_none(),
+            "DnsResolver::from_config must not eagerly anchor its timeline"
+        );
         let cloned = resolver.clone();
         let debug = format!("{cloned:?}");
         assert!(debug.contains("DnsResolver"));
@@ -324,13 +371,9 @@ mod tests {
     #[cfg(any(feature = "dot", feature = "doh"))]
     #[test]
     fn with_tls_resets_cache_tracker_and_rotates_endpoint_view_on_static_and_dynamic() {
-        use std::time::Instant;
-
-        use crate::dns::cache::{CacheEntryMeta, CacheKey, CacheScope, PositiveEntryInput};
-        use crate::dns::wire::{DnsClass, Name, Rdata, Record, RecordType};
-
         let server = NameServer::udp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53))).unwrap();
-        let now = Instant::now();
+        let now = MonoTime::ZERO;
+        let anchor_origin = Instant::now();
         let name = Name::from_ascii("cached.example.test.").unwrap();
         let key = CacheKey::new(name.clone(), RecordType::A, CacheScope::Global);
         let input = PositiveEntryInput {
@@ -355,8 +398,14 @@ mod tests {
         };
 
         // 1. Cloned Static path: isolates new resolver with empty cache, clean
-        //    tracker, and distinct EndpointView, leaving original untouched.
+        //    tracker, reset timeline, and distinct EndpointView, leaving original untouched.
         let base = DnsResolver::from_config(DnsConfig::from_name_servers([server.clone()]));
+        assert!(base.state.anchored_timeline().is_none());
+        let _ = base.state.timeline(|| anchor_origin);
+        assert_eq!(
+            base.state.anchored_timeline().map(Timeline::origin),
+            Some(anchor_origin)
+        );
         let base_view = base.state.system_config.current().view;
         base.state
             .cache
@@ -371,19 +420,29 @@ mod tests {
         assert!(!Arc::ptr_eq(&base.state, &cloned_with_tls.state));
         assert_eq!(cloned_with_tls.state.cache.len(), 0);
         assert!(!is_backed_off(&cloned_with_tls));
+        assert!(
+            cloned_with_tls.state.anchored_timeline().is_none(),
+            "cloned with_tls must reset lazy timeline anchor"
+        );
         assert_ne!(
             cloned_with_tls.state.system_config.current().view,
             base_view
         );
         assert_eq!(cloned_with_tls.state.system_config.current().generation, 0);
-        // Original retains prior cache, tracker, pool, and EndpointView state.
+        // Original retains prior cache, tracker, pool, timeline, and EndpointView state.
         assert_eq!(base.state.cache.len(), 1);
         assert!(is_backed_off(&base));
+        assert_eq!(
+            base.state.anchored_timeline().map(Timeline::origin),
+            Some(anchor_origin)
+        );
         assert_eq!(base.state.system_config.current().view, base_view);
         assert!(!Arc::ptr_eq(&cloned_with_tls.state.pool, &base.state.pool));
 
-        // 2. Unique/owned Static Arc path: also resets cache/tracker/pool and rotates EndpointView.
+        // 2. Unique/owned Static Arc path: also resets cache/tracker/pool/timeline and rotates EndpointView.
         let unique = DnsResolver::from_config(DnsConfig::from_name_servers([server.clone()]));
+        let _ = unique.state.timeline(|| anchor_origin);
+        assert!(unique.state.anchored_timeline().is_some());
         let unique_view = unique.state.system_config.current().view;
         let unique_pool = Arc::clone(&unique.state.pool);
         unique.state.cache.insert_positive(key, input, now);
@@ -394,13 +453,17 @@ mod tests {
         let updated = unique.with_tls(crate::tls::RustlsConnector::with_webpki_roots());
         assert_eq!(updated.state.cache.len(), 0);
         assert!(!is_backed_off(&updated));
+        assert!(
+            updated.state.anchored_timeline().is_none(),
+            "owned with_tls must reset lazy timeline anchor"
+        );
         assert!(!Arc::ptr_eq(&updated.state.pool, &unique_pool));
         assert_ne!(updated.state.system_config.current().view, unique_view);
         assert_eq!(updated.state.system_config.current().generation, 0);
         assert!(format!("{updated:?}").contains("192.0.2.1:53"));
 
-        // 3. Dynamic (`from_system`) path: cloned and owned `with_tls` both
-        //    rotate EndpointView and isolate the new resolver's view and pool.
+        // 3. Dynamic (`from_system`) path: starts unanchored, and both cloned
+        //    and owned `with_tls` reset timeline, rotate EndpointView, and isolate pool.
         #[cfg(any(
             target_os = "macos",
             target_os = "linux",
@@ -412,17 +475,25 @@ mod tests {
         ))]
         {
             let sys_base = DnsResolver::from_system().unwrap();
+            assert!(sys_base.state.anchored_timeline().is_none());
+            let _ = sys_base.state.timeline(|| anchor_origin);
             let sys_base_view = sys_base.state.system_config.current().view;
             let sys_base_pool = Arc::clone(&sys_base.state.pool);
             let sys_cloned = sys_base
                 .clone()
                 .with_tls(crate::tls::RustlsConnector::with_webpki_roots());
+            assert!(sys_cloned.state.anchored_timeline().is_none());
             assert_ne!(sys_cloned.state.system_config.current().view, sys_base_view);
             assert!(!Arc::ptr_eq(&sys_cloned.state.pool, &sys_base_pool));
             assert_eq!(sys_cloned.state.system_config.current().generation, 0);
             assert_eq!(sys_base.state.system_config.current().view, sys_base_view);
+            assert_eq!(
+                sys_base.state.anchored_timeline().map(Timeline::origin),
+                Some(anchor_origin)
+            );
 
             let sys_owned = sys_base.with_tls(crate::tls::RustlsConnector::with_webpki_roots());
+            assert!(sys_owned.state.anchored_timeline().is_none());
             assert_ne!(sys_owned.state.system_config.current().view, sys_base_view);
             assert!(!Arc::ptr_eq(&sys_owned.state.pool, &sys_base_pool));
             assert!(!Arc::ptr_eq(&sys_owned.state.pool, &sys_cloned.state.pool));

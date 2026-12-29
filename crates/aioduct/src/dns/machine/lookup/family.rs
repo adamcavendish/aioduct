@@ -8,11 +8,12 @@
 use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::plan::{is_localhost, is_onion, onion_forbidden_error, push_unique_addr};
 use super::{DnssecPolicy, ExchangeId, LookupMachineConfig, MAX_CNAME_HOPS};
 use crate::AioductError;
+use crate::core::time::MonoTime;
 use crate::dns::DnsError;
 use crate::dns::cache::{
     CacheEntry, CacheEntryMeta, CacheInsertOutcome, CacheKey, CacheScope, DnsCache,
@@ -22,7 +23,7 @@ use crate::dns::config::{DnsConfig, NameServer};
 use crate::dns::machine::exchange::{
     DnsRng, ExchangeAction, ExchangeEvent, ExchangeMachine, ExchangeResponse, QueryTransport,
 };
-use crate::dns::servers::{ServerTracker, add_duration_clamped};
+use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{DnsClass, Name, Rcode, Rdata, Record, RecordType, negative_ttl};
 
 /// Settled outcome for a single address family (`A` or `AAAA`).
@@ -31,12 +32,12 @@ pub(super) enum FamilySettlement {
     /// Non-empty, deduplicated address set for this family.
     Addresses {
         addrs: Vec<SocketAddr>,
-        valid_until: Option<Instant>,
+        valid_until: Option<MonoTime>,
     },
     /// Verified RFC 2308 §2.2 NODATA (trusted responder + enclosing `IN` SOA).
-    NoData { valid_until: Option<Instant> },
+    NoData { valid_until: Option<MonoTime> },
     /// Verified RFC 2308 §2.1 NXDOMAIN (trusted responder + enclosing `IN` SOA).
-    NxDomain { valid_until: Option<Instant> },
+    NxDomain { valid_until: Option<MonoTime> },
     /// Negative response that cannot serve as verified endpoint withdrawal
     /// (untrusted responder or missing/non-enclosing SOA).
     UnverifiedNegative(AioductError),
@@ -53,7 +54,7 @@ pub(super) enum FamilyProgress {
         server: NameServer,
         transport: QueryTransport,
         packet: Vec<u8>,
-        deadline: Instant,
+        deadline: MonoTime,
     },
     /// This family reached its terminal outcome for the current candidate.
     Settled(FamilySettlement),
@@ -66,7 +67,7 @@ pub(super) enum FamilyProgress {
 pub(super) struct StepContext<'a, R: DnsRng + ?Sized> {
     pub(super) dns_config: &'a DnsConfig,
     pub(super) machine_config: &'a LookupMachineConfig,
-    pub(super) deadline: Option<Instant>,
+    pub(super) deadline: Option<MonoTime>,
     pub(super) allow_stale_fallback: bool,
     pub(super) cache: &'a mut DnsCache,
     pub(super) tracker: &'a mut ServerTracker,
@@ -87,7 +88,7 @@ struct ActiveExchange {
     id: ExchangeId,
     machine: ExchangeMachine,
     scope: CacheScope,
-    attempt_deadline: Instant,
+    attempt_deadline: MonoTime,
 }
 
 enum OwnerStep {
@@ -115,7 +116,7 @@ pub(super) struct FamilyTask {
     initial_name: Name,
     current_owner: Name,
     visited_aliases: Vec<Name>,
-    chain_valid_until: Option<Instant>,
+    chain_valid_until: Option<MonoTime>,
     active: Option<ActiveExchange>,
     settled: bool,
 }
@@ -146,7 +147,7 @@ impl FamilyTask {
         self.active.as_ref().map(|active| active.id)
     }
 
-    pub(super) fn active_deadline(&self) -> Option<Instant> {
+    pub(super) fn active_deadline(&self) -> Option<MonoTime> {
         self.active.as_ref().map(|active| active.attempt_deadline)
     }
 
@@ -163,7 +164,7 @@ impl FamilyTask {
     pub(super) fn start_or_continue<R: DnsRng + ?Sized>(
         &mut self,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
+        now: MonoTime,
     ) -> FamilyProgress {
         loop {
             if is_onion(&self.current_owner) {
@@ -306,7 +307,7 @@ impl FamilyTask {
     pub(super) fn handle_exchange_event<R: DnsRng + ?Sized>(
         &mut self,
         event: ExchangeEvent<'_>,
-        now: Instant,
+        now: MonoTime,
         ctx: &mut StepContext<'_, R>,
     ) -> Option<FamilyProgress> {
         let active = self.active.as_mut()?;
@@ -356,7 +357,7 @@ impl FamilyTask {
         response: ExchangeResponse,
         response_scope: CacheScope,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
+        now: MonoTime,
     ) -> ResponseStep {
         // Extension seam: DnssecPolicy::Unchecked preserves upstream AD bit
         // in cache metadata without running cryptographic validation yet.
@@ -537,7 +538,7 @@ impl FamilyTask {
     fn advance_cname(
         &mut self,
         target: Name,
-        link_valid_until: Instant,
+        link_valid_until: MonoTime,
     ) -> Result<(), AioductError> {
         let next_owner = self.validate_staged_cname(&self.current_owner, &[], &target)?;
         self.commit_cname_advance(next_owner, link_valid_until);
@@ -579,7 +580,7 @@ impl FamilyTask {
         Ok(next_owner)
     }
 
-    fn commit_cname_advance(&mut self, next_owner: Name, link_valid_until: Instant) {
+    fn commit_cname_advance(&mut self, next_owner: Name, link_valid_until: MonoTime) {
         self.clamp_valid_until(link_valid_until);
         let previous = mem::replace(&mut self.current_owner, next_owner);
         self.visited_aliases.push(previous);
@@ -592,7 +593,7 @@ impl FamilyTask {
         soa: Option<&Record>,
         meta: CacheEntryMeta,
         cache: &mut DnsCache,
-        now: Instant,
+        now: MonoTime,
     ) -> FamilySettlement {
         // Never cache untrusted negative responses so a transient fallback from
         // an untrusted upstream cannot blackhole subsequent lookups after a
@@ -646,7 +647,7 @@ impl FamilyTask {
                 };
                 let effective =
                     Duration::from_secs(u64::from(ttl_secs)).min(cache.config().max_negative_ttl);
-                add_duration_clamped(now, effective)
+                now.saturating_add(effective)
             }
             CacheInsertOutcome::NotCachedInvalidSoa
             | CacheInsertOutcome::RejectedEmptyRrset
@@ -671,7 +672,7 @@ impl FamilyTask {
         &self,
         err: DnsError,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
+        now: MonoTime,
     ) -> FamilyProgress {
         if err.is_entropy() {
             return FamilyProgress::Fatal(AioductError::Dns(err));
@@ -704,7 +705,7 @@ impl FamilyTask {
     fn lookup_stale_addresses<R: DnsRng + ?Sized>(
         &self,
         ctx: &mut StepContext<'_, R>,
-        now: Instant,
+        now: MonoTime,
     ) -> Option<Vec<SocketAddr>> {
         if let Some(addrs) = lookup_stale_from(
             &self.current_owner,
@@ -722,7 +723,7 @@ impl FamilyTask {
         None
     }
 
-    fn clamp_valid_until(&mut self, expiry: Instant) {
+    fn clamp_valid_until(&mut self, expiry: MonoTime) {
         self.chain_valid_until = Some(
             self.chain_valid_until
                 .map_or(expiry, |prior| prior.min(expiry)),
@@ -736,7 +737,7 @@ fn lookup_stale_from<R: DnsRng + ?Sized>(
     qtype: RecordType,
     port: u16,
     ctx: &mut StepContext<'_, R>,
-    now: Instant,
+    now: MonoTime,
 ) -> Option<Vec<SocketAddr>> {
     let mut owner = start.clone();
     let mut visited = prior_visited.to_vec();
@@ -784,7 +785,7 @@ fn lookup_stale_from<R: DnsRng + ?Sized>(
 pub(super) fn lookup_fresh_or_stale(
     cache: &mut DnsCache,
     key: &CacheKey,
-    now: Instant,
+    now: MonoTime,
 ) -> Option<CacheEntry> {
     if let Some(entry) = cache.lookup(key, now) {
         return Some(entry.clone());
@@ -916,8 +917,8 @@ pub(super) fn cache_positive_and_valid_until(
     scope: CacheScope,
     records: Vec<Record>,
     meta: CacheEntryMeta,
-    now: Instant,
-) -> Instant {
+    now: MonoTime,
+) -> MonoTime {
     let min_ttl_secs = records.iter().map(Record::ttl).min().unwrap_or(0);
     let key = CacheKey::new(owner.clone(), rtype, scope);
     let outcome = cache.insert_positive(
@@ -942,7 +943,7 @@ pub(super) fn cache_positive_and_valid_until(
             let effective = Duration::from_secs(u64::from(min_ttl_secs))
                 .max(cfg.min_positive_ttl)
                 .min(cfg.max_positive_ttl);
-            add_duration_clamped(now, effective)
+            now.saturating_add(effective)
         }
     }
 }
