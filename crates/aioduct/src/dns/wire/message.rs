@@ -1,6 +1,12 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use super::dnssec::{
+    TypeBitMapsPolicy, decode_dnskey_rdata, decode_ds_rdata, decode_nsec_rdata_unicast,
+    decode_nsec3_rdata, decode_nsec3param_rdata, decode_rrsig_rdata, decode_type_bit_maps,
+    encode_dnskey_rdata, encode_ds_rdata, encode_nsec_rdata_uncompressed, encode_nsec3_rdata,
+    encode_nsec3param_rdata, encode_rrsig_rdata, validate_type_bit_maps, write_type_bit_maps,
+};
 use super::header::{HEADER_LEN, Header, Rcode, decode_header, read_be_u16, read_be_u32};
 use super::name::Name;
 use super::record::{
@@ -236,9 +242,12 @@ pub(crate) fn encode_message(message: &Message, mode: WireMode) -> Result<Vec<u8
 /// Encode a DNS [`Message`] using RFC 1035 §4.1.4 backward name compression
 /// with exact-case suffix matching.
 ///
-/// Compresses question names, RR owner names, and RFC 1035 well-known embedded
-/// names (`CNAME`, `SOA`). Never compresses OPT owner names, `SVCB`/`HTTPS`
-/// `TargetName`s (RFC 9460 §2.2), or opaque unknown RDATA (RFC 3597 §4).
+/// Compresses question names, RR owner names, RFC 1035 well-known embedded
+/// names (`NS`, `CNAME`, `SOA`, `PTR`), and Multicast-mode `DNAME`/`NSEC`
+/// names (RFC 6762 §18.14). Never compresses OPT owner names, unicast
+/// `DNAME`/`NSEC` names, `RRSIG` `Signer's Name` (RFC 4034 §3.1.7),
+/// `SVCB`/`HTTPS` `TargetName`s (RFC 9460 §2.2), or opaque unknown RDATA
+/// (RFC 3597 §4).
 pub(crate) fn encode_message_compressed(
     message: &Message,
     mode: WireMode,
@@ -247,30 +256,33 @@ pub(crate) fn encode_message_compressed(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SvcbDecodeMode {
+enum DecodeMode {
     Strict,
     Resilient,
 }
 
 /// Decode a DNS wire message from `bytes` under the specified [`WireMode`],
-/// rejecting any malformed `SVCB` or `HTTPS` RDATA strictly.
+/// rejecting any malformed `SVCB`, `HTTPS`, or unicast DNSSEC RDATA strictly.
 pub(crate) fn decode_message(bytes: &[u8], mode: WireMode) -> Result<Message, DnsError> {
-    decode_message_inner(bytes, mode, SvcbDecodeMode::Strict)
+    decode_message_inner(bytes, mode, DecodeMode::Strict)
 }
 
 /// Decode a DNS wire message from `bytes` under the specified [`WireMode`],
-/// representing semantically malformed `IN`-class `SVCB`/`HTTPS` RDATA inside a
-/// validly framed RR as [`Rdata::MalformedSvcb`] so clients can reject Answer
-/// SVCB/HTTPS RRsets per RFC 9460 §2.2 and ignore malformed Additional
-/// SVCB/HTTPS records per RFC 9460 §4.2 without failing the entire DNS message.
+/// preserving valid message framing when optional `SVCB`/`HTTPS` or DNSSEC RRs
+/// carry malformed RDATA:
+/// - malformed `IN`-class `SVCB`/`HTTPS` RRs decode as [`Rdata::MalformedSvcb`]
+///   (RFC 9460 §§2.2, 4.2);
+/// - malformed `DNSKEY`, `DS`, `RRSIG`, `NSEC`, `NSEC3`, or `NSEC3PARAM` RRs
+///   fall back to [`Rdata::Unknown`] preserving exact wire bytes so unchecked
+///   lookups are not disrupted while a DNSSEC validator can reject them.
 pub(crate) fn decode_message_resilient(bytes: &[u8], mode: WireMode) -> Result<Message, DnsError> {
-    decode_message_inner(bytes, mode, SvcbDecodeMode::Resilient)
+    decode_message_inner(bytes, mode, DecodeMode::Resilient)
 }
 
 fn decode_message_inner(
     bytes: &[u8],
     mode: WireMode,
-    svcb_mode: SvcbDecodeMode,
+    decode_mode: DecodeMode,
 ) -> Result<Message, DnsError> {
     if bytes.len() > MAX_DNS_MESSAGE_LEN {
         return Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
@@ -342,7 +354,7 @@ fn decode_message_inner(
     let mut answers = Vec::with_capacity(ancount.min(64));
     for _ in 0..ancount {
         let (record, next) =
-            decode_non_opt_record(bytes, cursor, mode, DnsSection::Answer, svcb_mode)?;
+            decode_non_opt_record(bytes, cursor, mode, DnsSection::Answer, decode_mode)?;
         answers.push(record);
         cursor = next;
     }
@@ -350,7 +362,7 @@ fn decode_message_inner(
     let mut authorities = Vec::with_capacity(nscount.min(64));
     for _ in 0..nscount {
         let (record, next) =
-            decode_non_opt_record(bytes, cursor, mode, DnsSection::Authority, svcb_mode)?;
+            decode_non_opt_record(bytes, cursor, mode, DnsSection::Authority, decode_mode)?;
         authorities.push(record);
         cursor = next;
     }
@@ -358,7 +370,7 @@ fn decode_message_inner(
     let mut additionals = Vec::with_capacity(arcount.min(64));
     let mut edns: Option<OptRecord> = None;
     for _ in 0..arcount {
-        let (parsed, next) = decode_record(bytes, cursor, mode, svcb_mode)
+        let (parsed, next) = decode_record(bytes, cursor, mode, decode_mode)
             .map_err(|err| map_eof_to_section(err, DnsSection::Additional))?;
         match parsed {
             ParsedRecord::Standard(record) => additionals.push(record),
@@ -595,9 +607,9 @@ fn decode_non_opt_record(
     offset: usize,
     mode: WireMode,
     section: DnsSection,
-    svcb_mode: SvcbDecodeMode,
+    decode_mode: DecodeMode,
 ) -> Result<(Record, usize), DnsError> {
-    let (parsed, next) = decode_record(packet, offset, mode, svcb_mode)
+    let (parsed, next) = decode_record(packet, offset, mode, decode_mode)
         .map_err(|err| map_eof_to_section(err, section))?;
     match parsed {
         ParsedRecord::Standard(record) => Ok((record, next)),
@@ -611,7 +623,7 @@ fn decode_record(
     packet: &[u8],
     offset: usize,
     mode: WireMode,
-    svcb_mode: SvcbDecodeMode,
+    decode_mode: DecodeMode,
 ) -> Result<(ParsedRecord, usize), DnsError> {
     //= references/rfc/rfc6762.txt#section-18.14
     //# Implementations receiving Multicast DNS messages MUST correctly
@@ -652,7 +664,7 @@ fn decode_record(
         rdata_start,
         rdata_end,
         mode,
-        svcb_mode,
+        decode_mode,
     )?;
     Ok((
         ParsedRecord::Standard(Record {
@@ -666,6 +678,52 @@ fn decode_record(
     ))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameCompression {
+    Allowed,
+    Forbidden,
+}
+
+fn decode_single_name_rdata(
+    packet: &[u8],
+    rtype: RecordType,
+    rdata_start: usize,
+    rdata_end: usize,
+    compression: NameCompression,
+) -> Result<Name, DnsError> {
+    let (target, next) = match compression {
+        NameCompression::Allowed => Name::decode_wire(packet, rdata_start, rdata_end)?,
+        NameCompression::Forbidden => {
+            Name::decode_wire_uncompressed(packet, rdata_start, rdata_end)?
+        }
+    };
+    if next != rdata_end {
+        return Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: rtype.to_u16(),
+            expected: DnsRdataLengthExpectation::SingleDomainName,
+            actual: rdata_end - rdata_start,
+        }));
+    }
+    Ok(target)
+}
+
+fn decode_resilient_or_err<T>(
+    result: Result<T, DnsError>,
+    rtype: RecordType,
+    slice: &[u8],
+    decode_mode: DecodeMode,
+    wrap: impl FnOnce(T) -> Rdata,
+) -> Result<Rdata, DnsError> {
+    match result {
+        Ok(value) => Ok(wrap(value)),
+        Err(_) if decode_mode == DecodeMode::Resilient => Ok(Rdata::Unknown {
+            rtype,
+            data: slice.to_vec(),
+        }),
+        Err(err) => Err(err),
+    }
+}
+
 fn decode_rdata(
     packet: &[u8],
     rtype: RecordType,
@@ -673,7 +731,7 @@ fn decode_rdata(
     rdata_start: usize,
     rdata_end: usize,
     mode: WireMode,
-    svcb_mode: SvcbDecodeMode,
+    decode_mode: DecodeMode,
 ) -> Result<Rdata, DnsError> {
     let slice = &packet[rdata_start..rdata_end];
     match (rtype, class) {
@@ -700,17 +758,20 @@ fn decode_rdata(
             })?;
             Ok(Rdata::Aaaa(Ipv6Addr::from(octets)))
         }
-        (RecordType::Cname, _) => {
-            let (target, next) = Name::decode_wire(packet, rdata_start, rdata_end)?;
-            if next != rdata_end {
-                return Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
-                    rtype: RecordType::Cname.to_u16(),
-                    expected: DnsRdataLengthExpectation::SingleDomainName,
-                    actual: slice.len(),
-                }));
-            }
-            Ok(Rdata::Cname(target))
-        }
+        (RecordType::Ns, _) => Ok(Rdata::Ns(decode_single_name_rdata(
+            packet,
+            RecordType::Ns,
+            rdata_start,
+            rdata_end,
+            NameCompression::Allowed,
+        )?)),
+        (RecordType::Cname, _) => Ok(Rdata::Cname(decode_single_name_rdata(
+            packet,
+            RecordType::Cname,
+            rdata_start,
+            rdata_end,
+            NameCompression::Allowed,
+        )?)),
         (RecordType::Soa, _) => {
             let (mname, after_mname) = Name::decode_wire(packet, rdata_start, rdata_end)?;
             let (rname, after_rname) = Name::decode_wire(packet, after_mname, rdata_end)?;
@@ -738,7 +799,39 @@ fn decode_rdata(
                 minimum: read_be_u32(packet, after_rname + 16)?,
             }))
         }
-        (RecordType::Nsec, DnsClass::In) if mode == WireMode::Multicast => {
+        (RecordType::Ptr, _) => Ok(Rdata::Ptr(decode_single_name_rdata(
+            packet,
+            RecordType::Ptr,
+            rdata_start,
+            rdata_end,
+            NameCompression::Allowed,
+        )?)),
+        (RecordType::Dname, _) => {
+            // RFC 3597 §4 / RFC 6672 §2.1 forbid compression in unicast DNAME
+            // RDATA; RFC 6762 §18.14 permits compression in Multicast DNS.
+            let compression = match mode {
+                WireMode::Unicast => NameCompression::Forbidden,
+                WireMode::Multicast => NameCompression::Allowed,
+            };
+            Ok(Rdata::Dname(decode_single_name_rdata(
+                packet,
+                RecordType::Dname,
+                rdata_start,
+                rdata_end,
+                compression,
+            )?))
+        }
+        (RecordType::Ds, _) => {
+            decode_resilient_or_err(decode_ds_rdata(slice), rtype, slice, decode_mode, Rdata::Ds)
+        }
+        (RecordType::Rrsig, _) => decode_resilient_or_err(
+            decode_rrsig_rdata(packet, rdata_start, rdata_end),
+            rtype,
+            slice,
+            decode_mode,
+            Rdata::Rrsig,
+        ),
+        (RecordType::Nsec, _) if mode == WireMode::Multicast => {
             //= references/rfc/rfc6762.txt#section-6.1
             //# A Multicast DNS implementation MUST NOT ignore an entire message just
             //# because that message contains one or more NSEC record(s) that the
@@ -748,18 +841,21 @@ fn decode_rdata(
             //# In addition, implementations MUST correctly decode compressed names
             //# appearing within the *rdata* of the rrtypes listed above.
             //
-            // `CNAME`, `SOA`, and `NSEC` decode compressed rdata names; other
-            // RFC 6762 §18.14 rrtypes (`NS`, `PTR`, `DNAME`, `MX`, `AFSDB`,
-            // `RT`, `KX`, `RP`, `PX`, `SRV`) remain opaque `Rdata::Unknown`
-            // until typed decoders are added.
+            // `NS`, `CNAME`, `PTR`, `DNAME`, `SOA`, and `NSEC` decode
+            // compressed rdata names; remaining RFC 6762 §18.14 rrtypes
+            // (`MX`, `AFSDB`, `RT`, `KX`, `RP`, `PX`, `SRV`) stay opaque
+            // `Rdata::Unknown` until typed decoders are needed.
             //= references/rfc/rfc6762.txt#section-18.14
             //= type=todo
             //# In addition, implementations MUST correctly decode compressed names
             //# appearing within the *rdata* of the rrtypes listed above.
             if let Ok((next_domain_name, after_name)) =
                 Name::decode_wire(packet, rdata_start, rdata_end)
-                && let Some(type_bit_maps) =
-                    NsecRecord::decode_type_bit_maps(&packet[after_name..rdata_end])
+                && let Ok(type_bit_maps) = decode_type_bit_maps(
+                    &packet[after_name..rdata_end],
+                    RecordType::Nsec,
+                    TypeBitMapsPolicy::RequireNonEmpty,
+                )
             {
                 Ok(Rdata::Nsec(NsecRecord {
                     next_domain_name,
@@ -772,13 +868,41 @@ fn decode_rdata(
                 })
             }
         }
+        (RecordType::Nsec, _) => decode_resilient_or_err(
+            decode_nsec_rdata_unicast(packet, rdata_start, rdata_end),
+            rtype,
+            slice,
+            decode_mode,
+            Rdata::Nsec,
+        ),
+        (RecordType::Dnskey, _) => decode_resilient_or_err(
+            decode_dnskey_rdata(slice),
+            rtype,
+            slice,
+            decode_mode,
+            Rdata::Dnskey,
+        ),
+        (RecordType::Nsec3, _) => decode_resilient_or_err(
+            decode_nsec3_rdata(slice),
+            rtype,
+            slice,
+            decode_mode,
+            Rdata::Nsec3,
+        ),
+        (RecordType::Nsec3Param, _) => decode_resilient_or_err(
+            decode_nsec3param_rdata(slice),
+            rtype,
+            slice,
+            decode_mode,
+            Rdata::Nsec3Param,
+        ),
         (RecordType::Svcb, DnsClass::In) => {
             //= references/rfc/rfc9460.txt#section-2.1
             //# The SVCB record is defined specifically within the Internet ("IN")
             //# Class ([RFC1035], Section 3.2.4).
             match decode_svcb_rdata(packet, RecordType::Svcb, rdata_start, rdata_end) {
                 Ok(svcb) => Ok(Rdata::Svcb(svcb)),
-                Err(_) if svcb_mode == SvcbDecodeMode::Resilient => Ok(Rdata::MalformedSvcb {
+                Err(_) if decode_mode == DecodeMode::Resilient => Ok(Rdata::MalformedSvcb {
                     rtype: RecordType::Svcb,
                 }),
                 Err(err) => Err(err),
@@ -802,7 +926,7 @@ fn decode_rdata(
             //# *  Relevant Class (i.e., Internet ("IN") [RFC1035])
             match decode_svcb_rdata(packet, RecordType::Https, rdata_start, rdata_end) {
                 Ok(svcb) => Ok(Rdata::Https(svcb)),
-                Err(_) if svcb_mode == SvcbDecodeMode::Resilient => Ok(Rdata::MalformedSvcb {
+                Err(_) if decode_mode == DecodeMode::Resilient => Ok(Rdata::MalformedSvcb {
                     rtype: RecordType::Https,
                 }),
                 Err(err) => Err(err),
@@ -902,11 +1026,7 @@ fn encode_record(
             DnsError::Wire(DnsWireKind::OptOutsideAdditionalSection { section })
         });
     }
-    if matches!(
-        record.rdata,
-        Rdata::A(_) | Rdata::Aaaa(_) | Rdata::Svcb(_) | Rdata::Https(_)
-    ) && record.class != DnsClass::In
-    {
+    if record.rdata.requires_in_class() && record.class != DnsClass::In {
         return Err(DnsError::Wire(DnsWireKind::InvalidClassForRdata {
             rtype: rtype.to_u16(),
             class: record.class.to_u16(),
@@ -927,7 +1047,9 @@ fn encode_record(
     match &record.rdata {
         Rdata::A(addr) => out.extend_from_slice(&addr.octets()),
         Rdata::Aaaa(addr) => out.extend_from_slice(&addr.octets()),
-        Rdata::Cname(target) => encode_name(target, compressor, out),
+        Rdata::Ns(target) | Rdata::Cname(target) | Rdata::Ptr(target) => {
+            encode_name(target, compressor, out);
+        }
         Rdata::Soa(soa) => {
             encode_name(&soa.mname, compressor.as_deref_mut(), out);
             encode_name(&soa.rname, compressor, out);
@@ -937,46 +1059,37 @@ fn encode_record(
             out.extend_from_slice(&soa.expire.to_be_bytes());
             out.extend_from_slice(&soa.minimum.to_be_bytes());
         }
-        Rdata::Nsec(nsec) => {
-            // RFC 4034 §4.1.2: an NSEC Type Bit Maps field MUST be non-empty,
-            // with strictly increasing window numbers, each bitmap length in
-            // `1..=32`, and no trailing zero octets.
-            if nsec.type_bit_maps.is_empty() {
-                return Err(DnsError::Wire(DnsWireKind::NsecEmptyTypeBitMaps));
-            }
-            let mut prev_window: Option<u8> = None;
-            for (window, bitmap) in &nsec.type_bit_maps {
-                if let Some(previous) = prev_window
-                    && *window <= previous
-                {
-                    return Err(DnsError::Wire(DnsWireKind::NsecWindowsNotAscending {
-                        previous,
-                        current: *window,
-                    }));
-                }
-                if bitmap.is_empty() || bitmap.len() > 32 || bitmap.last() == Some(&0) {
-                    return Err(DnsError::Wire(DnsWireKind::NsecInvalidBitmapBlock {
-                        window: *window,
-                        len: bitmap.len(),
-                    }));
-                }
-                prev_window = Some(*window);
-            }
-            // RFC 6762 §18.14 allows compressing Next Domain Name in Multicast
-            // DNS; RFC 3597 §4 / RFC 4034 §4.1.1 forbid compressing it in
-            // conventional unicast DNS.
-            let nsec_compressor = if mode == WireMode::Multicast {
+        Rdata::Dname(target) => {
+            // RFC 3597 §4 / RFC 6672 §2.1 forbid compressing DNAME in unicast
+            // DNS; RFC 6762 §18.14 allows compressing DNAME in Multicast DNS.
+            let dname_compressor = if mode == WireMode::Multicast {
                 compressor
             } else {
                 None
             };
-            encode_name(&nsec.next_domain_name, nsec_compressor, out);
-            for (window, bitmap) in &nsec.type_bit_maps {
-                out.push(*window);
-                out.push(bitmap.len() as u8);
-                out.extend_from_slice(bitmap);
+            encode_name(target, dname_compressor, out);
+        }
+        Rdata::Ds(ds) => encode_ds_rdata(ds, out)?,
+        Rdata::Rrsig(rrsig) => {
+            // Never pass `compressor`: RFC 4034 §3.1.7 forbids compressing
+            // Signer's Name in both unicast and multicast DNS.
+            encode_rrsig_rdata(rrsig, out)?;
+        }
+        Rdata::Nsec(nsec) => {
+            // RFC 6762 §18.14 allows compressing Next Domain Name in Multicast
+            // DNS; RFC 3597 §4 / RFC 4034 §4.1.1 forbid compressing it in
+            // conventional unicast DNS.
+            if mode == WireMode::Multicast {
+                validate_type_bit_maps(&nsec.type_bit_maps, TypeBitMapsPolicy::RequireNonEmpty)?;
+                encode_name(&nsec.next_domain_name, compressor, out);
+                write_type_bit_maps(&nsec.type_bit_maps, out);
+            } else {
+                encode_nsec_rdata_uncompressed(nsec, out)?;
             }
         }
+        Rdata::Dnskey(dnskey) => encode_dnskey_rdata(dnskey, out)?,
+        Rdata::Nsec3(nsec3) => encode_nsec3_rdata(nsec3, out)?,
+        Rdata::Nsec3Param(param) => encode_nsec3param_rdata(param, out)?,
         Rdata::Svcb(svcb) | Rdata::Https(svcb) => {
             // Never pass `compressor`: RFC 9460 §2.2 & RFC 3597 §4 require
             // TargetName to be encoded uncompressed.

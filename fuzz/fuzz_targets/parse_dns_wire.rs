@@ -3,8 +3,8 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use aioduct::__fuzz::dns_wire::{
-    StructuredWireInput, check_name_from_ascii, check_raw_packet, check_structured_roundtrip,
-    check_svcb_rdata, check_tcp_framing,
+    StructuredWireInput, check_dnssec_rdata, check_name_from_ascii, check_raw_packet,
+    check_structured_roundtrip, check_svcb_rdata, check_tcp_framing,
 };
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
@@ -27,6 +27,12 @@ fuzz_target!(|data: &[u8]| {
     assert!(
         svcb_res.is_ok(),
         "raw SVCB/HTTPS RDATA invariant failed: {svcb_res:?}"
+    );
+
+    let dnssec_res = check_dnssec_rdata(data);
+    assert!(
+        dnssec_res.is_ok(),
+        "raw DNSSEC RDATA invariant failed: {dnssec_res:?}"
     );
 
     let tcp_res = check_tcp_framing(data);
@@ -90,6 +96,19 @@ fn build_structured_input(u: &mut Unstructured<'_>) -> arbitrary::Result<Structu
     let mut svcb_alpn_extra = vec![0u8; svcb_alpn_len];
     u.fill_buffer(&mut svcb_alpn_extra)?;
 
+    let dnskey_pubkey_len = u.int_in_range(0usize..=64)?;
+    let mut dnskey_pubkey = vec![0u8; dnskey_pubkey_len];
+    u.fill_buffer(&mut dnskey_pubkey)?;
+    let dnskey_algorithm = match u.int_in_range(0u8..=3)? {
+        0 => 1,  // RSA/MD5 (RFC 6840 §5.5 key tag)
+        1 => 8,  // RSASHA256
+        2 => 13, // ECDSAP256SHA256
+        _ => u.arbitrary()?,
+    };
+    let nsec3_salt_len = u.int_in_range(0usize..=16)?;
+    let mut nsec3_salt = vec![0u8; nsec3_salt_len];
+    u.fill_buffer(&mut nsec3_salt)?;
+
     Ok(StructuredWireInput {
         id: u.arbitrary()?,
         multicast: u.arbitrary()?,
@@ -127,6 +146,17 @@ fn build_structured_input(u: &mut Unstructured<'_>) -> arbitrary::Result<Structu
         svcb_unknown_key: u.arbitrary()?,
         svcb_dohpath_variant: u.arbitrary()?,
         svcb_alpn_extra,
+        dnskey_flags: u.arbitrary()?,
+        dnskey_algorithm,
+        dnskey_pubkey,
+        rrsig_labels_offset: u.int_in_range(0u8..=3)?,
+        rrsig_inception: u.arbitrary()?,
+        rrsig_expiration: u.arbitrary()?,
+        nsec3_flags: u.arbitrary()?,
+        nsec3_iterations: u.arbitrary()?,
+        nsec3_salt,
+        nsec3_populated: u.arbitrary()?,
+        use_wildcard_owner: u.arbitrary()?,
     })
 }
 

@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
 
@@ -267,6 +268,13 @@ impl Name {
         out.extend_from_slice(&self.wire);
     }
 
+    /// Append this domain name in canonical DNSSEC wire format: uncompressed
+    /// with all ASCII uppercase letters (`0x41..=0x5A`) replaced by lowercase
+    /// (`0x61..=0x7A`, RFC 4034 §6.2).
+    pub(crate) fn encode_lowercase_uncompressed(&self, out: &mut Vec<u8>) {
+        append_wire_lowercased(&self.wire, out);
+    }
+
     /// Return the underlying uncompressed wire bytes ending with `0x00`.
     pub(crate) fn as_wire(&self) -> &[u8] {
         &self.wire
@@ -290,23 +298,151 @@ impl Name {
         self.labels().count()
     }
 
+    /// Count the non-root labels excluding a leading wildcard label (`"*"`) if
+    /// present, as required for the RRSIG `Labels` field (RFC 4034 §3.1.3).
+    ///
+    /// For example, `"www.example.com."` has `3`, `"*.example.com."` has `2`,
+    /// `"*."` has `0`, and `"."` has `0`.
+    pub(crate) fn dnssec_label_count(&self) -> usize {
+        //= references/rfc/rfc4034.txt#section-3.1.3
+        //# The value of the Labels field MUST NOT count either the null (root)
+        //# label that terminates the owner name or the wildcard label (if
+        //# present).  The value of the Labels field MUST be less than or equal
+        //# to the number of labels in the RRSIG owner name.  For example,
+        //# "www.example.com." has a Labels field value of 3, and
+        //# "*.example.com." has a Labels field value of 2.  Root (".") has a
+        //# Labels field value of 0.
+        let mut iter = self.labels();
+        let Some(first) = iter.next() else {
+            return 0;
+        };
+        let rest = iter.count();
+        if first == b"*" { rest } else { rest + 1 }
+    }
+
+    /// Reconstruct the canonical (ASCII-lowercased) signed owner name for an
+    /// RRSIG whose `Labels` field is `labels` (RFC 4034 §§3.1.3, 6.2,
+    /// RFC 4035 §5.3.2).
+    ///
+    /// Returns:
+    /// - `None` if `labels` exceeds [`Self::dnssec_label_count`],
+    /// - `Some(self.to_lowercase())` when `labels == self.dnssec_label_count()`
+    ///   (covering exact owner matches and literal wildcard owners such as
+    ///   `"*.example.com."` with `labels == 2`),
+    /// - `Some("*.<rightmost `labels` labels>")` (ASCII-lowercased) when
+    ///   `labels < self.dnssec_label_count()`.
+    pub(crate) fn canonical_owner_for_rrsig_labels(&self, labels: u8) -> Option<Self> {
+        //= references/rfc/rfc4034.txt#section-6.2
+        //# 2.  all uppercase US-ASCII letters in the owner name of the RR are
+        //#     replaced by the corresponding lowercase US-ASCII letters;
+        //
+        //= references/rfc/rfc4035.txt#section-5.3.2
+        //# if rrsig_labels = fqdn_labels,
+        //#     name = fqdn
+        //#
+        //# if rrsig_labels < fqdn_labels,
+        //#    name = "*." | the rightmost rrsig_label labels of the
+        //#                  fqdn
+        //#
+        //# if rrsig_labels > fqdn_labels
+        //#    the RRSIG RR did not pass the necessary validation
+        //#    checks and MUST NOT be used to authenticate this
+        //#    RRset.
+        let effective_labels = self.dnssec_label_count();
+        let target_labels = usize::from(labels);
+        if target_labels > effective_labels {
+            return None;
+        }
+        if target_labels == effective_labels {
+            return Some(self.to_lowercase());
+        }
+
+        // Skip leftmost labels until exactly `target_labels` non-root labels remain.
+        let total_labels = self.label_count();
+        let skip = total_labels - target_labels;
+        let mut pos = 0usize;
+        for _ in 0..skip {
+            let label_len = usize::from(*self.wire.get(pos)?);
+            if label_len == 0 {
+                return None;
+            }
+            pos += 1 + label_len;
+        }
+
+        // Prepend the 2-octet wildcard label `[1, b'*']` to the lowercased
+        // suffix. Because `skip >= 1` dropped at least 2 wire octets, the
+        // resulting wire length never exceeds `self.wire.len() <= 255`.
+        let suffix = &self.wire[pos..];
+        let mut wire = Vec::with_capacity(2 + suffix.len());
+        wire.push(1);
+        wire.push(b'*');
+        append_wire_lowercased(suffix, &mut wire);
+        Some(Self {
+            wire: wire.into_boxed_slice(),
+        })
+    }
+
+    /// Compare two domain names in RFC 4034 §6.1 canonical DNS name order:
+    /// rightmost (most significant) label first, left-justified unsigned octet
+    /// comparison with ASCII uppercase folded to lowercase, and absence of an
+    /// octet or label sorting before any present octet or label.
+    pub(crate) fn cmp_canonical(&self, other: &Self) -> Ordering {
+        //= references/rfc/rfc4034.txt#section-6.1
+        //# For the purposes of DNS security, owner names are ordered by treating
+        //# individual labels as unsigned left-justified octet strings.  The
+        //# absence of a octet sorts before a zero value octet, and uppercase
+        //# US-ASCII letters are treated as if they were lowercase US-ASCII
+        //# letters.
+        //
+        //= references/rfc/rfc4034.txt#section-6.1
+        //# To compute the canonical ordering of a set of DNS names, start by
+        //# sorting the names according to their most significant (rightmost)
+        //# labels.  For names in which the most significant label is identical,
+        //# continue sorting according to their next most significant label, and
+        //# so forth.
+        // A valid 255-octet DNS wire name contains at most `(255 - 1) / 2 = 127`
+        // non-root labels, so fixed stack arrays avoid heap allocation.
+        let mut lhs_labels: [&[u8]; 128] = [&[]; 128];
+        let mut lhs_len = 0usize;
+        for (slot, label) in lhs_labels.iter_mut().zip(self.labels()) {
+            *slot = label;
+            lhs_len += 1;
+        }
+
+        let mut rhs_labels: [&[u8]; 128] = [&[]; 128];
+        let mut rhs_len = 0usize;
+        for (slot, label) in rhs_labels.iter_mut().zip(other.labels()) {
+            *slot = label;
+            rhs_len += 1;
+        }
+
+        for (&lhs, &rhs) in lhs_labels[..lhs_len]
+            .iter()
+            .rev()
+            .zip(rhs_labels[..rhs_len].iter().rev())
+        {
+            for (&a, &b) in lhs.iter().zip(rhs.iter()) {
+                match a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()) {
+                    Ordering::Equal => continue,
+                    non_eq => return non_eq,
+                }
+            }
+            match lhs.len().cmp(&rhs.len()) {
+                Ordering::Equal => continue,
+                non_eq => return non_eq,
+            }
+        }
+
+        lhs_len.cmp(&rhs_len)
+    }
+
     /// Return an ASCII-lowercased copy of this domain name (RFC 4343 §3).
     pub(crate) fn to_lowercase(&self) -> Self {
-        let mut lowered = self.wire.clone();
-        let mut pos = 0usize;
-        while pos < lowered.len() {
-            let label_len = usize::from(lowered[pos]);
-            if label_len == 0 {
-                break;
-            }
-            let start = pos + 1;
-            let end = start + label_len;
-            for byte in &mut lowered[start..end] {
-                *byte = byte.to_ascii_lowercase();
-            }
-            pos = end;
+        let mut lowered = Vec::with_capacity(self.wire.len());
+        append_wire_lowercased(&self.wire, &mut lowered);
+        Self {
+            wire: lowered.into_boxed_slice(),
         }
-        Self { wire: lowered }
     }
 
     /// Apply deterministic DNS 0x20 case randomization to ASCII alphabetic octets
@@ -528,6 +664,23 @@ fn finalize_wire_name(buf: &mut [u8; MAX_NAME_WIRE_LEN], len: usize) -> Result<N
     Ok(Name {
         wire: Box::from(&buf[..total]),
     })
+}
+
+fn append_wire_lowercased(wire: &[u8], out: &mut Vec<u8>) {
+    let mut pos = 0usize;
+    while pos < wire.len() {
+        let label_len = usize::from(wire[pos]);
+        out.push(wire[pos]);
+        if label_len == 0 {
+            break;
+        }
+        let start = pos + 1;
+        let end = start + label_len;
+        for &byte in &wire[start..end] {
+            out.push(byte.to_ascii_lowercase());
+        }
+        pos = end;
+    }
 }
 
 fn wire_eq_ignore_ascii_case(a: &[u8], b: &[u8]) -> bool {
