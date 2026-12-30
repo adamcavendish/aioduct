@@ -2411,3 +2411,523 @@ async fn partial_headers_open_request_recovers_streaming_post_on_goaway_and_h3_n
         ),
     }
 }
+
+#[tokio::test]
+async fn dropping_unpolled_bodyless_h3_responses_preserves_pooled_connection() {
+    use http_body::Body as _;
+
+    let server = endpoint::<TokioRuntime>(16, 16);
+    let addr = server.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_server = Arc::clone(&accepted);
+    let (withheld_fin_tx, withheld_fin_rx) = oneshot::channel::<()>();
+    let withheld_fin_rx = Arc::new(tokio::sync::Mutex::new(Some(withheld_fin_rx)));
+
+    let server_task = tokio::spawn(async move {
+        while let Some(incoming) = server.accept().await {
+            let accepted_server = Arc::clone(&accepted_server);
+            let withheld_fin_rx = Arc::clone(&withheld_fin_rx);
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else {
+                    return;
+                };
+                accepted_server.fetch_add(1, Ordering::SeqCst);
+                let Ok(mut h3) = H3ServerConnection::new(conn).await else {
+                    return;
+                };
+                while let Ok(Some(resolver)) = h3.accept().await {
+                    let withheld_fin_rx = Arc::clone(&withheld_fin_rx);
+                    tokio::spawn(async move {
+                        let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                            return;
+                        };
+                        while let Ok(Some(_)) = stream.recv_data().await {}
+                        match req.uri().path() {
+                            "/head" => {
+                                let resp = Response::builder()
+                                    .status(http::StatusCode::OK)
+                                    .header("content-length", "128")
+                                    .body(())
+                                    .unwrap();
+                                let _ = stream.send_response(resp).await;
+                                let _ = stream.finish().await;
+                            }
+                            "/204" => {
+                                let resp = Response::builder()
+                                    .status(http::StatusCode::NO_CONTENT)
+                                    .body(())
+                                    .unwrap();
+                                let _ = stream.send_response(resp).await;
+                                let _ = stream.finish().await;
+                            }
+                            "/304" => {
+                                let resp = Response::builder()
+                                    .status(http::StatusCode::NOT_MODIFIED)
+                                    .body(())
+                                    .unwrap();
+                                let _ = stream.send_response(resp).await;
+                                let _ = stream.finish().await;
+                            }
+                            "/cl0" => {
+                                let resp = Response::builder()
+                                    .status(http::StatusCode::OK)
+                                    .header("content-length", "0")
+                                    .body(())
+                                    .unwrap();
+                                let _ = stream.send_response(resp).await;
+                                let _ = stream.finish().await;
+                            }
+                            "/204-split-fin" => {
+                                let resp = Response::builder()
+                                    .status(http::StatusCode::NO_CONTENT)
+                                    .body(())
+                                    .unwrap();
+                                let _ = stream.send_response(resp).await;
+                                if let Some(rx) = withheld_fin_rx.lock().await.take() {
+                                    let _ = rx.await;
+                                }
+                                let _ = stream.finish().await;
+                            }
+                            _ => {
+                                let resp = Response::builder()
+                                    .status(http::StatusCode::OK)
+                                    .header("content-length", "2")
+                                    .body(())
+                                    .unwrap();
+                                let _ = stream.send_response(resp).await;
+                                let _ = stream.send_data(Bytes::from_static(b"ok")).await;
+                                let _ = stream.finish().await;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    });
+
+    let client = crate::TokioClient::builder()
+        .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
+        .http3(true)
+        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
+        .pool_max_connections_per_key(1)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let origin = format!("https://127.0.0.1:{}", addr.port());
+
+    let mut head = client
+        .head(&format!("{origin}/head"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head.status(), http::StatusCode::OK);
+    assert_eq!(head.body_mut().size_hint().exact(), Some(0));
+    drop(head);
+
+    let mut r204 = client
+        .get(&format!("{origin}/204"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r204.status(), http::StatusCode::NO_CONTENT);
+    assert_eq!(r204.body_mut().size_hint().exact(), Some(0));
+    drop(r204);
+
+    let mut r304 = client
+        .get(&format!("{origin}/304"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r304.status(), http::StatusCode::NOT_MODIFIED);
+    assert_eq!(r304.body_mut().size_hint().exact(), Some(0));
+    drop(r304);
+
+    let mut cl0 = client
+        .get(&format!("{origin}/cl0"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cl0.status(), http::StatusCode::OK);
+    assert_eq!(cl0.body_mut().size_hint().exact(), Some(0));
+    drop(cl0);
+
+    let mut split204 = client
+        .get(&format!("{origin}/204-split-fin"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(split204.status(), http::StatusCode::NO_CONTENT);
+    assert_eq!(split204.body_mut().size_hint().exact(), Some(0));
+    drop(split204);
+    let _ = withheld_fin_tx.send(());
+
+    let mut tail = client
+        .get(&format!("{origin}/tail"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tail.body_mut().size_hint().exact(), Some(2));
+    assert!(!tail.body_mut().is_end_stream());
+    assert_eq!(tail.text().await.unwrap(), "ok");
+
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "dropping unpolled HEAD/204/304/CL:0 responses must not destroy the pooled QUIC connection"
+    );
+    assert_eq!(client.pool_stats().checkout_hits, 5);
+    drop(client);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn panicking_h3_request_body_isolates_stream_without_killing_pooled_connection() {
+    struct PanickingBody;
+
+    impl http_body::Body for PanickingBody {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            panic!("simulated user request body panic");
+        }
+    }
+
+    let server = endpoint::<TokioRuntime>(16, 16);
+    let addr = server.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_server = Arc::clone(&accepted);
+    let (reset_tx, reset_rx) = oneshot::channel::<H3Code>();
+    let reset_tx = Arc::new(std::sync::Mutex::new(Some(reset_tx)));
+    let (sibling_ready_tx, sibling_ready_rx) = oneshot::channel::<()>();
+    let sibling_ready_tx = Arc::new(std::sync::Mutex::new(Some(sibling_ready_tx)));
+    let (release_sibling_tx, release_sibling_rx) = oneshot::channel::<()>();
+    let release_sibling_rx = Arc::new(tokio::sync::Mutex::new(Some(release_sibling_rx)));
+
+    let server_task = tokio::spawn(async move {
+        while let Some(incoming) = server.accept().await {
+            let accepted_server = Arc::clone(&accepted_server);
+            let reset_tx = Arc::clone(&reset_tx);
+            let sibling_ready_tx = Arc::clone(&sibling_ready_tx);
+            let release_sibling_rx = Arc::clone(&release_sibling_rx);
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else {
+                    return;
+                };
+                accepted_server.fetch_add(1, Ordering::SeqCst);
+                let Ok(mut h3) = H3ServerConnection::new(conn).await else {
+                    return;
+                };
+                while let Ok(Some(resolver)) = h3.accept().await {
+                    let reset_tx = Arc::clone(&reset_tx);
+                    let sibling_ready_tx = Arc::clone(&sibling_ready_tx);
+                    let release_sibling_rx = Arc::clone(&release_sibling_rx);
+                    tokio::spawn(async move {
+                        let (req, mut stream) = match resolver.resolve_request().await {
+                            Ok(pair) => pair,
+                            Err(aioduct_test_server::h3::StreamError::RemoteTerminate { code }) => {
+                                if let Some(tx) = reset_tx.lock().unwrap().take() {
+                                    let _ = tx.send(code);
+                                }
+                                return;
+                            }
+                            Err(_) => return,
+                        };
+                        if req.uri().path() == "/panic" {
+                            loop {
+                                match stream.recv_data().await {
+                                    Ok(Some(_)) => {}
+                                    Err(
+                                        aioduct_test_server::h3::StreamError::RemoteTerminate {
+                                            code,
+                                        },
+                                    ) => {
+                                        if let Some(tx) = reset_tx.lock().unwrap().take() {
+                                            let _ = tx.send(code);
+                                        }
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                        } else if req.uri().path() == "/sibling" {
+                            while let Ok(Some(_)) = stream.recv_data().await {}
+                            if let Some(tx) = sibling_ready_tx.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release_sibling_rx.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            let _ = stream.send_response(Response::new(())).await;
+                            let _ = stream.send_data(Bytes::from_static(b"sibling-ok")).await;
+                            let _ = stream.finish().await;
+                        } else {
+                            while let Ok(Some(_)) = stream.recv_data().await {}
+                            let _ = stream.send_response(Response::new(())).await;
+                            let _ = stream.send_data(Bytes::from_static(b"healthy")).await;
+                            let _ = stream.finish().await;
+                        }
+                    });
+                }
+            });
+        }
+    });
+
+    let client = crate::TokioClient::builder()
+        .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
+        .http3(true)
+        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
+        .pool_max_connections_per_key(1)
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let origin = format!("https://127.0.0.1:{}", addr.port());
+
+    // Warm the single pooled QUIC connection.
+    let warm = client
+        .get(&format!("{origin}/warm"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(warm.text().await.unwrap(), "healthy");
+
+    // Hold a concurrent healthy sibling request open on the same pooled QUIC
+    // connection while `/panic` panics in `Body::poll_frame`.
+    let sibling_client = client.clone();
+    let sibling_url = format!("{origin}/sibling");
+    let sibling_task =
+        tokio::spawn(async move { sibling_client.get(&sibling_url).unwrap().send().await });
+    within::<TokioRuntime, _>(sibling_ready_rx).await.unwrap();
+
+    // Panicking request body must return RequestBody and reset only its own stream.
+    let panic_err = client
+        .post(&format!("{origin}/panic"))
+        .unwrap()
+        .body_stream(crate::body::StreamingBody::new(PanickingBody))
+        .send()
+        .await
+        .expect_err("panicking H3 request body must fail");
+    assert!(
+        matches!(
+            panic_err.http_protocol(),
+            Some(HttpProtocolError::RequestBody { message }) if message.contains("panicked")
+        ),
+        "expected isolated RequestBody panic error, got {panic_err:?}"
+    );
+    assert_eq!(
+        within::<TokioRuntime, _>(reset_rx).await.unwrap(),
+        H3Code::H3_REQUEST_CANCELLED
+    );
+
+    // Release the concurrent sibling: it must finish cleanly on the SAME QUIC
+    // connection (zero `QuicDriver::Stopped`, zero connection teardown).
+    let _ = release_sibling_tx.send(());
+    let sibling_resp = within::<TokioRuntime, _>(sibling_task)
+        .await
+        .unwrap()
+        .expect(
+            "healthy sibling request must survive panicking request body on shared H3 connection",
+        );
+    assert_eq!(sibling_resp.text().await.unwrap(), "sibling-ok");
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "panicking request body must not tear down the shared pooled H3 connection"
+    );
+    drop(client);
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn h3_write_timeout_fires_during_stalled_headers_write() {
+    let (_ep, client_conn, peer) = pair::<TokioRuntime>(16).await;
+    let mut pooled = connect_h3::<TokioRuntime>(client_conn, None).await.unwrap();
+    let HttpConnection::H3(h3) = &mut pooled.conn else {
+        unreachable!()
+    };
+    let mut ctrl = peer.open_uni().await.unwrap();
+    ctrl.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+
+    let uri: Uri = "https://localhost/huge-headers".parse().unwrap();
+    let req = Request::get(&uri)
+        .header("x-large", "q".repeat(32_768))
+        .body(empty_body())
+        .unwrap();
+
+    let send_fut = crate::h3_transport::send_request_pooled::<TokioRuntime, _>(
+        h3,
+        req,
+        uri,
+        Some(Duration::from_millis(80)),
+        None,
+        || panic!("stalled HEADERS must not complete"),
+    );
+
+    // Accept the stream and read only 1 byte (without draining the 4 KiB window)
+    // so the 32 KiB HEADERS frame blocks on QUIC stream flow control until
+    // write_timeout fires and resets the stream with H3_REQUEST_CANCELLED.
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let client_fut = async move {
+        let res = send_fut.await;
+        let _ = done_tx.send(());
+        res
+    };
+    let accept_fut = async {
+        let (_send, mut recv) = peer.accept_bi().await.unwrap();
+        let first = recv.read_chunk(1, true).await.unwrap().unwrap();
+        assert_eq!(&first.bytes[..], &[0x01]);
+        let _ = done_rx.await;
+        recv.read_to_end(64 * 1024).await.unwrap_err()
+    };
+
+    let (outcome, peer_err) = within::<TokioRuntime, _>(join(client_fut, accept_fut)).await;
+    match outcome {
+        Err(crate::h3_transport::H3SendOutcome::Failed(AioductError::WriteTimeout)) => {}
+        other => panic!("expected Failed(WriteTimeout) during stalled HEADERS, got {other:?}"),
+    }
+    assert!(
+        matches!(
+            peer_err,
+            aioduct_test_server::h3::quic::ReadToEndError::Read(
+                aioduct_test_server::h3::quic::ReadError::Reset(code)
+            ) if code.into_inner() == H3Code::H3_REQUEST_CANCELLED.value()
+        ),
+        "expected H3_REQUEST_CANCELLED reset on timed-out HEADERS stream, got {peer_err:?}"
+    );
+    drop(ctrl);
+}
+
+#[tokio::test]
+async fn fresh_h3_connection_recovers_zero_byte_post_on_pre_submit_close_and_observes_retry() {
+    use crate::observer::{
+        AttemptEvent, ConnectionObservation, Interest, Observer, RequestInfo, RequestObservation,
+    };
+
+    struct NoopConn;
+    impl ConnectionObservation for NoopConn {}
+
+    struct RetryObservation(Arc<AtomicUsize>);
+
+    impl RequestObservation for RetryObservation {
+        fn on_attempt(&self, event: &AttemptEvent<'_>) {
+            if matches!(event, AttemptEvent::RetryScheduled { .. }) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    struct RetryRecorder(Arc<AtomicUsize>);
+
+    impl Observer for RetryRecorder {
+        type Context = ();
+        type Observation = RetryObservation;
+        type ConnectionObservation = NoopConn;
+
+        fn begin(
+            &self,
+            _request: RequestInfo<'_>,
+            _context: Option<Self::Context>,
+        ) -> (Interest, Self::Observation) {
+            (Interest::ATTEMPT, RetryObservation(Arc::clone(&self.0)))
+        }
+
+        fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+            (Interest::EMPTY, NoopConn)
+        }
+    }
+
+    // First connection advertises 0 initial bidi streams and closes cleanly with
+    // H3_NO_ERROR (Ambiguous close, NOT GOAWAY) before byte 0 is written,
+    // yielding `PooledSendOutcome::Recovered` on a fresh H3 connection.
+    let server = endpoint::<TokioRuntime>(16, 0);
+    let addr = server.local_addr().unwrap();
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_count_server = Arc::clone(&conn_count);
+
+    let server_task = tokio::spawn(async move {
+        while let Some(incoming) = server.accept().await {
+            let n = conn_count_server.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else {
+                    return;
+                };
+                if n == 0 {
+                    // Close before granting any bidi stream credit (0 bytes sent).
+                    let mut ctrl = conn.open_uni().await.unwrap();
+                    let _ = ctrl.write_all(&[0x00, 0x04, 0x00]).await;
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    conn.close(
+                        quinn_proto::VarInt::from_u64(H3Code::H3_NO_ERROR.value()).unwrap(),
+                        b"graceful close before first request",
+                    );
+                    return;
+                }
+                conn.set_max_concurrent_bi_streams(quinn_proto::VarInt::from_u32(4));
+                let Ok(mut h3) = H3ServerConnection::new(conn).await else {
+                    return;
+                };
+                if let Ok(Some(resolver)) = h3.accept().await
+                    && let Ok((req, mut stream)) = resolver.resolve_request().await
+                {
+                    let mut body = Vec::new();
+                    while let Ok(Some(mut chunk)) = stream.recv_data().await {
+                        use bytes::Buf as _;
+                        body.extend_from_slice(chunk.chunk());
+                        chunk.advance(chunk.remaining());
+                    }
+                    assert_eq!(req.method(), http::Method::POST);
+                    assert_eq!(body, b"one-shot-payload");
+                    let _ = stream.send_response(Response::new(())).await;
+                    let _ = stream.send_data(Bytes::from_static(b"recovered")).await;
+                    let _ = stream.finish().await;
+                }
+            });
+        }
+    });
+
+    let retries = Arc::new(AtomicUsize::new(0));
+    let client = crate::TokioClient::builder()
+        .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
+        .http3(true)
+        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
+        .retry(crate::RetryConfig::default().max_retries(0))
+        .observer(RetryRecorder(Arc::clone(&retries)))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_body = Arc::clone(&polls);
+    let body = futures_util::stream::once(async move {
+        polls_body.fetch_add(1, Ordering::SeqCst);
+        Ok::<_, AioductError>(http_body::Frame::data(Bytes::from_static(
+            b"one-shot-payload",
+        )))
+    });
+
+    let resp = client
+        .post(&format!("https://127.0.0.1:{}/charge", addr.port()))
+        .unwrap()
+        .body_stream(crate::body::StreamingBody::new(
+            http_body_util::StreamBody::new(body),
+        ))
+        .send()
+        .await
+        .expect("fresh H3 connection must recover intact 0-byte POST on pre-submit close");
+    assert_eq!(resp.text().await.unwrap(), "recovered");
+    assert_eq!(conn_count.load(Ordering::SeqCst), 2);
+    assert_eq!(polls.load(Ordering::SeqCst), 1);
+    assert_eq!(retries.load(Ordering::SeqCst), 1);
+    drop(client);
+    server_task.abort();
+}

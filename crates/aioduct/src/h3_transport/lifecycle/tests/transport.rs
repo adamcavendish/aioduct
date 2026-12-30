@@ -1035,7 +1035,7 @@ async fn candidate_handle_disposal<R: RuntimePoll>(exclusive: bool) {
         )
         .unwrap();
         let opened = sender
-            .open_request(wire, http::Method::GET, None, None, None)
+            .open_request::<TokioRuntime>(wire, http::Method::GET, None, None, None, None)
             .await
             .unwrap();
         let stopped = opened.stopped;

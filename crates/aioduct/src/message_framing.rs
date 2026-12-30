@@ -226,6 +226,19 @@ impl BodyLengthValidator {
         Self::from_expected(Some(expected))
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) const fn expected(&self) -> Option<u64> {
+        self.expected
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) const fn remaining(&self) -> Option<u64> {
+        match self.expected {
+            Some(expected) => Some(expected.saturating_sub(self.seen)),
+            None => None,
+        }
+    }
+
     pub(crate) fn record(&mut self, count: usize, context: &str) -> Result<(), AioductError> {
         let count = u64::try_from(count)
             .map_err(|_| AioductError::InvalidHeader(format!("{context} body length overflow")))?;

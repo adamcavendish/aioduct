@@ -49,7 +49,7 @@ pub(super) async fn unsent_before_driver<R: RuntimePoll>(bidi_credit: u32) {
     .unwrap();
     let a = sender.clone();
     let mut started = Box::pin(async move {
-        a.open_request(started_wire, http::Method::POST, None, None, None)
+        a.open_request::<R>(started_wire, http::Method::POST, None, None, None, None)
             .await
     });
     assert!(futures_util::poll!(&mut started).is_pending());
@@ -72,7 +72,7 @@ pub(super) async fn unsent_before_driver<R: RuntimePoll>(bidi_credit: u32) {
     .unwrap();
     let b = sender.clone();
     let mut unsent = Box::pin(async move {
-        b.open_request(unsent_wire, http::Method::POST, None, None, None)
+        b.open_request::<R>(unsent_wire, http::Method::POST, None, None, None, None)
             .await
     });
     assert!(futures_util::poll!(&mut unsent).is_pending());

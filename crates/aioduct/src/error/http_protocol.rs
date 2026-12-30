@@ -493,8 +493,23 @@ impl HttpProtocolError {
         )
     }
 
+    /// Returns `true` if this error represents a TLS failure carried by QUIC
+    /// (`CRYPTO_ERROR`, RFC 9000 §20.1 / RFC 9001 §4.8).
+    pub fn is_tls(&self) -> bool {
+        matches!(
+            self,
+            Self::QuicTransport {
+                error_code: 0x0100..=0x01ff,
+                ..
+            }
+        )
+    }
+
     /// Returns `true` if this error represents a connection-level failure.
     pub fn is_connect(&self) -> bool {
+        if self.is_tls() {
+            return true;
+        }
         match self {
             Self::Io { kind, .. }
             | Self::QuicDriver {
@@ -1464,7 +1479,8 @@ mod tests {
         };
         assert_eq!(local_crypto.quic_local_crypto_alert(), Some(42));
         assert!(!local_crypto.is_retryable());
-        assert!(!local_crypto.is_connect());
+        assert!(local_crypto.is_tls());
+        assert!(local_crypto.is_connect());
 
         let remote_crypto = HttpProtocolError::QuicTransport {
             origin: PeerOrigin::Remote,
@@ -1474,6 +1490,8 @@ mod tests {
         };
         assert_eq!(remote_crypto.quic_local_crypto_alert(), None);
         assert!(!remote_crypto.is_retryable());
+        assert!(remote_crypto.is_tls());
+        assert!(remote_crypto.is_connect());
 
         let transport_refused = HttpProtocolError::QuicTransport {
             origin: PeerOrigin::Remote,

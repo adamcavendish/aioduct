@@ -190,7 +190,10 @@ impl SharedEndpoints {
             &self.ipv6
         };
         endpoint.as_ref().ok_or_else(|| {
-            crate::AioductError::InvalidUrl(format!("no compatible HTTP/3 endpoint for {addr}"))
+            crate::AioductError::Io(crate::error::IoError::new(
+                io::ErrorKind::AddrNotAvailable,
+                format!("no compatible HTTP/3 endpoint for {addr}"),
+            ))
         })
     }
 

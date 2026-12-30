@@ -628,7 +628,7 @@ Timeout helpers distinguish the configured phases:
 | `Timeout` | Overall request deadline from `timeout()` |
 | `ConnectTimeout` | Connection establishment deadline from `connect_timeout()` |
 | `ReadTimeout` | Gap between response body chunks from `read_timeout()` |
-| `WriteTimeout` | Gap between request body chunks from `write_timeout()` |
+| `WriteTimeout` | Gap between request header/body write progress from `write_timeout()` |
 | `PoolWaitTimeout` | Connection pool wait from `pool_connection_wait_timeout()` |
 
 ### Reading the body of an error response
@@ -1069,7 +1069,7 @@ use aioduct::AioductError;
 | `is_timeout()`  | Returns `true` if the error is a timeout          |
 | `is_write_timeout()` | Returns `true` if the error is an upload timeout |
 | `is_connect()`  | Returns `true` if the error occurred during connect (including network TLS, proxy, and QUIC handshakes) |
-| `is_tls()`      | Returns `true` if the error is a TLS failure |
+| `is_tls()`      | Returns `true` if the error is a TLS failure (including QUIC TLS handshake `CRYPTO_ERROR` alerts) |
 | `is_proxy()`    | Returns `true` if the error is a proxy failure |
 | `is_http_protocol()` | Returns `true` if the error is an HTTP/1.x, HTTP/2, HTTP/3, or QUIC protocol failure |
 | `is_chunk_download()` | Returns `true` if the error is a parallel range-download (`chunk_download`) failure |

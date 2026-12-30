@@ -50,12 +50,10 @@ impl Default for WriteProgress {
     }
 }
 
-#[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
-pub(super) use native::OpenRejection;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) use native::{
-    H3ClientDriver, H3ClientSender, H3RequestRecvStream, H3RequestSendStream, OpenedRequest,
-    StoppedWatcher, StreamWriteRejection,
+    H3ClientDriver, H3ClientSender, H3RequestRecvStream, H3RequestSendStream, OpenRejection,
+    OpenedRequest, StoppedWatcher, StreamWriteRejection,
 };
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -67,7 +65,7 @@ mod native {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, OnceLock};
     use std::task::{Context, Poll, Waker};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use bytes::Bytes;
     use futures_util::ready;
@@ -94,6 +92,7 @@ mod native {
         FinishRejection, QuicAcceptBi, QuicAcceptUni, QuicClosed, QuicConnection, QuicRecvStream,
         QuicSendStream, QuicStopped, ReadRejection, WriteRejection,
     };
+    use crate::runtime::RuntimePoll;
     use crate::{HttpProtocolError, PeerOrigin};
 
     use super::WriteProgress;
@@ -329,12 +328,15 @@ mod native {
         Unsent(HttpProtocolError),
         /// At least one byte may have reached QUIC (or the peer reset the stream).
         Failed(HttpProtocolError),
+        /// Writing the outgoing `HEADERS` frame stalled beyond `write_timeout`.
+        WriteTimeout,
     }
 
     impl OpenRejection {
-        pub(in crate::h3_transport) fn into_error(self) -> HttpProtocolError {
+        pub(in crate::h3_transport) fn into_error(self) -> AioductError {
             match self {
-                Self::Unsent(error) | Self::Failed(error) => error,
+                Self::Unsent(error) | Self::Failed(error) => AioductError::HttpProtocol(error),
+                Self::WriteTimeout => AioductError::WriteTimeout,
             }
         }
     }
@@ -404,14 +406,15 @@ mod native {
 
         /// Open a QUIC bidirectional request stream under `Admission` and write
         /// the complete QPACK-encoded `HEADERS` frame (`wire_frame`), tracking
-        /// exact zero-write proof and first-byte timestamps.
-        pub(in crate::h3_transport) async fn open_request(
+        /// exact zero-write proof, first-byte timestamps, and `write_timeout`.
+        pub(in crate::h3_transport) async fn open_request<R: RuntimePoll>(
             &self,
             wire_frame: Bytes,
             method: Method,
             lease: Option<Arc<crate::pool::H3Lease>>,
             retry: Option<crate::client::RetryDispatch>,
             submitted_stream_id: Option<Arc<AtomicU64>>,
+            write_timeout: Option<Duration>,
         ) -> Result<OpenedRequest, OpenRejection> {
             let mut opening = self.shared.admission.opening();
             let connection = self.shared.connection.clone();
@@ -467,13 +470,14 @@ mod native {
             // ahead of `GOAWAY` without racing `H3ClientDriver::poll_drive`.
             let write_progress = WriteProgress::with_clock(self.shared.now);
             if let Some(parts) = guard.parts.as_mut() {
-                self.write_request_headers_frame(
+                self.write_request_headers_frame::<R>(
                     &mut parts.send,
                     &wire_frame,
                     stream_id,
                     &write_progress,
                     retry,
                     submitted_stream_id,
+                    write_timeout,
                 )
                 .await?;
             }
@@ -519,7 +523,11 @@ mod native {
             })
         }
 
-        async fn write_request_headers_frame(
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "internal HEADERS write state machine"
+        )]
+        async fn write_request_headers_frame<R: RuntimePoll>(
             &self,
             send: &mut QuicSendStream,
             wire_frame: &[u8],
@@ -527,6 +535,7 @@ mod native {
             write_progress: &WriteProgress,
             mut retry: Option<crate::client::RetryDispatch>,
             submitted_stream_id: Option<Arc<AtomicU64>>,
+            write_timeout: Option<Duration>,
         ) -> Result<(), OpenRejection> {
             enum OpenWriteOutcome {
                 Immediate(OpenRejection),
@@ -538,46 +547,59 @@ mod native {
 
             let mut written_total = 0usize;
             let mut first_gate = Some(self.shared.admission.opening());
+            let mut sleep =
+                write_timeout.map(|d| Box::pin(crate::runtime::time::DeadlineSleep::<R>::after(d)));
 
             while written_total < wire_frame.len() {
                 let chunk = &wire_frame[written_total..];
                 let write_outcome = std::future::poll_fn(|cx| {
                     let mut write =
                         |cx: &mut Context<'_>| Pin::new(&mut *send).poll_write(cx, chunk);
-                    let written = if let Some(gate) = first_gate.as_mut() {
-                        match ready!(
-                            gate.poll(cx, write)
-                                .map_err(OpenWriteOutcome::UnsentAdmission)?
-                        ) {
-                            Ok(n) => n,
-                            Err(WriteRejection::ConnectionLost(cause)) => {
+                    let write_poll = if let Some(gate) = first_gate.as_mut() {
+                        match gate
+                            .poll(cx, write)
+                            .map_err(OpenWriteOutcome::UnsentAdmission)?
+                        {
+                            Poll::Ready(Ok(n)) => Poll::Ready(n),
+                            Poll::Ready(Err(WriteRejection::ConnectionLost(cause))) => {
                                 return Poll::Ready(Err(OpenWriteOutcome::UnsentConnectionLost(
                                     cause,
                                 )));
                             }
-                            Err(error) => {
+                            Poll::Ready(Err(error)) => {
                                 return Poll::Ready(Err(OpenWriteOutcome::UnsentWriteRejection(
                                     error,
                                 )));
                             }
+                            Poll::Pending => Poll::Pending,
                         }
                     } else {
-                        match ready!(write(cx)) {
-                            Ok(n) => n,
-                            Err(error) => {
+                        match write(cx) {
+                            Poll::Ready(Ok(n)) => Poll::Ready(n),
+                            Poll::Ready(Err(error)) => {
                                 return Poll::Ready(Err(OpenWriteOutcome::NeedsGoawayCheck(error)));
                             }
+                            Poll::Pending => Poll::Pending,
                         }
                     };
-                    if written == 0 {
-                        Poll::Ready(Err(OpenWriteOutcome::Immediate(OpenRejection::Failed(
-                            HttpProtocolError::Http3Stream {
+                    match write_poll {
+                        Poll::Ready(0) => Poll::Ready(Err(OpenWriteOutcome::Immediate(
+                            OpenRejection::Failed(HttpProtocolError::Http3Stream {
                                 code: None,
                                 message: "HTTP/3 transport accepted no request bytes".to_owned(),
-                            },
-                        ))))
-                    } else {
-                        Poll::Ready(Ok(written))
+                            }),
+                        ))),
+                        Poll::Ready(written) => Poll::Ready(Ok(written)),
+                        Poll::Pending => {
+                            if let Some(timer) = sleep.as_mut()
+                                && timer.as_mut().poll(cx).is_ready()
+                            {
+                                return Poll::Ready(Err(OpenWriteOutcome::Immediate(
+                                    OpenRejection::WriteTimeout,
+                                )));
+                            }
+                            Poll::Pending
+                        }
                     }
                 })
                 .await;
@@ -620,6 +642,10 @@ mod native {
                 }
                 write_progress.record(written);
                 written_total += written;
+                if written_total < wire_frame.len() {
+                    sleep = write_timeout
+                        .map(|d| Box::pin(crate::runtime::time::DeadlineSleep::<R>::after(d)));
+                }
             }
             Ok(())
         }
@@ -804,6 +830,32 @@ mod native {
             }
             self.closed = true;
             let _ = self.stream.stop(quic_varint(code.value()));
+        }
+
+        pub(in crate::h3_transport) fn remaining_body_len(&self) -> Option<u64> {
+            if self.eof {
+                Some(0)
+            } else {
+                self.proto.remaining_body_len()
+            }
+        }
+
+        pub(in crate::h3_transport) fn expects_no_body(&self) -> bool {
+            self.eof || self.proto.expects_no_body()
+        }
+
+        pub(in crate::h3_transport) fn forbids_body_and_trailers(&self) -> bool {
+            self.proto.forbids_body_and_trailers()
+        }
+
+        /// Non-blocking opportunistic poll using a noop waker, used to detect
+        /// already-buffered clean EOF on zero-body responses without blocking
+        /// or disturbing an active reader waker.
+        pub(in crate::h3_transport) fn try_poll_next_event(
+            &mut self,
+        ) -> Poll<Result<Option<ResponseEvent>, AioductError>> {
+            let mut cx = Context::from_waker(Waker::noop());
+            self.poll_next_event(&mut cx)
         }
 
         fn handle_rejection(&mut self, rejection: H3StreamRejection) -> AioductError {

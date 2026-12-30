@@ -631,3 +631,67 @@ fn proxy_and_http_protocol_accessors_and_classifiers_unwrap_context() {
     });
     assert!(with_url(dns_proto, url).is_dns());
 }
+
+#[test]
+fn quic_crypto_error_satisfies_is_tls_and_is_connect() {
+    let url: Uri = "https://example.com/".parse().unwrap();
+    for origin in [PeerOrigin::Local, PeerOrigin::Remote] {
+        for alert in [0u64, 42, 48, 255] {
+            let proto = HttpProtocolError::QuicTransport {
+                origin,
+                error_code: 0x0100 + alert,
+                frame_type: Some("CRYPTO".to_owned()),
+                reason: "tls alert".to_owned(),
+            };
+            assert!(proto.is_tls(), "origin={origin:?} alert={alert}");
+            assert!(proto.is_connect(), "origin={origin:?} alert={alert}");
+            let err = AioductError::HttpProtocol(proto);
+            assert!(err.is_tls());
+            assert!(err.is_connect());
+            let wrapped = with_url(err, url.clone());
+            assert!(wrapped.is_tls());
+            assert!(wrapped.is_connect());
+        }
+    }
+
+    for non_crypto_code in [0x00u64, 0x01, 0x02, 0xff, 0x0200] {
+        let proto = HttpProtocolError::QuicTransport {
+            origin: PeerOrigin::Remote,
+            error_code: non_crypto_code,
+            frame_type: None,
+            reason: "non-crypto transport error".to_owned(),
+        };
+        assert!(!proto.is_tls(), "code={non_crypto_code:#x}");
+        assert!(!AioductError::HttpProtocol(proto).is_tls());
+    }
+}
+
+#[test]
+fn is_connect_includes_host_and_network_unreachable() {
+    use crate::error::QuicDriverErrorKind;
+
+    for kind in [
+        std::io::ErrorKind::HostUnreachable,
+        std::io::ErrorKind::NetworkUnreachable,
+    ] {
+        let io_err = AioductError::Io(IoError::new(kind, "unreachable"));
+        assert!(io_err.is_connect(), "{kind:?}");
+
+        let proto_io = AioductError::HttpProtocol(HttpProtocolError::Io {
+            kind,
+            os_code: None,
+            message: "unreachable".to_owned(),
+        });
+        assert!(proto_io.is_connect(), "{kind:?}");
+
+        let quic_io = AioductError::HttpProtocol(HttpProtocolError::QuicDriver {
+            kind: QuicDriverErrorKind::Io {
+                kind,
+                os_code: None,
+            },
+            endpoint_lost: false,
+            message: "udp send failed".to_owned(),
+        });
+        assert!(quic_io.is_connect(), "{kind:?}");
+    }
+}

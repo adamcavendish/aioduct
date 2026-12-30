@@ -160,6 +160,9 @@ impl Http3Config {
     }
 
     /// Set the receive buffer size for QUIC unreliable datagrams, or `None` to disable.
+    ///
+    /// `Some(0)` fails [`validate`](Self::validate) and client `build()` with
+    /// [`AioductError::ZeroLimit`].
     #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
     pub fn datagram_receive_buffer_size(mut self, size: Option<usize>) -> Self {
         self.datagram_receive_buffer_size = Some(size);
@@ -167,6 +170,9 @@ impl Http3Config {
     }
 
     /// Set the send buffer size for QUIC unreliable datagrams.
+    ///
+    /// Zero fails [`validate`](Self::validate) and client `build()` with
+    /// [`AioductError::ZeroLimit`].
     #[must_use = "an Http3Config does nothing unless passed to HttpEngineBuilder::http3_config"]
     pub fn datagram_send_buffer_size(mut self, size: usize) -> Self {
         self.datagram_send_buffer_size = Some(size);
@@ -275,6 +281,16 @@ impl Http3Config {
                     message: format!("must be >= {MIN_INITIAL_MTU} (RFC 9000 §14.1), got {mtu}"),
                 });
             }
+        }
+        if self.datagram_receive_buffer_size == Some(Some(0)) {
+            return Err(AioductError::ZeroLimit {
+                field: "http3.datagram_receive_buffer_size",
+            });
+        }
+        if self.datagram_send_buffer_size == Some(0) {
+            return Err(AioductError::ZeroLimit {
+                field: "http3.datagram_send_buffer_size",
+            });
         }
         if let Some(bytes) = self.max_field_section_size {
             if bytes == 0 {
@@ -502,6 +518,29 @@ mod tests {
                 ..
             })
         ));
+        assert!(matches!(
+            Http3Config::new()
+                .datagram_receive_buffer_size(Some(0))
+                .validate(),
+            Err(AioductError::ZeroLimit {
+                field: "http3.datagram_receive_buffer_size"
+            })
+        ));
+        assert!(matches!(
+            Http3Config::new().datagram_send_buffer_size(0).validate(),
+            Err(AioductError::ZeroLimit {
+                field: "http3.datagram_send_buffer_size"
+            })
+        ));
+        Http3Config::new()
+            .datagram_receive_buffer_size(None)
+            .datagram_send_buffer_size(1024)
+            .validate()
+            .unwrap();
+        Http3Config::new()
+            .datagram_receive_buffer_size(Some(1024))
+            .validate()
+            .unwrap();
         assert!(matches!(
             Http3Config::new().max_field_section_size(0).validate(),
             Err(AioductError::ZeroLimit {

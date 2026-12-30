@@ -203,7 +203,7 @@ let client = TokioClient::builder()
 
 ## Error Handling
 
-TLS errors surface as `AioductError::Tls(TlsError)` (inspectable via `error.tls()` and `error.is_tls()`). Common failure modes:
+TLS errors over TCP surface as `AioductError::Tls(TlsError)` (inspectable via `error.tls()` and `error.is_tls()`). Over HTTP/3 / QUIC, TLS 1.3 handshake failures surface as `HttpProtocolError::QuicTransport` with a `CRYPTO_ERROR` code (`0x0100..=0x01ff`), which likewise satisfies `error.is_tls()` and `error.is_connect()` (inspectable via `error.http_protocol()`). Common failure modes:
 
 - Certificate verification failure (`TlsError::Certificate` — expired, wrong hostname, untrusted CA, or missing peer certificate)
 - Peer TLS alert (`TlsError::PeerAlert { alert_id, message }`) or ALPN mismatch (`TlsError::AlpnMismatch`)

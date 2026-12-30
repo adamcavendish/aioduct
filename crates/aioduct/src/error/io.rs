@@ -286,6 +286,8 @@ pub(crate) fn is_connect_io_kind(kind: std::io::ErrorKind) -> bool {
             | std::io::ErrorKind::AddrNotAvailable
             | std::io::ErrorKind::AddrInUse
             | std::io::ErrorKind::NotConnected
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::HostUnreachable
     )
 }
 

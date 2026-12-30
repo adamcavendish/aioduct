@@ -16,12 +16,12 @@ redirect permits it. A configured retry cannot resend a consumed streaming
 body. Following a 307 or 308 redirect that requires replaying a one-shot
 body returns `AioductError::Redirect`.
 
-Use `write_timeout()` to limit gaps in upload progress. On native HTTP/1.1
-and HTTP/2, a stalled body source or an engine that stops accepting body
-data returns `WriteTimeout`. Progress is measured as the engine takes data,
-including slices of large buffered bodies. Once it has accepted the whole
-body, use `timeout()` to bound the wait for response headers. Connection
-setup and response body reads have separate timeouts.
+Use `write_timeout()` to limit gaps in upload progress. On native HTTP/1.1,
+HTTP/2, and HTTP/3, a stalled body source or a transport that stops accepting
+request headers or body data returns `WriteTimeout`. Progress is measured as
+the engine takes data, including slices of large buffered bodies. Once it has
+accepted the whole body, use `timeout()` to bound the wait for response headers.
+Connection setup and response body reads have separate timeouts.
 
 ```rust,no_run
 use std::time::Duration;
