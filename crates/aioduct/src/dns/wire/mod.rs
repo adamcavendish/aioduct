@@ -26,7 +26,7 @@ pub(crate) use dnssec::{
     DNSKEY_FLAG_REVOKE, DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE, DNSKEY_PROTOCOL_DNSSEC,
     DNSSEC_ALG_RSAMD5, DnskeyRecord, DsRecord, NSEC3_FLAG_OPT_OUT, NSEC3_HASH_SHA1,
     Nsec3ParamRecord, Nsec3Record, RrsigRecord, dnssec_serial_le, encode_canonical_rdata,
-    encode_rrsig_signed_data,
+    encode_rrsig_signed_data, is_pseudo_or_reserved_rtype, is_reserved_or_meta_class,
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use framing::{

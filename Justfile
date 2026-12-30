@@ -2,8 +2,8 @@
 default:
     @just --list
 
-all_features_ring := "json,charset,rustls,rustls-ring,rustls-native-roots,dns,dot,doh,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
-all_features_aws_lc_rs := "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,dns,dot,doh,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
+all_features_ring := "json,charset,rustls,rustls-ring,rustls-native-roots,dns,dnssec,dot,doh,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
+all_features_aws_lc_rs := "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,dns,dnssec,dot,doh,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
 wasmtime_features_smol_ring := "wasmtime,smol,rustls,rustls-ring"
 wasmtime_features_compio_ring := "wasmtime,compio,rustls,rustls-ring"
 
@@ -40,8 +40,10 @@ clippy:
     cargo clippy -p aioduct --features smol               --all-targets -- -D warnings
     cargo clippy -p aioduct --features compio             --all-targets -- -D warnings
     cargo clippy -p aioduct --features tokio,dns          --all-targets -- -D warnings
+    cargo clippy -p aioduct --features tokio,dnssec,rustls-ring --all-targets -- -D warnings
     cargo clippy -p aioduct --features smol,dns           --all-targets -- -D warnings
     cargo clippy -p aioduct --features compio,dns         --all-targets -- -D warnings
+    cargo clippy -p aioduct --features compio,dnssec,rustls-aws-lc-rs --all-targets -- -D warnings
     cargo clippy -p aioduct --features smol,dot,doh,rustls-ring       --all-targets -- -D warnings
     cargo clippy -p aioduct --features compio,dot,doh,rustls-aws-lc-rs --all-targets -- -D warnings
     cargo clippy -p aioduct --features tokio,rustls,rustls-ring       --all-targets -- -D warnings

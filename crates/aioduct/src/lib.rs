@@ -26,6 +26,25 @@ compile_error!("aioduct: enable at least one runtime feature: tokio, smol, compi
 #[cfg(all(feature = "http3", not(feature = "rustls")))]
 compile_error!("aioduct: the `http3` feature currently requires the `rustls` TLS backend feature");
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(feature = "rustls", feature = "dnssec"),
+    not(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))
+))]
+compile_error!(
+    "aioduct: `rustls` and `dnssec` require either the `rustls-ring` or `rustls-aws-lc-rs` crypto provider feature"
+);
+
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(feature = "rustls", feature = "dnssec"),
+    feature = "rustls-ring",
+    feature = "rustls-aws-lc-rs"
+))]
+compile_error!(
+    "aioduct: `rustls` and `dnssec` require exactly one crypto provider; enable either `rustls-ring` or `rustls-aws-lc-rs`, not both"
+);
+
 #[cfg(all(feature = "wasmtime", target_arch = "wasm32"))]
 compile_error!("aioduct: the `wasmtime` host adapter feature is only supported on native targets");
 

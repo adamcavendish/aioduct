@@ -532,6 +532,9 @@ pub(crate) fn resolve_features(csv: &str) -> BTreeSet<String> {
         features.insert("dns".to_owned());
         features.insert("rustls".to_owned());
     }
+    if features.contains("dnssec") {
+        features.insert("dns".to_owned());
+    }
     if features.contains("rustls-native-roots") {
         features.insert("rustls".to_owned());
     }
@@ -1592,6 +1595,12 @@ mod tests {
         let dns_only = resolve_features("dns");
         assert!(dns_only.contains("dns"));
         assert!(!dns_only.contains("tokio"));
+
+        let dnssec_only = resolve_features("dnssec");
+        assert!(dnssec_only.contains("dns"));
+        assert!(dnssec_only.contains("dnssec"));
+        assert!(!dnssec_only.contains("rustls"));
+        assert!(!dnssec_only.contains("tokio"));
     }
 
     #[test]

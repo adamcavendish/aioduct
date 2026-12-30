@@ -480,14 +480,14 @@ pub(crate) fn write_type_bit_maps(blocks: &[(u8, Vec<u8>)], out: &mut Vec<u8>) {
 /// Return `true` if `code` is a DNS pseudo-type, Meta-TYPE, QTYPE, or reserved
 /// RR type code that cannot exist in zone data (`TYPE0`, `OPT=41`, `128..=255`,
 /// `65535`; RFC 4034 §4.1.2, RFC 5155 §3.2.1, RFC 6895 §3.1).
-const fn is_pseudo_or_reserved_rtype(code: u16) -> bool {
+pub(crate) const fn is_pseudo_or_reserved_rtype(code: u16) -> bool {
     matches!(code, 0 | 41 | 128..=255 | 65535)
 }
 
 /// Return `true` if `code` is a reserved or meta/QCLASS DNS class code that
 /// cannot appear in authoritative zone RRsets (`0`, `128..=255` including
 /// `NONE=254` and `ANY=255`, `57344..=65279`, `65535`; RFC 6895 §3.2).
-const fn is_reserved_or_meta_class(code: u16) -> bool {
+pub(crate) const fn is_reserved_or_meta_class(code: u16) -> bool {
     matches!(code, 0 | 128..=255 | 57_344..=65_279 | 65_535)
 }
 

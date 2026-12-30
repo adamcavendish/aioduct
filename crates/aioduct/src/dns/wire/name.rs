@@ -358,16 +358,8 @@ impl Name {
         }
 
         // Skip leftmost labels until exactly `target_labels` non-root labels remain.
-        let total_labels = self.label_count();
-        let skip = total_labels - target_labels;
-        let mut pos = 0usize;
-        for _ in 0..skip {
-            let label_len = usize::from(*self.wire.get(pos)?);
-            if label_len == 0 {
-                return None;
-            }
-            pos += 1 + label_len;
-        }
+        let skip = self.label_count() - target_labels;
+        let pos = advance_wire_labels(&self.wire, skip)?;
 
         // Prepend the 2-octet wildcard label `[1, b'*']` to the lowercased
         // suffix. Because `skip >= 1` dropped at least 2 wire octets, the
@@ -438,11 +430,7 @@ impl Name {
 
     /// Return an ASCII-lowercased copy of this domain name (RFC 4343 §3).
     pub(crate) fn to_lowercase(&self) -> Self {
-        let mut lowered = Vec::with_capacity(self.wire.len());
-        append_wire_lowercased(&self.wire, &mut lowered);
-        Self {
-            wire: lowered.into_boxed_slice(),
-        }
+        from_wire_slice_lowercased(&self.wire)
     }
 
     /// Apply deterministic DNS 0x20 case randomization to ASCII alphabetic octets
@@ -538,6 +526,124 @@ impl Name {
     /// Return `true` when `self` lies within `zone` (`zone.zone_of(self)`).
     pub(crate) fn is_subdomain_of(&self, zone: &Self) -> bool {
         zone.zone_of(self)
+    }
+
+    /// Return `true` when `self` is a strict descendant of `zone`
+    /// (`self.is_subdomain_of(zone) && self != zone`).
+    pub(crate) fn is_strict_subdomain_of(&self, zone: &Self) -> bool {
+        self.wire.len() > zone.wire.len() && zone.zone_of(self)
+    }
+
+    /// Return the immediate parent domain name by stripping the leftmost label,
+    /// or `None` if `self` is the root domain `"."`.
+    pub(crate) fn parent(&self) -> Option<Self> {
+        let first_len = usize::from(*self.wire.first()?);
+        if first_len == 0 {
+            return None;
+        }
+        let rest = self.wire.get(1 + first_len..)?;
+        Some(Self {
+            wire: Box::from(rest),
+        })
+    }
+
+    /// Return the canonical ASCII-lowercased suffix of `self` retaining the
+    /// rightmost `keep_labels` non-root labels, with at most one allocation.
+    pub(crate) fn suffix_lowercase(&self, keep_labels: usize) -> Option<Self> {
+        let skip = self.label_count().checked_sub(keep_labels)?;
+        let pos = advance_wire_labels(&self.wire, skip)?;
+        Some(from_wire_slice_lowercased(&self.wire[pos..]))
+    }
+
+    /// Compute the canonical ASCII-lowercased longest common ancestor of
+    /// `self` and `other` with a single allocation.
+    pub(crate) fn longest_common_ancestor(&self, other: &Self) -> Self {
+        let a_count = self.label_count();
+        let b_count = other.label_count();
+        let common = a_count.min(b_count);
+        let mut a_pos =
+            advance_wire_labels(&self.wire, a_count - common).unwrap_or(self.wire.len() - 1);
+        let mut b_pos =
+            advance_wire_labels(&other.wire, b_count - common).unwrap_or(other.wire.len() - 1);
+
+        while a_pos + 1 < self.wire.len() && b_pos + 1 < other.wire.len() {
+            if self.wire.len() - a_pos == other.wire.len() - b_pos
+                && wire_eq_ignore_ascii_case(&self.wire[a_pos..], &other.wire[b_pos..])
+            {
+                break;
+            }
+            let a_len = usize::from(self.wire[a_pos]);
+            let b_len = usize::from(other.wire[b_pos]);
+            if a_len == 0 || b_len == 0 {
+                break;
+            }
+            a_pos += 1 + a_len;
+            b_pos += 1 + b_len;
+        }
+        from_wire_slice_lowercased(&self.wire[a_pos..])
+    }
+
+    /// Prepend a single raw non-empty DNS label to `self`, enforcing RFC 1035
+    /// §2.3.4 label (`1..=63`) and total wire (`<= 255`) length limits.
+    pub(crate) fn prepend_label(&self, label: &[u8]) -> Result<Self, DnsError> {
+        if label.is_empty() {
+            return Err(DnsError::Wire(DnsWireKind::EmptyLabel));
+        }
+        if label.len() > MAX_LABEL_LEN {
+            return Err(DnsError::Wire(DnsWireKind::LabelTooLong {
+                len: label.len(),
+            }));
+        }
+        let total = 1usize
+            .checked_add(label.len())
+            .and_then(|n| n.checked_add(self.wire.len()))
+            .ok_or(DnsError::Wire(DnsWireKind::NameTooLong {
+                len: MAX_NAME_WIRE_LEN + 1,
+            }))?;
+        if total > MAX_NAME_WIRE_LEN {
+            return Err(DnsError::Wire(DnsWireKind::NameTooLong { len: total }));
+        }
+        let mut wire = Vec::with_capacity(total);
+        wire.push(label.len() as u8);
+        wire.extend_from_slice(label);
+        wire.extend_from_slice(&self.wire);
+        Ok(Self {
+            wire: wire.into_boxed_slice(),
+        })
+    }
+
+    /// Perform RFC 6672 §3.2 `DNAME` target synthesis: if `self` is a strict
+    /// subdomain of `dname_owner`, replace the trailing `dname_owner` suffix
+    /// with `dname_target`.
+    ///
+    /// Returns:
+    /// - `Ok(None)` if `self` is not a strict subdomain of `dname_owner`,
+    /// - `Ok(Some(synthesized))` if synthesis succeeds within 255 wire octets,
+    /// - `Err(DnsError::Wire(DnsWireKind::NameTooLong { .. }))` if the
+    ///   synthesized name exceeds 255 wire octets (RFC 6672 §3.2 `YXDOMAIN`).
+    pub(crate) fn synthesize_dname_target(
+        &self,
+        dname_owner: &Self,
+        dname_target: &Self,
+    ) -> Result<Option<Self>, DnsError> {
+        if !self.is_strict_subdomain_of(dname_owner) {
+            return Ok(None);
+        }
+        let prefix_len = self.wire.len() - dname_owner.wire.len();
+        let total = prefix_len
+            .checked_add(dname_target.wire.len())
+            .ok_or(DnsError::Wire(DnsWireKind::NameTooLong {
+                len: MAX_NAME_WIRE_LEN + 1,
+            }))?;
+        if total > MAX_NAME_WIRE_LEN {
+            return Err(DnsError::Wire(DnsWireKind::NameTooLong { len: total }));
+        }
+        let mut wire = Vec::with_capacity(total);
+        wire.extend_from_slice(&self.wire[..prefix_len]);
+        wire.extend_from_slice(&dname_target.wire);
+        Ok(Some(Self {
+            wire: wire.into_boxed_slice(),
+        }))
     }
 
     /// Format this domain name as an FQDN with trailing `.`, preserving ASCII
@@ -664,6 +770,26 @@ fn finalize_wire_name(buf: &mut [u8; MAX_NAME_WIRE_LEN], len: usize) -> Result<N
     Ok(Name {
         wire: Box::from(&buf[..total]),
     })
+}
+
+fn advance_wire_labels(wire: &[u8], count: usize) -> Option<usize> {
+    let mut pos = 0usize;
+    for _ in 0..count {
+        let len = usize::from(*wire.get(pos)?);
+        if len == 0 {
+            return None;
+        }
+        pos = pos.checked_add(1 + len)?;
+    }
+    (pos < wire.len()).then_some(pos)
+}
+
+fn from_wire_slice_lowercased(wire: &[u8]) -> Name {
+    let mut out = Vec::with_capacity(wire.len());
+    append_wire_lowercased(wire, &mut out);
+    Name {
+        wire: out.into_boxed_slice(),
+    }
 }
 
 fn append_wire_lowercased(wire: &[u8], out: &mut Vec<u8>) {

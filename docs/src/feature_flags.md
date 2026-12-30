@@ -12,8 +12,8 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `wasi-p2`             | wasi                                        | Experimental | WASI Preview 2 guest HTTP client                                                                                   |
 | `wasmtime`            | wasmtime, wasmtime-wasi, wasmtime-wasi-http | Experimental | Wasmtime host-side WASI HTTP adapter                                                                               |
 | `rustls`              | rustls, webpki-roots, rustls-pemfile        | Stable       | TLS backend via rustls; requires exactly one rustls provider                                                       |
-| `rustls-ring`         | rustls ring provider                        | Stable       | Ring crypto provider for rustls                                                                                    |
-| `rustls-aws-lc-rs`    | rustls AWS-LC provider                      | Stable       | AWS-LC crypto provider for rustls                                                                                  |
+| `rustls-ring`         | rustls ring provider, `ring`                | Stable       | Ring crypto provider for rustls and `dnssec`                                                                       |
+| `rustls-aws-lc-rs`    | rustls AWS-LC provider, `aws-lc-rs`         | Stable       | AWS-LC crypto provider for rustls and `dnssec`                                                                     |
 | `rustls-native-roots` | rustls-native-certs                         | Stable       | Use OS certificate store with either rustls provider                                                               |
 | `json`                | serde, serde_json, serde_urlencoded         | Stable       | JSON request/response helpers                                                                                      |
 | `charset`             | encoding_rs                                 | Stable       | Charset decoding for response text                                                                                 |
@@ -23,6 +23,7 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `zstd`                | zstd                                        | Stable       | Zstd response decompression                                                                                        |
 | `blocking`            | selected native runtime                     | Stable       | Synchronous wrapper for Tokio, smol, or compio clients                                                             |
 | `dns`                 | socket2 (native)                            | Stable       | Runtime-agnostic Sans-IO DNS resolver (UDP, TCP, and opt-in RFC 6762 mDNS; works across tokio, smol, compio, and blocking) |
+| `dnssec`              | `dns`, `ring` or `aws-lc-rs`                | Experimental | Runtime-agnostic Sans-IO DNSSEC cryptographic validator engine and provider wiring (RFC 4033/4034/4035/5155; requires exactly one of `rustls-ring` or `rustls-aws-lc-rs`; resolver integration not yet exposed) |
 | `doh`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-HTTPS (RFC 8484; requires one rustls provider, works across all native runtimes) |
 | `dot`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-TLS (RFC 7858; requires one rustls provider, works across all native runtimes)   |
 | `tower`               | tower-service, tower-layer                  | Stable       | Tower Service/Layer integration                                                                                    |
@@ -47,9 +48,9 @@ WASI guests use host-managed resolution.
 requires no additional native feature. WASI HTTP rejects this option
 at build time.
 
-## TLS Provider Features
+## Crypto Provider Features
 
-Use `rustls` for the HTTPS backend and choose exactly one rustls crypto provider: `rustls-ring` or `rustls-aws-lc-rs`. The backend and provider flags are separate so future TLS backends, such as a reserved `native-tls`/OpenSSL backend, can compose with higher-level HTTP features without changing the rustls provider model. `rustls-native-roots` is provider-neutral: it enables the rustls backend and composes with either provider.
+Use `rustls` for the HTTPS backend (or `dnssec` for DNSSEC validation) and choose exactly one crypto provider: `rustls-ring` or `rustls-aws-lc-rs`. `dnssec` does not require `rustls` when using plaintext UDP/TCP DNS. The backend and provider flags are separate so future TLS backends, such as a reserved `native-tls`/OpenSSL backend, can compose with higher-level HTTP features without changing the provider model. `rustls-native-roots` is provider-neutral: it enables the rustls backend and composes with either provider.
 
 ## Compile Error Without Runtime
 
@@ -97,6 +98,9 @@ aioduct = { version = "0.2.6", features = ["tokio", "rustls", "rustls-ring", "to
 
 # Built-in Sans-IO DNS resolver (works with tokio, smol, or compio; smol shown)
 aioduct = { version = "0.2.6", features = ["smol", "dns"] }
+
+# Built-in DNS with the DNSSEC validator engine over UDP/TCP (no rustls required; resolver integration not yet exposed)
+aioduct = { version = "0.2.6", features = ["tokio", "dnssec", "rustls-ring"] }
 
 # Built-in DNS with both DoT and DoH (tokio + ring)
 aioduct = { version = "0.2.6", features = ["tokio", "rustls-ring", "dns", "dot", "doh"] }

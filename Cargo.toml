@@ -20,6 +20,7 @@ aioduct-test-support = { path = "crates/aioduct-test-support" }
 
 async-io = "2"
 async-trait = "0.1"
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm", "alloc"] }
 base64 = "0.23"
 blocking = "1"
 brotli = { version = "9", default-features = false }
@@ -67,6 +68,7 @@ quinn-proto = { version = "0.11.19", default-features = false }
 quinn-udp = { version = "0.6.3", default-features = false }
 ratatui = "0.30"
 rcgen = "0.14"
+ring = "0.17"
 rustix = "1"
 rustls = { version = "0.23.49", default-features = false }
 rustls-native-certs = "0.8"

@@ -14,6 +14,13 @@ pub(crate) mod cache;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod config;
 #[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod dnssec;
+#[cfg(any(
     feature = "doh",
     feature = "__fuzz",
     all(test, not(target_arch = "wasm32"))

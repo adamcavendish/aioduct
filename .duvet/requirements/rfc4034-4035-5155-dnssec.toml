@@ -1,5 +1,6 @@
-# Curated RFC 4034, RFC 4035, RFC 5155, and RFC 6840 DNSSEC wire codec and
-# canonicalization requirements tracked by Duvet.
+# Curated DNSSEC wire codec, canonicalization, cryptographic algorithm, and
+# validation requirements tracked by Duvet (RFC 4034, RFC 4035, RFC 4509,
+# RFC 5155, RFC 5702, RFC 6605, RFC 6840, RFC 8080, RFC 8624, RFC 9276).
 # References point directly to vendored canonical RFC texts in references/rfc/.
 
 [[spec]]
@@ -218,4 +219,460 @@ quote = '''
 An NSEC3 record that matches an Empty Non-Terminal effectively has no
 type associated with it.  This NSEC3 record has an empty type bit
 map.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-5.1.4"
+level = "MUST"
+quote = '''
+digest = digest_algorithm( DNSKEY owner name | DNSKEY RDATA);
+
+ "|" denotes concatenation
+
+DNSKEY RDATA = Flags | Protocol | Algorithm | Public Key.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4035.txt#section-5.3.1"
+level = "MUST"
+quote = '''
+o  The validator's notion of the current time MUST be less than or
+   equal to the time listed in the RRSIG RR's Expiration field.
+
+o  The validator's notion of the current time MUST be greater than or
+   equal to the time listed in the RRSIG RR's Inception field.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4035.txt#section-5.3.2"
+level = "MUST"
+quote = '''
+When reconstructing the original NSEC RRset for the delegation from
+the parent zone, the NSEC RRs MUST NOT be combined with NSEC RRs from
+the child zone.  When reconstructing the original NSEC RRset for the
+apex of the child zone, the NSEC RRs MUST NOT be combined with NSEC
+RRs from the parent zone.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4035.txt#section-5.3.3"
+level = "MUST"
+quote = '''
+If the resolver accepts the RRset as authentic, the validator MUST
+set the TTL of the RRSIG RR and each RR in the authenticated RRset to
+a value no greater than the minimum of:
+
+o  the RRset's TTL as received in the response;
+
+o  the RRSIG RR's TTL as received in the response;
+
+o  the value in the RRSIG RR's Original TTL field; and
+
+o  the difference of the RRSIG RR's Signature Expiration time and the
+   current time.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4035.txt#section-5.4"
+level = "MUST"
+quote = '''
+Since a validated NSEC RR proves the existence of both itself and its
+corresponding RRSIG RR, a validator MUST ignore the settings of the
+NSEC and RRSIG bits in an NSEC RR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4509.txt#section-2.1"
+level = "MUST"
+quote = '''
+digest = SHA_256(DNSKEY owner name | DNSKEY RDATA)
+'''
+
+[[spec]]
+target = "references/rfc/rfc4509.txt#section-3"
+level = "SHOULD"
+quote = '''
+Implementations MUST support the use of the SHA-256 algorithm in DS
+RRs.  Validator implementations SHOULD ignore DS RRs containing SHA-1
+digests if DS RRs with SHA-256 digests are present in the DS RRset.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5155.txt#section-5"
+level = "MUST"
+quote = '''
+Define H(x) to be the hash of x using the Hash Algorithm selected by
+the NSEC3 RR, k to be the number of Iterations, and || to indicate
+concatenation.  Then define:
+
+   IH(salt, x, 0) = H(x || salt), and
+
+   IH(salt, x, k) = H(IH(salt, x, k-1) || salt), if k > 0
+'''
+
+[[spec]]
+target = "references/rfc/rfc5155.txt#section-8.1"
+level = "MUST"
+quote = '''
+A validator MUST ignore NSEC3 RRs with unknown hash types.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5155.txt#section-8.2"
+level = "MUST"
+quote = '''
+A validator MUST ignore NSEC3 RRs with a Flag fields value other than
+zero or one.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5155.txt#section-8.3"
+level = "MUST"
+quote = '''
+In order to verify a closest encloser proof, the validator MUST find
+the longest name, X, such that
+
+o  X is an ancestor of QNAME that is matched by an NSEC3 RR present
+   in the response.  This is a candidate for the closest encloser,
+   and
+
+o  The name one label longer than X (but still an ancestor of -- or
+   equal to -- QNAME) is covered by an NSEC3 RR present in the
+   response.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5155.txt#section-8.3"
+level = "MUST"
+quote = '''
+Once the closest encloser has been discovered, the validator MUST
+check that the NSEC3 RR that has the closest encloser as the original
+owner name is from the proper zone.  The DNAME type bit must not be
+set and the NS type bit may only be set if the SOA type bit is set.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5155.txt#section-8.4"
+level = "MUST"
+quote = '''
+A validator MUST verify that there is a closest encloser proof for
+QNAME present in the response and that there is an NSEC3 RR that
+covers the wildcard at the closest encloser (i.e., the name formed by
+prepending the asterisk label to the closest encloser).
+'''
+
+[[spec]]
+target = "references/rfc/rfc5155.txt#section-8.6"
+level = "MUST"
+quote = '''
+If there is no such NSEC3 RR, then the validator MUST verify that a
+closest provable encloser proof for QNAME is present in the response,
+and that the NSEC3 RR that covers the "next closer" name has the Opt-
+Out bit set.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5155.txt#section-8.7"
+level = "MUST"
+quote = '''
+The validator MUST verify a closest encloser proof for QNAME and MUST
+find an NSEC3 RR present in the response that matches the wildcard
+name generated by prepending the asterisk label to the closest
+encloser.  Furthermore, the bits corresponding to both QTYPE and
+CNAME MUST NOT be set in the wildcard matching NSEC3 RR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5155.txt#section-8.8"
+level = "MUST"
+quote = '''
+Validators MUST verify that there is an NSEC3 RR that covers the
+"next closer" name to QNAME present in the response.  This proves
+that QNAME itself did not exist and that the correct wildcard was
+used to generate the response.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5155.txt#section-8.9"
+level = "MUST"
+quote = '''
+If there is an NSEC3 RR present in the response that matches the
+delegation name, then the validator MUST ensure that the NS bit is
+set and that the DS bit is not set in the Type Bit Maps field of the
+NSEC3 RR.  The validator MUST also ensure that the NSEC3 RR is from
+the correct (i.e., parent) zone.  This is done by ensuring that the
+SOA bit is not set in the Type Bit Maps field of this NSEC3 RR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5155.txt#section-8.9"
+level = "MUST"
+quote = '''
+If there is no NSEC3 RR present that matches the delegation name,
+then the validator MUST verify a closest provable encloser proof for
+the delegation name.  The validator MUST verify that the Opt-Out bit
+is set in the NSEC3 RR that covers the "next closer" name to the
+delegation name.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5155.txt#section-9.2"
+level = "MUST"
+quote = '''
+The AD bit, as defined by [RFC4035], MUST NOT be set when returning a
+response containing a closest (provable) encloser proof in which the
+NSEC3 RR that covers the "next closer" name has the Opt-Out bit set.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5702.txt#section-2.1"
+level = "MUST"
+quote = '''
+For interoperability, as in [RFC3110], the key size of RSA/SHA-256
+keys MUST NOT be less than 512 bits and MUST NOT be more than 4096
+bits.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5702.txt#section-2.2"
+level = "MUST"
+quote = '''
+The key size of RSA/SHA-512 keys MUST NOT be less than 1024 bits and
+MUST NOT be more than 4096 bits.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6605.txt#section-2"
+level = "MUST"
+quote = '''
+The implementation of SHA-
+384 in DNSSEC follows the implementation of SHA-256 as specified in
+RFC 4509 except that the underlying algorithm is SHA-384, the digest
+value is 48 bytes long, and the digest type code is 4.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6605.txt#section-4"
+level = "MUST"
+quote = '''
+ECDSA public keys consist of a single value, called "Q" in FIPS
+186-3.  In DNSSEC keys, Q is a simple bit string that represents the
+uncompressed form of a curve point, "x | y".
+'''
+
+[[spec]]
+target = "references/rfc/rfc6605.txt#section-4"
+level = "MUST"
+quote = '''
+For P-256, each integer MUST be encoded as 32 octets; for
+P-384, each integer MUST be encoded as 48 octets.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6840.txt#section-4.1"
+level = "MUST"
+quote = '''
+An "ancestor delegation" NSEC RR (or NSEC3 RR) is one with:
+
+o  the NS bit set,
+
+o  the Start of Authority (SOA) bit clear, and
+
+o  a signer field that is shorter than the owner name of the NSEC RR,
+   or the original owner name for the NSEC3 RR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6840.txt#section-4.1"
+level = "MUST"
+quote = '''
+Ancestor delegation NSEC or NSEC3 RRs MUST NOT be used to assume
+nonexistence of any RRs below that zone cut, which include all RRs at
+that (original) owner name other than DS RRs, and all RRs below that
+owner name regardless of type.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6840.txt#section-4.1"
+level = "MUST"
+quote = '''
+An NSEC or NSEC3 RR with the DNAME bit set MUST NOT be used
+to assume the nonexistence of any subdomain of that NSEC/NSEC3 RR's
+(original) owner name.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6840.txt#section-4.2"
+level = "MUST"
+quote = '''
+When validating a response to QTYPE=*, all received RRsets that match
+QNAME and QCLASS MUST be validated.  If any of those RRsets fail
+validation, the answer is considered Bogus.  If there are no RRsets
+matching QNAME and QCLASS, that fact MUST be validated according to
+the rules in Section 5.4 of [RFC4035] (as clarified in this
+document).
+'''
+
+[[spec]]
+target = "references/rfc/rfc6840.txt#section-4.3"
+level = "MUST"
+quote = '''
+When validating a NOERROR/NODATA response, validators MUST check the
+CNAME bit in the matching NSEC or NSEC3 RR's type bitmap in addition
+to the bit for the query type.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6840.txt#section-4.4"
+level = "MUST"
+quote = '''
+Section 5.2 of [RFC4035] specifies that a validator, when proving a
+delegation is not secure, needs to check for the absence of the DS
+and SOA bits in the NSEC (or NSEC3) type bitmap.  The validator also
+MUST check for the presence of the NS bit in the matching NSEC (or
+NSEC3) RR (proving that there is, indeed, a delegation), or
+alternately make sure that the delegation is covered by an NSEC3 RR
+with the Opt-Out flag set.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6840.txt#section-5.2"
+level = "MUST"
+quote = '''
+In other words, when determining the security status of a zone, a
+validator disregards any authenticated DS records that specify
+unknown or unsupported DNSKEY algorithms.  If none are left, the zone
+is treated as if it were unsigned.
+
+This document modifies the above text to additionally disregard
+authenticated DS records using unknown or unsupported message digest
+algorithms.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6840.txt#section-5.4"
+level = "SHOULD"
+quote = '''
+This document specifies that a resolver SHOULD accept any valid RRSIG
+as sufficient, and only determine that an RRset is Bogus if all
+RRSIGs fail validation.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6840.txt#section-5.11"
+level = "SHOULD"
+quote = '''
+Validators SHOULD accept any single valid path.  They SHOULD NOT
+insist that all algorithms signaled in the DS RRset work, and they
+MUST NOT insist that all algorithms signaled in the DNSKEY RRset
+work.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6840.txt#section-5.12"
+level = "MUST"
+quote = '''
+Validating resolvers MUST disregard RRSIGs in a zone that do not
+(currently) have a corresponding DNSKEY in the zone.  Similarly, a
+validating resolver MUST disregard RRSIGs with algorithm types that
+don't exist in the DNSKEY RRset.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8080.txt#section-3"
+level = "MUST"
+quote = '''
+An Ed25519 public key consists of a 32-octet value, which is encoded
+into the Public Key field of a DNSKEY resource record as a simple bit
+string.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8080.txt#section-4"
+level = "MUST"
+quote = '''
+An Ed25519 signature consists of a 64-octet value, which is encoded
+into the Signature field of an RRSIG resource record as a simple bit
+string.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8624.txt#section-3.1"
+level = "MUST"
+quote = '''
+| 1      | RSAMD5             | MUST NOT        | MUST NOT          |
+| 3      | DSA                | MUST NOT        | MUST NOT          |
+'''
+
+[[spec]]
+target = "references/rfc/rfc8624.txt#section-3.1"
+level = "MUST"
+quote = '''
+| 5      | RSASHA1            | NOT RECOMMENDED | MUST              |
+'''
+
+[[spec]]
+target = "references/rfc/rfc8624.txt#section-3.1"
+level = "MUST"
+quote = '''
+| 6      | DSA-NSEC3-SHA1     | MUST NOT        | MUST NOT          |
+'''
+
+[[spec]]
+target = "references/rfc/rfc8624.txt#section-3.1"
+level = "MUST"
+quote = '''
+| 7      | RSASHA1-NSEC3-SHA1 | NOT RECOMMENDED | MUST              |
+'''
+
+[[spec]]
+target = "references/rfc/rfc8624.txt#section-3.1"
+level = "MUST"
+quote = '''
+| 8      | RSASHA256          | MUST            | MUST              |
+| 10     | RSASHA512          | NOT RECOMMENDED | MUST              |
+'''
+
+[[spec]]
+target = "references/rfc/rfc8624.txt#section-3.1"
+level = "MUST"
+quote = '''
+| 13     | ECDSAP256SHA256    | MUST            | MUST              |
+| 14     | ECDSAP384SHA384    | MAY             | RECOMMENDED       |
+| 15     | ED25519            | RECOMMENDED     | RECOMMENDED       |
+'''
+
+[[spec]]
+target = "references/rfc/rfc8624.txt#section-3.1"
+level = "SHOULD"
+quote = '''
+| 16     | ED448              | MAY             | RECOMMENDED       |
+'''
+
+[[spec]]
+target = "references/rfc/rfc8624.txt#section-3.3"
+level = "MUST"
+quote = '''
+| 1      | SHA-1           | MUST NOT          | MUST              |
+| 2      | SHA-256         | MUST              | MUST              |
+| 3      | GOST R 34.11-94 | MUST NOT          | MAY               |
+| 4      | SHA-384         | MAY               | RECOMMENDED       |
+'''
+
+[[spec]]
+target = "references/rfc/rfc9276.txt#section-3.2"
+level = "MAY"
+quote = '''
+Validating resolvers MAY also return a SERVFAIL response when
+processing NSEC3 records with iterations larger than 0.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9276.txt#section-4"
+level = "SHOULD"
+quote = '''
+Thus, validating resolver operators and software implementers SHOULD
+set the point above which a zone is treated as insecure for certain
+values of NSEC3 iterations to the same as the point where a
+validating resolver begins returning SERVFAIL.
 '''

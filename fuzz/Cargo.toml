@@ -472,3 +472,10 @@ path = "fuzz_targets/fuzz_cli_untrusted_parsers.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_dnssec_validator"
+path = "fuzz_targets/fuzz_dnssec_validator.rs"
+test = false
+doc = false
+bench = false
