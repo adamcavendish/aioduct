@@ -94,7 +94,7 @@ impl HttpEngineCore<BoxBodySend> {
     pub(super) fn dial_h3<'a, R: RuntimePoll>(
         &'a self,
         dial: Dial<'a>,
-        dials: DialCandidates<PooledConnection<BoxBodySend>>,
+        dials: &'a mut DialCandidates<PooledConnection<BoxBodySend>>,
         mut active: ActiveReservation<BoxBodySend>,
         observation: Option<ConnectionObservationOwner>,
         is_current: impl Fn() -> bool + Send + Sync + 'a,
@@ -368,7 +368,7 @@ where
             res
         };
 
-        let (dials, active) = match acquired {
+        let (mut dials, active) = match acquired {
             Ok(pair) => {
                 if !self.route_is_current() {
                     return Ok(ServiceBindingTierOutcome::Done(
@@ -399,11 +399,15 @@ where
             self.candidate.is_alt_svc,
             *connection_deadline,
         );
-        let connect = self
-            .engine
-            .core
-            .dial_h3::<R>(dial, dials, active, observation, || self.route_is_current());
-        let outcome = pin!(connect).await;
+        let outcome = {
+            let connect =
+                self.engine
+                    .core
+                    .dial_h3::<R>(dial, &mut dials, active, observation, || {
+                        self.route_is_current()
+                    });
+            pin!(connect).await
+        };
         // Record the checkout miss only after `dial_h3` settles on a fresh
         // handshake or error so warm handoffs (`Reuse`) and withdrawn-route
         // reroutes (`Ok(None)`) never double-count `checkout_misses`.
@@ -431,6 +435,12 @@ where
                 if should_propagate_candidate_error(&error) {
                     Err(error)
                 } else {
+                    if let Err(disposal_err) =
+                        dials.wait_for_disposal::<R>(*connection_deadline).await
+                        && should_propagate_candidate_error(&disposal_err)
+                    {
+                        return Err(disposal_err);
+                    }
                     Ok(ServiceBindingTierOutcome::Failed(error))
                 }
             }

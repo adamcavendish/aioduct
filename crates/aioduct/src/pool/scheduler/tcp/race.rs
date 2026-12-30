@@ -217,6 +217,30 @@ impl<B> DialCandidates<PooledConnection<B>> {
         within_budget::<R, _>(budget, self.wait_for_release(id, Release::Disposed)).await
     }
 
+    /// Wait until every candidate started through this `DialCandidates` has
+    /// finished disposing its native I/O and driver tasks under a finite
+    /// physical connection cap. Uses the acquisition deadline (not the pool
+    /// wait timeout) so a zero wait timeout cannot abort cleanup before the
+    /// next address tier attempts to acquire capacity.
+    #[cfg(feature = "rustls")]
+    pub(crate) async fn wait_for_disposal<R: RuntimeCompletion>(
+        &self,
+        deadline: ConnectionDeadline,
+    ) -> Result<(), AioductError> {
+        self.pool.assert_runtime::<R>();
+        self.release_unstarted();
+        let ids = std::mem::take(&mut *self.started.lock());
+        if ids.is_empty() || self.pool.lock_state().limits.connections == 0 {
+            return Ok(());
+        }
+        within_budget::<R, _>(deadline.acquisition_deadline(), async {
+            for id in ids {
+                let _ = self.wait_for_release(id, Release::Disposed).await;
+            }
+        })
+        .await
+    }
+
     /// Setup belongs to the selected generation. A stalled QUIC, TLS or h2c
     /// handshake must wake on withdrawal or stale expiry.
     pub(crate) async fn while_current<R: RuntimeCompletion, F: Future>(

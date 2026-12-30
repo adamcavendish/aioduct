@@ -127,7 +127,7 @@ impl Service {
         &self,
         on_quic_complete: impl FnOnce(),
     ) -> (Option<Connection>, aioduct_test_server::h3::Connection) {
-        let TcpAdmission::Dial(dials, mut active) = next(self.pool(), &self.key).await else {
+        let TcpAdmission::Dial(mut dials, mut active) = next(self.pool(), &self.key).await else {
             panic!("expected a fresh H3 dial");
         };
         let endpoints = self.client.core.h3_endpoint.as_ref().unwrap();
@@ -138,7 +138,7 @@ impl Service {
         let (client, peer) = join(
             h3_transport::connect_h3_addrs::<TokioRuntime>(
                 endpoints,
-                dials,
+                &mut dials,
                 &mut active,
                 DialTarget {
                     deadline: DispatchDeadline::none(),
@@ -221,7 +221,7 @@ fn dial_deadline() -> (DispatchDeadline, impl FnOnce()) {
 async fn tokio_managed_h3_expired_setup_cannot_claim_the_first_exchange() {
     let service = Service::new(1, 1, 1);
     let pool = service.pool();
-    let TcpAdmission::Dial(dials, mut active) = next(pool, &service.key).await else {
+    let TcpAdmission::Dial(mut dials, mut active) = next(pool, &service.key).await else {
         panic!("expected a fresh H3 dial");
     };
     // Exercise the pre-publication check without the outer timer. Even a
@@ -230,7 +230,7 @@ async fn tokio_managed_h3_expired_setup_cannot_claim_the_first_exchange() {
     let (result, _peer) = join(
         h3_transport::connect_h3_addrs::<TokioRuntime>(
             service.client.core.h3_endpoint.as_ref().unwrap(),
-            dials,
+            &mut dials,
             &mut active,
             DialTarget {
                 deadline,
@@ -259,12 +259,12 @@ async fn tokio_h3_withdrawal_during_route_check_reselects_before_quic() {
     for cap in [0, 1] {
         let service = Service::new(cap, 1, 1);
         let pool = service.pool();
-        let TcpAdmission::Dial(dials, mut active) = next(pool, &service.key).await else {
+        let TcpAdmission::Dial(mut dials, mut active) = next(pool, &service.key).await else {
             panic!("expected a fresh H3 dial");
         };
         let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
             service.client.core.h3_endpoint.as_ref().unwrap(),
-            dials,
+            &mut dials,
             &mut active,
             DialTarget {
                 deadline: DispatchDeadline::none(),
@@ -290,13 +290,13 @@ async fn tokio_h3_withdrawal_during_route_check_reselects_before_quic() {
 async fn tokio_h3_dial_cannot_spend_a_reservation_on_another_address() {
     let service = Service::new(1, 1, 1);
     let pool = service.pool();
-    let TcpAdmission::Dial(dials, mut active) = next(pool, &service.key).await else {
+    let TcpAdmission::Dial(mut dials, mut active) = next(pool, &service.key).await else {
         panic!("expected a fresh H3 dial");
     };
     let other = SocketAddr::from(([127, 0, 0, 2], service.a.address.port()));
     let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
         service.client.core.h3_endpoint.as_ref().unwrap(),
-        dials,
+        &mut dials,
         &mut active,
         DialTarget {
             deadline: DispatchDeadline::none(),
@@ -332,7 +332,7 @@ async fn tokio_h3_reservation_ignores_ipv6_flowinfo_but_requires_the_same_scope_
         (SocketAddrV6::new(ip, 443, 0, 8), false),
         (SocketAddrV6::new(ip, 8443, 0, 7), false),
     ] {
-        let TcpAdmission::Dial(dials, mut active) = next(&pool, &key).await else {
+        let TcpAdmission::Dial(mut dials, mut active) = next(&pool, &key).await else {
             panic!("expected a fresh H3 dial");
         };
         // Only an authorized address reaches route validation. Stop there so
@@ -340,7 +340,7 @@ async fn tokio_h3_reservation_ignores_ipv6_flowinfo_but_requires_the_same_scope_
         let checked = Cell::new(false);
         let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
             &endpoints,
-            dials,
+            &mut dials,
             &mut active,
             DialTarget {
                 deadline: DispatchDeadline::none(),
@@ -637,7 +637,7 @@ async fn tokio_h3_parked_handshake_wakes_on_removal_or_shortened_cutoff() {
         let service = Service::new(cap, 1, 1);
         let pool = service.pool();
         let key = &service.key;
-        let TcpAdmission::Dial(dials, mut active) = next(pool, key).await else {
+        let TcpAdmission::Dial(mut dials, mut active) = next(pool, key).await else {
             panic!("expected fresh H3");
         };
         // A mapped AAAA answer authorizes the same physical IPv4 peer.
@@ -647,7 +647,7 @@ async fn tokio_h3_parked_handshake_wakes_on_removal_or_shortened_cutoff() {
         ))];
         let dial = h3_transport::connect_h3_addrs::<TokioRuntime>(
             service.client.core.h3_endpoint.as_ref().unwrap(),
-            dials,
+            &mut dials,
             &mut active,
             DialTarget {
                 deadline: DispatchDeadline::none(),

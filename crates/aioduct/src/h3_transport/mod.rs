@@ -476,7 +476,7 @@ mod transport_impl {
     /// Managed races stop on route loss and skip individual withdrawn generations.
     pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
         endpoints: &Endpoints,
-        mut dials: DialCandidates<PooledConnection<BoxBodySend>>,
+        dials: &mut DialCandidates<PooledConnection<BoxBodySend>>,
         active: &mut ActiveReservation<BoxBodySend>,
         target: DialTarget<'_, impl Fn() -> bool>,
         retain_peer_chain: bool,
@@ -493,11 +493,15 @@ mod transport_impl {
                 .iter()
                 .any(|&peer| canonical_address(peer) == addr)
         {
+            dials.release_unstarted();
             return Ok(None);
         }
         let addrs = match h3_candidate_addrs(endpoints, target.addrs) {
             Ok(addrs) => addrs,
-            Err(_) if !route_is_current() => return Ok(None),
+            Err(_) if !route_is_current() => {
+                dials.release_unstarted();
+                return Ok(None);
+            }
             Err(error) => {
                 if let Some(observation) = observation.as_ref() {
                     observation.establishment_failed(&error);
@@ -526,15 +530,18 @@ mod transport_impl {
                     }
                 }
             };
-            let race = dials.race_quic::<R, _, _>(
-                active,
-                &addrs,
-                route_is_current,
-                observation.as_ref(),
-                connect,
-                target.deadline,
-            );
-            match pin!(race).await {
+            let outcome = {
+                let race = dials.race_quic::<R, _, _>(
+                    active,
+                    &addrs,
+                    route_is_current,
+                    observation.as_ref(),
+                    connect,
+                    target.deadline,
+                );
+                pin!(race).await
+            };
+            match outcome {
                 Ok(BalancedDial::Connected(handshake, candidate, addr)) => {
                     Ok(Some(((handshake, candidate), addr)))
                 }
@@ -543,7 +550,10 @@ mod transport_impl {
                     target.deadline.check()?;
                     return Ok(Some(H3Acquisition::Reuse(*sender)));
                 }
-                Ok(BalancedDial::Reroute) => return Ok(None),
+                Ok(BalancedDial::Reroute) => {
+                    dials.release_unstarted();
+                    return Ok(None);
+                }
                 Err(error) => Err(error),
             }
         } else {
@@ -592,7 +602,10 @@ mod transport_impl {
         };
         let ((handshake, candidate), addr) = match connected {
             Ok(Some(connected)) => connected,
-            Ok(None) => return Ok(None),
+            Ok(None) => {
+                dials.release_unstarted();
+                return Ok(None);
+            }
             Err(error) => {
                 if let Some(observation) = observation.as_ref() {
                     observation.establishment_failed(&error);

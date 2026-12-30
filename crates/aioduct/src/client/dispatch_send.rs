@@ -481,7 +481,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     Err(error) if advertised && permits_tcp_fallback(&error) => Err(error),
                     Err(error) => return Err(error),
                     Ok(TcpAdmission::Reuse(conn)) => Ok(Some(H3Acquisition::Reuse(conn))),
-                    Ok(TcpAdmission::Dial(dials, active)) => {
+                    Ok(TcpAdmission::Dial(mut dials, active)) => {
                         let current = || {
                             !advertised
                                 || self
@@ -512,7 +512,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         );
                         let connect = self.core.dial_h3::<R>(
                             dial,
-                            dials,
+                            &mut dials,
                             *active,
                             self.begin_connection_observation(),
                             current,
@@ -804,7 +804,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         return Err(error);
                     }
                 };
-                let (dials, active_reservation) = match first_h3_dial {
+                let (mut dials, active_reservation) = match first_h3_dial {
                     Some(first) => first,
                     None if matches!(endpoint, Endpoints::Shared(_)) => {
                         self.core.pool.shared_h3_dials(&pool_key)
@@ -829,7 +829,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 );
                 let connect = self.core.dial_h3::<R>(
                     dial,
-                    dials,
+                    &mut dials,
                     active_reservation,
                     connection_observation,
                     || route_is_current(&pool_key),
