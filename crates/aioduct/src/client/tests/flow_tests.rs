@@ -1106,7 +1106,7 @@ fn post_execute_stores_cookies_and_learns_hsts() {
 
     let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .cookie_jar(jar.clone())
-        .hsts(store.clone())
+        .system_hsts(store.clone())
         .build()
         .unwrap()
         .core;
@@ -1169,7 +1169,7 @@ fn post_execute_stores_cookies_and_learns_hsts() {
 fn post_execute_ignores_hsts_over_insecure_http() {
     let store = crate::hsts::HstsStore::new();
     let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .hsts(store.clone())
+        .system_hsts(store.clone())
         .build()
         .unwrap()
         .core;
@@ -1229,7 +1229,7 @@ fn post_execute_invalidates_cache_on_non_safe_method() {
     );
 
     let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .cache(cache.clone())
+        .system_cache(cache.clone())
         .build()
         .unwrap()
         .core;
@@ -1278,7 +1278,7 @@ fn post_execute_redirect_applies_hsts_upgrade() {
     store.store_from_response("target.example.com", &sts_headers);
 
     let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .hsts(store)
+        .system_hsts(store)
         .build()
         .unwrap()
         .core;
@@ -1409,7 +1409,7 @@ async fn hsts_include_subdomains_end_to_end() {
 
     // Use localhost hostname to match the TLS cert from generate_self_signed
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .hsts(store.clone())
+        .system_hsts(store.clone())
         .add_root_certificates(&[cert])
         .danger_accept_invalid_hostnames(true)
         .timeout(std::time::Duration::from_secs(5))

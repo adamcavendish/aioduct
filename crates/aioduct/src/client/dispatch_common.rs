@@ -615,7 +615,9 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         recovery.check()?;
         budget.sending(&pooled, retry_peers);
         let saved_request = capture_fresh_replay_head(&pooled, &request, budget, replay_policy);
-        let sent_at = capture_cache_request_time.then(R::now);
+        let sent_at = capture_cache_request_time
+            .then(|| self.core.cache.as_ref().map(crate::cache::HttpCache::now))
+            .flatten();
         let result = self
             .send_on_connection_with_first_byte_timeout(
                 &mut pooled,
@@ -634,6 +636,15 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
             &mut budget.peers,
         )? {
             FreshSendDecision::Response(resp) => {
+                let cache_receipt = sent_at.map(|request_at| crate::cache::CacheReceipt {
+                    request_at,
+                    received_at: self
+                        .core
+                        .cache
+                        .as_ref()
+                        .map_or(request_at, crate::cache::HttpCache::now),
+                    received_wall: self.core.wall_now_unix(),
+                });
                 let mut resp = self
                     .finish_response_with_receipt(
                         pool_key,
@@ -644,9 +655,8 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
                         super::RetryAfterReceipt::from_bool(capture_retry_after_receipt),
                     )
                     .await;
-                if let Some(sent_at) = sent_at {
-                    resp.extensions_mut()
-                        .insert(super::CacheRequestTime(sent_at));
+                if let Some(receipt) = cache_receipt {
+                    resp.extensions_mut().insert(receipt);
                 }
                 Ok(DispatchOutcome::Response(resp))
             }
@@ -741,7 +751,9 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         let saved_peers =
             adaptive_h2_reuse.then(|| (budget.peers.clone(), retry_peers.as_deref().cloned()));
         budget.sending(&conn, retry_peers.as_deref_mut());
-        let sent_at = capture_cache_request_time.then(R::now);
+        let sent_at = capture_cache_request_time
+            .then(|| self.core.cache.as_ref().map(crate::cache::HttpCache::now))
+            .flatten();
         let send_result = self
             .try_send_on_pooled_connection_with_first_byte_timeout(
                 &mut conn,
@@ -801,6 +813,15 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                 {
                     pool_key = owner.clone();
                 }
+                let cache_receipt = sent_at.map(|request_at| crate::cache::CacheReceipt {
+                    request_at,
+                    received_at: self
+                        .core
+                        .cache
+                        .as_ref()
+                        .map_or(request_at, crate::cache::HttpCache::now),
+                    received_wall: self.core.wall_now_unix(),
+                });
                 let mut resp = self
                     .finish_response_with_receipt(
                         pool_key,
@@ -811,9 +832,8 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                         super::RetryAfterReceipt::from_bool(capture_retry_after_receipt),
                     )
                     .await;
-                if let Some(sent_at) = sent_at {
-                    resp.extensions_mut()
-                        .insert(super::CacheRequestTime(sent_at));
+                if let Some(receipt) = cache_receipt {
+                    resp.extensions_mut().insert(receipt);
                 }
                 return Ok(PooledDispatchStep::Outcome(DispatchOutcome::Response(resp)));
             }

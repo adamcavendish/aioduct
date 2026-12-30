@@ -37,7 +37,7 @@ fn test_custom_store() {
         inner: InMemoryCacheStore::new(256),
         put_count: put_count.clone(),
     };
-    let cache = HttpCache::with_store(store);
+    let cache = HttpCache::builder().store(store).build();
 
     let uri: Uri = "http://example.com/custom".parse().unwrap();
     let mut headers = HeaderMap::new();
@@ -81,8 +81,7 @@ fn test_in_memory_store_get_put_remove() {
         status: StatusCode::OK,
         headers: HeaderMap::new(),
         body: Bytes::from("body"),
-        stored_at: Instant::now(),
-        clock: EntryClock::system_monotonic(),
+        received_at: MonoTime::ZERO,
         response_date: UnixTime::from_secs(1_700_000_000),
         max_age: Some(Duration::from_secs(60)),
         etag: None,
@@ -112,7 +111,7 @@ fn test_in_memory_store_clear() {
     let mut headers = HeaderMap::new();
     headers.insert(CACHE_CONTROL, "max-age=60".parse().unwrap());
 
-    let cache = HttpCache::with_store(store);
+    let cache = HttpCache::builder().store(store).build();
     for i in 0..5 {
         let uri: Uri = format!("http://example.com/{i}").parse().unwrap();
         cache.store(
@@ -137,8 +136,7 @@ fn test_in_memory_store_eviction_oldest() {
         status: StatusCode::OK,
         headers: HeaderMap::new(),
         body: Bytes::from(body.to_owned()),
-        stored_at: Instant::now(),
-        clock: EntryClock::system_monotonic(),
+        received_at: MonoTime::ZERO,
         response_date: UnixTime::from_secs(1_700_000_000),
         max_age: Some(Duration::from_secs(3600)),
         etag: None,
@@ -176,8 +174,7 @@ fn test_in_memory_store_put_existing_key_no_eviction() {
         status: StatusCode::OK,
         headers: HeaderMap::new(),
         body: Bytes::from(body.to_owned()),
-        stored_at: Instant::now(),
-        clock: EntryClock::system_monotonic(),
+        received_at: MonoTime::ZERO,
         response_date: UnixTime::from_secs(1_700_000_000),
         max_age: Some(Duration::from_secs(3600)),
         etag: None,
@@ -209,8 +206,7 @@ fn test_in_memory_store_separate_method_keys() {
         status: StatusCode::OK,
         headers: HeaderMap::new(),
         body: Bytes::from("get-body"),
-        stored_at: Instant::now(),
-        clock: EntryClock::system_monotonic(),
+        received_at: MonoTime::ZERO,
         response_date: UnixTime::from_secs(1_700_000_000),
         max_age: Some(Duration::from_secs(60)),
         etag: None,
@@ -278,7 +274,7 @@ fn test_custom_store_invalidate_calls_remove() {
         inner: InMemoryCacheStore::new(256),
         remove_count: remove_count.clone(),
     };
-    let cache = HttpCache::with_store(store);
+    let cache = HttpCache::builder().store(store).build();
 
     let uri: Uri = "http://example.com/res".parse().unwrap();
     let mut headers = HeaderMap::new();
@@ -337,7 +333,7 @@ fn test_custom_store_clear_and_len() {
         inner: InMemoryCacheStore::new(256),
         cleared: cleared.clone(),
     };
-    let cache = HttpCache::with_store(store);
+    let cache = HttpCache::builder().store(store).build();
 
     let uri: Uri = "http://example.com/f".parse().unwrap();
     let mut headers = HeaderMap::new();
@@ -361,7 +357,7 @@ fn test_custom_store_clear_and_len() {
 #[test]
 fn test_with_store_fresh_lookup_through_policy() {
     let store = InMemoryCacheStore::new(256);
-    let cache = HttpCache::with_store(store);
+    let cache = HttpCache::builder().store(store).build();
 
     let uri: Uri = "http://example.com/ws".parse().unwrap();
     let mut headers = HeaderMap::new();
@@ -387,7 +383,7 @@ fn test_with_store_fresh_lookup_through_policy() {
 #[test]
 fn test_with_store_stale_revalidation() {
     let store = InMemoryCacheStore::new(256);
-    let cache = HttpCache::with_store(store);
+    let cache = HttpCache::builder().store(store).build();
 
     let uri: Uri = "http://example.com/stale".parse().unwrap();
     let mut headers = HeaderMap::new();
@@ -452,7 +448,7 @@ fn test_with_store_no_store_directive_skips_put() {
         inner: InMemoryCacheStore::new(256),
         put_count: put_count.clone(),
     };
-    let cache = HttpCache::with_store(store);
+    let cache = HttpCache::builder().store(store).build();
 
     let uri: Uri = "http://example.com/ns".parse().unwrap();
     let mut headers = HeaderMap::new();
@@ -472,7 +468,9 @@ fn test_with_store_no_store_directive_skips_put() {
 
 #[test]
 fn test_with_store_clone_shares_backend() {
-    let cache = HttpCache::with_store(InMemoryCacheStore::new(256));
+    let cache = HttpCache::builder()
+        .store(InMemoryCacheStore::new(256))
+        .build();
     let cache2 = cache.clone();
 
     let uri: Uri = "http://example.com/shared".parse().unwrap();
@@ -497,17 +495,16 @@ fn test_with_store_clone_shares_backend() {
 }
 
 #[test]
-fn test_in_memory_store_eviction_uses_insertion_order_across_clocks() {
+fn test_in_memory_store_eviction_uses_insertion_order_regardless_of_received_at() {
     let store = InMemoryCacheStore::new(2);
-    let base = Instant::now();
-    let far_future = base + Duration::from_secs(10_000);
+    let base = MonoTime::ZERO;
+    let far_future = base.plus(Duration::from_secs(10_000));
 
-    let make_entry = |body: &str, stored_at: Instant, vary: Option<&str>| CacheEntry {
+    let make_entry = |body: &str, received_at: MonoTime, vary: Option<&str>| CacheEntry {
         status: StatusCode::OK,
         headers: HeaderMap::new(),
         body: Bytes::from(body.to_owned()),
-        stored_at,
-        clock: EntryClock::system_monotonic(),
+        received_at,
         response_date: UnixTime::from_secs(1_700_000_000),
         max_age: Some(Duration::from_secs(3600)),
         etag: None,
@@ -525,9 +522,7 @@ fn test_in_memory_store_eviction_uses_insertion_order_across_clocks() {
     let uri_second: Uri = "http://example.com/second-wall-clock".parse().unwrap();
     let uri_third: Uri = "http://example.com/third".parse().unwrap();
 
-    // First entry has a far-future Instant (as from a virtual clock advanced ahead);
-    // second entry has an earlier wall Instant. Eviction must still evict the first
-    // inserted entry rather than comparing timestamps across clock domains.
+    // Eviction uses insertion order rather than comparing `received_at`.
     store.put(
         &Method::GET,
         &uri_first,
@@ -539,7 +534,7 @@ fn test_in_memory_store_eviction_uses_insertion_order_across_clocks() {
     assert_eq!(store.len(), 2);
     assert!(
         store.get(&Method::GET, &uri_first).is_empty(),
-        "first inserted entry must be evicted regardless of its cross-clock stored_at"
+        "first inserted entry must be evicted regardless of its received_at"
     );
     assert!(!store.get(&Method::GET, &uri_second).is_empty());
     assert!(!store.get(&Method::GET, &uri_third).is_empty());

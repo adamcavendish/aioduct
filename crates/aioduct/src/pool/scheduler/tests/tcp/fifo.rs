@@ -448,7 +448,7 @@ macro_rules! client_fifo {
                     let origin = format!("http://{addr}");
                     // The direct request has a stale response available if a transport
                     // operation fails. Its overall deadline must still reach the caller.
-                    let cache = crate::HttpCache::new();
+                    let cache = crate::HttpCache::for_runtime::<$rt>();
                     let cached_uri = format!("{origin}/expired").parse().unwrap();
                     let mut headers = http::HeaderMap::new();
                     headers.insert(

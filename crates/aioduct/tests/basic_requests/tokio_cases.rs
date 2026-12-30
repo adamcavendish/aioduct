@@ -784,7 +784,7 @@ async fn response_metadata_on_cached_hit() {
     })
     .await;
 
-    let cache = aioduct::HttpCache::new();
+    let cache = aioduct::HttpCache::for_runtime();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()

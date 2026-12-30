@@ -300,7 +300,6 @@ fn build_empty_core() -> HttpEngineCore<()> {
     HttpEngineCore {
         pool: ConnectionPool::for_runtime::<FuzzRuntime>(),
         wall_now: FuzzRuntime::system_time,
-        capture_clock: crate::clock::capture_runtime_clock::<FuzzRuntime>,
         fill_random: fuzz_deterministic_random,
         base_url: None,
         address_family: AddressFamily::default(),
@@ -1111,14 +1110,14 @@ fn make_flow_core(cfg: &FuzzFlowConfig) -> HttpEngineCore<()> {
     core.default_headers_has_framing = has_framing;
 
     if cfg.enable_hsts {
-        let store = HstsStore::new();
+        let store = HstsStore::for_runtime::<FuzzRuntime>();
         let mut hdrs = HeaderMap::new();
         hdrs.insert(
             http::header::STRICT_TRANSPORT_SECURITY,
             HeaderValue::from_static("max-age=3600; includeSubDomains"),
         );
         store.store_from_response("hsts.example", &hdrs);
-        core.hsts = Some(store);
+        core.hsts = Some(store.into_attached());
     }
     if cfg.enable_cookies {
         let jar = CookieJar::new();
@@ -1136,10 +1135,12 @@ fn make_flow_core(cfg: &FuzzFlowConfig) -> HttpEngineCore<()> {
         ));
     }
     if cfg.enable_cache {
-        core.cache = Some(HttpCache::new());
+        core.cache = Some(HttpCache::for_runtime::<FuzzRuntime>().into_attached());
     }
     if cfg.enable_bandwidth_limit {
-        core.bandwidth_limiter = Some(BandwidthLimiter::new(1024 * 1024));
+        core.bandwidth_limiter = BandwidthLimiter::for_runtime::<FuzzRuntime>(1024 * 1024)
+            .ok()
+            .map(BandwidthLimiter::into_attached);
     }
 
     core
@@ -1530,11 +1531,19 @@ pub fn run_request_flow_sequence(cfg: &FuzzFlowConfig, ops: &[FuzzFlowOp]) {
                     headers.insert(CACHE_CONTROL, val);
                 }
                 let resp = make_response_send(status_code, headers, wire_body, parsed_uri.clone());
+                let cache_receipt = core.cache.as_ref().map(|cache| {
+                    let now = cache.now();
+                    crate::cache::CacheReceipt {
+                        request_at: now,
+                        received_at: now,
+                        received_wall: core.wall_now_unix(),
+                    }
+                });
                 let processing = ResponseProcessing {
                     method: method.into_method(),
                     uri: parsed_uri.clone(),
                     request_headers: HeaderMap::new(),
-                    request_time: virtual_now(),
+                    cache_receipt,
                     read_timeout: read_timeout_ms.map(|ms| Duration::from_millis(u64::from(ms))),
                     no_decompression: *no_decompression,
                     bypass_cache: *bypass_cache,

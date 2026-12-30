@@ -8,7 +8,7 @@ fn test_cache_expires_staleness_returns_some() {
     headers.insert(EXPIRES, "Thu, 01 Jan 2020 00:00:00 GMT".parse().unwrap());
     headers.insert(ETAG, "\"exp-stale\"".parse().unwrap());
 
-    let cache = HttpCache::with_store(store);
+    let cache = HttpCache::builder().store(store).build();
     cache.store(
         &Method::GET,
         &uri,

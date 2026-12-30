@@ -5,8 +5,9 @@ use bytes::Bytes;
 use http_body::{Body, Frame};
 use pin_project_lite::pin_project;
 
+use crate::clock::AttachedClock;
 use crate::error::AioductError;
-use crate::runtime::time::DeadlineSleep;
+use crate::runtime::time::LimiterSleep;
 
 use super::BandwidthLimiter;
 
@@ -18,16 +19,16 @@ pin_project! {
     pub(crate) struct BandwidthBody<B, S: crate::runtime::RuntimeCompletion> {
         #[pin]
         inner: B,
-        limiter: BandwidthLimiter,
+        limiter: BandwidthLimiter<AttachedClock>,
         pending: Option<Bytes>,
         #[pin]
-        sleep: Option<DeadlineSleep<S>>,
+        sleep: Option<LimiterSleep<S>>,
     }
 }
 
 impl<B, S: crate::runtime::RuntimeCompletion> BandwidthBody<B, S> {
-    pub(crate) fn new(inner: B, limiter: BandwidthLimiter) -> Self {
-        limiter.anchor_runtime_clock::<S>();
+    pub(crate) fn new(inner: B, limiter: BandwidthLimiter<AttachedClock>) -> Self {
+        limiter.assert_limiter_runtime::<S>();
         Self {
             inner,
             limiter,
@@ -70,11 +71,9 @@ where
 
             // Another response can use the same bucket between polls. Only
             // release bytes granted by this atomic withdrawal, and compute any
-            // remaining batch refill delay under the same lock acquisition so
+            // remaining batch refill deadline under the same lock acquisition so
             // already-accrued sub-byte time is never overslept.
-            let (granted, wait) = this
-                .limiter
-                .try_consume_or_body_wait_on::<S>(data.len() as u64);
+            let (granted, deadline) = this.limiter.try_consume_or_body_deadline(data.len() as u64);
             let granted = granted as usize;
             if granted == data.len() {
                 return Poll::Ready(Some(Ok(Frame::data(data))));
@@ -83,10 +82,10 @@ where
             // schedule the next refill after a partial grant so it yields.
             let chunk = (granted != 0).then(|| data.split_to(granted));
             *this.pending = Some(data);
-            this.sleep.set(Some(DeadlineSleep::<S>::new(
-                S::now().checked_add(wait),
-                wait,
-            )));
+            if let Some(end) = deadline {
+                this.sleep
+                    .set(Some(this.limiter.sleep_for_limiter::<S>(end)));
+            }
             if let Some(chunk) = chunk {
                 return Poll::Ready(Some(Ok(Frame::data(chunk))));
             }
@@ -117,8 +116,6 @@ where
 ))]
 mod tests {
     use std::pin::pin;
-    #[cfg(feature = "tokio")]
-    use std::sync::Arc;
 
     use http_body_util::{BodyExt, Full};
 
@@ -130,10 +127,10 @@ mod tests {
         R::block_on(async {
             let data = Bytes::from((0..120).collect::<Vec<u8>>());
             let inner = Full::new(data.clone()).map_err(|never| match never {});
-            let mut body = pin!(BandwidthBody::<_, R>::new(
-                inner,
-                BandwidthLimiter::new(100),
-            ));
+            let limiter = BandwidthLimiter::for_runtime::<R>(100)
+                .unwrap()
+                .into_attached();
+            let mut body = pin!(BandwidthBody::<_, R>::new(inner, limiter));
             let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
             assert_eq!(first, data[..100]);
             assert_eq!(body.size_hint().exact(), Some(20));
@@ -162,10 +159,10 @@ mod tests {
         let start = TokioRuntime::now();
         let data = Bytes::from(vec![7u8; 2500]);
         let inner = Full::new(data.clone()).map_err(|never| match never {});
-        let mut body = pin!(BandwidthBody::<_, TokioRuntime>::new(
-            inner,
-            BandwidthLimiter::new(1000),
-        ));
+        let limiter = BandwidthLimiter::for_runtime::<TokioRuntime>(1000)
+            .unwrap()
+            .into_attached();
+        let mut body = pin!(BandwidthBody::<_, TokioRuntime>::new(inner, limiter));
 
         let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
         assert_eq!(first.len(), 1000);
@@ -187,23 +184,21 @@ mod tests {
 
         use crate::runtime::TokioRuntime;
 
-        let limiter = BandwidthLimiter::new(1_000);
+        let limiter = BandwidthLimiter::for_runtime::<TokioRuntime>(1_000).unwrap();
         let start = TokioRuntime::now();
         let data = Bytes::from(vec![9u8; 2_000]);
         let inner = Full::new(data.clone()).map_err(|never| match never {});
         let mut body = pin!(BandwidthBody::<_, TokioRuntime>::new(
             inner,
-            limiter.clone(),
+            limiter.clone().into_attached(),
         ));
 
-        // First frame drains the 1_000 B burst on this `current_thread` runtime.
+        // First frame drains the 1_000 B burst on this runtime-bound limiter.
         let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
         assert_eq!(first.len(), 1_000);
         assert_eq!(TokioRuntime::now(), start);
 
-        // Standalone inspection inside the same `current_thread` Tokio runtime
-        // must see paused progress accurately and MUST NOT clobber the clock
-        // anchor or cause oversleep when `BandwidthBody` finishes draining.
+        // Standalone inspection shares the exact same `OnceMonoClock`.
         tokio::time::advance(Duration::from_millis(400)).await;
         assert_eq!(limiter.wait_duration(1_000), Duration::from_millis(600));
         assert_eq!(limiter.try_consume(100), 100);
@@ -220,96 +215,122 @@ mod tests {
     }
 
     #[cfg(feature = "tokio")]
-    #[test]
-    fn shared_bandwidth_limiter_works_across_runtimes_clones_and_separate_paused_tokio_runtimes() {
+    #[tokio::test(start_paused = true)]
+    async fn system_bandwidth_body_under_paused_tokio_does_not_refill_on_virtual_advance() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
         use std::time::Duration;
 
         use crate::runtime::TokioRuntime;
-        use crate::runtime::fake::FakeRuntime;
 
-        // 1. Used first inside `FakeRuntime::enter`, then standalone clone
-        //    inspected outside `FakeRuntime::enter` (must not panic).
-        let limiter = BandwidthLimiter::new(1000);
-        let clone = limiter.clone();
-        FakeRuntime::enter(|rt| {
-            let inner = Full::new(Bytes::from(vec![1u8; 1000])).map_err(|never| match never {});
-            let mut body = pin!(BandwidthBody::<_, FakeRuntime>::new(inner, limiter.clone()));
-            let out = rt.block_on(async { body.as_mut().collect().await.unwrap().to_bytes() });
-            assert_eq!(out.len(), 1000);
-        });
-        // Freeze only the standalone clock after leaving FakeRuntime. Otherwise
-        // building rt1 can refill the drained bucket before Tokio takes over.
-        let now = crate::clock::monotonic_nanos();
-        let _clock = crate::clock::install_test_clock(Arc::new(move || now));
-        let _ = clone.try_consume(1000);
-        assert!(clone.wait_duration(1000) > Duration::ZERO);
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
 
-        // 2. Shared limiter advances cleanly on a paused Tokio runtime after
-        //    prior `FakeRuntime` use (even after a +60s clock jump).
-        let rt1 = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .unwrap();
-        rt1.block_on(async {
-            tokio::time::advance(Duration::from_secs(60)).await;
-            let start = TokioRuntime::now();
-            let inner = Full::new(Bytes::from(vec![2u8; 1500])).map_err(|never| match never {});
+        let limiter = BandwidthLimiter::new(1).unwrap();
+        assert_eq!(limiter.try_consume(1), 1);
+
+        let inner = Full::new(Bytes::from_static(b"a")).map_err(|never| match never {});
+        let mut body = pin!(BandwidthBody::<_, TokioRuntime>::new(
+            inner,
+            limiter.clone().into_attached(),
+        ));
+        let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        assert!(matches!(body.as_mut().poll_frame(&mut cx), Poll::Pending));
+        assert_eq!(
+            wakes.0.load(Ordering::SeqCst),
+            0,
+            "SystemClock BandwidthBody must not self-wake/spin when pending"
+        );
+
+        // Advancing paused Tokio time must not grant OS-clock bandwidth credit
+        // or wake the OS-monotonic timer.
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(
+            wakes.0.load(Ordering::SeqCst),
+            0,
+            "Tokio virtual advance must not wake a SystemClock BandwidthBody"
+        );
+        assert!(matches!(body.as_mut().poll_frame(&mut cx), Poll::Pending));
+        assert_eq!(limiter.try_consume(1), 0);
+
+        // A short real-time SystemClock BandwidthBody completes on OS time
+        // while Tokio's virtual clock remains paused.
+        let tokio_before = TokioRuntime::now();
+        let fast = BandwidthLimiter::new(100).unwrap();
+        assert_eq!(fast.try_consume(100), 100);
+        let fast_inner = Full::new(Bytes::from_static(b"xy")).map_err(|never| match never {});
+        let mut fast_body = pin!(BandwidthBody::<_, TokioRuntime>::new(
+            fast_inner,
+            fast.into_attached(),
+        ));
+        let collected = fast_body.as_mut().collect().await.unwrap().to_bytes();
+        assert_eq!(collected.as_ref(), b"xy");
+        assert_eq!(
+            TokioRuntime::now(),
+            tokio_before,
+            "SystemClock BandwidthBody completion must not advance paused Tokio time"
+        );
+    }
+
+    #[cfg(all(feature = "tokio", feature = "smol", feature = "compio"))]
+    #[test]
+    fn system_bandwidth_limiter_shares_budget_across_production_runtimes() {
+        use crate::runtime::{CompioRuntime, SmolRuntime, TokioRuntime};
+
+        let shared = BandwidthLimiter::new(200).unwrap();
+        let consume_on = |bytes: usize| {
+            let data = Bytes::from(vec![5u8; bytes]);
+            Full::new(data).map_err(|never| match never {})
+        };
+
+        // Drain 100 B on Tokio, 100 B on smol, and 40 B on compio (240 B total
+        // against a 200 B/s bucket with 200 B initial burst -> must span at
+        // least 200 ms across the shared OS monotonic clock).
+        let start = std::time::Instant::now();
+        TokioRuntime::block_on(async {
             let mut body = pin!(BandwidthBody::<_, TokioRuntime>::new(
-                inner,
-                limiter.clone(),
+                consume_on(100),
+                shared.clone().into_attached(),
             ));
             let out = body.as_mut().collect().await.unwrap().to_bytes();
-            assert_eq!(out.len(), 1500);
-            let elapsed = TokioRuntime::now().saturating_duration_since(start);
-            assert!(
-                elapsed >= Duration::from_millis(1500) && elapsed < Duration::from_secs(2),
-                "expected ~1.5s on rt1, got {elapsed:?}"
-            );
-        });
+            assert_eq!(out.len(), 100);
+        })
+        .unwrap();
 
-        // 3. Reused on a second paused Tokio runtime starting EARLIER than `rt1`.
-        let rt2 = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .unwrap();
-        rt2.block_on(async {
-            let start = TokioRuntime::now();
-            let inner = Full::new(Bytes::from(vec![3u8; 1000])).map_err(|never| match never {});
-            let mut body = pin!(BandwidthBody::<_, TokioRuntime>::new(
-                inner,
-                limiter.clone(),
+        SmolRuntime::block_on(async {
+            let mut body = pin!(BandwidthBody::<_, SmolRuntime>::new(
+                consume_on(100),
+                shared.clone().into_attached(),
             ));
             let out = body.as_mut().collect().await.unwrap().to_bytes();
-            assert_eq!(out.len(), 1000);
-            let elapsed = TokioRuntime::now().saturating_duration_since(start);
-            assert!(
-                elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(2),
-                "expected ~1s on rt2 without 60s stall, got {elapsed:?}"
-            );
-        });
+            assert_eq!(out.len(), 100);
+        })
+        .unwrap();
 
-        // 4. Reused on a third paused Tokio runtime advanced AHEAD of `rt2`:
-        //    distinct `tokio::runtime::Id` must not grant phantom cross-runtime credit.
-        let rt3 = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .unwrap();
-        rt3.block_on(async {
-            tokio::time::advance(Duration::from_secs(300)).await;
-            let start = TokioRuntime::now();
-            let inner = Full::new(Bytes::from(vec![4u8; 1000])).map_err(|never| match never {});
-            let mut body = pin!(BandwidthBody::<_, TokioRuntime>::new(inner, limiter));
+        CompioRuntime::block_on(async {
+            let mut body = pin!(BandwidthBody::<_, CompioRuntime>::new(
+                consume_on(40),
+                shared.clone().into_attached(),
+            ));
             let out = body.as_mut().collect().await.unwrap().to_bytes();
-            assert_eq!(out.len(), 1000);
-            let elapsed = TokioRuntime::now().saturating_duration_since(start);
-            assert!(
-                elapsed >= Duration::from_secs(1) && elapsed < Duration::from_secs(2),
-                "expected ~1s on rt3 without phantom cross-runtime credit, got {elapsed:?}"
-            );
-        });
+            assert_eq!(out.len(), 40);
+        })
+        .unwrap();
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(200),
+            "240 B across Tokio/smol/compio on a 200 B/s shared limiter must span >= 200ms, got {:?}",
+            start.elapsed()
+        );
     }
 
     #[cfg(feature = "smol")]
@@ -379,14 +400,15 @@ mod unit_tests {
     #[test]
     fn partial_grants_wait_for_a_batch_and_recheck_shared_credit() {
         FakeRuntime::enter(|rt| {
-            // One FakeClock drives both BandwidthLimiter's `RuntimeClockTracker`
-            // and FakeRuntime::sleep(), keeping batch timing and token math linked.
-            let limiter = BandwidthLimiter::new(4096);
+            let limiter = BandwidthLimiter::for_runtime::<FakeRuntime>(4096).unwrap();
             let mut trailers = HeaderMap::new();
             trailers.insert("x-end", "done".parse().unwrap());
             let inner =
                 boxed_body(Bytes::from(vec![42; 8193])).with_trailers(async { Some(Ok(trailers)) });
-            let mut body = pin!(BandwidthBody::<_, FakeRuntime>::new(inner, limiter.clone()));
+            let mut body = pin!(BandwidthBody::<_, FakeRuntime>::new(
+                inner,
+                limiter.clone().into_attached(),
+            ));
             let mut cx = Context::from_waker(Waker::noop());
 
             let first = match body.as_mut().poll_frame(&mut cx) {
@@ -443,7 +465,9 @@ mod unit_tests {
     fn send_body_passes_through_with_sufficient_tokens() {
         FakeRuntime::enter(|_| {
             let body = boxed_body(Bytes::from("hello"));
-            let bw = BandwidthLimiter::new(1024);
+            let bw = BandwidthLimiter::for_runtime::<FakeRuntime>(1024)
+                .unwrap()
+                .into_attached();
             let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
@@ -463,7 +487,9 @@ mod unit_tests {
     fn local_body_passes_through_with_sufficient_tokens() {
         FakeLocalRuntime::enter(|_| {
             let body = local_body(Bytes::from("hello"));
-            let bw = BandwidthLimiter::new(1024);
+            let bw = BandwidthLimiter::for_runtime::<FakeLocalRuntime>(1024)
+                .unwrap()
+                .into_attached();
             let mut wrapped = pin!(BandwidthBody::<_, FakeLocalRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
@@ -483,9 +509,12 @@ mod unit_tests {
     fn body_buffers_when_tokens_insufficient() {
         FakeRuntime::enter(|rt| {
             let body = boxed_body(Bytes::from("hello"));
-            let bw = BandwidthLimiter::new(1);
+            let bw = BandwidthLimiter::for_runtime::<FakeRuntime>(1).unwrap();
             assert_eq!(bw.try_consume(1), 1);
-            let mut wrapped = Box::pin(BandwidthBody::<_, FakeRuntime>::new(body, bw));
+            let mut wrapped = Box::pin(BandwidthBody::<_, FakeRuntime>::new(
+                body,
+                bw.into_attached(),
+            ));
             let mut cx = Context::from_waker(Waker::noop());
 
             let result = wrapped.as_mut().poll_frame(&mut cx);
@@ -504,9 +533,12 @@ mod unit_tests {
     fn body_passes_zero_length_frame() {
         FakeRuntime::enter(|_| {
             let body = boxed_body(Bytes::new());
-            let bw = BandwidthLimiter::new(1);
+            let bw = BandwidthLimiter::for_runtime::<FakeRuntime>(1).unwrap();
             assert_eq!(bw.try_consume(1), 1);
-            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
+            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(
+                body,
+                bw.into_attached(),
+            ));
             let mut cx = Context::from_waker(Waker::noop());
             let result = wrapped.as_mut().poll_frame(&mut cx);
             assert!(matches!(result, Poll::Ready(Some(Ok(_)))));
@@ -517,7 +549,9 @@ mod unit_tests {
     fn size_hint_delegates_to_inner() {
         FakeRuntime::enter(|_| {
             let body = boxed_body(Bytes::from("hello"));
-            let bw = BandwidthLimiter::new(100);
+            let bw = BandwidthLimiter::for_runtime::<FakeRuntime>(100)
+                .unwrap()
+                .into_attached();
             let wrapped = BandwidthBody::<_, FakeRuntime>::new(body, bw);
             assert_eq!(wrapped.size_hint().exact(), Some(5));
         });
@@ -527,7 +561,9 @@ mod unit_tests {
     fn smoke_end_to_end_throttle() {
         FakeRuntime::enter(|_| {
             let body = boxed_body(Bytes::from("ab"));
-            let bw = BandwidthLimiter::new(10_000);
+            let bw = BandwidthLimiter::for_runtime::<FakeRuntime>(10_000)
+                .unwrap()
+                .into_attached();
             let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
@@ -565,7 +601,9 @@ mod unit_tests {
 
         FakeRuntime::enter(|_| {
             let body: BoxBodySend = crate::body::box_send_body(TrailerBody { sent_data: false });
-            let bw = BandwidthLimiter::new(1024);
+            let bw = BandwidthLimiter::for_runtime::<FakeRuntime>(1024)
+                .unwrap()
+                .into_attached();
             let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
@@ -583,9 +621,12 @@ mod unit_tests {
     fn is_end_stream_false_when_pending_data() {
         FakeRuntime::enter(|_| {
             let body = boxed_body(Bytes::from("hello"));
-            let bw = BandwidthLimiter::new(1);
+            let bw = BandwidthLimiter::for_runtime::<FakeRuntime>(1).unwrap();
             assert_eq!(bw.try_consume(1), 1);
-            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
+            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(
+                body,
+                bw.into_attached(),
+            ));
             let mut cx = Context::from_waker(Waker::noop());
 
             let result = wrapped.as_mut().poll_frame(&mut cx);
@@ -613,7 +654,9 @@ mod unit_tests {
 
         FakeRuntime::enter(|_| {
             let body: BoxBodySend = crate::body::box_send_body(ErrorBody);
-            let bw = BandwidthLimiter::new(1024);
+            let bw = BandwidthLimiter::for_runtime::<FakeRuntime>(1024)
+                .unwrap()
+                .into_attached();
             let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
@@ -643,7 +686,9 @@ mod unit_tests {
 
         FakeRuntime::enter(|_| {
             let body: BoxBodySend = crate::body::box_send_body(PendingBody);
-            let bw = BandwidthLimiter::new(1024);
+            let bw = BandwidthLimiter::for_runtime::<FakeRuntime>(1024)
+                .unwrap()
+                .into_attached();
             let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
@@ -656,7 +701,9 @@ mod unit_tests {
     fn is_end_stream_true_when_inner_done_no_pending() {
         FakeRuntime::enter(|_| {
             let body = boxed_body(Bytes::from("x"));
-            let bw = BandwidthLimiter::new(1024);
+            let bw = BandwidthLimiter::for_runtime::<FakeRuntime>(1024)
+                .unwrap()
+                .into_attached();
             let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
             let mut cx = Context::from_waker(Waker::noop());
 
@@ -669,12 +716,15 @@ mod unit_tests {
     fn pending_data_eventually_released_after_sleep() {
         FakeRuntime::enter(|rt| {
             let body = boxed_body(Bytes::from("hello"));
-            let bw = BandwidthLimiter::new(1000);
+            let bw = BandwidthLimiter::for_runtime::<FakeRuntime>(1000).unwrap();
             assert_eq!(bw.try_consume(1000), 1000);
-            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
+            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(
+                body,
+                bw.into_attached(),
+            ));
             let mut cx = Context::from_waker(Waker::noop());
 
-            // Bucket is empty; `try_consume_or_body_wait_on(5)` schedules a 5 ms sleep.
+            // Bucket is empty; `try_consume_or_body_deadline(5)` schedules a 5 ms sleep.
             assert!(matches!(
                 wrapped.as_mut().poll_frame(&mut cx),
                 Poll::Pending
@@ -709,9 +759,12 @@ mod unit_tests {
     fn local_body_buffers_when_tokens_insufficient() {
         FakeLocalRuntime::enter(|rt| {
             let body = local_body(Bytes::from("throttled"));
-            let bw = BandwidthLimiter::new(1);
+            let bw = BandwidthLimiter::for_runtime::<FakeLocalRuntime>(1).unwrap();
             assert_eq!(bw.try_consume(1), 1);
-            let mut wrapped = Box::pin(BandwidthBody::<_, FakeLocalRuntime>::new(body, bw));
+            let mut wrapped = Box::pin(BandwidthBody::<_, FakeLocalRuntime>::new(
+                body,
+                bw.into_attached(),
+            ));
             let mut cx = Context::from_waker(Waker::noop());
 
             let result = wrapped.as_mut().poll_frame(&mut cx);
@@ -730,12 +783,15 @@ mod unit_tests {
     fn local_body_pending_data_released_after_sleep() {
         FakeLocalRuntime::enter(|rt| {
             let body = local_body(Bytes::from("delayed"));
-            let bw = BandwidthLimiter::new(1000);
+            let bw = BandwidthLimiter::for_runtime::<FakeLocalRuntime>(1000).unwrap();
             assert_eq!(bw.try_consume(1000), 1000);
-            let mut wrapped = Box::pin(BandwidthBody::<_, FakeLocalRuntime>::new(body, bw));
+            let mut wrapped = Box::pin(BandwidthBody::<_, FakeLocalRuntime>::new(
+                body,
+                bw.into_attached(),
+            ));
             let mut cx = Context::from_waker(Waker::noop());
 
-            // Bucket is empty; `try_consume_or_body_wait_on(7)` schedules a 7 ms sleep.
+            // Bucket is empty; `try_consume_or_body_deadline(7)` schedules a 7 ms sleep.
             assert!(matches!(
                 wrapped.as_mut().poll_frame(&mut cx),
                 Poll::Pending
@@ -772,10 +828,13 @@ mod unit_tests {
             // At 1 B/s, drain the bucket at t=0, then let 600 ms accrue before
             // polling a 1-byte body: the body must sleep only 400 ms (until
             // t=1000 ms), not a full 1000 ms (until t=1600 ms).
-            let bw = BandwidthLimiter::new(1);
+            let bw = BandwidthLimiter::for_runtime::<FakeRuntime>(1).unwrap();
             assert_eq!(bw.try_consume(1), 1);
             let body = boxed_body(Bytes::from("a"));
-            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(body, bw));
+            let mut wrapped = pin!(BandwidthBody::<_, FakeRuntime>::new(
+                body,
+                bw.into_attached(),
+            ));
             let mut cx = Context::from_waker(Waker::noop());
 
             rt.advance(Duration::from_millis(600));

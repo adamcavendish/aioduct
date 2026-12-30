@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use aioduct::runtime::{ConnectorSend, RuntimePoll, TokioRuntime, tokio_rt::TcpConnector};
 use aioduct::tls::{Certificate, RustlsConnector};
-use aioduct::{HttpCache, HttpEngine, HttpEngineBuilder, RetryConfig};
+use aioduct::{HttpEngine, HttpEngineBuilder, RetryConfig};
 use aioduct_test_server::{ConnectionCounter, h3::h3_server_streaming, tls::tls_server_with};
 use bytes::Bytes;
 use http::header::{
@@ -359,7 +359,7 @@ async fn check_cached_response(path: &str) {
     let peers = Peers::start(Version::HTTP_11).await;
     let client = peers
         .builder::<TokioRuntime, TcpConnector>()
-        .cache(HttpCache::new())
+        .with_default_cache()
         .build()
         .unwrap();
     // Both stored responses contain clear. The conditional request receives

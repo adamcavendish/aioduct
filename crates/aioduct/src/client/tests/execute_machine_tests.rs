@@ -21,12 +21,12 @@ use super::super::execute_machine::{
 };
 use super::super::replay::{AppliedCookieHeader, FinalizedRequestState, RetryDispatch};
 use super::super::{
-    AttemptTimeouts, BodyReplayability, CacheRequestTime, HttpEngineCore, ResponseProcessing,
-    RetryAfterReceivedAt, precompute_default_headers,
+    AttemptTimeouts, BodyReplayability, HttpEngineCore, ResponseProcessing, RetryAfterReceivedAt,
+    precompute_default_headers,
 };
 use crate::address_family::AddressFamily;
 use crate::body::{BoxBodySend, RequestBody};
-use crate::cache::{CacheLookup, HttpCache};
+use crate::cache::{CacheLookup, CacheReceipt, HttpCache};
 use crate::cookie::CookieJar;
 use crate::decompress::AcceptEncoding;
 use crate::digest_auth::DigestAuth;
@@ -53,7 +53,6 @@ fn empty_core() -> HttpEngineCore<()> {
     HttpEngineCore {
         pool: ConnectionPool::new(),
         wall_now: std::time::SystemTime::now,
-        capture_clock: crate::clock::capture_system_clock,
         fill_random: crate::entropy::fill_os_random,
         base_url: None,
         address_family: AddressFamily::default(),
@@ -182,7 +181,7 @@ fn adaptive_h2c_tracks_the_effective_scheme_after_hsts_and_redirects() {
     let mut headers = HeaderMap::new();
     headers.insert("strict-transport-security", "max-age=3600".parse().unwrap());
     store.store_from_response("secure.example", &headers);
-    core.hsts = Some(store);
+    core.hsts = Some(store.into_attached());
 
     let mut input = base_input(Method::GET, "http://origin.example/");
     input.protocol_hint = ProtocolHint::AdaptiveH2c;
@@ -239,7 +238,7 @@ fn execute_machine_fresh_cache_hit_short_circuits_without_dispatch() {
         &Bytes::from_static(b"cached-body"),
         &HeaderMap::new(),
     );
-    core.cache = Some(cache);
+    core.cache = Some(cache.into_attached());
 
     let mut input = base_input(Method::GET, "http://example.com/item");
     input.original_fragment = Some("frag".to_owned());
@@ -370,7 +369,7 @@ fn execute_machine_304_revalidation_reports_cache_revalidated_observation() {
         &Bytes::from_static(b"fresh-enough"),
         &HeaderMap::new(),
     );
-    core.cache = Some(cache);
+    core.cache = Some(cache.into_attached());
 
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
@@ -429,7 +428,7 @@ fn execute_machine_304_revalidation_merges_headers_and_freshens_cache_entry() {
         &Bytes::from_static(b"cached-payload"),
         &HeaderMap::new(),
     );
-    core.cache = Some(cache);
+    core.cache = Some(cache.into_attached());
 
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
@@ -514,7 +513,7 @@ fn execute_machine_stale_if_error_serves_cached_on_5xx_after_draining() {
         &Bytes::from_static(b"stale-body"),
         &HeaderMap::new(),
     );
-    core.cache = Some(cache);
+    core.cache = Some(cache.into_attached());
 
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
@@ -573,7 +572,7 @@ fn execute_machine_stale_if_error_matches_rfc5861_status_codes() {
             &Bytes::from_static(b"stale-body"),
             &HeaderMap::new(),
         );
-        core.cache = Some(cache);
+        core.cache = Some(cache.into_attached());
         core
     };
 
@@ -660,7 +659,7 @@ fn execute_machine_stale_if_error_on_error_respects_policy_and_timeout() {
             &Bytes::from_static(b"stale-body"),
             &HeaderMap::new(),
         );
-        core.cache = Some(cache);
+        core.cache = Some(cache.into_attached());
         core
     };
 
@@ -1486,7 +1485,7 @@ fn execute_machine_stale_if_error_honors_staleness_window_boundaries() {
             &Bytes::from_static(b"stale-within-window"),
             &HeaderMap::new(),
         );
-        core.cache = Some(cache);
+        core.cache = Some(cache.into_attached());
         core
     };
 
@@ -1567,7 +1566,7 @@ fn execute_machine_stale_if_error_honors_staleness_window_boundaries() {
             &Bytes::from_static(b"stale-expired-window"),
             &HeaderMap::new(),
         );
-        core.cache = Some(cache);
+        core.cache = Some(cache.into_attached());
         core
     };
 
@@ -1636,7 +1635,7 @@ fn should_cache_response_enforces_request_and_response_store_rules() {
         &cacheable_resp,
     ));
 
-    core.cache = Some(HttpCache::new());
+    core.cache = Some(HttpCache::new().into_attached());
 
     // bypass_cache -> never stores.
     assert!(!core.should_cache_response(
@@ -1731,7 +1730,7 @@ fn execute_machine_stale_cache_validators_do_not_leak_across_redirect() {
         &Bytes::from_static(b"stale"),
         &HeaderMap::new(),
     );
-    core.cache = Some(cache);
+    core.cache = Some(cache.into_attached());
 
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &core,
@@ -1839,7 +1838,7 @@ fn execute_machine_digest_retry_does_not_leak_content_digest_across_303_redirect
 #[test]
 fn execute_machine_replay_preserves_all_cookie_header_values_in_cache_request_headers() {
     let mut core = empty_core();
-    core.cache = Some(HttpCache::new());
+    core.cache = Some(HttpCache::new().into_attached());
     let finalized = Mutex::new(FinalizedRequestState::new(
         Method::GET,
         BodyReplayability::Empty,
@@ -1995,7 +1994,7 @@ fn execute_machine_streaming_body_is_one_shot_and_rejects_automatic_content_dige
 #[test]
 fn execute_machine_replay_refreshes_cookie_jar_and_digest_nonce_count() {
     let mut core = empty_core();
-    core.cache = Some(HttpCache::new());
+    core.cache = Some(HttpCache::new().into_attached());
     let jar = CookieJar::new();
     let mut set_old = HeaderMap::new();
     set_old.insert(SET_COOKIE, HeaderValue::from_static("sid=old; Path=/"));
@@ -2428,16 +2427,21 @@ fn request_flow_decompress_head_skip_and_store_cached_response() {
 
     // 2. store_cached_response stores in HttpCache and preserves status, headers, and fragment.
     let cache = HttpCache::new();
-    core.cache = Some(cache.clone());
+    core.cache = Some(cache.clone().into_attached());
     let uri: Uri = "http://example.com/cached".parse().unwrap();
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=60"));
     resp_headers.insert(ETAG, HeaderValue::from_static("\"abc\""));
+    let now = cache.now();
     let processing = ResponseProcessing {
         method: Method::GET,
         uri: uri.clone(),
         request_headers: HeaderMap::new(),
-        request_time: std::time::Instant::now(),
+        cache_receipt: Some(CacheReceipt {
+            request_at: now,
+            received_at: now,
+            received_wall: core.wall_now_unix(),
+        }),
         read_timeout: None,
         no_decompression: false,
         bypass_cache: false,
@@ -2473,7 +2477,7 @@ fn execute_machine_bypass_cache_strips_hop_by_hop_headers_and_preserves_explicit
         &Bytes::from_static(b"cached"),
         &HeaderMap::new(),
     );
-    core.cache = Some(cache);
+    core.cache = Some(cache.into_attached());
 
     let mut headers = HeaderMap::new();
     headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
@@ -2770,7 +2774,11 @@ fn execute_machine_emits_response_processing_only_when_needed() {
 
     // 2. Bandwidth limiter requires ResponseProcessing.
     let mut bw_core = empty_core();
-    bw_core.bandwidth_limiter = Some(crate::bandwidth::BandwidthLimiter::new(1024));
+    bw_core.bandwidth_limiter = Some(
+        crate::bandwidth::BandwidthLimiter::new(1024)
+            .unwrap()
+            .into_attached(),
+    );
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &bw_core,
         base_input(Method::GET, "http://origin.example/bw"),
@@ -2795,7 +2803,7 @@ fn execute_machine_emits_response_processing_only_when_needed() {
 
     // 3. Enabled cache requires ResponseProcessing unless bypass_cache is set.
     let mut cache_core = empty_core();
-    cache_core.cache = Some(HttpCache::new());
+    cache_core.cache = Some(HttpCache::new().into_attached());
     let mut machine = ExecuteMachine::<_, crate::mode::SendMode>::new(
         &cache_core,
         base_input(Method::GET, "http://origin.example/cache"),
@@ -2934,14 +2942,13 @@ fn execute_machine_cache_request_time_and_revalidation_follow_bound_runtime_cloc
     use crate::runtime::fake::FakeRuntime;
 
     FakeRuntime::enter(|rt| {
-        let cache = HttpCache::new();
+        let cache = HttpCache::for_runtime::<FakeRuntime>();
 
         let mut core = empty_core();
-        core.capture_clock = crate::clock::capture_runtime_clock::<FakeRuntime>;
-        core.cache = Some(cache.clone());
+        core.cache = Some(cache.clone().into_attached());
         let uri = "http://origin.example/virtual-cache";
 
-        // 1. Fresh hop captures virtual request_time; storing after virtual delay
+        // 1. Fresh hop captures virtual request_at; storing after virtual delay
         //    accounts for response_delay in the cached entry's initial Age.
         let mut input = base_input(Method::GET, uri);
         input.timeouts = AttemptTimeouts::for_runtime::<FakeRuntime>(None, None);
@@ -2978,7 +2985,10 @@ fn execute_machine_cache_request_time_and_revalidation_follow_bound_runtime_cloc
         else {
             panic!("expected fresh cache entry");
         };
-        assert_eq!(hit.into_http_response_with(|b| b).headers()["age"], "6");
+        assert_eq!(
+            hit.into_http_response_with_at(cache.now(), |b| b).headers()["age"],
+            "6"
+        );
 
         // 2. Advance past max-age (6 + 14 = 20s) and verify 304 revalidation
         //    also uses ExecuteMachine's virtual request_time for response_delay.
@@ -3021,22 +3031,26 @@ fn execute_machine_304_revalidation_uses_runtime_wall_clock_in_send_and_local_mo
             let base_wall = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_600);
             rt.set_system_time(base_wall);
 
-            let cache = HttpCache::new();
+            let cache = HttpCache::for_runtime::<R>();
             let uri = "http://example.com/wall-reval";
             let parsed_uri: Uri = uri.parse().unwrap();
 
             let mut seed_headers = HeaderMap::new();
             seed_headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=10"));
             seed_headers.insert(ETAG, HeaderValue::from_static("\"v1\""));
-            cache.store_for_runtime::<R>(
+            let t0 = cache.now();
+            cache.store_at(
                 &Method::GET,
                 &parsed_uri,
                 StatusCode::OK,
                 &seed_headers,
                 &Bytes::from_static(b"cached-body"),
                 &HeaderMap::new(),
-                R::now(),
-                rt.unix_time(),
+                CacheReceipt {
+                    request_at: t0,
+                    received_at: t0,
+                    received_wall: rt.unix_time(),
+                },
             );
 
             // Expire entry monotonically (+10s -> wall is 00:00:10Z), then jump
@@ -3046,8 +3060,7 @@ fn execute_machine_304_revalidation_uses_runtime_wall_clock_in_send_and_local_mo
 
             let mut core = empty_core();
             core.wall_now = R::system_time;
-            core.capture_clock = crate::clock::capture_runtime_clock::<R>;
-            core.cache = Some(cache);
+            core.cache = Some(cache.into_attached());
 
             let input = ExecuteInput::<M> {
                 method: Method::GET,
@@ -3862,11 +3875,10 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
             // 7. 304 Not Modified (`CacheRevalidated`) preserves received_at both when the
             //    304 carries Retry-After and when the stored entry carries Retry-After, and
             //    `CacheStaleIfError` captures received_at when the stale entry carries Retry-After.
-            let cache = HttpCache::new();
+            let cache = HttpCache::for_runtime::<R>();
             let mut cache_core = empty_core();
             cache_core.wall_now = R::system_time;
-            cache_core.capture_clock = crate::clock::capture_runtime_clock::<R>;
-            cache_core.cache = Some(cache.clone());
+            cache_core.cache = Some(cache.clone().into_attached());
             let mut stale_headers = HeaderMap::new();
             stale_headers.insert(ETAG, HeaderValue::from_static("\"v1\""));
             stale_headers.insert(
@@ -3874,15 +3886,21 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 HeaderValue::from_static("max-age=1, stale-if-error=60"),
             );
             stale_headers.insert(RETRY_AFTER, HeaderValue::from_static("7"));
-            cache.store_for_runtime::<R>(
+            let t0 = cache.now();
+            cache.store_at(
                 &Method::GET,
                 &uri,
                 StatusCode::NOT_IMPLEMENTED,
                 &stale_headers,
                 &Bytes::from_static(b"cached-501"),
                 &HeaderMap::new(),
-                R::now(),
-                crate::core::time::UnixTime::from_system_time_saturating(R::system_time()),
+                CacheReceipt {
+                    request_at: t0,
+                    received_at: t0,
+                    received_wall: crate::core::time::UnixTime::from_system_time_saturating(
+                        R::system_time(),
+                    ),
+                },
             );
             rt.advance(Duration::from_secs(5)); // now stale, within stale-if-error window
 
@@ -4089,15 +4107,21 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
             let mut plain_cached_headers = HeaderMap::new();
             plain_cached_headers.insert(ETAG, HeaderValue::from_static("\"p1\""));
             plain_cached_headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=1"));
-            cache.store_for_runtime::<R>(
+            let t_plain = cache.now();
+            cache.store_at(
                 &Method::GET,
                 &plain_uri,
                 StatusCode::OK,
                 &plain_cached_headers,
                 &Bytes::from_static(b"cached-200"),
                 &HeaderMap::new(),
-                R::now(),
-                crate::core::time::UnixTime::from_system_time_saturating(R::system_time()),
+                CacheReceipt {
+                    request_at: t_plain,
+                    received_at: t_plain,
+                    received_wall: crate::core::time::UnixTime::from_system_time_saturating(
+                        R::system_time(),
+                    ),
+                },
             );
             rt.advance(Duration::from_secs(5)); // stale
             for with_hop_by_hop_ra in [true, false] {
@@ -4213,7 +4237,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
 }
 
 #[test]
-fn execute_machine_destroyed_cache_clock_revalidates_or_misses_without_stale_if_error() {
+fn execute_machine_runtime_and_system_cache_clock_domains_are_isolated() {
     use crate::runtime::RuntimeCompletion;
     use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
 
@@ -4222,57 +4246,49 @@ fn execute_machine_destroyed_cache_clock_revalidates_or_misses_without_stale_if_
         R: RuntimeCompletion,
         M: ExecutionMode,
     {
-        let cache = HttpCache::new();
-        let val_uri = Uri::from_static("http://example.test/destroyed-val");
-        let noval_uri = Uri::from_static("http://example.test/destroyed-noval");
+        let system_cache = HttpCache::new();
+        let sys_uri = Uri::from_static("http://example.test/sys-cache");
+        let rt_uri = Uri::from_static("http://example.test/rt-cache");
 
-        // Populate entries in one scoped runtime instance, then destroy that scope.
-        enter(Box::new({
-            let cache = cache.clone();
-            let val_uri = val_uri.clone();
-            let noval_uri = noval_uri.clone();
-            move |rt| {
-                let mut val_headers = HeaderMap::new();
-                val_headers.insert(
-                    CACHE_CONTROL,
-                    HeaderValue::from_static("max-age=60, stale-if-error=300"),
-                );
-                val_headers.insert(ETAG, HeaderValue::from_static("\"d1\""));
-                cache.store_for_runtime::<R>(
-                    &Method::GET,
-                    &val_uri,
-                    StatusCode::OK,
-                    &val_headers,
-                    &Bytes::from_static(b"from-dead-rt-val"),
-                    &HeaderMap::new(),
-                    R::now(),
-                    rt.unix_time(),
-                );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static("max-age=10, stale-if-error=20"),
+        );
+        headers.insert(ETAG, HeaderValue::from_static("\"d1\""));
+        system_cache.store(
+            &Method::GET,
+            &sys_uri,
+            StatusCode::OK,
+            &headers,
+            &Bytes::from_static(b"sys-body"),
+            &HeaderMap::new(),
+        );
 
-                let mut noval_headers = HeaderMap::new();
-                noval_headers.insert(
-                    CACHE_CONTROL,
-                    HeaderValue::from_static("max-age=60, stale-if-error=300"),
-                );
-                cache.store_for_runtime::<R>(
-                    &Method::GET,
-                    &noval_uri,
-                    StatusCode::OK,
-                    &noval_headers,
-                    &Bytes::from_static(b"from-dead-rt-noval"),
-                    &HeaderMap::new(),
-                    R::now(),
-                    rt.unix_time(),
-                );
-            }
-        }));
-
-        // In a fresh runtime instance, the writing clock is destroyed:
         enter(Box::new(move |rt| {
-            let mut core = empty_core();
-            core.wall_now = R::system_time;
-            core.capture_clock = crate::clock::capture_runtime_clock::<R>;
-            core.cache = Some(cache.clone());
+            let rt_cache = HttpCache::for_runtime::<R>();
+            let t0 = rt_cache.now();
+            rt_cache.store_at(
+                &Method::GET,
+                &rt_uri,
+                StatusCode::OK,
+                &headers,
+                &Bytes::from_static(b"rt-body"),
+                &HeaderMap::new(),
+                CacheReceipt {
+                    request_at: t0,
+                    received_at: t0,
+                    received_wall: rt.unix_time(),
+                },
+            );
+
+            let mut sys_core = empty_core();
+            sys_core.wall_now = R::system_time;
+            sys_core.cache = Some(system_cache.clone().into_attached());
+
+            let mut rt_core = empty_core();
+            rt_core.wall_now = R::system_time;
+            rt_core.cache = Some(rt_cache.clone().into_attached());
 
             let make_input = |uri: &Uri| ExecuteInput::<M> {
                 method: Method::GET,
@@ -4292,71 +4308,39 @@ fn execute_machine_destroyed_cache_clock_revalidates_or_misses_without_stale_if_
                 retry_peers: None,
             };
 
-            // 1. No validators -> Miss (unconditional dispatch, no conditional
-            //    headers, and stale-if-error disabled on transport error).
-            let mut miss_machine = ExecuteMachine::<_, M>::new(&core, make_input(&noval_uri), mode);
-            let ExecuteAction::Dispatch(dispatched) = miss_machine.step(ExecuteEvent::Start) else {
-                panic!("destroyed-clock entry without validators must dispatch unconditionally");
-            };
-            assert!(!dispatched.request.headers().contains_key(IF_NONE_MATCH));
-            assert!(
-                !dispatched
-                    .request
-                    .headers()
-                    .contains_key(http::header::IF_MODIFIED_SINCE)
-            );
-            let ExecuteAction::Finish {
-                result: Err(miss_err),
-                ..
-            } = miss_machine.step(ExecuteEvent::Dispatched(Err(AioductError::Timeout)))
-            else {
-                panic!("destroyed-clock entry without validators must not serve stale-if-error");
-            };
-            assert!(matches!(miss_err, AioductError::Timeout));
+            // Advance runtime clock by 35s: SystemClock cache remains Fresh, while
+            // runtime-bound cache is past both max-age(10) and stale-if-error(20).
+            rt.advance(Duration::from_secs(35));
 
-            // 2a. With validator + stale-if-error: sends If-None-Match, rejects stale-if-error
-            //     on transport error (surfaces Timeout instead of unverified stale content).
-            let mut err_machine = ExecuteMachine::<_, M>::new(&core, make_input(&val_uri), mode);
-            let ExecuteAction::Dispatch(dispatched) = err_machine.step(ExecuteEvent::Start) else {
-                panic!("destroyed-clock entry with ETag must dispatch conditional request");
+            let mut sys_machine =
+                ExecuteMachine::<_, M>::new(&sys_core, make_input(&sys_uri), mode);
+            let ExecuteAction::Finish {
+                result: Ok(sys_hit),
+                ..
+            } = sys_machine.step(ExecuteEvent::Start)
+            else {
+                panic!("SystemClock cache must remain fresh when virtual runtime advances");
+            };
+            assert_eq!(sys_hit.source, ResponseSource::CacheHit);
+
+            let mut expired_machine =
+                ExecuteMachine::<_, M>::new(&rt_core, make_input(&rt_uri), mode);
+            let ExecuteAction::Dispatch(dispatched) = expired_machine.step(ExecuteEvent::Start)
+            else {
+                panic!("expired runtime cache with ETag must dispatch conditional request");
             };
             assert_eq!(dispatched.request.headers()[IF_NONE_MATCH], "\"d1\"");
             let ExecuteAction::Finish {
                 result: Err(err), ..
-            } = err_machine.step(ExecuteEvent::Dispatched(Err(AioductError::Timeout)))
+            } = expired_machine.step(ExecuteEvent::Dispatched(Err(AioductError::Timeout)))
             else {
-                panic!("destroyed-clock entry must not serve stale-if-error on transport error");
+                panic!("past stale-if-error window must surface transport error");
             };
             assert!(matches!(err, AioductError::Timeout));
 
-            // 2b. With validator + stale-if-error: also rejects stale-if-error on
-            //     HTTP 503 status (forwards the 503 response rather than stale body).
-            let mut err_503_machine =
-                ExecuteMachine::<_, M>::new(&core, make_input(&val_uri), mode);
-            let ExecuteAction::Dispatch(dispatched_503) = err_503_machine.step(ExecuteEvent::Start)
-            else {
-                panic!("destroyed-clock entry with ETag must dispatch conditional request");
-            };
-            assert_eq!(dispatched_503.request.headers()[IF_NONE_MATCH], "\"d1\"");
-            let resp_503 = http::Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .body(M::empty_body())
-                .unwrap();
-            let ExecuteAction::Finish {
-                result: Ok(pending_503),
-                ..
-            } = err_503_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
-                resp_503,
-                val_uri.clone(),
-            ))))
-            else {
-                panic!("destroyed-clock entry must return 503 instead of serving stale-if-error");
-            };
-            assert_eq!(pending_503.status(), StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(pending_503.source, ResponseSource::Transport);
-
-            // 3. With validator + 304 Not Modified: refreshes onto the new live clock.
-            let mut reval_machine = ExecuteMachine::<_, M>::new(&core, make_input(&val_uri), mode);
+            // 304 Not Modified refreshes the runtime cache cleanly.
+            let mut reval_machine =
+                ExecuteMachine::<_, M>::new(&rt_core, make_input(&rt_uri), mode);
             assert!(matches!(
                 reval_machine.step(ExecuteEvent::Start),
                 ExecuteAction::Dispatch(_)
@@ -4373,7 +4357,7 @@ fn execute_machine_destroyed_cache_clock_revalidates_or_misses_without_stale_if_
                 ..
             } = reval_machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
                 resp_304,
-                val_uri.clone(),
+                rt_uri.clone(),
             ))))
             else {
                 panic!("expected CacheRevalidated Finish");
@@ -4381,14 +4365,13 @@ fn execute_machine_destroyed_cache_clock_revalidates_or_misses_without_stale_if_
             assert_eq!(pending.source, ResponseSource::CacheRevalidated);
             assert_eq!(pending.headers()[AGE], "2");
 
-            // 4. Subsequent request on the new runtime hits the refreshed entry cleanly.
             rt.advance(Duration::from_secs(5));
-            let mut hit_machine = ExecuteMachine::<_, M>::new(&core, make_input(&val_uri), mode);
+            let mut hit_machine = ExecuteMachine::<_, M>::new(&rt_core, make_input(&rt_uri), mode);
             let ExecuteAction::Finish {
                 result: Ok(hit), ..
             } = hit_machine.step(ExecuteEvent::Start)
             else {
-                panic!("revalidated entry must now serve Fresh CacheHit on live clock");
+                panic!("revalidated entry must now serve Fresh CacheHit");
             };
             assert_eq!(hit.source, ResponseSource::CacheHit);
             assert_eq!(hit.headers()[AGE], "7");
@@ -4416,14 +4399,13 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
         enter(Box::new(move |rt| {
             let uri = Uri::from_static("http://example.com/resource");
 
-            // 1. Async RFC 9421 signing delay (10s) refreshes `cache.request_time`
-            //    to post-signing instant `t_after_sign` when `ExecuteAction::Dispatch`
-            //    is emitted (even without a driver `CacheRequestTime` stamp).
-            let cache = HttpCache::new();
+            // 1. Async RFC 9421 signing delay (10s) refreshes `cache.request_at`
+            //    to post-signing MonoTime `t_after_sign` when `ExecuteAction::Dispatch`
+            //    is emitted (even without a driver `CacheReceipt` stamp).
+            let cache = HttpCache::for_runtime::<R>();
             let mut sign_core = empty_core();
             sign_core.wall_now = R::system_time;
-            sign_core.capture_clock = crate::clock::capture_runtime_clock::<R>;
-            sign_core.cache = Some(cache.clone());
+            sign_core.cache = Some(cache.clone().into_attached());
             let sig_cfg = MessageSignatureConfig::new("sig1")
                 .unwrap()
                 .component(MessageSignatureComponent::method());
@@ -4454,7 +4436,7 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
                 panic!("expected SignRequest action");
             };
             rt.advance(Duration::from_secs(10));
-            let t_after_sign = rt.now();
+            let t_after_sign = cache.now();
             let signed = rt
                 .block_on(sign_action.signature.sign_for_mode::<M>())
                 .unwrap();
@@ -4464,7 +4446,7 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
             ));
             assert!(machine.needs_cache_request_time());
 
-            // Advance 1s wire RTT; without CacheRequestTime stamp, request_time
+            // Advance 1s wire RTT; without CacheReceipt stamp, request_at
             // must equal `t_after_sign` (not `t0` 10s earlier).
             rt.advance(Duration::from_secs(1));
             let resp_200 = http::Response::builder()
@@ -4483,16 +4465,19 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
                 panic!("expected Finish(Ok(pending))");
             };
             let processing = pending.processing.expect("cache enabled -> processing");
-            assert_eq!(processing.request_time, t_after_sign);
+            assert_eq!(
+                processing.cache_receipt.expect("cache receipt").request_at,
+                t_after_sign
+            );
 
             // 2. Digest 401 + body drain (12s) + Digest signing (3s) refreshes
-            //    `cache.request_time` to post-challenge instant `t_after_digest`,
-            //    and a stamped `CacheRequestTime` overrides it and is stripped
+            //    `cache.request_at` to post-challenge `t_after_digest_sign`,
+            //    and a stamped `CacheReceipt` overrides it and is stripped
             //    from `Response::extensions()`.
+            let digest_cache = HttpCache::for_runtime::<R>();
             let mut digest_core = empty_core();
             digest_core.wall_now = R::system_time;
-            digest_core.capture_clock = crate::clock::capture_runtime_clock::<R>;
-            digest_core.cache = Some(HttpCache::new());
+            digest_core.cache = Some(digest_cache.clone().into_attached());
             digest_core.digest_auth = Some(DigestAuth::new("alice".to_owned(), random_password()));
             digest_core.message_signature = sign_core.message_signature.clone();
 
@@ -4542,7 +4527,7 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
                 panic!("expected Digest SignRequest");
             };
             rt.advance(Duration::from_secs(3));
-            let t_after_digest_sign = rt.now();
+            let t_after_digest_sign = digest_cache.now();
             let signed1 = rt.block_on(s1.signature.sign_for_mode::<M>()).unwrap();
             assert!(matches!(
                 dm.step(ExecuteEvent::Signed(Ok(signed1))),
@@ -4551,19 +4536,22 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
             assert!(dm.needs_cache_request_time());
 
             // Simulate additional pre-send pool/dial wait (7s), then winning
-            // wire send stamped with `CacheRequestTime(t_wire_send)`.
+            // wire send stamped with `CacheReceipt`.
             rt.advance(Duration::from_secs(7));
-            let t_wire_send = rt.now();
+            let t_wire_send = digest_cache.now();
             assert!(t_wire_send > t_after_digest_sign);
             rt.advance(Duration::from_secs(1));
+            let t_wire_recv = digest_cache.now();
             let mut resp_ok = http::Response::builder()
                 .status(StatusCode::OK)
                 .header(CACHE_CONTROL, "public, max-age=60")
                 .body(M::empty_body())
                 .unwrap();
-            resp_ok
-                .extensions_mut()
-                .insert(CacheRequestTime(t_wire_send));
+            resp_ok.extensions_mut().insert(CacheReceipt {
+                request_at: t_wire_send,
+                received_at: t_wire_recv,
+                received_wall: rt.unix_time(),
+            });
             let ExecuteAction::Finish {
                 result: Ok(pending_ok),
                 ..
@@ -4578,18 +4566,21 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
                 pending_ok
                     .response
                     .extensions()
-                    .get::<CacheRequestTime>()
+                    .get::<CacheReceipt>()
                     .is_none(),
-                "CacheRequestTime must be stripped from returned response"
+                "CacheReceipt must be stripped from returned response"
             );
-            assert_eq!(
-                pending_ok.processing.expect("processing").request_time,
-                t_wire_send
-            );
+            let receipt_ok = pending_ok
+                .processing
+                .expect("processing")
+                .cache_receipt
+                .expect("cache receipt");
+            assert_eq!(receipt_ok.request_at, t_wire_send);
+            assert_eq!(receipt_ok.received_at, t_wire_recv);
 
-            // 2b. Companion Digest retry WITHOUT `CacheRequestTime` stamp:
+            // 2b. Companion Digest retry WITHOUT `CacheReceipt` stamp:
             //     verifies `finish_prepare_digest_dispatch` refreshes
-            //     `cache.request_time` to `t_after_digest_sign` on its own.
+            //     `cache.request_at` to `t_after_digest_sign_u` on its own.
             let digest_input_unstamped = ExecuteInput::<M> {
                 method: Method::GET,
                 original_uri: uri.clone(),
@@ -4639,7 +4630,7 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
                 panic!("expected Digest SignRequest");
             };
             rt.advance(Duration::from_secs(3));
-            let t_after_digest_sign_u = rt.now();
+            let t_after_digest_sign_u = digest_cache.now();
             let signed1_u = rt.block_on(s1_u.signature.sign_for_mode::<M>()).unwrap();
             assert!(matches!(
                 dm_unstamped.step(ExecuteEvent::Signed(Ok(signed1_u))),
@@ -4662,29 +4653,39 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
                 panic!("expected Finish after unstamped Digest retry");
             };
             assert_eq!(
-                pending_ok_u.processing.expect("processing").request_time,
+                pending_ok_u
+                    .processing
+                    .expect("processing")
+                    .cache_receipt
+                    .expect("cache receipt")
+                    .request_at,
                 t_after_digest_sign_u
             );
 
-            // 3. 304 Not Modified revalidation uses stamped `CacheRequestTime`
+            // 3. 304 Not Modified revalidation uses stamped `CacheReceipt`
             //    for RFC 9111 `response_delay` and strips it from `superseded`.
-            let reval_cache = HttpCache::new();
+            let reval_cache = HttpCache::for_runtime::<R>();
             let mut reval_core = empty_core();
             reval_core.wall_now = R::system_time;
-            reval_core.capture_clock = crate::clock::capture_runtime_clock::<R>;
-            reval_core.cache = Some(reval_cache.clone());
+            reval_core.cache = Some(reval_cache.clone().into_attached());
             let mut stored_headers = HeaderMap::new();
             stored_headers.insert(ETAG, HeaderValue::from_static("\"e1\""));
             stored_headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=1"));
-            reval_cache.store_for_runtime::<R>(
+            let t_seed = reval_cache.now();
+            reval_cache.store_at(
                 &Method::GET,
                 &uri,
                 StatusCode::OK,
                 &stored_headers,
                 &Bytes::from_static(b"body"),
                 &HeaderMap::new(),
-                R::now(),
-                crate::core::time::UnixTime::from_system_time_saturating(R::system_time()),
+                CacheReceipt {
+                    request_at: t_seed,
+                    received_at: t_seed,
+                    received_wall: crate::core::time::UnixTime::from_system_time_saturating(
+                        R::system_time(),
+                    ),
+                },
             );
             rt.advance(Duration::from_secs(5)); // stale
 
@@ -4712,7 +4713,7 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
             ));
             // 20s pre-send wait, then wire send at `t_reval_send`, then 2s wire RTT.
             rt.advance(Duration::from_secs(20));
-            let t_reval_send = rt.now();
+            let t_reval_send = reval_cache.now();
             rt.advance(Duration::from_secs(2));
             let mut resp_304 = http::Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
@@ -4720,9 +4721,11 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
                 .header(CACHE_CONTROL, "max-age=60")
                 .body(M::empty_body())
                 .unwrap();
-            resp_304
-                .extensions_mut()
-                .insert(CacheRequestTime(t_reval_send));
+            resp_304.extensions_mut().insert(CacheReceipt {
+                request_at: t_reval_send,
+                received_at: reval_cache.now(),
+                received_wall: rt.unix_time(),
+            });
             let ExecuteAction::Finish {
                 result: Ok(revalidated),
                 observation: Some(FinishObservation::CacheRevalidated { superseded }),
@@ -4734,14 +4737,168 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
                 panic!("expected CacheRevalidated");
             };
             assert!(
-                superseded.extensions().get::<CacheRequestTime>().is_none(),
-                "CacheRequestTime must be stripped from superseded 304 response"
+                superseded.extensions().get::<CacheReceipt>().is_none(),
+                "CacheReceipt must be stripped from superseded 304 response"
             );
             assert_eq!(
                 revalidated.headers()[AGE],
                 "2",
                 "revalidated Age must reflect 2s wire RTT, not 22s including pre-send wait"
             );
+        }));
+    }
+
+    run::<FakeRuntime, SendMode>(ExecuteMode::Send, |f| FakeRuntime::enter(f));
+    run::<FakeLocalRuntime, LocalMode>(ExecuteMode::Local, |f| FakeLocalRuntime::enter(f));
+}
+
+#[test]
+fn execute_machine_post_303_get_with_deferred_defaults_skips_post_cache_and_enables_get_cache() {
+    fn run<R, M>(mode: ExecuteMode, enter: impl FnOnce(Box<dyn FnOnce(&FakeHandle)>))
+    where
+        R: RuntimeCompletion,
+        M: ExecutionMode,
+    {
+        enter(Box::new(move |rt| {
+            let post_uri = Uri::from_static("http://example.test/items");
+            let get_uri = Uri::from_static("http://example.test/items/42");
+            let cache = HttpCache::for_runtime::<R>();
+
+            // Pre-populate the POST target URI so we verify RFC 9111 §4.4
+            // invalidation still fires even when POST skips cache storage.
+            let mut seed_headers = HeaderMap::new();
+            seed_headers.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=60"));
+            cache.store_at(
+                &Method::GET,
+                &post_uri,
+                StatusCode::OK,
+                &seed_headers,
+                &Bytes::from_static(b"old-list"),
+                &HeaderMap::new(),
+                CacheReceipt {
+                    request_at: cache.now(),
+                    received_at: cache.now(),
+                    received_wall: rt.unix_time(),
+                },
+            );
+            assert_eq!(cache.len(), 1);
+
+            let mut core = empty_core();
+            core.wall_now = R::system_time;
+            core.cache = Some(cache.clone().into_attached());
+            core.redirect_policy = RedirectPolicy::Limited(3);
+            let mut default_headers = HeaderMap::new();
+            default_headers.insert("x-default", HeaderValue::from_static("from-client"));
+            let (defaults, with_ae, has_framing) =
+                precompute_default_headers(default_headers, None);
+            core.default_headers = defaults;
+            core.default_headers_with_accept_encoding = with_ae;
+            core.default_headers_has_framing = has_framing;
+
+            // Hop 0: POST with empty caller headers -> `defaults_deferred == true`
+            // and `needs_cache_request_time() == false`.
+            let input = ExecuteInput::<M> {
+                method: Method::POST,
+                original_uri: post_uri.clone(),
+                headers: HeaderMap::new(),
+                body: Some(RequestBody::Buffered(Bytes::from_static(b"create"))),
+                version: None,
+                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::Auto,
+                automatic_content_digest: false,
+                original_fragment: None,
+                finalized_request: None,
+                retry_peers: None,
+            };
+            let mut machine = ExecuteMachine::<_, M>::new(&core, input, mode);
+            let ExecuteAction::Dispatch(post_dispatch) = machine.step(ExecuteEvent::Start) else {
+                panic!("expected Dispatch for POST");
+            };
+            assert_eq!(post_dispatch.request.method(), &Method::POST);
+            assert_eq!(
+                post_dispatch.request.headers().get("x-default"),
+                Some(&HeaderValue::from_static("from-client"))
+            );
+            assert!(
+                !machine.needs_cache_request_time(),
+                "POST must not request CacheReceipt timestamping"
+            );
+
+            // 303 See Other to GET target -> invalidates POST URI and transitions
+            // to DiscardBody -> GET hop with materialized defaults and cache enabled.
+            let resp_303 = http::Response::builder()
+                .status(StatusCode::SEE_OTHER)
+                .header(LOCATION, "/items/42")
+                .body(M::empty_body())
+                .unwrap();
+            let ExecuteAction::DiscardBody(_) = machine.step(ExecuteEvent::Dispatched(Ok(
+                Response::from_boxed(resp_303, post_uri.clone()),
+            ))) else {
+                panic!("expected DiscardBody for 303 redirect");
+            };
+            assert!(
+                cache.is_empty(),
+                "POST 303 response must still invalidate cached POST target URI"
+            );
+
+            let ExecuteAction::Dispatch(get_dispatch) =
+                machine.step(ExecuteEvent::BodyDiscarded(Ok(0)))
+            else {
+                panic!("expected Dispatch for redirected GET");
+            };
+            assert_eq!(get_dispatch.request.method(), &Method::GET);
+            assert_eq!(
+                get_dispatch.request.headers().get("x-default"),
+                Some(&HeaderValue::from_static("from-client")),
+                "deferred default headers must be materialized on redirected GET"
+            );
+            assert!(
+                machine.needs_cache_request_time(),
+                "redirected GET must enable CacheReceipt timestamping"
+            );
+
+            let t_get_send = cache.now();
+            rt.advance(Duration::from_secs(2));
+            let t_get_recv = cache.now();
+            let mut resp_200 = http::Response::builder()
+                .status(StatusCode::OK)
+                .header(CACHE_CONTROL, "max-age=60")
+                .body(M::full_body(Bytes::from_static(b"item-42")))
+                .unwrap();
+            resp_200.extensions_mut().insert(CacheReceipt {
+                request_at: t_get_send,
+                received_at: t_get_recv,
+                received_wall: rt.unix_time(),
+            });
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } = machine.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                resp_200,
+                get_uri.clone(),
+            ))))
+            else {
+                panic!("expected Finish for redirected GET");
+            };
+            assert!(
+                pending
+                    .response
+                    .extensions()
+                    .get::<CacheReceipt>()
+                    .is_none(),
+                "CacheReceipt must be stripped from returned GET response"
+            );
+            let receipt = pending
+                .processing
+                .expect("cache processing enabled on redirected GET")
+                .cache_receipt
+                .expect("CacheReceipt must populate ResponseProcessing on redirected GET");
+            assert_eq!(receipt.request_at, t_get_send);
+            assert_eq!(receipt.received_at, t_get_recv);
         }));
     }
 

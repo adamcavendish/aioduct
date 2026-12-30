@@ -42,15 +42,15 @@ The `BandwidthLimiter` type is also available standalone for manual use cases (e
 
 ```rust,no_run
 use aioduct::BandwidthLimiter;
-use std::time::Duration;
 
-let limiter = BandwidthLimiter::new(100_000); // 100 KB/s
+let limiter = BandwidthLimiter::new(100_000)?; // 100 KB/s (ZeroLimit if 0)
 
 // Try to consume bytes (non-blocking)
 let granted = limiter.try_consume(8192);
 
 // Check how long to wait for more bytes
 let wait = limiter.wait_duration(8192);
+# Ok::<(), aioduct::AioductError>(())
 ```
 
 | Method | Description |
@@ -58,20 +58,32 @@ let wait = limiter.wait_duration(8192);
 | `try_consume(n)` | Consume up to `n` bytes, returns bytes actually granted (may be 0) |
 | `wait_duration(n)` | Duration to wait before `n` bytes become available |
 
-## Shared State
+## Shared State & Clock Domains
 
-`BandwidthLimiter` uses `Arc` internally, so cloning shares the same token bucket. This means the limit is enforced globally across all concurrent requests on the same client.
+`BandwidthLimiter<D>` and `RateLimiter<D>` each use a single internal `Arc`, so
+cloning shares the same token bucket and monotonic timeline across concurrent
+requests and clients.
 
-Both `BandwidthLimiter` and `RateLimiter` share one continuous OS monotonic
-clock across multi-thread Tokio (`RuntimeFlavor::MultiThread`),
-`BlockingTokioClient`, `smol`, `compio`, and standalone calls
-(`try_consume` / `try_acquire` / `wait_duration`). Calls driven on a
-`current_thread` Tokio runtime (whether paused or unpaused) are scoped to that
-runtime instance: standalone calls made inside that same runtime stay on its
-clock, whereas interleaving with another runtime or external-thread standalone
-calls re-anchors without crediting inter-call elapsed time and can starve
-refills. Use multi-thread Tokio, `BlockingTokioClient`, `smol`, or `compio`
-when concurrently sharing a limiter across runtimes or with external threads,
-and do **not** use `tokio::time::pause()` when sharing a `BandwidthLimiter` or
-`RateLimiter` across multiple clients or runtimes; paused Tokio clocks are only
-supported for single-client, single-runtime tests.
+- **Runtime-bound (`D = R`)**: Created with `BandwidthLimiter::for_runtime(...)`
+  / `RateLimiter::for_runtime(...)` (or via builder shortcuts
+  `.max_download_speed(...)` / `.max_requests_per_sec(...)`), and attached with
+  `.bandwidth_limiter(...)` / `.rate_limiter(...)`. They lazily anchor to `R`'s
+  monotonic clock and sleep on `R`'s timer, so paused/virtual clocks such as
+  `tokio::time::pause()` work deterministically.
+- **Cross-runtime system clock (`D = SystemClock`)**: Created with
+  `BandwidthLimiter::new(...)` / `RateLimiter::new(...)` and attached explicitly
+  with `.system_bandwidth_limiter(...)` / `.system_rate_limiter(...)`. They
+  sample the process-global OS monotonic clock and sleep on OS-monotonic timers,
+  so one limiter can be shared safely across Tokio (including
+  `BlockingTokioClient` and paused runtimes), `smol`, `compio`, and standalone
+  callers without clock conflation or busy-spinning.
+- **Attached store handle (`D = AttachedClock`)**: Returned by
+  `HttpEngine::bandwidth_limiter()` and `HttpEngine::rate_limiter()` for
+  inspection or standalone operations without permitting re-attachment (even
+  after cloning) to another builder.
+
+All constructors are fallible: zero limits return `AioductError::ZeroLimit`, and
+rate limits exceeding 1 token per nanosecond return
+`AioductError::InvalidConfig`. Do **not** use `tokio::time::pause()` when
+sharing a runtime-bound limiter across multiple Tokio runtimes; paused Tokio
+clocks are only supported for single-runtime tests.

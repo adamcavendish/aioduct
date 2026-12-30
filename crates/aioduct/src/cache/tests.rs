@@ -1,9 +1,7 @@
 use super::*;
 
 use std::sync::Arc;
-#[cfg(not(target_arch = "wasm32"))]
-use std::time::SystemTime;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{CACHE_CONTROL, ETAG, EXPIRES, LAST_MODIFIED};
@@ -136,7 +134,9 @@ fn test_cache_invalidation_on_post() {
 
 #[test]
 fn test_max_entries_eviction() {
-    let cache = HttpCache::with_config(CacheConfig { max_entries: 2 });
+    let cache = HttpCache::builder()
+        .in_memory_config(CacheConfig { max_entries: 2 })
+        .build();
     let mut headers = HeaderMap::new();
     headers.insert(CACHE_CONTROL, "max-age=3600".parse().unwrap());
 
@@ -686,12 +686,10 @@ fn test_cached_response_into_http_response() {
         headers: HeaderMap::new(),
         body: Bytes::from("resp"),
         age: Duration::from_secs(42),
-        captured_at: Instant::now(),
-        clock: EntryClock::system_monotonic(),
-        response_date: UnixTime::from_secs(1_700_000_000),
+        captured_at: MonoTime::ZERO,
         staleness: Duration::ZERO,
     };
-    let resp = cached.into_http_response_with(|body| body);
+    let resp = cached.into_http_response_with_at(MonoTime::ZERO, |body| body);
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get(AGE).unwrap().to_str().unwrap(), "42");
 }
@@ -953,7 +951,7 @@ fn stale_if_error_without_freshness_limit_does_not_reset_age() {
     else {
         panic!("expected a stale entry");
     };
-    assert!(!cached.within_stale_window(Duration::from_secs(30)));
+    assert!(!cached.within_stale_window_at(Duration::from_secs(30), cache.now()));
 }
 
 #[test]
@@ -990,8 +988,7 @@ fn test_poisoned_lock_put_is_noop() {
         status: StatusCode::OK,
         headers: HeaderMap::new(),
         body: Bytes::from("data"),
-        stored_at: Instant::now(),
-        clock: EntryClock::system_monotonic(),
+        received_at: MonoTime::ZERO,
         response_date: UnixTime::from_secs(1_700_000_000),
         max_age: Some(Duration::from_secs(60)),
         etag: None,
@@ -1210,9 +1207,11 @@ fn cache_capacity_applies_to_new_variants_only() {
     let mut headers = HeaderMap::new();
     headers.insert(CACHE_CONTROL, "max-age=60".parse().unwrap());
     for capacity in [0, 2] {
-        let cache = HttpCache::with_config(CacheConfig {
-            max_entries: capacity,
-        });
+        let cache = HttpCache::builder()
+            .in_memory_config(CacheConfig {
+                max_entries: capacity,
+            })
+            .build();
         for path in ["first", "second", "second"] {
             let uri = format!("http://example.com/{path}").parse().unwrap();
             cache.store(
@@ -1246,7 +1245,7 @@ fn cache_age_is_preserved_and_replaced_once() {
         );
         match cache.lookup(&Method::GET, &uri, &HeaderMap::new()) {
             CacheLookup::Fresh(cached) if age == 30 => {
-                let response = cached.into_http_response_with(|body| body);
+                let response = cached.into_http_response_with_at(cache.now(), |body| body);
                 assert_eq!(response.headers().get_all(AGE).iter().count(), 1);
                 assert!(
                     response.headers()[AGE]
@@ -1312,8 +1311,8 @@ fn stale_reuse_obeys_revalidation_directives_and_time_since_expiry() {
             panic!("expected validation for {restriction}");
         };
         assert_eq!(stale_if_error.is_some(), restriction.is_empty());
-        assert!(!cached.within_stale_window(Duration::from_secs(1)));
-        assert!(cached.within_stale_window(Duration::from_secs(10)));
+        assert!(!cached.within_stale_window_at(Duration::from_secs(1), cache.now()));
+        assert!(cached.within_stale_window_at(Duration::from_secs(10), cache.now()));
         headers.append(CACHE_CONTROL, "stale-while-revalidate=10".parse().unwrap());
         cache.store(
             &Method::GET,
@@ -1627,7 +1626,7 @@ fn delta_seconds_overflow_and_age_arithmetic_saturate_safely() {
     );
     match cache.lookup(&Method::GET, &stale_uri, &HeaderMap::new()) {
         CacheLookup::Stale { cached, .. } => {
-            let response = cached.into_http_response_with(|body| body);
+            let response = cached.into_http_response_with_at(cache.now(), |body| body);
             assert_eq!(
                 response.headers()[AGE].to_str().unwrap(),
                 u64::MAX.to_string()
@@ -1639,9 +1638,6 @@ fn delta_seconds_overflow_and_age_arithmetic_saturate_safely() {
     // Direct store entry at Duration::MAX verifies Age + elapsed saturates without panic or wrap.
     let store = InMemoryCacheStore::new(16);
     let max_uri: Uri = "http://example.com/duration-max-age".parse().unwrap();
-    let stored_at = Instant::now()
-        .checked_sub(Duration::from_secs(5))
-        .unwrap_or_else(Instant::now);
     store.put(
         &Method::GET,
         &max_uri,
@@ -1649,8 +1645,7 @@ fn delta_seconds_overflow_and_age_arithmetic_saturate_safely() {
             status: StatusCode::OK,
             headers: HeaderMap::new(),
             body: Bytes::from("max-age"),
-            stored_at,
-            clock: EntryClock::system_monotonic(),
+            received_at: MonoTime::ZERO,
             response_date: UnixTime::from_secs(1_700_000_000),
             max_age: Some(max_secs),
             etag: Some("\"max\"".to_owned()),
@@ -1662,12 +1657,15 @@ fn delta_seconds_overflow_and_age_arithmetic_saturate_safely() {
             request_vary_headers: Vec::new(),
         },
     );
-    let custom_cache = HttpCache::with_store(store);
+    let custom_cache = HttpCache::with_store_and_clock(
+        store,
+        MonoClock::from_mono_fn(|| MonoTime::ZERO.plus(Duration::from_secs(5))),
+    );
     match custom_cache.lookup(&Method::GET, &max_uri, &HeaderMap::new()) {
         CacheLookup::Stale { cached, .. } => {
             assert_eq!(cached.age, Duration::MAX);
-            assert!(cached.within_stale_window(Duration::MAX));
-            let response = cached.into_http_response_with(|body| body);
+            assert!(cached.within_stale_window_at(Duration::MAX, custom_cache.now()));
+            let response = cached.into_http_response_with_at(custom_cache.now(), |body| body);
             assert_eq!(
                 response.headers()[AGE].to_str().unwrap(),
                 u64::MAX.to_string()
@@ -2052,7 +2050,7 @@ fn revalidate_304_merges_headers_freshens_store_and_enforces_exclusions() {
     not_modified.insert(PROXY_AUTHENTICATE, "Basic realm=\"p\"".parse().unwrap());
 
     let updated = cache.revalidate(&Method::GET, &uri, cached, &not_modified, &HeaderMap::new());
-    let resp = updated.into_http_response_with(|body| body);
+    let resp = updated.into_http_response_with_at(cache.now(), |body| body);
 
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()[CACHE_CONTROL], "max-age=3600");
@@ -2314,12 +2312,10 @@ fn into_http_response_overwrites_stale_age_header() {
         headers,
         body: Bytes::from_static(b"ok"),
         age: Duration::from_secs(42),
-        captured_at: Instant::now(),
-        clock: EntryClock::system_monotonic(),
-        response_date: UnixTime::from_secs(1_700_000_000),
+        captured_at: MonoTime::ZERO,
         staleness: Duration::ZERO,
     };
-    let resp = cached.into_http_response_with(|body| body);
+    let resp = cached.into_http_response_with_at(MonoTime::ZERO, |body| body);
     assert_eq!(resp.headers().get_all(AGE).iter().count(), 1);
     assert_eq!(resp.headers()[AGE], "42");
 }
@@ -2334,23 +2330,92 @@ async fn into_http_response_send_and_local_modes_preserve_body_and_age() {
         headers: HeaderMap::new(),
         body: Bytes::from_static(b"cached body"),
         age: Duration::from_secs(7),
-        captured_at: Instant::now(),
-        clock: EntryClock::system_monotonic(),
-        response_date: UnixTime::from_secs(1_700_000_000),
+        captured_at: MonoTime::ZERO,
         staleness: Duration::ZERO,
     };
 
-    let send_resp = make_cached().into_http_response::<crate::mode::SendMode>();
+    let send_resp = make_cached().into_http_response_at::<crate::mode::SendMode>(MonoTime::ZERO);
     assert_eq!(send_resp.status(), StatusCode::OK);
     assert_eq!(send_resp.headers()[AGE], "7");
     let send_bytes = send_resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&send_bytes[..], b"cached body");
 
-    let local_resp = make_cached().into_http_response::<crate::mode::LocalMode>();
+    let local_resp = make_cached().into_http_response_at::<crate::mode::LocalMode>(MonoTime::ZERO);
     assert_eq!(local_resp.status(), StatusCode::OK);
     assert_eq!(local_resp.headers()[AGE], "7");
     let local_bytes = local_resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&local_bytes[..], b"cached body");
+}
+
+#[test]
+fn cache_builder_config_store_and_debug() {
+    let default_builder = HttpCacheBuilder::default();
+    assert!(format!("{default_builder:?}").contains("in_memory_config"));
+    let default_cache = default_builder.build();
+    assert!(default_cache.is_system_clock());
+    assert!(default_cache.is_empty());
+
+    let builder = HttpCache::builder()
+        .store(InMemoryCacheStore::new(8))
+        .in_memory_config(CacheConfig { max_entries: 1 });
+    assert!(format!("{builder:?}").contains("in_memory_config"));
+    let cache = builder.build();
+    assert!(cache.is_system_clock());
+    assert!(cache.is_empty());
+    let mut headers = HeaderMap::new();
+    headers.insert(CACHE_CONTROL, "max-age=60".parse().unwrap());
+    cache.store(
+        &Method::GET,
+        &"http://example.com/a".parse().unwrap(),
+        StatusCode::OK,
+        &headers,
+        &Bytes::from_static(b"a"),
+        &HeaderMap::new(),
+    );
+    cache.store(
+        &Method::GET,
+        &"http://example.com/b".parse().unwrap(),
+        StatusCode::OK,
+        &headers,
+        &Bytes::from_static(b"b"),
+        &HeaderMap::new(),
+    );
+    assert_eq!(
+        cache.len(),
+        1,
+        "in_memory_config(max_entries: 1) must replace prior store"
+    );
+
+    let custom_builder = HttpCache::builder()
+        .in_memory_config(CacheConfig { max_entries: 0 })
+        .store(InMemoryCacheStore::new(8));
+    assert!(format!("{custom_builder:?}").contains("<custom>"));
+    let custom_cache = custom_builder.build();
+    assert!(custom_cache.is_system_clock());
+    custom_cache.store(
+        &Method::GET,
+        &"http://example.com/c".parse().unwrap(),
+        StatusCode::OK,
+        &headers,
+        &Bytes::from_static(b"c"),
+        &HeaderMap::new(),
+    );
+    assert_eq!(
+        custom_cache.len(),
+        1,
+        "store(...) must replace prior in_memory_config(max_entries: 0)"
+    );
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::runtime::fake::FakeRuntime;
+
+        let rt_cache = HttpCache::builder()
+            .in_memory_config(CacheConfig { max_entries: 4 })
+            .build_for_runtime::<FakeRuntime>();
+        assert!(!rt_cache.is_system_clock());
+        assert!(rt_cache.is_empty());
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2358,39 +2423,19 @@ async fn into_http_response_send_and_local_modes_preserve_body_and_age() {
 fn virtual_clock_controls_freshness_stale_windows_age_and_response_delay() {
     use crate::runtime::fake::FakeRuntime;
 
-    FakeRuntime::enter(|rt| {
-        // 1. Entries written on SystemMonotonic (both via `HttpCache::store`
-        //    and direct `CacheStore::put`) stay on SystemMonotonic without
-        //    implicit migration onto `FakeRuntime` even when `FakeRuntime`
-        //    advances far ahead.
-        let store = InMemoryCacheStore::new(16);
-        let direct_uri: Uri = "http://example.com/direct-system".parse().unwrap();
-        store.put(
-            &Method::GET,
-            &direct_uri,
-            CacheEntry {
-                status: StatusCode::OK,
-                headers: HeaderMap::new(),
-                body: Bytes::from_static(b"direct-body"),
-                stored_at: Instant::now(),
-                clock: EntryClock::system_monotonic(),
-                response_date: UnixTime::from_secs(1_700_000_000),
-                max_age: Some(Duration::from_secs(60)),
-                etag: Some("\"direct-v1\"".to_owned()),
-                last_modified: None,
-                no_cache: false,
-                initial_age: Duration::ZERO,
-                stale_while_revalidate: None,
-                stale_if_error: None,
-                request_vary_headers: Vec::new(),
-            },
-        );
+    // Constructing outside `FakeRuntime::enter` must not call `FakeRuntime::now()`.
+    let runtime_cache = HttpCache::for_runtime::<FakeRuntime>();
+    let system_cache = HttpCache::new();
+    assert!(!runtime_cache.is_system_clock());
+    assert!(system_cache.is_system_clock());
 
-        let cache = HttpCache::with_store(store);
+    FakeRuntime::enter(|rt| {
+        // 1. System-clock cache entries stay on the process-global OS monotonic
+        //    clock and are unaffected by `FakeRuntime` virtual advances.
         let wall_uri: Uri = "http://example.com/wall-stored".parse().unwrap();
         let mut wall_headers = HeaderMap::new();
         wall_headers.insert(CACHE_CONTROL, "max-age=60".parse().unwrap());
-        cache.store(
+        system_cache.store(
             &Method::GET,
             &wall_uri,
             StatusCode::OK,
@@ -2399,33 +2444,30 @@ fn virtual_clock_controls_freshness_stale_windows_age_and_response_delay() {
             &HeaderMap::new(),
         );
 
-        // Diverge FakeRuntime far ahead: SystemMonotonic entries must NOT expire
-        // or inherit FakeRuntime's +600s offset.
         rt.advance(Duration::from_secs(600));
-        let client_clone = cache.clone();
-        for handle in [&cache, &client_clone] {
+        let system_clone = system_cache.clone();
+        for handle in [&system_cache, &system_clone] {
             let CacheLookup::Fresh(wall_hit) =
                 handle.lookup(&Method::GET, &wall_uri, &HeaderMap::new())
             else {
-                panic!("SystemMonotonic entry must remain fresh without migrating to FakeRuntime");
+                panic!("SystemClock cache entry must remain fresh during FakeRuntime advance");
             };
-            let wall_age: u64 = wall_hit.into_http_response_with(|b| b).headers()[AGE]
+            let wall_age: u64 = wall_hit
+                .into_http_response_with_at(handle.now(), |b| b)
+                .headers()[AGE]
                 .to_str()
                 .unwrap()
                 .parse()
                 .unwrap();
             assert!(
                 wall_age < 5,
-                "SystemMonotonic entry age must reflect OS monotonic time, got {wall_age}s"
+                "SystemClock entry age must reflect OS monotonic time, got {wall_age}s"
             );
-            assert!(matches!(
-                handle.lookup(&Method::GET, &direct_uri, &HeaderMap::new()),
-                CacheLookup::Fresh(_)
-            ));
         }
 
-        // 2. Entries written on `FakeRuntime` age strictly on `FakeRuntime`'s
-        //    clock across clones, SWR, stale-if-error, and `Age`.
+        // 2. Runtime-bound cache entries age strictly on `FakeRuntime`'s
+        //    monotonic clock across clones, SWR, stale-if-error, and `Age`.
+        let client_clone = runtime_cache.clone();
         let uri: Uri = "http://example.com/fake-stored".parse().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -2435,24 +2477,28 @@ fn virtual_clock_controls_freshness_stale_windows_age_and_response_delay() {
                 .unwrap(),
         );
         headers.insert(ETAG, "\"v1\"".parse().unwrap());
-        cache.store_for_runtime::<FakeRuntime>(
+        let t0 = runtime_cache.now();
+        runtime_cache.store_at(
             &Method::GET,
             &uri,
             StatusCode::OK,
             &headers,
             &Bytes::from_static(b"fake-stored"),
             &HeaderMap::new(),
-            rt.now(),
-            rt.unix_time(),
+            CacheReceipt {
+                request_at: t0,
+                received_at: t0,
+                received_wall: rt.unix_time(),
+            },
         );
 
         rt.advance(Duration::from_secs(58));
-        for handle in [&cache, &client_clone] {
+        for handle in [&runtime_cache, &client_clone] {
             let CacheLookup::Fresh(cached) = handle.lookup(&Method::GET, &uri, &HeaderMap::new())
             else {
                 panic!("expected fresh hit at 58s");
             };
-            let resp = cached.into_http_response_with(|body| body);
+            let resp = cached.into_http_response_with_at(handle.now(), |body| body);
             assert_eq!(resp.headers()[AGE], "58");
         }
 
@@ -2462,11 +2508,17 @@ fn virtual_clock_controls_freshness_stale_windows_age_and_response_delay() {
         //# If delta-seconds passes without the cached entity being revalidated,
         //# it SHOULD NOT continue to be served stale, absent other information.
         rt.advance(Duration::from_secs(17));
-        let CacheLookup::Fresh(swr_hit) = cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+        let CacheLookup::Fresh(swr_hit) =
+            runtime_cache.lookup(&Method::GET, &uri, &HeaderMap::new())
         else {
             panic!("expected stale-while-revalidate hit at 75s");
         };
-        assert_eq!(swr_hit.into_http_response_with(|b| b).headers()[AGE], "75");
+        assert_eq!(
+            swr_hit
+                .into_http_response_with_at(runtime_cache.now(), |b| b)
+                .headers()[AGE],
+            "75"
+        );
 
         // At 85s: past SWR (25s stale > 20s), returns Stale with 30s stale-if-error.
         rt.advance(Duration::from_secs(10));
@@ -2474,766 +2526,286 @@ fn virtual_clock_controls_freshness_stale_windows_age_and_response_delay() {
             cached,
             stale_if_error,
             ..
-        } = cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+        } = runtime_cache.lookup(&Method::GET, &uri, &HeaderMap::new())
         else {
             panic!("expected stale entry at 85s");
         };
         let sie_window = stale_if_error.expect("stale-if-error duration");
         assert_eq!(sie_window, Duration::from_secs(30));
 
-        // `within_stale_window` and `into_http_response_with` advance on FakeRuntime.
+        // `within_stale_window_at` and `into_http_response_with_at` advance on FakeRuntime.
         //= references/rfc/rfc5861.txt#section-4
         //= type=test
         //# Its value indicates the upper limit to staleness; when the cached
         //# response is more stale than the indicated amount, the cached response
         //# SHOULD NOT be used to satisfy the request, absent other information.
         rt.advance(Duration::from_secs(4));
-        assert!(cached.within_stale_window(sie_window));
+        assert!(cached.within_stale_window_at(sie_window, runtime_cache.now()));
         rt.advance(Duration::from_secs(2));
-        assert!(!cached.within_stale_window(sie_window));
-        let aged_resp = cached.into_http_response_with(|body| body);
+        assert!(!cached.within_stale_window_at(sie_window, runtime_cache.now()));
+        let aged_resp = cached.into_http_response_with_at(runtime_cache.now(), |body| body);
         assert_eq!(aged_resp.headers()[AGE], "91");
 
-        // 3. `response_delay` in `store_for_runtime` and `revalidate_for_runtime`
-        //    measures virtual elapsed time on the writing runtime clock.
+        // 3. `response_delay` in `store_at` and `revalidate_at` measures virtual
+        //    elapsed time on the cache's monotonic clock, and body-collection
+        //    time after `received_at` / `received_wall` counts as resident time
+        //    rather than inflating `response_delay` or shrinking `Expires`.
         let delay_uri: Uri = "http://example.com/response-delay".parse().unwrap();
-        let req_start = rt.now();
+        let req_start = runtime_cache.now();
         rt.advance(Duration::from_secs(7));
+        let received_at = runtime_cache.now();
+        // Align virtual wall clock with `2025-01-01T00:00:00Z` at header
+        // receipt so advancing 4s moves `rt.unix_time()` to `00:00:04Z` on
+        // both native and Miri.
+        let fixed_received_wall = httpdate_parse("Wed, 01 Jan 2025 00:00:00 GMT").unwrap();
+        rt.set_system_time(
+            fixed_received_wall
+                .to_system_time()
+                .expect("2025 wall time"),
+        );
+        let received_wall = rt.unix_time();
+        assert_eq!(received_wall, fixed_received_wall);
+        // Simulate 4s spent collecting the body before `store_at` runs.
+        rt.advance(Duration::from_secs(4));
         let mut delay_headers = HeaderMap::new();
         delay_headers.insert(CACHE_CONTROL, "max-age=20".parse().unwrap());
         delay_headers.insert(ETAG, "\"v2\"".parse().unwrap());
-        cache.store_for_runtime::<FakeRuntime>(
+        runtime_cache.store_at(
             &Method::GET,
             &delay_uri,
             StatusCode::OK,
             &delay_headers,
             &Bytes::from_static(b"delayed"),
             &HeaderMap::new(),
-            req_start,
-            rt.unix_time(),
+            CacheReceipt {
+                request_at: req_start,
+                received_at,
+                received_wall,
+            },
+        );
+        let stored_entries = runtime_cache.inner.backend.get(&Method::GET, &delay_uri);
+        assert_eq!(stored_entries.len(), 1);
+        assert_eq!(
+            stored_entries[0].initial_age,
+            Duration::from_secs(7),
+            "initial_age must equal header-receipt response_delay (7s), not body-end (11s)"
+        );
+        assert_eq!(
+            stored_entries[0].received_at, received_at,
+            "stored received_at must anchor at header receipt, not body completion"
         );
 
-        let CacheLookup::Fresh(hit) = cache.lookup(&Method::GET, &delay_uri, &HeaderMap::new())
+        let CacheLookup::Fresh(hit) =
+            runtime_cache.lookup(&Method::GET, &delay_uri, &HeaderMap::new())
         else {
-            panic!("expected fresh hit with initial response_delay=7s");
+            panic!("expected fresh hit with response_delay(7s) + resident_time(4s) = 11s");
         };
-        assert_eq!(hit.into_http_response_with(|b| b).headers()[AGE], "7");
+        assert_eq!(
+            hit.into_http_response_with_at(runtime_cache.now(), |b| b)
+                .headers()[AGE],
+            "11"
+        );
 
-        rt.advance(Duration::from_secs(12));
+        // Expires-only (no Date, no Cache-Control): sampling at header receipt
+        // yields freshness_lifetime = (Expires - received_wall) = 13s,
+        // initial_age = 7s, resident_time = 4s -> total Age = 11s < 13s (FRESH).
+        // Sampling at body-end (`rt.unix_time() == 00:00:04Z`) would yield
+        // freshness = 9s and initial_age = 11s (STALE).
+        let expires_uri: Uri = "http://example.com/expires-only-receipt".parse().unwrap();
+        let mut expires_headers = HeaderMap::new();
+        expires_headers.insert(EXPIRES, "Wed, 01 Jan 2025 00:00:13 GMT".parse().unwrap());
+        runtime_cache.store_at(
+            &Method::GET,
+            &expires_uri,
+            StatusCode::OK,
+            &expires_headers,
+            &Bytes::from_static(b"expires-body"),
+            &HeaderMap::new(),
+            CacheReceipt {
+                request_at: req_start,
+                received_at,
+                received_wall,
+            },
+        );
+        let stored_expires = runtime_cache.inner.backend.get(&Method::GET, &expires_uri);
+        assert_eq!(stored_expires.len(), 1);
+        assert_eq!(stored_expires[0].max_age, Some(Duration::from_secs(13)));
+        assert_eq!(stored_expires[0].initial_age, Duration::from_secs(7));
+        assert_eq!(stored_expires[0].received_at, received_at);
+
+        let CacheLookup::Fresh(expires_hit) =
+            runtime_cache.lookup(&Method::GET, &expires_uri, &HeaderMap::new())
+        else {
+            panic!("Expires-only entry must be Fresh when anchored at header receipt");
+        };
+        assert_eq!(
+            expires_hit
+                .into_http_response_with_at(runtime_cache.now(), |b| b)
+                .headers()[AGE],
+            "11"
+        );
+        // Exact expiry boundary for Expires-only entry: +1s -> Age 12 (Fresh), +1s -> Age 13 (Miss).
+        rt.advance(Duration::from_secs(1));
+        let CacheLookup::Fresh(expires_hit_12) =
+            runtime_cache.lookup(&Method::GET, &expires_uri, &HeaderMap::new())
+        else {
+            panic!("Expires-only entry must still be Fresh at Age 12 < 13");
+        };
+        assert_eq!(
+            expires_hit_12
+                .into_http_response_with_at(runtime_cache.now(), |b| b)
+                .headers()[AGE],
+            "12"
+        );
+        rt.advance(Duration::from_secs(1));
         assert!(matches!(
-            cache.lookup(&Method::GET, &delay_uri, &HeaderMap::new()),
+            runtime_cache.lookup(&Method::GET, &expires_uri, &HeaderMap::new()),
+            CacheLookup::Miss
+        ));
+
+        // 2s have already elapsed since `delay_uri` was at Age 11 -> now at Age 13.
+        rt.advance(Duration::from_secs(6));
+        assert!(matches!(
+            runtime_cache.lookup(&Method::GET, &delay_uri, &HeaderMap::new()),
             CacheLookup::Fresh(_)
         ));
         rt.advance(Duration::from_secs(1));
         let CacheLookup::Stale { cached, .. } =
-            cache.lookup(&Method::GET, &delay_uri, &HeaderMap::new())
+            runtime_cache.lookup(&Method::GET, &delay_uri, &HeaderMap::new())
         else {
             panic!("expected stale entry once response_delay + resident_time reaches 20s");
         };
 
-        let reval_start = rt.now();
+        // Mismatched 304 leaves cached entry intact and continues aging on the
+        // single monotonic timeline.
+        let reval_start = runtime_cache.now();
+        rt.advance(Duration::from_secs(3));
+        let mut wrong_304 = HeaderMap::new();
+        wrong_304.insert(ETAG, "\"different\"".parse().unwrap());
+        let unchanged = runtime_cache.revalidate_at(
+            &Method::GET,
+            &delay_uri,
+            cached.clone(),
+            &wrong_304,
+            &HeaderMap::new(),
+            CacheReceipt {
+                request_at: reval_start,
+                received_at: runtime_cache.now(),
+                received_wall: rt.unix_time(),
+            },
+        );
+        assert_eq!(
+            unchanged
+                .into_http_response_with_at(runtime_cache.now(), |b| b)
+                .headers()[AGE],
+            "23"
+        );
+
+        // Matching 304 refreshes the entry on the same timeline.
+        let reval_start = runtime_cache.now();
         rt.advance(Duration::from_secs(4));
         let mut not_modified = HeaderMap::new();
         not_modified.insert(CACHE_CONTROL, "max-age=30".parse().unwrap());
         not_modified.insert(ETAG, "\"v2\"".parse().unwrap());
-        let updated = cache.revalidate_for_runtime::<FakeRuntime>(
+        let updated = runtime_cache.revalidate_at(
             &Method::GET,
             &delay_uri,
             cached,
             &not_modified,
             &HeaderMap::new(),
-            reval_start,
-            rt.unix_time(),
+            CacheReceipt {
+                request_at: reval_start,
+                received_at: runtime_cache.now(),
+                received_wall: rt.unix_time(),
+            },
         );
         rt.advance(Duration::from_secs(5));
-        let updated_resp = updated.into_http_response_with(|body| body);
+        let updated_resp = updated.into_http_response_with_at(runtime_cache.now(), |body| body);
         assert_eq!(updated_resp.headers()[AGE], "9");
     });
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn shared_cache_ages_on_writing_clock_instance_and_falls_back_when_clock_destroyed() {
-    use http::header::{ACCEPT_ENCODING, DATE};
+fn equal_date_multi_variant_tie_breaks_by_smaller_resident_time() {
+    use std::cell::Cell;
 
-    use crate::mode::SendMode;
-    use crate::runtime::RuntimeCompletion;
-    use crate::runtime::fake::{FakeClock, FakeLocalRuntime, FakeRuntime, FakeSleep};
+    use http::header::{ACCEPT_ENCODING, ACCEPT_LANGUAGE};
 
     thread_local! {
-        static CLOCK_A: FakeClock = FakeClock::new();
-        static CLOCK_B: FakeClock = FakeClock::new();
+        static TIE_NOW: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
     }
+    TIE_NOW.with(|c| c.set(MonoTime::ZERO));
 
-    struct ClockARuntime;
-    impl RuntimeCompletion for ClockARuntime {
-        type Mode = SendMode;
-        type Sleep = FakeSleep;
+    let store = InMemoryCacheStore::new(16);
+    let uri: Uri = "http://example.com/multi-res-tie".parse().unwrap();
+    let d_same = UnixTime::from_secs(1_735_689_600);
 
-        fn now() -> Instant {
-            CLOCK_A.with(FakeClock::now)
-        }
-        fn system_time() -> SystemTime {
-            CLOCK_A.with(FakeClock::system_time)
-        }
-        fn sleep(duration: Duration) -> Self::Sleep {
-            CLOCK_A.with(|c| c.sleep(duration))
-        }
-        fn sleep_until(deadline: Instant) -> Self::Sleep {
-            CLOCK_A.with(|c| c.sleep_until(deadline))
-        }
-        fn block_on<F: std::future::Future>(_future: F) -> Result<F::Output, crate::AioductError> {
-            unreachable!("test runtime does not use block_on")
-        }
-    }
-
-    struct ClockBRuntime;
-    impl RuntimeCompletion for ClockBRuntime {
-        type Mode = SendMode;
-        type Sleep = FakeSleep;
-
-        fn now() -> Instant {
-            CLOCK_B.with(FakeClock::now)
-        }
-        fn system_time() -> SystemTime {
-            CLOCK_B.with(FakeClock::system_time)
-        }
-        fn sleep(duration: Duration) -> Self::Sleep {
-            CLOCK_B.with(|c| c.sleep(duration))
-        }
-        fn sleep_until(deadline: Instant) -> Self::Sleep {
-            CLOCK_B.with(|c| c.sleep_until(deadline))
-        }
-        fn block_on<F: std::future::Future>(_future: F) -> Result<F::Output, crate::AioductError> {
-            unreachable!("test runtime does not use block_on")
-        }
-    }
-
-    struct SharedStore(Arc<InMemoryCacheStore>);
-
-    impl CacheStore for SharedStore {
-        fn get(&self, method: &Method, uri: &Uri) -> Vec<CacheEntry> {
-            self.0.get(method, uri)
-        }
-        fn put(&self, method: &Method, uri: &Uri, entry: CacheEntry) {
-            self.0.put(method, uri, entry);
-        }
-        fn remove(&self, method: &Method, uri: &Uri) {
-            self.0.remove(method, uri);
-        }
-        fn clear(&self) {
-            self.0.clear();
-        }
-        fn len(&self) -> usize {
-            self.0.len()
-        }
-    }
-
-    // 1. Two live FakeRuntime instances sharing one HttpCache age each entry
-    //    strictly on its writing instance without implicit migration or conflation.
-    let shared_cache = HttpCache::new();
-    let uri_rt1: Uri = "http://example.com/rt1".parse().unwrap();
-    let uri_rt2_val: Uri = "http://example.com/rt2-val".parse().unwrap();
-    let uri_rt2_lm: Uri = "http://example.com/rt2-lm".parse().unwrap();
-    let uri_rt2_noval: Uri = "http://example.com/rt2-noval".parse().unwrap();
-    let uri_rt2_midflight: Uri = "http://example.com/rt2-midflight".parse().unwrap();
-
-    let mut headers_etag = HeaderMap::new();
-    headers_etag.insert(
-        CACHE_CONTROL,
-        "max-age=60, stale-if-error=300".parse().unwrap(),
-    );
-    headers_etag.insert(ETAG, "\"v1\"".parse().unwrap());
-    headers_etag.insert(DATE, "Wed, 01 Jan 2025 00:00:00 GMT".parse().unwrap());
-
-    let mut headers_lm = HeaderMap::new();
-    headers_lm.insert(
-        CACHE_CONTROL,
-        "max-age=60, stale-if-error=300".parse().unwrap(),
-    );
-    headers_lm.insert(
-        LAST_MODIFIED,
-        "Wed, 01 Jan 2025 00:00:00 GMT".parse().unwrap(),
-    );
-
-    let mut headers_noval = HeaderMap::new();
-    headers_noval.insert(
-        CACHE_CONTROL,
-        "max-age=60, stale-if-error=300".parse().unwrap(),
-    );
-
-    let mut midflight_stale: Option<CachedResponse> = None;
-
-    FakeRuntime::enter(|rt1| {
-        // 2025-01-01T00:00:00Z so initial_age from Date is 0s.
-        let wall_base = SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_600);
-        rt1.set_system_time(wall_base);
-
-        shared_cache.store_for_runtime::<FakeRuntime>(
-            &Method::GET,
-            &uri_rt1,
-            StatusCode::OK,
-            &headers_etag,
-            &Bytes::from_static(b"from-rt1"),
-            &HeaderMap::new(),
-            rt1.now(),
-            rt1.unix_time(),
-        );
-        rt1.advance(Duration::from_secs(25));
-
-        // Nested live FakeLocalRuntime instance: advancing rt2 by +999s must not
-        // corrupt rt1's entry, and rt2 reads rt1's entry aged strictly on rt1 (25s).
-        FakeLocalRuntime::enter(|rt2| {
-            rt2.advance(Duration::from_secs(999));
-            let CacheLookup::Fresh(hit_from_rt2) =
-                shared_cache.lookup(&Method::GET, &uri_rt1, &HeaderMap::new())
-            else {
-                panic!("rt2 must see rt1's live entry as fresh at 25s");
-            };
-            assert_eq!(
-                hit_from_rt2.into_http_response_with(|b| b).headers()[AGE],
-                "25"
-            );
-
-            // Reset rt2's wall clock to match Date: 2025-01-01T00:00:00Z so initial_age == 0.
-            rt2.set_system_time(wall_base);
-            // First store & age uri_rt2_midflight past max-age=60 so we can
-            // capture a valid stale-if-error CachedResponse while rt2 is alive.
-            shared_cache.store_for_runtime::<FakeLocalRuntime>(
-                &Method::GET,
-                &uri_rt2_midflight,
-                StatusCode::OK,
-                &headers_etag,
-                &Bytes::from_static(b"rt2-mid"),
-                &HeaderMap::new(),
-                rt2.now(),
-                rt2.unix_time(),
-            );
-            rt2.advance(Duration::from_secs(70));
-            let CacheLookup::Stale {
-                cached,
-                stale_if_error,
-                ..
-            } = shared_cache.lookup(&Method::GET, &uri_rt2_midflight, &HeaderMap::new())
-            else {
-                panic!("expected stale entry on live rt2");
-            };
-            assert_eq!(stale_if_error, Some(Duration::from_secs(300)));
-            assert!(cached.within_stale_window(Duration::from_secs(300)));
-            midflight_stale = Some(cached);
-
-            // Reset rt2's wall clock to match Date: 2025-01-01T00:00:00Z, then
-            // store fresh entries owned by rt2 (with ETag, Last-Modified, and no
-            // validators) right before rt2 exits so all three destroyed-clock
-            // fallback paths degrade from genuinely Fresh entries.
-            rt2.set_system_time(wall_base);
-            shared_cache.store_for_runtime::<FakeLocalRuntime>(
-                &Method::GET,
-                &uri_rt2_val,
-                StatusCode::OK,
-                &headers_etag,
-                &Bytes::from_static(b"rt2-etag"),
-                &HeaderMap::new(),
-                rt2.now(),
-                rt2.unix_time(),
-            );
-            shared_cache.store_for_runtime::<FakeLocalRuntime>(
-                &Method::GET,
-                &uri_rt2_lm,
-                StatusCode::OK,
-                &headers_lm,
-                &Bytes::from_static(b"rt2-lm"),
-                &HeaderMap::new(),
-                rt2.now(),
-                rt2.unix_time(),
-            );
-            shared_cache.store_for_runtime::<FakeLocalRuntime>(
-                &Method::GET,
-                &uri_rt2_noval,
-                StatusCode::OK,
-                &headers_noval,
-                &Bytes::from_static(b"rt2-noval"),
-                &HeaderMap::new(),
-                rt2.now(),
-                rt2.unix_time(),
-            );
-            assert!(matches!(
-                shared_cache.lookup(&Method::GET, &uri_rt2_val, &HeaderMap::new()),
-                CacheLookup::Fresh(_)
-            ));
-            assert!(matches!(
-                shared_cache.lookup(&Method::GET, &uri_rt2_lm, &HeaderMap::new()),
-                CacheLookup::Fresh(_)
-            ));
-            assert!(matches!(
-                shared_cache.lookup(&Method::GET, &uri_rt2_noval, &HeaderMap::new()),
-                CacheLookup::Fresh(_)
-            ));
-        });
-
-        // 2. rt2 has now exited (destroyed!). Lookups for rt2-owned entries must
-        //    never panic, must disable stale-if-error, and must revalidate when
-        //    validators exist or miss otherwise.
-        let stale_mid = midflight_stale.take().expect("captured stale response");
-        assert!(
-            !stale_mid.within_stale_window(Duration::from_secs(300)),
-            "within_stale_window must fail closed once writing clock is destroyed"
-        );
-        let fallback_resp = stale_mid.into_http_response_with(|b| b);
-        assert_eq!(fallback_resp.headers()[AGE], "70");
-
-        let CacheLookup::Stale {
-            validators: etag_vals,
-            cached: etag_cached,
-            stale_if_error: etag_sie,
-        } = shared_cache.lookup(&Method::GET, &uri_rt2_val, &HeaderMap::new())
-        else {
-            panic!("destroyed-clock entry with ETag must return Stale for revalidation");
-        };
-        assert_eq!(etag_vals.etag.as_deref(), Some("\"v1\""));
-        assert_eq!(
-            etag_sie, None,
-            "stale-if-error must be disabled when clock is destroyed"
-        );
-        assert!(!etag_cached.within_stale_window(Duration::from_secs(300)));
-
-        let CacheLookup::Stale {
-            validators: lm_vals,
-            stale_if_error: lm_sie,
-            ..
-        } = shared_cache.lookup(&Method::GET, &uri_rt2_lm, &HeaderMap::new())
-        else {
-            panic!("destroyed-clock entry with Last-Modified must return Stale for revalidation");
-        };
-        assert_eq!(
-            lm_vals.last_modified.as_deref(),
-            Some("Wed, 01 Jan 2025 00:00:00 GMT")
-        );
-        assert_eq!(lm_sie, None);
-
-        assert!(
-            matches!(
-                shared_cache.lookup(&Method::GET, &uri_rt2_noval, &HeaderMap::new()),
-                CacheLookup::Miss
-            ),
-            "destroyed-clock entry without validators must return Miss even with stale-if-error"
-        );
-
-        // Mismatched 304 must leave the stored destroyed-clock entry untouched
-        // (still Stale with stale_if_error: None) and report a conservative
-        // RFC 9111 §4.2.3 apparent-age lower bound rather than fabricating Age: 0.
-        rt1.set_system_time(wall_base + Duration::from_secs(45));
-        let mut wrong_304 = HeaderMap::new();
-        wrong_304.insert(ETAG, "\"different\"".parse().unwrap());
-        let unchanged = shared_cache.revalidate_for_runtime::<FakeRuntime>(
-            &Method::GET,
-            &uri_rt2_val,
-            etag_cached.clone(),
-            &wrong_304,
-            &HeaderMap::new(),
-            rt1.now(),
-            rt1.unix_time(),
-        );
-        assert_eq!(
-            unchanged.into_http_response_with(|b| b).headers()[AGE],
-            "45"
-        );
-        assert!(
-            matches!(
-                shared_cache.lookup(&Method::GET, &uri_rt2_val, &HeaderMap::new()),
-                CacheLookup::Stale {
-                    stale_if_error: None,
-                    ..
-                }
-            ),
-            "mismatched 304 must not overwrite the destroyed-clock entry in store"
-        );
-
-        // Matching 304 re-anchors the entry onto rt1's live clock.
-        let reval_start = rt1.now();
-        rt1.advance(Duration::from_secs(3));
-        let mut ok_304 = HeaderMap::new();
-        ok_304.insert(ETAG, "\"v1\"".parse().unwrap());
-        ok_304.insert(DATE, "Wed, 01 Jan 2025 00:00:45 GMT".parse().unwrap());
-        ok_304.insert(CACHE_CONTROL, "max-age=40".parse().unwrap());
-        let refreshed = shared_cache.revalidate_for_runtime::<FakeRuntime>(
-            &Method::GET,
-            &uri_rt2_val,
-            etag_cached,
-            &ok_304,
-            &HeaderMap::new(),
-            reval_start,
-            rt1.unix_time(),
-        );
-        assert_eq!(refreshed.into_http_response_with(|b| b).headers()[AGE], "3");
-        rt1.advance(Duration::from_secs(5));
-        let CacheLookup::Fresh(after_reval) =
-            shared_cache.lookup(&Method::GET, &uri_rt2_val, &HeaderMap::new())
-        else {
-            panic!("revalidated entry must now be fresh on rt1's live clock");
-        };
-        assert_eq!(
-            after_reval.into_http_response_with(|b| b).headers()[AGE],
-            "8"
-        );
-
-        // rt1's original entry was never disturbed by rt2 exiting (25 + 3 + 5 = 33s).
-        let CacheLookup::Fresh(still_rt1) =
-            shared_cache.lookup(&Method::GET, &uri_rt1, &HeaderMap::new())
-        else {
-            panic!("rt1's own entry must stay fresh on rt1");
-        };
-        assert_eq!(
-            still_rt1.into_http_response_with(|b| b).headers()[AGE],
-            "33"
-        );
-    });
-
-    // Outside any FakeRuntime::enter, rt1 is now also destroyed -> fallback cleanly without panic.
-    assert!(matches!(
-        shared_cache.lookup(&Method::GET, &uri_rt1, &HeaderMap::new()),
-        CacheLookup::Stale {
+    let make_vary_entry = |vary_hdr: &'static str,
+                           vary_pairs: Vec<(HeaderName, Vec<HeaderValue>)>,
+                           body: &'static [u8],
+                           received_at: MonoTime| {
+        let mut headers = HeaderMap::new();
+        headers.insert(VARY, vary_hdr.parse().unwrap());
+        headers.insert(CACHE_CONTROL, "max-age=60".parse().unwrap());
+        CacheEntry {
+            status: StatusCode::OK,
+            headers,
+            body: Bytes::from_static(body),
+            received_at,
+            response_date: d_same,
+            max_age: Some(Duration::from_secs(60)),
+            etag: None,
+            last_modified: None,
+            no_cache: false,
+            initial_age: Duration::ZERO,
+            stale_while_revalidate: None,
             stale_if_error: None,
-            ..
+            request_vary_headers: vary_pairs,
         }
-    ));
+    };
 
-    // 3. RFC 9111 §4 multi-variant selection with live vs destroyed clocks
-    //    and cross-clock live tie-breaking (using internally consistent Vary pairs):
-    //    - Equal Date tie-breaker prefers the live-clock variant regardless of insertion order.
-    //    - Strictly newer Date with a destroyed clock still wins over an older live variant
-    //      even when inserted earlier (both without validators -> Miss, and with ETag -> Stale).
-    //    - Equal Date between two live entries on unrelated clocks prefers smaller resident_time
-    //      even when the smaller-resident entry was inserted earlier.
-    {
-        use http::header::ACCEPT_LANGUAGE;
-
-        let multi_store = InMemoryCacheStore::new(16);
-        let tie_live_first: Uri = "http://example.com/multi-tie-live-first".parse().unwrap();
-        let tie_dead_first: Uri = "http://example.com/multi-tie-dead-first".parse().unwrap();
-        let newer_dead_noval: Uri = "http://example.com/multi-newer-dead-noval".parse().unwrap();
-        let newer_dead_val: Uri = "http://example.com/multi-newer-dead-val".parse().unwrap();
-        let live_res_tie: Uri = "http://example.com/multi-live-res-tie".parse().unwrap();
-
-        let make_vary_entry = |vary_hdr: &'static str,
-                               vary_pairs: Vec<(HeaderName, Vec<HeaderValue>)>,
-                               date_hdr: Option<&'static str>,
-                               response_date: UnixTime,
-                               body: &'static [u8],
-                               stored_at: Instant,
-                               clock: EntryClock,
-                               etag: Option<&str>| {
-            let mut headers = HeaderMap::new();
-            headers.insert(VARY, vary_hdr.parse().unwrap());
-            headers.insert(CACHE_CONTROL, "max-age=60".parse().unwrap());
-            if let Some(d) = date_hdr {
-                headers.insert(DATE, d.parse().unwrap());
-            }
-            if let Some(e) = etag {
-                headers.insert(ETAG, e.parse().unwrap());
-            }
-            CacheEntry {
-                status: StatusCode::OK,
-                headers,
-                body: Bytes::from_static(body),
-                stored_at,
-                clock,
-                response_date,
-                max_age: Some(Duration::from_secs(60)),
-                etag: etag.map(str::to_owned),
-                last_modified: None,
-                no_cache: false,
-                initial_age: Duration::ZERO,
-                stale_while_revalidate: None,
-                stale_if_error: Some(Duration::from_secs(300)),
-                request_vary_headers: vary_pairs,
-            }
-        };
-
-        let vary_enc = || vec![(ACCEPT_ENCODING, vec!["gzip".parse().unwrap()])];
-        let vary_enc_lang = || {
+    // Put the more recently received entry at idx=0 and the older entry at idx=1
+    // to prove equal-Date tie-breaking compares resident time rather than Vec order.
+    store.put(
+        &Method::GET,
+        &uri,
+        make_vary_entry(
+            "Accept-Encoding",
+            vec![(ACCEPT_ENCODING, vec!["gzip".parse().unwrap()])],
+            b"fresher-at-0",
+            MonoTime::ZERO.plus(Duration::from_secs(15)),
+        ),
+    );
+    store.put(
+        &Method::GET,
+        &uri,
+        make_vary_entry(
+            "Accept-Encoding, Accept-Language",
             vec![
                 (ACCEPT_ENCODING, vec!["gzip".parse().unwrap()]),
                 (ACCEPT_LANGUAGE, vec!["en".parse().unwrap()]),
-            ]
-        };
-
-        let mut req_both = HeaderMap::new();
-        req_both.insert(ACCEPT_ENCODING, "gzip".parse().unwrap());
-        req_both.insert(ACCEPT_LANGUAGE, "en".parse().unwrap());
-
-        let t_now = Instant::now();
-        let d_same = UnixTime::from_secs(1_735_689_600);
-        let d_newer = UnixTime::from_secs(1_735_689_660);
-
-        // 3a. Equal Date: live at idx=0, dead at idx=1 (proves live beats later idx!).
-        multi_store.put(
-            &Method::GET,
-            &tie_live_first,
-            make_vary_entry(
-                "Accept-Encoding",
-                vary_enc(),
-                None,
-                d_same,
-                b"live-at-0",
-                t_now,
-                EntryClock::system_monotonic(),
-                Some("\"live\""),
-            ),
-        );
-        multi_store.put(
-            &Method::GET,
-            &tie_live_first,
-            make_vary_entry(
-                "Accept-Encoding, Accept-Language",
-                vary_enc_lang(),
-                None,
-                d_same,
-                b"dead-at-1",
-                t_now,
-                EntryClock::unavailable(),
-                Some("\"dead\""),
-            ),
-        );
-
-        // Equal Date: dead at idx=0, live at idx=1 as well.
-        multi_store.put(
-            &Method::GET,
-            &tie_dead_first,
-            make_vary_entry(
-                "Accept-Encoding",
-                vary_enc(),
-                None,
-                d_same,
-                b"dead-at-0",
-                t_now,
-                EntryClock::unavailable(),
-                Some("\"dead\""),
-            ),
-        );
-        multi_store.put(
-            &Method::GET,
-            &tie_dead_first,
-            make_vary_entry(
-                "Accept-Encoding, Accept-Language",
-                vary_enc_lang(),
-                None,
-                d_same,
-                b"live-at-1",
-                t_now,
-                EntryClock::system_monotonic(),
-                Some("\"live\""),
-            ),
-        );
-
-        // 3b. Newer Date on dead clock at idx=0 vs older Date on live clock at idx=1:
-        //     Date precedence must beat BOTH live-clock preference AND later idx.
-        multi_store.put(
-            &Method::GET,
-            &newer_dead_noval,
-            make_vary_entry(
-                "Accept-Encoding",
-                vary_enc(),
-                Some("Wed, 01 Jan 2025 00:01:00 GMT"),
-                d_newer,
-                b"newer-dead-noval",
-                t_now,
-                EntryClock::unavailable(),
-                None,
-            ),
-        );
-        multi_store.put(
-            &Method::GET,
-            &newer_dead_noval,
-            make_vary_entry(
-                "Accept-Encoding, Accept-Language",
-                vary_enc_lang(),
-                Some("Wed, 01 Jan 2025 00:00:00 GMT"),
-                d_same,
-                b"older-live",
-                t_now,
-                EntryClock::system_monotonic(),
-                None,
-            ),
-        );
-
-        // Same with ETag on newer-dead: must return Stale for newer-dead (with
-        // stale_if_error: None), never Fresh for older-live.
-        multi_store.put(
-            &Method::GET,
-            &newer_dead_val,
-            make_vary_entry(
-                "Accept-Encoding",
-                vary_enc(),
-                Some("Wed, 01 Jan 2025 00:01:00 GMT"),
-                d_newer,
-                b"newer-dead-val",
-                t_now,
-                EntryClock::unavailable(),
-                Some("\"newer-dead\""),
-            ),
-        );
-        multi_store.put(
-            &Method::GET,
-            &newer_dead_val,
-            make_vary_entry(
-                "Accept-Encoding, Accept-Language",
-                vary_enc_lang(),
-                Some("Wed, 01 Jan 2025 00:00:00 GMT"),
-                d_same,
-                b"older-live",
-                t_now,
-                EntryClock::system_monotonic(),
-                Some("\"older-live\""),
-            ),
-        );
-
-        // 3c. Equal Date between two live entries on unrelated clocks (ClockA vs
-        //     ClockB): smaller resident_time (at idx=0) must beat larger
-        //     resident_time (at idx=1), exercising `res_b.cmp(res_a)`.
-        let (stored_a, clock_a) = capture_runtime_clock::<ClockARuntime>();
-        let (stored_b, clock_b) = capture_runtime_clock::<ClockBRuntime>();
-        multi_store.put(
-            &Method::GET,
-            &live_res_tie,
-            make_vary_entry(
-                "Accept-Encoding",
-                vary_enc(),
-                None,
-                d_same,
-                b"fresher-clock-a-at-0",
-                stored_a,
-                clock_a,
-                None,
-            ),
-        );
-        multi_store.put(
-            &Method::GET,
-            &live_res_tie,
-            make_vary_entry(
-                "Accept-Encoding, Accept-Language",
-                vary_enc_lang(),
-                None,
-                d_same,
-                b"older-clock-b-at-1",
-                stored_b,
-                clock_b,
-                None,
-            ),
-        );
-        CLOCK_A.with(|c| c.advance(Duration::from_secs(5)));
-        CLOCK_B.with(|c| c.advance(Duration::from_secs(20)));
-
-        let multi_cache = HttpCache::with_store(multi_store);
-
-        let CacheLookup::Fresh(hit_lf) =
-            multi_cache.lookup(&Method::GET, &tie_live_first, &req_both)
-        else {
-            panic!(
-                "equal-Date tie-breaker must prefer live-clock variant at idx=0 over dead at idx=1"
-            );
-        };
-        assert_eq!(hit_lf.body, Bytes::from_static(b"live-at-0"));
-
-        let CacheLookup::Fresh(hit_df) =
-            multi_cache.lookup(&Method::GET, &tie_dead_first, &req_both)
-        else {
-            panic!(
-                "equal-Date tie-breaker must prefer live-clock variant at idx=1 over dead at idx=0"
-            );
-        };
-        assert_eq!(hit_df.body, Bytes::from_static(b"live-at-1"));
-
-        assert!(
-            matches!(
-                multi_cache.lookup(&Method::GET, &newer_dead_noval, &req_both),
-                CacheLookup::Miss
-            ),
-            "newer-Date entry at idx=0 with destroyed clock must not fall back to older live variant at idx=1"
-        );
-
-        let CacheLookup::Stale {
-            validators: nd_vals,
-            stale_if_error: nd_sie,
-            ..
-        } = multi_cache.lookup(&Method::GET, &newer_dead_val, &req_both)
-        else {
-            panic!(
-                "newer-Date entry with ETag and destroyed clock must yield Stale, not older Fresh"
-            );
-        };
-        assert_eq!(nd_vals.etag.as_deref(), Some("\"newer-dead\""));
-        assert_eq!(nd_sie, None);
-
-        let CacheLookup::Fresh(hit_res) =
-            multi_cache.lookup(&Method::GET, &live_res_tie, &req_both)
-        else {
-            panic!("equal-Date live variants must yield Fresh");
-        };
-        assert_eq!(
-            hit_res.body,
-            Bytes::from_static(b"fresher-clock-a-at-0"),
-            "smaller resident_time (5s on ClockA at idx=0) must beat larger resident_time (20s on ClockB at idx=1)"
-        );
-    }
-
-    // 4. Two independent `HttpCache` handles sharing one custom `CacheStore`
-    //    across distinct custom `RuntimeCompletion` runtimes age entries strictly
-    //    on their writing clock without implicit migration.
-    let backing = Arc::new(InMemoryCacheStore::new(16));
-    let cache_a = HttpCache::with_store(SharedStore(backing.clone()));
-    let cache_b = HttpCache::with_store(SharedStore(backing));
-
-    let shared_uri_a: Uri = "http://example.com/shared-store-a".parse().unwrap();
-    let shared_uri_b: Uri = "http://example.com/shared-store-b".parse().unwrap();
-    let mut shared_headers = HeaderMap::new();
-    shared_headers.insert(CACHE_CONTROL, "max-age=60".parse().unwrap());
-    let req_a = ClockARuntime::now();
-    let wall_a = UnixTime::from_system_time_saturating(ClockARuntime::system_time());
-    cache_a.store_for_runtime::<ClockARuntime>(
-        &Method::GET,
-        &shared_uri_a,
-        StatusCode::OK,
-        &shared_headers,
-        &Bytes::from_static(b"from-a"),
-        &HeaderMap::new(),
-        req_a,
-        wall_a,
-    );
-    let req_b = ClockBRuntime::now();
-    let wall_b = UnixTime::from_system_time_saturating(ClockBRuntime::system_time());
-    cache_b.store_for_runtime::<ClockBRuntime>(
-        &Method::GET,
-        &shared_uri_b,
-        StatusCode::OK,
-        &shared_headers,
-        &Bytes::from_static(b"from-b"),
-        &HeaderMap::new(),
-        req_b,
-        wall_b,
+            ],
+            b"older-at-1",
+            MonoTime::ZERO,
+        ),
     );
 
-    // Advance ClockB by 15s and ClockA by 25s: cross-handle lookups must age
-    // each entry strictly on its writing clock without cross-contamination.
-    CLOCK_B.with(|c| c.advance(Duration::from_secs(15)));
-    CLOCK_A.with(|c| c.advance(Duration::from_secs(25)));
-    let CacheLookup::Fresh(cross_hit_a) =
-        cache_b.lookup(&Method::GET, &shared_uri_a, &HeaderMap::new())
-    else {
-        panic!("expected fresh hit from shared store for ClockARuntime entry");
-    };
-    CLOCK_A.with(|c| c.advance(Duration::from_secs(3)));
-    let resp_a = cross_hit_a.into_http_response_with(|b| b);
-    assert_eq!(resp_a.headers()[AGE], "28");
+    TIE_NOW.with(|c| c.set(MonoTime::ZERO.plus(Duration::from_secs(20))));
+    let cache =
+        HttpCache::with_store_and_clock(store, MonoClock::from_mono_fn(|| TIE_NOW.with(Cell::get)));
 
-    let CacheLookup::Fresh(cross_hit_b) =
-        cache_a.lookup(&Method::GET, &shared_uri_b, &HeaderMap::new())
-    else {
-        panic!("expected fresh hit from shared store for ClockBRuntime entry");
+    let mut req = HeaderMap::new();
+    req.insert(ACCEPT_ENCODING, "gzip".parse().unwrap());
+    req.insert(ACCEPT_LANGUAGE, "en".parse().unwrap());
+
+    let CacheLookup::Fresh(hit) = cache.lookup(&Method::GET, &uri, &req) else {
+        panic!("expected fresh hit");
     };
-    CLOCK_B.with(|c| c.advance(Duration::from_secs(4)));
-    let resp_b = cross_hit_b.into_http_response_with(|b| b);
-    assert_eq!(resp_b.headers()[AGE], "19");
+    assert_eq!(hit.body, Bytes::from_static(b"fresher-at-0"));
+    assert_eq!(
+        hit.into_http_response_with_at(cache.now(), |b| b).headers()[AGE],
+        "5"
+    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -3244,7 +2816,7 @@ fn cache_date_and_expires_use_explicit_wall_time_while_resident_time_stays_monot
     use crate::runtime::fake::FakeRuntime;
 
     FakeRuntime::enter(|rt| {
-        let cache = HttpCache::new();
+        let cache = HttpCache::for_runtime::<FakeRuntime>();
 
         // 2025-01-01T00:00:10Z (10 seconds after Date header below).
         let base_wall = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_735_689_610);
@@ -3256,23 +2828,29 @@ fn cache_date_and_expires_use_explicit_wall_time_while_resident_time_stays_monot
         headers.insert(EXPIRES, "Wed, 01 Jan 2025 00:01:00 GMT".parse().unwrap());
         headers.insert(ETAG, "\"wall-v1\"".parse().unwrap());
 
-        let req_start = rt.now();
-        cache.store_for_runtime::<FakeRuntime>(
+        let t0 = cache.now();
+        cache.store_at(
             &Method::GET,
             &uri,
             StatusCode::OK,
             &headers,
             &Bytes::from_static(b"wall-body"),
             &HeaderMap::new(),
-            req_start,
-            rt.unix_time(),
+            CacheReceipt {
+                request_at: t0,
+                received_at: t0,
+                received_wall: rt.unix_time(),
+            },
         );
 
         // Initial apparent_age = 10s, freshness_lifetime = 60s -> fresh with Age: 10.
         let CacheLookup::Fresh(hit) = cache.lookup(&Method::GET, &uri, &HeaderMap::new()) else {
             panic!("expected fresh hit from Date/Expires");
         };
-        assert_eq!(hit.into_http_response_with(|b| b).headers()[AGE], "10");
+        assert_eq!(
+            hit.into_http_response_with_at(cache.now(), |b| b).headers()[AGE],
+            "10"
+        );
 
         // Jumping wall clock forward by 1 hour does NOT prematurely expire the
         // cached entry because resident_time advances on the monotonic clock.
@@ -3295,17 +2873,74 @@ fn cache_date_and_expires_use_explicit_wall_time_while_resident_time_stays_monot
         not_modified.insert(ETAG, "\"wall-v1\"".parse().unwrap());
         not_modified.insert(DATE, "Wed, 01 Jan 2025 01:00:55 GMT".parse().unwrap());
         not_modified.insert(EXPIRES, "Wed, 01 Jan 2025 01:02:55 GMT".parse().unwrap());
-        let reval_start = rt.now();
-        let updated = cache.revalidate_for_runtime::<FakeRuntime>(
+        let reval_t = cache.now();
+        let updated = cache.revalidate_at(
             &Method::GET,
             &uri,
             cached,
             &not_modified,
             &HeaderMap::new(),
-            reval_start,
-            rt.unix_time(),
+            CacheReceipt {
+                request_at: reval_t,
+                received_at: reval_t,
+                received_wall: rt.unix_time(),
+            },
         );
         // 01:01:00 - 01:00:55 = 5s initial age (wall clock was 00:00:10 + 3600 + 50 = 01:01:00).
-        assert_eq!(updated.into_http_response_with(|b| b).headers()[AGE], "5");
+        assert_eq!(
+            updated
+                .into_http_response_with_at(cache.now(), |b| b)
+                .headers()[AGE],
+            "5"
+        );
+    });
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(miri), feature = "tokio"))]
+#[test]
+fn for_runtime_tokio_cache_advances_under_paused_clock() {
+    use crate::runtime::TokioRuntime;
+
+    let cache = HttpCache::for_runtime::<TokioRuntime>();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let uri: Uri = "http://example.com/tokio-paused".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(CACHE_CONTROL, "max-age=30".parse().unwrap());
+        headers.insert(ETAG, "\"tok-v1\"".parse().unwrap());
+        let now = cache.now();
+        cache.store_at(
+            &Method::GET,
+            &uri,
+            StatusCode::OK,
+            &headers,
+            &Bytes::from_static(b"paused"),
+            &HeaderMap::new(),
+            CacheReceipt {
+                request_at: now,
+                received_at: now,
+                received_wall: UnixTime::from_secs(1_700_000_000),
+            },
+        );
+
+        tokio::time::advance(Duration::from_secs(29)).await;
+        let CacheLookup::Fresh(hit) = cache.lookup(&Method::GET, &uri, &HeaderMap::new()) else {
+            panic!("expected fresh hit at 29s");
+        };
+        assert_eq!(
+            hit.into_http_response_with_at(cache.now(), |b| b).headers()[AGE],
+            "29"
+        );
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(
+            cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
+            CacheLookup::Stale { .. }
+        ));
     });
 }

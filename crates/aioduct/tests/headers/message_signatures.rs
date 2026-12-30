@@ -6,9 +6,8 @@ use std::time::Duration;
 use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
 use aioduct::{
-    AioductError, CONTENT_DIGEST, HttpCache, HttpEngine, MessageSignatureBase,
-    MessageSignatureComponent, MessageSignatureConfig, MessageSignatureError,
-    sha256_content_digest_value_from_digest,
+    AioductError, CONTENT_DIGEST, HttpEngine, MessageSignatureBase, MessageSignatureComponent,
+    MessageSignatureConfig, MessageSignatureError, sha256_content_digest_value_from_digest,
 };
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CACHE_CONTROL, HeaderName, HeaderValue, VARY};
@@ -494,7 +493,7 @@ async fn automatic_content_digest_participates_in_cache_vary() {
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .automatic_content_digest(true)
-        .cache(HttpCache::new())
+        .with_default_cache()
         .build()
         .unwrap();
     let url = format!("http://{addr}/vary-content-digest");

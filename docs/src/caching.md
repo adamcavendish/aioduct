@@ -4,12 +4,38 @@ aioduct includes an in-memory HTTP cache that respects `Cache-Control` directive
 
 ## Enabling the Cache
 
+For a client-owned cache bound to the client's runtime clock:
+
 ```rust,no_run
-use aioduct::{TokioClient, HttpCache};
+use aioduct::TokioClient;
+
+let client = TokioClient::builder()
+    .with_default_cache()
+    .build()?;
+# Ok::<(), aioduct::AioductError>(())
+```
+
+To share a runtime-bound cache across clients on the same runtime (type `R` is
+inferred from the builder):
+
+```rust,no_run
+use aioduct::{HttpCache, TokioClient};
+
+let cache = HttpCache::for_runtime();
+let client1 = TokioClient::builder().cache(cache.clone()).build()?;
+let client2 = TokioClient::builder().cache(cache).build()?;
+# Ok::<(), aioduct::AioductError>(())
+```
+
+To share a cache across different runtimes (e.g. Tokio, `smol`, `compio`, or
+`BlockingTokioClient`), use a `SystemClock` cache with `.system_cache(...)`:
+
+```rust,no_run
+use aioduct::{HttpCache, TokioClient};
 
 let cache = HttpCache::new();
 let client = TokioClient::builder()
-    .cache(cache)
+    .system_cache(cache)
     .build()?;
 # Ok::<(), aioduct::AioductError>(())
 ```
@@ -100,12 +126,21 @@ This also applies when clients using different protocols share an `HttpCache`.
 
 ## Cache Configuration
 
-`CacheConfig` controls cache behavior:
+`CacheConfig` controls the built-in in-memory store capacity:
 
-```rust
-use aioduct::{CacheConfig, HttpCache};
+```rust,no_run
+use aioduct::{CacheConfig, HttpCache, TokioClient};
 
-let cache = HttpCache::with_config(CacheConfig::default());
+// Client-owned runtime-bound cache with custom capacity
+let client = TokioClient::builder()
+    .with_cache_config(CacheConfig { max_entries: 512 })
+    .build()?;
+
+// Or construct a standalone SystemClock cache via HttpCache::builder()
+let cache = HttpCache::builder()
+    .in_memory_config(CacheConfig::default())
+    .build();
+# Ok::<(), aioduct::AioductError>(())
 ```
 
 | Field | Default | Description |
@@ -130,37 +165,38 @@ cache invalidates the effective request URI along with any same-origin
 `Location` and `Content-Location` URIs; cross-origin URIs and `4xx`/`5xx` error
 responses do not invalidate stored entries.
 
-## Shared State
+## Shared State & Clock Domains
 
-`HttpCache` uses `Arc` internally, so cloning shares state between clients:
+`HttpCache<D>` uses a single internal `Arc`, so cloning shares both storage and
+its monotonic timeline:
 
 ```rust
 # use aioduct::HttpCache;
 let cache = HttpCache::new();
-let cache2 = cache.clone(); // shares the same data
+let cache2 = cache.clone(); // shares the same data and SystemClock timeline
 ```
 
-Each stored entry records the monotonic clock instance that wrote it and ages on
-that clock without implicitly migrating across clients on read:
+The type parameter `D` makes clock ownership explicit at compile time:
 
-- Clients on multi-thread Tokio (`RuntimeFlavor::MultiThread`),
-  `BlockingTokioClient`, `smol` (`SmolClient` / `BlockingSmolClient`), and
-  `compio` (`CompioClient` / `BlockingCompioClient`) share the process-global OS
-  monotonic clock, so cached entries are reused directly across those clients
-  and runtimes.
-- Entries written on a `current_thread` Tokio runtime (including direct
-  `TokioRuntime::block_on` / `BlockingRuntime::block_on_session` calls, which
-  may pause time via `tokio::time::pause()`) are scoped to that runtime instance
-  so separate paused runtimes never conflate clocks.
-- If an entry's writing clock instance is destroyed or inaccessible from the
-  reading runtime, freshness and `stale-*` windows cannot be verified: the cache
-  disables `stale-if-error` fallback and triggers conditional revalidation when
-  `ETag` or `Last-Modified` validators are present (re-anchoring the entry onto
-  the reading runtime on a matching `304 Not Modified`), or treats the lookup as
-  a cache miss otherwise.
-- Do **not** use `tokio::time::pause()` when sharing an `HttpCache` across
-  multiple clients or runtimes; paused Tokio clocks are only supported for
-  single-client, single-runtime tests.
+- **`HttpCache` (`D = SystemClock`)**: Created with `HttpCache::new()` or
+  `HttpCache::builder().build()`. Uses the process-global OS monotonic clock and
+  can be shared freely across Tokio, `BlockingTokioClient`, `smol`, and `compio`
+  via `HttpEngineBuilder::system_cache(...)`.
+- **`HttpCache<R>`**: Created with `HttpCache::for_runtime()` or
+  `HttpCache::builder().build_for_runtime()` (or via builder shortcuts
+  `.with_default_cache()`, `.with_cache_config(...)`, `.with_cache_store(...)`).
+  Lazily anchors to runtime `R`'s monotonic clock so freshness, `Age`,
+  `stale-while-revalidate`, and `stale-if-error` follow virtual/paused clocks
+  such as `tokio::time::pause()`. Attach to matching clients with
+  `HttpEngineBuilder::cache(...)`.
+- **`HttpCache<AttachedClock>`**: Returned by `HttpEngine::cache()` for
+  inspecting or clearing an engine's cache without permitting re-attachment
+  (even via `.clone()`) to another builder.
+
+Do **not** share a single custom `CacheStore` backend between independent
+`HttpCache` instances backed by different clocks (share by cloning one
+`HttpCache` handle instead), and do **not** use `tokio::time::pause()` when
+sharing a runtime-bound `HttpCache` across multiple Tokio runtimes.
 
 ## Custom Cache Store
 
@@ -192,7 +228,15 @@ impl CacheStore for MyCacheStore {
     }
 }
 
-let cache = HttpCache::with_store(MyCacheStore { /* ... */ });
+// Client-owned runtime-bound custom store:
+let client = TokioClient::builder()
+    .with_cache_store(MyCacheStore { /* ... */ })
+    .build()?;
+
+// Or shared across clients via HttpCache::builder():
+let cache = HttpCache::builder()
+    .store(MyCacheStore { /* ... */ })
+    .build_for_runtime();
 let client = TokioClient::builder()
     .cache(cache)
     .build()?;

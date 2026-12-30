@@ -836,13 +836,16 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
                     .auto_tune(AutoTuneConfig::default())
                     .http2(Http2Config::default())
                     .netrc(Netrc::parse(""))
-                    .rate_limiter(RateLimiter::new(10, Duration::from_secs(1)))
+                    .rate_limiter(
+                        RateLimiter::for_runtime::<R>(10, Duration::from_secs(1))
+                            .expect("valid rate limiter"),
+                    )
                     .max_download_speed(1024)
                     .digest_auth("user", "pass")
                     .automatic_content_digest(true)
                     .sensitive_header(HeaderName::from_static("x-secret"))
-                    .cache(HttpCache::new())
-                    .hsts(HstsStore::new())
+                    .cache(HttpCache::for_runtime::<R>())
+                    .hsts(HstsStore::for_runtime::<R>())
                     .h2c_probe_ttl(Duration::from_secs(5));
             #[cfg(target_os = "linux")]
             let base_builder = base_builder.interface("lo");
@@ -930,7 +933,9 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
             assert!(engine.tower_connector.is_some());
 
             // Verify virtual clock binding across cache, HSTS, h2c probe cache, and Alt-Svc cache.
-            let (t0, entry_clock) = (engine.core.capture_clock)();
+            let cache = engine.cache().expect("cache present");
+            assert!(!cache.is_system_clock());
+            let t0 = cache.now();
             let cache_uri: Uri = "https://example.test/clock-check".parse().expect("uri");
             let mut cache_headers = HeaderMap::new();
             cache_headers.insert(
@@ -942,7 +947,11 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
                     method: http::Method::GET,
                     uri: cache_uri.clone(),
                     request_headers: HeaderMap::new(),
-                    request_time: t0,
+                    cache_receipt: Some(crate::cache::CacheReceipt {
+                        request_at: t0,
+                        received_at: t0,
+                        received_wall: engine.core.wall_now_unix(),
+                    }),
                     read_timeout: None,
                     no_decompression: false,
                     bypass_cache: false,
@@ -961,17 +970,14 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
                 crate::client::request_flow::CacheLookupOutcome::Fresh(_)
             ));
 
-            let hsts = engine.core.hsts.as_ref().expect("hsts present");
+            let hsts = engine.hsts().expect("hsts present");
+            assert!(!hsts.is_system_clock());
             let mut hsts_headers = HeaderMap::new();
             hsts_headers.insert(
                 STRICT_TRANSPORT_SECURITY,
                 HeaderValue::from_static("max-age=5"),
             );
-            hsts.store_from_response_with_clock(
-                "example.test",
-                &hsts_headers,
-                (engine.core.capture_clock)(),
-            );
+            hsts.store_from_response("example.test", &hsts_headers);
             assert!(hsts.should_upgrade("example.test"));
 
             let endpoint = H2cProbeKey::new(
@@ -1022,10 +1028,11 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
             rt.advance(Duration::from_secs(6));
 
             assert_eq!(
-                entry_clock
-                    .try_now()
-                    .expect("captured fake clock still live")
-                    .duration_since(t0),
+                engine
+                    .cache()
+                    .expect("cache present")
+                    .now()
+                    .saturating_duration_since(t0),
                 Duration::from_secs(6)
             );
             let mut expired_lookup_headers = HeaderMap::new();
@@ -1556,7 +1563,7 @@ fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and
             rt.set_system_time(wall_start);
 
             let jar = CookieJar::new();
-            let cache = HttpCache::new();
+            let cache = HttpCache::for_runtime::<R>();
             let engine = build_via_public_api(
                 HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
                     .cookie_jar(jar.clone())
@@ -1619,13 +1626,17 @@ fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and
                 EXPIRES,
                 HeaderValue::from_static("Wed, 01 Jan 2025 00:02:00 GMT"),
             );
-            let req_time = R::now();
+            let now = engine.cache().expect("cache present").now();
             let _stored = engine.core.store_cached_response::<M>(
                 ResponseProcessing {
                     method: Method::GET,
                     uri: uri.clone(),
                     request_headers: HeaderMap::new(),
-                    request_time: req_time,
+                    cache_receipt: Some(crate::cache::CacheReceipt {
+                        request_at: now,
+                        received_at: now,
+                        received_wall: engine.core.wall_now_unix(),
+                    }),
                     read_timeout: None,
                     no_decompression: false,
                     bypass_cache: false,
@@ -2228,4 +2239,307 @@ fn linux_h3_interface_propagates_and_rejects_invalid_or_factory_configs() {
     check::<crate::runtime::TokioRuntime>();
     #[cfg(feature = "smol")]
     check::<crate::runtime::SmolRuntime>();
+}
+
+#[test]
+fn shared_store_builder_shortcuts_system_setters_and_limiter_validation_in_send_and_local_modes() {
+    use crate::bandwidth::BandwidthLimiter;
+    use crate::cache::{CacheConfig, InMemoryCacheStore};
+
+    fn check<R, M>()
+    where
+        R: FakeBuilderTestRuntime,
+        M: crate::mode::EngineMode<R, R::Connector, NoopObserver>,
+    {
+        // 1. Limiter shortcuts fail cleanly in `build()` on zero / sub-nanosecond limits.
+        let err = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .max_requests_per_sec(0),
+        )
+        .expect_err("zero max_requests_per_sec must fail build()");
+        assert!(matches!(
+            err,
+            AioductError::ZeroLimit {
+                field: "max_requests_per_sec"
+            }
+        ));
+
+        // Exact 1 req/ns boundary succeeds; 1_000_000_001 fails cleanly without
+        // repeating the field name in `Display`.
+        assert!(
+            build_via_public_api(
+                HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                    .max_requests_per_sec(1_000_000_000),
+            )
+            .is_ok()
+        );
+
+        for invalid_rate in [1_000_000_001, u64::MAX] {
+            let err = build_via_public_api(
+                HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                    .max_requests_per_sec(invalid_rate),
+            )
+            .expect_err("sub-nanosecond max_requests_per_sec must fail build()");
+            assert!(matches!(
+                err,
+                AioductError::InvalidConfig {
+                    field: "max_requests_per_sec",
+                    ..
+                }
+            ));
+            let rendered = err.to_string();
+            assert!(rendered.contains("1_000_000_000"));
+            assert_eq!(rendered.matches("max_requests_per_sec").count(), 1);
+        }
+
+        let err = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .max_download_speed(0),
+        )
+        .expect_err("zero max_download_speed must fail build()");
+        assert!(matches!(
+            err,
+            AioductError::ZeroLimit {
+                field: "max_download_speed"
+            }
+        ));
+
+        // 2. Last-setter-wins across shortcuts, typed runtime setters, and
+        //    `system_*` setters, plus verifying `CacheOption::Config` and
+        //    `bandwidth_limiter(BandwidthLimiter<R>)` build outside `enter()`.
+        let rt_engine = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .max_requests_per_sec(0)
+                .rate_limiter(RateLimiter::for_runtime(25, Duration::from_secs(1)).unwrap())
+                .max_download_speed(0)
+                .bandwidth_limiter(BandwidthLimiter::for_runtime(4096).unwrap())
+                .with_default_cache()
+                .with_cache_store(InMemoryCacheStore::new(8))
+                .with_cache_config(CacheConfig { max_entries: 1 })
+                .with_hsts(),
+        )
+        .expect("overridden runtime-bound setters must build outside enter()");
+        assert!(!rt_engine.cache().expect("cache").is_system_clock());
+        assert!(!rt_engine.hsts().expect("hsts").is_system_clock());
+        assert!(
+            !rt_engine
+                .rate_limiter()
+                .expect("rate_limiter")
+                .is_system_clock()
+        );
+        assert!(
+            !rt_engine
+                .bandwidth_limiter()
+                .expect("bandwidth_limiter")
+                .is_system_clock()
+        );
+        // Verify `.with_cache_config(CacheConfig { max_entries: 1 })` actually
+        // replaced the earlier `.with_cache_store(...)` and enforces capacity 1.
+        R::enter(|_| {
+            let cache = rt_engine.cache().expect("cache");
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("max-age=60"),
+            );
+            cache.store(
+                &http::Method::GET,
+                &"http://example.com/a".parse().unwrap(),
+                http::StatusCode::OK,
+                &headers,
+                &bytes::Bytes::from_static(b"a"),
+                &http::HeaderMap::new(),
+            );
+            cache.store(
+                &http::Method::GET,
+                &"http://example.com/b".parse().unwrap(),
+                http::StatusCode::OK,
+                &headers,
+                &bytes::Bytes::from_static(b"b"),
+                &http::HeaderMap::new(),
+            );
+            assert_eq!(
+                cache.len(),
+                1,
+                "with_cache_config(max_entries: 1) must enforce configured capacity"
+            );
+        });
+
+        // Dedicated `.with_cache_store(...)` path (`CacheOption::Store` /
+        // `HttpCache::from_boxed_store_for_runtime`) builds outside `enter()`
+        // and routes storage operations through the custom backend.
+        struct CountingStore {
+            inner: InMemoryCacheStore,
+            puts: Arc<AtomicUsize>,
+        }
+        impl crate::CacheStore for CountingStore {
+            fn get(&self, method: &http::Method, uri: &http::Uri) -> Vec<crate::CacheEntry> {
+                self.inner.get(method, uri)
+            }
+            fn put(&self, method: &http::Method, uri: &http::Uri, entry: crate::CacheEntry) {
+                self.puts.fetch_add(1, Ordering::SeqCst);
+                self.inner.put(method, uri, entry);
+            }
+            fn remove(&self, method: &http::Method, uri: &http::Uri) {
+                self.inner.remove(method, uri);
+            }
+            fn clear(&self) {
+                self.inner.clear();
+            }
+            fn len(&self) -> usize {
+                self.inner.len()
+            }
+        }
+        let puts = Arc::new(AtomicUsize::new(0));
+        let custom_store_engine = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .with_cache_store(CountingStore {
+                    inner: InMemoryCacheStore::new(4),
+                    puts: Arc::clone(&puts),
+                }),
+        )
+        .expect("with_cache_store must build outside enter()");
+        assert!(
+            !custom_store_engine
+                .cache()
+                .expect("cache")
+                .is_system_clock()
+        );
+        R::enter(|_| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(
+                http::header::CACHE_CONTROL,
+                http::HeaderValue::from_static("max-age=60"),
+            );
+            custom_store_engine.cache().expect("cache").store(
+                &http::Method::GET,
+                &"http://example.com/custom".parse().unwrap(),
+                http::StatusCode::OK,
+                &headers,
+                &bytes::Bytes::from_static(b"custom"),
+                &http::HeaderMap::new(),
+            );
+        });
+        assert_eq!(puts.load(Ordering::SeqCst), 1);
+
+        // Overriding an invalid shortcut with a `system_*` setter succeeds;
+        // overriding a valid setter with an invalid shortcut fails `build()`.
+        let sys_override = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .max_requests_per_sec(0)
+                .system_rate_limiter(RateLimiter::new(10, Duration::from_secs(1)).unwrap())
+                .max_download_speed(0)
+                .system_bandwidth_limiter(BandwidthLimiter::new(1024).unwrap())
+                .with_default_cache()
+                .system_cache(HttpCache::new())
+                .with_hsts()
+                .system_hsts(HstsStore::new()),
+        )
+        .expect("system_* override after zero shortcut must build");
+        assert!(sys_override.cache().expect("cache").is_system_clock());
+        assert!(sys_override.hsts().expect("hsts").is_system_clock());
+        assert!(
+            sys_override
+                .rate_limiter()
+                .expect("rate_limiter")
+                .is_system_clock()
+        );
+        assert!(
+            sys_override
+                .bandwidth_limiter()
+                .expect("bandwidth_limiter")
+                .is_system_clock()
+        );
+
+        let rt_after_sys = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .system_cache(HttpCache::new())
+                .with_default_cache()
+                .system_hsts(HstsStore::new())
+                .with_hsts()
+                .system_rate_limiter(RateLimiter::new(10, Duration::from_secs(1)).unwrap())
+                .max_requests_per_sec(10)
+                .system_bandwidth_limiter(BandwidthLimiter::new(1024).unwrap())
+                .max_download_speed(1024),
+        )
+        .expect("runtime shortcut override after system_* must build");
+        assert!(!rt_after_sys.cache().expect("cache").is_system_clock());
+        assert!(!rt_after_sys.hsts().expect("hsts").is_system_clock());
+        assert!(
+            !rt_after_sys
+                .rate_limiter()
+                .expect("rate_limiter")
+                .is_system_clock()
+        );
+        assert!(
+            !rt_after_sys
+                .bandwidth_limiter()
+                .expect("bandwidth_limiter")
+                .is_system_clock()
+        );
+
+        let err = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .rate_limiter(RateLimiter::for_runtime(10, Duration::from_secs(1)).unwrap())
+                .max_requests_per_sec(0),
+        )
+        .expect_err("zero max_requests_per_sec after valid rate_limiter must fail");
+        assert!(matches!(
+            err,
+            AioductError::ZeroLimit {
+                field: "max_requests_per_sec"
+            }
+        ));
+
+        let err = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .bandwidth_limiter(BandwidthLimiter::for_runtime(1024).unwrap())
+                .max_download_speed(0),
+        )
+        .expect_err("zero max_download_speed after valid bandwidth_limiter must fail");
+        assert!(matches!(
+            err,
+            AioductError::ZeroLimit {
+                field: "max_download_speed"
+            }
+        ));
+
+        // 3. Explicit `system_*` setters attach SystemClock stores and expose them
+        //    through borrowed `HttpEngine` getters.
+        let sys_engine = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default())
+                .system_cache(HttpCache::new())
+                .system_hsts(HstsStore::new())
+                .system_rate_limiter(RateLimiter::new(10, Duration::from_secs(1)).unwrap())
+                .system_bandwidth_limiter(BandwidthLimiter::new(1024).unwrap()),
+        )
+        .expect("system_* setters must build");
+        assert!(sys_engine.cache().expect("cache").is_system_clock());
+        assert!(sys_engine.hsts().expect("hsts").is_system_clock());
+        assert!(
+            sys_engine
+                .rate_limiter()
+                .expect("rate_limiter")
+                .is_system_clock()
+        );
+        assert!(
+            sys_engine
+                .bandwidth_limiter()
+                .expect("bandwidth_limiter")
+                .is_system_clock()
+        );
+
+        // 4. Default engine returns `None` from all four getters.
+        let bare = build_via_public_api(
+            HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default()),
+        )
+        .expect("default engine");
+        assert!(bare.cache().is_none());
+        assert!(bare.hsts().is_none());
+        assert!(bare.rate_limiter().is_none());
+        assert!(bare.bandwidth_limiter().is_none());
+    }
+
+    check::<FakeRuntime, SendMode>();
+    check::<FakeLocalRuntime, LocalMode>();
 }

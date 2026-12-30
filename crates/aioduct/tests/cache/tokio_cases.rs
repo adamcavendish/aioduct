@@ -1,6 +1,6 @@
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -46,7 +46,7 @@ async fn test_cacheable_gzip_response_is_decompressed_before_return_and_cache_hi
     })
     .await;
 
-    let cache = aioduct::HttpCache::new();
+    let cache = aioduct::HttpCache::for_runtime();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()
@@ -109,7 +109,7 @@ async fn configured_retry_preserves_cache_entry_for_304_revalidation() {
     .await;
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .cache(aioduct::HttpCache::new())
+        .with_default_cache()
         .build()
         .unwrap();
     let url = format!("http://{addr}/retry-revalidation");
@@ -180,7 +180,7 @@ async fn configured_retry_preserves_stale_if_error_for_transport_failure() {
         addr
     };
 
-    let cache = aioduct::HttpCache::new();
+    let cache = aioduct::HttpCache::for_runtime();
     let populate_client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache.clone())
         .resolver(move |_request: aioduct::ResolveRequest| async move { Ok(vec![origin_addr]) })
@@ -272,7 +272,7 @@ async fn cache_last_modified_revalidation() {
     })
     .await;
 
-    let cache = aioduct::HttpCache::new();
+    let cache = aioduct::HttpCache::for_runtime();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()
@@ -325,7 +325,7 @@ async fn cache_stale_if_error_expired() {
     })
     .await;
 
-    let cache = aioduct::HttpCache::new();
+    let cache = aioduct::HttpCache::for_runtime();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()
@@ -382,7 +382,7 @@ async fn cache_stale_if_error_non_5xx_is_not_served() {
     })
     .await;
 
-    let cache = aioduct::HttpCache::new();
+    let cache = aioduct::HttpCache::for_runtime();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()
@@ -438,7 +438,7 @@ async fn test_cache_stale_if_error_serves_stale_on_5xx() {
     })
     .await;
 
-    let cache = aioduct::HttpCache::new();
+    let cache = aioduct::HttpCache::for_runtime();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()
@@ -482,7 +482,7 @@ async fn test_cache_stale_if_error_serves_stale_on_connection_error() {
     })
     .await;
 
-    let cache = aioduct::HttpCache::new();
+    let cache = aioduct::HttpCache::for_runtime();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache.clone())
         .build()
@@ -548,7 +548,7 @@ async fn test_cache_stale_if_error_not_applied_without_directive() {
     })
     .await;
 
-    let cache = aioduct::HttpCache::new();
+    let cache = aioduct::HttpCache::for_runtime();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()
@@ -611,7 +611,9 @@ async fn test_custom_cache_store_with_client() {
         get_count: get_count.clone(),
         put_count: put_count.clone(),
     };
-    let cache = aioduct::HttpCache::with_store(store);
+    let cache = aioduct::HttpCache::builder()
+        .store(store)
+        .build_for_runtime();
 
     let (addr, _counter) = h1_server_with(|_req| async {
         Ok::<_, Infallible>(
@@ -673,7 +675,9 @@ async fn test_custom_cache_store_shared_across_cloned_clients() {
     })
     .await;
 
-    let cache = aioduct::HttpCache::with_store(aioduct::InMemoryCacheStore::new(64));
+    let cache = aioduct::HttpCache::builder()
+        .store(aioduct::InMemoryCacheStore::new(64))
+        .build_for_runtime();
     let client1 = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache.clone())
         .build()
@@ -740,7 +744,7 @@ async fn cache_should_respect_vary_header() {
     })
     .await;
 
-    let cache = aioduct::cache::HttpCache::new();
+    let cache = aioduct::cache::HttpCache::for_runtime();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .timeout(Duration::from_secs(5))
@@ -833,7 +837,7 @@ async fn cache_304_revalidation_stores_cookies() {
     })
     .await;
 
-    let cache = aioduct::HttpCache::new();
+    let cache = aioduct::HttpCache::for_runtime();
     let jar = aioduct::CookieJar::new();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
@@ -893,7 +897,7 @@ async fn tokio_cache_expiration_and_age_follow_paused_tokio_clock() {
     })
     .await;
 
-    let cache = aioduct::HttpCache::new();
+    let cache = aioduct::HttpCache::for_runtime();
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()
@@ -927,157 +931,58 @@ async fn tokio_cache_expiration_and_age_follow_paused_tokio_clock() {
 }
 
 #[test]
-fn tokio_two_paused_runtimes_sharing_http_cache_do_not_conflate_clocks_and_destroyed_runtime_falls_back()
- {
+fn tokio_paused_runtime_keeps_system_cache_isolated_from_virtual_clock_advances() {
     let server_rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
         .build()
         .unwrap();
 
-    let val_hits = Arc::new(AtomicU32::new(0));
-    let noval_hits = Arc::new(AtomicU32::new(0));
-    let dval_hits = Arc::new(AtomicU32::new(0));
-    let dlm_hits = Arc::new(AtomicU32::new(0));
-    let dnoval_hits = Arc::new(AtomicU32::new(0));
-    let fail_val_with_503 = Arc::new(AtomicBool::new(false));
-    let fail_dval_with_503 = Arc::new(AtomicBool::new(false));
+    let sys_hits = Arc::new(AtomicU32::new(0));
+    let rt_hits = Arc::new(AtomicU32::new(0));
 
     let addr = server_rt.block_on({
-        let val_hits = val_hits.clone();
-        let noval_hits = noval_hits.clone();
-        let dval_hits = dval_hits.clone();
-        let dlm_hits = dlm_hits.clone();
-        let dnoval_hits = dnoval_hits.clone();
-        let fail_val_with_503 = fail_val_with_503.clone();
-        let fail_dval_with_503 = fail_dval_with_503.clone();
+        let sys_hits = sys_hits.clone();
+        let rt_hits = rt_hits.clone();
         async move {
             let (addr, _counter) = h1_server_with(move |req| {
-                let val_hits = val_hits.clone();
-                let noval_hits = noval_hits.clone();
-                let dval_hits = dval_hits.clone();
-                let dlm_hits = dlm_hits.clone();
-                let dnoval_hits = dnoval_hits.clone();
-                let fail_val_with_503 = fail_val_with_503.clone();
-                let fail_dval_with_503 = fail_dval_with_503.clone();
+                let sys_hits = sys_hits.clone();
+                let rt_hits = rt_hits.clone();
                 async move {
-                    let inm = req
-                        .headers()
-                        .get("if-none-match")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
-                    let ims = req
-                        .headers()
-                        .get("if-modified-since")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_owned);
                     match req.uri().path() {
-                        "/val" => {
-                            let n = val_hits.fetch_add(1, Ordering::SeqCst);
-                            if n == 0 {
-                                Ok::<_, Infallible>(
-                                    Response::builder()
-                                        .status(200)
-                                        .header("cache-control", "max-age=60, stale-if-error=300")
-                                        .header("etag", "\"v1\"")
-                                        .body(Full::new(Bytes::from("val-from-rt1")))
-                                        .unwrap(),
-                                )
-                            } else {
-                                assert_eq!(
-                                    inm.as_deref(),
-                                    Some("\"v1\""),
-                                    "cross-runtime lookup with ETag must send If-None-Match"
-                                );
-                                if fail_val_with_503.load(Ordering::SeqCst) {
-                                    Ok(Response::builder()
-                                        .status(503)
-                                        .body(Full::new(Bytes::from("origin-down")))
-                                        .unwrap())
-                                } else {
-                                    Ok(Response::builder()
-                                        .status(304)
-                                        .header("cache-control", "max-age=60")
-                                        .header("etag", "\"v1\"")
-                                        .body(Full::new(Bytes::new()))
-                                        .unwrap())
-                                }
-                            }
+                        "/sys" => {
+                            let n = sys_hits.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(200)
+                                    .header("cache-control", "max-age=60")
+                                    .body(Full::new(Bytes::from(format!("sys-body-{n}"))))
+                                    .unwrap(),
+                            )
                         }
-                        "/noval" => {
-                            let n = noval_hits.fetch_add(1, Ordering::SeqCst);
-                            assert!(
-                                inm.is_none() && ims.is_none(),
-                                "entry without validators must dispatch unconditionally"
-                            );
-                            Ok(Response::builder()
-                                .status(200)
-                                .header("cache-control", "max-age=60, stale-if-error=300")
-                                .body(Full::new(Bytes::from(format!("noval-hit-{n}"))))
-                                .unwrap())
-                        }
-                        "/destroyed-val" => {
-                            let n = dval_hits.fetch_add(1, Ordering::SeqCst);
+                        "/rt" => {
+                            let n = rt_hits.fetch_add(1, Ordering::SeqCst);
                             if n == 0 {
                                 Ok(Response::builder()
                                     .status(200)
-                                    .header("cache-control", "max-age=60, stale-if-error=300")
-                                    .header("etag", "\"d1\"")
-                                    .body(Full::new(Bytes::from("destroyed-val-body")))
+                                    .header("cache-control", "max-age=60")
+                                    .header("etag", "\"rt-v1\"")
+                                    .body(Full::new(Bytes::from("rt-body")))
                                     .unwrap())
                             } else {
                                 assert_eq!(
-                                    inm.as_deref(),
-                                    Some("\"d1\""),
-                                    "destroyed-runtime entry with ETag must revalidate"
-                                );
-                                if fail_dval_with_503.load(Ordering::SeqCst) {
-                                    Ok(Response::builder()
-                                        .status(503)
-                                        .body(Full::new(Bytes::from("destroyed-origin-down")))
-                                        .unwrap())
-                                } else {
-                                    Ok(Response::builder()
-                                        .status(304)
-                                        .header("cache-control", "max-age=60")
-                                        .header("etag", "\"d1\"")
-                                        .body(Full::new(Bytes::new()))
-                                        .unwrap())
-                                }
-                            }
-                        }
-                        "/destroyed-lm" => {
-                            let n = dlm_hits.fetch_add(1, Ordering::SeqCst);
-                            if n == 0 {
-                                Ok(Response::builder()
-                                    .status(200)
-                                    .header("cache-control", "max-age=60, stale-if-error=300")
-                                    .header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
-                                    .body(Full::new(Bytes::from("destroyed-lm-body")))
-                                    .unwrap())
-                            } else {
-                                assert!(inm.is_none());
-                                assert_eq!(
-                                    ims.as_deref(),
-                                    Some("Wed, 01 Jan 2025 00:00:00 GMT"),
-                                    "destroyed-runtime entry with Last-Modified must send If-Modified-Since"
+                                    req.headers()
+                                        .get("if-none-match")
+                                        .and_then(|v| v.to_str().ok()),
+                                    Some("\"rt-v1\"")
                                 );
                                 Ok(Response::builder()
                                     .status(304)
                                     .header("cache-control", "max-age=60")
-                                    .header("last-modified", "Wed, 01 Jan 2025 00:00:00 GMT")
+                                    .header("etag", "\"rt-v1\"")
                                     .body(Full::new(Bytes::new()))
                                     .unwrap())
                             }
-                        }
-                        "/destroyed-noval" => {
-                            let n = dnoval_hits.fetch_add(1, Ordering::SeqCst);
-                            assert!(inm.is_none() && ims.is_none());
-                            Ok(Response::builder()
-                                .status(200)
-                                .header("cache-control", "max-age=60, stale-if-error=300")
-                                .body(Full::new(Bytes::from(format!("destroyed-noval-{n}"))))
-                                .unwrap())
                         }
                         other => panic!("unexpected path: {other}"),
                     }
@@ -1097,30 +1002,27 @@ fn tokio_two_paused_runtimes_sharing_http_cache_do_not_conflate_clocks_and_destr
         .build()
         .unwrap();
 
-    let cache = aioduct::HttpCache::new();
-    let client1 = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .cache(cache.clone())
+    let system_cache = aioduct::HttpCache::new();
+    let sys_client1 = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .system_cache(system_cache.clone())
         .build()
         .unwrap();
-    let client2 = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .cache(cache)
+    let sys_client2 = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .system_cache(system_cache)
+        .build()
+        .unwrap();
+    let rt_client1 = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .with_default_cache()
         .build()
         .unwrap();
 
-    let val_url = format!("http://{addr}/val");
-    let noval_url = format!("http://{addr}/noval");
-    let dval_url = format!("http://{addr}/destroyed-val");
-    let dlm_url = format!("http://{addr}/destroyed-lm");
-    let dnoval_url = format!("http://{addr}/destroyed-noval");
+    let sys_url = format!("http://{addr}/sys");
+    let rt_url = format!("http://{addr}/rt");
 
-    // 1. Populate all five entries on rt1, then pause and advance rt1 by 25s.
-    //    (Network I/O runs while unpaused so Tokio's paused-clock auto-advance
-    //    does not fast-forward while waiting on the external server thread.)
-    let rt1_setup_secs = rt1.block_on(async {
-        let setup_start = tokio::time::Instant::now();
+    rt1.block_on(async {
         assert_eq!(
-            client1
-                .get(&val_url)
+            sys_client1
+                .get(&sys_url)
                 .unwrap()
                 .send()
                 .await
@@ -1128,11 +1030,11 @@ fn tokio_two_paused_runtimes_sharing_http_cache_do_not_conflate_clocks_and_destr
                 .text()
                 .await
                 .unwrap(),
-            "val-from-rt1"
+            "sys-body-0"
         );
         assert_eq!(
-            client1
-                .get(&noval_url)
+            rt_client1
+                .get(&rt_url)
                 .unwrap()
                 .send()
                 .await
@@ -1140,183 +1042,43 @@ fn tokio_two_paused_runtimes_sharing_http_cache_do_not_conflate_clocks_and_destr
                 .text()
                 .await
                 .unwrap(),
-            "noval-hit-0"
-        );
-        assert_eq!(
-            client1
-                .get(&dval_url)
-                .unwrap()
-                .send()
-                .await
-                .unwrap()
-                .text()
-                .await
-                .unwrap(),
-            "destroyed-val-body"
-        );
-        assert_eq!(
-            client1
-                .get(&dlm_url)
-                .unwrap()
-                .send()
-                .await
-                .unwrap()
-                .text()
-                .await
-                .unwrap(),
-            "destroyed-lm-body"
-        );
-        assert_eq!(
-            client1
-                .get(&dnoval_url)
-                .unwrap()
-                .send()
-                .await
-                .unwrap()
-                .text()
-                .await
-                .unwrap(),
-            "destroyed-noval-0"
+            "rt-body"
         );
 
-        tokio::time::pause();
-        let setup_secs = setup_start.elapsed().as_secs();
-        tokio::time::advance(Duration::from_secs(25)).await;
-        let hit = client1.get(&val_url).unwrap().send().await.unwrap();
-        let age: u64 = hit.headers()["age"].to_str().unwrap().parse().unwrap();
-        assert!(
-            (25..=25 + setup_secs + 2).contains(&age),
-            "expected Age within 25..={}s on rt1, got {age}s",
-            25 + setup_secs + 2
-        );
-        assert_eq!(hit.text().await.unwrap(), "val-from-rt1");
-        assert_eq!(val_hits.load(Ordering::SeqCst), 1);
-        setup_secs
-    });
-
-    // 2. Advance rt2 far ahead (+1000s): rt2 must NOT conflate its clock with
-    //    rt1's clock or mutate rt1's cache ownership.
-    rt2.block_on(async {
+        // Pause and jump Tokio time far past max-age=60:
+        // - `system_cache` stays fresh on OS monotonic time (Age < 5s)
+        // - `rt_client1`'s runtime-bound cache expires and revalidates via 304
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(1000)).await;
+
+        let sys_hit = sys_client1.get(&sys_url).unwrap().send().await.unwrap();
+        let sys_age: u64 = sys_hit.headers()["age"].to_str().unwrap().parse().unwrap();
+        assert!(
+            sys_age < 5,
+            "SystemClock cache must ignore paused Tokio advance, got Age={sys_age}s"
+        );
+        assert_eq!(sys_hit.text().await.unwrap(), "sys-body-0");
+        assert_eq!(sys_hits.load(Ordering::SeqCst), 1);
+
         tokio::time::resume();
-
-        // With ETag + stale-if-error=300 and origin returning 503: rt2 sends
-        // If-None-Match and must NOT serve unverified stale-if-error.
-        fail_val_with_503.store(true, Ordering::SeqCst);
-        let resp_503 = client2.get(&val_url).unwrap().send().await.unwrap();
-        assert_eq!(resp_503.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(resp_503.text().await.unwrap(), "origin-down");
-        assert_eq!(val_hits.load(Ordering::SeqCst), 2);
+        let rt_reval = rt_client1.get(&rt_url).unwrap().send().await.unwrap();
+        assert_eq!(rt_reval.text().await.unwrap(), "rt-body");
+        assert_eq!(rt_hits.load(Ordering::SeqCst), 2);
     });
 
-    // rt1's untouched /noval and failed-on-rt2 /val entries are both still
-    // fresh on rt1 at Age ~25s (neither clock nor stored entries mutated by rt2).
-    rt1.block_on(async {
-        let hit_noval = client1.get(&noval_url).unwrap().send().await.unwrap();
-        let age_noval: u64 = hit_noval.headers()["age"]
-            .to_str()
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert!(
-            (25..=25 + rt1_setup_secs + 2).contains(&age_noval),
-            "expected untouched /noval Age within 25..={}s on rt1, got {age_noval}s",
-            25 + rt1_setup_secs + 2
-        );
-        assert_eq!(hit_noval.text().await.unwrap(), "noval-hit-0");
-        assert_eq!(noval_hits.load(Ordering::SeqCst), 1);
-
-        let hit_val = client1.get(&val_url).unwrap().send().await.unwrap();
-        let age_val: u64 = hit_val.headers()["age"].to_str().unwrap().parse().unwrap();
-        assert!(
-            (25..=25 + rt1_setup_secs + 2).contains(&age_val),
-            "expected /val Age within 25..={}s on rt1 after rt2's 503, got {age_val}s",
-            25 + rt1_setup_secs + 2
-        );
-        assert_eq!(hit_val.text().await.unwrap(), "val-from-rt1");
-        assert_eq!(val_hits.load(Ordering::SeqCst), 2);
-    });
-
-    // Now let rt2 read /noval (Miss -> fetches noval-hit-1) and revalidate /val via 304.
-    rt2.block_on(async {
-        let miss = client2.get(&noval_url).unwrap().send().await.unwrap();
-        assert_eq!(miss.text().await.unwrap(), "noval-hit-1");
-        assert_eq!(noval_hits.load(Ordering::SeqCst), 2);
-
-        fail_val_with_503.store(false, Ordering::SeqCst);
-        let reval_start = tokio::time::Instant::now();
-        let reval = client2.get(&val_url).unwrap().send().await.unwrap();
-        assert_eq!(reval.status(), http::StatusCode::OK);
-        assert_eq!(reval.text().await.unwrap(), "val-from-rt1");
-        assert_eq!(val_hits.load(Ordering::SeqCst), 3);
-
-        // After 304 revalidation on rt2, /val ages cleanly on rt2's paused clock.
-        tokio::time::pause();
-        let reval_secs = reval_start.elapsed().as_secs();
-        tokio::time::advance(Duration::from_secs(10)).await;
-        let hit_rt2 = client2.get(&val_url).unwrap().send().await.unwrap();
-        let age: u64 = hit_rt2.headers()["age"].to_str().unwrap().parse().unwrap();
-        assert!(
-            (10..=10 + reval_secs + 2).contains(&age),
-            "expected Age within 10..={}s on rt2 after 304 re-anchor, got {age}s",
-            10 + reval_secs + 2
-        );
-        assert_eq!(hit_rt2.text().await.unwrap(), "val-from-rt1");
-        assert_eq!(val_hits.load(Ordering::SeqCst), 3);
-        tokio::time::resume();
-    });
-
-    // 3. Destroy rt1 completely: untouched entries written by rt1 must disable
-    //    stale-if-error, cleanly revalidate when ETag or Last-Modified exist
-    //    (re-anchoring onto rt2 for subsequent fresh hits), or miss otherwise.
-    drop(client1);
+    // Dropping rt1 leaves `system_cache` completely usable on rt2 without revalidation.
+    drop(sys_client1);
+    drop(rt_client1);
     drop(rt1);
 
     rt2.block_on(async {
-        // Destroyed rt1 + ETag + stale-if-error=300: 503 must NOT serve stale.
-        fail_dval_with_503.store(true, Ordering::SeqCst);
-        let dval_503 = client2.get(&dval_url).unwrap().send().await.unwrap();
-        assert_eq!(dval_503.status(), http::StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(dval_503.text().await.unwrap(), "destroyed-origin-down");
-        assert_eq!(dval_hits.load(Ordering::SeqCst), 2);
-
-        // Matching 304 re-anchors /destroyed-val onto rt2, so a follow-up hits Fresh.
-        fail_dval_with_503.store(false, Ordering::SeqCst);
-        let dval = client2.get(&dval_url).unwrap().send().await.unwrap();
-        assert_eq!(dval.status(), http::StatusCode::OK);
-        assert_eq!(dval.text().await.unwrap(), "destroyed-val-body");
-        assert_eq!(dval_hits.load(Ordering::SeqCst), 3);
-
-        let dval_fresh = client2.get(&dval_url).unwrap().send().await.unwrap();
-        assert_eq!(dval_fresh.status(), http::StatusCode::OK);
-        assert!(dval_fresh.headers().contains_key("age"));
-        assert_eq!(dval_fresh.text().await.unwrap(), "destroyed-val-body");
-        assert_eq!(
-            dval_hits.load(Ordering::SeqCst),
-            3,
-            "follow-up request after 304 re-anchor on rt2 must be a fresh hit"
-        );
-
-        // Destroyed rt1 + Last-Modified: sends If-Modified-Since, revalidates via 304,
-        // and follow-up hits Fresh on rt2.
-        let dlm = client2.get(&dlm_url).unwrap().send().await.unwrap();
-        assert_eq!(dlm.status(), http::StatusCode::OK);
-        assert_eq!(dlm.text().await.unwrap(), "destroyed-lm-body");
-        assert_eq!(dlm_hits.load(Ordering::SeqCst), 2);
-
-        let dlm_fresh = client2.get(&dlm_url).unwrap().send().await.unwrap();
-        assert_eq!(dlm_fresh.status(), http::StatusCode::OK);
-        assert!(dlm_fresh.headers().contains_key("age"));
-        assert_eq!(dlm_fresh.text().await.unwrap(), "destroyed-lm-body");
-        assert_eq!(dlm_hits.load(Ordering::SeqCst), 2);
-
-        let dnoval = client2.get(&dnoval_url).unwrap().send().await.unwrap();
-        assert_eq!(dnoval.text().await.unwrap(), "destroyed-noval-1");
-        assert_eq!(dnoval_hits.load(Ordering::SeqCst), 2);
+        let sys_hit = sys_client2.get(&sys_url).unwrap().send().await.unwrap();
+        assert!(sys_hit.headers().contains_key("age"));
+        assert_eq!(sys_hit.text().await.unwrap(), "sys-body-0");
+        assert_eq!(sys_hits.load(Ordering::SeqCst), 1);
     });
 
-    drop(client2);
+    drop(sys_client2);
     drop(rt2);
     drop(server_rt);
 }
@@ -1391,11 +1153,11 @@ fn tokio_multithread_and_other_runtimes_share_http_cache_on_system_monotonic_clo
 
     let cache = aioduct::HttpCache::new();
     let client1 = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .cache(cache.clone())
+        .system_cache(cache.clone())
         .build()
         .unwrap();
     let client2 = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .cache(cache.clone())
+        .system_cache(cache.clone())
         .build()
         .unwrap();
     let mt_url = format!("http://{addr}/mt-shared");
@@ -1406,7 +1168,7 @@ fn tokio_multithread_and_other_runtimes_share_http_cache_on_system_monotonic_clo
     });
     assert_eq!(mt_hits.load(Ordering::SeqCst), 1);
 
-    // Even after mt1 is dropped, multi-thread entries live on SystemMonotonic
+    // Even after mt1 is dropped, multi-thread entries live on SystemClock
     // and serve Fresh cache hits on mt2 (and SmolRuntime / CompioRuntime /
     // BlockingTokioClient when enabled).
     drop(client1);
@@ -1426,7 +1188,7 @@ fn tokio_multithread_and_other_runtimes_share_http_cache_on_system_monotonic_clo
     #[cfg(feature = "smol")]
     {
         let smol_client = aioduct::SmolClient::builder()
-            .cache(cache.clone())
+            .system_cache(cache.clone())
             .build()
             .unwrap();
         let smol_url = format!("http://{addr}/smol-shared");
@@ -1461,7 +1223,7 @@ fn tokio_multithread_and_other_runtimes_share_http_cache_on_system_monotonic_clo
         use aioduct::runtime::RuntimeCompletion as _;
 
         let compio_client = aioduct::CompioClient::builder()
-            .cache(cache.clone())
+            .system_cache(cache.clone())
             .build()
             .unwrap();
         let compio_url = format!("http://{addr}/compio-shared");
@@ -1502,20 +1264,20 @@ fn tokio_multithread_and_other_runtimes_share_http_cache_on_system_monotonic_clo
         let blocking_url = format!("http://{addr}/blocking-shared");
         let blocking1 = aioduct::BlockingTokioClient::new(
             aioduct::TokioClient::builder()
-                .cache(cache.clone())
+                .system_cache(cache.clone())
                 .build()
                 .unwrap(),
         )
         .unwrap();
         let blocking2 = aioduct::BlockingTokioClient::new(
             aioduct::TokioClient::builder()
-                .cache(cache.clone())
+                .system_cache(cache.clone())
                 .build()
                 .unwrap(),
         )
         .unwrap();
 
-        // Separate BlockingTokioClient instances share SystemMonotonic entries
+        // Separate BlockingTokioClient instances share SystemClock entries
         // without thrashing, and also reuse entries written by multi-thread Tokio.
         let b1_write = blocking1.get(&blocking_url).unwrap().send().unwrap();
         assert_eq!(b1_write.text().unwrap(), "from-blocking-tokio");

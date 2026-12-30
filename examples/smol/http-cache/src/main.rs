@@ -6,8 +6,8 @@ fn main() -> Result<(), aioduct::AioductError> {
     // SAFETY: main has not started any other threads.
     unsafe { smol_threads::configure() };
     smol::block_on(async {
-        // Create an in-memory HTTP cache
-        let cache = HttpCache::new();
+        // Create a runtime-bound in-memory HTTP cache
+        let cache = HttpCache::for_runtime();
 
         let client = SmolClient::builder().cache(cache).build().unwrap();
 

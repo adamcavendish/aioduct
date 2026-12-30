@@ -31,26 +31,20 @@ use crate::core::time::{MonoTime, Timeline};
 ///
 /// # Paused Tokio Time Limitation
 ///
-/// `tokio::time::pause()` is only supported for single-client, single-runtime
-/// tests. Do **not** pause Tokio time when sharing mutable stores or limiters
-/// ([`HttpCache`](crate::HttpCache), [`HstsStore`](crate::HstsStore),
-/// [`RateLimiter`](crate::RateLimiter),
-/// [`BandwidthLimiter`](crate::BandwidthLimiter), or `DnsResolver`) across
-/// multiple clients or runtimes:
-/// paused `current_thread` runtimes own isolated virtual clocks that cannot be
-/// compared or synchronized across clients.
+/// `tokio::time::pause()` is only supported for single-runtime tests. Do
+/// **not** pause Tokio time when sharing runtime-bound stores or limiters
+/// (`HttpCache<TokioRuntime>`, `HstsStore<TokioRuntime>`,
+/// `RateLimiter<TokioRuntime>`, `BandwidthLimiter<TokioRuntime>`, or
+/// `DnsResolver`) across multiple independent Tokio runtimes: paused
+/// `current_thread` runtimes own isolated virtual clocks that cannot be
+/// compared or synchronized across runtimes. For cross-runtime sharing, use
+/// [`SystemClock`](crate::SystemClock) stores attached via
+/// `HttpEngineBuilder::system_*`.
 pub struct TokioRuntime;
 
-#[derive(Clone)]
 /// Persistent Tokio runtime used by the blocking client.
+#[derive(Clone)]
 pub struct TokioBlockingSession(std::sync::Arc<(tokio::runtime::Runtime, std::sync::Mutex<()>)>);
-
-#[cfg(feature = "blocking")]
-impl TokioBlockingSession {
-    pub(crate) fn runtime_id(&self) -> tokio::runtime::Id {
-        self.0.0.handle().id()
-    }
-}
 
 // ── New trait impls (v0.2) ──────────────────────────────────────────────────
 

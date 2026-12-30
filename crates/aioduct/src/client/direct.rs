@@ -509,7 +509,6 @@ mod tests {
         HttpEngineCore {
             pool: ConnectionPool::new(),
             wall_now: std::time::SystemTime::now,
-            capture_clock: crate::clock::capture_system_clock,
             fill_random: crate::entropy::fill_os_random,
             base_url: None,
             address_family: AddressFamily::default(),

@@ -102,7 +102,7 @@ async fn hsts_upgrades_redirect_targets() {
     let client_config = aioduct_test_server::tls::make_client_config(&cert_der);
     let connector = aioduct::tls::RustlsConnector::new(client_config);
 
-    let hsts_store = aioduct::hsts::HstsStore::new();
+    let hsts_store = aioduct::hsts::HstsStore::for_runtime();
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(connector)
         .hsts(hsts_store.clone())
@@ -898,7 +898,7 @@ async fn hsts_upgrade_http_to_https() {
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(connector)
-        .hsts(hsts)
+        .system_hsts(hsts)
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();

@@ -1,9 +1,10 @@
 #[cfg(not(target_arch = "wasm32"))]
-mod body;
+pub(crate) mod body;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use body::BandwidthBody;
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
 use std::sync::Mutex;
@@ -13,135 +14,218 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::clock::RuntimeClockTracker;
-use crate::clock::duration_from_nanos_u128;
+use crate::clock::AttachedClock;
+#[cfg(any(test, feature = "__fuzz"))]
+use crate::clock::MonoClock;
+use crate::clock::{OnceMonoClock, SystemClock, duration_from_nanos_u128};
+use crate::core::time::MonoTime;
+use crate::error::AioductError;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::runtime::time::LimiterSleep;
 
-/// A token-bucket bandwidth limiter for throttling download throughput.
+const ONE_SECOND: Duration = Duration::from_secs(1);
+
+/// Token-bucket bandwidth limiter for throttling download throughput.
 ///
-/// Unlike [`RateLimiter`](crate::RateLimiter) which limits requests per second,
-/// this limits bytes per second. It is designed to be attached to the client
-/// and applied to response bodies.
+/// Cheap to clone — clones share the same bucket state and monotonic clock.
 ///
-/// # Clock Semantics and Shared Limiters
+/// # Clock ownership
 ///
-/// Cloning a `BandwidthLimiter` shares the same token bucket. Clients on
-/// multi-thread Tokio (`RuntimeFlavor::MultiThread`), `BlockingTokioClient`,
-/// `smol`, `compio`, and standalone [`try_consume`](Self::try_consume) /
-/// [`wait_duration`](Self::wait_duration) calls share one continuous OS
-/// monotonic clock directly. Calls driven on a `current_thread` Tokio runtime
-/// (whether paused or unpaused) are scoped to that runtime instance: standalone
-/// calls made inside that same runtime stay on its clock, whereas interleaving
-/// with another runtime or external-thread standalone calls re-anchors without
-/// crediting inter-call elapsed time and can starve refills. Use multi-thread
-/// Tokio, `BlockingTokioClient`, `smol`, or `compio` when concurrently sharing
-/// a `BandwidthLimiter` across runtimes or with external threads, and do
-/// **not** use `tokio::time::pause()` when sharing a `BandwidthLimiter` across
-/// multiple clients or runtimes; paused Tokio clocks are only supported for
-/// single-client, single-runtime tests.
-#[derive(Clone)]
-pub struct BandwidthLimiter {
+/// - [`BandwidthLimiter::new`] binds to the process-global OS monotonic clock
+///   ([`SystemClock`]) and can be shared safely across multiple clients and
+///   runtimes via `HttpEngineBuilder::system_bandwidth_limiter`. When a
+///   response body awaits refill on a system-bound limiter, it uses an
+///   OS-monotonic timer matching that clock.
+/// - `BandwidthLimiter::for_runtime` (on native targets) binds to runtime
+///   `R`'s monotonic clock (including `tokio::time::pause()` and custom
+///   `RuntimeCompletion` simulators) and attaches to matching clients via
+///   `HttpEngineBuilder::bandwidth_limiter`.
+/// - Builder shortcuts such as `HttpEngineBuilder::max_download_speed`
+///   automatically construct a runtime-bound limiter for the client's runtime.
+///
+/// Do **not** share a runtime-bound `BandwidthLimiter<TokioRuntime>` across
+/// multiple clients or runtimes under `tokio::time::pause()`; paused Tokio
+/// clocks are only supported for single-runtime tests.
+pub struct BandwidthLimiter<D = SystemClock> {
     inner: Arc<BandwidthInner>,
+    _clock: PhantomData<fn(D) -> D>,
+}
+
+impl<D> Clone for BandwidthLimiter<D> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            _clock: PhantomData,
+        }
+    }
 }
 
 struct BandwidthInner {
+    clock: OnceMonoClock,
     bytes_per_sec: u64,
     state: Mutex<BandwidthState>,
 }
 
 struct BandwidthState {
     tokens: u64,
-    last_refill_ns: u64,
-    #[cfg(not(target_arch = "wasm32"))]
-    clock: RuntimeClockTracker,
+    last_refill: Option<MonoTime>,
 }
 
 impl BandwidthState {
-    fn refill_at(&mut self, bytes_per_sec: u64, now: u64) {
+    fn refill_at(&mut self, bytes_per_sec: u64, now: MonoTime) {
+        let Some(last) = self.last_refill else {
+            self.last_refill = Some(now);
+            return;
+        };
         // While the bucket is already full, idle time cannot bank fractional
         // refill credit beyond the one-second burst capacity.
         if self.tokens >= bytes_per_sec {
-            self.last_refill_ns = self.last_refill_ns.max(now);
+            if now > last {
+                self.last_refill = Some(now);
+            }
             return;
         }
-        let elapsed_ns = now.saturating_sub(self.last_refill_ns);
-        if elapsed_ns == 0 {
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed.is_zero() {
             return;
         }
 
-        let raw_bytes = u128::from(elapsed_ns) * u128::from(bytes_per_sec) / 1_000_000_000;
+        // Fill the 1-second burst capacity directly before multiplying so
+        // large 96-bit `MonoTime` spans can never overflow `u128`.
+        if elapsed >= ONE_SECOND {
+            self.tokens = bytes_per_sec;
+            self.last_refill = Some(now);
+            return;
+        }
+
+        // `elapsed < 1s`, so `elapsed_ns * bytes_per_sec < 10^9 * 2^64 < 2^94`.
+        let elapsed_ns = u128::from(elapsed.subsec_nanos());
+        let raw_bytes = elapsed_ns * u128::from(bytes_per_sec) / 1_000_000_000;
         if raw_bytes == 0 {
             return;
         }
 
-        if raw_bytes >= u128::from(bytes_per_sec) {
+        let new_bytes = raw_bytes as u64;
+        if self.tokens.saturating_add(new_bytes) >= bytes_per_sec {
             self.tokens = bytes_per_sec;
-            self.last_refill_ns = now;
+            self.last_refill = Some(now);
         } else {
-            let new_bytes = raw_bytes as u64;
-            if self.tokens.saturating_add(new_bytes) >= bytes_per_sec {
-                self.tokens = bytes_per_sec;
-                self.last_refill_ns = now;
-            } else {
-                // Round up so `1 <= consumed_ns <= elapsed_ns` whenever
-                // `new_bytes >= 1`, preventing `consumed_ns == 0` from minting
-                // unbounded free bytes at a single timestamp for rates > 1 GB/s.
-                let consumed_ns = (u128::from(new_bytes) * 1_000_000_000)
-                    .div_ceil(u128::from(bytes_per_sec)) as u64;
-                self.tokens += new_bytes;
-                self.last_refill_ns = self.last_refill_ns.saturating_add(consumed_ns);
-            }
+            // Round up so `1 <= consumed_ns <= elapsed_ns` whenever
+            // `new_bytes >= 1`, preventing `consumed_ns == 0` from minting
+            // unbounded free bytes at a single timestamp for rates > 1 GB/s.
+            let consumed_ns =
+                (u128::from(new_bytes) * 1_000_000_000).div_ceil(u128::from(bytes_per_sec));
+            self.tokens += new_bytes;
+            self.last_refill = Some(last.saturating_add(duration_from_nanos_u128(consumed_ns)));
         }
     }
 
-    fn try_consume_at(&mut self, bytes_per_sec: u64, n: u64, now: u64) -> u64 {
+    fn try_consume_at(&mut self, bytes_per_sec: u64, n: u64, now: MonoTime) -> u64 {
         self.refill_at(bytes_per_sec, now);
         let take = self.tokens.min(n);
         self.tokens -= take;
         take
     }
 
-    fn wait_duration_at(&mut self, bytes_per_sec: u64, bytes_needed: u64, now: u64) -> Duration {
+    fn wait_duration_at(
+        &mut self,
+        bytes_per_sec: u64,
+        bytes_needed: u64,
+        now: MonoTime,
+    ) -> Duration {
         self.refill_at(bytes_per_sec, now);
         if self.tokens >= bytes_needed {
             return Duration::ZERO;
         }
         let deficit = bytes_needed - self.tokens;
-        let bps = u128::from(bytes_per_sec.max(1));
+        let bps = u128::from(bytes_per_sec);
         let total_ns = (u128::from(deficit) * 1_000_000_000u128).div_ceil(bps);
-        // Subtract fractional sub-byte time already accrued since `last_refill_ns`
+        // Subtract fractional sub-byte time already accrued since `last_refill`
         // so callers do not oversleep by up to a full byte interval.
-        let elapsed_ns = u128::from(now.saturating_sub(self.last_refill_ns));
+        let last = self.last_refill.unwrap_or(now);
+        let elapsed_ns = now.saturating_duration_since(last).as_nanos();
         duration_from_nanos_u128(total_ns.saturating_sub(elapsed_ns))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn consume_or_body_deadline_at(
+        &mut self,
+        bytes_per_sec: u64,
+        n: u64,
+        now: MonoTime,
+    ) -> (u64, Option<MonoTime>) {
+        let granted = self.try_consume_at(bytes_per_sec, n, now);
+        if granted == n {
+            return (granted, None);
+        }
+        let remaining = n - granted;
+        let batch = BandwidthLimiter::<SystemClock>::body_batch_size(bytes_per_sec, remaining);
+        let wait = self.wait_duration_at(bytes_per_sec, batch, now);
+        let last = self.last_refill.unwrap_or(now);
+        let base = now.max(last);
+        (granted, Some(base.saturating_add(wait)))
     }
 }
 
-impl BandwidthLimiter {
-    /// Create a bandwidth limiter that allows `bytes_per_sec` bytes per second.
+impl BandwidthLimiter<SystemClock> {
+    /// Create a bandwidth limiter on the process-global OS monotonic clock
+    /// that allows `bytes_per_sec` bytes per second.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if `bytes_per_sec` is 0.
-    pub fn new(bytes_per_sec: u64) -> Self {
-        assert!(bytes_per_sec > 0, "bytes_per_sec must be greater than 0");
-        #[cfg(not(target_arch = "wasm32"))]
-        let state = {
-            let (clock, now_ns) = RuntimeClockTracker::new();
-            BandwidthState {
-                tokens: bytes_per_sec,
-                last_refill_ns: now_ns,
-                clock,
-            }
-        };
-        #[cfg(target_arch = "wasm32")]
-        let state = BandwidthState {
-            tokens: bytes_per_sec,
-            last_refill_ns: crate::clock::monotonic_nanos(),
-        };
-        Self {
+    /// - [`AioductError::ZeroLimit`] (`field: "bytes_per_sec"`) if
+    ///   `bytes_per_sec` is `0`.
+    pub fn new(bytes_per_sec: u64) -> Result<Self, AioductError> {
+        Self::from_once_clock(bytes_per_sec, OnceMonoClock::system())
+    }
+
+    /// Create a bandwidth limiter bound to runtime `R`'s monotonic clock.
+    ///
+    /// Anchors lazily on first timed operation so builders and tests can
+    /// construct the limiter outside an entered runtime context.
+    ///
+    /// # Errors
+    ///
+    /// - [`AioductError::ZeroLimit`] (`field: "bytes_per_sec"`) if
+    ///   `bytes_per_sec` is `0`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn for_runtime<R: crate::runtime::RuntimeCompletion>(
+        bytes_per_sec: u64,
+    ) -> Result<BandwidthLimiter<R>, AioductError> {
+        BandwidthLimiter::<R>::from_once_clock(bytes_per_sec, OnceMonoClock::for_runtime::<R>())
+    }
+
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(crate) fn with_clock(bytes_per_sec: u64, clock: MonoClock) -> Result<Self, AioductError> {
+        Self::from_once_clock(bytes_per_sec, OnceMonoClock::fixed(clock))
+    }
+}
+
+impl<D> BandwidthLimiter<D> {
+    fn from_once_clock(bytes_per_sec: u64, clock: OnceMonoClock) -> Result<Self, AioductError> {
+        if bytes_per_sec == 0 {
+            return Err(AioductError::ZeroLimit {
+                field: "bytes_per_sec",
+            });
+        }
+        Ok(Self {
             inner: Arc::new(BandwidthInner {
+                clock,
                 bytes_per_sec,
-                state: Mutex::new(state),
+                state: Mutex::new(BandwidthState {
+                    tokens: bytes_per_sec,
+                    last_refill: None,
+                }),
             }),
+            _clock: PhantomData,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn into_attached(self) -> BandwidthLimiter<AttachedClock> {
+        BandwidthLimiter {
+            inner: self.inner,
+            _clock: PhantomData,
         }
     }
 
@@ -159,68 +243,43 @@ impl BandwidthLimiter {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn anchor_runtime_clock<R: crate::runtime::RuntimeCompletion>(&self) {
-        let mut state = self.lock_state();
-        let floor = state.last_refill_ns;
-        let _ = state.clock.now_ns::<R>(floor);
-    }
-
-    #[cfg(all(not(target_arch = "wasm32"), feature = "__fuzz"))]
-    pub(crate) fn try_consume_on<R: crate::runtime::RuntimeCompletion>(&self, n: u64) -> u64 {
-        let mut state = self.lock_state();
-        let floor = state.last_refill_ns;
-        let now = state.clock.now_ns::<R>(floor);
-        state.try_consume_at(self.inner.bytes_per_sec, n, now)
+    pub(crate) fn assert_limiter_runtime<R: crate::runtime::RuntimeCompletion>(&self) {
+        self.inner.clock.assert_limiter_runtime::<R>();
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn try_consume_or_body_wait_on<R: crate::runtime::RuntimeCompletion>(
-        &self,
-        n: u64,
-    ) -> (u64, Duration) {
+    pub(crate) fn try_consume_or_body_deadline(&self, n: u64) -> (u64, Option<MonoTime>) {
         let mut state = self.lock_state();
-        let floor = state.last_refill_ns;
-        let now = state.clock.now_ns::<R>(floor);
-        let rate = self.inner.bytes_per_sec;
-        let granted = state.try_consume_at(rate, n, now);
-        if granted == n {
-            return (granted, Duration::ZERO);
-        }
-        let remaining = n - granted;
-        let batch = Self::body_batch_size(rate, remaining);
-        let wait = state.wait_duration_at(rate, batch, now);
-        (granted, wait)
+        let now = self.inner.clock.now();
+        state.consume_or_body_deadline_at(self.inner.bytes_per_sec, n, now)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn sleep_for_limiter<R: crate::runtime::RuntimeCompletion>(
+        &self,
+        deadline: MonoTime,
+    ) -> LimiterSleep<R> {
+        self.inner.clock.sleep_for_limiter::<R>(deadline)
     }
 
     /// Try to consume `n` bytes. Returns the number of bytes actually granted
     /// (may be less than requested or zero).
     pub fn try_consume(&self, n: u64) -> u64 {
         let mut state = self.lock_state();
-        let now = Self::standalone_now_ns(&mut state);
+        let now = self.inner.clock.now();
         state.try_consume_at(self.inner.bytes_per_sec, n, now)
     }
 
     /// Returns the duration to wait before bytes become available.
     pub fn wait_duration(&self, bytes_needed: u64) -> Duration {
         let mut state = self.lock_state();
-        let now = Self::standalone_now_ns(&mut state);
+        let now = self.inner.clock.now();
         state.wait_duration_at(self.inner.bytes_per_sec, bytes_needed, now)
     }
 
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn is_on_system_monotonic_clock(&self) -> bool {
-        self.lock_state().clock.is_system_monotonic()
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn standalone_now_ns(state: &mut BandwidthState) -> u64 {
-        let floor = state.last_refill_ns;
-        state.clock.system_now_ns(floor)
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn standalone_now_ns(_state: &mut BandwidthState) -> u64 {
-        crate::clock::monotonic_nanos()
+    #[cfg(test)]
+    pub(crate) fn is_system_clock(&self) -> bool {
+        self.inner.clock.is_system()
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -232,7 +291,7 @@ impl BandwidthLimiter {
     }
 }
 
-impl std::fmt::Debug for BandwidthLimiter {
+impl<D> std::fmt::Debug for BandwidthLimiter<D> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let available = self.lock_state().tokens;
         f.debug_struct("BandwidthLimiter")
@@ -245,7 +304,13 @@ impl std::fmt::Debug for BandwidthLimiter {
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
 pub(crate) mod fuzz_harness {
+    use std::cell::Cell;
     use std::time::Duration;
+
+    use crate::clock::MonoClock;
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::clock::SystemClock;
+    use crate::core::time::MonoTime;
 
     use super::BandwidthLimiter;
 
@@ -263,23 +328,31 @@ pub(crate) mod fuzz_harness {
     /// deterministic synthetic clock, verifying token bounds, exact rate
     /// conservation, single-timestamp anti-minting, and bounded wait/refill math.
     pub fn run_bandwidth_limiter_sequence(bytes_per_sec: u64, ops: &[FuzzBandwidthLimiterOp]) {
-        if bytes_per_sec == 0 {
-            return;
+        thread_local! {
+            static NOW: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
+        }
+        fn read_now() -> MonoTime {
+            NOW.with(Cell::get)
         }
 
-        let limiter = BandwidthLimiter::new(bytes_per_sec);
+        let Ok(limiter) =
+            BandwidthLimiter::with_clock(bytes_per_sec, MonoClock::from_mono_fn(read_now))
+        else {
+            assert_eq!(bytes_per_sec, 0);
+            return;
+        };
+
         let shared_clone = limiter.clone();
-        let start_ns = limiter.lock_state().last_refill_ns;
-        let mut now_ns = start_ns;
-        let mut prev_last_ns = start_ns;
+        let start = MonoTime::ZERO;
+        NOW.with(|c| c.set(start));
+        let mut now = start;
+        let mut prev_last = start;
         let mut total_granted: u128 = 0;
 
         for &op in ops.iter().take(96) {
             match op {
                 FuzzBandwidthLimiterOp::TryConsume(n) => {
-                    let granted = limiter
-                        .lock_state()
-                        .try_consume_at(bytes_per_sec, n, now_ns);
+                    let granted = limiter.try_consume(n);
                     assert!(
                         granted <= n && granted <= bytes_per_sec,
                         "granted ({granted}) exceeded request ({n}) or capacity ({bytes_per_sec})"
@@ -287,19 +360,14 @@ pub(crate) mod fuzz_harness {
                     total_granted = total_granted.saturating_add(u128::from(granted));
                     if granted < n {
                         assert_eq!(
-                            limiter
-                                .lock_state()
-                                .try_consume_at(bytes_per_sec, 1, now_ns),
+                            limiter.try_consume(1),
                             0,
                             "partial grant must leave zero bytes available at the same timestamp"
                         );
                     }
                 }
                 FuzzBandwidthLimiterOp::TryConsumeViaClone(n) => {
-                    let granted =
-                        shared_clone
-                            .lock_state()
-                            .try_consume_at(bytes_per_sec, n, now_ns);
+                    let granted = shared_clone.try_consume(n);
                     assert!(
                         granted <= n && granted <= bytes_per_sec,
                         "clone granted ({granted}) exceeded request ({n}) or capacity ({bytes_per_sec})"
@@ -307,19 +375,14 @@ pub(crate) mod fuzz_harness {
                     total_granted = total_granted.saturating_add(u128::from(granted));
                     if granted < n {
                         assert_eq!(
-                            limiter
-                                .lock_state()
-                                .try_consume_at(bytes_per_sec, 1, now_ns),
+                            limiter.try_consume(1),
                             0,
                             "clone partial grant must share bucket state with original"
                         );
                     }
                 }
                 FuzzBandwidthLimiterOp::WaitDuration(bytes_needed) => {
-                    let wait =
-                        limiter
-                            .lock_state()
-                            .wait_duration_at(bytes_per_sec, bytes_needed, now_ns);
+                    let wait = limiter.wait_duration(bytes_needed);
                     let available = limiter.lock_state().tokens;
                     if available >= bytes_needed {
                         assert_eq!(wait, Duration::ZERO);
@@ -337,23 +400,16 @@ pub(crate) mod fuzz_harness {
                     }
                 }
                 FuzzBandwidthLimiterOp::WaitAndVerifyProgress(bytes_needed) => {
-                    let wait =
-                        limiter
-                            .lock_state()
-                            .wait_duration_at(bytes_per_sec, bytes_needed, now_ns);
+                    let wait = limiter.wait_duration(bytes_needed);
                     let available = limiter.lock_state().tokens;
                     if available < bytes_needed {
                         assert!(wait >= Duration::from_nanos(1));
-                        let wait_ns = wait.as_nanos().min(u128::from(u64::MAX)) as u64;
                         if bytes_needed <= bytes_per_sec
-                            && let Some(next_now) = now_ns.checked_add(wait_ns)
+                            && let Some(next_now) = now.checked_add(wait)
                         {
-                            now_ns = next_now;
-                            let got = limiter.lock_state().try_consume_at(
-                                bytes_per_sec,
-                                bytes_needed,
-                                now_ns,
-                            );
+                            now = next_now;
+                            NOW.with(|c| c.set(now));
+                            let got = limiter.try_consume(bytes_needed);
                             assert_eq!(
                                 got, bytes_needed,
                                 "advancing by wait_duration({bytes_needed})={wait:?} must refill needed bytes at rate={bytes_per_sec}"
@@ -365,9 +421,12 @@ pub(crate) mod fuzz_harness {
                 FuzzBandwidthLimiterOp::BodyRefillDelay(remaining) => {
                     #[cfg(not(target_arch = "wasm32"))]
                     {
-                        let batch = BandwidthLimiter::body_batch_size(bytes_per_sec, remaining);
+                        let batch = BandwidthLimiter::<SystemClock>::body_batch_size(
+                            bytes_per_sec,
+                            remaining,
+                        );
                         let mut state = limiter.lock_state();
-                        let wait = state.wait_duration_at(bytes_per_sec, batch, now_ns);
+                        let wait = state.wait_duration_at(bytes_per_sec, batch, now);
                         if batch == 0 || state.tokens >= batch {
                             assert_eq!(wait, Duration::ZERO);
                         } else {
@@ -383,7 +442,8 @@ pub(crate) mod fuzz_harness {
                     }
                 }
                 FuzzBandwidthLimiterOp::AdvanceNanos(delta) => {
-                    now_ns = now_ns.saturating_add(delta);
+                    now = now.saturating_add(Duration::from_nanos(delta));
+                    NOW.with(|c| c.set(now));
                 }
             }
 
@@ -393,14 +453,15 @@ pub(crate) mod fuzz_harness {
                 "tokens ({}) exceeded burst capacity ({bytes_per_sec})",
                 state.tokens
             );
-            assert!(
-                state.last_refill_ns >= prev_last_ns && state.last_refill_ns <= now_ns,
-                "last_refill_ns ({}) out of monotonic range [{prev_last_ns}, {now_ns}]",
-                state.last_refill_ns
-            );
-            prev_last_ns = state.last_refill_ns;
+            if let Some(last) = state.last_refill {
+                assert!(
+                    last >= prev_last && last <= now,
+                    "last_refill ({last:?}) out of monotonic range [{prev_last:?}, {now:?}]"
+                );
+                prev_last = last;
+            }
 
-            let elapsed_ns = u128::from(now_ns - start_ns);
+            let elapsed_ns = now.saturating_duration_since(start).as_nanos();
             let max_allowed = u128::from(bytes_per_sec).saturating_add(
                 elapsed_ns.saturating_mul(u128::from(bytes_per_sec)) / 1_000_000_000,
             );
@@ -683,9 +744,11 @@ pub(crate) mod fuzz_harness {
             frames: &[FuzzBodyFrameSpec],
             ops: &[FuzzBodyPollOp],
         ) {
-            if bytes_per_sec == 0 {
+            let Ok(limiter) = BandwidthLimiter::for_runtime::<FuzzBandwidthRuntime>(bytes_per_sec)
+            else {
+                assert_eq!(bytes_per_sec, 0);
                 return;
-            }
+            };
             const MAX_TOTAL_BYTES: usize = 512;
 
             let clock = ClockGuard::enter();
@@ -740,13 +803,14 @@ pub(crate) mod fuzz_harness {
                 errored: false,
             };
 
-            let limiter = BandwidthLimiter::new(bytes_per_sec);
             let mut body = Some(Box::pin(BandwidthBody::<
                 FuzzScriptBody,
                 FuzzBandwidthRuntime,
-            >::new(inner, limiter.clone())));
+            >::new(
+                inner, limiter.clone().into_attached()
+            )));
             if initial_drain > 0 {
-                let _ = limiter.try_consume_on::<FuzzBandwidthRuntime>(initial_drain);
+                let _ = limiter.try_consume(initial_drain);
             }
 
             let mut cx = Context::from_waker(Waker::noop());
@@ -823,7 +887,7 @@ pub(crate) mod fuzz_harness {
                         let _ = clock.advance_to_next_timer();
                     }
                     FuzzBodyPollOp::CompetingConsume(n) => {
-                        let _ = limiter.try_consume_on::<FuzzBandwidthRuntime>(n);
+                        let _ = limiter.try_consume(n);
                     }
                     FuzzBodyPollOp::DropEarly => {
                         body = None;
@@ -919,7 +983,7 @@ pub(crate) mod fuzz_harness {
                 let mut empty_body =
                     pin!(BandwidthBody::<FuzzScriptBody, FuzzBandwidthRuntime>::new(
                         empty_inner,
-                        limiter,
+                        limiter.into_attached(),
                     ));
                 let _ = empty_body.as_mut().poll_frame(&mut cx);
             }
@@ -939,22 +1003,24 @@ pub(crate) mod fuzz_harness {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
-    fn with_virtual_clock(f: impl FnOnce(&dyn Fn(Duration))) {
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::runtime::fake::FakeRuntime::enter(|rt| {
-            let advance = |dur: Duration| {
-                let _ = rt.advance(dur);
-            };
-            f(&advance);
-        });
+    thread_local! {
+        static TEST_NOW: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
+    }
 
-        #[cfg(target_arch = "wasm32")]
-        crate::clock::with_virtual_clock(|clock| {
-            let advance = |dur: Duration| clock.advance(dur);
-            f(&advance);
-        });
+    fn read_test_now() -> MonoTime {
+        TEST_NOW.with(Cell::get)
+    }
+
+    fn with_virtual_clock(f: impl FnOnce(MonoClock, &dyn Fn(Duration))) {
+        TEST_NOW.with(|c| c.set(MonoTime::ZERO));
+        let advance = |dur: Duration| {
+            TEST_NOW.with(|c| c.set(c.get().saturating_add(dur)));
+        };
+        f(MonoClock::from_mono_fn(read_test_now), &advance);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -965,43 +1031,46 @@ mod tests {
         FakeRuntime::enter(|rt| {
             // Exhausted 1_000 B/s bucket: batch caps at 10 ms (10 B) for large
             // remainders, shrinks for small remainders, and subtracts elapsed time.
-            let limiter = BandwidthLimiter::new(1_000);
+            let limiter = BandwidthLimiter::for_runtime::<FakeRuntime>(1_000).unwrap();
+            let t0 = limiter.inner.clock.now();
             assert_eq!(limiter.try_consume(1_000), 1_000);
             assert_eq!(
-                limiter.try_consume_or_body_wait_on::<FakeRuntime>(2_000),
-                (0, Duration::from_millis(10))
+                limiter.try_consume_or_body_deadline(2_000),
+                (0, Some(t0.plus(Duration::from_millis(10))))
             );
             assert_eq!(
-                limiter.try_consume_or_body_wait_on::<FakeRuntime>(3),
-                (0, Duration::from_millis(3))
+                limiter.try_consume_or_body_deadline(3),
+                (0, Some(t0.plus(Duration::from_millis(3))))
             );
             rt.advance(Duration::from_micros(500));
             assert_eq!(
-                limiter.try_consume_or_body_wait_on::<FakeRuntime>(3),
-                (0, Duration::from_micros(2_500))
+                limiter.try_consume_or_body_deadline(3),
+                (0, Some(t0.plus(Duration::from_millis(3))))
             );
 
             // Extreme 1 B/s and u64::MAX B/s rates remain within [1ns, 1s].
-            let slow = BandwidthLimiter::new(1);
+            let slow = BandwidthLimiter::for_runtime::<FakeRuntime>(1).unwrap();
+            let s0 = slow.inner.clock.now();
             assert_eq!(slow.try_consume(1), 1);
             assert_eq!(
-                slow.try_consume_or_body_wait_on::<FakeRuntime>(2),
-                (0, Duration::from_secs(1))
+                slow.try_consume_or_body_deadline(2),
+                (0, Some(s0.plus(Duration::from_secs(1))))
             );
 
-            let max = BandwidthLimiter::new(u64::MAX);
+            let max = BandwidthLimiter::for_runtime::<FakeRuntime>(u64::MAX).unwrap();
+            let m0 = max.inner.clock.now();
             assert_eq!(max.try_consume(u64::MAX), u64::MAX);
             assert_eq!(
-                max.try_consume_or_body_wait_on::<FakeRuntime>(1),
-                (0, Duration::from_nanos(1))
+                max.try_consume_or_body_deadline(1),
+                (0, Some(m0.plus(Duration::from_nanos(1))))
             );
         });
     }
 
     #[test]
     fn new_starts_with_full_bandwidth() {
-        with_virtual_clock(|_| {
-            let bw = BandwidthLimiter::new(1);
+        with_virtual_clock(|clock, _| {
+            let bw = BandwidthLimiter::with_clock(1, clock).unwrap();
             assert_eq!(bw.try_consume(1), 1);
             assert_eq!(bw.try_consume(1), 0);
         });
@@ -1009,16 +1078,15 @@ mod tests {
 
     #[test]
     fn wait_duration_zero_when_available() {
-        let bw = BandwidthLimiter::new(1000);
-        #[cfg(not(target_arch = "wasm32"))]
-        assert!(bw.is_on_system_monotonic_clock());
+        let bw = BandwidthLimiter::new(1000).unwrap();
+        assert!(bw.is_system_clock());
         assert_eq!(bw.wait_duration(100), Duration::ZERO);
     }
 
     #[test]
     fn wait_duration_nonzero_when_exhausted() {
-        with_virtual_clock(|advance| {
-            let bw = BandwidthLimiter::new(1000);
+        with_virtual_clock(|clock, advance| {
+            let bw = BandwidthLimiter::with_clock(1000, clock).unwrap();
             assert_eq!(bw.try_consume(1000), 1000);
             assert_eq!(bw.wait_duration(100), Duration::from_millis(100));
             advance(Duration::from_millis(40));
@@ -1028,8 +1096,8 @@ mod tests {
 
     #[test]
     fn refill_preserves_sub_byte_remainder_and_caps_at_rate() {
-        with_virtual_clock(|advance| {
-            let bw = BandwidthLimiter::new(100);
+        with_virtual_clock(|clock, advance| {
+            let bw = BandwidthLimiter::with_clock(100, clock).unwrap();
             assert_eq!(bw.try_consume(100), 100);
 
             advance(Duration::from_millis(5));
@@ -1045,7 +1113,7 @@ mod tests {
 
     #[test]
     fn refill_replenishes() {
-        let bw = BandwidthLimiter::new(10_000);
+        let bw = BandwidthLimiter::new(10_000).unwrap();
         bw.try_consume(10_000);
         std::thread::sleep(Duration::from_millis(110));
         let got = bw.try_consume(5000);
@@ -1054,8 +1122,8 @@ mod tests {
 
     #[test]
     fn clone_shares_state() {
-        with_virtual_clock(|_| {
-            let a = BandwidthLimiter::new(100);
+        with_virtual_clock(|clock, _| {
+            let a = BandwidthLimiter::with_clock(100, clock).unwrap();
             let b = a.clone();
             assert_eq!(a.try_consume(50), 50);
             assert_eq!(b.try_consume(50), 50);
@@ -1065,7 +1133,7 @@ mod tests {
 
     #[test]
     fn debug_output() {
-        let bw = BandwidthLimiter::new(500);
+        let bw = BandwidthLimiter::new(500).unwrap();
         let dbg = format!("{bw:?}");
         assert!(dbg.contains("BandwidthLimiter"));
         assert!(dbg.contains("500"));
@@ -1073,26 +1141,26 @@ mod tests {
 
     #[test]
     fn try_consume_zero() {
-        let bw = BandwidthLimiter::new(100);
+        let bw = BandwidthLimiter::new(100).unwrap();
         assert_eq!(bw.try_consume(0), 0);
     }
 
     #[test]
     fn wait_duration_zero_bytes() {
-        let bw = BandwidthLimiter::new(100);
+        let bw = BandwidthLimiter::new(100).unwrap();
         assert_eq!(bw.wait_duration(0), Duration::ZERO);
     }
 
     #[test]
     fn wait_duration_exact_boundary() {
-        let bw = BandwidthLimiter::new(100);
+        let bw = BandwidthLimiter::new(100).unwrap();
         assert_eq!(bw.wait_duration(100), Duration::ZERO);
     }
 
     #[test]
     fn partial_consumption() {
-        with_virtual_clock(|_| {
-            let bw = BandwidthLimiter::new(100);
+        with_virtual_clock(|clock, _| {
+            let bw = BandwidthLimiter::with_clock(100, clock).unwrap();
             assert_eq!(bw.try_consume(60), 60);
             assert_eq!(bw.try_consume(60), 40);
         });
@@ -1100,8 +1168,8 @@ mod tests {
 
     #[test]
     fn wait_duration_does_not_overflow_for_large_deficit() {
-        with_virtual_clock(|_| {
-            let bw = BandwidthLimiter::new(1);
+        with_virtual_clock(|clock, _| {
+            let bw = BandwidthLimiter::with_clock(1, clock).unwrap();
             assert_eq!(bw.try_consume(1), 1);
             let wait = bw.wait_duration(20_000_000_000);
             assert_eq!(wait, Duration::from_secs(20_000_000_000));
@@ -1111,35 +1179,53 @@ mod tests {
 
     #[test]
     fn refill_saturates_without_wrapping_at_u64_max_rate_and_large_jump() {
-        with_virtual_clock(|advance| {
-            let bw = BandwidthLimiter::new(u64::MAX);
+        with_virtual_clock(|clock, advance| {
+            let bw = BandwidthLimiter::with_clock(u64::MAX, clock).unwrap();
             assert_eq!(bw.try_consume(u64::MAX), u64::MAX);
             assert_eq!(bw.try_consume(1), 0);
 
-            advance(Duration::from_secs(10));
+            // Huge multi-century jump (> u64::MAX ns) must fill cleanly without u128 overflow.
+            advance(Duration::from_secs(10_000_000_000));
             assert_eq!(bw.try_consume(u64::MAX), u64::MAX);
-            // Advancing `last_refill_ns` to `now` ensures stale elapsed time
-            // cannot grant a second full burst immediately afterwards.
             assert_eq!(bw.try_consume(1), 0);
         });
     }
 
     #[test]
+    fn backward_clock_step_never_mints_phantom_bytes() {
+        with_virtual_clock(|clock, advance| {
+            let bw = BandwidthLimiter::with_clock(100, clock).unwrap();
+            advance(Duration::from_secs(10));
+            assert_eq!(bw.try_consume(100), 100);
+
+            TEST_NOW.with(|c| c.set(MonoTime::ZERO.plus(Duration::from_secs(5))));
+            assert_eq!(bw.try_consume(10), 0);
+            assert_eq!(bw.wait_duration(100), Duration::from_secs(1));
+
+            TEST_NOW.with(|c| c.set(MonoTime::ZERO.plus(Duration::from_secs(10))));
+            assert_eq!(bw.try_consume(10), 0);
+
+            advance(Duration::from_millis(500));
+            assert_eq!(bw.try_consume(100), 50);
+        });
+    }
+
+    #[test]
     fn refill_does_not_mint_free_bytes_above_one_gb_per_sec() {
-        with_virtual_clock(|advance| {
+        with_virtual_clock(|clock, advance| {
             let rate = 1_500_000_000;
-            let bw = BandwidthLimiter::new(rate);
+            let bw = BandwidthLimiter::with_clock(rate, clock).unwrap();
             assert_eq!(bw.try_consume(rate), rate);
             assert_eq!(bw.try_consume(1), 0);
 
-            // 1ns at 1.5 GB/s accrues 1 byte and must advance `last_refill_ns`
+            // 1ns at 1.5 GB/s accrues 1 byte and must advance `last_refill`
             // by 1ns so repeated calls at the same timestamp cannot mint free bytes.
             advance(Duration::from_nanos(1));
             assert_eq!(bw.try_consume(10), 1);
             assert_eq!(bw.try_consume(10), 0);
             assert_eq!(bw.try_consume(10), 0);
 
-            // 2ns at 1.5 GB/s accrues 3 bytes and advances `last_refill_ns` by 2ns.
+            // 2ns at 1.5 GB/s accrues 3 bytes and advances `last_refill` by 2ns.
             advance(Duration::from_nanos(2));
             assert_eq!(bw.try_consume(10), 3);
             assert_eq!(bw.try_consume(10), 0);
@@ -1148,10 +1234,10 @@ mod tests {
 
     #[test]
     fn wait_duration_rounds_up_so_waiting_refills_needed_bytes() {
-        with_virtual_clock(|advance| {
+        with_virtual_clock(|clock, advance| {
             // Non-dividing rate: 1 byte at 3 B/s requires ceil(1e9 / 3) = 333_333_334 ns.
             // Floor division (333_333_333 ns) refills 0 bytes.
-            let bw_slow = BandwidthLimiter::new(3);
+            let bw_slow = BandwidthLimiter::with_clock(3, clock).unwrap();
             assert_eq!(bw_slow.try_consume(3), 3);
             let wait_slow = bw_slow.wait_duration(1);
             assert_eq!(wait_slow, Duration::from_nanos(333_333_334));
@@ -1159,7 +1245,7 @@ mod tests {
             assert_eq!(bw_slow.try_consume(1), 1);
 
             // Above 1 GB/s: a 1-byte deficit must still report >= 1 ns instead of ZERO.
-            let bw_fast = BandwidthLimiter::new(2_000_000_000);
+            let bw_fast = BandwidthLimiter::with_clock(2_000_000_000, clock).unwrap();
             assert_eq!(bw_fast.try_consume(2_000_000_000), 2_000_000_000);
             let wait_fast = bw_fast.wait_duration(1);
             assert_eq!(wait_fast, Duration::from_nanos(1));
@@ -1167,7 +1253,7 @@ mod tests {
             assert_eq!(bw_fast.try_consume(1), 1);
 
             // Extreme u64::MAX rate and u64::MAX deficit never overflow.
-            let bw_max = BandwidthLimiter::new(u64::MAX);
+            let bw_max = BandwidthLimiter::with_clock(u64::MAX, clock).unwrap();
             assert_eq!(bw_max.try_consume(u64::MAX), u64::MAX);
             assert_eq!(bw_max.wait_duration(1), Duration::from_nanos(1));
             assert_eq!(bw_max.wait_duration(u64::MAX), Duration::from_secs(1));
@@ -1176,9 +1262,9 @@ mod tests {
 
     #[test]
     fn wait_duration_subtracts_fractional_elapsed_time_without_oversleep() {
-        with_virtual_clock(|advance| {
+        with_virtual_clock(|clock, advance| {
             // 1 byte/sec: after consuming 1 byte and waiting 900 ms, only 100 ms remain.
-            let slow = BandwidthLimiter::new(1);
+            let slow = BandwidthLimiter::with_clock(1, clock).unwrap();
             assert_eq!(slow.try_consume(1), 1);
             advance(Duration::from_millis(900));
             assert_eq!(slow.wait_duration(1), Duration::from_millis(100));
@@ -1189,7 +1275,7 @@ mod tests {
             // 1000 bytes/sec: after consuming 1000 bytes and advancing 40.5 ms,
             // 40 bytes refill and 0.5 ms of sub-byte credit remains, so 60 more
             // bytes require 59.5 ms (not 60 ms).
-            let fast = BandwidthLimiter::new(1_000);
+            let fast = BandwidthLimiter::with_clock(1_000, clock).unwrap();
             assert_eq!(fast.try_consume(1_000), 1_000);
             advance(Duration::from_micros(40_500));
             assert_eq!(fast.wait_duration(100), Duration::from_micros(59_500));
@@ -1200,10 +1286,10 @@ mod tests {
 
     #[test]
     fn full_bucket_idle_time_does_not_bank_extra_fractional_credit() {
-        with_virtual_clock(|advance| {
+        with_virtual_clock(|clock, advance| {
             // 1 byte/sec starts full (1 byte). Waiting 999 ms while full must
             // NOT allow draining 2 bytes within 1 ms.
-            let bw = BandwidthLimiter::new(1);
+            let bw = BandwidthLimiter::with_clock(1, clock).unwrap();
             advance(Duration::from_millis(999));
             assert_eq!(bw.try_consume(1), 1);
             assert_eq!(bw.try_consume(1), 0);
@@ -1225,8 +1311,45 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "bytes_per_sec must be greater than 0")]
-    fn zero_bytes_per_sec() {
-        BandwidthLimiter::new(0);
+    fn zero_bytes_per_sec_returns_zero_limit_error() {
+        let err = BandwidthLimiter::new(0).unwrap_err();
+        assert_eq!(
+            err,
+            AioductError::ZeroLimit {
+                field: "bytes_per_sec"
+            }
+        );
+        assert_eq!(err.clone(), err);
+        assert!(err.to_string().contains("bytes_per_sec"));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::runtime::fake::FakeRuntime;
+
+            assert_eq!(
+                BandwidthLimiter::for_runtime::<FakeRuntime>(0).unwrap_err(),
+                err
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn for_runtime_constructs_outside_fake_runtime_and_anchors_lazily() {
+        use crate::runtime::fake::FakeRuntime;
+
+        let bw = BandwidthLimiter::for_runtime::<FakeRuntime>(1_000).unwrap();
+        let clone = bw.clone();
+        assert!(!bw.is_system_clock());
+
+        FakeRuntime::enter(|rt| {
+            rt.advance(Duration::from_secs(3));
+            assert_eq!(bw.try_consume(1_000), 1_000);
+            assert_eq!(clone.try_consume(1), 0);
+
+            rt.advance(Duration::from_millis(400));
+            assert_eq!(clone.wait_duration(1_000), Duration::from_millis(600));
+            assert_eq!(clone.try_consume(1_000), 400);
+        });
     }
 }

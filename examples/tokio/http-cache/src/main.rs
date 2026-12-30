@@ -2,8 +2,8 @@ use aioduct::{HttpCache, TokioClient};
 
 #[tokio::main]
 async fn main() -> Result<(), aioduct::AioductError> {
-    // Create an in-memory HTTP cache
-    let cache = HttpCache::new();
+    // Create a runtime-bound in-memory HTTP cache
+    let cache = HttpCache::for_runtime();
 
     let client = TokioClient::builder().cache(cache).build().unwrap();
 

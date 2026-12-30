@@ -329,10 +329,8 @@ fn cached_response_generates_and_replaces_age_header_with_current_age() {
     stored_headers.append(AGE, "5".parse().unwrap());
     stored_headers.append(AGE, "9".parse().unwrap());
 
-    let stored_at = Instant::now()
-        .checked_sub(Duration::from_secs(7))
-        .unwrap_or_else(Instant::now);
-    let expected_resident = stored_at.elapsed().as_secs();
+    let received_at = MonoTime::ZERO;
+    let lookup_at = MonoTime::ZERO.plus(Duration::from_secs(7));
 
     store.put(
         &Method::GET,
@@ -341,8 +339,7 @@ fn cached_response_generates_and_replaces_age_header_with_current_age() {
             status: StatusCode::OK,
             headers: stored_headers,
             body: Bytes::from_static(b"aged-body"),
-            stored_at,
-            clock: EntryClock::system_monotonic(),
+            received_at,
             response_date: UnixTime::from_secs(1_700_000_000),
             max_age: Some(Duration::from_secs(3600)),
             etag: None,
@@ -355,16 +352,19 @@ fn cached_response_generates_and_replaces_age_header_with_current_age() {
         },
     );
 
-    let cache = HttpCache::with_store(store);
+    let cache = HttpCache::with_store_and_clock(
+        store,
+        MonoClock::from_mono_fn(|| MonoTime::ZERO.plus(Duration::from_secs(7))),
+    );
     let CacheLookup::Fresh(cached) = cache.lookup(&Method::GET, &uri, &HeaderMap::new()) else {
         panic!("expected fresh cache hit");
     };
-    let resp = cached.into_http_response_with(|body| body);
+    let resp = cached.into_http_response_with_at(lookup_at, |body| body);
     assert_eq!(resp.headers().get_all(AGE).iter().count(), 1);
     let age_secs: u64 = resp.headers()[AGE].to_str().unwrap().parse().unwrap();
-    assert!(
-        age_secs >= 12 + expected_resident,
-        "expected current_age >= initial_age (12) + resident_time ({expected_resident}), got {age_secs}"
+    assert_eq!(
+        age_secs, 19,
+        "expected current_age == initial_age (12) + resident_time (7)"
     );
 }
 
@@ -397,7 +397,7 @@ fn lookup_selects_most_recent_matching_response_by_date_and_prefers_vary() {
         // Keep older entry fresh despite historical Date by storing directly with controlled response_date.
         let older_date = httpdate_parse("Mon, 01 Jan 2024 00:00:00 GMT").unwrap();
         let newer_date = httpdate_parse("Mon, 01 Jan 2024 02:00:00 GMT").unwrap();
-        let now = Instant::now();
+        let now = MonoTime::ZERO;
 
         let store = InMemoryCacheStore::new(16);
         // Put newer first and older second to prove selection uses Date, not Vec order.
@@ -413,8 +413,7 @@ fn lookup_selects_most_recent_matching_response_by_date_and_prefers_vary() {
                     h
                 },
                 body: Bytes::from_static(b"newer-by-date"),
-                stored_at: now,
-                clock: EntryClock::system_monotonic(),
+                received_at: now,
                 response_date: newer_date,
                 max_age: Some(Duration::from_secs(3600)),
                 etag: None,
@@ -436,8 +435,7 @@ fn lookup_selects_most_recent_matching_response_by_date_and_prefers_vary() {
                 status: StatusCode::OK,
                 headers: older_headers,
                 body: Bytes::from_static(b"older-by-date"),
-                stored_at: now,
-                clock: EntryClock::system_monotonic(),
+                received_at: now,
                 response_date: older_date,
                 max_age: Some(Duration::from_secs(3600)),
                 etag: None,
@@ -450,7 +448,8 @@ fn lookup_selects_most_recent_matching_response_by_date_and_prefers_vary() {
             },
         );
 
-        let cache_with_store = HttpCache::with_store(store);
+        let cache_with_store =
+            HttpCache::with_store_and_clock(store, MonoClock::from_mono_fn(|| MonoTime::ZERO));
         let CacheLookup::Fresh(resp) = cache_with_store.lookup(&Method::GET, &uri, &req) else {
             panic!("expected fresh match");
         };
@@ -636,8 +635,7 @@ fn vary_star_is_rejected_on_store_and_fails_match_in_custom_store() {
             status: StatusCode::OK,
             headers,
             body: Bytes::from_static(b"star-stored"),
-            stored_at: Instant::now(),
-            clock: EntryClock::system_monotonic(),
+            received_at: MonoTime::ZERO,
             response_date: UnixTime::from_secs(1_700_000_000),
             max_age: Some(Duration::from_secs(3600)),
             etag: None,
@@ -649,7 +647,7 @@ fn vary_star_is_rejected_on_store_and_fails_match_in_custom_store() {
             request_vary_headers: Vec::new(),
         },
     );
-    let cache = HttpCache::with_store(store);
+    let cache = HttpCache::builder().store(store).build();
     assert!(matches!(
         cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
         CacheLookup::Miss
@@ -685,8 +683,7 @@ fn freshness_strict_inequality_expires_minus_date_and_no_heuristics() {
         status: StatusCode::OK,
         headers: HeaderMap::new(),
         body: Bytes::new(),
-        stored_at: Instant::now(),
-        clock: EntryClock::system_monotonic(),
+        received_at: MonoTime::ZERO,
         response_date: now,
         max_age: Some(Duration::from_secs(60)),
         etag: None,
@@ -786,36 +783,37 @@ fn age_calculation_accounts_for_apparent_age_and_request_response_delay() {
         "corrected_age_value (8 + 5) must beat apparent_age (10)"
     );
 
-    // 3. End-to-end store_with_request_time accounts for response_delay so an entry
+    // 3. End-to-end store_at accounts for response_delay so an entry
     // whose age_value + response_delay >= max-age is immediately stale.
-    let cache = HttpCache::new();
+    let cache = HttpCache::with_clock(
+        CacheConfig::default(),
+        MonoClock::from_mono_fn(|| MonoTime::ZERO.plus(Duration::from_secs(6))),
+    );
     let uri: Uri = "http://example.com/slow-response".parse().unwrap();
     let mut headers = HeaderMap::new();
     headers.insert(CACHE_CONTROL, "max-age=20".parse().unwrap());
     headers.insert(AGE, "15".parse().unwrap());
     headers.insert(ETAG, "\"delay-v1\"".parse().unwrap());
-    let request_time = Instant::now()
-        .checked_sub(Duration::from_secs(6))
-        .unwrap_or_else(Instant::now);
-    if request_time.elapsed() >= Duration::from_secs(6) {
-        cache.store_with_request_time(
-            &Method::GET,
-            &uri,
-            StatusCode::OK,
-            &headers,
-            &Bytes::from_static(b"delayed"),
-            &HeaderMap::new(),
-            request_time,
-            UnixTime::from_secs(1_700_000_000),
-        );
-        assert!(
-            matches!(
-                cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
-                CacheLookup::Stale { .. }
-            ),
-            "Age(15) + response_delay(>=6) >= max-age(20) must be Stale"
-        );
-    }
+    cache.store_at(
+        &Method::GET,
+        &uri,
+        StatusCode::OK,
+        &headers,
+        &Bytes::from_static(b"delayed"),
+        &HeaderMap::new(),
+        CacheReceipt {
+            request_at: MonoTime::ZERO,
+            received_at: MonoTime::ZERO.plus(Duration::from_secs(6)),
+            received_wall: UnixTime::from_secs(1_700_000_000),
+        },
+    );
+    assert!(
+        matches!(
+            cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
+            CacheLookup::Stale { .. }
+        ),
+        "Age(15) + response_delay(6) >= max-age(20) must be Stale"
+    );
 }
 
 //= references/rfc/rfc9111.txt#section-5.1

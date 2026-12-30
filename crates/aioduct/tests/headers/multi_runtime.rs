@@ -606,7 +606,7 @@ macro_rules! headers_contract {
                 fn hsts_ignores_strict_transport_security_on_plain_http() {
                     $runtime::block_on(async {
                         let server = spawn_hsts_http_server();
-                        let hsts = HstsStore::new();
+                        let hsts = HstsStore::for_runtime();
                         let client = Client::builder().hsts(hsts.clone()).build().unwrap();
 
                         let response = client

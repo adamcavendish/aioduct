@@ -156,10 +156,10 @@ fn unresolved_host_cannot_use_existing_fresh_or_stale_variants() {
 
         // Model a previously stored pre-transport snapshot that incorrectly
         // recorded the automatic H1 Host as absent.
-        let mut entry = cache.store.get(&Method::GET, &uri).pop().unwrap();
+        let mut entry = cache.inner.backend.get(&Method::GET, &uri).pop().unwrap();
         cache.clear();
         entry.request_vary_headers = vec![(http::header::HOST, Vec::new())];
-        cache.store.put(&Method::GET, &uri, entry);
+        cache.inner.backend.put(&Method::GET, &uri, entry);
         assert!(matches!(
             cache.lookup(&Method::GET, &uri, &HeaderMap::new()),
             CacheLookup::Miss

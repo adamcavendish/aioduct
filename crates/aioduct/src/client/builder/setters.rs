@@ -17,7 +17,7 @@ use crate::runtime::Resolve;
 #[cfg(feature = "rustls")]
 use crate::tls::TlsVersion;
 
-use super::HttpEngineBuilder;
+use super::{BandwidthOption, CacheOption, HstsOption, HttpEngineBuilder, RateLimitOption};
 
 impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// Set a base URL that relative request URLs resolve against.
@@ -791,28 +791,114 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         self
     }
 
-    /// Set a rate limiter to throttle outgoing requests.
-    pub fn rate_limiter(mut self, limiter: crate::throttle::RateLimiter) -> Self {
-        self.rate_limiter = Some(limiter);
+    /// Set a runtime-bound rate limiter to throttle outgoing requests.
+    ///
+    /// Accepts a [`RateLimiter<R>`](crate::RateLimiter) matching this client's
+    /// runtime `R` (created with
+    /// [`RateLimiter::for_runtime`](crate::RateLimiter::for_runtime); `R` is
+    /// inferred automatically). To attach a cross-runtime
+    /// [`SystemClock`](crate::SystemClock) limiter created with
+    /// [`RateLimiter::new`](crate::RateLimiter::new), use
+    /// [`system_rate_limiter`](Self::system_rate_limiter).
+    ///
+    /// Passing a [`SystemClock`](crate::SystemClock) limiter directly is
+    /// rejected at compile time:
+    ///
+    /// ```compile_fail,E0308
+    /// use std::time::Duration;
+    /// use aioduct::{HttpEngineBuilder, RateLimiter};
+    ///
+    /// # fn configure<R, C>(builder: HttpEngineBuilder<R, C>) -> Result<(), aioduct::AioductError> {
+    /// let limiter = RateLimiter::new(10, Duration::from_secs(1))?;
+    /// let _ = builder.rate_limiter(limiter);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn rate_limiter(mut self, limiter: crate::throttle::RateLimiter<R>) -> Self {
+        self.rate_limiter = Some(RateLimitOption::Runtime(limiter));
+        self
+    }
+
+    /// Set a cross-runtime [`SystemClock`](crate::SystemClock) rate limiter to
+    /// throttle outgoing requests.
+    ///
+    /// Uses the process-global OS monotonic clock and OS-monotonic async
+    /// timers so the same limiter can be shared safely across multiple
+    /// runtimes.
+    pub fn system_rate_limiter(
+        mut self,
+        limiter: crate::throttle::RateLimiter<crate::clock::SystemClock>,
+    ) -> Self {
+        self.rate_limiter = Some(RateLimitOption::System(limiter));
         self
     }
 
     /// Set a maximum number of requests per second for outgoing requests.
     ///
-    /// Internally constructs a [`RateLimiter`](crate::RateLimiter) with a 1-second window.
-    /// For full control over the token-bucket parameters, use
-    /// [`rate_limiter`](Self::rate_limiter) directly.
+    /// Constructs a runtime-bound [`RateLimiter<R>`](crate::RateLimiter) with a
+    /// 1-second window when [`build`](Self::build) is called. Zero fails
+    /// [`build`](Self::build) with [`AioductError::ZeroLimit`], and rates above
+    /// `1_000_000_000` (sub-nanosecond refill interval) fail with
+    /// [`AioductError::InvalidConfig`]. For full control over token-bucket
+    /// parameters or sharing across clients, use
+    /// [`rate_limiter`](Self::rate_limiter) or
+    /// [`system_rate_limiter`](Self::system_rate_limiter).
     pub fn max_requests_per_sec(mut self, n: u64) -> Self {
-        self.rate_limiter = Some(crate::throttle::RateLimiter::new(
-            n,
-            std::time::Duration::from_secs(1),
-        ));
+        self.rate_limiter = Some(RateLimitOption::PerSec(n));
+        self
+    }
+
+    /// Set a runtime-bound bandwidth limiter to throttle download throughput.
+    ///
+    /// Accepts a [`BandwidthLimiter<R>`](crate::BandwidthLimiter) matching this
+    /// client's runtime `R` (created with
+    /// [`BandwidthLimiter::for_runtime`](crate::BandwidthLimiter::for_runtime);
+    /// `R` is inferred automatically). To attach a cross-runtime
+    /// [`SystemClock`](crate::SystemClock) limiter created with
+    /// [`BandwidthLimiter::new`](crate::BandwidthLimiter::new), use
+    /// [`system_bandwidth_limiter`](Self::system_bandwidth_limiter).
+    ///
+    /// Passing a [`SystemClock`](crate::SystemClock) limiter directly is
+    /// rejected at compile time:
+    ///
+    /// ```compile_fail,E0308
+    /// use aioduct::{BandwidthLimiter, HttpEngineBuilder};
+    ///
+    /// # fn configure<R, C>(builder: HttpEngineBuilder<R, C>) -> Result<(), aioduct::AioductError> {
+    /// let limiter = BandwidthLimiter::new(1024)?;
+    /// let _ = builder.bandwidth_limiter(limiter);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn bandwidth_limiter(mut self, limiter: crate::bandwidth::BandwidthLimiter<R>) -> Self {
+        self.bandwidth_limiter = Some(BandwidthOption::Runtime(limiter));
+        self
+    }
+
+    /// Set a cross-runtime [`SystemClock`](crate::SystemClock) bandwidth
+    /// limiter to throttle download throughput.
+    ///
+    /// Uses the process-global OS monotonic clock and OS-monotonic async
+    /// timers so the same limiter can be shared safely across multiple
+    /// runtimes.
+    pub fn system_bandwidth_limiter(
+        mut self,
+        limiter: crate::bandwidth::BandwidthLimiter<crate::clock::SystemClock>,
+    ) -> Self {
+        self.bandwidth_limiter = Some(BandwidthOption::System(limiter));
         self
     }
 
     /// Set a bandwidth limiter to throttle download throughput (bytes per second).
+    ///
+    /// Constructs a runtime-bound
+    /// [`BandwidthLimiter<R>`](crate::BandwidthLimiter) when
+    /// [`build`](Self::build) is called. Zero fails [`build`](Self::build) with
+    /// [`AioductError::ZeroLimit`]. For sharing across clients, use
+    /// [`bandwidth_limiter`](Self::bandwidth_limiter) or
+    /// [`system_bandwidth_limiter`](Self::system_bandwidth_limiter).
     pub fn max_download_speed(mut self, bytes_per_sec: u64) -> Self {
-        self.bandwidth_limiter = Some(crate::bandwidth::BandwidthLimiter::new(bytes_per_sec));
+        self.bandwidth_limiter = Some(BandwidthOption::BytesPerSec(bytes_per_sec));
         self
     }
 
@@ -860,18 +946,133 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         self
     }
 
-    /// Enable HTTP response caching with the given cache instance.
-    pub fn cache(mut self, cache: crate::cache::HttpCache) -> Self {
-        self.cache = Some(cache);
+    /// Enable HTTP response caching with a client-owned, runtime-bound
+    /// [`HttpCache<R>`](crate::HttpCache) using default settings (256 max
+    /// entries, in-memory store).
+    pub fn with_default_cache(mut self) -> Self {
+        self.cache = Some(CacheOption::Default);
         self
     }
 
-    /// Enable HSTS (HTTP Strict Transport Security) auto-upgrade.
+    /// Enable HTTP response caching with a client-owned, runtime-bound
+    /// [`HttpCache<R>`](crate::HttpCache) using custom [`CacheConfig`](crate::CacheConfig).
+    pub fn with_cache_config(mut self, config: crate::cache::CacheConfig) -> Self {
+        self.cache = Some(CacheOption::Config(config));
+        self
+    }
+
+    /// Enable HTTP response caching with a client-owned, runtime-bound
+    /// [`HttpCache<R>`](crate::HttpCache) backed by a custom
+    /// [`CacheStore`](crate::CacheStore).
+    pub fn with_cache_store(mut self, store: impl crate::cache::CacheStore) -> Self {
+        self.cache = Some(CacheOption::Store(Box::new(store)));
+        self
+    }
+
+    /// Enable HTTP response caching with a runtime-bound
+    /// [`HttpCache<R>`](crate::HttpCache) matching this client's runtime `R`.
     ///
-    /// When enabled, `http://` URLs are automatically upgraded to `https://`
-    /// for hosts that have sent a `Strict-Transport-Security` header.
-    pub fn hsts(mut self, store: crate::hsts::HstsStore) -> Self {
-        self.hsts = Some(store);
+    /// Create a shared runtime-bound cache with
+    /// [`HttpCache::for_runtime`](crate::HttpCache::for_runtime) or
+    /// [`HttpCacheBuilder::build_for_runtime`](crate::HttpCacheBuilder::build_for_runtime)
+    /// (`R` is inferred automatically). To attach a cross-runtime
+    /// [`SystemClock`](crate::SystemClock) cache created with
+    /// [`HttpCache::new`](crate::HttpCache::new), use
+    /// [`system_cache`](Self::system_cache).
+    ///
+    /// Passing a [`SystemClock`](crate::SystemClock) cache, an
+    /// [`AttachedClock`](crate::AttachedClock) cache, or a cache bound to a
+    /// different runtime `R2` is rejected at compile time:
+    ///
+    /// ```compile_fail,E0308
+    /// use aioduct::{HttpCache, HttpEngineBuilder};
+    ///
+    /// # fn configure<R, C>(builder: HttpEngineBuilder<R, C>) {
+    /// let _ = builder.cache(HttpCache::new());
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail,E0308
+    /// use aioduct::{HttpEngine, HttpEngineBuilder};
+    ///
+    /// # fn reattach<R, C>(engine: &HttpEngine<R, C>, builder: HttpEngineBuilder<R, C>) {
+    /// let attached = engine.cache().unwrap().clone();
+    /// let _ = builder.cache(attached);
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail,E0308
+    /// use aioduct::{HttpCache, HttpEngineBuilder};
+    ///
+    /// # fn cross_runtime<R1, R2, C>(builder: HttpEngineBuilder<R2, C>, cache: HttpCache<R1>) {
+    /// let _ = builder.cache(cache);
+    /// # }
+    /// ```
+    pub fn cache(mut self, cache: crate::cache::HttpCache<R>) -> Self {
+        self.cache = Some(CacheOption::Runtime(cache));
+        self
+    }
+
+    /// Enable HTTP response caching with a cross-runtime
+    /// [`SystemClock`](crate::SystemClock) [`HttpCache`](crate::HttpCache).
+    ///
+    /// Passing an [`AttachedClock`](crate::AttachedClock) cache is rejected at
+    /// compile time:
+    ///
+    /// ```compile_fail,E0308
+    /// use aioduct::{HttpEngine, HttpEngineBuilder};
+    ///
+    /// # fn reattach_system<R, C>(engine: &HttpEngine<R, C>, builder: HttpEngineBuilder<R, C>) {
+    /// let attached = engine.cache().unwrap().clone();
+    /// let _ = builder.system_cache(attached);
+    /// # }
+    /// ```
+    pub fn system_cache(
+        mut self,
+        cache: crate::cache::HttpCache<crate::clock::SystemClock>,
+    ) -> Self {
+        self.cache = Some(CacheOption::System(cache));
+        self
+    }
+
+    /// Enable HSTS (HTTP Strict Transport Security) auto-upgrade with a
+    /// client-owned, runtime-bound [`HstsStore<R>`](crate::HstsStore).
+    pub fn with_hsts(mut self) -> Self {
+        self.hsts = Some(HstsOption::Default);
+        self
+    }
+
+    /// Enable HSTS (HTTP Strict Transport Security) auto-upgrade with a
+    /// runtime-bound [`HstsStore<R>`](crate::HstsStore) matching this client's
+    /// runtime `R`.
+    ///
+    /// Create a shared runtime-bound store with
+    /// [`HstsStore::for_runtime`](crate::HstsStore::for_runtime) (`R` is
+    /// inferred automatically). To attach a cross-runtime
+    /// [`SystemClock`](crate::SystemClock) store created with
+    /// [`HstsStore::new`](crate::HstsStore::new), use
+    /// [`system_hsts`](Self::system_hsts).
+    ///
+    /// Passing a [`SystemClock`](crate::SystemClock) store directly is rejected
+    /// at compile time:
+    ///
+    /// ```compile_fail,E0308
+    /// use aioduct::{HstsStore, HttpEngineBuilder};
+    ///
+    /// # fn configure<R, C>(builder: HttpEngineBuilder<R, C>) {
+    /// let _ = builder.hsts(HstsStore::new());
+    /// # }
+    /// ```
+    pub fn hsts(mut self, store: crate::hsts::HstsStore<R>) -> Self {
+        self.hsts = Some(HstsOption::Runtime(store));
+        self
+    }
+
+    /// Enable HSTS (HTTP Strict Transport Security) auto-upgrade with a
+    /// cross-runtime [`SystemClock`](crate::SystemClock)
+    /// [`HstsStore`](crate::HstsStore).
+    pub fn system_hsts(mut self, store: crate::hsts::HstsStore<crate::clock::SystemClock>) -> Self {
+        self.hsts = Some(HstsOption::System(store));
         self
     }
 

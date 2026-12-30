@@ -25,7 +25,7 @@ async fn shared_cache_does_not_mix_automatic_host_variants() {
             )
         })
         .await;
-        let cache = HttpCache::new();
+        let cache = HttpCache::for_runtime();
         let mut h1_tls = aioduct::tls::RustlsConnector::new(make_client_config(&cert));
         h1_tls.config_mut().alpn_protocols = vec![b"http/1.1".to_vec()];
         let h1 = TokioClient::builder()
@@ -79,7 +79,7 @@ async fn explicit_host_variants_still_hit_and_remain_separate() {
     h1_tls.config_mut().alpn_protocols = vec![b"http/1.1".to_vec()];
     let client = TokioClient::builder()
         .tls(h1_tls)
-        .cache(HttpCache::new())
+        .with_default_cache()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -114,7 +114,7 @@ async fn explicit_host_variants_still_hit_and_remain_separate() {
         .tls(aioduct::tls::RustlsConnector::new(make_client_config(
             &h2_cert,
         )))
-        .cache(HttpCache::new())
+        .with_default_cache()
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -157,7 +157,7 @@ async fn local_client_does_not_reuse_send_clients_host_variant() {
     h1_tls.config_mut().alpn_protocols = vec![b"http/1.1".to_vec()];
     let h1 = TokioClient::builder()
         .tls(h1_tls)
-        .cache(cache.clone())
+        .system_cache(cache.clone())
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -182,7 +182,7 @@ async fn local_client_does_not_reuse_send_clients_host_variant() {
                     .tls(aioduct::tls::RustlsConnector::new(make_client_config(
                         &cert,
                     )))
-                    .cache(cache)
+                    .system_cache(cache)
                     .timeout(Duration::from_secs(5))
                     .build()
                     .unwrap();

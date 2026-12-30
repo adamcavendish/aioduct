@@ -163,7 +163,7 @@ impl<M: ExecutionMode> Response<ResponseBody<M>> {
 
     pub(crate) fn apply_bandwidth_limit<R: crate::runtime::RuntimeCompletion>(
         self,
-        limiter: crate::bandwidth::BandwidthLimiter,
+        limiter: crate::bandwidth::BandwidthLimiter<crate::clock::AttachedClock>,
     ) -> Self
     where
         M: BoxRuntimeBody<R>,

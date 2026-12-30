@@ -7,336 +7,16 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(debug_assertions)]
-use std::any::TypeId;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use pin_project_lite::pin_project;
 
 use super::RuntimeCompletion;
+pub(crate) use crate::clock::{LazyMonoClock, MonoClock};
 use crate::core::time::{MonoTime, Timeline};
-
-#[cfg(debug_assertions)]
-struct SystemClockMarker;
-
-fn system_timeline() -> Timeline {
-    static SYSTEM_TIMELINE: OnceLock<Timeline> = OnceLock::new();
-    *SYSTEM_TIMELINE.get_or_init(|| Timeline::new(Instant::now()))
-}
-
-#[derive(Clone, Copy)]
-enum MonoClockInner {
-    Timeline {
-        timeline: Timeline,
-        now: fn() -> Instant,
-        #[cfg(debug_assertions)]
-        runtime_type: TypeId,
-    },
-    #[cfg(any(test, feature = "__fuzz"))]
-    Virtual { now: fn() -> MonoTime },
-}
-
-/// Runtime-coherent monotonic clock anchored to one [`Timeline`], sampling
-/// [`MonoTime`] values directly without exposing raw `std::time::Instant` to
-/// callers.
-///
-/// Pairing the [`Timeline`] origin with its owning runtime's clock function at
-/// construction guarantees every [`MonoTime`] sample and [`Self::at`]
-/// conversion shares one monotonic clock source.
-#[derive(Clone, Copy)]
-pub(crate) struct MonoClock {
-    inner: MonoClockInner,
-}
-
-impl std::fmt::Debug for MonoClock {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.inner {
-            MonoClockInner::Timeline { timeline, .. } => f
-                .debug_struct("MonoClock")
-                .field("timeline", &timeline)
-                .finish_non_exhaustive(),
-            #[cfg(any(test, feature = "__fuzz"))]
-            MonoClockInner::Virtual { .. } => {
-                f.debug_struct("MonoClock").field("virtual", &true).finish()
-            }
-        }
-    }
-}
-
-impl MonoClock {
-    /// Anchor a new [`MonoClock`] at `R::now()` (`MonoTime::ZERO`).
-    #[inline]
-    pub(crate) fn for_runtime<R: RuntimeCompletion>() -> Self {
-        Self {
-            inner: MonoClockInner::Timeline {
-                timeline: Timeline::new(R::now()),
-                now: R::now,
-                #[cfg(debug_assertions)]
-                runtime_type: TypeId::of::<R>(),
-            },
-        }
-    }
-
-    /// Return the process-global OS monotonic clock anchored to a single shared
-    /// [`Timeline`].
-    #[allow(
-        dead_code,
-        reason = "shared system clock reused across sync stores and tests"
-    )]
-    #[inline]
-    pub(crate) fn system() -> Self {
-        Self {
-            inner: MonoClockInner::Timeline {
-                timeline: system_timeline(),
-                now: Instant::now,
-                #[cfg(debug_assertions)]
-                runtime_type: TypeId::of::<SystemClockMarker>(),
-            },
-        }
-    }
-
-    /// Construct a pure virtual [`MonoTime`] clock for deterministic tests and
-    /// fuzz harnesses that do not drive `RuntimeCompletion` timers.
-    #[cfg(any(test, feature = "__fuzz"))]
-    #[inline]
-    pub(crate) const fn from_mono_fn(now: fn() -> MonoTime) -> Self {
-        Self {
-            inner: MonoClockInner::Virtual { now },
-        }
-    }
-
-    /// Sample the current monotonic point on this clock's timeline.
-    #[inline]
-    pub(crate) fn now(self) -> MonoTime {
-        match self.inner {
-            MonoClockInner::Timeline { timeline, now, .. } => timeline.at(now()),
-            #[cfg(any(test, feature = "__fuzz"))]
-            MonoClockInner::Virtual { now } => now(),
-        }
-    }
-
-    /// Map a platform `instant` sampled from this same runtime clock onto this
-    /// clock's timeline.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called on a pure virtual clock created via
-    /// [`Self::from_mono_fn`].
-    #[inline]
-    pub(crate) fn at(self, instant: Instant) -> MonoTime {
-        match self.inner {
-            MonoClockInner::Timeline { timeline, .. } => timeline.at(instant),
-            #[cfg(any(test, feature = "__fuzz"))]
-            MonoClockInner::Virtual { .. } => {
-                unreachable!("MonoClock::from_mono_fn cannot convert raw Instant values")
-            }
-        }
-    }
-
-    /// Assert in debug builds that this clock was anchored for runtime `R`.
-    ///
-    /// # Panics
-    ///
-    /// Panics in debug builds if this clock was created for a different
-    /// [`RuntimeCompletion`] type, via [`Self::system`], or via
-    /// [`Self::from_mono_fn`].
-    #[inline]
-    pub(crate) fn assert_runtime<R: RuntimeCompletion>(self) {
-        #[cfg(debug_assertions)]
-        match self.inner {
-            MonoClockInner::Timeline { runtime_type, .. } => debug_assert_eq!(
-                runtime_type,
-                TypeId::of::<R>(),
-                "MonoClock must match the driving RuntimeCompletion"
-            ),
-            #[cfg(any(test, feature = "__fuzz"))]
-            MonoClockInner::Virtual { .. } => debug_assert!(
-                false,
-                "virtual MonoClock::from_mono_fn cannot drive RuntimeCompletion timers"
-            ),
-        }
-    }
-
-    /// Arm a [`SleepUntilMono`] timer on runtime `R` anchored to this clock's
-    /// timeline.
-    ///
-    /// # Panics
-    ///
-    /// Panics in debug builds if this clock was not created for runtime `R`,
-    /// and panics in all builds if called on a pure virtual clock created via
-    /// [`Self::from_mono_fn`].
-    #[inline]
-    pub(crate) fn sleep_until<R: RuntimeCompletion>(self, end: MonoTime) -> SleepUntilMono<R> {
-        self.assert_runtime::<R>();
-        match self.inner {
-            MonoClockInner::Timeline { timeline, .. } => SleepUntilMono::new(timeline, end),
-            #[cfg(any(test, feature = "__fuzz"))]
-            MonoClockInner::Virtual { .. } => {
-                unreachable!(
-                    "virtual MonoClock::from_mono_fn cannot drive RuntimeCompletion timers"
-                )
-            }
-        }
-    }
-}
-
-struct LazyRuntimeClock {
-    timeline: OnceLock<Timeline>,
-    now: fn() -> Instant,
-    #[cfg(debug_assertions)]
-    runtime_type: TypeId,
-}
-
-#[derive(Clone)]
-enum LazyMonoClockInner {
-    Fixed(MonoClock),
-    Lazy(Arc<LazyRuntimeClock>),
-}
-
-/// Lazily anchored monotonic clock that binds its [`Timeline`] origin on first
-/// time access so long-lived builders (such as `ConnectionPool::for_runtime`
-/// and `HttpEngineBuilder::build`) can run outside an entered runtime context
-/// while still sharing one runtime-coherent [`Timeline`] across all clones.
-#[derive(Clone)]
-pub(crate) struct LazyMonoClock {
-    inner: LazyMonoClockInner,
-}
-
-impl std::fmt::Debug for LazyMonoClock {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.inner {
-            LazyMonoClockInner::Fixed(clock) => f
-                .debug_struct("LazyMonoClock")
-                .field("fixed", clock)
-                .finish(),
-            LazyMonoClockInner::Lazy(lazy) => f
-                .debug_struct("LazyMonoClock")
-                .field("timeline", &lazy.timeline.get())
-                .finish_non_exhaustive(),
-        }
-    }
-}
-
-impl From<MonoClock> for LazyMonoClock {
-    #[inline]
-    fn from(clock: MonoClock) -> Self {
-        Self::fixed(clock)
-    }
-}
-
-impl LazyMonoClock {
-    /// Bind a lazy clock to runtime `R` without calling `R::now()` until the
-    /// first time sample or conversion.
-    #[inline]
-    pub(crate) fn for_runtime<R: RuntimeCompletion>() -> Self {
-        Self {
-            inner: LazyMonoClockInner::Lazy(Arc::new(LazyRuntimeClock {
-                timeline: OnceLock::new(),
-                now: R::now,
-                #[cfg(debug_assertions)]
-                runtime_type: TypeId::of::<R>(),
-            })),
-        }
-    }
-
-    /// Wrap an already-anchored [`MonoClock`] with zero heap allocation.
-    #[inline]
-    pub(crate) const fn fixed(clock: MonoClock) -> Self {
-        Self {
-            inner: LazyMonoClockInner::Fixed(clock),
-        }
-    }
-
-    /// Assert in debug builds that this clock belongs to runtime `R`, without
-    /// forcing lazy [`Timeline`] initialization.
-    ///
-    /// # Panics
-    ///
-    /// Panics in debug builds if this clock was created for a different
-    /// [`RuntimeCompletion`] type, via [`MonoClock::system`], or via
-    /// [`MonoClock::from_mono_fn`].
-    #[inline]
-    pub(crate) fn assert_runtime<R: RuntimeCompletion>(&self) {
-        match &self.inner {
-            LazyMonoClockInner::Fixed(clock) => clock.assert_runtime::<R>(),
-            LazyMonoClockInner::Lazy(_lazy) => {
-                #[cfg(debug_assertions)]
-                debug_assert_eq!(
-                    _lazy.runtime_type,
-                    TypeId::of::<R>(),
-                    "MonoClock must match the driving RuntimeCompletion"
-                );
-            }
-        }
-    }
-
-    /// Resolve (lazily anchoring on first call) to a `Copy` [`MonoClock`]
-    /// sharing this clock's single [`Timeline`].
-    #[inline]
-    pub(crate) fn resolve(&self) -> MonoClock {
-        match &self.inner {
-            LazyMonoClockInner::Fixed(clock) => *clock,
-            LazyMonoClockInner::Lazy(lazy) => {
-                let timeline = *lazy.timeline.get_or_init(|| Timeline::new((lazy.now)()));
-                MonoClock {
-                    inner: MonoClockInner::Timeline {
-                        timeline,
-                        now: lazy.now,
-                        #[cfg(debug_assertions)]
-                        runtime_type: lazy.runtime_type,
-                    },
-                }
-            }
-        }
-    }
-
-    /// Assert in debug builds that this clock belongs to runtime `R`, then
-    /// resolve to a `Copy` [`MonoClock`].
-    ///
-    /// # Panics
-    ///
-    /// Panics in debug builds if this clock was not created for runtime `R`.
-    #[inline]
-    pub(crate) fn clock_for_runtime<R: RuntimeCompletion>(&self) -> MonoClock {
-        self.assert_runtime::<R>();
-        self.resolve()
-    }
-
-    /// Sample the current monotonic point on this clock's timeline.
-    #[inline]
-    pub(crate) fn now(&self) -> MonoTime {
-        self.resolve().now()
-    }
-
-    /// Map a platform `instant` sampled from this same runtime clock onto this
-    /// clock's timeline.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called on a pure virtual clock created via
-    /// [`MonoClock::from_mono_fn`].
-    #[inline]
-    pub(crate) fn at(&self, instant: Instant) -> MonoTime {
-        self.resolve().at(instant)
-    }
-
-    /// Arm a [`SleepUntilMono`] timer on runtime `R` anchored to this clock's
-    /// timeline.
-    ///
-    /// # Panics
-    ///
-    /// Panics in debug builds if this clock was not created for runtime `R`,
-    /// and panics in all builds if called on a pure virtual clock created via
-    /// [`MonoClock::from_mono_fn`].
-    #[inline]
-    pub(crate) fn sleep_until<R: RuntimeCompletion>(&self, end: MonoTime) -> SleepUntilMono<R> {
-        self.clock_for_runtime::<R>().sleep_until::<R>(end)
-    }
-}
 
 /// Maximum duration armed in a single OS/runtime timer registration.
 ///
@@ -452,15 +132,15 @@ pub(crate) fn poll_until_mono_deadline<S: Future>(
     }
 }
 
-#[cfg(any(feature = "smol", feature = "compio"))]
+#[must_use = "futures do nothing unless you `.await` or poll them"]
 pub(crate) struct SegmentedAsyncIoSleep {
     timeline: Timeline,
     end: MonoTime,
     inner: Option<async_io::Timer>,
 }
 
-#[cfg(any(feature = "smol", feature = "compio"))]
 impl SegmentedAsyncIoSleep {
+    #[cfg(any(feature = "smol", feature = "compio"))]
     pub(crate) fn after(duration: Duration) -> Self {
         let timeline = Timeline::new(Instant::now());
         let end = MonoTime::ZERO.saturating_add(duration);
@@ -471,9 +151,20 @@ impl SegmentedAsyncIoSleep {
         }
     }
 
+    #[cfg(any(feature = "smol", feature = "compio"))]
     pub(crate) fn until(deadline: Instant) -> Self {
         let timeline = Timeline::new(Instant::now());
         let end = timeline.at(deadline);
+        Self {
+            timeline,
+            end,
+            inner: None,
+        }
+    }
+
+    /// Create an OS-monotonic segmented timer resolving once
+    /// `timeline.at(Instant::now()) >= end`.
+    pub(crate) const fn until_mono(timeline: Timeline, end: MonoTime) -> Self {
         Self {
             timeline,
             end,
@@ -516,6 +207,57 @@ impl SegmentedAsyncIoSleep {
                 }
                 rearmed = true;
             }
+        }
+    }
+}
+
+impl Future for SegmentedAsyncIoSleep {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.get_mut().poll_sleep(cx)
+    }
+}
+
+pin_project! {
+    /// Coherent sleep future for shared token-bucket limiters: sleeps on
+    /// runtime `R`'s timer when bound to `R`, or on an OS-monotonic
+    /// [`SegmentedAsyncIoSleep`] when bound to [`MonoClock::system`].
+    #[project = LimiterSleepProj]
+    #[must_use = "futures do nothing unless you `.await` or poll them"]
+    pub(crate) enum LimiterSleep<R: RuntimeCompletion> {
+        Runtime {
+            #[pin]
+            sleep: SleepUntilMono<R>,
+        },
+        System {
+            #[pin]
+            sleep: SegmentedAsyncIoSleep,
+        },
+    }
+}
+
+impl<R: RuntimeCompletion> LimiterSleep<R> {
+    #[inline]
+    pub(crate) const fn runtime(sleep: SleepUntilMono<R>) -> Self {
+        Self::Runtime { sleep }
+    }
+
+    #[inline]
+    pub(crate) const fn system(timeline: Timeline, end: MonoTime) -> Self {
+        Self::System {
+            sleep: SegmentedAsyncIoSleep::until_mono(timeline, end),
+        }
+    }
+}
+
+impl<R: RuntimeCompletion> Future for LimiterSleep<R> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.project() {
+            LimiterSleepProj::Runtime { sleep } => sleep.poll(cx),
+            LimiterSleepProj::System { sleep } => sleep.poll(cx),
         }
     }
 }
@@ -1341,5 +1083,55 @@ mod tests {
                 MonoTime::ZERO.plus(Duration::from_millis(20))
             );
         });
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn segmented_async_io_sleep_and_limiter_sleep_system_boundary_cases() {
+        let clock = MonoClock::system();
+        let now = clock.now();
+        let mut noop_cx = Context::from_waker(Waker::noop());
+
+        // Past, pre-origin, and MonoTime::MIN deadlines complete immediately
+        // and stay Ready if polled again.
+        for past in [
+            MonoTime::MIN,
+            MonoTime::ZERO.minus(Duration::from_secs(60)),
+            now,
+        ] {
+            let mut sleep = pin!(clock.sleep_for_limiter::<FakeRuntime>(past));
+            assert!(sleep.as_mut().poll(&mut noop_cx).is_ready());
+            assert!(sleep.as_mut().poll(&mut noop_cx).is_ready());
+        }
+
+        // MonoTime::MAX parks cleanly with zero spurious wakes, accepts a waker
+        // swap across polls, and drops cleanly while armed.
+        {
+            let wakes1 = Arc::new(CountingWaker::default());
+            let waker1 = Waker::from(Arc::clone(&wakes1));
+            let mut cx1 = Context::from_waker(&waker1);
+            let mut far = pin!(clock.sleep_for_limiter::<FakeRuntime>(MonoTime::MAX));
+            assert!(far.as_mut().poll(&mut cx1).is_pending());
+            assert_eq!(wakes1.0.load(Ordering::SeqCst), 0);
+
+            let wakes2 = Arc::new(CountingWaker::default());
+            let waker2 = Waker::from(Arc::clone(&wakes2));
+            let mut cx2 = Context::from_waker(&waker2);
+            assert!(far.as_mut().poll(&mut cx2).is_pending());
+            assert_eq!(wakes1.0.load(Ordering::SeqCst), 0);
+            assert_eq!(wakes2.0.load(Ordering::SeqCst), 0);
+        }
+
+        // A far future finite deadline (> MAX_SLEEP_SEGMENT) parks cleanly and
+        // drops cleanly while armed.
+        {
+            let wakes = Arc::new(CountingWaker::default());
+            let waker = Waker::from(Arc::clone(&wakes));
+            let mut cx = Context::from_waker(&waker);
+            let far_finite = now.saturating_add(Duration::from_secs(86_400 * 60));
+            let mut sleep = pin!(clock.sleep_for_limiter::<FakeRuntime>(far_finite));
+            assert!(sleep.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+        }
     }
 }

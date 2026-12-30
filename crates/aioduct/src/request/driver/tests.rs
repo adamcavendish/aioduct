@@ -1289,7 +1289,7 @@ where
         events: events.clone(),
     });
     if let Some(cache) = cache {
-        builder = builder.cache(cache);
+        builder = builder.system_cache(cache);
     }
     #[cfg(feature = "rustls")]
     let builder = builder.danger_accept_invalid_certs();

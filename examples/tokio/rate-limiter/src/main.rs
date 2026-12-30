@@ -6,7 +6,7 @@ use aioduct::{RateLimiter, TokioClient};
 async fn main() -> Result<(), aioduct::AioductError> {
     // Rate limit to 5 requests per second
     let client = TokioClient::builder()
-        .rate_limiter(RateLimiter::new(5, Duration::from_secs(1)))
+        .rate_limiter(RateLimiter::for_runtime(5, Duration::from_secs(1))?)
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();

@@ -625,7 +625,6 @@ fn empty_core<R: RuntimeCompletion, B: 'static>(no_reuse: bool) -> HttpEngineCor
     HttpEngineCore {
         pool: ConnectionPool::for_runtime::<R>().without_reaper(),
         wall_now: R::system_time,
-        capture_clock: crate::clock::capture_runtime_clock::<R>,
         fill_random: fuzz_deterministic_random,
         base_url: None,
         address_family: AddressFamily::default(),

@@ -79,22 +79,24 @@ async fn builder_http2_max_concurrent_reset_streams() {
 
 #[tokio::test]
 async fn builder_hsts() {
-    let store = crate::hsts::HstsStore::new();
+    let store = crate::hsts::HstsStore::for_runtime::<TokioRuntime>();
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .hsts(store)
         .build()
         .unwrap();
-    assert!(client.core.hsts.is_some());
+    assert!(client.hsts().is_some());
+    assert!(!client.hsts().unwrap().is_system_clock());
 }
 
 #[tokio::test]
 async fn builder_cache() {
-    let cache = crate::cache::HttpCache::new();
+    let cache = crate::cache::HttpCache::for_runtime::<TokioRuntime>();
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .cache(cache)
         .build()
         .unwrap();
-    assert!(client.core.cache.is_some());
+    assert!(client.cache().is_some());
+    assert!(!client.cache().unwrap().is_system_clock());
 }
 
 #[tokio::test]
@@ -430,34 +432,19 @@ fn hsts_store_marks_host_for_upgrade() {
     store.store_from_response("example.com", &sts_headers);
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .hsts(store)
+        .system_hsts(store)
         .build()
         .unwrap();
-    assert!(
-        client
-            .core
-            .hsts
-            .as_ref()
-            .unwrap()
-            .should_upgrade("example.com")
-    );
+    assert!(client.hsts().unwrap().should_upgrade("example.com"));
 }
 
 #[test]
 fn hsts_does_not_upgrade_unknown_host() {
-    let store = crate::hsts::HstsStore::new();
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .hsts(store)
+        .with_hsts()
         .build()
         .unwrap();
-    assert!(
-        !client
-            .core
-            .hsts
-            .as_ref()
-            .unwrap()
-            .should_upgrade("not-stored.com")
-    );
+    assert!(!client.hsts().unwrap().should_upgrade("not-stored.com"));
 }
 
 #[test]
@@ -801,7 +788,7 @@ fn maybe_upgrade_hsts_upgrades_known_host() {
     store.store_from_response("upgrade.example.com", &sts_headers);
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .hsts(store)
+        .system_hsts(store)
         .build()
         .unwrap();
 
@@ -833,9 +820,8 @@ fn maybe_upgrade_hsts_upgrades_known_host() {
 
 #[test]
 fn maybe_upgrade_hsts_does_not_upgrade_unknown_host() {
-    let store = crate::hsts::HstsStore::new();
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .hsts(store)
+        .with_hsts()
         .build()
         .unwrap();
 
@@ -855,7 +841,7 @@ fn maybe_upgrade_hsts_does_not_downgrade_https() {
     store.store_from_response("secure.example.com", &sts_headers);
 
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .hsts(store)
+        .system_hsts(store)
         .build()
         .unwrap();
 
