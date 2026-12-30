@@ -1,0 +1,3 @@
+@mdns-cname-cross
+# Cross-scope CNAME chasing (.local. -> .local., .local. -> unicast, unicast -> .local., contradiction)
+alias.local. alias-u.local. front.example.test.

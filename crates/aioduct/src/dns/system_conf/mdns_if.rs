@@ -32,13 +32,17 @@ pub(crate) fn enumerate_mdns_interfaces() -> MdnsInterfaceSnapshot {
 /// octets `2..4` so downstream prefix checks see a canonical `fe80::` address.
 #[cfg(any(
     test,
+    feature = "__fuzz",
     target_vendor = "apple",
     target_os = "freebsd",
     target_os = "netbsd",
     target_os = "openbsd",
     target_os = "dragonfly"
 ))]
-fn normalize_kame_link_local(mut octets: [u8; 16], mut scope_id: u32) -> (std::net::Ipv6Addr, u32) {
+pub(crate) fn normalize_kame_link_local(
+    mut octets: [u8; 16],
+    mut scope_id: u32,
+) -> (std::net::Ipv6Addr, u32) {
     let raw = std::net::Ipv6Addr::from(octets);
     if crate::dns::mdns::is_ipv6_link_local(raw) {
         let embedded = u32::from(u16::from_be_bytes([octets[2], octets[3]]));

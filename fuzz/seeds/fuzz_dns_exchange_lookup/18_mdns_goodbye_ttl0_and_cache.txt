@@ -1,0 +1,3 @@
+@mdns-goodbye-cache
+# RFC 6762 TTL=0 goodbye record non-retention in CacheScope::Mdns with min_positive_ttl > 0
+bye.local. 0
