@@ -337,7 +337,7 @@ impl<T> State<T> {
             && let Some(Assignment::Stream(_, stream)) = waiter.assignment.take()
         {
             self.aliases.retry(ticket);
-            effects.push_dispose(stream);
+            effects.return_stream(self.native.as_ref(), stream);
             effects.insert_changed(CapacityKey::from(&waiter.key));
         }
     }

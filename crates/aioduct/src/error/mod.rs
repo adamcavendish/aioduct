@@ -733,9 +733,10 @@ impl AioductError {
         }
     }
 
-    /// Returns `true` if this is a TLS failure.
+    /// Returns `true` if this is a TLS failure (including QUIC `CRYPTO_ERROR`
+    /// alerts per RFC 9001 §4.8).
     pub fn is_tls(&self) -> bool {
-        self.tls().is_some()
+        self.tls().is_some() || self.http_protocol().is_some_and(HttpProtocolError::is_tls)
     }
 
     /// Returns the proxy detail payload, if this is a proxy failure.

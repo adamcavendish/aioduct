@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
-use http_body::{Body, Frame};
+use http_body::{Body, Frame, SizeHint};
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::h3_proto::error::H3ErrorCode;
@@ -26,6 +26,14 @@ use super::request::{UploadControlGuard, prefer_driver_error};
 
 type Cause = HttpProtocolError;
 type FrameResult = Poll<Option<Result<Frame<Bytes>, AioductError>>>;
+
+/// Maximum buffered response frames drained synchronously during a terminal
+/// snapshot on driver teardown (bounds driver-task CPU and memory work).
+pub(super) const MAX_SNAPSHOT_FRAMES: usize = 4096;
+
+/// Maximum buffered response payload bytes drained synchronously during a
+/// terminal snapshot on driver teardown (bounds driver-task memory work).
+pub(super) const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Default)]
 pub(super) struct ResponseOwners(Arc<Mutex<Registry>>);
@@ -207,12 +215,22 @@ where
             armed: true,
         };
         let mut frames = VecDeque::new();
+        let mut snapshot_bytes = 0usize;
         let mut error = None;
         if let Some(body) = owner.body.as_mut() {
             let mut cx = Context::from_waker(Waker::noop());
             loop {
                 match Pin::new(&mut *body).poll_frame(&mut cx) {
-                    Poll::Ready(Some(Ok(frame))) => frames.push_back(frame),
+                    Poll::Ready(Some(Ok(frame))) => {
+                        let len = frame.data_ref().map_or(0, Bytes::len);
+                        let next_bytes = snapshot_bytes.saturating_add(len);
+                        if frames.len() >= MAX_SNAPSHOT_FRAMES || next_bytes > MAX_SNAPSHOT_BYTES {
+                            error = Some(closed_error(cause));
+                            break;
+                        }
+                        snapshot_bytes = next_bytes;
+                        frames.push_back(frame);
+                    }
                     Poll::Ready(None) => break,
                     Poll::Ready(Some(Err(e))) => {
                         error = Some(if should_replace_with_cause(&e, &cause) {
@@ -294,6 +312,49 @@ where
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> FrameResult {
         self.get_mut()
             .poll_with(cx, |body, cx| Pin::new(body).poll_frame(cx))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        let state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.frames.is_empty() || state.error.is_some() {
+            return false;
+        }
+        if state.finished {
+            return true;
+        }
+        state
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.body.as_ref().is_none_or(Body::is_end_stream))
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        let buffered = state
+            .frames
+            .iter()
+            .filter_map(|frame| frame.data_ref().map(|bytes| bytes.len() as u64))
+            .fold(0u64, u64::saturating_add);
+        if state.finished {
+            if state.error.is_some() {
+                let mut hint = SizeHint::new();
+                hint.set_lower(buffered);
+                return hint;
+            }
+            return SizeHint::with_exact(buffered);
+        }
+        let inner = state
+            .owner
+            .as_ref()
+            .and_then(|owner| owner.body.as_ref())
+            .map(Body::size_hint)
+            .unwrap_or_default();
+        let mut hint = SizeHint::new();
+        hint.set_lower(buffered.saturating_add(inner.lower()));
+        if let Some(upper) = inner.upper() {
+            hint.set_upper(buffered.saturating_add(upper));
+        }
+        hint
     }
 }
 
@@ -389,6 +450,7 @@ struct ReceiveBody {
     response: Option<futures_channel::oneshot::Sender<Result<http::Response<()>, AioductError>>>,
     saw_interim: Arc<std::sync::atomic::AtomicBool>,
     upload: Option<UploadControlGuard>,
+    peeked: Option<Result<ResponseEvent, AioductError>>,
     complete: bool,
     // Keep the connection sender alive while a response body is still streaming
     // after the pool cache entry and upload task have finished.
@@ -406,7 +468,12 @@ impl Body for ReceiveBody {
         if !futures_util::ready!(this.poll_headers(cx)) {
             return Poll::Ready(None);
         }
-        match this.stream.poll_next_event(cx) {
+        let next = if let Some(peeked) = this.peeked.take() {
+            Poll::Ready(peeked.map(Some))
+        } else {
+            this.stream.poll_next_event(cx)
+        };
+        match next {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(Some(ResponseEvent::Data(bytes)))) => {
                 Poll::Ready(Some(Ok(Frame::data(bytes))))
@@ -430,13 +497,7 @@ impl Body for ReceiveBody {
                 ))))
             }
             Poll::Ready(Ok(None)) => {
-                this.complete = true;
-                if let Some(lease) = &this.lease {
-                    lease.response_finished();
-                }
-                if let Some(upload) = this.upload.as_mut() {
-                    upload.detach();
-                }
+                this.mark_response_complete(true);
                 Poll::Ready(None)
             }
             Poll::Ready(Err(error)) => {
@@ -449,13 +510,51 @@ impl Body for ReceiveBody {
             }
         }
     }
+
+    fn is_end_stream(&self) -> bool {
+        self.complete && self.peeked.is_none()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        if self.complete && self.peeked.is_none() {
+            return SizeHint::with_exact(0);
+        }
+        match &self.peeked {
+            Some(Ok(ResponseEvent::Data(bytes))) => {
+                let peeked_len = bytes.len() as u64;
+                match self.stream.remaining_body_len() {
+                    Some(rem) => SizeHint::with_exact(peeked_len.saturating_add(rem)),
+                    None => {
+                        let mut hint = SizeHint::new();
+                        hint.set_lower(peeked_len);
+                        hint
+                    }
+                }
+            }
+            Some(_) => SizeHint::new(),
+            None => match self.stream.remaining_body_len() {
+                Some(rem) => SizeHint::with_exact(rem),
+                None => SizeHint::new(),
+            },
+        }
+    }
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl ReceiveBody {
+    fn mark_response_complete(&mut self, detach_upload: bool) {
+        self.complete = true;
+        if let Some(lease) = &self.lease {
+            lease.response_finished();
+        }
+        if detach_upload && let Some(upload) = self.upload.as_mut() {
+            upload.detach();
+        }
+    }
+
     fn poll_headers(&mut self, cx: &mut Context<'_>) -> Poll<bool> {
         if self.response.is_none() {
-            return Poll::Ready(!self.complete);
+            return Poll::Ready(!self.complete || self.peeked.is_some());
         }
         //= references/rfc/rfc9114.txt#section-4.1
         //# A response MAY consist of multiple messages when and only when one or
@@ -469,6 +568,19 @@ impl ReceiveBody {
                         .store(true, std::sync::atomic::Ordering::Release);
                 }
                 Ok(Some(ResponseEvent::Head(head))) => {
+                    // For zero-body responses (HEAD, 204, 205, 304, Content-Length: 0),
+                    // opportunistically observe an already-buffered clean FIN so
+                    // `is_end_stream()` is immediately true and dropping the
+                    // response without polling its body does not abandon the
+                    // pooled QUIC connection.
+                    if self.stream.expects_no_body() {
+                        match self.stream.try_poll_next_event() {
+                            Poll::Ready(Ok(None)) => self.mark_response_complete(true),
+                            Poll::Ready(Ok(Some(event))) => self.peeked = Some(Ok(event)),
+                            Poll::Ready(Err(error)) => self.peeked = Some(Err(error)),
+                            Poll::Pending => {}
+                        }
+                    }
                     if let Some(sender) = self.response.take() {
                         let _ = sender.send(Ok(head));
                     }
@@ -523,6 +635,24 @@ impl ReceiveBody {
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl Drop for ReceiveBody {
     fn drop(&mut self) {
+        if !self.complete && self.peeked.is_none() && self.stream.expects_no_body() {
+            match self.stream.try_poll_next_event() {
+                Poll::Ready(Ok(None)) => {
+                    self.mark_response_complete(false);
+                    return;
+                }
+                Poll::Pending if self.stream.forbids_body_and_trailers() => {
+                    // HEAD / 204 / 205 / 304 responses cannot carry content or
+                    // trailers; dropping the response before a trailing FIN
+                    // packet arrives is a normal completion, not an abandoned
+                    // partial body transfer.
+                    self.stream.stop_sending(H3ErrorCode::H3_NO_ERROR);
+                    self.mark_response_complete(false);
+                    return;
+                }
+                Poll::Ready(Ok(Some(_)) | Err(_)) | Poll::Pending => {}
+            }
+        }
         if !self.complete {
             self.stream.stop_sending(H3ErrorCode::H3_REQUEST_CANCELLED);
         }
@@ -557,6 +687,7 @@ impl Receiving {
             response: Some(response),
             saw_interim: Arc::clone(&saw_interim),
             upload: Some(upload),
+            peeked: None,
             complete: false,
             _connection_owner: connection_owner,
             lease,

@@ -193,3 +193,33 @@ async fn different_origins_on_client_clones_share_the_ipv4_source_socket() {
         std::io::ErrorKind::AddrInUse
     );
 }
+
+#[tokio::test]
+async fn mismatched_local_socket_family_returns_addr_not_available() {
+    install_crypto_provider();
+    for limit in [0, 1] {
+        let client = aioduct::TokioClient::builder()
+            .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
+            .http3(true)
+            .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .pool_max_connections_per_key(limit)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let error = client
+            .get("https://[::1]:443/")
+            .unwrap()
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                error.inner().unwrap_or(&error),
+                aioduct::AioductError::Io(io)
+                    if io.kind() == std::io::ErrorKind::AddrNotAvailable
+            ),
+            "limit={limit}: {error:?}"
+        );
+        assert!(client.pool_stats().hosts.is_empty());
+    }
+}

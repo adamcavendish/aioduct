@@ -178,16 +178,11 @@ impl<B: 'static> ConnectionPool<B> {
                         .clone_multiplex_sender(Some(budget.reserve(ticket)?))
                         .ok_or(ExchangeUnavailable::Ineligible)
                 },
-                refund_offer: |conn| {
-                    if conn.member.is_none() {
-                        return;
-                    }
-                    match &mut conn.active_stream_permit {
-                        Some(ActiveStreamPermit::H2(lease)) => lease.refund_offer(),
-                        #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
-                        Some(ActiveStreamPermit::H3(lease)) => lease.refund_offer(),
-                        _ => {}
-                    }
+                refund_offer: |conn| match &mut conn.active_stream_permit {
+                    Some(ActiveStreamPermit::H2(lease)) => lease.refund_offer(),
+                    #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
+                    Some(ActiveStreamPermit::H3(lease)) => lease.refund_offer(),
+                    _ => {}
                 },
             },
         );

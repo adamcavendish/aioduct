@@ -396,7 +396,9 @@ hosts and clones of the client share the endpoint for their destination family.
 An explicit `local_address` selects one family. IPv4-mapped IPv6 addresses
 use the IPv4 transport. For a hostname, the DNS family preference applies
 to those addresses as IPv4. IP literals bypass the DNS preference and still
-require a matching local socket. With multiple eligible destinations the
+require a matching local socket; when no candidate address matches the
+available local socket family, the attempt fails with
+`AioductError::Io` (`io::ErrorKind::AddrNotAvailable`). With multiple eligible destinations the
 client staggers QUIC attempts by 250 ms. Earlier attempts continue and the
 first successful handshake wins.
 
@@ -496,19 +498,26 @@ implicitly cancel the upload. Once response headers are handed to the caller,
 aioduct supervises the remaining upload in a detached task until it completes,
 the peer sends STOP_SENDING, the request is canceled, or the upload fails.
 
-When the server stops the upload with `H3_NO_ERROR` or an unknown code,
-aioduct releases the upload body and continues reading the response. For
-example, a server can stop a large POST and return HTTP 413 with an
-explanation in the response body. If the server resets its response
-direction, the caller receives that error while awaiting headers or
-reading the body. [RFC 9114 §4.1](https://www.rfc-editor.org/rfc/rfc9114#section-4.1)
+When the server stops the upload with `STOP_SENDING` carrying any code other
+than `H3_REQUEST_REJECTED` (`0x10b`) or `H3_VERSION_FALLBACK` (`0x110`),
+aioduct releases the upload body and continues waiting for the response stream.
+For example, a server can stop a large POST (even with `H3_REQUEST_CANCELLED`
+or `H3_EXCESSIVE_LOAD`) and still deliver an HTTP 413 or 401 response after the
+stop frame. If the server resets its response direction or closes without a
+response, the caller receives the error while awaiting headers or reading the
+body. `H3_REQUEST_REJECTED` and `H3_VERSION_FALLBACK` still fail promptly
+unless a complete final response is already available on the stream.
+[RFC 9114 §4.1](https://www.rfc-editor.org/rfc/rfc9114#section-4.1)
 · [§8](https://www.rfc-editor.org/rfc/rfc9114#section-8)
 
-If `write_timeout` expires before response handoff, `send()` returns
-`AioductError::WriteTimeout`. After response handoff, the response remains available;
+If `write_timeout` expires while writing the request `HEADERS` frame or body
+chunks before response handoff, `send()` returns `AioductError::WriteTimeout`
+without automatically replaying the request. After response handoff, the response remains available;
 the timeout cancels the detached request send direction but cannot be surfaced
 through the already-completed `send()` future. Dropping the response before its
-body completes also cancels an unfinished upload.
+body completes also cancels an unfinished upload. A bodyless response (`HEAD`,
+`204`, `205`, `304`, or `Content-Length: 0`) dropped without polling its body
+still marks the exchange complete so the pooled QUIC connection remains reusable.
 
 Request trailers are not supported. If a trailer is observed before response
 handoff, `send()` returns `AioductError::Unsupported` even when a final response became
@@ -630,7 +639,9 @@ and a 16 KiB received field-section limit. QUIC encodes `max_idle_timeout` in
 whole milliseconds (RFC 9000 §18.2), so `Some(Duration::ZERO)` returns
 `AioductError::ZeroLimit`, and values below 1 millisecond or above
 `2^62 - 1` milliseconds return `AioductError::InvalidConfig` rather than
-silently truncating to an infinite idle timeout. Invalid bounds are validated
+silently truncating to an infinite idle timeout. Setting
+`datagram_receive_buffer_size(Some(0))` or `datagram_send_buffer_size(0)` also
+returns `AioductError::ZeroLimit`. Invalid bounds are validated
 lazily by `Http3Config::validate()` and `HttpEngineBuilder::build()`, returning
 `AioductError::InvalidConfig` or
 `AioductError::ZeroLimit`.

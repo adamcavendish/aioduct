@@ -876,3 +876,96 @@ fn unconfirmed_report_after_io_disposed_does_not_leak_physical_slot() {
     assert!(poll(&mut Box::pin(completion.tasks_disposed())).is_ready());
     assert_eq!(charged(&pool), 0);
 }
+
+#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[tokio::test]
+async fn unlink_alias_synchronously_refunds_unbalanced_stream_offer_before_reschedule() {
+    let one = NonZeroUsize::new(1);
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+        .with_max_active_per_host(one)
+        .with_max_active_streams_per_connection(one)
+        .with_tcp_wait(
+            Some(Duration::from_secs(5)),
+            1,
+            4,
+            ConnectionPool::ensure_reaper::<TokioRuntime>,
+        )
+        .unwrap();
+    let scheduler = pool.inner.lock().unwrap().physical.clone();
+    let owner = PoolKey::new(http::uri::Scheme::HTTPS, "a.example".parse().unwrap());
+    let target = PoolKey::new(http::uri::Scheme::HTTPS, "b.example".parse().unwrap());
+    let addr = "127.0.0.1:443".parse().unwrap();
+    let cert = aioduct_test_server::tls::generate_self_signed(&["a.example", "b.example"]);
+    let tls = Arc::new(crate::tls::RustlsConnector::with_extra_roots(&[
+        crate::tls::Certificate::from_der(cert.cert_der.to_vec()),
+    ]));
+
+    // Install a non-balanced (`member == None`) H2 connection on A with limit 1.
+    let (dials, _active) = pool.reserve_tcp(&owner).unwrap();
+    let (candidate, _ticket, _completion) = dials.start::<TokioRuntime>().await.unwrap();
+    let mut conn = crate::pool::tests_tokio::make_h2_conn().await;
+    assert!(conn.member.is_none());
+    conn.task_group = Some(candidate.group());
+    candidate.attach(&mut conn);
+    let owner_id = conn.physical_id.unwrap();
+    conn.remote_addr = Some(addr);
+    conn.sans = Arc::from(["b.example".to_owned()]);
+    conn.peer_chain = Some(Arc::from([cert.cert_der]));
+    let _notify = pool.track_exchanges(&owner, &mut conn, true);
+    let first = conn.take_active_stream_permit().unwrap();
+    pool.checkin(owner.clone(), conn);
+
+    // Occupy B's single dial slot so the second request to B queues for aliasing.
+    let Acquired::Dial(target_res) =
+        take(&mut scheduler.acquire_tcp(target.clone(), true, None, true))
+    else {
+        panic!("first request to B must reserve B's single dial slot")
+    };
+    let _target_dial = target_res.start().unwrap();
+
+    // Queue alias waiter B and exact owner waiter C while A's single slot is busy.
+    let mut alias_waiter = scheduler.acquire_tcp(target.clone(), true, None, true);
+    assert!(poll(&mut alias_waiter).is_pending());
+    let mut setup = Effects::default();
+    scheduler.register_alias(
+        &alias_waiter,
+        AliasAdmission {
+            target: target.clone(),
+            addrs: vec![addr],
+            alternate: false,
+            excluded: None,
+            tls,
+        },
+        &mut pool.inner.lock().unwrap(),
+        &mut setup,
+    );
+    setup.run();
+
+    let mut owner_waiter = scheduler.acquire_tcp(owner.clone(), true, None, true);
+    assert!(poll(&mut owner_waiter).is_pending());
+
+    // Release the initial stream and offer the single slot provisionally to B.
+    drop(first);
+    let mut check = Effects::default();
+    scheduler
+        .lock()
+        .offer_alias_streams(owner_id, None, pool.now(), &mut check);
+    assert_eq!(check.alias_check_len(), 1);
+    assert!(poll(&mut owner_waiter).is_pending());
+
+    // Rejecting B's alias MUST refund B's provisional stream offer synchronously
+    // under the scheduler lock BEFORE `state.schedule` runs (and BEFORE
+    // `reject.run()` drops the unlinked stream), so C immediately claims A's
+    // existing stream slot rather than waiting or starting a redundant dial.
+    let mut reject = Effects::default();
+    scheduler.reject_queued_alias(owner_id, &target, &mut reject);
+    assert!(
+        matches!(
+            poll(&mut owner_waiter),
+            Poll::Ready(Ok(Acquired::Stream(_, _)))
+        ),
+        "exact owner waiter must immediately receive the synchronously refunded stream slot"
+    );
+    reject.run();
+    check.run();
+}

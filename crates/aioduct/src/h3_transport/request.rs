@@ -17,8 +17,6 @@ use bytes::Bytes;
 use http::Request;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use http::{Request, Uri};
-#[cfg(all(feature = "http3", feature = "rustls"))]
-use http_body_util::BodyExt as _;
 
 use crate::body::BoxBodySend;
 use crate::error::AioductError;
@@ -308,19 +306,23 @@ where
             };
             let opened = match super::lifecycle::until_driver_ends(
                 &driver,
-                sender.open_request(
+                sender.open_request::<R>(
                     wire_frame,
                     method,
                     lease.clone(),
                     retry,
                     Some(opening_submitted_stream_id),
+                    write_timeout,
                 ),
             )
             .await
             {
                 Ok(Ok(opened)) => opened,
                 Ok(Err(rejection)) => {
-                    return Err(AioductError::HttpProtocol(rejection.into_error()));
+                    if matches!(rejection, super::connection::OpenRejection::WriteTimeout) {
+                        upload.discard();
+                    }
+                    return Err(rejection.into_error());
                 }
                 Err(outcome) => {
                     let cause = sender.resolve_driver_termination(outcome);
@@ -540,15 +542,16 @@ where
                         matches!(
                             protocol,
                             HttpProtocolError::Http3StreamReset {
-                                code: HttpProtocolError::H3_REQUEST_REJECTED,
+                                code: HttpProtocolError::H3_REQUEST_REJECTED
+                                    | HttpProtocolError::H3_VERSION_FALLBACK,
                                 ..
                             }
                         ) || can_promote_to_goaway(protocol)
                     }) {
                         // Drain any already-buffered response stream state before
-                        // accepting upload-side `H3_REQUEST_REJECTED` or a
-                        // `GOAWAY`-promotable failure as unprocessed: preserve a
-                        // complete response (RFC 9114 §4.1), respect a
+                        // accepting upload-side `H3_REQUEST_REJECTED`,
+                        // `H3_VERSION_FALLBACK`, or a `GOAWAY`-promotable failure:
+                        // preserve a complete response (RFC 9114 §4.1), respect a
                         // contradictory response-stream reset, and capture any
                         // buffered 1xx interim response that proves processing
                         // began.
@@ -964,8 +967,23 @@ async fn supervise_upload<R: RuntimePoll>(
             //# If the server sends a partial or complete response but does not abort
             //# reading the request, clients SHOULD continue sending the content of
             //# the request and close the stream normally.
-            // RFC 9114 §8: an unknown stop code has H3_NO_ERROR semantics.
-            if crate::error::http_protocol::is_recognized_h3_failure_code(code.value()) {
+            //
+            // RFC 9114 §§4.1, 4.1.1, 8:
+            // - `H3_REQUEST_REJECTED` (0x10b) and `H3_VERSION_FALLBACK` (0x110)
+            //   carry explicit replay/fallback semantics even if the peer leaves
+            //   the response direction open; surface the stream reset promptly
+            //   (while `send_request_inner` still checks for any already-buffered
+            //   complete response or contradictory reset).
+            // - For all other STOP_SENDING codes (including `H3_NO_ERROR`, unknown
+            //   codes, and recognized upload-abort codes like `H3_REQUEST_CANCELLED`,
+            //   `H3_MESSAGE_ERROR`, or `H3_EXCESSIVE_LOAD`), defer to the response
+            //   direction so an early complete response (e.g. `413` / `401`) arriving
+            //   after `STOP_SENDING` is never discarded, while a peer response
+            //   `RESET_STREAM` still surfaces the stream error.
+            if matches!(
+                code.value(),
+                HttpProtocolError::H3_REQUEST_REJECTED | HttpProtocolError::H3_VERSION_FALLBACK
+            ) {
                 Err(UploadFailure {
                     operation: Some(operation),
                     error: AioductError::HttpProtocol(map_h3_stream_reset(code.value())),
@@ -995,6 +1013,56 @@ async fn supervise_upload<R: RuntimePoll>(
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
+/// Isolates panics in a user-supplied request body's `poll_frame` and `Drop`
+/// so a panicking upload resets only its own HTTP/3 stream rather than
+/// unwinding `GroupTask` and tearing down a shared pooled connection.
+struct IsolatedUploadBody<B>(Option<B>);
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B> IsolatedUploadBody<B>
+where
+    B: http_body::Body<Data = Bytes, Error = AioductError> + Unpin,
+{
+    fn next_frame(
+        &mut self,
+    ) -> impl std::future::Future<Output = Option<Result<http_body::Frame<Bytes>, AioductError>>> + '_
+    {
+        std::future::poll_fn(move |cx| {
+            let Some(body) = self.0.as_mut() else {
+                return Poll::Ready(None);
+            };
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Pin::new(body).poll_frame(cx)
+            })) {
+                Ok(poll) => poll,
+                Err(_) => {
+                    let panicked = self.0.take();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(panicked);
+                    }));
+                    Poll::Ready(Some(Err(AioductError::HttpProtocol(
+                        HttpProtocolError::RequestBody {
+                            message: "HTTP/3 request body panicked".to_owned(),
+                        },
+                    ))))
+                }
+            }
+        })
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B> Drop for IsolatedUploadBody<B> {
+    fn drop(&mut self) {
+        if let Some(body) = self.0.take() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                drop(body);
+            }));
+        }
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
 async fn upload_body<R, B>(
     stream: &mut H3RequestSendStream,
     body: B,
@@ -1004,13 +1072,13 @@ async fn upload_body<R, B>(
 ) -> Result<(), UploadInterruption>
 where
     R: RuntimePoll,
-    B: http_body::Body<Data = Bytes, Error = AioductError>,
+    B: http_body::Body<Data = Bytes, Error = AioductError> + Unpin,
 {
-    let mut body = std::pin::pin!(body);
+    let mut body = IsolatedUploadBody(Some(body));
     let mut validator = crate::message_framing::BodyLengthValidator::from_expected(expected_length);
     // TODO(http3-trailers): validate trailer fields, ordering, timeout, and
     // cancellation end to end before encoding request trailers via h3_proto.
-    while let Some(frame) = body.as_mut().frame().await {
+    while let Some(frame) = body.next_frame().await {
         let frame = frame.map_err(crate::error::http_protocol::isolate_request_body_error)?;
         match frame.into_data() {
             Ok(data) => {

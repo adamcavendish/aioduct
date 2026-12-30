@@ -701,9 +701,10 @@ mod transport_impl {
         }
         let filtered = filter_h3_addrs(addrs, ipv4, ipv6);
         if filtered.is_empty() {
-            return Err(AioductError::InvalidUrl(
-                "no compatible HTTP/3 addresses found".into(),
-            ));
+            return Err(AioductError::Io(crate::error::IoError::new(
+                io::ErrorKind::AddrNotAvailable,
+                "no compatible HTTP/3 addresses found",
+            )));
         }
         Ok(Cow::Owned(filtered))
     }

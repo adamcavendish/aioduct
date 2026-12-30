@@ -159,8 +159,17 @@ async fn cases<R: RuntimePoll>() {
     for blocked_write in [false, true] {
         for (code, reply) in [
             (0x100, PeerResponse::Complete),
+            (0x107, PeerResponse::Complete),
+            (0x10c, PeerResponse::Complete),
+            (0x10e, PeerResponse::Complete),
             (0x21, PeerResponse::Complete),
             (0xdead, PeerResponse::Complete),
+            (
+                0x10c,
+                PeerResponse::Reset {
+                    after_headers: false,
+                },
+            ),
             (
                 0xdead,
                 PeerResponse::Reset {
@@ -521,4 +530,65 @@ async fn stop_sending_before_finish_classifies_as_peer_stopped_and_delivers_resp
     let resp = resp.expect("STOP_SENDING(0) before finish() must not abort a complete response");
     assert_eq!(resp.status(), http::StatusCode::OK);
     assert_eq!(resp.bytes().await.unwrap().as_ref(), b"ok");
+}
+
+#[tokio::test]
+async fn stop_sending_with_recognized_h3_failure_code_preserves_delayed_complete_413_response() {
+    //= references/rfc/rfc9114.txt#section-4.1
+    //= type=test
+    //# Clients MUST NOT discard complete responses as a
+    //# result of having their request terminated abruptly, though clients
+    //# can always discard responses at their discretion for other reasons.
+    let (_endpoint, connection, peer) = pair::<TokioRuntime>(16).await;
+    let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
+    let HttpConnection::H3(sender) = &mut pooled.conn else {
+        unreachable!()
+    };
+    let mut control = peer.open_uni().await.unwrap();
+    control.write_all(&[0, 4, 0]).await.unwrap();
+
+    let (mut tail, remaining) = oneshot::channel::<Bytes>();
+    let body = futures_util::stream::once(async move {
+        Ok::<_, crate::AioductError>(http_body::Frame::data(remaining.await.unwrap_or_default()))
+    });
+    let uri: http::Uri = "https://localhost/too-large".parse().unwrap();
+    let request = http::Request::post(&uri)
+        .body(crate::body::box_send_body(http_body_util::StreamBody::new(
+            body,
+        )))
+        .unwrap();
+
+    let server_task = async move {
+        let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+        let _ = recv.read_chunk(4096, true).await.unwrap();
+        // Server stops reading with recognized failure code H3_REQUEST_CANCELLED
+        // BEFORE transmitting the 413 response in a subsequent QUIC packet.
+        recv.stop(quinn_proto::VarInt::from_u64(H3Code::H3_REQUEST_CANCELLED.value()).unwrap())
+            .unwrap();
+        tail.cancellation().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // HEADERS(:status 413), DATA("too-large").
+        // QPACK literal field line with static name reference index 24 (`:status`):
+        // 4-bit prefix `0x50 | 0x0f = 0x5f`, continuation `24 - 15 = 0x09`.
+        send.write_all(&[
+            0x01, 0x08, // HEADERS frame, len 8
+            0x00, 0x00, // QPACK empty prefix
+            0x5f, 0x09, 0x03, b'4', b'1', b'3', // :status: 413
+            0x00, 0x09, // DATA frame, len 9
+            b't', b'o', b'o', b'-', b'l', b'a', b'r', b'g', b'e',
+        ])
+        .await
+        .unwrap();
+        send.finish().unwrap();
+        (send, recv)
+    };
+
+    let (resp, _keep_peer) = futures_util::future::join(
+        send_on_h3::<TokioRuntime>(sender, request, uri, None, None),
+        server_task,
+    )
+    .await;
+    let resp = resp.expect("STOP_SENDING(H3_REQUEST_CANCELLED) must not discard 413 response");
+    assert_eq!(resp.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"too-large");
 }

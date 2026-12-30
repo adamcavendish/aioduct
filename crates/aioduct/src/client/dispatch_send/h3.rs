@@ -540,6 +540,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 H3Acquisition::Fresh(conn) => (conn, ConnectionSource::Fresh),
                 H3Acquisition::Reuse(conn) => (conn, ConnectionSource::Reused),
             };
+            let reused = matches!(source, ConnectionSource::Reused);
             let saved_request = body_replayability
                 .can_reproduce()
                 .then(|| ReplayableRequestHead::capture(&request));
@@ -605,13 +606,12 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 pooled.retire_multiplex_transport();
             }
             let reason = match evidence {
-                Some(H3ReplayEvidence::ProvenUnprocessed) if original.is_some() => {
-                    ReplayReason::ExactRequestRecovered
-                }
-                Some(H3ReplayEvidence::ProvenUnprocessed) => ReplayReason::ProvenUnprocessed,
                 Some(H3ReplayEvidence::VersionFallback) if allow_h3_version_fallback => {
                     ReplayReason::VersionFallback
                 }
+                Some(H3ReplayEvidence::VersionFallback) => return Err(error),
+                _ if original.is_some() => ReplayReason::ExactRequestRecovered,
+                Some(H3ReplayEvidence::ProvenUnprocessed) => ReplayReason::ProvenUnprocessed,
                 _ => return Err(error),
             };
             if !budget.claim(replay_policy, reason) {
@@ -622,11 +622,18 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             recovery = timeouts.recovery_deadline(first_byte_timeout);
             recovery.check()?;
             if let Some(original) = original {
+                if reused {
+                    self.core.pool.record_stale_reuse_retry();
+                }
+                observe_transport_retry(&error, budget.reason(), attempt_observer);
                 return Ok(DispatchOutcome::Retry(*original));
             }
             let Some(saved_request) = saved_request else {
                 return Err(error);
             };
+            if reused {
+                self.core.pool.record_stale_reuse_retry();
+            }
             observe_transport_retry(&error, budget.reason(), attempt_observer);
             request = self
                 .rebuild_request(

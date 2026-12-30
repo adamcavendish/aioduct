@@ -789,7 +789,12 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 }
                 let addrs = match resolved {
                     Ok(addrs) => addrs,
-                    Err(error @ (AioductError::Timeout | AioductError::ReadTimeout)) => {
+                    Err(error)
+                        if matches!(
+                            error.unwrap_context(),
+                            AioductError::Timeout | AioductError::ReadTimeout
+                        ) =>
+                    {
                         return Err(error);
                     }
                     Err(error) => {
@@ -843,7 +848,12 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                             fresh_after_pooled_recovery,
                         ));
                     }
-                    Err(error @ (AioductError::Timeout | AioductError::ReadTimeout)) => {
+                    Err(error)
+                        if matches!(
+                            error.unwrap_context(),
+                            AioductError::Timeout | AioductError::ReadTimeout
+                        ) =>
+                    {
                         return Err(error);
                     }
                     Err(error) => {

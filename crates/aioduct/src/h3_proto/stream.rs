@@ -103,6 +103,48 @@ impl ResponseStream {
         !matches!(self.phase, MessagePhase::AwaitingFinalHeaders { .. })
     }
 
+    /// Remaining declared response body bytes, if known from final headers
+    /// (`Some(0)` once trailers or EOF have been reached).
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[inline]
+    pub(crate) const fn remaining_body_len(&self) -> Option<u64> {
+        match self.phase {
+            MessagePhase::AwaitingFinalHeaders { .. } => None,
+            MessagePhase::ReceivingBody { .. } => self.body_length.remaining(),
+            MessagePhase::AwaitingEnd | MessagePhase::Finished => Some(0),
+        }
+    }
+
+    /// Returns `true` when the final response expects zero body bytes
+    /// (`HEAD`, `204`, `205`, `304`, `Content-Length: 0`, or already finished).
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[inline]
+    pub(crate) const fn expects_no_body(&self) -> bool {
+        match self.phase {
+            MessagePhase::AwaitingFinalHeaders { .. } => false,
+            MessagePhase::ReceivingBody { .. } => matches!(self.body_length.expected(), Some(0)),
+            MessagePhase::AwaitingEnd | MessagePhase::Finished => true,
+        }
+    }
+
+    /// Returns `true` when RFC 9110 / RFC 9114 forbid both response body and
+    /// trailer sections (`HEAD`, `204`, `205`, or `304`).
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[inline]
+    pub(crate) fn forbids_body_and_trailers(&self) -> bool {
+        matches!(
+            self.phase,
+            MessagePhase::ReceivingBody { status }
+                if self.method == Method::HEAD
+                    || matches!(
+                        status,
+                        StatusCode::NO_CONTENT
+                            | StatusCode::RESET_CONTENT
+                            | StatusCode::NOT_MODIFIED
+                    )
+        )
+    }
+
     /// Decode the next [`ResponseEvent`] from `input`, consuming bytes from the
     /// front of `input`.
     ///

@@ -379,3 +379,144 @@ fn snapshot_preserves_goaway_and_local_protocol_errors_over_graceful_driver_clos
         Some(8)
     );
 }
+
+#[test]
+fn response_body_size_hint_and_is_end_stream_track_live_and_snapshot_state() {
+    struct HintedBody {
+        chunks: VecDeque<Bytes>,
+        remaining: u64,
+        ended: bool,
+    }
+
+    impl Body for HintedBody {
+        type Data = Bytes;
+        type Error = AioductError;
+
+        fn poll_frame(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> FrameResult {
+            match self.chunks.pop_front() {
+                Some(chunk) => {
+                    self.remaining = self.remaining.saturating_sub(chunk.len() as u64);
+                    Poll::Ready(Some(Ok(Frame::data(chunk))))
+                }
+                None => {
+                    self.ended = true;
+                    Poll::Ready(None)
+                }
+            }
+        }
+
+        fn is_end_stream(&self) -> bool {
+            self.ended
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            SizeHint::with_exact(self.remaining)
+        }
+    }
+
+    // Live body delegates size_hint and is_end_stream; snapshot preserves exact
+    // buffered byte hint and reaches is_end_stream once drained.
+    let owners = ResponseOwners::default();
+    let inner = HintedBody {
+        chunks: VecDeque::from([Bytes::from_static(b"hello"), Bytes::from_static(b" world")]),
+        remaining: 11,
+        ended: false,
+    };
+    let mut wrapped = owners.register(inner);
+    assert!(!wrapped.is_end_stream());
+    assert_eq!(wrapped.size_hint().exact(), Some(11));
+
+    let Poll::Ready(Some(Ok(first))) = poll(&mut wrapped) else {
+        panic!("expected first chunk");
+    };
+    assert_eq!(first.into_data().unwrap(), "hello");
+    assert!(!wrapped.is_end_stream());
+    assert_eq!(wrapped.size_hint().exact(), Some(6));
+
+    owners.close(cause());
+    assert!(!wrapped.is_end_stream());
+    assert_eq!(wrapped.size_hint().exact(), Some(6));
+    let Poll::Ready(Some(Ok(second))) = poll(&mut wrapped) else {
+        panic!("expected snapshotted second chunk");
+    };
+    assert_eq!(second.into_data().unwrap(), " world");
+    assert!(wrapped.is_end_stream());
+    assert_eq!(wrapped.size_hint().exact(), Some(0));
+    assert!(matches!(poll(&mut wrapped), Poll::Ready(None)));
+}
+
+#[test]
+fn snapshot_bounds_buffered_frames_and_bytes_on_teardown() {
+    // Frame cap: stops at MAX_SNAPSHOT_FRAMES and surfaces terminal close error.
+    let owners = ResponseOwners::default();
+    let emitted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&emitted);
+    let (test, dropped) = body(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"x")))))
+    });
+    let mut wrapped = owners.register(test);
+    owners.close(cause());
+    assert!(dropped.load(Ordering::SeqCst));
+    assert_eq!(emitted.load(Ordering::SeqCst), MAX_SNAPSHOT_FRAMES + 1);
+    assert!(!wrapped.is_end_stream());
+    assert_eq!(wrapped.size_hint().lower(), MAX_SNAPSHOT_FRAMES as u64);
+    assert_eq!(wrapped.size_hint().upper(), None);
+    for _ in 0..MAX_SNAPSHOT_FRAMES {
+        let Poll::Ready(Some(Ok(frame))) = poll(&mut wrapped) else {
+            panic!("expected buffered frame within snapshot cap");
+        };
+        assert_eq!(frame.into_data().unwrap().as_ref(), b"x");
+    }
+    assert_closed(&mut wrapped);
+
+    // Byte cap: stops once buffering the next frame would exceed MAX_SNAPSHOT_BYTES.
+    let owners2 = ResponseOwners::default();
+    let chunk = Bytes::from(vec![0x55u8; 1024 * 1024]);
+    let emitted2 = Arc::new(AtomicUsize::new(0));
+    let counter2 = Arc::clone(&emitted2);
+    let chunk_clone = chunk.clone();
+    let (test2, dropped2) = body(move || {
+        counter2.fetch_add(1, Ordering::SeqCst);
+        Poll::Ready(Some(Ok(Frame::data(chunk_clone.clone()))))
+    });
+    let mut wrapped2 = owners2.register(test2);
+    owners2.close(cause());
+    assert!(dropped2.load(Ordering::SeqCst));
+    let expected_chunks = MAX_SNAPSHOT_BYTES / chunk.len();
+    assert_eq!(emitted2.load(Ordering::SeqCst), expected_chunks + 1);
+    for _ in 0..expected_chunks {
+        let Poll::Ready(Some(Ok(frame))) = poll(&mut wrapped2) else {
+            panic!("expected buffered chunk within snapshot byte cap");
+        };
+        assert_eq!(frame.into_data().unwrap().len(), chunk.len());
+    }
+    assert_closed(&mut wrapped2);
+
+    // Complete response at exact MAX_SNAPSHOT_BYTES succeeds cleanly without false close error.
+    let owners3 = ResponseOwners::default();
+    let remaining = Arc::new(AtomicUsize::new(expected_chunks));
+    let remaining_clone = Arc::clone(&remaining);
+    let (test3, dropped3) = body(move || {
+        if remaining_clone.fetch_sub(1, Ordering::SeqCst) > 0 {
+            Poll::Ready(Some(Ok(Frame::data(chunk.clone()))))
+        } else {
+            Poll::Ready(None)
+        }
+    });
+    let mut wrapped3 = owners3.register(test3);
+    owners3.close(cause());
+    assert!(dropped3.load(Ordering::SeqCst));
+    assert_eq!(
+        wrapped3.size_hint().exact(),
+        Some(MAX_SNAPSHOT_BYTES as u64)
+    );
+    for _ in 0..expected_chunks {
+        let Poll::Ready(Some(Ok(frame))) = poll(&mut wrapped3) else {
+            panic!("expected exact-limit buffered chunk");
+        };
+        assert_eq!(frame.into_data().unwrap().len(), 1024 * 1024);
+    }
+    assert!(wrapped3.is_end_stream());
+    assert!(matches!(poll(&mut wrapped3), Poll::Ready(None)));
+}
