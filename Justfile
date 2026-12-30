@@ -219,22 +219,65 @@ coverage-lcov:
 
 # ---------- Miri ----------
 
-# Run Miri on unsafe code paths, deterministic runtime/clock primitives, and DNS Sans-IO/FFI helpers
+miri_features := "tokio"
+
+# Run one Miri shard: core, platform, dns-proto, h2-proto, or h2-transport-h3
+miri-shard shard:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    case "{{ shard }}" in
+        core)
+            set -- \
+                entropy::tests ::time::tests clock::tests \
+                runtime::read_buf::tests runtime::fake::tests
+            ;;
+        platform)
+            # Use one positive `dns::system_conf::` prefix plus `--skip` on the
+            # OS-filesystem / CoreFoundation submodules so `libtest` scans the
+            # crate once without `#[cfg(not(miri))]` dead-code warnings.
+            set -- \
+                dns::system_conf:: upgrade::driver::tests_local observer:: \
+                happy_eyeballs:: \
+                --skip dns::system_conf::macos:: \
+                --skip dns::system_conf::reloader:: \
+                --skip dns::system_conf::unix:: \
+                --skip dns::system_conf::tests::load_system_conf_dispatcher_smoke \
+                --skip happy_eyeballs::tests::
+            ;;
+        dns-proto)
+            # Use one positive `dns::` prefix plus `--skip` on excluded
+            # submodules so `libtest` scans the full crate once instead of once
+            # per DNS protocol submodule.
+            set -- \
+                dns:: \
+                --skip dns::config:: --skip dns::driver:: --skip dns::error:: \
+                --skip dns::machine:: --skip dns::resolver:: --skip dns::servers:: \
+                --skip dns::system_conf::
+            ;;
+        h2-proto)
+            set -- h2_proto::
+            ;;
+        h2-transport-h3)
+            set -- h2_transport:: h3_proto::
+            ;;
+        *)
+            echo "unknown Miri shard: {{ shard }} (expected: core, platform, dns-proto, h2-proto, h2-transport-h3)" >&2
+            exit 2
+            ;;
+    esac
+    exec cargo +nightly miri test -p aioduct --no-default-features --features "{{ miri_features }}" --lib -- "$@"
+
+# Run Miri on unsafe code paths, deterministic runtime/clock primitives, HTTP/2 & HTTP/3 Sans-IO, and DNS helpers
 miri:
-    cargo +nightly miri test -p aioduct --features tokio,json --lib -- \
-        core::entropy::tests core::time::tests entropy::tests \
-        h2_proto::hpack::tests h2_proto::tests h2_transport::tests h3_proto::tests \
-        happy_eyeballs::driver::tests happy_eyeballs::machine::tests runtime::read_buf::tests \
-        runtime::fake::tests runtime::time::tests clock::tests \
-        observer::tests observer::transport::tests observer::continuation::tests \
-        dns::addr_select::tests dns::mdns::tests dns::wire::tests dns::cache::tests dns::hosts::tests dns::doh_response::tests \
-        dns::system_conf::macos_resolver::tests dns::system_conf::mdns_if::tests dns::system_conf::nsswitch::tests \
-        dns::system_conf::resolv_conf::tests dns::system_conf::windows_parse::tests \
-        dns::system_conf::windows_ffi::tests
+    just miri-shard core
+    just miri-shard platform
+    just miri-shard dns-proto
+    just miri-shard h2-proto
+    just miri-shard h2-transport-h3
 
 # Run Miri on all tests (comprehensive, slow)
 miri-all:
-    cargo +nightly miri test -p aioduct --features tokio,json --lib
+    cargo +nightly miri test -p aioduct --no-default-features --features "{{ miri_features }}" --lib
 
 # ---------- Bench ----------
 

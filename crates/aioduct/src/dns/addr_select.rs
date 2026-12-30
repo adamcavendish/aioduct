@@ -2310,22 +2310,24 @@ label ::1/128 not-a-number
         // Fill precedence table to MAX_POLICY_RULES while leaving room in label table,
         // then verify `with_rule` fails atomically without mutating label table,
         // and updating an existing prefix at capacity still succeeds.
+        // Build the bulk entries in O(N log N) and canonicalize once so full-cap
+        // verification stays fast even under Miri.
+        let fill_u32_table_to_cap = |rules: &mut Vec<PrefixU32Rule>, value: u32| {
+            let mut idx = 1u32;
+            while rules.len() < MAX_POLICY_RULES {
+                let addr =
+                    Ipv6Addr::new(0x2001, 0x0db8, (idx >> 16) as u16, idx as u16, 0, 0, 0, 0);
+                rules.push(PrefixU32Rule {
+                    prefix: Ipv6Prefix::from_ipv6_masked(addr, 64),
+                    value,
+                });
+                idx += 1;
+            }
+            canonicalize_u32_rules(rules);
+            assert_eq!(rules.len(), MAX_POLICY_RULES);
+        };
         let mut full = AddressSelectionPolicy::default();
-        let mut idx = 1u32;
-        while full.precedence.len() < MAX_POLICY_RULES {
-            let prefix = IpAddr::V6(Ipv6Addr::new(
-                0x2001,
-                0x0db8,
-                (idx >> 16) as u16,
-                idx as u16,
-                0,
-                0,
-                0,
-                0,
-            ));
-            full = full.with_precedence(prefix, 64, 42).unwrap();
-            idx += 1;
-        }
+        fill_u32_table_to_cap(&mut full.precedence, 42);
         let overflow_prefix = ip("2001:db8:ffff:ffff::");
         let label_len_before = full.label.len();
         assert!(matches!(
@@ -2342,44 +2344,34 @@ label ::1/128 not-a-number
 
         // `parse_gai_conf` with >= 1,024 distinct non-`/0` entries reserves 1 slot
         // for the mandatory `::/0` fallback sentinel so `with_precedence(::/0, ...)`
-        // always succeeds instead of hitting the table cap.
-        let mut big_gai = String::new();
-        for i in 1..=1030u32 {
-            big_gai.push_str(&format!(
-                "precedence 2001:db8:{:x}:{:x}::/64 55\n",
-                (i >> 8) & 0xff,
-                i & 0xff
-            ));
+        // always succeeds instead of hitting the table cap. Parsing 1,030+ IPv6
+        // text lines is pure stdlib string parsing and takes >100s under Miri, so
+        // keep the full 1,030-line text stress check on native runs.
+        if !cfg!(miri) {
+            let mut big_gai = String::new();
+            for i in 1..=1030u32 {
+                big_gai.push_str(&format!(
+                    "precedence 2001:db8:{:x}:{:x}::/64 55\n",
+                    (i >> 8) & 0xff,
+                    i & 0xff
+                ));
+            }
+            let parsed_big = AddressSelectionPolicy::parse_gai_conf(&big_gai);
+            assert_eq!(parsed_big.precedence.len(), MAX_POLICY_RULES);
+            assert_eq!(
+                parsed_big.precedence(ip("2001:db9::1")),
+                DEFAULT_UNMATCHED_PRECEDENCE
+            );
+            let override_catchall = parsed_big
+                .with_precedence(Ipv6Addr::UNSPECIFIED.into(), 0, 50)
+                .expect("mandatory ::/0 sentinel must be present and updatable at capacity");
+            assert_eq!(override_catchall.precedence(ip("2001:db9::1")), 50);
         }
-        let parsed_big = AddressSelectionPolicy::parse_gai_conf(&big_gai);
-        assert_eq!(parsed_big.precedence.len(), MAX_POLICY_RULES);
-        assert_eq!(
-            parsed_big.precedence(ip("2001:db9::1")),
-            DEFAULT_UNMATCHED_PRECEDENCE
-        );
-        let override_catchall = parsed_big
-            .with_precedence(Ipv6Addr::UNSPECIFIED.into(), 0, 50)
-            .expect("mandatory ::/0 sentinel must be present and updatable at capacity");
-        assert_eq!(override_catchall.precedence(ip("2001:db9::1")), 50);
 
         // Exercise `with_label` / `with_ipv4_scope` table caps, `with_rule` label-cap
         // atomicity, `scopev4` in-place replacement, and malformed `gai.conf` directives.
         let mut full_labels = AddressSelectionPolicy::default();
-        let mut lidx = 1u32;
-        while full_labels.label.len() < MAX_POLICY_RULES {
-            let prefix = IpAddr::V6(Ipv6Addr::new(
-                0x2001,
-                0x0db8,
-                (lidx >> 16) as u16,
-                lidx as u16,
-                0,
-                0,
-                0,
-                0,
-            ));
-            full_labels = full_labels.with_label(prefix, 64, 7).unwrap();
-            lidx += 1;
-        }
+        fill_u32_table_to_cap(&mut full_labels.label, 7);
         let prec_len_before = full_labels.precedence.len();
         assert!(matches!(
             full_labels
@@ -2410,11 +2402,14 @@ label ::1/128 not-a-number
         let mut sidx = 1u32;
         while full_scopev4.scopev4.len() < MAX_POLICY_RULES {
             let v4 = Ipv4Addr::new(10, ((sidx >> 8) & 0xff) as u8, (sidx & 0xff) as u8, 0);
-            full_scopev4 = full_scopev4
-                .with_ipv4_scope(v4, 24, scope::SITE_LOCAL)
-                .unwrap();
+            full_scopev4.scopev4.push(ScopeV4Rule {
+                prefix: Ipv4Prefix::from_ipv4_masked(v4, 24),
+                scope: scope::SITE_LOCAL,
+            });
             sidx += 1;
         }
+        canonicalize_scopev4_rules(&mut full_scopev4.scopev4);
+        assert_eq!(full_scopev4.scopev4.len(), MAX_POLICY_RULES);
         assert!(matches!(
             full_scopev4.with_ipv4_scope(Ipv4Addr::new(198, 51, 100, 0), 24, scope::LINK_LOCAL),
             Err(AioductError::InvalidConfig {
@@ -2433,7 +2428,8 @@ label ::1/128 not-a-number
              scopev4 10.0.0.0/8 99\nscopev4 10.0.0.0/8 2 extra\n\
              reload\nreload yes extra\nreload maybe\nunknown foo bar\n",
         );
-        for i in 1..=1030u32 {
+        let gai_line_count = if cfg!(miri) { 8u32 } else { 1030u32 };
+        for i in 1..=gai_line_count {
             big_labels_scopes.push_str(&format!(
                 "label 2001:db8:{:x}:{:x}::/64 9\nscopev4 10.{}.{}.0/24 5\n",
                 (i >> 8) & 0xff,
@@ -2444,8 +2440,13 @@ label ::1/128 not-a-number
         }
         let parsed_big_ls = AddressSelectionPolicy::parse_gai_conf_detailed(&big_labels_scopes);
         assert!(!parsed_big_ls.reload);
-        assert_eq!(parsed_big_ls.policy.label.len(), MAX_POLICY_RULES);
-        assert_eq!(parsed_big_ls.policy.scopev4.len(), MAX_POLICY_RULES);
+        if cfg!(miri) {
+            assert_eq!(parsed_big_ls.policy.label.len(), 9);
+            assert_eq!(parsed_big_ls.policy.scopev4.len(), 9);
+        } else {
+            assert_eq!(parsed_big_ls.policy.label.len(), MAX_POLICY_RULES);
+            assert_eq!(parsed_big_ls.policy.scopev4.len(), MAX_POLICY_RULES);
+        }
         assert_eq!(
             parsed_big_ls.policy.label(ip("2001:db9::1")),
             DEFAULT_UNMATCHED_LABEL
