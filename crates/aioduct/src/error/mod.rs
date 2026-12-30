@@ -42,7 +42,7 @@ pub(crate) use io::{classify_proxy_handshake_io_error, is_retryable_endpoint_io}
 pub(crate) use io::{
     is_closed_io_kind, is_connect_io_kind, is_dns_message, is_retryable_endpoint_io_kind,
 };
-#[cfg(feature = "http3")]
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 pub(crate) use kinds::UnsupportedCapability;
 
 use kinds::{download_too_large_message, pool_limit_message};

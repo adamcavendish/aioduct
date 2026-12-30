@@ -64,24 +64,39 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
     /// helper selects HTTP/1.1. HTTP/3 uses the builder's configured TLS
     /// settings (defaulting to WebPKI roots, or custom TLS modifiers /
     /// `.tls(...)`) when [`build`](Self::build) runs.
+    ///
+    /// Per RFC 9114 §3.2, HTTP/3 requests targeting a domain name require TLS
+    /// Server Name Indication (SNI); when SNI is disabled via
+    /// [`tls_sni`](Self::tls_sni) or a custom [`RustlsConnector`](crate::tls::RustlsConnector),
+    /// domain-name HTTP/3 requests fail closed before dialing with
+    /// [`AioductError::InvalidConfig`](crate::error::AioductError::InvalidConfig)
+    /// (`field: "tls_sni"`), while IP-literal HTTP/3 requests remain allowed.
     pub fn http3(mut self, enable: bool) -> Self {
         if enable {
             self.h3_enabled = true;
             self.prefer_h3 = true;
         } else {
             self.h3_enabled = false;
+            self.alt_svc_h3_enabled = false;
             self.prefer_h3 = false;
         }
         self
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    /// Enable automatic HTTP/3 upgrade via Alt-Svc headers.
+    /// Enable automatic HTTP/3 upgrade via `Alt-Svc` headers (RFC 7838).
     ///
     /// HTTP/3 uses the builder's configured TLS settings (defaulting to WebPKI
     /// roots, or custom TLS modifiers / `.tls(...)`) when
     /// [`build`](Self::build) runs.
+    ///
+    /// Per RFC 7838 §2.3, TLS-based alternative services require TLS SNI;
+    /// combining `.alt_svc_h3(true)` with disabled SNI causes
+    /// [`build`](Self::build) to fail with
+    /// [`AioductError::InvalidConfig`](crate::error::AioductError::InvalidConfig)
+    /// (`field: "tls_sni"`).
     pub fn alt_svc_h3(mut self, enable: bool) -> Self {
+        self.alt_svc_h3_enabled = enable;
         if enable {
             self.h3_enabled = true;
         } else if !self.prefer_h3 {

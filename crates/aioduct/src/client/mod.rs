@@ -38,6 +38,7 @@ pub(crate) use execute_driver::{ExecuteDriverMode, ExecuteSingleContext};
 pub(crate) use execute_machine::ExecuteInput;
 #[cfg(feature = "__fuzz")]
 pub(crate) use execute_machine::fuzz_harness as execute_machine_fuzz_harness;
+pub(crate) use replay::AltSvcMisdirected;
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
 pub(crate) mod flow_fuzz_harness;

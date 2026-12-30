@@ -97,8 +97,9 @@ fn fifo_counts_services_and_reading_the_oldest_origin_keeps_its_position() {
     advertise(&cache, &b, &alternatives("h2", 4998));
     assert_eq!(cache.lookup_h3(&a), Some((None, 101)));
 
+    // Partial eviction trims lower-preference tail entries (:102), keeping :101.
     advertise(&cache.clone(), &c, r#"h3=":201""#);
-    assert_eq!(cache.lookup_h3(&a), Some((None, 102)));
+    assert_eq!(cache.lookup_h3(&a), Some((None, 101)));
     advertise(&cache, &c, r#"h3=":201", h3=":202""#);
     assert_eq!(cache.lookup_h3(&a), None);
 }
@@ -125,16 +126,29 @@ fn replacement_moves_to_the_tail_and_clear_returns_capacity() {
     assert_eq!(cache.lookup_h3(&d), Some((None, 301)));
 }
 
+//= references/rfc/rfc7838.txt#section-3
+//= type=test
+//# When multiple values are present, the order of the values reflects
+//# the server's preference (with the first value being the most
+//# preferred alternative).
 #[test]
-fn a_single_oversized_field_keeps_its_last_5000_alternatives_in_order() {
+fn a_single_oversized_field_keeps_its_first_5000_preferred_alternatives_in_order() {
     let cache = AltSvcCache::new();
     let a = https_origin("a.example");
     let entries = parse_fresh(&alternatives("h3", 5002)).unwrap();
     assert_eq!(entries.len(), 5000);
+    assert_eq!(entries.front().unwrap().port, 1);
+    assert_eq!(entries.back().unwrap().port, 5000);
     cache.insert(a.clone(), entries);
-    assert_eq!(cache.lookup_h3(&a), Some((None, 3)));
+    assert_eq!(cache.lookup_h3(&a), Some((None, 1)));
     advertise(&cache, &https_origin("b.example"), r#"h2=":8443""#);
-    assert_eq!(cache.lookup_h3(&a), Some((None, 4)));
+    // Tail entry (:5000) is evicted first, preserving the highest-preference :1.
+    assert_eq!(cache.lookup_h3(&a), Some((None, 1)));
+    let state = cache.inner.get().unwrap().lock().unwrap();
+    assert_eq!(
+        state.origins.peek(&a).unwrap().entries.back().unwrap().port,
+        4999
+    );
 }
 
 #[test]
@@ -180,7 +194,8 @@ async fn tokio_managed_h3_watch_survives_renewal_and_wakes_on_partial_eviction()
     advertise(&cache, &a, r#"h3=":443""#);
     let mut lost = std::pin::pin!(cache.origin_h3_withdrawn::<crate::runtime::TokioRuntime>(&a));
     assert!(futures_util::poll!(&mut lost).is_pending());
-    advertise(&cache, &a, r#"h3=":443", h3=":8443""#);
+    // Place :8443 ahead of :443 so partial tail eviction drops :443 while keeping :8443.
+    advertise(&cache, &a, r#"h3=":8443", h3=":443""#);
     assert!(futures_util::poll!(&mut lost).is_pending());
     let evict = async {
         tokio::task::yield_now().await;

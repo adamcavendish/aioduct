@@ -18,11 +18,10 @@ use http::{HeaderMap, Method, Uri, header::UPGRADE};
 
 use crate::address_family::AddressFamily;
 use crate::error::AioductError;
+use crate::http_field::is_ip_literal;
 use crate::pool::{PoolKey, ProtocolHint, canonical_host};
 use crate::tls::TlsError;
 use crate::{ServiceBindingAnswer, ServiceEndpoint};
-
-use super::resolve::parse_ip_literal;
 
 /// `SvcParamKey` code points supported by `HttpEngine` for RFC 9460 `HTTPS`
 /// service bindings.
@@ -891,12 +890,6 @@ pub(crate) fn filter_untried_addrs(
         .into_iter()
         .filter(|addr| !tried.contains(addr))
         .collect()
-}
-
-/// Return `true` if `host` is a literal IPv4 or IPv6 address.
-#[inline]
-pub(crate) fn is_ip_literal(host: &str) -> bool {
-    parse_ip_literal(host).is_some()
 }
 
 /// Validate and normalize a DNS `TargetName` / alias target into

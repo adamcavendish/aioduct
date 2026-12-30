@@ -546,7 +546,7 @@ The native Send client can reuse a direct HTTP/2 or HTTP/3 connection for anothe
 
 For cross-origin checkout, the pool finds candidates by DNS or IP subject alternative name (SAN). The target must resolve to the connected IP address and port. Aioduct then verifies the stored peer chain for the target hostname or IP, using the connection's managed rustls WebPKI verifier, trust roots, revocation policy and current time. Verification runs outside the pool lock. Before assigning a stream, the pool rechecks that the same connection is eligible and has capacity. The physical connection and its streams remain charged to its original owner. [RFC 9113 §9.1.1](https://www.rfc-editor.org/rfc/rfc9113#section-9.1.1) · [RFC 9114 §3.3](https://www.rfc-editor.org/rfc/rfc9114#section-3.3)
 
-HTTP/3 additionally requires compatible direct or Alt-Svc routes and a matching UDP endpoint. Requests with a proxy or a forced address, and connectors with an opaque or disabled verifier, use exact-origin pooling. Passing a configuration to `RustlsConnector::new` or calling `config_mut()` also selects exact-origin pooling.
+HTTP/3 additionally requires compatible direct or Alt-Svc routes and a matching UDP endpoint. Requests with a proxy or a forced address, and connectors with an opaque verifier, disabled verification, or a client mTLS identity (`.identity(...)` / `RustlsConnector::with_identity*`), use exact-origin pooling (RFC 9001 §4.4, RFC 9114 §3.3). Passing a configuration to `RustlsConnector::new` or calling `config_mut()` also selects exact-origin pooling.
 
 With a finite physical limit and zero pool wait, an immediately available
 DNS result can still establish that another origin's connection is eligible.

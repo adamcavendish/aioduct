@@ -249,6 +249,34 @@ where
     Reserve: Future<Output = io::Result<A>>,
     Dial: Future<Output = Result<T, AioductError>>,
 {
+    race_while_classified::<R, _, _, _, _>(
+        addrs,
+        kind,
+        observer,
+        reserve,
+        route_is_current,
+        connect,
+        Attempt::RetryableFailure,
+    )
+    .await
+}
+
+/// Variant of [`race_while`] where the transport adapter classifies each failed
+/// attempt as [`Attempt::Fatal`] or [`Attempt::RetryableFailure`].
+pub(crate) async fn race_while_classified<R, A, T, Reserve, Dial>(
+    addrs: &[SocketAddr],
+    kind: TransportKind,
+    observer: Option<&impl ConnectAttemptObserver>,
+    reserve: impl Fn() -> Reserve,
+    route_is_current: impl Fn() -> bool,
+    connect: impl Fn(A, SocketAddr, AttemptStart) -> Dial,
+    classify_error: impl Fn(AioductError) -> Attempt<T>,
+) -> Result<Option<(T, SocketAddr)>, AioductError>
+where
+    R: RuntimeCompletion,
+    Reserve: Future<Output = io::Result<A>>,
+    Dial: Future<Output = Result<T, AioductError>>,
+{
     race_candidates::<R, _, _, _, _, _>(
         MonoClock::for_runtime::<R>(),
         addrs,
@@ -258,18 +286,18 @@ where
         |slot, addr, index, started| {
             let route_is_current = &route_is_current;
             let connect = &connect;
+            let classify_error = &classify_error;
             ControlFlow::Continue(async move {
                 if !route_is_current() {
                     return Attempt::Reroute;
                 }
-                // Unmanaged TCP and QUIC retain their existing retry policy.
                 match observed(observer, kind, addr, None, index, async {
                     connect(slot, addr, started).await
                 })
                 .await
                 {
                     Ok(stream) => Attempt::Connected(stream),
-                    Err(error) => Attempt::RetryableFailure(error),
+                    Err(error) => classify_error(error),
                 }
             })
         },
@@ -1004,5 +1032,84 @@ mod tests {
     fn multi_and_single_driver_stagger_and_drop_flush_under_fake_runtimes() {
         FakeRuntime::enter(assert_driver_stagger_and_drop_flush::<FakeRuntime>);
         FakeLocalRuntime::enter(assert_driver_stagger_and_drop_flush::<FakeLocalRuntime>);
+    }
+
+    fn assert_race_while_classified_fatal_vs_retryable<R: RuntimeCompletion>(
+        rt: &crate::runtime::fake::FakeHandle,
+    ) {
+        let addrs = [
+            SocketAddr::from(([127, 0, 0, 1], 4431)),
+            SocketAddr::from(([127, 0, 0, 1], 4432)),
+        ];
+
+        // Fatal classification stops immediately without dialing the second address.
+        let attempted = Rc::new(RefCell::new(Vec::new()));
+        let attempted_fatal = Rc::clone(&attempted);
+        let fatal_err = AioductError::InvalidConfig {
+            field: "tls_sni",
+            message: "fatal handshake".to_owned(),
+        };
+        let fatal_dial = fatal_err.clone();
+        let outcome = rt.block_on(race_while_classified::<R, _, usize, _, _>(
+            &addrs,
+            TransportKind::Quic,
+            None::<&crate::observer::ConnectionObservationOwner>,
+            || ready(Ok(())),
+            || true,
+            move |(), addr, _started| {
+                attempted_fatal.borrow_mut().push(addr);
+                let fatal_dial = fatal_dial.clone();
+                async move {
+                    if addr == addrs[0] {
+                        Err(fatal_dial)
+                    } else {
+                        Ok(2)
+                    }
+                }
+            },
+            Attempt::Fatal,
+        ));
+        assert_eq!(outcome, Err(fatal_err));
+        assert_eq!(attempted.borrow().as_slice(), &[addrs[0]]);
+
+        // Retryable classification advances to the second candidate and succeeds.
+        attempted.borrow_mut().clear();
+        let attempted_retry = Rc::clone(&attempted);
+        let retry_err = AioductError::from(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "address family unavailable",
+        ));
+        let retry_dial = retry_err.clone();
+        let outcome = rt
+            .block_on(race_while_classified::<R, _, usize, _, _>(
+                &addrs,
+                TransportKind::Quic,
+                None::<&crate::observer::ConnectionObservationOwner>,
+                || ready(Ok(())),
+                || true,
+                move |(), addr, _started| {
+                    attempted_retry.borrow_mut().push(addr);
+                    let retry_dial = retry_dial.clone();
+                    async move {
+                        if addr == addrs[0] {
+                            Err(retry_dial)
+                        } else {
+                            Ok(2)
+                        }
+                    }
+                },
+                Attempt::RetryableFailure,
+            ))
+            .unwrap();
+        assert_eq!(outcome, Some((2, addrs[1])));
+        assert_eq!(attempted.borrow().as_slice(), &addrs);
+    }
+
+    #[test]
+    fn race_while_classified_stops_on_fatal_and_continues_on_retryable_under_fake_runtimes() {
+        FakeRuntime::enter(assert_race_while_classified_fatal_vs_retryable::<FakeRuntime>);
+        FakeLocalRuntime::enter(
+            assert_race_while_classified_fatal_vs_retryable::<FakeLocalRuntime>,
+        );
     }
 }

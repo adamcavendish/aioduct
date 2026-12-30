@@ -10,6 +10,7 @@ use http::uri::Authority;
 #[cfg(feature = "rustls")]
 use crate::AddressFamily;
 use crate::error::AioductError;
+use crate::http_field::parse_ip_literal;
 #[cfg(feature = "rustls")]
 use crate::observer::{AttemptObserver, ConnectionAcquisitionPhase};
 use crate::proxy::ProxyDispatchRoute;
@@ -554,13 +555,4 @@ fn map_resolve_error(host: &str, port: u16, error: AioductError) -> AioductError
         e if e.is_timeout() => error,
         _ => AioductError::InvalidUrl(format!("cannot resolve {host}:{port}: {error}")),
     }
-}
-
-pub(super) fn parse_ip_literal(host: &str) -> Option<std::net::IpAddr> {
-    host.parse::<std::net::IpAddr>().ok().or_else(|| {
-        host.strip_prefix('[')
-            .and_then(|host| host.strip_suffix(']'))
-            .and_then(|host| host.parse::<std::net::Ipv6Addr>().ok())
-            .map(std::net::IpAddr::V6)
-    })
 }

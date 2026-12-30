@@ -722,7 +722,7 @@ fn handle_retry_outcome_emits_expected_observer_and_cleanup_events() {
     let flow = handle_retry_outcome(
         RetryStepOutcome::RetryResponse {
             response: non_421,
-            coalesced_421: false,
+            misdirected_421: false,
         },
         Some(&counter),
         Some(&observer),
@@ -761,7 +761,7 @@ fn handle_retry_outcome_emits_expected_observer_and_cleanup_events() {
         handle_retry_outcome(
             RetryStepOutcome::RetryResponse {
                 response: drained,
-                coalesced_421: true,
+                misdirected_421: true,
             },
             Some(&counter),
             Some(&observer),
@@ -790,7 +790,7 @@ fn handle_retry_outcome_emits_expected_observer_and_cleanup_events() {
         handle_retry_outcome(
             RetryStepOutcome::RetryResponse {
                 response: pending_body,
-                coalesced_421: true,
+                misdirected_421: true,
             },
             Some(&counter),
             Some(&observer),
@@ -822,7 +822,7 @@ fn handle_retry_outcome_emits_expected_observer_and_cleanup_events() {
         handle_retry_outcome(
             RetryStepOutcome::RetryResponse {
                 response: failed_body,
-                coalesced_421: true,
+                misdirected_421: true,
             },
             Some(&counter),
             Some(&observer),
@@ -899,7 +899,7 @@ fn handle_retry_outcome_emits_expected_observer_and_cleanup_events() {
                     None,
                     None
                 ),
-                coalesced_421: false,
+                misdirected_421: false,
             },
             Some(&local_counter),
             Some(&local_observer),
@@ -936,7 +936,7 @@ fn handle_retry_outcome_emits_expected_observer_and_cleanup_events() {
         handle_retry_outcome(
             RetryStepOutcome::RetryResponse {
                 response: local_421,
-                coalesced_421: true,
+                misdirected_421: true,
             },
             Some(&local_counter),
             Some(&local_observer),
@@ -995,7 +995,7 @@ fn handle_retry_outcome_emits_expected_observer_and_cleanup_events() {
         handle_retry_outcome::<SendMode>(
             RetryStepOutcome::RetryResponse {
                 response: acq_421,
-                coalesced_421: true,
+                misdirected_421: true,
             },
             Some(&counter),
             Some(&acq_observer),
@@ -1026,7 +1026,7 @@ fn handle_retry_outcome_emits_expected_observer_and_cleanup_events() {
         handle_retry_outcome::<SendMode>(
             RetryStepOutcome::RetryResponse {
                 response: unobserved_421,
-                coalesced_421: true,
+                misdirected_421: true,
             },
             None,
             None,
@@ -2378,7 +2378,7 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
                     None,
                 ),
                 RetryStepOutcome::RetryResponse {
-                    coalesced_421: true,
+                    misdirected_421: true,
                     ..
                 }
             ));
@@ -2437,7 +2437,7 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
                     None,
                 ),
                 RetryStepOutcome::RetryResponse {
-                    coalesced_421: true,
+                    misdirected_421: true,
                     ..
                 }
             ));

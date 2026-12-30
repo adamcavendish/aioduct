@@ -4432,7 +4432,7 @@ fn adaptive_h2c_normalizes_https_route_and_first_byte_clears_on_pre_submit_reacq
                 request_method: &Method::GET,
                 request_version: Version::HTTP_11,
                 fresh_connection_required: false,
-                has_rejected_alias: false,
+                recovering_421: false,
                 protocol_hint: ProtocolHint::AdaptiveH2c,
                 force_addr: None,
                 body_replayability: BodyReplayability::Empty,

@@ -994,6 +994,7 @@ async fn candidate_handle_disposal<R: RuntimePoll>(exclusive: bool) {
             interface: None,
             socket_factory: None,
             max_field_section_size: crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+            sni_enabled: true,
         })
     } else {
         Endpoints::Shared(Arc::new(

@@ -54,7 +54,9 @@ pub(crate) use endpoint::UdpBindOptions;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use handshake::finish_connect;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-pub(crate) use handshake::{HandshakeFailure, classify as handshake_failure, identity_failure};
+pub(crate) use handshake::{
+    HandshakeFailure, classify as handshake_failure, identity_failure, is_local_candidate_retryable,
+};
 
 mod lifecycle;
 mod ownership;
@@ -82,7 +84,7 @@ use transport_impl::prepare_h3_with_group;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) use transport_impl::{
     DialTarget, Endpoints, ExclusiveConfig, H3Acquisition, H3Connection, H3SendRequest,
-    connect_h3_addrs, permits_tcp_fallback, transport_addr,
+    connect_h3_addrs, permits_tcp_fallback, transport_addr, validate_sni_for_host,
 };
 #[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
 pub(crate) use transport_impl::{connect_h3, quic_client_config};
@@ -352,6 +354,7 @@ mod transport_impl {
         pub(crate) interface: Option<String>,
         pub(super) socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
         pub(super) max_field_section_size: u64,
+        pub(super) sni_enabled: bool,
     }
 
     impl Endpoints {
@@ -359,6 +362,13 @@ mod transport_impl {
             match self {
                 Self::Shared(shared) => shared.max_field_section_size,
                 Self::Exclusive(config) => config.max_field_section_size,
+            }
+        }
+
+        fn sni_enabled(&self) -> bool {
+            match self {
+                Self::Shared(shared) => shared.sni_enabled,
+                Self::Exclusive(config) => config.sni_enabled,
             }
         }
 
@@ -419,6 +429,7 @@ mod transport_impl {
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
                 crate::http3::Http3Config::resolved_max_field_section_size,
             );
+            let sni_enabled = tls.enable_sni;
             let client = quic_client_config_with(tls, h3_config)?;
             bind.local = bind.local.map(|ip| ip.to_canonical());
             let runtime: Arc<dyn crate::quic::QuicRuntime> =
@@ -432,6 +443,7 @@ mod transport_impl {
                     interface: bind.interface.map(str::to_owned),
                     socket_factory,
                     max_field_section_size,
+                    sni_enabled,
                 }))
             } else {
                 runtime.ensure_spawn_context()?;
@@ -441,6 +453,7 @@ mod transport_impl {
                     bind,
                     socket_factory.as_ref(),
                     max_field_section_size,
+                    sni_enabled,
                 )?)))
             }
         }
@@ -459,8 +472,9 @@ mod transport_impl {
         Reuse(PooledConnection<BoxBodySend>),
     }
 
-    /// A managed alternative can fall back to TCP on connectivity failure.
-    /// The race attaches the failed peer to its final handshake error.
+    /// A managed or opportunistic alternative can fall back to TCP on
+    /// connectivity or local address-family unavailability, while TLS
+    /// certificate, identity, ALPN, config, and protocol errors fail closed.
     pub(crate) fn permits_tcp_fallback(error: &AioductError) -> bool {
         let error = error.unwrap_context();
         matches!(
@@ -469,7 +483,26 @@ mod transport_impl {
                 | AioductError::NoAvailableEndpoints {
                     reason: NoEndpointsReason::AllIsolated,
                 }
-        ) || handshake::retryable(error)
+        ) || handshake::is_candidate_retryable(error)
+    }
+
+    /// Enforce RFC 9114 §3.2: HTTP/3 requests targeting a domain name require
+    /// TLS Server Name Indication (SNI), whereas IP literals remain permitted.
+    pub(crate) fn validate_sni_for_host(sni_enabled: bool, host: &str) -> Result<(), AioductError> {
+        if !sni_enabled && !crate::http_field::is_ip_literal(host) {
+            //= references/rfc/rfc9114.txt#section-3.2
+            //# HTTP/3 clients MUST support a mechanism to indicate the
+            //# target host to the server during the TLS handshake.  If the server is
+            //# identified by a domain name ([DNS-TERMS]), clients MUST send the
+            //# Server Name Indication (SNI; [RFC6066]) TLS extension unless an
+            //# alternative mechanism to indicate the target host is used.
+            return Err(AioductError::InvalidConfig {
+                field: "tls_sni",
+                message: "HTTP/3 requests to a domain name require TLS Server Name Indication (SNI) per RFC 9114 §3.2"
+                    .to_owned(),
+            });
+        }
+        Ok(())
     }
 
     /// An ordinary Alt-Svc handshake can finish after the advertisement expires.
@@ -484,6 +517,12 @@ mod transport_impl {
         on_quic_complete: impl FnOnce(),
     ) -> Result<Option<H3Acquisition>, AioductError> {
         let route_is_current = &target.is_current;
+        if let Err(error) = validate_sni_for_host(endpoints.sni_enabled(), target.server_name) {
+            if let Some(observation) = observation.as_ref() {
+                observation.establishment_failed(&error);
+            }
+            return Err(error);
+        }
         // The initial reservation authorizes only the selected address. Each
         // additional member must obtain its own slot before touching a socket.
         let member = dials.member_address();
@@ -562,11 +601,18 @@ mod transport_impl {
                 R::spawn_send(observe.run());
                 Ok::<_, io::Error>((candidate, ticket))
             };
+            let classify_quic = |error: AioductError| {
+                if handshake::is_candidate_retryable(&error) {
+                    crate::happy_eyeballs::Attempt::RetryableFailure(error)
+                } else {
+                    crate::happy_eyeballs::Attempt::Fatal(error)
+                }
+            };
             match endpoints {
                 // An older dial can win before the race first polls the next address.
                 // On a shared endpoint, start its record in the dial itself.
                 Endpoints::Shared(shared) => {
-                    crate::happy_eyeballs::race_while::<R, _, _, _, _>(
+                    crate::happy_eyeballs::race_while_classified::<R, _, _, _, _>(
                         &addrs,
                         TransportKind::Quic,
                         observation.as_ref(),
@@ -579,11 +625,12 @@ mod transport_impl {
                                 .await?;
                             Ok((connection, candidate))
                         },
+                        classify_quic,
                     )
                     .await
                 }
                 Endpoints::Exclusive(config) => {
-                    crate::happy_eyeballs::race_while::<R, _, _, _, _>(
+                    crate::happy_eyeballs::race_while_classified::<R, _, _, _, _>(
                         &addrs,
                         TransportKind::Quic,
                         observation.as_ref(),
@@ -595,6 +642,7 @@ mod transport_impl {
                                 .await?;
                             Ok((connection, candidate))
                         },
+                        classify_quic,
                     )
                     .await
                 }

@@ -966,6 +966,10 @@ pub(crate) fn rewrite_for_upstream(
     }
 
     hop_by_hop::strip_hop_by_hop_with_policy(&mut parts.headers, &trailer_policy);
+    // RFC 7838 §5: `Alt-Used` identifies the alternative service used by the
+    // downstream client to reach this intermediary; strip it on ingress unless
+    // explicitly forwarded via `forward_headers` / `extra_headers`.
+    parts.headers.remove(&crate::http_field::ALT_USED);
 
     let upstream_scheme = rewrite
         .upstream

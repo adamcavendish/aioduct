@@ -39,7 +39,7 @@ pub(super) struct DispatchRouteInput<'a> {
     pub(super) request_method: &'a Method,
     pub(super) request_version: Version,
     pub(super) fresh_connection_required: bool,
-    pub(super) has_rejected_alias: bool,
+    pub(super) recovering_421: bool,
     pub(super) protocol_hint: ProtocolHint,
     pub(super) force_addr: Option<SocketAddr>,
     pub(super) body_replayability: BodyReplayability,
@@ -106,7 +106,7 @@ impl DispatchRoutePlan {
             request_method,
             request_version,
             fresh_connection_required,
-            has_rejected_alias,
+            recovering_421,
             protocol_hint,
             force_addr,
             body_replayability,
@@ -115,7 +115,7 @@ impl DispatchRoutePlan {
             first_byte_timeout,
             mode,
         } = input;
-        let recovery = if budget.reason().is_some() || has_rejected_alias {
+        let recovery = if budget.reason().is_some() || recovering_421 {
             timeouts.recovery_deadline(first_byte_timeout)
         } else {
             timeouts.no_recovery_deadline()
@@ -1066,7 +1066,7 @@ pub(crate) mod fuzz_harness {
         with_proxy: bool,
         no_reuse: bool,
         fresh_required: bool,
-        has_rejected_alias: bool,
+        recovering_421: bool,
         local_mode: bool,
         expired_timeout: bool,
         budget_already_claimed: bool,
@@ -1097,7 +1097,7 @@ pub(crate) mod fuzz_harness {
                 request_method: method,
                 request_version: version,
                 fresh_connection_required: fresh_required,
-                has_rejected_alias,
+                recovering_421,
                 protocol_hint: proto,
                 force_addr: None,
                 body_replayability: body_rep,
@@ -1108,7 +1108,7 @@ pub(crate) mod fuzz_harness {
             },
         );
 
-        if expired_timeout && (has_rejected_alias || budget_already_claimed) {
+        if expired_timeout && (recovering_421 || budget_already_claimed) {
             assert!(
                 result.is_err(),
                 "expired recovery deadline must fail DispatchRoutePlan::resolve"

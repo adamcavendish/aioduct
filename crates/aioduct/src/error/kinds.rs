@@ -1,12 +1,12 @@
 use super::{AioductError, HttpProtocolError};
 
-#[cfg(feature = "http3")]
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UnsupportedCapability {
     Http3RequestTrailers,
 }
 
-#[cfg(feature = "http3")]
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 impl UnsupportedCapability {
     pub(crate) fn into_error(self) -> AioductError {
         AioductError::Unsupported(self.message().to_owned())

@@ -153,14 +153,17 @@ fn fuzz_structured_alt_svc(data: &[u8]) {
                 };
                 raw_elements.push(fake_clear.to_owned());
             }
-            // Unknown ALPN protocol must be ignored cleanly.
+            // Syntactically valid unknown ALPN replaces cached entries (RFC 7838 §3.1)
+            // without retaining an unsupported entry.
             1 => {
-                let unknown_proto = match u.int_in_range(0u8..=2).unwrap_or(0) {
+                let unknown_proto = match u.int_in_range(0u8..=3).unwrap_or(0) {
                     0 => "h3-29",
                     1 => "quic",
-                    _ => "spdy%2F3.1",
+                    2 => "spdy%2F3.1",
+                    _ => "h1",
                 };
                 raw_elements.push(format!("{unknown_proto}=\":443\"; ma=3600"));
+                expected_recognized = true;
             }
             // Valid recognized alternative service.
             _ => {
@@ -212,7 +215,7 @@ fn fuzz_structured_alt_svc(data: &[u8]) {
         "exact `clear` in multi-line failed to clear: {cleared_elements:?}"
     );
 
-    // Malformed / non-lowercase-clear inputs must be rejected when alone.
+    // Malformed / non-lowercase-clear / non-canonical percent-encoding inputs must be rejected when alone.
     for invalid in [
         "CLEAR",
         "Clear",
@@ -225,6 +228,9 @@ fn fuzz_structured_alt_svc(data: &[u8]) {
         r#"h3=":443"trailing"#,
         r#"h3=":65536""#,
         r#"h3 = ":443""#,
+        r#"http%2f1.1=":443""#,
+        r#"%683=":443""#,
+        r#"h3%2=":443""#,
     ] {
         assert!(
             parse_alt_svc(invalid, Duration::ZERO).is_none(),
@@ -236,12 +242,10 @@ fn fuzz_structured_alt_svc(data: &[u8]) {
 fn gen_valid_alt_svc_item(
     u: &mut Unstructured<'_>,
 ) -> arbitrary::Result<(String, ParsedAltSvcEntry)> {
-    let (proto_wire, protocol) = match u.int_in_range(0u8..=4)? {
+    let (proto_wire, protocol) = match u.int_in_range(0u8..=2)? {
         0 => ("h3", Version::HTTP_3),
         1 => ("h2", Version::HTTP_2),
-        2 => ("h1", Version::HTTP_11),
-        3 => ("http%2F1.1", Version::HTTP_11),
-        _ => ("http%2f1.1", Version::HTTP_11),
+        _ => ("http%2F1.1", Version::HTTP_11),
     };
 
     let port = u.int_in_range(1u16..=u16::MAX)?;
@@ -314,8 +318,12 @@ fn gen_valid_alt_svc_item(
                 out.push_str(&format!("; {bad_ma}"));
             }
             2 => {
-                // RFC 7838 §3.1 `persist=1` parameter (ignored by parser).
-                out.push_str("; persist=1");
+                // RFC 7838 §3.1 `persist=1` is recognized; other values are ignored.
+                if u.arbitrary::<bool>()? {
+                    out.push_str("; persist=1");
+                } else {
+                    out.push_str("; persist=0");
+                }
             }
             3 => {
                 // Quoted unknown parameter embedding `clear`, commas, semicolons, `ma=0`.

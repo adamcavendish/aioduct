@@ -248,22 +248,33 @@ Requests using automatic protocol selection follow this sequence with
 1. The first request to a new origin goes over TCP (HTTP/1.1 or HTTP/2 via ALPN).
 2. The client caches an `Alt-Svc` advertisement such as `h3=":443"; ma=86400` on direct HTTPS responses unless the response status is 421. Responses received over a proxy never populate the `Alt-Svc` cache, and advertised targets that require a proxy (or fall outside `NO_PROXY`) are skipped rather than dialed directly over QUIC.
 3. Subsequent requests can use QUIC while an eligible HTTP/3 advertisement
-   remains fresh. For load-balanced origins the service must match the
-   original host and effective port.
+   remains fresh, and include an `Alt-Used` request header naming the active
+   alternative service (`uri-host:port`, RFC 7838 §5). Requests using
+   `.force_addr(...)` bypass cached `Alt-Svc` routing. For load-balanced
+   origins the service must match the original host and effective port.
 4. The `ma` parameter sets an alternative's lifetime in seconds (default 24 hours).
    The name is case-insensitive. Quoted numbers also accept quoted-pairs,
    so `ma=0`, `ma="0"` and `ma="\0"` expire the alternative immediately.
+   `persist=1` is recognized and other `persist` values are ignored per RFC 7838 §3.1
+   (aioduct does not currently perform OS network-change cache clearing).
    The client subtracts the response age using `Age`, `Date` and the time
    between request dispatch and response receipt. For HTTP/3 the clock starts
    at the first successful write of request HEADERS, after QUIC grants stream
    credit. Other fresh alternatives on the same line remain eligible in the
    advertised order.
-5. Except on a 421 response, `Alt-Svc: clear` removes cached entries, reverting to TCP for that origin.
+5. Except on a 421 response, `Alt-Svc: clear` — or any syntactically valid
+   `Alt-Svc` field containing only unsupported ALPN tokens (such as `h3-29`) —
+   replaces and removes cached entries, reverting to TCP for that origin.
+   ALPN protocol identifiers follow RFC 7838 §3 canonical percent-encoding
+   (uppercase hex digits; valid token characters other than `%` must not be
+   percent-encoded).
 
 An engine and its clones share a cache of up to **5,000 advertised
-alternatives** across all origins. Each recognized service counts once,
-including HTTP/1.1 and HTTP/2 alternatives. At capacity, a new advertisement
-evicts the earliest written services first. Looking up a service preserves
+alternatives** across all origins. Each supported service counts once,
+including HTTP/1.1 (`http%2F1.1`) and HTTP/2 (`h2`) alternatives. A single
+oversized field retains its first 5,000 highest-preference entries. At
+capacity, a new advertisement evicts from the earliest-written origin first,
+trimming lower-preference tail entries before higher-preference ones. Looking up a service preserves
 its position. A replacement moves its origin's new list to the newest end
 in the order received. If an origin loses its last HTTP/3 alternative,
 its next automatic request in Alt-Svc mode uses TCP. The connection pool
@@ -317,7 +328,14 @@ origin. Certificate validation uses the origin hostname in all cases.
 If DNS or the QUIC handshake fails, the attempt returns its error.
 
 For ordinary origins, an automatic request with time remaining can continue
-over TCP after DNS or QUIC setup fails. Managed origins follow the
+over TCP after DNS failure or a connectivity-level QUIC setup failure
+(`ConnectTimeout` during admission or dial, UDP refusal/unreachable,
+local address-family unavailability, QUIC handshake timeout, reset, or
+`CONNECTION_REFUSED`). TLS certificate, identity, ALPN, and other fatal QUIC
+protocol errors fail closed rather than downgrading to TCP (RFC 7838 §2.4),
+including on `HTTPS` service-binding-refined `Alt-Svc` endpoints, and
+unmanaged QUIC Happy Eyeballs stops immediately on fatal handshake errors
+instead of dialing remaining candidate IPs. Managed origins follow the
 [endpoint selection rules](#endpoint-selection). If the request or first-byte
 deadline has expired, the client returns the corresponding timeout.
 Each new request can try the
@@ -326,7 +344,13 @@ deadlines. If a failed dial still holds the last physical slot during
 disposal, the next request follows its configured pool wait and connect
 deadline. A persistently unreachable service can add a handshake timeout to
 each automatic request before TCP fallback.
-[RFC 9114 §§3.1–3.1.1](https://www.rfc-editor.org/rfc/rfc9114#section-3.1)
+[RFC 9114 §§3.1–3.1.1](https://www.rfc-editor.org/rfc/rfc9114#section-3.1) · [RFC 7838 §2.4](https://www.rfc-editor.org/rfc/rfc7838#section-2.4)
+
+Per RFC 7838 §2.3 and RFC 9114 §3.2, enabling `.alt_svc_h3(true)` with
+`.tls_sni(false)` fails `build()` with `AioductError::InvalidConfig`. With
+`.http3(true)` and `.tls_sni(false)`, HTTP/3 requests to domain names fail
+closed with `AioductError::InvalidConfig` before dialing while IP-literal
+requests remain allowed.
 
 An explicit request and an automatic request can share an existing QUIC
 connection when both select the same endpoint and pool key and a stream
@@ -352,11 +376,14 @@ in the list. A field containing only an invalid port such as
 `h3=":bad-port"` leaves the cached list intact.
 [RFC 9110 §5.2](https://www.rfc-editor.org/rfc/rfc9110#section-5.2) · [RFC 7838 §3](https://www.rfc-editor.org/rfc/rfc7838#section-3)
 
-When a coalesced connection returns 421, the pool also excludes that
-connection for the rejected origin. An eligible retry can select a remaining
-service or the origin within the existing retry budget and deadline.
-The forwarding API passes the upstream field downstream without learning
-new advertisements from the response.
+When a coalesced connection or an `Alt-Svc` alternative service returns 421,
+the pool excludes the rejected alias (when coalesced) and removes the rejected
+advertisement for that origin. An eligible configured retry can retry once
+(including for non-idempotent methods with a reproducible body) on a remaining
+service or the origin within the existing retry budget and deadline (RFC 7838 §6).
+The forwarding API passes the upstream `Alt-Svc` field downstream without
+learning new advertisements from the response, and strips inbound `Alt-Used`
+headers on request ingress by default.
 [Retry policy](retry.md#what-gets-retried)
 
 If a peer closes an established HTTP/3 connection, the next request uses the

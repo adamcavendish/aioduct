@@ -13,9 +13,12 @@ use http::header::ALT_SVC;
 use http_body_util::{BodyExt as _, Full};
 use tokio::net::{TcpListener, UdpSocket};
 
-use aioduct::runtime::TokioRuntime;
 use aioduct::runtime::tokio_rt::TcpConnector;
-use aioduct::{HttpEngine, Resolve, ResolvePlan, ResolveRequest};
+use aioduct::runtime::{ConnectorSend, RuntimePoll, TokioRuntime};
+#[cfg(feature = "smol")]
+use aioduct::runtime::{SmolRuntime, smol_rt};
+use aioduct::tls::RustlsConnector;
+use aioduct::{AioductError, HttpEngine, Resolve, ResolvePlan, ResolveRequest};
 
 struct H3AttemptResolver {
     h3_port: u16,
@@ -1590,5 +1593,337 @@ async fn always_h3_connect_failure_does_not_fall_back_to_tcp() {
             > 0
     );
     assert_eq!((tcp_counter.connections(), tcp_counter.requests()), (0, 0));
+    drop(silent_udp);
+}
+
+struct UntrustedAltSvcPeers {
+    untrusted_h3: SocketAddr,
+    h3_count: aioduct_test_server::ConnectionCounter,
+    tcp_addr: SocketAddr,
+    tcp_cert: rustls::pki_types::CertificateDer<'static>,
+    tcp_count: aioduct_test_server::ConnectionCounter,
+}
+
+impl UntrustedAltSvcPeers {
+    async fn start() -> Self {
+        let (untrusted_h3, _untrusted_cert, h3_count) = aioduct_test_server::h3::h3_server().await;
+        let h3_port = untrusted_h3.port();
+        let (tcp_addr, tcp_cert, tcp_count) =
+            aioduct_test_server::tls::tls_server_with(&[b"http/1.1"], move |_req| async move {
+                Ok::<_, Infallible>(
+                    http::Response::builder()
+                        .header(ALT_SVC, format!(r#"h3=":{h3_port}""#))
+                        .body(Full::new(Bytes::from_static(b"tcp")))
+                        .unwrap(),
+                )
+            })
+            .await;
+        Self {
+            untrusted_h3,
+            h3_count,
+            tcp_addr,
+            tcp_cert,
+            tcp_count,
+        }
+    }
+}
+
+//= references/rfc/rfc7838.txt#section-2.1
+//= type=test
+//# Clients MUST have reasonable assurances that the alternative service
+//# is under control of and valid for the whole origin.  This mitigates
+//# the attack described in Section 9.2.
+//
+//= references/rfc/rfc7838.txt#section-2.4
+//= type=test
+//# Furthermore, if the connection to the alternative service fails or is
+//# unresponsive, the client MAY fall back to using the origin or another
+//# alternative service.  Note, however, that this could be the basis of
+//# a downgrade attack, thus losing any enhanced security properties of
+//# the alternative service.
+//
+//= references/rfc/rfc9114.txt#section-3.1
+//= type=test
+//# Upon receiving a
+//# server certificate in the TLS handshake, the client MUST verify that
+//# the certificate is an acceptable match for the URI's origin server
+//# using the process described in Section 4.3.4 of [HTTP].  If the
+//# certificate cannot be verified with respect to the URI's origin
+//# server, the client MUST NOT consider the server authoritative for
+//# that origin.
+async fn check_unmanaged_alt_svc_does_not_downgrade_to_tcp_on_tls_certificate_error<
+    R: RuntimePoll,
+    C: ConnectorSend + Default,
+>(
+    peers: UntrustedAltSvcPeers,
+) {
+    let h3_port = peers.untrusted_h3.port();
+    let untrusted_h3 = peers.untrusted_h3;
+    let tcp_addr = peers.tcp_addr;
+    let tls = RustlsConnector::new(aioduct_test_server::tls::make_client_config(
+        &peers.tcp_cert,
+    ));
+    let client = HttpEngine::<R, C>::builder()
+        .tls(tls)
+        .alt_svc_h3(true)
+        .http3_config(super::loopback_quic_config())
+        .resolver(move |req: ResolveRequest| async move {
+            let addr = if req.port == h3_port {
+                untrusted_h3
+            } else {
+                tcp_addr
+            };
+            Ok(vec![addr])
+        })
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let url = format!("https://localhost:{}/test", tcp_addr.port());
+    let seed = client.get(&url).unwrap().send().await.unwrap();
+    assert_eq!(seed.version(), Version::HTTP_11);
+    seed.bytes().await.unwrap();
+
+    // Second request uses Alt-Svc -> untrusted H3 cert must fail closed with TLS error,
+    // NEVER silently downgrading to TCP.
+    let err = client.get(&url).unwrap().send().await.unwrap_err();
+    assert!(
+        err.is_tls(),
+        "untrusted Alt-Svc peer must surface TLS error without TCP downgrade, got {err:?}"
+    );
+    assert_eq!(
+        (peers.tcp_count.requests(), peers.h3_count.requests()),
+        (1, 0)
+    );
+}
+
+#[tokio::test]
+async fn tokio_unmanaged_alt_svc_does_not_downgrade_to_tcp_on_tls_certificate_error() {
+    let peers = UntrustedAltSvcPeers::start().await;
+    check_unmanaged_alt_svc_does_not_downgrade_to_tcp_on_tls_certificate_error::<
+        TokioRuntime,
+        TcpConnector,
+    >(peers)
+    .await;
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn smol_unmanaged_alt_svc_does_not_downgrade_to_tcp_on_tls_certificate_error() {
+    let host = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let peers = host.block_on(UntrustedAltSvcPeers::start());
+    smol::block_on(
+        check_unmanaged_alt_svc_does_not_downgrade_to_tcp_on_tls_certificate_error::<
+            SmolRuntime,
+            smol_rt::TcpConnector,
+        >(peers),
+    );
+}
+
+#[tokio::test]
+async fn tokio_unmanaged_quic_happy_eyeballs_stops_on_fatal_tls_error_without_dialing_second_ip() {
+    let (untrusted_h3, _bad_cert, _) = aioduct_test_server::h3::h3_server().await;
+    let (trusted_h3, good_cert, trusted_count) = aioduct_test_server::h3::h3_server().await;
+    let tls = RustlsConnector::new(aioduct_test_server::tls::make_client_config(&good_cert));
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .tls(tls)
+        .http3(true)
+        .http3_config(super::loopback_quic_config())
+        .resolve_to_addrs("localhost", &[untrusted_h3, trusted_h3])
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let err = client
+        .get("https://localhost/check")
+        .unwrap()
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        err.is_tls(),
+        "expected fatal QUIC TLS certificate error, got {err:?}"
+    );
+    assert_eq!(
+        trusted_count.connections(),
+        0,
+        "fatal TLS handshake error on first IP must not fall through to second IP"
+    );
+}
+
+//= references/rfc/rfc7838.txt#section-2.3
+//= type=test
+//# A client MUST NOT use a TLS-based alternative service unless the
+//# client supports TLS Server Name Indication (SNI).
+//
+//= references/rfc/rfc9114.txt#section-3.2
+//= type=test
+//# HTTP/3 clients MUST support a mechanism to indicate the
+//# target host to the server during the TLS handshake.  If the server is
+//# identified by a domain name ([DNS-TERMS]), clients MUST send the
+//# Server Name Indication (SNI; [RFC6066]) TLS extension unless an
+//# alternative mechanism to indicate the target host is used.
+async fn check_tls_sni_false_rejects_alt_svc_at_build_and_domain_h3_before_dns_while_allowing_ip_literal<
+    R: RuntimePoll,
+    C: ConnectorSend + Default,
+>(
+    h3_addr: SocketAddr,
+    h3_count: aioduct_test_server::ConnectionCounter,
+) {
+    for err in [
+        HttpEngine::<R, C>::builder()
+            .tls(RustlsConnector::danger_accept_invalid_certs())
+            .alt_svc_h3(true)
+            .tls_sni(false)
+            .build()
+            .expect_err("alt_svc_h3(true) + tls_sni(false) must fail build per RFC 7838 §2.3"),
+        HttpEngine::<R, C>::builder()
+            .tls(RustlsConnector::danger_accept_invalid_certs())
+            .http3(true)
+            .alt_svc_h3(true)
+            .tls_sni(false)
+            .build()
+            .expect_err(
+                "http3(true) + alt_svc_h3(true) + tls_sni(false) must fail build per RFC 7838 §2.3",
+            ),
+    ] {
+        assert!(
+            matches!(
+                err,
+                AioductError::InvalidConfig {
+                    field: "tls_sni",
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    let dns_lookups = Arc::new(AtomicUsize::new(0));
+    let dns_lookups_resolver = Arc::clone(&dns_lookups);
+    let client = HttpEngine::<R, C>::builder()
+        .tls(RustlsConnector::danger_accept_invalid_certs())
+        .http3(true)
+        .tls_sni(false)
+        .http3_config(super::loopback_quic_config())
+        .resolver(move |_req: ResolveRequest| {
+            dns_lookups_resolver.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(vec![h3_addr]) }
+        })
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let domain_err = client
+        .get(&format!("https://domain.example:{}/", h3_addr.port()))
+        .unwrap()
+        .send()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            domain_err.inner().unwrap_or(&domain_err),
+            AioductError::InvalidConfig {
+                field: "tls_sni",
+                ..
+            }
+        ),
+        "domain-name H3 with tls_sni(false) must fail closed per RFC 9114 §3.2: {domain_err:?}"
+    );
+    assert_eq!(
+        dns_lookups.load(Ordering::SeqCst),
+        0,
+        "domain-name H3 with tls_sni(false) must fail closed before DNS resolution"
+    );
+    assert_eq!(h3_count.connections(), 0);
+
+    // IP literals do not identify the server by a domain name, so HTTP/3 still works.
+    let ip_resp = client
+        .get(&format!("https://{h3_addr}/"))
+        .unwrap()
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ip_resp.version(), Version::HTTP_3);
+    ip_resp.bytes().await.unwrap();
+    assert_eq!(h3_count.requests(), 1);
+}
+
+#[tokio::test]
+async fn tokio_tls_sni_false_rejects_alt_svc_at_build_and_domain_h3_before_dns_while_allowing_ip_literal()
+ {
+    let (h3_addr, _, h3_count) = aioduct_test_server::h3::h3_server().await;
+    check_tls_sni_false_rejects_alt_svc_at_build_and_domain_h3_before_dns_while_allowing_ip_literal::<
+        TokioRuntime,
+        TcpConnector,
+    >(h3_addr, h3_count)
+    .await;
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn smol_tls_sni_false_rejects_alt_svc_at_build_and_domain_h3_before_dns_while_allowing_ip_literal()
+{
+    let host = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let (h3_addr, _, h3_count) = host.block_on(aioduct_test_server::h3::h3_server());
+    smol::block_on(
+        check_tls_sni_false_rejects_alt_svc_at_build_and_domain_h3_before_dns_while_allowing_ip_literal::<
+            SmolRuntime,
+            smol_rt::TcpConnector,
+        >(h3_addr, h3_count),
+    );
+}
+
+//= references/rfc/rfc9114.txt#section-3.1
+//= type=test
+//# Connectivity problems (e.g., blocking UDP) can result in a failure to
+//# establish a QUIC connection; clients SHOULD attempt to use TCP-based
+//# versions of HTTP in this case.
+#[tokio::test]
+async fn tokio_finite_cap_unmanaged_alt_svc_connect_timeout_falls_back_to_tcp() {
+    let silent_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let silent_port = silent_udp.local_addr().unwrap().port();
+    let (tcp_addr, tcp_count, _) = alt_svc_tcp_server(silent_port, &[b"http/1.1"]).await;
+    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        .tls(RustlsConnector::danger_accept_invalid_certs())
+        .alt_svc_h3(true)
+        .http3_config(super::loopback_quic_config())
+        .pool_max_connections_per_key(1)
+        .pool_max_waiters(4)
+        .pool_connection_wait_timeout(Duration::from_secs(2))
+        .connect_timeout(Duration::from_millis(200))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let url = format!("https://{tcp_addr}/test");
+    let seed = client.get(&url).unwrap().send().await.unwrap();
+    assert_eq!(seed.version(), Version::HTTP_11);
+    seed.bytes().await.unwrap();
+
+    // Two concurrent requests share the single finite-cap H3 slot against a
+    // blackholed UDP peer: both the dialer and the queued waiter hit
+    // ConnectTimeout and fall back to TCP cleanly (draining bodies inside the
+    // join so the single HTTP/1.1 TCP connection is released for the waiter).
+    let fetch = || async {
+        let resp = client.get(&url).unwrap().send().await?;
+        let version = resp.version();
+        let body = resp.text().await?;
+        Ok::<_, AioductError>((version, body))
+    };
+    let (r1, r2) = tokio::join!(fetch(), fetch());
+    let (v1, b1) = r1.expect("first finite-cap Alt-Svc request must fall back to TCP");
+    let (v2, b2) = r2.expect("queued finite-cap Alt-Svc waiter must fall back to TCP");
+    assert_eq!((v1, b1.as_str()), (Version::HTTP_11, "tcp"));
+    assert_eq!((v2, b2.as_str()), (Version::HTTP_11, "tcp"));
+    assert_eq!(tcp_count.requests(), 3);
     drop(silent_udp);
 }

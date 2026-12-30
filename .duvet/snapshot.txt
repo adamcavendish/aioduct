@@ -1866,11 +1866,38 @@ SPECIFICATION: references/rfc/rfc7766.txt
     TEXT[!SHOULD,implementation,test]:    likely that all the data will be transmitted in a single TCP segment.
 
 SPECIFICATION: references/rfc/rfc7838.txt
+  SECTION: [Host Authentication](#section-2.1)
+    TEXT[!MUST,implementation,test]:    Clients MUST have reasonable assurances that the alternative service
+    TEXT[!MUST,implementation,test]:    is under control of and valid for the whole origin.  This mitigates
+    TEXT[!MUST,implementation,test]:    the attack described in Section 9.2.
+
+  SECTION: [Requiring Server Name Indication](#section-2.3)
+    TEXT[!MUST,implementation,test]:    A client MUST NOT use a TLS-based alternative service unless the
+    TEXT[!MUST,implementation,test]:    client supports TLS Server Name Indication (SNI).
+
+  SECTION: [Using Alternative Services](#section-2.4)
+    TEXT[!MAY,implementation,test]:    Furthermore, if the connection to the alternative service fails or is
+    TEXT[!MAY,implementation,test]:    unresponsive, the client MAY fall back to using the origin or another
+    TEXT[!MAY,implementation,test]:    alternative service.  Note, however, that this could be the basis of
+    TEXT[!MAY,implementation,test]:    a downgrade attack, thus losing any enhanced security properties of
+    TEXT[!MAY,implementation,test]:    the alternative service.
+    TEXT[!MUST,implementation,test]: If the connection to the alternative
+    TEXT[!MUST,implementation,test]:    service does not negotiate the expected protocol (for example, ALPN
+    TEXT[!MUST,implementation,test]:    fails to negotiate h2, or an Upgrade request to h2c is not accepted),
+    TEXT[!MUST,implementation,test]:    the connection to the alternative service MUST be considered to have
+    TEXT[!MUST,implementation,test]:    failed.
+
   SECTION: [The Alt-Svc HTTP Header Field](#section-3)
     TEXT[implementation,test]:    A field value containing the special value "clear" indicates that the
     TEXT[implementation,test]:    origin requests all alternatives for that origin to be invalidated
     TEXT[implementation,test]:    (including those specified in the same response, in case of an
     TEXT[implementation,test]:    invalid reply containing both "clear" and alternative services).
+    TEXT[!MUST,implementation,test]:    1.  Octets in the ALPN protocol name MUST NOT be percent-encoded if
+    TEXT[!MUST,implementation,test]:        they are valid token characters except "%", and
+    TEXT[!MUST,implementation,test]:    2.  When using percent-encoding, uppercase hex digits MUST be used.
+    TEXT[implementation,test]:    When multiple values are present, the order of the values reflects
+    TEXT[implementation,test]:    the server's preference (with the first value being the most
+    TEXT[implementation,test]:    preferred alternative).
     TEXT[!MUST,implementation,test]: Unknown parameters MUST be ignored.  That
     TEXT[!MUST,implementation,test]:    is, the values (alt-value) they appear in MUST be processed as if the
     TEXT[!MUST,implementation,test]:    unknown parameter was not present.
@@ -1884,11 +1911,21 @@ SPECIFICATION: references/rfc/rfc7838.txt
     TEXT[implementation,test]:    When an Alt-Svc response header field is received from an origin, its
     TEXT[implementation,test]:    value invalidates and replaces all cached alternative services for
     TEXT[implementation,test]:    that origin.
+    TEXT[!MUST,implementation,test]:    This specification only defines a single value for "persist".
+    TEXT[!MUST,implementation,test]:    Clients MUST ignore "persist" parameters with values other than "1".
+
+  SECTION: [The Alt-Used HTTP Header Field](#section-5)
+    TEXT[implementation,test]:    Alt-Used     = uri-host [ ":" port ]
+    TEXT[!SHOULD,implementation,test]:    When using an alternative service, clients SHOULD include an Alt-Used
+    TEXT[!SHOULD,implementation,test]:    header field in all requests.
 
   SECTION: [The 421 (Misdirected Request) HTTP Status Code](#section-6)
     TEXT[!MUST,implementation,test]:    Clients receiving 421 (Misdirected Request) from an alternative
     TEXT[!MUST,implementation,test]:    service MUST remove the corresponding entry from its alternative
     TEXT[!MUST,implementation,test]:    service cache (see Section 2.2) for that origin.
+    TEXT[!MAY,implementation,test]: Regardless of the
+    TEXT[!MAY,implementation,test]:    idempotency of the request method, they MAY retry the request, either
+    TEXT[!MAY,implementation,test]:    at another alternative server, or at the origin.
     TEXT[!MUST,implementation,test]:    An Alt-Svc header field in a 421 (Misdirected Request) response MUST
     TEXT[!MUST,implementation,test]:    be ignored.
 
@@ -3536,6 +3573,18 @@ SPECIFICATION: references/rfc/rfc9113.txt
     TEXT[!MAY,implementation,test]:    Section 15.5.20 of [HTTP]).
 
 SPECIFICATION: references/rfc/rfc9114.txt
+  SECTION: [Discovering an HTTP/3 Endpoint](#section-3.1)
+    TEXT[!MUST,implementation,test]: Upon receiving a
+    TEXT[!MUST,implementation,test]:    server certificate in the TLS handshake, the client MUST verify that
+    TEXT[!MUST,implementation,test]:    the certificate is an acceptable match for the URI's origin server
+    TEXT[!MUST,implementation,test]:    using the process described in Section 4.3.4 of [HTTP].  If the
+    TEXT[!MUST,implementation,test]:    certificate cannot be verified with respect to the URI's origin
+    TEXT[!MUST,implementation,test]:    server, the client MUST NOT consider the server authoritative for
+    TEXT[!MUST,implementation,test]:    that origin.
+    TEXT[!SHOULD,implementation,test]:    Connectivity problems (e.g., blocking UDP) can result in a failure to
+    TEXT[!SHOULD,implementation,test]:    establish a QUIC connection; clients SHOULD attempt to use TCP-based
+    TEXT[!SHOULD,implementation,test]:    versions of HTTP in this case.
+
   SECTION: [Other Schemes](#section-3.1.2)
     TEXT[!MUST,implementation,test]:    Prior to making requests for an origin whose scheme is not "https",
     TEXT[!MUST,implementation,test]:    the client MUST ensure the server is willing to serve that scheme.
@@ -3548,6 +3597,11 @@ SPECIFICATION: references/rfc/rfc9114.txt
     TEXT[!MUST,implementation,test]:    alternative mechanism to indicate the target host is used.
     TEXT[implementation,test]:    During connection establishment, HTTP/3 support is indicated by
     TEXT[implementation,test]:    selecting the ALPN token "h3" in the TLS handshake.
+
+  SECTION: [Connection Reuse](#section-3.3)
+    TEXT[!MUST,implementation,test]:    If the certificate is not acceptable with regard to the new origin
+    TEXT[!MUST,implementation,test]:    for any reason, the connection MUST NOT be reused and a new
+    TEXT[!MUST,implementation,test]:    connection SHOULD be established for the new origin.
 
   SECTION: [HTTP Message Framing](#section-4.1)
     TEXT[!MAY,implementation,test]:    A response MAY consist of multiple messages when and only when one or

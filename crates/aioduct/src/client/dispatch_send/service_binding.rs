@@ -14,6 +14,8 @@ use crate::error::AioductError;
 use crate::error::{HttpProtocolError, HttpProtocolVersion};
 #[cfg(feature = "http3")]
 use crate::h3_transport::H3Acquisition;
+#[cfg(feature = "http3")]
+use crate::http_field::is_ip_literal;
 use crate::observer::{AttemptObserver, Observer};
 #[cfg(feature = "http3")]
 use crate::pool::canonical_host;
@@ -38,7 +40,7 @@ use super::super::replay::{RequestReplayPolicy, StaleReplayBudget};
 use super::super::resolve::ServiceBindingLookupOutcome;
 #[cfg(feature = "http3")]
 use super::super::service_binding::{
-    AltSvcHttpsDecision, CanonicalEndpoint, is_ip_literal, plan_alt_svc_h3_candidates,
+    AltSvcHttpsDecision, CanonicalEndpoint, plan_alt_svc_h3_candidates,
     request_allows_opportunistic_h3,
 };
 use super::super::service_binding::{

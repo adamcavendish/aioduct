@@ -130,6 +130,11 @@ impl RustlsConnector {
     //# client would perform when forming a new TLS connection for the host
     //# in the URI.
     //
+    //= references/rfc/rfc9114.txt#section-3.3
+    //# If the certificate is not acceptable with regard to the new origin
+    //# for any reason, the connection MUST NOT be reused and a new
+    //# connection SHOULD be established for the new origin.
+    //
     //= references/rfc/rfc9110.txt#section-4.3.4
     //# In general, a client MUST verify the service identity using the
     //# verification process defined in Section 6 of [RFC6125].  The client
@@ -197,6 +202,10 @@ impl RustlsConnector {
     }
 
     /// Create a connector with WebPKI roots, extra CAs, and a client identity for mutual TLS.
+    ///
+    /// Connectors configured with a client identity use exact-origin pooling
+    /// and do not coalesce connections across origins (RFC 9001 §4.4,
+    /// RFC 9114 §3.3).
     pub fn with_identity(
         certs: &[Certificate],
         identity: Identity,
@@ -209,6 +218,10 @@ impl RustlsConnector {
     }
 
     /// Create a connector with identity and specific TLS versions.
+    ///
+    /// Connectors configured with a client identity use exact-origin pooling
+    /// and do not coalesce connections across origins (RFC 9001 §4.4,
+    /// RFC 9114 §3.3).
     pub fn with_identity_versioned(
         certs: &[Certificate],
         identity: Identity,
@@ -325,6 +338,12 @@ impl RustlsConnector {
                     )
                 }
             };
+        // Cross-origin coalescing must be disabled when client authentication
+        // (mTLS) is configured: a connection authenticated with a client
+        // certificate must not be shared across origins, and QUIC/TLS 1.3
+        // forbids post-handshake client authentication (RFC 9001 §4.4,
+        // RFC 9114 §3.3).
+        let has_identity = identity.is_some();
         let mut config = match identity {
             Some((certs, key)) => builder
                 .with_client_auth_cert(certs, key)
@@ -334,7 +353,7 @@ impl RustlsConnector {
         Self::set_default_alpn(&mut config);
         Ok(Self {
             config: Arc::new(config),
-            coalescing_verifier,
+            coalescing_verifier: (!has_identity).then_some(coalescing_verifier).flatten(),
         })
     }
 

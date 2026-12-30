@@ -59,7 +59,7 @@ By default, aioduct retries on:
 - **429 Too Many Requests** — rate limiting responses (when `retry_on_status` is true)
 - **408 Request Timeout** and **425 Too Early** — retried for idempotent requests (when `retry_on_status` is true)
 
-These status rules apply to idempotent methods (GET, HEAD, PUT, DELETE, OPTIONS and TRACE). A configured policy with status retries enabled also allows one recovery from a **421 Misdirected Request** received on a coalesced HTTP/2 or HTTP/3 connection. An empty or buffered body can be sent on a different eligible connection, including for POST or PATCH. A one-shot upload receives the original 421 and its response body. A second 421 is returned to the caller. [RFC 9110 §15.5.20](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.20)
+These status rules apply to idempotent methods (GET, HEAD, PUT, DELETE, OPTIONS and TRACE). A configured policy with status retries enabled also allows one recovery from a **421 Misdirected Request** received on a coalesced HTTP/2 or HTTP/3 connection or an HTTP/3 `Alt-Svc` alternative service. An empty or buffered body can be sent on a different eligible connection, remaining alternative service, or origin, including for POST or PATCH. A one-shot upload receives the original 421 and its response body. A second 421 is returned to the caller. [RFC 9110 §15.5.20](https://www.rfc-editor.org/rfc/rfc9110#section-15.5.20) · [RFC 7838 §6](https://www.rfc-editor.org/rfc/rfc7838#section-6)
 
 The classifier can decline recovery. `max_retries` and the shared retry budget apply. With no configured retry policy, the client returns the original 421. In every case the pool remembers which connection rejected that origin. [Connection coalescing](connection_pool.md#connection-coalescing)
 
