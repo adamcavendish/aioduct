@@ -23,7 +23,11 @@
 )))]
 compile_error!("aioduct: enable at least one runtime feature: tokio, smol, compio, or wasi-p2");
 
-#[cfg(all(feature = "http3", not(feature = "rustls")))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "http3",
+    not(feature = "rustls")
+))]
 compile_error!("aioduct: the `http3` feature currently requires the `rustls` TLS backend feature");
 
 #[cfg(all(

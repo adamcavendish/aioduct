@@ -261,12 +261,12 @@ impl RetryDispatch {
     }
 }
 
-pub(super) struct CoalescedRetryToken {
+pub(super) struct Recovery421RetryToken {
     pub(super) dispatch: RetryDispatch,
     budget: crate::retry::RetryBudget,
 }
 
-impl Drop for CoalescedRetryToken {
+impl Drop for Recovery421RetryToken {
     fn drop(&mut self) {
         if !self.dispatch.is_submitted() {
             self.budget.refund();
@@ -274,9 +274,27 @@ impl Drop for CoalescedRetryToken {
     }
 }
 
+/// Internal response-extension marker attached when an `Alt-Svc` HTTP/3
+/// exchange receives `421 Misdirected Request` (RFC 7838 §6).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AltSvcMisdirected;
+
+/// Internal request-extension marker indicating that the current attempt is a
+/// `421 Misdirected Request` recovery retry (coalesced or `Alt-Svc`) so
+/// dispatch activates the inherited recovery deadline even when no
+/// `RejectedAlias` is present.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Recovery421;
+
+struct Recovered421 {
+    attempt: u32,
+    rejected_alias: Option<Arc<crate::pool::RejectedAlias>>,
+}
+
 pub(crate) struct FinalizedRequestState {
-    /// The attempt reserved for the coalesced 421 and the alias to avoid thereafter.
-    pub(crate) rejected_alias: Option<(u32, Arc<crate::pool::RejectedAlias>)>,
+    /// The attempt reserved for a 421 recovery retry (coalesced or `Alt-Svc`)
+    /// and any coalesced alias to avoid thereafter.
+    recovered_421: Option<Recovered421>,
     method: Method,
     body: BodyReplayability,
     snapshot: Option<FinalizedRequestSnapshot>,
@@ -301,7 +319,7 @@ impl FinalizedRequestState {
             body,
             snapshot: None,
             pending_replay: None,
-            rejected_alias: None,
+            recovered_421: None,
             retry_attempt: 0,
             pending_retry_eligibility: false,
             pending_retry_reservation: None,
@@ -348,24 +366,54 @@ impl FinalizedRequestState {
         self.snapshot = None;
     }
 
+    pub(crate) fn record_421_recovery(
+        &mut self,
+        attempt: u32,
+        rejected_alias: Option<Arc<crate::pool::RejectedAlias>>,
+    ) {
+        self.recovered_421 = Some(Recovered421 {
+            attempt,
+            rejected_alias,
+        });
+    }
+
+    pub(crate) fn is_421_recovered(&self) -> bool {
+        self.recovered_421.is_some()
+    }
+
+    pub(crate) fn rejected_alias(&self) -> Option<Arc<crate::pool::RejectedAlias>> {
+        self.recovered_421
+            .as_ref()
+            .and_then(|recovered| recovered.rejected_alias.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recovered_421_attempt(&self) -> Option<u32> {
+        self.recovered_421
+            .as_ref()
+            .map(|recovered| recovered.attempt)
+    }
+
     /// Transfer responsibility for a reserved 421 retry token to the sending
     /// future while it signs, acquires a connection and waits for stream credit.
     pub(super) fn take_send_replay(
         &mut self,
     ) -> (
         Option<FinalizedRequestSnapshot>,
-        Option<CoalescedRetryToken>,
+        Option<Recovery421RetryToken>,
     ) {
-        let coalesced = self
-            .rejected_alias
+        let is_421_recovery = self
+            .recovered_421
             .as_ref()
-            .is_some_and(|(attempt, _)| Some(*attempt) == self.pending_retry_reservation);
+            .is_some_and(|recovered| Some(recovered.attempt) == self.pending_retry_reservation);
         let replay = self.take_pending_replay();
-        let token = if coalesced && replay.is_some() {
-            self.retry_budget.clone().map(|budget| CoalescedRetryToken {
-                dispatch: RetryDispatch::default(),
-                budget,
-            })
+        let token = if is_421_recovery && replay.is_some() {
+            self.retry_budget
+                .clone()
+                .map(|budget| Recovery421RetryToken {
+                    dispatch: RetryDispatch::default(),
+                    budget,
+                })
         } else {
             None
         };
@@ -584,7 +632,7 @@ pub(crate) struct RequestReplayPolicy {
 pub(crate) struct StaleReplayBudget {
     pub(super) peers: RecoveryPeers,
     reason: Option<ReplayReason>,
-    h2_request_returned: bool,
+    multiplex_request_returned: bool,
 }
 
 impl StaleReplayBudget {
@@ -616,14 +664,15 @@ impl StaleReplayBudget {
         policy: RequestReplayPolicy,
         version: http::Version,
     ) -> bool {
-        if self.h2_request_returned {
+        if self.multiplex_request_returned {
             return false;
         }
         match version {
-            http::Version::HTTP_2 => {
-                // A replay can itself encounter GOAWAY before Hyper submits it.
+            http::Version::HTTP_2 | http::Version::HTTP_3 => {
+                // A replay can itself encounter GOAWAY or pre-submit close before
+                // submission on a multiplexed HTTP/2 or HTTP/3 connection.
                 // Readmit that same request once, preserving any prior replay decision.
-                self.h2_request_returned = true;
+                self.multiplex_request_returned = true;
                 self.reason
                     .get_or_insert(ReplayReason::ExactRequestRecovered);
                 true
@@ -716,7 +765,7 @@ mod tests {
             let mut pooled = crate::pool::PooledConnection::new_h2(sender);
             let budget = crate::RetryBudget::new(1, 0);
             assert!(budget.try_withdraw());
-            let token = CoalescedRetryToken {
+            let token = Recovery421RetryToken {
                 dispatch: RetryDispatch::default(),
                 budget: budget.clone(),
             };
@@ -1049,5 +1098,23 @@ mod tests {
             RequestReplayPolicy::new(&Method::POST, BodyReplayability::Replayable),
             ReplayReason::ProvenUnprocessed,
         ));
+    }
+
+    #[test]
+    fn stale_replay_budget_grants_one_time_returned_request_readmission_for_h2_and_h3() {
+        let policy = RequestReplayPolicy::new(&Method::POST, BodyReplayability::Replayable);
+        for version in [http::Version::HTTP_2, http::Version::HTTP_3] {
+            let mut budget = StaleReplayBudget::default();
+            assert!(budget.claim(policy, ReplayReason::ProvenUnprocessed));
+            assert!(
+                budget.claim_returned(policy, version),
+                "expected one-time returned-request readmission for {version:?}"
+            );
+            assert_eq!(budget.reason(), Some(ReplayReason::ProvenUnprocessed));
+            assert!(
+                !budget.claim_returned(policy, version),
+                "second returned-request readmission must be denied for {version:?}"
+            );
+        }
     }
 }

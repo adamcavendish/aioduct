@@ -157,6 +157,12 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
         // compared with consuming the same response without a cache.
         let result = match result {
             Ok(mut pending) => {
+                // Strip internal markers unconditionally so they never leak on
+                // responses returned via no-retry (`send_once`) or retry paths.
+                pending
+                    .response
+                    .extensions_mut()
+                    .remove::<crate::client::AltSvcMisdirected>();
                 if let Some(observation) = &observation {
                     observation.observe_headers(pending.info());
                     pending.response = observation.count_original_data(pending.response);
@@ -368,7 +374,7 @@ fn handle_retry_outcome<M: ExecutionMode>(
         RetryStepOutcome::ReturnResponse(resp) => ControlFlow::Break(Ok(resp)),
         RetryStepOutcome::RetryResponse {
             mut response,
-            coalesced_421,
+            misdirected_421,
         } => {
             if let Some(observer) = attempt_observer {
                 observer.response_disposition(
@@ -383,7 +389,7 @@ fn handle_retry_outcome<M: ExecutionMode>(
                 );
             }
             let cleanup = attempt_observer.and_then(|observer| observer.cleanup(current_attempt));
-            if coalesced_421 {
+            if misdirected_421 {
                 let (result, bytes) = discard_ready_frames(&mut response.response);
                 if let Some(cleanup) = cleanup {
                     let state = match &result {

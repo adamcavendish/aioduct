@@ -14,13 +14,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use http::StatusCode;
 use http::uri::Scheme;
-use http::{Request, StatusCode, Uri, Version};
+use http::{Request, Uri, Version};
 use http_body::Body as _;
 
 use crate::body::ObserveRequestBodyMode;
 use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeToken;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::http_field::ALT_USED;
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
     AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase, Observer,
@@ -50,6 +54,8 @@ use super::dispatch_machine::{
 };
 use super::h2_peer_settings::H2PeerSettingsRequirement;
 use super::proxy_connect::ProxyMode;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use super::replay::AltSvcMisdirected;
 use super::replay::{RequestReplayPolicy, StaleReplayBudget};
 use super::request_replay::ReplayableRequestHead;
 use super::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline, HttpEngine, HttpEngineCore};
@@ -86,6 +92,55 @@ impl Drop for LocalH1SendGuard {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) struct SavedAltUsed(Vec<http::HeaderValue>);
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) fn apply_alt_used<B>(
+    request: &mut Request<B>,
+    key: &PoolKey,
+    used_alt_svc: bool,
+) -> Option<SavedAltUsed> {
+    if !used_alt_svc {
+        return None;
+    }
+    let (host, port) = key.h3_endpoint.as_ref()?;
+    let value = crate::alt_svc::format_alt_used_value(host, *port)?;
+    let previous: Vec<_> = request
+        .headers()
+        .get_all(&ALT_USED)
+        .iter()
+        .cloned()
+        .collect();
+    request.headers_mut().insert(ALT_USED, value);
+    Some(SavedAltUsed(previous))
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) fn restore_alt_used<B>(request: &mut Request<B>, saved: Option<SavedAltUsed>) {
+    let Some(SavedAltUsed(previous)) = saved else {
+        return;
+    };
+    request.headers_mut().remove(&ALT_USED);
+    for value in previous {
+        request.headers_mut().append(ALT_USED, value);
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) fn observe_h3_alt_svc_response<B>(
+    core: &HttpEngineCore<crate::body::BoxBodySend>,
+    key: &PoolKey,
+    used_alt_svc: bool,
+    resp: &mut Response<B>,
+) {
+    core.alt_svc_cache
+        .observe_h3_response(key, used_alt_svc, resp.status());
+    if used_alt_svc && resp.status() == StatusCode::MISDIRECTED_REQUEST {
+        resp.extensions_mut().insert(AltSvcMisdirected);
+    }
+}
+
 /// Mode-specific transport hooks shared across pooled and fresh dispatch paths.
 ///
 /// Async hooks take only a single lifetime (`&mut PooledConnection`) so that
@@ -94,6 +149,7 @@ pub(super) trait DispatchTransportMode<R: RuntimeCompletion>:
     FinishResponseMode<R> + TimeoutBodyMode + ObserveRequestBodyMode
 {
     type SendGuard;
+    type SavedAltUsed;
 
     fn record_pooled_checkout(
         core: &HttpEngineCore<Self::BoxBody>,
@@ -112,11 +168,21 @@ pub(super) trait DispatchTransportMode<R: RuntimeCompletion>:
         request: &mut Request<Self::BoxBody>,
     );
 
-    fn observe_h3_response(
-        core: &HttpEngineCore<Self::BoxBody>,
+    fn apply_alt_used(
+        conn: &PooledConnection<Self::BoxBody>,
         key: &PoolKey,
         h3_advertised: bool,
-        status: StatusCode,
+        request: &mut Request<Self::BoxBody>,
+    ) -> Self::SavedAltUsed;
+
+    fn restore_alt_used(request: &mut Request<Self::BoxBody>, saved: Self::SavedAltUsed);
+
+    fn observe_h3_response(
+        core: &HttpEngineCore<Self::BoxBody>,
+        conn: &PooledConnection<Self::BoxBody>,
+        key: &PoolKey,
+        h3_advertised: bool,
+        resp: &mut Response<ResponseBody<Self>>,
     );
 
     fn should_measure_tcp(
@@ -165,6 +231,10 @@ pub(super) trait DispatchTransportMode<R: RuntimeCompletion>:
 
 impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
     type SendGuard = ();
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    type SavedAltUsed = Option<SavedAltUsed>;
+    #[cfg(not(all(feature = "http3", feature = "rustls")))]
+    type SavedAltUsed = ();
 
     #[inline]
     fn record_pooled_checkout(
@@ -208,17 +278,48 @@ impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
     }
 
     #[inline]
-    fn observe_h3_response(
-        core: &HttpEngineCore<Self::BoxBody>,
+    fn apply_alt_used(
+        conn: &PooledConnection<Self::BoxBody>,
         key: &PoolKey,
         h3_advertised: bool,
-        status: StatusCode,
+        request: &mut Request<Self::BoxBody>,
+    ) -> Self::SavedAltUsed {
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        {
+            if conn.is_h3() {
+                apply_alt_used(request, key, h3_advertised)
+            } else {
+                None
+            }
+        }
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        {
+            let _ = (conn, key, h3_advertised, request);
+        }
+    }
+
+    #[inline]
+    fn restore_alt_used(request: &mut Request<Self::BoxBody>, saved: Self::SavedAltUsed) {
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        restore_alt_used(request, saved);
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        let _ = (request, saved);
+    }
+
+    #[inline]
+    fn observe_h3_response(
+        core: &HttpEngineCore<Self::BoxBody>,
+        conn: &PooledConnection<Self::BoxBody>,
+        key: &PoolKey,
+        h3_advertised: bool,
+        resp: &mut Response<ResponseBody<Self>>,
     ) {
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        core.alt_svc_cache
-            .observe_h3_response(key, h3_advertised, status);
+        if conn.is_h3() {
+            observe_h3_alt_svc_response(core, key, h3_advertised, resp);
+        }
         #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let _ = (core, key, h3_advertised, status);
+        let _ = (core, conn, key, h3_advertised, resp);
     }
 
     #[inline]
@@ -328,6 +429,7 @@ impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
 
 impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
     type SendGuard = LocalH1SendGuard;
+    type SavedAltUsed = ();
 
     #[inline]
     fn record_pooled_checkout(
@@ -363,11 +465,24 @@ impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
     }
 
     #[inline]
-    fn observe_h3_response(
-        _core: &HttpEngineCore<Self::BoxBody>,
+    fn apply_alt_used(
+        _conn: &PooledConnection<Self::BoxBody>,
         _key: &PoolKey,
         _h3_advertised: bool,
-        _status: StatusCode,
+        _request: &mut Request<Self::BoxBody>,
+    ) -> Self::SavedAltUsed {
+    }
+
+    #[inline]
+    fn restore_alt_used(_request: &mut Request<Self::BoxBody>, _saved: Self::SavedAltUsed) {}
+
+    #[inline]
+    fn observe_h3_response(
+        _core: &HttpEngineCore<Self::BoxBody>,
+        _conn: &PooledConnection<Self::BoxBody>,
+        _key: &PoolKey,
+        _h3_advertised: bool,
+        _resp: &mut Response<ResponseBody<Self>>,
     ) {
     }
 
@@ -750,13 +865,19 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         }
         M::guard_h3_opening(&conn, recovery, &mut request);
         recovery.check()?;
+        let saved_alt_used = M::apply_alt_used(
+            &conn,
+            alt_svc_match_key.unwrap_or(&pool_key),
+            h3_advertised,
+            &mut request,
+        );
         let saved_peers =
             adaptive_h2_reuse.then(|| (budget.peers.clone(), retry_peers.as_deref().cloned()));
         budget.sending(&conn, retry_peers.as_deref_mut());
         let sent_at = capture_cache_request_time
             .then(|| self.core.cache.as_ref().map(crate::cache::HttpCache::now))
             .flatten();
-        let send_result = self
+        let mut send_result = self
             .try_send_on_pooled_connection_with_first_byte_timeout(
                 &mut conn,
                 request,
@@ -765,6 +886,13 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                 first_byte_timeout,
             )
             .await;
+        match &mut send_result {
+            Err(
+                PooledSendOutcome::PreSubmitRejected { request, .. }
+                | PooledSendOutcome::Recovered { request, .. },
+            ) => M::restore_alt_used(request, saved_alt_used),
+            _ => drop(saved_alt_used),
+        }
         // Close any remaining micro-window between the readiness check above
         // and synchronous submission: if the connection closed before
         // enqueueing, roll back peer history, clear request-scoped first-byte
@@ -803,12 +931,13 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             budget,
             &ctx,
         )? {
-            PooledSendDecision::Response(resp) => {
+            PooledSendDecision::Response(mut resp) => {
                 M::observe_h3_response(
                     &self.core,
+                    &conn,
                     alt_svc_match_key.unwrap_or(&pool_key),
                     h3_advertised,
-                    resp.status(),
+                    &mut resp,
                 );
                 if let Some(owner) = auto_h1_owner
                     && conn.key.as_ref() == Some(owner)

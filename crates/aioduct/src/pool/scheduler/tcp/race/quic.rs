@@ -17,7 +17,9 @@ use super::{
 use crate::AioductError;
 use crate::client::DispatchDeadline;
 use crate::endpoint_discovery::membership::canonical_address;
-use crate::h3_transport::{HandshakeFailure, handshake_failure, identity_failure};
+use crate::h3_transport::{
+    HandshakeFailure, handshake_failure, identity_failure, is_local_candidate_retryable,
+};
 use crate::happy_eyeballs::{self, Attempt};
 use crate::observer::{ConnectAttemptObserver, TransportKind};
 use crate::runtime::RuntimePoll;
@@ -184,7 +186,12 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
                         };
                         let result = result.map_err(|error| (handshake_failure(&error), error));
                         match result {
-                            Err((HandshakeFailure::Fatal, error)) => {
+                            // Local address-family / remote-address unavailability retries
+                            // remaining candidates without charging peer isolation
+                            // (`charge_quic_failure` ignores `HandshakeFailure::Fatal`).
+                            Err((HandshakeFailure::Fatal, error))
+                                if !is_local_candidate_retryable(&error) =>
+                            {
                                 if identity_failure(&error) {
                                     dials.failed(id, Failure::Identity);
                                 }

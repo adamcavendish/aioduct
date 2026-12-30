@@ -14,6 +14,8 @@ use quinn_proto::ConnectionError;
 use super::error::{from_driver_termination, map_connection_error};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use super::lifecycle;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::QuicConnectErrorKind;
 use crate::quic::driver_state::{DriverTermination, MappedConnectionClose};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::quic::{QuicConnecting, QuicConnection};
@@ -56,6 +58,13 @@ fn verify_h3_alpn(connection: &QuicConnection) -> Result<(), AioductError> {
     //= references/rfc/rfc9114.txt#section-3.2
     //# During connection establishment, HTTP/3 support is indicated by
     //# selecting the ALPN token "h3" in the TLS handshake.
+    //
+    //= references/rfc/rfc7838.txt#section-2.4
+    //# If the connection to the alternative
+    //# service does not negotiate the expected protocol (for example, ALPN
+    //# fails to negotiate h2, or an Upgrade request to h2c is not accepted),
+    //# the connection to the alternative service MUST be considered to have
+    //# failed.
     let negotiated = connection.alpn_protocol();
     if negotiated.as_deref() == Some(b"h3") {
         return Ok(());
@@ -145,6 +154,35 @@ impl From<bool> for HandshakeFailure {
 
 pub(super) fn retryable(error: &AioductError) -> bool {
     classify(error) != HandshakeFailure::Fatal
+}
+
+/// Returns `true` when a local address-family or remote-address error allows
+/// trying another QUIC candidate or falling back to TCP on an opportunistic
+/// `Alt-Svc` route without isolating the peer endpoint.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(crate) fn is_local_candidate_retryable(error: &AioductError) -> bool {
+    match error.unwrap_context() {
+        AioductError::Io(io_err) => {
+            super::endpoint::is_family_unavailable(io_err.kind(), io_err.raw_os_error())
+        }
+        AioductError::HttpProtocol(HttpProtocolError::QuicConnect {
+            kind: QuicConnectErrorKind::InvalidRemoteAddress,
+            ..
+        }) => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` when a single QUIC candidate failure permits trying another
+/// address or falling back to TCP on an opportunistic `Alt-Svc` route.
+///
+/// Includes transport-retryable peer/UDP errors plus per-candidate address or
+/// local address-family unavailability (`AddrNotAvailable`, `Unsupported`,
+/// `EAFNOSUPPORT`/`EPROTONOSUPPORT`, `InvalidRemoteAddress`), while keeping
+/// TLS certificate, identity, ALPN, config, and protocol errors fatal.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) fn is_candidate_retryable(error: &AioductError) -> bool {
+    retryable(error) || is_local_candidate_retryable(error)
 }
 
 pub(crate) fn classify(error: &AioductError) -> HandshakeFailure {
@@ -500,6 +538,14 @@ mod tests {
         //= type=test
         //# During connection establishment, HTTP/3 support is indicated by
         //# selecting the ALPN token "h3" in the TLS handshake.
+        //
+        //= references/rfc/rfc7838.txt#section-2.4
+        //= type=test
+        //# If the connection to the alternative
+        //# service does not negotiate the expected protocol (for example, ALPN
+        //# fails to negotiate h2, or an Upgrade request to h2c is not accepted),
+        //# the connection to the alternative service MUST be considered to have
+        //# failed.
         for (server_alpn, client_alpn) in [
             (vec![], Some(vec![])),
             (vec![b"hq-29".to_vec()], Some(vec![b"hq-29".to_vec()])),
@@ -626,5 +672,61 @@ mod tests {
         assert!(super::super::permits_tcp_fallback(
             &lifecycle::connection_error(local)
         ));
+    }
+
+    #[test]
+    fn candidate_retryable_allows_address_family_unavailability_but_keeps_tls_and_protocol_fatal() {
+        for retryable_err in [
+            AioductError::Io(crate::error::IoError::new(
+                ErrorKind::AddrNotAvailable,
+                "no compatible HTTP/3 addresses found",
+            )),
+            AioductError::Io(crate::error::IoError::new(
+                ErrorKind::Unsupported,
+                "address family unsupported",
+            )),
+            AioductError::HttpProtocol(HttpProtocolError::QuicConnect {
+                kind: QuicConnectErrorKind::InvalidRemoteAddress,
+                message: "invalid remote address".to_owned(),
+            }),
+        ] {
+            assert!(
+                is_candidate_retryable(&retryable_err),
+                "expected candidate-retryable: {retryable_err:?}"
+            );
+            assert!(
+                super::super::permits_tcp_fallback(&retryable_err),
+                "expected TCP fallback permission: {retryable_err:?}"
+            );
+        }
+
+        for fatal_err in [
+            AioductError::HttpProtocol(from_quic_connection_error(
+                ConnectionError::TransportError(TransportErrorCode::crypto(42).into()),
+            )),
+            AioductError::HttpProtocol(from_quic_connection_error(
+                ConnectionError::TransportError(TransportErrorCode::crypto(120).into()),
+            )),
+            AioductError::HttpProtocol(from_quic_connection_error(
+                ConnectionError::VersionMismatch,
+            )),
+            AioductError::Io(crate::error::IoError::new(
+                ErrorKind::PermissionDenied,
+                "permission denied",
+            )),
+            AioductError::InvalidConfig {
+                field: "tls_sni",
+                message: "SNI required".to_owned(),
+            },
+        ] {
+            assert!(
+                !is_candidate_retryable(&fatal_err),
+                "expected fatal candidate error: {fatal_err:?}"
+            );
+            assert!(
+                !super::super::permits_tcp_fallback(&fatal_err),
+                "expected fatal non-fallback error: {fatal_err:?}"
+            );
+        }
     }
 }

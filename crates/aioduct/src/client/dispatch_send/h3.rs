@@ -30,7 +30,8 @@ use super::super::connection_lifecycle::{
     ConnectionSource, PooledSendOutcome, observe_connection_acquired, observe_transport_retry,
 };
 use super::super::dispatch_common::{
-    ServiceBindingDialer, ServiceBindingTierOutcome, ThreeTierOutcome, check_candidate_deadline,
+    ServiceBindingDialer, ServiceBindingTierOutcome, ThreeTierOutcome, apply_alt_used,
+    check_candidate_deadline, observe_h3_alt_svc_response, restore_alt_used,
     run_three_tier_service_binding,
 };
 use super::super::replay::{ReplayReason, RequestReplayPolicy, StaleReplayBudget};
@@ -432,7 +433,9 @@ where
             )),
             Err(error) => {
                 record_miss();
-                if should_propagate_candidate_error(&error) {
+                if should_propagate_candidate_error(&error)
+                    || (self.candidate.is_alt_svc && !h3_transport::permits_tcp_fallback(&error))
+                {
                     Err(error)
                 } else {
                     if let Err(disposal_err) =
@@ -558,6 +561,11 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             let req_body_empty = request.body().is_end_stream();
             observe_connection_acquired(&pooled, source, attempt_observer);
             recovery.guard_h3_opening(&mut request);
+            let saved_alt_used = apply_alt_used(
+                &mut request,
+                alt_svc_match_key.unwrap_or(&pool_key),
+                used_alt_svc,
+            );
             budget.sending(&pooled, retry_peers);
             let sent_at = capture_cache_request_time
                 .then(|| self.core.cache.as_ref().map(crate::cache::HttpCache::now))
@@ -574,6 +582,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
 
             let (error, original) = match result {
                 Ok(mut resp) => {
+                    drop(saved_alt_used);
                     let cache_receipt = sent_at.map(|request_at| crate::cache::CacheReceipt {
                         request_at,
                         received_at: self
@@ -583,10 +592,11 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                             .map_or(request_at, crate::cache::HttpCache::now),
                         received_wall: self.core.wall_now_unix(),
                     });
-                    self.core.alt_svc_cache.observe_h3_response(
+                    observe_h3_alt_svc_response(
+                        &self.core,
                         alt_svc_match_key.unwrap_or(&pool_key),
                         used_alt_svc,
-                        resp.status(),
+                        &mut resp,
                     );
                     resp.set_remote_addr(pooled.remote_addr);
                     resp.set_tls_info(pooled.tls_info.clone());
@@ -606,10 +616,16 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     return Ok(DispatchOutcome::Response(resp));
                 }
                 Err(
-                    PooledSendOutcome::PreSubmitRejected { error, request }
-                    | PooledSendOutcome::Recovered { error, request },
-                ) => (error, Some(request)),
-                Err(PooledSendOutcome::Failed(error)) => (error, None),
+                    PooledSendOutcome::PreSubmitRejected { error, mut request }
+                    | PooledSendOutcome::Recovered { error, mut request },
+                ) => {
+                    restore_alt_used(&mut request, saved_alt_used);
+                    (error, Some(request))
+                }
+                Err(PooledSendOutcome::Failed(error)) => {
+                    drop(saved_alt_used);
+                    (error, None)
+                }
             };
             let evidence = replay_evidence(&error);
             if HttpEngineCore::should_evict_after_send_failure(&pooled, &error) {
@@ -624,7 +640,13 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 Some(H3ReplayEvidence::ProvenUnprocessed) => ReplayReason::ProvenUnprocessed,
                 _ => return Err(error),
             };
-            if !budget.claim(replay_policy, reason) {
+            let claimed = match reason {
+                ReplayReason::ExactRequestRecovered => {
+                    budget.claim_returned(replay_policy, pooled.version())
+                }
+                other => budget.claim(replay_policy, other),
+            };
+            if !claimed {
                 return Err(error);
             }
             budget.peers.record(&pooled);

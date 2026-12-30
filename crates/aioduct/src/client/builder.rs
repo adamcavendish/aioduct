@@ -284,6 +284,8 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: Executi
     #[cfg(all(feature = "http3", feature = "rustls"))]
     h3_enabled: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
+    alt_svc_h3_enabled: bool,
+    #[cfg(all(feature = "http3", feature = "rustls"))]
     prefer_h3: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     h3_zero_rtt: bool,
@@ -375,6 +377,8 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilder<R, C, crate::observer::NoopObserv
             danger_accept_invalid_hostnames: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             h3_enabled: false,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            alt_svc_h3_enabled: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             prefer_h3: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -625,6 +629,8 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             #[cfg(all(feature = "http3", feature = "rustls"))]
             h3_enabled: self.h3_enabled,
             #[cfg(all(feature = "http3", feature = "rustls"))]
+            alt_svc_h3_enabled: self.alt_svc_h3_enabled,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
             prefer_h3: self.prefer_h3,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             h3_zero_rtt: self.h3_zero_rtt,
@@ -744,6 +750,23 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
 
         #[cfg(feature = "rustls")]
         let tls = self.build_tls()?;
+
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        if self.alt_svc_h3_enabled
+            && !tls
+                .as_deref()
+                .is_some_and(|connector| connector.config().enable_sni)
+        {
+            //= references/rfc/rfc7838.txt#section-2.3
+            //# A client MUST NOT use a TLS-based alternative service unless the
+            //# client supports TLS Server Name Indication (SNI).
+            return Err(AioductError::InvalidConfig {
+                field: "tls_sni",
+                message:
+                    "HTTP/3 Alt-Svc requires TLS Server Name Indication (SNI) per RFC 7838 §2.3"
+                        .to_owned(),
+            });
+        }
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let h3_endpoint = M::build_h3_endpoint(H3BuildInputs {

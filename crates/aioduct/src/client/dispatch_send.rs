@@ -67,10 +67,14 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             .extensions()
             .get::<FreshConnectionRequired>()
             .is_some();
-        let has_rejected_alias = request
+        let recovering_421 = request
             .extensions()
             .get::<std::sync::Arc<crate::pool::RejectedAlias>>()
-            .is_some();
+            .is_some()
+            || request
+                .extensions()
+                .get::<super::replay::Recovery421>()
+                .is_some();
         let plan = DispatchRoutePlan::resolve(
             &self.core,
             DispatchRouteInput {
@@ -78,7 +82,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 request_method: request.method(),
                 request_version: request.version(),
                 fresh_connection_required,
-                has_rejected_alias,
+                recovering_421,
                 protocol_hint: protocol,
                 force_addr,
                 body_replayability,
@@ -131,7 +135,18 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 .alt_svc_target_is_direct(original_uri, authority.host(), host, port)
         };
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let mut h3_alt_svc = if !direct_https || !opp_h3_allowed {
+        let sni_enabled = self
+            .core
+            .tls
+            .as_ref()
+            .is_some_and(|tls| tls.config().enable_sni);
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let mut h3_alt_svc = if !direct_https
+            || !opp_h3_allowed
+            || force_addr.is_some()
+            || !sni_enabled
+            || !matches!(effective_protocol, ProtocolHint::Auto | ProtocolHint::Http3)
+        {
             None
         } else if !balanced {
             if has_proxy_policy {
@@ -150,6 +165,17 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             // Required H3 always uses the managed origin, independently of advertisements.
             None
         };
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        if direct_https
+            && self.core.h3_endpoint.is_some()
+            && (effective_protocol == ProtocolHint::Http3
+                || (effective_protocol == ProtocolHint::Auto && self.core.prefer_h3))
+        {
+            crate::h3_transport::validate_sni_for_host(
+                sni_enabled,
+                crate::tls::server_name_host(authority.host()),
+            )?;
+        }
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let prior_dial = request.extensions_mut().remove::<ConnectionDeadline>();
         #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -340,8 +366,6 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let alternate = h3_dispatch_selected && h3_alt_svc.is_some();
-        #[cfg(not(all(feature = "rustls", feature = "http3")))]
-        let alternate = false;
         #[cfg(feature = "rustls")]
         let alias_tls = self.core.tls.as_ref().filter(|tls| {
             can_use_pooled_connection
@@ -385,7 +409,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         };
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let wait_h3 = h3_dispatch_selected && self.core.pool.has_physical_limit();
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        #[cfg(all(feature = "rustls", not(feature = "http3")))]
         let wait_h3 = false;
         let admit =
             async |key: &PoolKey,
@@ -569,7 +593,22 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 }
             } else {
                 #[cfg(all(feature = "http3", feature = "rustls"))]
-                let resolved = if h3_dispatch_selected {
+                let active_h3 = h3_dispatch_selected && pool_key.h3_endpoint.is_some();
+                #[cfg(all(feature = "http3", feature = "rustls"))]
+                let active_alternate = active_h3 && h3_alt_svc.is_some();
+                #[cfg(not(all(feature = "http3", feature = "rustls")))]
+                let active_alternate = false;
+                #[cfg(all(feature = "http3", feature = "rustls"))]
+                let active_wait_h3 = active_h3 && wait_h3;
+                #[cfg(not(all(feature = "http3", feature = "rustls")))]
+                let active_wait_h3 = false;
+                #[cfg(all(feature = "http3", feature = "rustls"))]
+                let active_opportunistic_h3 = active_h3
+                    && effective_protocol == ProtocolHint::Auto
+                    && !self.core.prefer_h3
+                    && h3_alt_svc.is_some();
+                #[cfg(all(feature = "http3", feature = "rustls"))]
+                let resolved = if active_h3 {
                     &mut alias_h3_resolution
                 } else {
                     &mut pre_resolved_addrs
@@ -578,25 +617,41 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 let resolved = &mut pre_resolved_addrs;
                 match admit(
                     &pool_key,
-                    alternate,
+                    active_alternate,
                     reuse,
-                    wait_h1 || wait_h3 || pool_key.allows_tcp_h2(),
+                    wait_h1 || active_wait_h3 || pool_key.allows_tcp_h2(),
                     resolved,
                     &mut connection_deadline,
                 )
-                .await?
+                .await
                 {
-                    Some(TcpAdmission::Reuse(conn)) => conn,
-                    Some(TcpAdmission::Dial(dials, active)) => {
+                    Ok(Some(TcpAdmission::Reuse(conn))) => conn,
+                    Ok(Some(TcpAdmission::Dial(dials, active))) => {
                         admitted_dial = Some((dials, *active));
                         break None;
                     }
-                    None => break None,
+                    Ok(None) => break None,
+                    #[cfg(all(feature = "http3", feature = "rustls"))]
+                    Err(error) if active_opportunistic_h3 && permits_tcp_fallback(&error) => {
+                        connection_deadline.request.check()?;
+                        connection_deadline = timeouts.start_connection_for(recovery);
+                        failed_alt_svc_quic = pool_key
+                            .h3_endpoint
+                            .as_ref()
+                            .map(|(host, port)| CanonicalEndpoint::new(host, *port));
+                        alt_svc_fell_back_opportunistically = true;
+                        h3_alt_svc = None;
+                        pool_key.h3_endpoint = None;
+                        alias_h3_resolution = None;
+                        break None;
+                    }
+                    Err(error) => return Err(error),
                 }
             };
 
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            let h3_advertised = h3_alt_svc.is_some();
+            let h3_advertised =
+                h3_dispatch_selected && pool_key.h3_endpoint.is_some() && h3_alt_svc.is_some();
             #[cfg(not(all(feature = "http3", feature = "rustls")))]
             let h3_advertised = false;
 
@@ -701,11 +756,13 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 // A DNS/Alt-Svc fallback must drop the QUIC reservation before
                 // the TCP acquisition under its own capacity key.
                 let first_h3_dial = admitted_dial.take();
-                // A recovered request can deliberately bypass its failed alternative.
-                // Otherwise even a direct H3 dial is subject to a first advertisement.
-                let bypass_failed_alternative = alternate && !used_alt_svc;
+                // A recovered request, a `force_addr` override, or a non-SNI
+                // direct request intentionally bypasses cached `Alt-Svc` and
+                // must not be rerouted as stale by `alt_svc_cache.still_selects`.
+                let bypass_alt_svc_freshness =
+                    (alternate && !used_alt_svc) || force_addr.is_some() || !sni_enabled;
                 let route_is_current = |key: &PoolKey| {
-                    bypass_failed_alternative
+                    bypass_alt_svc_freshness
                         || if has_proxy_policy {
                             self.core.alt_svc_cache.still_selects_if(
                                 key,
@@ -737,6 +794,14 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
 
                 let (connect_host, h3_port) =
                     pool_key.select_h3_endpoint(authority, h3_alt_svc.as_ref());
+                let mut begin_opportunistic_tcp_fallback =
+                    |deadline: &mut ConnectionDeadline| -> Result<(), AioductError> {
+                        deadline.request.check()?;
+                        *deadline = timeouts.start_connection_for(recovery);
+                        failed_alt_svc_quic = Some(CanonicalEndpoint::new(connect_host, h3_port));
+                        alt_svc_fell_back_opportunistically = true;
+                        Ok(())
+                    };
                 let resolved = if let Some(addr) = force_addr {
                     if let Some(observer) = attempt_observer {
                         observer.acquisition_skipped(
@@ -799,11 +864,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     }
                     Err(error) => {
                         if opportunistic_h3 {
-                            connection_deadline.request.check()?;
-                            connection_deadline = timeouts.start_connection_for(recovery);
-                            failed_alt_svc_quic =
-                                Some(CanonicalEndpoint::new(connect_host, h3_port));
-                            alt_svc_fell_back_opportunistically = true;
+                            begin_opportunistic_tcp_fallback(&mut connection_deadline)?;
                             break 'h3_dispatch;
                         }
                         return Err(error);
@@ -814,16 +875,23 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     None if matches!(endpoint, Endpoints::Shared(_)) => {
                         self.core.pool.shared_h3_dials(&pool_key)
                     }
-                    None => {
-                        self.core
-                            .pool
-                            .acquire_fresh_dial::<R>(
-                                &pool_key,
-                                &mut connection_deadline,
-                                attempt_observer,
-                            )
-                            .await?
-                    }
+                    None => match self
+                        .core
+                        .pool
+                        .acquire_fresh_dial::<R>(
+                            &pool_key,
+                            &mut connection_deadline,
+                            attempt_observer,
+                        )
+                        .await
+                    {
+                        Ok(pair) => pair,
+                        Err(error) if opportunistic_h3 && permits_tcp_fallback(&error) => {
+                            begin_opportunistic_tcp_fallback(&mut connection_deadline)?;
+                            break 'h3_dispatch;
+                        }
+                        Err(error) => return Err(error),
+                    },
                 };
                 let dial = direct.prepare_h3_dial(
                     &pool_key,
@@ -857,12 +925,19 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                         return Err(error);
                     }
                     Err(error) => {
-                        if opportunistic_h3 {
-                            connection_deadline.request.check()?;
-                            connection_deadline = timeouts.start_connection_for(recovery);
-                            failed_alt_svc_quic =
-                                Some(CanonicalEndpoint::new(connect_host, h3_port));
-                            alt_svc_fell_back_opportunistically = true;
+                        //= references/rfc/rfc7838.txt#section-2.4
+                        //# Furthermore, if the connection to the alternative service fails or is
+                        //# unresponsive, the client MAY fall back to using the origin or another
+                        //# alternative service.  Note, however, that this could be the basis of
+                        //# a downgrade attack, thus losing any enhanced security properties of
+                        //# the alternative service.
+                        //
+                        //= references/rfc/rfc9114.txt#section-3.1
+                        //# Connectivity problems (e.g., blocking UDP) can result in a failure to
+                        //# establish a QUIC connection; clients SHOULD attempt to use TCP-based
+                        //# versions of HTTP in this case.
+                        if opportunistic_h3 && permits_tcp_fallback(&error) {
+                            begin_opportunistic_tcp_fallback(&mut connection_deadline)?;
                             break 'h3_dispatch;
                         }
                         return Err(error);

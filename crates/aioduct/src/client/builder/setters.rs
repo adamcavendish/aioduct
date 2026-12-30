@@ -1109,7 +1109,16 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     }
 
     #[cfg(feature = "rustls")]
-    /// Control whether to send the SNI extension (default: true).
+    /// Control whether to send the TLS Server Name Indication (SNI) extension
+    /// (default: `true`).
+    ///
+    /// Disabling SNI is incompatible with `Alt-Svc` HTTP/3 upgrades (RFC 7838
+    /// §2.3): combining `.tls_sni(false)` with `.alt_svc_h3(true)` fails
+    /// [`build`](Self::build) with
+    /// [`crate::error::AioductError::InvalidConfig`] (`field: "tls_sni"`).
+    /// Direct HTTP/3 requests to domain names also fail closed with
+    /// `InvalidConfig` before dialing when SNI is disabled (RFC 9114 §3.2),
+    /// whereas IP-literal HTTP/3 targets remain permitted.
     pub fn tls_sni(mut self, enable: bool) -> Self {
         self.tls_sni = Some(enable);
         self
@@ -1150,6 +1159,10 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
 
     #[cfg(feature = "rustls")]
     /// Set a client identity (certificate + key) for mutual TLS authentication.
+    ///
+    /// Connections authenticated with a client certificate disable cross-origin
+    /// connection coalescing and use exact-origin pooling (RFC 9001 §4.4,
+    /// RFC 9114 §3.3).
     pub fn identity(mut self, identity: crate::tls::Identity) -> Self {
         self.client_identity = Some(identity);
         self

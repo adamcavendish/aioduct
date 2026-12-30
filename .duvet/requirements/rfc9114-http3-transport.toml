@@ -5,6 +5,28 @@
 # References point directly to the vendored canonical RFC text in references/rfc/.
 
 [[spec]]
+target = "references/rfc/rfc9114.txt#section-3.1"
+level = "MUST"
+quote = '''
+Upon receiving a
+server certificate in the TLS handshake, the client MUST verify that
+the certificate is an acceptable match for the URI's origin server
+using the process described in Section 4.3.4 of [HTTP].  If the
+certificate cannot be verified with respect to the URI's origin
+server, the client MUST NOT consider the server authoritative for
+that origin.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-3.1"
+level = "SHOULD"
+quote = '''
+Connectivity problems (e.g., blocking UDP) can result in a failure to
+establish a QUIC connection; clients SHOULD attempt to use TCP-based
+versions of HTTP in this case.
+'''
+
+[[spec]]
 target = "references/rfc/rfc9114.txt#section-3.1.2"
 level = "MUST"
 quote = '''
@@ -21,6 +43,15 @@ target host to the server during the TLS handshake.  If the server is
 identified by a domain name ([DNS-TERMS]), clients MUST send the
 Server Name Indication (SNI; [RFC6066]) TLS extension unless an
 alternative mechanism to indicate the target host is used.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-3.3"
+level = "MUST"
+quote = '''
+If the certificate is not acceptable with regard to the new origin
+for any reason, the connection MUST NOT be reused and a new
+connection SHOULD be established for the new origin.
 '''
 
 [[spec]]

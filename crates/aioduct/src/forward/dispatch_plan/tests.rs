@@ -1175,3 +1175,53 @@ fn ordinary_connect_hook_rejects_non_authority_and_invalid_inbound_targets() {
         );
     }
 }
+
+#[test]
+fn rewrite_for_upstream_strips_inbound_alt_used_by_default_and_honors_opt_in() {
+    let upstream: Uri = "https://upstream.example:8443".parse().unwrap();
+    let alt_used = HeaderName::from_static("alt-used");
+
+    let mut default_parts = parts(http::Method::GET, "/items", http::Version::HTTP_2);
+    default_parts.headers.insert(
+        alt_used.clone(),
+        HeaderValue::from_static("edge.downstream.test:443"),
+    );
+    rewrite_for_upstream(
+        &mut default_parts,
+        ForwardRewrite {
+            upstream: &upstream,
+            strip_prefix: None,
+            preserve_host: false,
+            forward_headers: &[],
+            extra_headers: &HeaderMap::new(),
+            remove_headers: &[],
+        },
+    )
+    .unwrap();
+    assert!(
+        !default_parts.headers.contains_key(&alt_used),
+        "inbound Alt-Used must be stripped before forwarding upstream"
+    );
+
+    let mut opt_in_parts = parts(http::Method::GET, "/items", http::Version::HTTP_2);
+    opt_in_parts.headers.insert(
+        alt_used.clone(),
+        HeaderValue::from_static("edge.downstream.test:443"),
+    );
+    rewrite_for_upstream(
+        &mut opt_in_parts,
+        ForwardRewrite {
+            upstream: &upstream,
+            strip_prefix: None,
+            preserve_host: false,
+            forward_headers: std::slice::from_ref(&alt_used),
+            extra_headers: &HeaderMap::new(),
+            remove_headers: &[],
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        opt_in_parts.headers.get(&alt_used),
+        Some(&HeaderValue::from_static("edge.downstream.test:443"))
+    );
+}

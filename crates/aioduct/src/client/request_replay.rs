@@ -9,6 +9,7 @@ use crate::pool::ProtocolHint;
 struct ReplayableRequestMetadata {
     retry_dispatch: Option<super::RetryDispatch>,
     rejected_alias: Option<std::sync::Arc<crate::pool::RejectedAlias>>,
+    recovery_421: Option<super::replay::Recovery421>,
     observation_attempt_counter: Option<crate::observer::RequestAttemptCounter>,
     attempt_observer: Option<crate::observer::AttemptObserver>,
     protocol_hint: Option<ProtocolHint>,
@@ -30,6 +31,7 @@ impl ReplayableRequestMetadata {
             rejected_alias: extensions
                 .get::<std::sync::Arc<crate::pool::RejectedAlias>>()
                 .cloned(),
+            recovery_421: extensions.get::<super::replay::Recovery421>().copied(),
             observation_attempt_counter: extensions
                 .get::<crate::observer::RequestAttemptCounter>()
                 .cloned(),
@@ -62,6 +64,9 @@ impl ReplayableRequestMetadata {
         }
         if let Some(alias) = self.rejected_alias {
             extensions.insert(alias);
+        }
+        if let Some(recovery) = self.recovery_421 {
+            extensions.insert(recovery);
         }
         if let Some(counter) = self.observation_attempt_counter {
             extensions.insert(counter);

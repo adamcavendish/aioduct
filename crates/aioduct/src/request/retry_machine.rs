@@ -5,8 +5,8 @@ use http::{Method, StatusCode};
 
 use crate::body::RequestBody;
 use crate::client::{
-    AttemptTimeouts, BodyReplayability, FinalizedRequestState, PendingResponse, ReplayReason,
-    RequestReplayPolicy,
+    AltSvcMisdirected, AttemptTimeouts, BodyReplayability, FinalizedRequestState, PendingResponse,
+    ReplayReason, RequestReplayPolicy,
 };
 use crate::clock::MonoClock;
 use crate::core::time::{MonoTime, UnixTime};
@@ -93,7 +93,7 @@ pub(super) enum RetryStepOutcome<M: ExecutionMode> {
     /// Schedule another attempt after receiving a retryable response.
     RetryResponse {
         response: PendingResponse<M>,
-        coalesced_421: bool,
+        misdirected_421: bool,
     },
     /// Schedule another attempt after receiving a retryable error.
     RetryError(AioductError),
@@ -271,7 +271,7 @@ impl<M: ExecutionMode> RetryMachine<M> {
                 replay_policy: RequestReplayPolicy::new(state.method(), state.body()),
                 has_replay_snapshot: state.has_replay_snapshot(),
                 current_attempt: state.retry_attempt(),
-                recovered_421: state.rejected_alias.is_some(),
+                recovered_421: state.is_421_recovered(),
             }
         };
         self.attempt = snapshot.current_attempt;
@@ -288,23 +288,38 @@ impl<M: ExecutionMode> RetryMachine<M> {
 
     fn on_response(
         &mut self,
-        resp: PendingResponse<M>,
+        mut resp: PendingResponse<M>,
         timeouts: AttemptTimeouts,
         snapshot: &AttemptSnapshot,
         credit_budget: bool,
     ) -> RetryStepOutcome<M> {
+        let alt_svc_421 = resp
+            .response
+            .extensions_mut()
+            .remove::<AltSvcMisdirected>()
+            .is_some()
+            && resp.status() == StatusCode::MISDIRECTED_REQUEST;
         if snapshot.recovered_421 && resp.status() == StatusCode::MISDIRECTED_REQUEST {
             return RetryStepOutcome::ReturnResponse(resp);
         }
-        let rejected = resp.response.extensions().get::<Arc<RejectedAlias>>();
-        let coalesced_421 = rejected.is_some();
+        let rejected = resp
+            .response
+            .extensions()
+            .get::<Arc<RejectedAlias>>()
+            .cloned();
+        let misdirected_421 = rejected.is_some() || alt_svc_421;
         //= references/rfc/rfc9110.txt#section-15.5.20
         //# A client that receives a 421 (Misdirected Request) response MAY retry
         //# the request, whether or not the request method is idempotent, over a
         //# different connection, such as a fresh connection specific to the
         //# target resource's origin, or via an alternative service [ALTSVC].
+        //
+        //= references/rfc/rfc7838.txt#section-6
+        //# Regardless of the
+        //# idempotency of the request method, they MAY retry the request, either
+        //# at another alternative server, or at the origin.
         let default_should_retry = self.config.retry_on_status
-            && (coalesced_421
+            && (misdirected_421
                 || (is_retryable_status(resp.status()) && is_idempotent(&snapshot.wire_method)));
         let should_retry =
             match self
@@ -325,8 +340,10 @@ impl<M: ExecutionMode> RetryMachine<M> {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let next = state.try_start_configured_retry();
-            if let (Some(attempt), Some(alias)) = (next, rejected) {
-                state.rejected_alias = Some((attempt, Arc::clone(alias)));
+            if let Some(attempt) = next
+                && misdirected_421
+            {
+                state.record_421_recovery(attempt, rejected);
                 self.recovery_timeouts = Some(timeouts);
             }
             next
@@ -355,7 +372,7 @@ impl<M: ExecutionMode> RetryMachine<M> {
             self.attempt = next_attempt;
             return RetryStepOutcome::RetryResponse {
                 response: resp,
-                coalesced_421,
+                misdirected_421,
             };
         }
         if self
@@ -809,7 +826,9 @@ pub(crate) mod fuzz_harness {
 
             match outcome {
                 RetryStepOutcome::ReturnResponse(_) | RetryStepOutcome::ReturnError(_) => break,
-                RetryStepOutcome::RetryResponse { coalesced_421, .. } => {
+                RetryStepOutcome::RetryResponse {
+                    misdirected_421, ..
+                } => {
                     assert!(
                         had_snapshot,
                         "configured retry must never proceed without a finalized replay snapshot"
@@ -824,17 +843,17 @@ pub(crate) mod fuzz_harness {
                         FuzzClassifierMode::NeverRetry,
                         "NeverRetry classifier must never authorize RetryResponse"
                     );
-                    if classifier_mode == FuzzClassifierMode::UseDefault && !coalesced_421 {
+                    if classifier_mode == FuzzClassifierMode::UseDefault && !misdirected_421 {
                         assert!(
                             is_idempotent(&method),
-                            "default retry must not retry non-idempotent {method} without coalesced 421"
+                            "default retry must not retry non-idempotent {method} without misdirected 421"
                         );
                     }
-                    if coalesced_421 {
+                    if misdirected_421 {
                         recovered_421_count = recovered_421_count.saturating_add(1);
                         assert!(
                             recovered_421_count <= 1,
-                            "coalesced 421 recovery must happen at most once"
+                            "misdirected 421 recovery must happen at most once"
                         );
                         expected_421_deadline = active_budget;
                     }
@@ -1060,7 +1079,7 @@ pub(super) mod tests {
             assert!(matches!(
                 outcome,
                 RetryStepOutcome::RetryResponse {
-                    coalesced_421: false,
+                    misdirected_421: false,
                     ..
                 }
             ));
@@ -1097,7 +1116,7 @@ pub(super) mod tests {
             assert!(matches!(
                 outcome,
                 RetryStepOutcome::RetryResponse {
-                    coalesced_421: false,
+                    misdirected_421: false,
                     ..
                 }
             ));
@@ -1191,7 +1210,7 @@ pub(super) mod tests {
         assert!(matches!(
             outcome0,
             RetryStepOutcome::RetryResponse {
-                coalesced_421: true,
+                misdirected_421: true,
                 ..
             }
         ));
@@ -1200,7 +1219,7 @@ pub(super) mod tests {
                 .finalized_request()
                 .lock()
                 .unwrap()
-                .rejected_alias
+                .rejected_alias()
                 .is_some()
         );
         assert!(
@@ -1229,6 +1248,82 @@ pub(super) mod tests {
             None,
         );
         assert!(matches!(outcome1, RetryStepOutcome::ReturnResponse(_)));
+    }
+
+    //= references/rfc/rfc7838.txt#section-6
+    //= type=test
+    //# Regardless of the
+    //# idempotency of the request method, they MAY retry the request, either
+    //# at another alternative server, or at the origin.
+    #[test]
+    fn non_coalesced_alt_svc_421_retries_once_even_for_post_and_strips_marker() {
+        let config = RetryConfig::default()
+            .max_retries(3)
+            .initial_backoff(Duration::from_millis(5));
+        let mut machine = RetryMachine::<SendMode>::new(
+            &Method::POST,
+            Some(RequestBody::Buffered(Bytes::from_static(b"body"))),
+            config,
+            None,
+            Some(Duration::from_secs(5)),
+            0,
+        );
+        record_snapshot(&machine, Method::POST, BodyReplayability::Replayable);
+
+        let mut first_resp = pending_response(StatusCode::MISDIRECTED_REQUEST, None, None);
+        first_resp
+            .response
+            .extensions_mut()
+            .insert(AltSvcMisdirected);
+
+        let attempt0 = machine.begin_attempt().unwrap();
+        assert!(!attempt0.active.recovering);
+        let outcome0 = machine.on_attempt_result(attempt0.active, Ok(first_resp), None);
+        match outcome0 {
+            RetryStepOutcome::RetryResponse {
+                response,
+                misdirected_421,
+            } => {
+                assert!(misdirected_421);
+                assert!(
+                    response
+                        .response
+                        .extensions()
+                        .get::<AltSvcMisdirected>()
+                        .is_none(),
+                    "internal AltSvcMisdirected marker must be stripped"
+                );
+            }
+            _ => panic!("expected Alt-Svc 421 retry"),
+        }
+        {
+            let mut state = machine.finalized_request().lock().unwrap();
+            assert!(state.rejected_alias().is_none());
+            assert_eq!(state.recovered_421_attempt(), Some(1));
+            assert!(state.take_pending_replay().is_some());
+        }
+
+        // A second 421 after Alt-Svc recovery stops immediately without looping.
+        let mut second_resp = pending_response(StatusCode::MISDIRECTED_REQUEST, None, None);
+        second_resp
+            .response
+            .extensions_mut()
+            .insert(AltSvcMisdirected);
+        let attempt1 = machine.begin_attempt().unwrap();
+        assert!(attempt1.active.recovering);
+        let outcome1 = machine.on_attempt_result(attempt1.active, Ok(second_resp), None);
+        match outcome1 {
+            RetryStepOutcome::ReturnResponse(resp) => {
+                assert_eq!(resp.status(), StatusCode::MISDIRECTED_REQUEST);
+                assert!(
+                    resp.response
+                        .extensions()
+                        .get::<AltSvcMisdirected>()
+                        .is_none()
+                );
+            }
+            _ => panic!("expected second 421 to stop retrying"),
+        }
     }
 
     #[test]
@@ -1264,7 +1359,7 @@ pub(super) mod tests {
             assert!(matches!(
                 outcome,
                 RetryStepOutcome::RetryResponse {
-                    coalesced_421: true,
+                    misdirected_421: true,
                     ..
                 }
             ));
@@ -1309,7 +1404,7 @@ pub(super) mod tests {
             assert!(matches!(
                 outcome,
                 RetryStepOutcome::RetryResponse {
-                    coalesced_421: true,
+                    misdirected_421: true,
                     ..
                 }
             ));
@@ -1661,7 +1756,7 @@ pub(super) mod tests {
                 None,
             ),
             RetryStepOutcome::RetryResponse {
-                coalesced_421: false,
+                misdirected_421: false,
                 ..
             }
         ));
@@ -1754,7 +1849,7 @@ pub(super) mod tests {
             assert!(matches!(
                 outcome,
                 RetryStepOutcome::RetryResponse {
-                    coalesced_421: true,
+                    misdirected_421: true,
                     ..
                 }
             ));
@@ -2099,7 +2194,7 @@ pub(super) mod tests {
                         None,
                     ),
                     RetryStepOutcome::RetryResponse {
-                        coalesced_421: true,
+                        misdirected_421: true,
                         ..
                     }
                 ));
@@ -2152,7 +2247,7 @@ pub(super) mod tests {
                         None,
                     ),
                     RetryStepOutcome::RetryResponse {
-                        coalesced_421: true,
+                        misdirected_421: true,
                         ..
                     }
                 ));
@@ -2195,7 +2290,7 @@ pub(super) mod tests {
                         None,
                     ),
                     RetryStepOutcome::RetryResponse {
-                        coalesced_421: true,
+                        misdirected_421: true,
                         ..
                     }
                 ));
@@ -2240,7 +2335,7 @@ pub(super) mod tests {
                         None,
                     ),
                     RetryStepOutcome::RetryResponse {
-                        coalesced_421: true,
+                        misdirected_421: true,
                         ..
                     }
                 ));
@@ -2286,7 +2381,7 @@ pub(super) mod tests {
                         None,
                     ),
                     RetryStepOutcome::RetryResponse {
-                        coalesced_421: true,
+                        misdirected_421: true,
                         ..
                     }
                 ));
@@ -2328,7 +2423,7 @@ pub(super) mod tests {
                         None,
                     ),
                     RetryStepOutcome::RetryResponse {
-                        coalesced_421: true,
+                        misdirected_421: true,
                         ..
                     }
                 ));
@@ -2412,7 +2507,7 @@ pub(super) mod tests {
                         None,
                     ),
                     RetryStepOutcome::RetryResponse {
-                        coalesced_421: true,
+                        misdirected_421: true,
                         ..
                     }
                 ));
@@ -2455,7 +2550,7 @@ pub(super) mod tests {
                         None,
                     ),
                     RetryStepOutcome::RetryResponse {
-                        coalesced_421: true,
+                        misdirected_421: true,
                         ..
                     }
                 ));
@@ -2495,7 +2590,7 @@ pub(super) mod tests {
                         None,
                     ),
                     RetryStepOutcome::RetryResponse {
-                        coalesced_421: true,
+                        misdirected_421: true,
                         ..
                     }
                 ));

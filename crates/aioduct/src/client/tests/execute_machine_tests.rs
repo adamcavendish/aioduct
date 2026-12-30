@@ -980,8 +980,10 @@ fn execute_machine_send_mode_attaches_rejected_alias_and_refunds_unsubmitted_ret
         .unwrap()
         .try_start_configured_retry()
         .expect("retry reservation");
-    finalized.lock().unwrap().rejected_alias =
-        Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
+    finalized.lock().unwrap().record_421_recovery(
+        attempt,
+        Some(Arc::new(RejectedAlias::for_test("alt.example"))),
+    );
     assert!(!budget.try_withdraw());
 
     // Second pass consumes the replay + coalesced retry token; dropping without
@@ -1011,7 +1013,7 @@ fn execute_machine_send_mode_attaches_rejected_alias_and_refunds_unsubmitted_ret
         );
     }
 
-    // Unsubmitted RetryDispatch causes CoalescedRetryToken::drop to refund budget.
+    // Unsubmitted RetryDispatch causes Recovery421RetryToken::drop to refund budget.
     assert!(budget.try_withdraw());
 }
 
@@ -1316,8 +1318,10 @@ fn execute_machine_error_transitions_for_signing_digest_drain_dispatch_and_recov
         .unwrap()
         .try_start_configured_retry()
         .unwrap();
-    finalized.lock().unwrap().rejected_alias =
-        Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
+    finalized.lock().unwrap().record_421_recovery(
+        attempt,
+        Some(Arc::new(RejectedAlias::for_test("alt.example"))),
+    );
     let mut input = base_input(Method::GET, "https://example.com/expired-recovery");
     input.finalized_request = Some(&finalized);
     input.timeouts = AttemptTimeouts::new(None, Some(Duration::ZERO));
@@ -1454,8 +1458,10 @@ fn execute_machine_terminal_error_releases_retry_token_immediately_in_step() {
         .unwrap()
         .try_start_configured_retry()
         .unwrap();
-    finalized.lock().unwrap().rejected_alias =
-        Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
+    finalized.lock().unwrap().record_421_recovery(
+        attempt,
+        Some(Arc::new(RejectedAlias::for_test("alt.example"))),
+    );
     assert!(!budget.try_withdraw());
 
     let mut input = base_input(Method::GET, "https://example.com/expired-token");
@@ -1471,7 +1477,7 @@ fn execute_machine_terminal_error_releases_retry_token_immediately_in_step() {
         }
     ));
 
-    // Even before `machine` is dropped, `Finish(Err)` releases `CoalescedRetryToken`
+    // Even before `machine` is dropped, `Finish(Err)` releases `Recovery421RetryToken`
     // and refunds `RetryBudget`.
     assert!(budget.try_withdraw());
     drop(machine);
@@ -2320,8 +2326,10 @@ fn execute_machine_signing_prepare_error_send_deadline_symmetry_redirect_error_a
         .unwrap()
         .try_start_configured_retry()
         .unwrap();
-    finalized.lock().unwrap().rejected_alias =
-        Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
+    finalized.lock().unwrap().record_421_recovery(
+        attempt,
+        Some(Arc::new(RejectedAlias::for_test("alt.example"))),
+    );
     let mut recovery_input = base_input(Method::GET, "https://example.com/send-sign");
     recovery_input.finalized_request = Some(&finalized);
     let mut recovery_machine =
@@ -2543,8 +2551,10 @@ fn execute_machine_coalesced_retry_dispatch_is_cleared_across_redirect() {
         .unwrap()
         .try_start_configured_retry()
         .unwrap();
-    finalized.lock().unwrap().rejected_alias =
-        Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
+    finalized.lock().unwrap().record_421_recovery(
+        attempt,
+        Some(Arc::new(RejectedAlias::for_test("alt.example"))),
+    );
 
     let mut input1 = base_input(Method::GET, "https://example.com/hop0");
     input1.finalized_request = Some(&finalized);
@@ -3284,7 +3294,7 @@ fn execute_machine_digest_uses_engine_entropy_and_fails_closed_on_challenge_and_
 
             // 3. Failing OS entropy during configured replay fails closed BEFORE
             // dispatching anything on the wire, and in SendMode coalesced-421
-            // retries refunds the unsubmitted CoalescedRetryToken budget.
+            // retries refunds the unsubmitted Recovery421RetryToken budget.
             rt.fail_entropy(Some(AioductError::Entropy {
                 os_code: Some(38),
                 message: "replay entropy failed".to_owned(),
@@ -3295,8 +3305,10 @@ fn execute_machine_digest_uses_engine_entropy_and_fails_closed_on_challenge_and_
                 .try_start_configured_retry()
                 .expect("third retry reservation");
             if matches!(mode, ExecuteMode::Send) {
-                finalized.lock().unwrap().rejected_alias =
-                    Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
+                finalized.lock().unwrap().record_421_recovery(
+                    attempt,
+                    Some(Arc::new(RejectedAlias::for_test("alt.example"))),
+                );
             }
             // All 3 budget tokens are now withdrawn.
             assert!(!replay_budget.try_withdraw());
@@ -3339,7 +3351,7 @@ fn execute_machine_digest_uses_engine_entropy_and_fails_closed_on_challenge_and_
             }
             if matches!(mode, ExecuteMode::Send) {
                 // `release_terminal_state()` dropped the unsubmitted
-                // `CoalescedRetryToken`, refunding its withdrawn budget token.
+                // `Recovery421RetryToken`, refunding its withdrawn budget token.
                 assert!(replay_budget.try_withdraw());
             }
 

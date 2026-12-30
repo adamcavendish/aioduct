@@ -1,6 +1,37 @@
 use std::borrow::Cow;
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::{IpAddr, Ipv6Addr};
 
-fn is_tchar(byte: u8) -> bool {
+/// RFC 7838 §5 `Alt-Used` request header name.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const ALT_USED: http::header::HeaderName =
+    http::header::HeaderName::from_static("alt-used");
+
+/// Parse a literal IPv4 or IPv6 host per RFC 3986 §3.2.2 (accepting bare
+/// `IpAddr` or bracketed `[IPv6]`, and rejecting bracketed IPv4 such as
+/// `"[127.0.0.1]"`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+    host.parse::<IpAddr>().ok().or_else(|| {
+        host.strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+            .and_then(|inner| inner.parse::<Ipv6Addr>().ok())
+            .map(IpAddr::V6)
+    })
+}
+
+/// Return `true` when `host` is a literal IPv4 or (optionally bracketed) IPv6
+/// address per RFC 3986 §3.2.2.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(feature = "rustls", test, feature = "__fuzz")
+))]
+#[inline]
+pub(crate) fn is_ip_literal(host: &str) -> bool {
+    parse_ip_literal(host).is_some()
+}
+
+pub(crate) fn is_tchar(byte: u8) -> bool {
     byte.is_ascii_alphanumeric()
         || matches!(
             byte,
@@ -127,6 +158,18 @@ pub(crate) mod fuzz_harness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn parse_ip_literal_accepts_ipv4_and_ipv6_and_rejects_bracketed_ipv4() {
+        assert!(is_ip_literal("127.0.0.1"));
+        assert!(is_ip_literal("::1"));
+        assert!(is_ip_literal("[::1]"));
+        assert!(is_ip_literal("[2001:db8::1]"));
+        assert!(!is_ip_literal("[127.0.0.1]"));
+        assert!(!is_ip_literal("[::1"));
+        assert!(!is_ip_literal("example.com"));
+    }
 
     #[test]
     fn is_token_enforces_rfc9110_tchar() {

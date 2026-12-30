@@ -12,7 +12,9 @@ use lru::LruCache;
 
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use crate::core::time::UnixTime;
-use crate::http_field::{directive, is_token, parse_quoted_string_strict, split_unquoted};
+use crate::http_field::{
+    directive, is_tchar, is_token, parse_quoted_string_strict, split_unquoted,
+};
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 use crate::pool::{PoolKey, PoolOrigin};
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
@@ -108,6 +110,24 @@ pub(crate) struct AltSvcEntry {
     pub port: u16,
     pub max_age: Duration,
     pub recorded_at: Instant,
+}
+
+/// Format an RFC 7838 §5 `Alt-Used` header value (`uri-host ":" port`) for the
+/// active alternative service authority.
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+pub(crate) fn format_alt_used_value(host: &str, port: u16) -> Option<http::HeaderValue> {
+    //= references/rfc/rfc7838.txt#section-5
+    //#   Alt-Used     = uri-host [ ":" port ]
+    //
+    //= references/rfc/rfc7838.txt#section-5
+    //# When using an alternative service, clients SHOULD include an Alt-Used
+    //# header field in all requests.
+    let value = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    http::HeaderValue::from_str(&value).ok()
 }
 
 impl AltSvcEntry {
@@ -389,7 +409,9 @@ impl Advertisements {
             if remove == oldest.len() {
                 self.origins.pop_lru();
             } else {
-                oldest.drain(..remove);
+                // RFC 7838 §3: earlier elements reflect higher server preference;
+                // drop lower-preference entries from the tail first.
+                oldest.truncate(oldest.len() - remove);
                 shrink_sparse(oldest);
             }
             self.count -= remove;
@@ -516,19 +538,29 @@ pub(crate) fn parse_alt_svc_headers_at<'a>(
             if trimmed == "clear" {
                 return Some(VecDeque::new());
             }
-            if let Some(mut entry) = parse_single_entry(trimmed, recorded_at) {
-                recognized = true;
-                //= references/rfc/rfc7838.txt#section-3.1
-                //# When an alternative service is advertised using Alt-Svc, it is
-                //# considered fresh for 24 hours from generation of the message.  This
-                //# can be modified with the "ma" (max-age) parameter.
-                entry.max_age = entry.max_age.saturating_sub(age);
-                if !entry.max_age.is_zero() {
-                    if entries.len() == MAX_ALTERNATIVES {
-                        entries.pop_front();
+            match parse_single_entry(trimmed, recorded_at) {
+                ParsedAltValue::Supported(mut entry) => {
+                    recognized = true;
+                    //= references/rfc/rfc7838.txt#section-3.1
+                    //# When an alternative service is advertised using Alt-Svc, it is
+                    //# considered fresh for 24 hours from generation of the message.  This
+                    //# can be modified with the "ma" (max-age) parameter.
+                    entry.max_age = entry.max_age.saturating_sub(age);
+                    if !entry.max_age.is_zero() && entries.len() < MAX_ALTERNATIVES {
+                        //= references/rfc/rfc7838.txt#section-3
+                        //# When multiple values are present, the order of the values reflects
+                        //# the server's preference (with the first value being the most
+                        //# preferred alternative).
+                        entries.push_back(entry);
                     }
-                    entries.push_back(entry);
                 }
+                ParsedAltValue::UnsupportedValid => {
+                    // RFC 7838 §3.1: a syntactically valid Alt-Svc field value
+                    // replaces previously cached alternatives even when none of
+                    // the advertised ALPN tokens are supported by this client.
+                    recognized = true;
+                }
+                ParsedAltValue::Invalid => {}
             }
         }
     }
@@ -540,61 +572,174 @@ pub(crate) fn parse_alt_svc_headers_at<'a>(
     feature = "__fuzz",
     all(feature = "http3", feature = "rustls", not(target_arch = "wasm32"))
 ))]
-fn parse_single_entry(s: &str, recorded_at: Instant) -> Option<AltSvcEntry> {
-    let mut parts = split_unquoted(s, ';');
-    let proto_authority = parts.next()?.trim();
-    let (proto_raw, authority_raw) = proto_authority.split_once('=')?;
+enum ParsedAltValue {
+    Supported(AltSvcEntry),
+    UnsupportedValid,
+    Invalid,
+}
+
+#[cfg(any(
+    test,
+    feature = "__fuzz",
+    all(feature = "http3", feature = "rustls", not(target_arch = "wasm32"))
+))]
+fn decode_hex_upper(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decode an RFC 7838 §3 `protocol-id`, enforcing canonical percent-encoding:
+/// - `protocol-id` must be a non-empty HTTP token.
+/// - Valid token characters other than `%` MUST NOT be percent-encoded.
+/// - Percent-encoded sequences MUST use uppercase hex digits.
+#[cfg(any(
+    test,
+    feature = "__fuzz",
+    all(feature = "http3", feature = "rustls", not(target_arch = "wasm32"))
+))]
+fn decode_canonical_alpn_id(proto_raw: &str) -> Option<Cow<'_, [u8]>> {
     if !is_token(proto_raw) {
         return None;
     }
-    let alpn: Cow<'_, [u8]> = percent_encoding::percent_decode_str(proto_raw).into();
-    let protocol = match alpn.as_ref() {
-        b"h3" => Version::HTTP_3,
-        b"h2" => Version::HTTP_2,
-        b"h1" | b"http/1.1" => Version::HTTP_11,
-        _ => return None,
+    //= references/rfc/rfc7838.txt#section-3
+    //# 1.  Octets in the ALPN protocol name MUST NOT be percent-encoded if
+    //#     they are valid token characters except "%", and
+    //#
+    //# 2.  When using percent-encoding, uppercase hex digits MUST be used.
+    let bytes = proto_raw.as_bytes();
+    if !bytes.contains(&b'%') {
+        return Some(Cow::Borrowed(bytes));
+    }
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' {
+            let hi = decode_hex_upper(*bytes.get(idx + 1)?)?;
+            let lo = decode_hex_upper(*bytes.get(idx + 2)?)?;
+            let octet = (hi << 4) | lo;
+            if octet != b'%' && is_tchar(octet) {
+                return None;
+            }
+            decoded.push(octet);
+            idx += 3;
+        } else {
+            decoded.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    Some(Cow::Owned(decoded))
+}
+
+#[cfg(any(
+    test,
+    feature = "__fuzz",
+    all(feature = "http3", feature = "rustls", not(target_arch = "wasm32"))
+))]
+fn has_unterminated_quoted_string(s: &str) -> bool {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+        } else if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if in_quotes && ch == '\\' {
+            escaped = true;
+        }
+    }
+    in_quotes
+}
+
+#[cfg(any(
+    test,
+    feature = "__fuzz",
+    all(feature = "http3", feature = "rustls", not(target_arch = "wasm32"))
+))]
+fn parse_single_entry(s: &str, recorded_at: Instant) -> ParsedAltValue {
+    if has_unterminated_quoted_string(s) {
+        return ParsedAltValue::Invalid;
+    }
+    let mut parts = split_unquoted(s, ';');
+    let Some(proto_authority) = parts.next().map(str::trim) else {
+        return ParsedAltValue::Invalid;
+    };
+    let Some((proto_raw, authority_raw)) = proto_authority.split_once('=') else {
+        return ParsedAltValue::Invalid;
+    };
+    let Some(alpn) = decode_canonical_alpn_id(proto_raw) else {
+        return ParsedAltValue::Invalid;
     };
     //= references/rfc/rfc7838.txt#section-3
     //# Note that all field elements that allow "quoted-string" syntax MUST
     //# be processed as per Section 3.2.6 of [RFC7230].
-    let (authority_str, remainder) = parse_quoted_string_strict(authority_raw)?;
+    let Some((authority_str, remainder)) = parse_quoted_string_strict(authority_raw) else {
+        return ParsedAltValue::Invalid;
+    };
     if !remainder.is_empty() {
-        return None;
+        return ParsedAltValue::Invalid;
     }
 
-    let (host, port) = parse_authority(&authority_str)?;
+    let Some((host, port)) = parse_authority(&authority_str) else {
+        return ParsedAltValue::Invalid;
+    };
+
+    let protocol = match alpn.as_ref() {
+        b"h3" => Version::HTTP_3,
+        b"h2" => Version::HTTP_2,
+        b"http/1.1" => Version::HTTP_11,
+        _ => {
+            // RFC 7838 §3: validate `*( OWS ";" OWS parameter )` before
+            // allowing an unsupported ALPN element to invalidate cached
+            // alternatives (§3.1). Every `;` must introduce a syntactically
+            // valid `token "=" ( token / quoted-string )` parameter.
+            for param in parts {
+                let trimmed = param.trim();
+                if trimmed.is_empty()
+                    || !directive(trimmed).is_some_and(|(_, value)| value.is_some())
+                {
+                    return ParsedAltValue::Invalid;
+                }
+            }
+            return ParsedAltValue::UnsupportedValid;
+        }
+    };
 
     //= references/rfc/rfc7838.txt#section-3.1
     //# When an alternative service is advertised using Alt-Svc, it is
     //# considered fresh for 24 hours from generation of the message.  This
     //# can be modified with the "ma" (max-age) parameter.
     let mut max_age = Duration::from_secs(86400);
-    for lifetime in parts.filter_map(parse_max_age) {
-        max_age = lifetime;
+    for param in parts {
+        //= references/rfc/rfc7838.txt#section-3
+        //# Unknown parameters MUST be ignored.  That
+        //# is, the values (alt-value) they appear in MUST be processed as if the
+        //# unknown parameter was not present.
+        let Some((name, Some(value))) = directive(param.trim()) else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("ma") {
+            if let Some(lifetime) = delta_seconds(&value) {
+                max_age = lifetime;
+            }
+        } else if name.eq_ignore_ascii_case("persist") {
+            //= references/rfc/rfc7838.txt#section-3.1
+            //# This specification only defines a single value for "persist".
+            //# Clients MUST ignore "persist" parameters with values other than "1".
+            // aioduct does not perform OS network-change cache eviction, so
+            // `persist=1` is a no-op and all other `persist` values are ignored.
+        }
     }
 
-    Some(AltSvcEntry {
+    ParsedAltValue::Supported(AltSvcEntry {
         protocol,
         host: (!host.is_empty()).then_some(host),
         port,
         max_age,
         recorded_at,
     })
-}
-
-fn parse_max_age(param: &str) -> Option<Duration> {
-    //= references/rfc/rfc7838.txt#section-3
-    //# Note that all field elements that allow "quoted-string" syntax MUST
-    //# be processed as per Section 3.2.6 of [RFC7230].
-    let (name, value) = directive(param.trim())?;
-    //= references/rfc/rfc7838.txt#section-3
-    //# Unknown parameters MUST be ignored.  That
-    //# is, the values (alt-value) they appear in MUST be processed as if the
-    //# unknown parameter was not present.
-    if !name.eq_ignore_ascii_case("ma") {
-        return None;
-    }
-    delta_seconds(value.as_deref()?)
 }
 
 fn parse_authority(s: &str) -> Option<(String, u16)> {
@@ -1463,5 +1608,136 @@ mod tests {
             }
             assert_eq!(rt.pending_timers(), 0);
         });
+    }
+
+    //= references/rfc/rfc7838.txt#section-3
+    //= type=test
+    //# 1.  Octets in the ALPN protocol name MUST NOT be percent-encoded if
+    //#     they are valid token characters except "%", and
+    //#
+    //# 2.  When using percent-encoding, uppercase hex digits MUST be used.
+    #[test]
+    fn canonical_alpn_percent_encoding_and_unsupported_alpn_replacement() {
+        let http11 = parse_fresh(r#"http%2F1.1=":8443""#).unwrap();
+        assert_eq!(http11.len(), 1);
+        assert_eq!(http11[0].protocol, Version::HTTP_11);
+        assert_eq!(http11[0].port, 8443);
+
+        // Non-canonical percent-encoding and malformed escapes are rejected.
+        for invalid in [
+            r#"http%2f1.1=":443""#, // lowercase hex
+            r#"%683=":443""#,       // percent-encoded token char 'h'
+            r#"h3%2=":443""#,       // truncated percent-escape
+            r#"h3%=":443""#,        // bare percent
+            r#"h3%ZZ=":443""#,      // invalid hex
+        ] {
+            assert!(
+                parse_fresh(invalid).is_none(),
+                "expected non-canonical `{invalid}` to be rejected"
+            );
+        }
+
+        // Syntactically valid unsupported ALPNs (including non-IANA "h1" and
+        // escaped '%' token "x%25y") are recognized as empty lists so they
+        // replace/clear stale cached alternatives per RFC 7838 §3.1.
+        for unsupported in [
+            r#"h3-29=":443""#,
+            r#"h4=":443""#,
+            r#"h1=":443""#,
+            r#"x%25y=":443""#,
+        ] {
+            let parsed = parse_fresh(unsupported).unwrap_or_else(|| {
+                panic!("valid unsupported Alt-Svc `{unsupported}` must replace cache")
+            });
+            assert!(
+                parsed.is_empty(),
+                "unsupported ALPN `{unsupported}` must not retain an entry"
+            );
+        }
+
+        #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+        {
+            let cache = AltSvcCache::new();
+            let origin = https_origin("example.com");
+            cache.insert(origin.clone(), parse_fresh(r#"h3=":8443""#).unwrap());
+            assert_eq!(cache.lookup_h3(&origin), Some((None, 8443)));
+
+            let replacement = parse_fresh(r#"h3-29=":443""#).unwrap();
+            cache.insert(origin.clone(), replacement);
+            assert_eq!(cache.lookup_h3(&origin), None);
+        }
+
+        // Malformed parameter syntax (including trailing empty `;` and
+        // unterminated quoted-strings on supported or unsupported ALPNs) must
+        // NOT be accepted or allowed to swallow a trailing `clear`.
+        for malformed in [
+            r#"h3-29=":443"; ???===bad"#,
+            r#"h3-29=":443"; ma="unterminated"#,
+            r#"h3-29=":443"; bareflag"#,
+            r#"h3-29=":443";"#,
+            r#"h3-29=":443";;;"#,
+            r#"h3=":443"; note="unterminated, clear"#,
+            r#"h3=":443"; ma="unterminated"#,
+        ] {
+            assert!(
+                parse_fresh(malformed).is_none(),
+                "malformed Alt-Svc `{malformed}` must be rejected"
+            );
+        }
+    }
+
+    //= references/rfc/rfc7838.txt#section-3.1
+    //= type=test
+    //# This specification only defines a single value for "persist".
+    //# Clients MUST ignore "persist" parameters with values other than "1".
+    #[test]
+    fn persist_parameter_accepts_one_and_ignores_other_values() {
+        let parsed = parse_fresh(
+            r#"h3=":443"; persist=1; ma=120, h3=":8443"; persist=0; ma=240, h3=":8444"; persist=2, h3=":8445"; PERSIST="1""#,
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].port, 443);
+        assert_eq!(parsed[0].max_age, Duration::from_secs(120));
+        assert_eq!(parsed[1].port, 8443);
+        assert_eq!(parsed[1].max_age, Duration::from_secs(240));
+        assert_eq!(parsed[2].port, 8444);
+        assert_eq!(parsed[3].port, 8445);
+    }
+
+    //= references/rfc/rfc7838.txt#section-5
+    //= type=test
+    //#   Alt-Used     = uri-host [ ":" port ]
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+    #[test]
+    fn format_alt_used_value_formats_hostname_ipv4_and_ipv6() {
+        assert_eq!(
+            format_alt_used_value("alt.example.com", 8443)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "alt.example.com:8443"
+        );
+        assert_eq!(
+            format_alt_used_value("127.0.0.1", 443)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "127.0.0.1:443"
+        );
+        assert_eq!(
+            format_alt_used_value("::1", 8443)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "[::1]:8443"
+        );
+        assert_eq!(
+            format_alt_used_value("[::1]", 8443)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "[::1]:8443"
+        );
     }
 }

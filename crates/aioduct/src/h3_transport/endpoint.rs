@@ -89,18 +89,31 @@ fn shared_sockets<S>(
 }
 
 fn family_unavailable(error: &io::Error) -> bool {
+    is_family_unavailable(error.kind(), error.raw_os_error())
+}
+
+pub(super) fn is_family_unavailable(kind: io::ErrorKind, raw_os_error: Option<i32>) -> bool {
     #[cfg(unix)]
-    use libc::{EAFNOSUPPORT, EPROTONOSUPPORT};
-    #[cfg(windows)]
-    use windows_sys::Win32::Networking::WinSock::{
-        WSAEAFNOSUPPORT as EAFNOSUPPORT, WSAEPROTONOSUPPORT as EPROTONOSUPPORT,
-    };
-    #[cfg(any(unix, windows))]
-    if matches!(error.raw_os_error(), Some(EAFNOSUPPORT | EPROTONOSUPPORT)) {
+    if matches!(
+        raw_os_error,
+        Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT)
+    ) {
         return true;
     }
+    #[cfg(windows)]
+    if matches!(
+        raw_os_error,
+        Some(
+            windows_sys::Win32::Networking::WinSock::WSAEAFNOSUPPORT
+                | windows_sys::Win32::Networking::WinSock::WSAEPROTONOSUPPORT
+        )
+    ) {
+        return true;
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = raw_os_error;
     matches!(
-        error.kind(),
+        kind,
         io::ErrorKind::AddrNotAvailable | io::ErrorKind::Unsupported
     )
 }
@@ -112,6 +125,20 @@ pub(crate) fn connect_endpoint(
     addr: SocketAddr,
     name: &str,
 ) -> Result<QuicConnecting, crate::AioductError> {
+    //= references/rfc/rfc7838.txt#section-2.1
+    //# Clients MUST have reasonable assurances that the alternative service
+    //# is under control of and valid for the whole origin.  This mitigates
+    //# the attack described in Section 9.2.
+    //
+    //= references/rfc/rfc9114.txt#section-3.1
+    //# Upon receiving a
+    //# server certificate in the TLS handshake, the client MUST verify that
+    //# the certificate is an acceptable match for the URI's origin server
+    //# using the process described in Section 4.3.4 of [HTTP].  If the
+    //# certificate cannot be verified with respect to the URI's origin
+    //# server, the client MUST NOT consider the server authoritative for
+    //# that origin.
+    //
     //= references/rfc/rfc9114.txt#section-3.2
     //# HTTP/3 clients MUST support a mechanism to indicate the
     //# target host to the server during the TLS handshake.  If the server is
@@ -131,6 +158,7 @@ pub(crate) struct SharedEndpoints {
     pub(super) ipv4: Option<QuicEndpoint>,
     pub(super) ipv6: Option<QuicEndpoint>,
     pub(super) max_field_section_size: u64,
+    pub(super) sni_enabled: bool,
 }
 
 impl SharedEndpoints {
@@ -146,6 +174,7 @@ impl SharedEndpoints {
             UdpBindOptions::from_local(local),
             None,
             crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+            true,
         )
     }
 
@@ -155,6 +184,7 @@ impl SharedEndpoints {
         bind: UdpBindOptions<'_>,
         socket_factory: Option<&Arc<dyn H3UdpSocketFactory>>,
         max_field_section_size: u64,
+        sni_enabled: bool,
     ) -> io::Result<Self> {
         let (ipv4, ipv6) = match socket_factory {
             Some(factory) => shared_sockets(bind.local, |ip| factory.bind_shared(ip))?,
@@ -180,6 +210,7 @@ impl SharedEndpoints {
             ipv4: ipv4.map(make_endpoint),
             ipv6: ipv6.map(make_endpoint),
             max_field_section_size,
+            sni_enabled,
         })
     }
 
@@ -428,6 +459,7 @@ mod tests {
                 resume: Mutex::new(wait),
             })),
             max_field_section_size: crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+            sni_enabled: true,
         };
         let (ticket, receipt) = DialTicket::new();
         let mut connect = Box::pin(config.connect::<TokioRuntime>(

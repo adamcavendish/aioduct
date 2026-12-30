@@ -2,12 +2,69 @@
 # References point directly to the vendored canonical RFC text in references/rfc/.
 
 [[spec]]
+target = "references/rfc/rfc7838.txt#section-2.1"
+level = "MUST"
+quote = '''
+Clients MUST have reasonable assurances that the alternative service
+is under control of and valid for the whole origin.  This mitigates
+the attack described in Section 9.2.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7838.txt#section-2.3"
+level = "MUST"
+quote = '''
+A client MUST NOT use a TLS-based alternative service unless the
+client supports TLS Server Name Indication (SNI).
+'''
+
+[[spec]]
+target = "references/rfc/rfc7838.txt#section-2.4"
+level = "MAY"
+quote = '''
+Furthermore, if the connection to the alternative service fails or is
+unresponsive, the client MAY fall back to using the origin or another
+alternative service.  Note, however, that this could be the basis of
+a downgrade attack, thus losing any enhanced security properties of
+the alternative service.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7838.txt#section-2.4"
+level = "MUST"
+quote = '''
+If the connection to the alternative
+service does not negotiate the expected protocol (for example, ALPN
+fails to negotiate h2, or an Upgrade request to h2c is not accepted),
+the connection to the alternative service MUST be considered to have
+failed.
+'''
+
+[[spec]]
 target = "references/rfc/rfc7838.txt#section-3"
 quote = '''
 A field value containing the special value "clear" indicates that the
 origin requests all alternatives for that origin to be invalidated
 (including those specified in the same response, in case of an
 invalid reply containing both "clear" and alternative services).
+'''
+
+[[spec]]
+target = "references/rfc/rfc7838.txt#section-3"
+level = "MUST"
+quote = '''
+1.  Octets in the ALPN protocol name MUST NOT be percent-encoded if
+    they are valid token characters except "%", and
+
+2.  When using percent-encoding, uppercase hex digits MUST be used.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7838.txt#section-3"
+quote = '''
+When multiple values are present, the order of the values reflects
+the server's preference (with the first value being the most
+preferred alternative).
 '''
 
 [[spec]]
@@ -44,12 +101,43 @@ that origin.
 '''
 
 [[spec]]
+target = "references/rfc/rfc7838.txt#section-3.1"
+level = "MUST"
+quote = '''
+This specification only defines a single value for "persist".
+Clients MUST ignore "persist" parameters with values other than "1".
+'''
+
+[[spec]]
+target = "references/rfc/rfc7838.txt#section-5"
+quote = '''
+  Alt-Used     = uri-host [ ":" port ]
+'''
+
+[[spec]]
+target = "references/rfc/rfc7838.txt#section-5"
+level = "SHOULD"
+quote = '''
+When using an alternative service, clients SHOULD include an Alt-Used
+header field in all requests.
+'''
+
+[[spec]]
 target = "references/rfc/rfc7838.txt#section-6"
 level = "MUST"
 quote = '''
 Clients receiving 421 (Misdirected Request) from an alternative
 service MUST remove the corresponding entry from its alternative
 service cache (see Section 2.2) for that origin.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7838.txt#section-6"
+level = "MAY"
+quote = '''
+Regardless of the
+idempotency of the request method, they MAY retry the request, either
+at another alternative server, or at the origin.
 '''
 
 [[spec]]

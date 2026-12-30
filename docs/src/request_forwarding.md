@@ -71,6 +71,10 @@ fields from both the incoming request and the upstream response:
 - `Proxy-Connection`
 - `Transfer-Encoding`
 
+Inbound `Alt-Used` headers are also stripped on request ingress by default
+because `Alt-Used` identifies the downstream hop's alternative service
+([RFC 7838 §5](https://www.rfc-editor.org/rfc/rfc7838#section-5)).
+
 Use `.forward_header(name)` to preserve ordinary headers through the upstream
 rewrite. It does not override protocol safety rules for hop-by-hop fields.
 

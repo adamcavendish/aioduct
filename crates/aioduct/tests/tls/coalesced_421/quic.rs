@@ -749,6 +749,7 @@ async fn queued_service_dns(alias_published_first: bool, dns: QueuedServiceDns) 
         let update = client
             .get(&tcp.url(B, "/advertise/new.pool.test"))
             .unwrap()
+            .version(Version::HTTP_3)
             .force_addr(quic_addr)
             .send()
             .await

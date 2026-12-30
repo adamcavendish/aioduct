@@ -494,41 +494,74 @@ async fn check_rerouted_upload(wait: DestinationWait) {
     .await
     .unwrap();
     if wait != DestinationWait::Fifo {
-        tokio::time::pause();
-        let error = tokio::time::timeout_at(started + Duration::from_millis(1050), &mut upload)
-            .await
-            .expect("the original deadline was restarted")
-            .unwrap_err();
-        tokio::time::resume();
-        match wait {
-            DestinationWait::PoolTimeout => assert!(
-                matches!(
-                    error.inner().unwrap_or(&error),
-                    aioduct::AioductError::PoolWaitTimeout
-                ),
-                "{error:?}"
-            ),
-            DestinationWait::ConnectTimeout => assert!(
-                matches!(
-                    error.inner().unwrap_or(&error),
-                    aioduct::AioductError::ConnectTimeout
-                ),
-                "{error:?}"
-            ),
-            DestinationWait::RequestTimeout => assert!(
-                matches!(
-                    error.inner().unwrap_or(&error),
-                    aioduct::AioductError::Timeout
-                ),
-                "{error:?}"
-            ),
+        let expected_tcp_requests = match wait {
+            DestinationWait::ConnectTimeout => {
+                // Verify the original connect deadline was NOT restarted on
+                // reroute: advance just past `started + short` (755ms, well
+                // below a restarted `400ms + 750ms = 1150ms` deadline) and
+                // poll `upload` while still paused so it must already have
+                // left the H3 wait queue (waiters drops from 2 to 1) before
+                // resuming real time for the loopback TCP fallback exchange.
+                tokio::time::pause();
+                tokio::time::sleep_until(started + short + Duration::from_millis(5)).await;
+                let ready = futures_util::poll!(&mut upload);
+                if ready.is_pending() {
+                    assert_eq!(
+                        client.pool_stats().waiters,
+                        1,
+                        "upload should have exited the H3 wait queue at the original connect deadline"
+                    );
+                }
+                tokio::time::resume();
+                let response = match ready {
+                    std::task::Poll::Ready(res) => res,
+                    std::task::Poll::Pending => {
+                        tokio::time::timeout(Duration::from_secs(2), &mut upload)
+                            .await
+                            .expect(
+                                "opportunistic Alt-Svc fallback should complete promptly over TCP",
+                            )
+                    }
+                }
+                .expect("opportunistic Alt-Svc ConnectTimeout should fall back to TCP");
+                assert_eq!(response.version(), Version::HTTP_11);
+                assert_eq!(response.text().await.unwrap(), "TCP");
+                2
+            }
+            DestinationWait::PoolTimeout | DestinationWait::RequestTimeout => {
+                tokio::time::pause();
+                let error =
+                    tokio::time::timeout_at(started + Duration::from_millis(1050), &mut upload)
+                        .await
+                        .expect("the original deadline was restarted")
+                        .unwrap_err();
+                tokio::time::resume();
+                match wait {
+                    DestinationWait::PoolTimeout => assert!(
+                        matches!(
+                            error.inner().unwrap_or(&error),
+                            aioduct::AioductError::PoolWaitTimeout
+                        ),
+                        "{error:?}"
+                    ),
+                    DestinationWait::RequestTimeout => assert!(
+                        matches!(
+                            error.inner().unwrap_or(&error),
+                            aioduct::AioductError::Timeout
+                        ),
+                        "{error:?}"
+                    ),
+                    _ => unreachable!(),
+                }
+                1
+            }
             DestinationWait::Fifo => unreachable!(),
-        }
+        };
         drop(ahead);
         p.gates.finish_b.notify_one();
         assert_eq!(held_b.text().await.unwrap(), "B");
         assert_eq!(client.pool_stats().waiters, 0);
-        assert_eq!(p.counts(), [(1, 1), (1, 1), (1, 1)]);
+        assert_eq!(p.counts(), [(1, expected_tcp_requests), (1, 1), (1, 1)]);
         return;
     }
     p.gates.finish_b.notify_one();

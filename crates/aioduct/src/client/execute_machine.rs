@@ -23,7 +23,7 @@ use http_body::{Body, Frame, SizeHint};
 
 use super::auto_tune::select_protocol;
 use super::replay::{
-    AppliedCookieHeader, CoalescedRetryToken, FinalizedCacheState, FinalizedRequestSnapshot,
+    AppliedCookieHeader, FinalizedCacheState, FinalizedRequestSnapshot, Recovery421RetryToken,
     RetryEligibilityPermit,
 };
 use super::request_flow::{CacheLookupOutcome, PostExecuteAction, RedirectReplayBody};
@@ -289,7 +289,8 @@ pub(super) struct ExecuteMachine<'a, B, M: ExecutionMode = SendMode> {
     #[cfg(all(feature = "http3", feature = "rustls"))]
     cache_alt_svc_enabled: bool,
     rejected_alias: Option<Arc<RejectedAlias>>,
-    retry_token: Option<CoalescedRetryToken>,
+    recovered_421: bool,
+    retry_token: Option<Recovery421RetryToken>,
     initial_sign_deadline: Option<DispatchDeadline>,
     phase: Phase<'a, M>,
 }
@@ -323,23 +324,23 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             mut replay_snapshot,
             retry_token,
             rejected_alias,
+            recovered_421,
             initial_sign_deadline,
             mut initial_error,
         ) = match mode {
             ExecuteMode::Send => {
-                let ((replay_snapshot, retry_token), rejected_alias) = finalized_request
-                    .map(|state| {
-                        let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-                        (
-                            state.take_send_replay(),
-                            state
-                                .rejected_alias
-                                .as_ref()
-                                .map(|(_, alias)| alias.clone()),
-                        )
-                    })
-                    .unwrap_or_default();
-                let recovery_deadline = (rejected_alias.is_some() && replay_snapshot.is_some())
+                let ((replay_snapshot, retry_token), rejected_alias, recovered_421) =
+                    finalized_request
+                        .map(|state| {
+                            let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+                            (
+                                state.take_send_replay(),
+                                state.rejected_alias(),
+                                state.is_421_recovered(),
+                            )
+                        })
+                        .unwrap_or_default();
+                let recovery_deadline = (recovered_421 && replay_snapshot.is_some())
                     .then(|| timeouts.request_deadline());
                 let deadline_err = recovery_deadline.and_then(|deadline| deadline.check().err());
                 (
@@ -347,6 +348,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     replay_snapshot,
                     retry_token,
                     rejected_alias,
+                    recovered_421,
                     recovery_deadline,
                     deadline_err,
                 )
@@ -358,7 +360,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                         .unwrap_or_else(|error| error.into_inner())
                         .take_pending_replay()
                 });
-                (false, replay_snapshot, None, None, None, None)
+                (false, replay_snapshot, None, None, false, None, None)
             }
         };
 
@@ -463,8 +465,10 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             needs_replay_snapshot,
             redirects_remaining,
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            cache_alt_svc_enabled: is_send_mode,
+            cache_alt_svc_enabled: is_send_mode
+                && core.tls.as_ref().is_none_or(|tls| tls.config().enable_sni),
             rejected_alias,
+            recovered_421,
             retry_token,
             initial_sign_deadline,
             phase: Phase::Init {
@@ -545,6 +549,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         self.current_body = None;
         self.replay_snapshot = None;
         self.rejected_alias = None;
+        self.recovered_421 = false;
     }
 
     fn step_inner(&mut self, event: ExecuteEvent<M>) -> ExecuteAction<M> {
@@ -940,6 +945,9 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
     ) -> ExecuteAction<M> {
         if let Some(alias) = &self.rejected_alias {
             request.extensions_mut().insert(alias.clone());
+        }
+        if self.recovered_421 {
+            request.extensions_mut().insert(super::replay::Recovery421);
         }
         let replay_bytes_for_stale = if matches!(self.core.redirect_policy, RedirectPolicy::None) {
             hop.body_for_replay.take()
@@ -1430,7 +1438,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 fragment,
             } => {
                 // Hop 0 already completed on the wire; do not carry its submitted
-                // coalesced retry token into subsequent redirect hops.
+                // 421 recovery retry token into subsequent redirect hops.
                 self.retry_token = None;
                 self.phase = Phase::DrainingRedirect(Box::new(DrainingRedirectState {
                     next_uri: uri,
@@ -1987,6 +1995,16 @@ pub(crate) mod fuzz_harness {
             );
         }
 
+        // HTTP/3 matches HTTP/2: one returned-request readmission even after a prior
+        // replay reason was claimed, and a second multiplex claim is rejected.
+        let mut h3_returned_budget = StaleReplayBudget::default();
+        assert!(h3_returned_budget.claim(policy, ReplayReason::ExactRequestRecovered));
+        assert!(h3_returned_budget.claim_returned(policy, Version::HTTP_3));
+        assert!(
+            !h3_returned_budget.claim_returned(policy, Version::HTTP_3),
+            "H3 claim_returned must succeed at most once"
+        );
+
         // FinalizedRequestState snapshot + coalesced 421 take_send_replay & token refund invariant.
         let cap = budget_tokens.clamp(1, 8);
         let budget = RetryBudget::new(cap, 0);
@@ -2021,8 +2039,10 @@ pub(crate) mod fuzz_harness {
             );
             if let Some(attempt) = state.try_start_configured_retry() {
                 let after_withdraw = budget.available();
-                state.rejected_alias =
-                    Some((attempt, Arc::new(RejectedAlias::for_test("alt.example"))));
+                state.record_421_recovery(
+                    attempt,
+                    Some(Arc::new(RejectedAlias::for_test("alt.example"))),
+                );
                 let (replay, tok) = state.take_send_replay();
                 assert!(replay.is_some());
                 let Some(token) = tok else {
@@ -2035,7 +2055,7 @@ pub(crate) mod fuzz_harness {
                     assert_eq!(
                         budget.available(),
                         after_withdraw,
-                        "submitted CoalescedRetryToken must not refund budget on drop"
+                        "submitted Recovery421RetryToken must not refund budget on drop"
                     );
                 } else {
                     assert!(token.dispatch.hand_to_hyper());
@@ -2044,7 +2064,7 @@ pub(crate) mod fuzz_harness {
                     assert_eq!(
                         budget.available(),
                         after_withdraw + 1,
-                        "unsubmitted/intact CoalescedRetryToken must refund budget on drop"
+                        "unsubmitted/intact Recovery421RetryToken must refund budget on drop"
                     );
                 }
             }
