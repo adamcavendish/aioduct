@@ -1,0 +1,159 @@
+# Repository-intrinsic upstream RFC watch profile for aioduct.
+
+default_months = 12
+default_drift_since_year = 2022
+
+# IETF / IRTF working groups directly aligned with aioduct's protocol stack:
+# HTTP/1.1-3, QUIC, TLS/HPKE, DNS/DNSSEC/SVCB/DoT/DoH/DoQ/mDNS, proxies/tunnels,
+# WebSocket/WebTransport, and DPDK TCP/IP transport.
+watched_wgs = [
+  # HTTP & Web
+  "httpbis",
+  "httpapi",
+  "httpauth",
+  "httpstate",
+  "hybi",
+  "ohai",
+  "websec",
+  "webtrans",
+  # TLS & Cryptography
+  "tls",
+  "uta",
+  "hpke",
+  "cfrg",
+  # QUIC, Proxying & Tunneling
+  "quic",
+  "masque",
+  "scone",
+  # DNS & Service Discovery
+  "dnsop",
+  "dprive",
+  "add",
+  "dnssd",
+  "doh",
+  "deleg",
+  "dnsext",
+  "dnsind",
+  # Transport, TCP/IP & Address Selection
+  "tcpm",
+  "tsvwg",
+  "ccwg",
+  "happy",
+  "v6ops",
+  "6man",
+  "intarea",
+]
+
+# Full WG names as emitted in <source> of RFC Editor queue.xml for drafts whose
+# filenames do not follow draft-ietf-<wg>-*.
+watched_queue_sources = [
+  "HTTP",
+  "Building Blocks for HTTP APIs",
+  "Oblivious HTTP Application Intermediation",
+  "WebTransport",
+  "Transport Layer Security",
+  "Using TLS in Applications",
+  "HPKE Publication, Kept Efficient",
+  "Crypto Forum",
+  "QUIC",
+  "Multiplexed Application Substrate over QUIC Encryption",
+  "Standard Communication with Network Elements",
+  "Domain Name System Operations",
+  "DNS PRIVate Exchange",
+  "Adaptive DNS Discovery",
+  "Extensions for Scalable DNS Service Discovery",
+  "DNS Delegation",
+  "TCP Maintenance and Minor Extensions",
+  "Transport and Services Working Group",
+  "Congestion Control Working Group",
+  "Happy Eyeballs",
+  "IPv6 Operations",
+  "IPv6 Maintenance",
+  "Internet Area Working Group",
+]
+
+# Case-insensitive regex patterns matched against RFC/draft titles to catch
+# relevant specs outside watched_wgs (e.g. NON WORKING GROUP, dispatch, saag,
+# lamps, oauth, art).
+title_keywords = [
+  "\\bHTTP(?:/[123])?\\b",
+  "\\bHTTPS\\b",
+  "\\bQUIC\\b",
+  "\\bTLS\\b",
+  "Encrypted Client ?Hello",
+  "\\bECH\\b",
+  "\\bHPKE\\b",
+  "SSLKEYLOGFILE",
+  "\\bDNS(?:SEC)?\\b",
+  "\\bSVCB\\b",
+  "\\bDoH\\b",
+  "\\bDoT\\b",
+  "\\bDoQ\\b",
+  "\\bmDNS\\b",
+  "Happy Eyeballs",
+  "\\bALPN\\b",
+  "\\bSNI\\b",
+  "\\bSOCKS5?\\b",
+  "\\bWebSocket\\b",
+  "\\bWebTransport\\b",
+  "\\bMASQUE\\b",
+  "CONNECT-(?:UDP|IP)",
+  "\\bQPACK\\b",
+  "\\bHPACK\\b",
+  "\\bHSTS\\b",
+  "\\bAlt-Svc\\b",
+  "\\bCookies?\\b",
+  "Structured Field",
+  "Oblivious HTTP",
+  "\\bOHTTP\\b",
+  "\\bTCP\\b",
+  "\\bECN\\b",
+  "\\bSACK\\b",
+  "\\bCUBIC\\b",
+  "\\bBBR\\b",
+  "\\bRACK\\b",
+  "\\bPMTU\\b",
+  "\\bZstandard\\b",
+  "\\bBrotli\\b",
+  "Content-Encoding",
+]
+
+# WGs excluded from title_keywords fallback matching to reduce routing/YANG/SIP
+# noise. Never suppresses watched_wgs or obsoleted-by/updated-by drift checks.
+keyword_exclude_wgs = [
+  "acme",
+  "avtcore",
+  "bess",
+  "bier",
+  "bmwg",
+  "ccamp",
+  "core",
+  "detnet",
+  "emu",
+  "i2nsf",
+  "idr",
+  "ippm",
+  "jose",
+  "lsr",
+  "mediaman",
+  "mpls",
+  "netconf",
+  "netmod",
+  "nmop",
+  "opsawg",
+  "pce",
+  "pim",
+  "radext",
+  "raw",
+  "regext",
+  "roll",
+  "sipcore",
+  "spring",
+  "teas",
+  "teep",
+  "wish",
+]
+
+# Permanent repository-intrinsic exclusions from relation-drift alerts.
+[ignore_drift_rfcs]
+"1036" = "RFC 850 is vendored solely for legacy HTTP date grammar, not USENET"
