@@ -1027,7 +1027,7 @@ mod transport_impl {
 
             for retired_by_pool in [true, false] {
                 let endpoint =
-                    super::super::test_peer::endpoint(Arc::new(quinn::TokioRuntime), 16, 16);
+                    super::super::test_peer::endpoint::<crate::runtime::TokioRuntime>(16, 16);
                 let addr = endpoint.local_addr().unwrap();
                 let connecting = endpoint.connect(addr, "localhost").unwrap();
                 let (client_conn, peer_conn) =
@@ -1087,7 +1087,7 @@ mod transport_impl {
                 assert!(
                     matches!(
                         peer_close,
-                        quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                        quinn_proto::ConnectionError::ApplicationClosed(quinn_proto::ApplicationClose {
                             error_code,
                             ..
                         }) if error_code.into_inner() == crate::HttpProtocolError::H3_NO_ERROR
@@ -1124,7 +1124,8 @@ mod transport_impl {
                 "scheduler teardown must retire TaskGroup with CloseReason::PoolRetirement"
             );
 
-            let endpoint = super::super::test_peer::endpoint(Arc::new(quinn::TokioRuntime), 16, 16);
+            let endpoint =
+                super::super::test_peer::endpoint::<crate::runtime::TokioRuntime>(16, 16);
             let addr = endpoint.local_addr().unwrap();
             let connecting = endpoint.connect(addr, "localhost").unwrap();
             let (client_conn, peer_conn) =
@@ -1154,7 +1155,7 @@ mod transport_impl {
             assert!(
                 matches!(
                     peer_close,
-                    quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+                    quinn_proto::ConnectionError::ApplicationClosed(quinn_proto::ApplicationClose {
                         error_code,
                         ..
                     }) if error_code.into_inner() == crate::HttpProtocolError::H3_NO_ERROR
@@ -1166,7 +1167,8 @@ mod transport_impl {
         #[cfg(feature = "tokio")]
         #[tokio::test]
         async fn pool_retirement_before_driver_poll_drains_buffered_goaway() {
-            let endpoint = super::super::test_peer::endpoint(Arc::new(quinn::TokioRuntime), 16, 16);
+            let endpoint =
+                super::super::test_peer::endpoint::<crate::runtime::TokioRuntime>(16, 16);
             let addr = endpoint.local_addr().unwrap();
             let connecting = endpoint.connect(addr, "localhost").unwrap();
             let (client_conn, peer_conn) =
@@ -1253,7 +1255,8 @@ mod transport_impl {
         #[cfg(feature = "tokio")]
         #[tokio::test]
         async fn local_close_preserved_and_admission_closed_on_driver_finalization() {
-            let endpoint = super::super::test_peer::endpoint(Arc::new(quinn::TokioRuntime), 16, 16);
+            let endpoint =
+                super::super::test_peer::endpoint::<crate::runtime::TokioRuntime>(16, 16);
             let addr = endpoint.local_addr().unwrap();
             let connecting = endpoint.connect(addr, "localhost").unwrap();
             let (client_conn, _peer_conn) =
@@ -1306,7 +1309,8 @@ mod transport_impl {
         #[cfg(feature = "tokio")]
         #[tokio::test]
         async fn activate_after_normal_quic_drain_preserves_peer_h3_version_fallback() {
-            let endpoint = super::super::test_peer::endpoint(Arc::new(quinn::TokioRuntime), 16, 16);
+            let endpoint =
+                super::super::test_peer::endpoint::<crate::runtime::TokioRuntime>(16, 16);
             let addr = endpoint.local_addr().unwrap();
             let connecting = endpoint.connect(addr, "localhost").unwrap();
             let (client_conn, peer_conn) =
@@ -1330,7 +1334,7 @@ mod transport_impl {
             // Peer closes with H3_VERSION_FALLBACK and the QUIC ConnectionDriver
             // drains cleanly BEFORE `prepared.activate()` attaches the H3 driver.
             peer_conn.close(
-                quinn::VarInt::from_u32(crate::HttpProtocolError::H3_VERSION_FALLBACK as u32),
+                quinn_proto::VarInt::from_u32(crate::HttpProtocolError::H3_VERSION_FALLBACK as u32),
                 b"use h2",
             );
             tokio::time::timeout(std::time::Duration::from_secs(5), quic_driver.disposed())
@@ -1359,7 +1363,6 @@ mod transport_impl {
 
     #[cfg(all(test, feature = "smol"))]
     mod smol_tests {
-        use std::sync::Arc;
         use std::time::Duration;
 
         use bytes::Bytes;
@@ -1382,7 +1385,7 @@ mod transport_impl {
         fn smol_client_replays_non_idempotent_post_excluded_by_h3_goaway_and_observes_settings() {
             smol::block_on(async {
                 let server_ep =
-                    super::super::test_peer::endpoint(Arc::new(quinn::SmolRuntime), 16, 16);
+                    super::super::test_peer::endpoint::<crate::runtime::SmolRuntime>(16, 16);
                 let addr = server_ep.local_addr().unwrap();
 
                 // Verify `H3Connection::wait_peer_settings` works identically under `smol`.
@@ -1410,7 +1413,7 @@ mod transport_impl {
                 h3_conn.wait_peer_settings().await;
                 drop(pooled);
                 drop(ctrl);
-                server_conn.close(quinn::VarInt::from_u32(0x100), b"done");
+                server_conn.close(quinn_proto::VarInt::from_u32(0x100), b"done");
 
                 // End-to-end SmolClient non-idempotent POST replay on coalesced GOAWAY(4).
                 let server = smol::spawn(async move {
@@ -1431,11 +1434,11 @@ mod transport_impl {
                     let _ = r4.read_to_end(4096).await;
                     let tx_before = conn1.stats().frame_tx.stream;
                     ctrl1.write_all(&[0x07, 0x01, 0x04]).await.unwrap();
-                    s4.reset(quinn::VarInt::from_u32(0x10c)).unwrap();
+                    s4.reset(quinn_proto::VarInt::from_u32(0x10c)).unwrap();
                     while conn1.stats().frame_tx.stream == tx_before {
                         smol::future::yield_now().await;
                     }
-                    conn1.close(quinn::VarInt::from_u32(0x100), b"draining");
+                    conn1.close(quinn_proto::VarInt::from_u32(0x100), b"draining");
                     drop(ctrl1);
 
                     let conn2 = server_ep.accept().await.unwrap().await.unwrap();

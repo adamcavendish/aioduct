@@ -25,11 +25,11 @@ async fn peer_with_flow_control(
     partial: Option<Arc<tokio::sync::Notify>>,
 ) -> Peer {
     let (config, root) = tls(b"h3");
-    let mut server = quinn::ServerConfig::with_crypto(Arc::new(
-        quinn::crypto::rustls::QuicServerConfig::try_from(config).unwrap(),
+    let mut server = aioduct_test_server::h3::ServerConfig::with_crypto(Arc::new(
+        aioduct_test_server::h3::QuicServerConfig::try_from(config).unwrap(),
     ));
     if bidi.is_some() || partial.is_some() {
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = aioduct_test_server::h3::TransportConfig::default();
         if let Some(bidi) = bidi {
             transport.max_concurrent_bidi_streams(bidi.into());
         }
@@ -38,7 +38,8 @@ async fn peer_with_flow_control(
         }
         server.transport_config(Arc::new(transport));
     }
-    let endpoint = quinn::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint =
+        aioduct_test_server::h3::Endpoint::server(server, "127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = endpoint.local_addr().unwrap();
     let trace = Trace::default();
     let seen = trace.clone();
@@ -56,16 +57,14 @@ async fn peer_with_flow_control(
                 let sni = conn
                     .handshake_data()
                     .unwrap()
-                    .downcast::<quinn::crypto::rustls::HandshakeData>()
+                    .downcast::<aioduct_test_server::h3::HandshakeData>()
                     .unwrap()
                     .server_name
                     .unwrap_or_default();
                 if bidi.is_some() && sni == A {
                     conn.set_max_concurrent_bi_streams(8u32.into());
                 }
-                let Ok(mut h3) =
-                    h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(conn)).await
-                else {
+                let Ok(mut h3) = aioduct_test_server::h3::ServerConnection::new(conn).await else {
                     return;
                 };
                 while let Ok(Some(request)) = h3.accept().await {

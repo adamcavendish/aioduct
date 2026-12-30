@@ -864,8 +864,10 @@ async fn version_fallback_redials_with_http11_when_the_borrowed_sender_goes_stal
 #[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 async fn version_fallback_peer() -> (std::net::SocketAddr, aioduct_test_server::ConnectionCounter) {
     let (quic, _, h3_count) = aioduct_test_server::h3::h3_server_streaming_with_transport(
-        Arc::new(quinn::TransportConfig::default()),
-        |_, mut stream, _| async move { stream.stop_stream(h3::error::Code::H3_VERSION_FALLBACK) },
+        Arc::new(aioduct_test_server::h3::TransportConfig::default()),
+        |_, mut stream, _| async move {
+            stream.stop_stream(aioduct_test_server::h3::Code::H3_VERSION_FALLBACK)
+        },
     )
     .await;
     (quic, h3_count)

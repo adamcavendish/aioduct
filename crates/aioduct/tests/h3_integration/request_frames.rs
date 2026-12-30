@@ -111,8 +111,8 @@ async fn h3_request_trailer_after_response_handoff_resets_upload_and_retires_con
                         match stream.recv_data().await {
                             Ok(Some(_)) => {}
                             Ok(None) => break false,
-                            Err(h3::error::StreamError::RemoteTerminate { code, .. }) => {
-                                break code == h3::error::Code::H3_REQUEST_CANCELLED;
+                            Err(aioduct_test_server::h3::StreamError::RemoteTerminate { code }) => {
+                                break code == aioduct_test_server::h3::Code::H3_REQUEST_CANCELLED;
                             }
                             Err(_) => break false,
                         }

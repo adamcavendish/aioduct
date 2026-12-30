@@ -29,10 +29,13 @@ use aioduct_dpdk::{
     pin_current_thread, read_linux_proc_arp, split_port_range,
 };
 use aioduct_dpdk_net::{ArpTable, MacAddr, NetConfig};
+use aioduct_test_server::h3::{
+    Endpoint, EndpointConfig, QuicServerConfig, ServerConfig, ServerConnection, TokioServerRuntime,
+    TransportConfig, VarInt,
+};
 use bytes::{Buf, Bytes};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt as _;
-use quinn::Runtime as _;
 use tokio::sync::oneshot;
 
 struct PatternBody {
@@ -414,7 +417,7 @@ fn make_crypto_provider(cipher: &str) -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(provider)
 }
 
-fn make_server_config(args: &Args) -> Result<quinn::ServerConfig, String> {
+fn make_server_config(args: &Args) -> Result<ServerConfig, String> {
     let (certs, key) = load_cert_and_key(&args.cert_path, &args.key_path)?;
     let provider = make_crypto_provider(&args.cipher);
     let mut tls = rustls::ServerConfig::builder_with_provider(provider)
@@ -425,12 +428,12 @@ fn make_server_config(args: &Args) -> Result<quinn::ServerConfig, String> {
         .map_err(|e| format!("server cert: {e}"))?;
     tls.alpn_protocols = vec![b"h3".to_vec()];
 
-    let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
-        .map_err(|e| format!("quic server cfg: {e}"))?;
-    let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
-    let mut transport = quinn::TransportConfig::default();
-    transport.stream_receive_window(quinn::VarInt::from_u32(32 * 1024 * 1024));
-    transport.receive_window(quinn::VarInt::from_u32(64 * 1024 * 1024));
+    let quic_server =
+        QuicServerConfig::try_from(tls).map_err(|e| format!("quic server cfg: {e}"))?;
+    let mut cfg = ServerConfig::with_crypto(Arc::new(quic_server));
+    let mut transport = TransportConfig::default();
+    transport.stream_receive_window(VarInt::from_u32(32 * 1024 * 1024));
+    transport.receive_window(VarInt::from_u32(64 * 1024 * 1024));
     transport.send_window(64 * 1024 * 1024);
     transport.initial_rtt(Duration::from_millis(1));
     transport.initial_mtu(args.mtu.saturating_sub(28).max(1200));
@@ -541,7 +544,7 @@ fn collect_neighbors(args: &Args) -> Result<Vec<(Ipv4Addr, MacAddr)>, String> {
     Ok(neighbors)
 }
 
-fn spawn_endpoint_close_watcher(endpoint: quinn::Endpoint, done: Arc<AtomicBool>) {
+fn spawn_endpoint_close_watcher(endpoint: Endpoint, done: Arc<AtomicBool>) {
     tokio::spawn(async move {
         while !done.load(Ordering::Acquire) {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -552,7 +555,7 @@ fn spawn_endpoint_close_watcher(endpoint: quinn::Endpoint, done: Arc<AtomicBool>
 }
 
 async fn serve_h3_endpoint(
-    endpoint: quinn::Endpoint,
+    endpoint: Endpoint,
     verify: bool,
     expected_pattern: Bytes,
     served_reqs: Arc<AtomicU64>,
@@ -571,10 +574,7 @@ async fn serve_h3_endpoint(
             let Ok(conn) = incoming.await else {
                 return;
             };
-            let Ok(mut h3_conn) = h3::server::builder()
-                .build(h3_quinn::Connection::new(conn))
-                .await
-            else {
+            let Ok(mut h3_conn) = ServerConnection::new(conn).await else {
                 return;
             };
             while let Ok(Some(resolver)) = h3_conn.accept().await {
@@ -749,14 +749,11 @@ fn run_server(args: Args) -> Result<(), String> {
                         else {
                             return;
                         };
-                        let Ok(wrapped) = quinn::TokioRuntime.wrap_udp_socket(std_sock) else {
-                            return;
-                        };
-                        let Ok(raw) = quinn::Endpoint::new_with_abstract_socket(
-                            quinn::EndpointConfig::default(),
+                        let Ok(raw) = Endpoint::new(
+                            EndpointConfig::default(),
                             Some(cfg_clone),
-                            wrapped,
-                            Arc::new(quinn::TokioRuntime),
+                            std_sock,
+                            Arc::new(TokioServerRuntime),
                         ) else {
                             return;
                         };
@@ -1149,14 +1146,11 @@ fn run_kernel_server(args: Args) -> Result<(), String> {
     rt.block_on(async move {
         let std_sock = UdpSocket::bind(SocketAddr::from((args.local_ip, args.base_port)))
             .map_err(|e| format!("bind kernel udp: {e}"))?;
-        let wrapped = quinn::TokioRuntime
-            .wrap_udp_socket(std_sock)
-            .map_err(|e| format!("wrap kernel udp: {e}"))?;
-        let raw = quinn::Endpoint::new_with_abstract_socket(
-            quinn::EndpointConfig::default(),
+        let raw = Endpoint::new(
+            EndpointConfig::default(),
             Some(server_cfg),
-            wrapped,
-            Arc::new(quinn::TokioRuntime),
+            std_sock,
+            Arc::new(TokioServerRuntime),
         )
         .map_err(|e| format!("kernel endpoint: {e}"))?;
         spawn_endpoint_close_watcher(raw.clone(), Arc::clone(&done));

@@ -24,7 +24,7 @@ impl Pair {
 
     fn with_first_member(cap: usize) -> Self {
         let (a, b) = peer_sockets().unwrap();
-        let peer = |socket| endpoint_on(Arc::new(quinn::TokioRuntime), socket, 16, 2, None);
+        let peer = |socket| endpoint_on::<TokioRuntime>(socket, 16, 2, None);
         let service = Service::with_peer(cap, 2, peer(a));
         let backup = peer(b);
         let b = Member {
@@ -41,7 +41,9 @@ impl Pair {
             .publish_members(&service.key.origin, &[service.a, self.b]);
     }
 
-    async fn with_warm_first(cap: usize) -> (Self, Connection, quinn::Connection) {
+    async fn with_warm_first(
+        cap: usize,
+    ) -> (Self, Connection, aioduct_test_server::h3::Connection) {
         let pair = Self::with_first_member(cap);
         let (warm, peer) = pair.service.open().await;
         pair.publish_both();

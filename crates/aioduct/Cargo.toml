@@ -137,11 +137,7 @@ futures-io.workspace = true
 futures-util.workspace = true
 socket2.workspace = true
 h2.workspace = true
-h3.workspace = true
-h3-quinn.workspace = true
 hyper = { workspace = true, features = ["server", "http2"] }
-# Explicitly injected endpoints exercise H3 ownership on both test runtimes.
-quinn = { workspace = true, features = ["runtime-tokio", "runtime-smol"] }
 rcgen.workspace = true
 rustls = { workspace = true, features = ["std", "tls12"] }
 smol.workspace = true

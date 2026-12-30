@@ -6,14 +6,15 @@ use std::time::Duration;
 
 use aioduct::tls::RustlsConnector;
 use aioduct::{AioductError, Certificate, Http3Config, SseEvent, TokioClient};
-use aioduct_test_server::h3::{h3_server_streaming_with_transport, h3_server_with};
+use aioduct_test_server::h3::{
+    TransportConfig, h3_server_streaming_with_transport, h3_server_with,
+};
 use aioduct_test_server::tls::tls_server_with;
 use bytes::Bytes;
 use futures_util::poll;
 use http::header::ALT_SVC;
 use http::{Response, StatusCode};
 use http_body_util::Full;
-use quinn::TransportConfig;
 use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 use tokio::task::yield_now;

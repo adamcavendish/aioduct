@@ -126,8 +126,8 @@ enum FallbackScope {
     Connection,
 }
 
-fn loopback_transport() -> Arc<quinn::TransportConfig> {
-    let mut transport = quinn::TransportConfig::default();
+fn loopback_transport() -> Arc<aioduct_test_server::h3::TransportConfig> {
+    let mut transport = aioduct_test_server::h3::TransportConfig::default();
     transport.initial_rtt(Duration::from_millis(10));
     Arc::new(transport)
 }
@@ -175,11 +175,11 @@ async fn version_fallback_h3_server(
                             }
                             assert_eq!(body, b"one-shot upload");
                         }
-                        let code = h3::error::Code::H3_VERSION_FALLBACK;
+                        let code = aioduct_test_server::h3::Code::H3_VERSION_FALLBACK;
                         match scope {
                             FallbackScope::Stream => stream.stop_stream(code),
                             FallbackScope::Connection => connection.close(
-                                quinn::VarInt::from_u64(code.value()).unwrap(),
+                                aioduct_test_server::h3::VarInt::from_u64(code.value()).unwrap(),
                                 b"requires HTTP/1.1",
                             ),
                         }
@@ -209,7 +209,10 @@ async fn closing_h3_server(code: u32) -> (SocketAddr, aioduct_test_server::Conne
                     }
                     assert_eq!(body, b"one-shot upload");
                 }
-                connection.close(quinn::VarInt::from_u32(code), b"peer close");
+                connection.close(
+                    aioduct_test_server::h3::VarInt::from_u32(code),
+                    b"peer close",
+                );
             } else {
                 stream.send_response(http::Response::new(())).await.unwrap();
                 stream.send_data(Bytes::from_static(b"h3")).await.unwrap();
@@ -262,7 +265,10 @@ async fn check_late_h3_close(restore_first: bool, warm: bool, physical_limit: us
                         "/held" => {
                             arrived.notify_one();
                             release.notified().await;
-                            connection.close(quinn::VarInt::from_u32(code), b"old connection");
+                            connection.close(
+                                aioduct_test_server::h3::VarInt::from_u32(code),
+                                b"old connection",
+                            );
                             return;
                         }
                         "/rotate" => {

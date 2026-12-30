@@ -52,8 +52,6 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.3",
  "h2",
- "h3",
- "h3-quinn",
  "http",
  "http-body",
  "http-body-util",
@@ -65,7 +63,6 @@ dependencies = [
  "parking_lot 0.13.0",
  "percent-encoding",
  "pin-project-lite",
- "quinn",
  "quinn-proto",
  "quinn-udp 0.6.3",
  "rcgen",
@@ -155,15 +152,12 @@ dependencies = [
  "atomic-waker",
  "bytes",
  "futures-util",
- "h3",
- "h3-quinn",
  "http",
  "http-body",
  "http-body-util",
  "hyper",
  "libc",
  "parking_lot 0.13.0",
- "quinn",
  "rcgen",
  "rustls",
  "rustls-pemfile",
@@ -217,20 +211,23 @@ dependencies = [
 name = "aioduct-test-server"
 version = "0.2.6"
 dependencies = [
+ "atomic-waker",
  "bytes",
- "h3",
- "h3-quinn",
  "http",
  "http-body",
  "http-body-util",
  "hyper",
+ "libc",
+ "parking_lot 0.13.0",
  "pin-project-lite",
- "quinn",
+ "quinn-proto",
+ "quinn-udp 0.6.3",
  "rcgen",
  "rustls",
  "socket2",
  "tokio",
  "tokio-rustls",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2961,33 +2958,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "h3"
-version = "0.0.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f4e2c6a913fc1792a3f22d0e4b6f48378956aec17a6dc5a59b52c2e7138944e"
-dependencies = [
- "bytes",
- "fastrand",
- "futures-util",
- "http",
- "pin-project-lite",
- "tokio",
-]
-
-[[package]]
-name = "h3-quinn"
-version = "0.0.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41dac2c8d40fbb0c18ba9b0293aad69b61d0de96fbdd0b6b286bd83d9392d0cf"
-dependencies = [
- "bytes",
- "futures-util",
- "h3",
- "quinn",
- "tokio-util",
-]
-
-[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4338,16 +4308,13 @@ version = "0.11.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
 dependencies = [
- "async-io",
  "bytes",
  "cfg_aliases",
- "futures-io",
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp 0.5.16",
  "rustc-hash",
  "rustls",
- "smol",
  "socket2",
  "thiserror 2.0.21",
  "tokio",

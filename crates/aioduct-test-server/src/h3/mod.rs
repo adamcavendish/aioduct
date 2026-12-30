@@ -1,3 +1,12 @@
+//! Zero-`unsafe` HTTP/3 + QUIC test and probe server harness built directly on
+//! `quinn-proto` and `quinn-udp` (no upstream `quinn`, `h3`, or `h3-quinn`).
+
+#![forbid(unsafe_code)]
+
+mod proto;
+pub mod quic;
+pub mod server;
+
 use std::future::Future;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
@@ -7,13 +16,18 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use http::{Request, Response, StatusCode};
-use quinn::crypto::rustls::QuicServerConfig;
-use quinn::{Connection, Endpoint, EndpointConfig, ServerConfig, TokioRuntime, TransportConfig};
 use rustls::pki_types::CertificateDer;
 use tokio::net::{TcpListener, UdpSocket as TokioUdpSocket};
 
 use crate::ConnectionCounter;
 use crate::tls::{crypto_provider, generate_self_signed, install_crypto_provider};
+
+pub use quic::{
+    Connecting, Connection, Endpoint, EndpointConfig, HandshakeData, Incoming, QuicServerConfig,
+    RecvStream, SendStream, ServerConfig, ServerRuntime, ServerUdpSender, ServerUdpSocket,
+    TokioServerRuntime, TransportConfig, VarInt,
+};
+pub use server::{Code, H3RequestStream, RequestResolver, ServerConnection, StreamError};
 
 /// Reserve a common loopback port before starting either the TLS or the QUIC peer.
 pub async fn bind_tcp_and_udp() -> (TcpListener, TokioUdpSocket) {
@@ -29,8 +43,6 @@ pub async fn bind_tcp_and_udp() -> (TcpListener, TokioUdpSocket) {
     }
     panic!("failed to bind a matching TCP/UDP loopback port pair after 64 attempts");
 }
-
-pub type H3RequestStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
 pub type H3Handler = dyn Fn(Request<()>, Bytes) -> (StatusCode, Bytes) + Send + Sync + 'static;
 
@@ -96,7 +108,7 @@ pub fn server_endpoint(
         EndpointConfig::default(),
         Some(server_config),
         socket,
-        Arc::new(TokioRuntime),
+        Arc::new(TokioServerRuntime),
     )
     .unwrap();
     (endpoint, cert_der)
@@ -130,17 +142,15 @@ async fn h3_server_on_socket_erased(
                     Ok(c) => c,
                     Err(_) => return,
                 };
-                let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
-                    match h3::server::Connection::new(h3_quinn::Connection::new(conn)).await {
-                        Ok(c) => c,
-                        Err(_) => return,
-                    };
+                let mut h3_conn = match ServerConnection::new(conn).await {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
 
                 loop {
                     let resolver = match h3_conn.accept().await {
                         Ok(Some(r)) => r,
-                        Ok(None) => break,
-                        Err(_) => break,
+                        Ok(None) | Err(_) => break,
                     };
                     let handler = handler.clone();
                     counter3.inc_requests();
@@ -256,18 +266,15 @@ async fn h3_server_streaming_on_socket_with_transport_erased(
             counter2.inc_connections();
             let counter3 = counter2.clone();
             tokio::spawn(async move {
-                let quinn_connection = match incoming.await {
+                let quic_connection = match incoming.await {
                     Ok(connection) => connection,
                     Err(_) => return,
                 };
-                let connection_control = quinn_connection.clone();
-                let mut connection =
-                    match h3::server::Connection::new(h3_quinn::Connection::new(quinn_connection))
-                        .await
-                    {
-                        Ok(connection) => connection,
-                        Err(_) => return,
-                    };
+                let connection_control = quic_connection.clone();
+                let mut connection = match ServerConnection::new(quic_connection).await {
+                    Ok(connection) => connection,
+                    Err(_) => return,
+                };
 
                 loop {
                     let resolver = match connection.accept().await {
@@ -316,17 +323,15 @@ async fn h3_server_stop_sending_erased(
                     Ok(c) => c,
                     Err(_) => return,
                 };
-                let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
-                    match h3::server::Connection::new(h3_quinn::Connection::new(conn)).await {
-                        Ok(c) => c,
-                        Err(_) => return,
-                    };
+                let mut h3_conn = match ServerConnection::new(conn).await {
+                    Ok(c) => c,
+                    Err(_) => return,
+                };
 
                 loop {
                     let resolver = match h3_conn.accept().await {
                         Ok(Some(r)) => r,
-                        Ok(None) => break,
-                        Err(_) => break,
+                        Ok(None) | Err(_) => break,
                     };
                     let handler = handler.clone();
                     counter3.inc_requests();
@@ -336,7 +341,7 @@ async fn h3_server_stop_sending_erased(
                             Err(_) => return,
                         };
 
-                        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+                        stream.stop_sending(Code::H3_NO_ERROR);
 
                         let (status, resp_body) = handler(req);
 
@@ -355,4 +360,64 @@ async fn h3_server_stop_sending_erased(
     });
 
     (addr, cert_der, counter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::proto::{huffman, qpack};
+    use http::{HeaderMap, HeaderValue, Response, StatusCode};
+
+    #[test]
+    fn huffman_roundtrips_all_byte_values_and_rejects_bad_padding() {
+        let all_bytes: Vec<u8> = (0..=255u8).collect();
+        let encoded = huffman::encode(&all_bytes);
+        assert_eq!(huffman::decode(&encoded).unwrap(), all_bytes);
+        assert_eq!(huffman::decode(&[]).unwrap(), Vec::<u8>::new());
+        // Invalid non-1 padding or >7 bits of 1s.
+        assert!(huffman::decode(&[0xff]).is_err());
+        assert!(huffman::decode(&[0x00]).is_err());
+        // Explicit EOS (30 ones + 2 padding ones).
+        assert!(huffman::decode(&[0xff, 0xff, 0xff, 0xff]).is_err());
+    }
+
+    #[test]
+    fn qpack_decodes_request_with_huffman_and_encodes_response_and_trailers() {
+        // Static :method GET (0xd1), :scheme https (0xd7), :path / (0xc1),
+        // literal :authority with Huffman "localhost".
+        let mut req_buf = vec![0x00, 0x00, 0xd1, 0xd7, 0xc1];
+        // Name ref index 0 (:authority): 0x50 | 0
+        req_buf.push(0x50);
+        let huff_host = huffman::encode(b"localhost");
+        req_buf.push(0x80 | (huff_host.len() as u8));
+        req_buf.extend_from_slice(&huff_host);
+        // Literal custom header x-test: hello
+        let huff_name = huffman::encode(b"x-test");
+        req_buf.push(0x20 | 0x08 | (huff_name.len() as u8));
+        req_buf.extend_from_slice(&huff_name);
+        let huff_val = huffman::encode(b"hello");
+        req_buf.push(0x80 | (huff_val.len() as u8));
+        req_buf.extend_from_slice(&huff_val);
+
+        let req = qpack::decode_request_headers(&req_buf).unwrap();
+        assert_eq!(req.method(), http::Method::GET);
+        assert_eq!(req.uri().scheme_str(), Some("https"));
+        assert_eq!(req.uri().authority().unwrap().as_str(), "localhost");
+        assert_eq!(req.uri().path(), "/");
+        assert_eq!(req.headers()["x-test"], "hello");
+        assert!(!req.headers().contains_key("host"));
+
+        let resp = Response::builder()
+            .status(StatusCode::ACCEPTED)
+            .header("x-resp", "ok")
+            .body(())
+            .unwrap();
+        let encoded_resp = qpack::encode_response_headers(&resp);
+        assert!(encoded_resp.starts_with(&[0x00, 0x00]));
+
+        let mut trailers = HeaderMap::new();
+        trailers.insert("x-checksum", HeaderValue::from_static("sha256:abc"));
+        let encoded_trailers = qpack::encode_trailers(&trailers);
+        let decoded_trailers = qpack::decode_trailers(&encoded_trailers).unwrap();
+        assert_eq!(decoded_trailers["x-checksum"], "sha256:abc");
+    }
 }

@@ -8,6 +8,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use aioduct_test_server::h3::quic::{
+    Connection as ServerConnection, ConnectionError as ServerConnectionError,
+    HandshakeData as ServerHandshakeData, ReadError as ServerReadError,
+    RecvStream as ServerRecvStream, SendStream as ServerSendStream,
+};
+use aioduct_test_server::h3::{
+    Code as H3Code, RequestResolver as H3RequestResolver, ServerConnection as H3ServerConnection,
+    StreamError as H3StreamError,
+};
 use bytes::Bytes;
 use futures_channel::oneshot;
 use http_body_util::BodyExt;
@@ -47,22 +56,17 @@ mod recovery;
 mod rfc9114;
 mod transport;
 
-async fn pair(
-    runtime: Arc<dyn quinn::Runtime>,
-    uni_credit: u32,
-) -> (TestPeer, ObservedConnection, quinn::Connection) {
-    let endpoint = endpoint(runtime, uni_credit, 16);
+async fn pair<R: RuntimePoll>(uni_credit: u32) -> (TestPeer, ObservedConnection, ServerConnection) {
+    let endpoint = endpoint::<R>(uni_credit, 16);
     let (client, peer) = connect_pair(&endpoint).await;
     (endpoint, client, peer)
 }
 
-async fn pair_with_client_runtime(
-    server_runtime: Arc<dyn quinn::Runtime>,
+async fn pair_with_client_runtime<R: RuntimePoll>(
     client_runtime: Arc<dyn QuicRuntime>,
     uni_credit: u32,
-) -> (TestPeer, ObservedConnection, quinn::Connection) {
-    let endpoint = endpoint_with_client_runtime(
-        server_runtime,
+) -> (TestPeer, ObservedConnection, ServerConnection) {
+    let endpoint = endpoint_with_client_runtime::<R>(
         client_runtime,
         UdpSocket::bind("127.0.0.1:0").unwrap(),
         uni_credit,
@@ -73,7 +77,7 @@ async fn pair_with_client_runtime(
     (endpoint, client, peer)
 }
 
-async fn connect_pair(endpoint: &TestPeer) -> (ObservedConnection, quinn::Connection) {
+async fn connect_pair(endpoint: &TestPeer) -> (ObservedConnection, ServerConnection) {
     let (client, peer) = futures_util::future::join(
         endpoint
             .connect(endpoint.local_addr().unwrap(), "localhost")
@@ -90,11 +94,8 @@ async fn within<R: RuntimePoll, F: Future>(future: F) -> F::Output {
         .expect("H3 lifecycle operation did not complete")
 }
 
-async fn completed_response_survives_driver_close<R: RuntimePoll>(
-    runtime: Arc<dyn quinn::Runtime>,
-    wait_for_headers: bool,
-) {
-    let (_endpoint, connection, peer) = pair(runtime, 16).await;
+async fn completed_response_survives_driver_close<R: RuntimePoll>(wait_for_headers: bool) {
+    let (_endpoint, connection, peer) = pair::<R>(16).await;
     let (acked, response_acked) = oneshot::channel();
     let (close, closing) = oneshot::channel();
     let (request_received, received) = oneshot::channel();
@@ -114,7 +115,7 @@ async fn completed_response_survives_driver_close<R: RuntimePoll>(
         assert_eq!(send.stopped().await.unwrap(), None);
         acked.send(()).unwrap();
         closing.await.unwrap();
-        peer.close(quinn::VarInt::from_u32(0x100), b"response complete");
+        peer.close(quinn_proto::VarInt::from_u32(0x100), b"response complete");
         drop(control);
     });
     let mut pooled = connect_h3::<R>(connection, None).await.unwrap();
@@ -159,8 +160,7 @@ async fn completed_response_survives_driver_close<R: RuntimePoll>(
 
 #[tokio::test]
 async fn tokio_close_disposes_upload_and_preserves_unread_complete_response() {
-    completed_response_survives_driver_close::<TokioRuntime>(Arc::new(quinn::TokioRuntime), true)
-        .await;
+    completed_response_survives_driver_close::<TokioRuntime>(true).await;
 }
 
 #[cfg(feature = "smol")]
@@ -168,13 +168,12 @@ async fn tokio_close_disposes_upload_and_preserves_unread_complete_response() {
 fn smol_close_disposes_upload_and_preserves_unread_complete_response() {
     smol::block_on(completed_response_survives_driver_close::<
         crate::runtime::SmolRuntime,
-    >(Arc::new(quinn::SmolRuntime), true));
+    >(true));
 }
 
 #[tokio::test]
 async fn tokio_close_detaches_unpolled_header_wait_and_preserves_complete_response() {
-    completed_response_survives_driver_close::<TokioRuntime>(Arc::new(quinn::TokioRuntime), false)
-        .await;
+    completed_response_survives_driver_close::<TokioRuntime>(false).await;
 }
 
 #[cfg(feature = "smol")]
@@ -182,12 +181,12 @@ async fn tokio_close_detaches_unpolled_header_wait_and_preserves_complete_respon
 fn smol_close_detaches_unpolled_header_wait_and_preserves_complete_response() {
     smol::block_on(completed_response_survives_driver_close::<
         crate::runtime::SmolRuntime,
-    >(Arc::new(quinn::SmolRuntime), false));
+    >(false));
 }
 
 #[tokio::test]
 async fn cancelled_handshake_closes_quic_with_a_retained_handle() {
-    let (_endpoint, connection, peer) = pair(Arc::new(quinn::TokioRuntime), 0).await;
+    let (_endpoint, connection, peer) = pair::<TokioRuntime>(0).await;
     let retained = connection.clone();
     let mut handshake = Box::pin(connect_h3::<TokioRuntime>(connection, None));
     assert!(
@@ -199,38 +198,38 @@ async fn cancelled_handshake_closes_quic_with_a_retained_handle() {
     drop(handshake);
     assert!(matches!(
         retained.close_reason(),
-        Some(quinn::ConnectionError::LocallyClosed)
+        Some(ServerConnectionError::LocallyClosed)
     ));
     assert!(matches!(
         within::<TokioRuntime, _>(peer.closed()).await,
-        quinn::ConnectionError::ApplicationClosed(_)
+        ServerConnectionError::ApplicationClosed(_)
     ));
 }
 
 #[tokio::test]
 async fn never_polled_handshake_explicitly_closes_quic() {
-    let (_endpoint, connection, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+    let (_endpoint, connection, peer) = pair::<TokioRuntime>(16).await;
     let retained = connection.clone();
     drop(connect_h3::<TokioRuntime>(connection, None));
     assert!(matches!(
         retained.close_reason(),
-        Some(quinn::ConnectionError::LocallyClosed)
+        Some(ServerConnectionError::LocallyClosed)
     ));
     assert!(matches!(
         within::<TokioRuntime, _>(peer.closed()).await,
-        quinn::ConnectionError::ApplicationClosed(_)
+        ServerConnectionError::ApplicationClosed(_)
     ));
 }
 
 #[tokio::test]
 async fn abandoned_handshake_preserves_existing_remote_close_cause() {
-    let (_endpoint, connection, peer) = pair(Arc::new(quinn::TokioRuntime), 0).await;
+    let (_endpoint, connection, peer) = pair::<TokioRuntime>(0).await;
     let retained = connection.clone();
-    peer.close(quinn::VarInt::from_u32(0x102), b"peer failure");
+    peer.close(quinn_proto::VarInt::from_u32(0x102), b"peer failure");
     within::<TokioRuntime, _>(connection.closed()).await;
     drop(connect_h3::<TokioRuntime>(connection, None));
     assert!(
-        matches!(retained.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(close))
+        matches!(retained.close_reason(), Some(ServerConnectionError::ApplicationClosed(close))
         if close.error_code.into_inner() == 0x102)
     );
 }
@@ -292,7 +291,7 @@ impl QuicRuntime for AbortableQuicRuntime {
 
 #[tokio::test]
 async fn lost_upload_waits_for_driver_outcome_instead_of_inventing_internal_error() {
-    let (_endpoint, connection, _peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+    let (_endpoint, connection, _peer) = pair::<TokioRuntime>(16).await;
     let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
     let group = pooled.task_group.clone().unwrap();
     let dropped = Arc::new(AtomicBool::new(false));
@@ -325,7 +324,7 @@ async fn lost_upload_waits_for_driver_outcome_instead_of_inventing_internal_erro
 async fn lost_h3_driver_detaches_retained_sse_and_pending_upload() {
     let runtime = AbortableQuicRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()));
     let (_endpoint, connection, peer) =
-        pair_with_client_runtime(Arc::new(quinn::TokioRuntime), runtime.clone(), 16).await;
+        pair_with_client_runtime::<TokioRuntime>(runtime.clone(), 16).await;
     let retained = connection.clone();
     let server = tokio::spawn(async move {
         let mut control = peer.open_uni().await.unwrap();
@@ -420,7 +419,7 @@ impl RuntimePoll for DiscardTasks {
 async fn unpolled_driver_loss_is_persistent_and_explicitly_closes_quic() {
     let runtime = AbortableQuicRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()));
     let (_endpoint, connection, _peer) =
-        pair_with_client_runtime(Arc::new(quinn::TokioRuntime), runtime.clone(), 16).await;
+        pair_with_client_runtime::<TokioRuntime>(runtime.clone(), 16).await;
     let retained = connection.clone();
     let driver_receipt = connection.driver().clone();
     let prepared = crate::h3_transport::prepare_h3_with_group::<TokioRuntime>(
@@ -505,7 +504,7 @@ fn established_driver_cause_preserves_peer_protocol_close_over_concurrent_driver
 async fn established_peer_version_fallback_survives_concurrent_endpoint_loss() {
     let runtime = AbortableQuicRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()));
     let (endpoint, connection, peer) =
-        pair_with_client_runtime(Arc::new(quinn::TokioRuntime), runtime.clone(), 16).await;
+        pair_with_client_runtime::<TokioRuntime>(runtime.clone(), 16).await;
     let prepared = crate::h3_transport::prepare_h3_with_group::<TokioRuntime>(
         crate::h3_transport::lifecycle::HandshakeGuard::new(connection.clone()),
         None,
@@ -519,7 +518,7 @@ async fn established_peer_version_fallback_survives_concurrent_endpoint_loss() {
     // `connection.close_reason()`, then the endpoint driver concurrently fails
     // before `activate()` finalizes the attached H3 supervisor.
     peer.close(
-        quinn::VarInt::from_u32(crate::HttpProtocolError::H3_VERSION_FALLBACK as u32),
+        quinn_proto::VarInt::from_u32(crate::HttpProtocolError::H3_VERSION_FALLBACK as u32),
         b"fallback",
     );
     within::<TokioRuntime, _>(connection.closed()).await;
@@ -546,7 +545,7 @@ async fn established_peer_version_fallback_survives_concurrent_endpoint_loss() {
     // established connection preserves decoded `H3_VERSION_FALLBACK` over
     // concurrent `EndpointLost(Io)`.
     let (endpoint2, connection2, peer2) =
-        pair_with_client_runtime(Arc::new(quinn::TokioRuntime), runtime, 16).await;
+        pair_with_client_runtime::<TokioRuntime>(runtime, 16).await;
     let pooled2 = connect_h3::<TokioRuntime>(connection2.clone(), None)
         .await
         .unwrap();
@@ -555,7 +554,7 @@ async fn established_peer_version_fallback_survives_concurrent_endpoint_loss() {
         _ => unreachable!(),
     };
     peer2.close(
-        quinn::VarInt::from_u32(HttpProtocolError::H3_VERSION_FALLBACK as u32),
+        quinn_proto::VarInt::from_u32(HttpProtocolError::H3_VERSION_FALLBACK as u32),
         b"fallback",
     );
     within::<TokioRuntime, _>(connection2.closed()).await;

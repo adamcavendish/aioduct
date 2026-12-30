@@ -6,7 +6,7 @@ use crate::{HttpProtocolError, PeerOrigin};
 
 use super::*;
 
-pub(super) fn assert_application_close(cause: &HttpProtocolError, code: quinn::VarInt) {
+pub(super) fn assert_application_close(cause: &HttpProtocolError, code: quinn_proto::VarInt) {
     assert!(
         matches!(
             cause,
@@ -22,11 +22,8 @@ pub(super) fn assert_application_close(cause: &HttpProtocolError, code: quinn::V
 
 // Drive our native H3ClientDriver directly so B can fail before either A or
 // the driver observes the same peer close.
-pub(super) async fn unsent_before_driver<R: RuntimePoll>(
-    runtime: Arc<dyn quinn::Runtime>,
-    bidi_credit: u32,
-) {
-    let endpoint = endpoint(runtime, 16, bidi_credit);
+pub(super) async fn unsent_before_driver<R: RuntimePoll>(bidi_credit: u32) {
+    let endpoint = endpoint::<R>(16, bidi_credit);
     let (client, peer) = connect_pair(&endpoint).await;
     let (mut driver, sender) = H3ClientDriver::new(
         &client,
@@ -84,10 +81,10 @@ pub(super) async fn unsent_before_driver<R: RuntimePoll>(
     let mut driver_fut = Box::pin(poll_fn(|cx| driver.poll_drive(cx)));
     assert!(futures_util::poll!(&mut driver_fut).is_pending());
 
-    let code = quinn::VarInt::from_u32(0x102); // H3_INTERNAL_ERROR
+    let code = quinn_proto::VarInt::from_u32(0x102); // H3_INTERNAL_ERROR
     peer.close(code, b"close before B's first byte");
     assert!(matches!(within::<R, _>(client.closed()).await,
-        quinn::ConnectionError::ApplicationClosed(close) if close.error_code == code
+        ServerConnectionError::ApplicationClosed(close) if close.error_code == code
     ));
     let b_result = within::<R, _>(unsent).await;
     let Err(OpenRejection::Unsent(cause)) = b_result else {

@@ -84,11 +84,11 @@ struct Service {
     peer: h3_transport::test_peer::TestPeer,
 }
 
-type Peer = ::h3::server::Connection<h3_quinn::Connection, Bytes>;
+type Peer = aioduct_test_server::h3::ServerConnection;
 
 impl Service {
     fn new(cap: usize, streams: usize, credit: u32) -> Self {
-        let peer = endpoint(Arc::new(quinn::TokioRuntime), 16, credit);
+        let peer = endpoint::<TokioRuntime>(16, credit);
         Self::with_peer(cap, streams, peer)
     }
 
@@ -125,7 +125,7 @@ impl Service {
     async fn connect(
         &self,
         on_quic_complete: impl FnOnce(),
-    ) -> (Option<Connection>, quinn::Connection) {
+    ) -> (Option<Connection>, aioduct_test_server::h3::Connection) {
         let TcpAdmission::Dial(dials, mut active) = next(self.pool(), &self.key).await else {
             panic!("expected a fresh H3 dial");
         };
@@ -159,7 +159,7 @@ impl Service {
         (conn, peer)
     }
 
-    async fn open(&self) -> (Connection, quinn::Connection) {
+    async fn open(&self) -> (Connection, aioduct_test_server::h3::Connection) {
         let (conn, peer) = self.connect(|| {}).await;
         let first = publish_sender(self.pool(), &self.key, conn.unwrap());
         assert_eq!(first.member, Some((&self.a).into()));
@@ -488,9 +488,7 @@ async fn drain_with_fifo() {
     let (first, peer) = service.open().await;
     let group = first.task_group.as_ref().unwrap().clone();
     let disposal = group.track(pending()).unwrap();
-    let mut h3 = Peer::new(h3_quinn::Connection::new(peer.clone()))
-        .await
-        .unwrap();
+    let mut h3 = Peer::new(peer.clone()).await.unwrap();
     let (response, mut sse) = join(
         send(first, "events", RequestBody::Buffered(Bytes::new())),
         async {
@@ -599,9 +597,7 @@ async fn tokio_h3_withdrawal_allows_upload_after_an_early_response() {
         let service = Service::new(0, 2, 1);
         let pool = service.pool();
         let (first, peer) = service.open().await;
-        let mut h3 = Peer::new(h3_quinn::Connection::new(peer.clone()))
-            .await
-            .unwrap();
+        let mut h3 = Peer::new(peer.clone()).await.unwrap();
         let (release, wait) = futures_channel::oneshot::channel();
         let body = crate::body::StreamingBody::new(StreamBody::new(futures_util::stream::once(
             async move {
@@ -708,7 +704,7 @@ fn peer_sockets() -> io::Result<(UdpSocket, UdpSocket)> {
 #[tokio::test]
 async fn tokio_h3_two_live_members_drain_independently() {
     let (a, b) = peer_sockets().unwrap();
-    let peer_on = |socket| endpoint_on(Arc::new(quinn::TokioRuntime), socket, 16, 2, None);
+    let peer_on = |socket| endpoint_on::<TokioRuntime>(socket, 16, 2, None);
     let service = Service::with_peer(0, 2, peer_on(a));
     let pool = service.pool();
     let key = &service.key;
@@ -735,7 +731,7 @@ async fn tokio_h3_two_live_members_drain_independently() {
     until(|| pool.snapshot().connections == 1).await;
     let live = reused(pool, key).await;
     assert_eq!(live.physical_id, first.physical_id);
-    let mut server = Peer::new(h3_quinn::Connection::new(peer)).await.unwrap();
+    let mut server = Peer::new(peer).await.unwrap();
     let (response, ()) = join(
         send(live, "live", RequestBody::Buffered(Bytes::new())),
         async {

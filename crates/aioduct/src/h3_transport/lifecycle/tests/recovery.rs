@@ -68,10 +68,10 @@ async fn assert_original(
 }
 
 async fn peer_settings<R: RuntimePoll>(
-    peer: &quinn::Connection,
+    peer: &ServerConnection,
     sender: &crate::h3_transport::H3Connection,
     control_prefix: &[u8],
-) -> (quinn::SendStream, quinn::RecvStream) {
+) -> (ServerSendStream, ServerRecvStream) {
     let mut control = peer.open_uni().await.unwrap();
     control.write_all(control_prefix).await.unwrap();
     let client_control = within::<R, _>(peer.accept_uni()).await.unwrap();
@@ -79,8 +79,8 @@ async fn peer_settings<R: RuntimePoll>(
     (control, client_control)
 }
 
-async fn oversized_request<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
-    let (_endpoint, client, peer) = pair(runtime, 16).await;
+async fn oversized_request<R: RuntimePoll>() {
+    let (_endpoint, client, peer) = pair::<R>(16).await;
     let mut pooled = connect_h3::<R>(client, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
@@ -148,8 +148,8 @@ async fn oversized_request<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
     assert_eq!(response.unwrap().status(), http::StatusCode::OK);
 }
 
-async fn goaway<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, open_credit: u32) {
-    let endpoint = endpoint(runtime, 16, open_credit);
+async fn goaway<R: RuntimePoll>(open_credit: u32) {
+    let endpoint = endpoint::<R>(16, open_credit);
     let (client, peer) = connect_pair(&endpoint).await;
     let mut pooled = within::<R, _>(connect_h3::<R>(client.clone(), None))
         .await
@@ -215,15 +215,14 @@ async fn goaway<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, open_credit: u
 
 #[derive(Clone, Copy, PartialEq)]
 enum OpeningEnd {
-    Stream(h3::error::Code),
+    Stream(H3Code),
     ConnectionClose,
     IdleTimeout,
 }
 
-async fn partial_headers<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, end: OpeningEnd) {
+async fn partial_headers<R: RuntimePoll>(end: OpeningEnd) {
     // A can send a prefix of HEADERS. B has no bidirectional stream credit.
-    let endpoint = crate::h3_transport::test_peer::endpoint_with_timeout(
-        runtime,
+    let endpoint = crate::h3_transport::test_peer::endpoint_with_timeout::<R>(
         16,
         1,
         (end == OpeningEnd::IdleTimeout).then_some(Duration::from_millis(200)),
@@ -269,9 +268,9 @@ async fn partial_headers<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, end: 
         .unwrap()
         .unwrap();
     assert_eq!(&byte.bytes[..], &[1]); // HEADERS frame type, before its length.
-    let rejected = h3::error::Code::H3_REQUEST_REJECTED;
+    let rejected = H3Code::H3_REQUEST_REJECTED;
     if let OpeningEnd::Stream(stream_error) = end {
-        let code = quinn::VarInt::from_u64(stream_error.value()).unwrap();
+        let code = quinn_proto::VarInt::from_u64(stream_error.value()).unwrap();
         recv.stop(code).unwrap();
         send.reset(code).unwrap();
         let outcome = within::<R, _>(opening_a).await.err().unwrap();
@@ -301,11 +300,11 @@ async fn partial_headers<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, end: 
         drop(opening_b);
         assert_eq!(b_polls.load(Ordering::SeqCst), 0);
     } else {
-        let code = quinn::VarInt::from_u64(rejected.value()).unwrap();
+        let code = quinn_proto::VarInt::from_u64(rejected.value()).unwrap();
         if end == OpeningEnd::IdleTimeout {
             assert!(matches!(
                 within::<R, _>(peer.closed()).await,
-                quinn::ConnectionError::TimedOut
+                ServerConnectionError::TimedOut
             ));
             within::<R, _>(lifecycle.tasks.drained()).await;
         } else {
@@ -344,7 +343,7 @@ async fn partial_headers<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, end: 
             &cause,
         ];
         match (end, exit) {
-            (OpeningEnd::IdleTimeout, quinn::ConnectionError::TimedOut) => {
+            (OpeningEnd::IdleTimeout, ServerConnectionError::TimedOut) => {
                 for proto in protocols {
                     assert!(
                         matches!(
@@ -360,7 +359,7 @@ async fn partial_headers<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, end: 
             }
             // A late packet can elicit a stateless reset once the peer has
             // discarded its idle connection (RFC 9000 §§10.1, 10.3).
-            (OpeningEnd::IdleTimeout, quinn::ConnectionError::Reset) => {
+            (OpeningEnd::IdleTimeout, ServerConnectionError::Reset) => {
                 for proto in protocols {
                     assert!(
                         matches!(
@@ -374,7 +373,7 @@ async fn partial_headers<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, end: 
                     );
                 }
             }
-            (OpeningEnd::ConnectionClose, quinn::ConnectionError::ApplicationClosed(close)) => {
+            (OpeningEnd::ConnectionClose, ServerConnectionError::ApplicationClosed(close)) => {
                 assert_eq!(close.error_code, code);
                 assert_eq!(close.reason, b"connection-wide"[..]);
                 for proto in protocols {
@@ -386,21 +385,21 @@ async fn partial_headers<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, end: 
     }
 }
 
-async fn boundaries<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
-    oversized_request::<R>(runtime.clone()).await;
+async fn boundaries<R: RuntimePoll>() {
+    oversized_request::<R>().await;
     for credit in [0, 1] {
-        goaway::<R>(runtime.clone(), credit).await;
+        goaway::<R>(credit).await;
     }
     for end in [
         OpeningEnd::ConnectionClose,
-        OpeningEnd::Stream(h3::error::Code::H3_REQUEST_REJECTED),
-        OpeningEnd::Stream(h3::error::Code::H3_VERSION_FALLBACK),
+        OpeningEnd::Stream(H3Code::H3_REQUEST_REJECTED),
+        OpeningEnd::Stream(H3Code::H3_VERSION_FALLBACK),
         OpeningEnd::IdleTimeout,
     ] {
-        partial_headers::<R>(runtime.clone(), end).await;
+        partial_headers::<R>(end).await;
     }
     for credit in [1, 2] {
-        peer_close::unsent_before_driver::<R>(runtime.clone(), credit).await;
+        peer_close::unsent_before_driver::<R>(credit).await;
     }
 }
 
@@ -411,18 +410,16 @@ async fn boundaries<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
 //# might have been processed.
 #[tokio::test]
 async fn tokio_opening_recovery_boundaries() {
-    boundaries::<TokioRuntime>(Arc::new(quinn::TokioRuntime)).await;
+    boundaries::<TokioRuntime>().await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tokio_multiworker_opening_recovery_boundaries() {
-    boundaries::<TokioRuntime>(Arc::new(quinn::TokioRuntime)).await;
+    boundaries::<TokioRuntime>().await;
 }
 #[cfg(feature = "smol")]
 #[test]
 fn smol_opening_recovery_boundaries() {
-    smol::block_on(boundaries::<crate::runtime::SmolRuntime>(Arc::new(
-        quinn::SmolRuntime,
-    )));
+    smol::block_on(boundaries::<crate::runtime::SmolRuntime>());
 }
 
 #[cfg(feature = "smol")]
@@ -432,7 +429,7 @@ fn smol_pool_observes_goaway_received_before_its_watcher_starts() {
     use crate::runtime::SmolRuntime;
 
     smol::block_on(within::<SmolRuntime, _>(async {
-        let endpoint = endpoint(Arc::new(quinn::SmolRuntime), 16, 1);
+        let endpoint = endpoint::<SmolRuntime>(16, 1);
         let (client, peer) = connect_pair(&endpoint).await;
         let mut pooled = connect_h3::<SmolRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
@@ -456,10 +453,7 @@ fn smol_pool_observes_goaway_received_before_its_watcher_starts() {
         let response = send_on_h3::<SmolRuntime>(sender, request, uri, None, Some(lease));
         pool.checkin(key, pooled);
 
-        let mut h3 =
-            h3::server::Connection::<_, Bytes>::new(h3_quinn::Connection::new(peer.clone()))
-                .await
-                .unwrap();
+        let mut h3 = H3ServerConnection::new(peer.clone()).await.unwrap();
         let (response, mut stream) = futures_util::future::join(response, async {
             let resolver = h3.accept().await.unwrap().unwrap();
             let (_, mut stream) = resolver.resolve_request().await.unwrap();
@@ -482,8 +476,8 @@ fn smol_pool_observes_goaway_received_before_its_watcher_starts() {
         assert_eq!(response.bytes().await.unwrap(), tail);
         group.drained().await;
         assert!(
-            matches!(peer.closed().await, quinn::ConnectionError::ApplicationClosed(close)
-            if close.error_code.into_inner() == h3::error::Code::H3_NO_ERROR.value())
+            matches!(peer.closed().await, ServerConnectionError::ApplicationClosed(close)
+            if close.error_code.into_inner() == H3Code::H3_NO_ERROR.value())
         );
     }));
 }
@@ -500,7 +494,7 @@ enum AfterGoaway {
 // Drive the public client against an h3 peer whose control stream we own.
 async fn pooled_goaway(action: AfterGoaway) {
     use crate::{SseEvent, TokioClient};
-    let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
+    let server = endpoint::<TokioRuntime>(16, 1);
     let address = server.local_addr().unwrap();
     let client = TokioClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
@@ -623,10 +617,7 @@ async fn pooled_goaway(action: AfterGoaway) {
         let respond = async |expected: &'static str| {
             use bytes::Buf as _;
             let conn = server.accept().await.unwrap().await.unwrap();
-            let mut h3: h3::server::Connection<_, Bytes> =
-                h3::server::Connection::new(h3_quinn::Connection::new(conn))
-                    .await
-                    .unwrap();
+            let mut h3 = H3ServerConnection::new(conn).await.unwrap();
             let (head, mut stream) = h3
                 .accept()
                 .await
@@ -689,7 +680,7 @@ async fn refused_opening_retries_one_shot_once_beside_live_sse() {
     use bytes::Buf as _;
 
     for refuse_again in [false, true] {
-        let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 2);
+        let server = endpoint::<TokioRuntime>(16, 2);
         let origin = format!("https://{}", server.local_addr().unwrap());
         let client = TokioClient::builder()
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
@@ -729,7 +720,7 @@ async fn refused_opening_retries_one_shot_once_beside_live_sse() {
                     &[1]
                 );
                 assert_eq!(polls.load(Ordering::SeqCst), 0);
-                let code = quinn::VarInt::from_u32(0x10b); // H3_REQUEST_REJECTED
+                let code = quinn_proto::VarInt::from_u32(0x10b); // H3_REQUEST_REJECTED
                 recv.stop(code).unwrap();
                 send.reset(code).unwrap();
             };

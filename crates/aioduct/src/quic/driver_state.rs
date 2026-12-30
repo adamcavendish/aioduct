@@ -105,6 +105,8 @@ struct DriverState {
     disposed: AtomicBool,
     handles_gone: AtomicBool,
     changed: Event,
+    disposed_event: Event,
+    handles_event: Event,
 }
 
 impl Driver {
@@ -165,20 +167,22 @@ impl Driver {
     }
 
     pub(crate) async fn disposed(&self) {
-        self.wait_for(&self.0.disposed).await;
+        self.wait_for(&self.0.disposed, &self.0.disposed_event)
+            .await;
     }
 
     pub(crate) async fn handles_disposed(&self) {
-        self.wait_for(&self.0.handles_gone).await;
+        self.wait_for(&self.0.handles_gone, &self.0.handles_event)
+            .await;
     }
 
-    async fn wait_for(&self, flag: &AtomicBool) {
+    async fn wait_for(&self, flag: &AtomicBool, event: &Event) {
         while !flag.load(Ordering::Acquire) {
-            let changed = self.0.changed.listen();
+            let ready = event.listen();
             if flag.load(Ordering::Acquire) {
                 return;
             }
-            changed.await;
+            ready.await;
         }
     }
 
@@ -232,7 +236,7 @@ impl Driver {
 
     pub(crate) fn mark_disposed(&self) {
         self.0.disposed.store(true, Ordering::Release);
-        self.0.changed.notify(usize::MAX);
+        self.0.disposed_event.notify(usize::MAX);
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
@@ -253,7 +257,7 @@ pub(crate) struct HandleOwner {
 impl Drop for HandleOwner {
     fn drop(&mut self) {
         self.driver.0.handles_gone.store(true, Ordering::Release);
-        self.driver.0.changed.notify(usize::MAX);
+        self.driver.0.handles_event.notify(usize::MAX);
     }
 }
 

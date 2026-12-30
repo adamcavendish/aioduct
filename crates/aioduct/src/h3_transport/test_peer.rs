@@ -1,9 +1,22 @@
 #[cfg(feature = "tokio")]
 use std::io::ErrorKind;
+use std::io::{self, IoSliceMut};
 use std::net::{SocketAddr, UdpSocket};
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::task::{Context, Poll, ready};
+use std::time::{Duration, Instant};
 
+use aioduct_test_server::h3::quic::{
+    Accept, BoxUnitFuture, EcnCodepoint as ServerEcn, Endpoint as ServerEndpoint, EndpointConfig,
+    QuicServerConfig, ServerConfig, ServerRuntime, ServerUdpSender, ServerUdpSocket,
+    TransportConfig, UdpRecvMeta as ServerUdpRecvMeta, UdpTransmit as ServerUdpTransmit,
+};
+#[cfg(feature = "tokio")]
+use aioduct_test_server::h3::{
+    Connection as ServerConnection, H3RequestStream, RequestResolver,
+    ServerConnection as H3ServerConnection,
+};
 use aioduct_test_server::tls::TlsCert;
 #[cfg(feature = "tokio")]
 use bytes::Bytes;
@@ -14,7 +27,11 @@ use super::error::from_driver_termination;
 use crate::AioductError;
 #[cfg(feature = "tokio")]
 use crate::quic::driver_state::DriverTermination;
-use crate::quic::{QuicConnecting, QuicEndpoint, QuicRuntime, RuntimePollQuic};
+use crate::quic::{
+    EcnCodepoint, H3UdpSender, H3UdpSocket, QuicConnecting, QuicEndpoint, QuicRuntime,
+    RuntimePollQuic, UdpRecvMeta, UdpTransmit,
+};
+use crate::runtime::RuntimePoll;
 
 fn localhost_cert() -> &'static TlsCert {
     static CERT: OnceLock<TlsCert> = OnceLock::new();
@@ -28,33 +45,111 @@ pub(crate) fn udp_endpoint_loss() -> AioductError {
     AioductError::HttpProtocol(from_driver_termination(&lost))
 }
 
-fn matching_client_runtime(server_runtime: &Arc<dyn quinn::Runtime>) -> Arc<dyn QuicRuntime> {
-    let name = format!("{server_runtime:?}");
-    #[cfg(feature = "smol")]
-    if name.contains("Smol") {
-        return Arc::new(RuntimePollQuic::<crate::runtime::SmolRuntime>::new());
-    }
-    #[cfg(feature = "tokio")]
-    {
-        let _ = name;
-        Arc::new(RuntimePollQuic::<crate::runtime::TokioRuntime>::new())
-    }
-    #[cfg(all(not(feature = "tokio"), feature = "smol"))]
-    {
-        let _ = name;
-        Arc::new(RuntimePollQuic::<crate::runtime::SmolRuntime>::new())
+#[derive(Debug)]
+struct QuicUdpSenderAdapter(Pin<Box<dyn H3UdpSender>>);
+
+impl ServerUdpSender for QuicUdpSenderAdapter {
+    fn poll_send(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        transmit: &ServerUdpTransmit<'_>,
+    ) -> Poll<io::Result<()>> {
+        let tx = UdpTransmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn.map(|code| match code {
+                ServerEcn::Ect0 => EcnCodepoint::Ect0,
+                ServerEcn::Ect1 => EcnCodepoint::Ect1,
+                ServerEcn::Ce => EcnCodepoint::Ce,
+            }),
+            contents: transmit.contents,
+            segment_size: transmit.segment_size,
+            src_ip: transmit.src_ip,
+        };
+        self.0.as_mut().poll_send(cx, &tx)
     }
 }
 
-/// Paired QUIC test peer: a `quinn::Endpoint` server (for `h3_quinn` server
-/// handlers) and an `aioduct` [`QuicEndpoint`] client talking over loopback UDP.
+#[derive(Debug)]
+struct QuicUdpSocketAdapter(Arc<dyn H3UdpSocket>);
+
+impl ServerUdpSocket for QuicUdpSocketAdapter {
+    fn create_sender(self: Arc<Self>) -> Pin<Box<dyn ServerUdpSender>> {
+        Box::pin(QuicUdpSenderAdapter(Arc::clone(&self.0).create_sender()))
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [ServerUdpRecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let mut local_meta = vec![UdpRecvMeta::default(); meta.len()];
+        let count = ready!(self.0.poll_recv(cx, bufs, &mut local_meta))?;
+        for (dst, src) in meta.iter_mut().zip(local_meta.iter()).take(count) {
+            *dst = ServerUdpRecvMeta {
+                addr: src.addr,
+                len: src.len,
+                stride: src.stride,
+                ecn: src.ecn.map(|code| match code {
+                    EcnCodepoint::Ect0 => ServerEcn::Ect0,
+                    EcnCodepoint::Ect1 => ServerEcn::Ect1,
+                    EcnCodepoint::Ce => ServerEcn::Ce,
+                }),
+                dst_ip: src.dst_ip,
+            };
+        }
+        Poll::Ready(Ok(count))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.0.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.0.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.0.may_fragment()
+    }
+}
+
+#[derive(Debug)]
+struct QuicServerRuntimeAdapter(Arc<dyn QuicRuntime>);
+
+impl ServerRuntime for QuicServerRuntimeAdapter {
+    fn now(&self) -> Instant {
+        self.0.now()
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> BoxUnitFuture {
+        self.0.sleep_until(deadline)
+    }
+
+    fn spawn(&self, future: BoxUnitFuture) {
+        self.0.spawn(future);
+    }
+
+    fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Arc<dyn ServerUdpSocket>> {
+        let wrapped: Arc<dyn H3UdpSocket> = Arc::from(self.0.wrap_udp_socket(socket)?);
+        Ok(Arc::new(QuicUdpSocketAdapter(wrapped)))
+    }
+}
+
+/// Paired QUIC test peer: a `quinn-proto` server endpoint from
+/// `aioduct-test-server` and an `aioduct` [`QuicEndpoint`] client talking over
+/// loopback UDP on the same [`RuntimePoll`].
 pub(crate) struct TestPeer {
-    server: quinn::Endpoint,
+    server: ServerEndpoint,
     client: QuicEndpoint,
 }
 
 impl TestPeer {
-    pub(crate) fn local_addr(&self) -> std::io::Result<SocketAddr> {
+    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
         self.server.local_addr()
     }
 
@@ -66,7 +161,7 @@ impl TestPeer {
         super::endpoint::connect_endpoint(&self.client, addr, name)
     }
 
-    pub(crate) fn accept(&self) -> quinn::Accept<'_> {
+    pub(crate) fn accept(&self) -> Accept<'_> {
         self.server.accept()
     }
 
@@ -81,28 +176,22 @@ impl TestPeer {
 }
 
 impl std::ops::Deref for TestPeer {
-    type Target = quinn::Endpoint;
+    type Target = ServerEndpoint;
     fn deref(&self) -> &Self::Target {
         &self.server
     }
 }
 
-pub(crate) fn endpoint(
-    server_runtime: Arc<dyn quinn::Runtime>,
-    uni_credit: u32,
-    bidi_credit: u32,
-) -> TestPeer {
-    endpoint_with_timeout(server_runtime, uni_credit, bidi_credit, None)
+pub(crate) fn endpoint<R: RuntimePoll>(uni_credit: u32, bidi_credit: u32) -> TestPeer {
+    endpoint_with_timeout::<R>(uni_credit, bidi_credit, None)
 }
 
-pub(crate) fn endpoint_with_timeout(
-    server_runtime: Arc<dyn quinn::Runtime>,
+pub(crate) fn endpoint_with_timeout<R: RuntimePoll>(
     uni_credit: u32,
     bidi_credit: u32,
-    idle_timeout: Option<std::time::Duration>,
+    idle_timeout: Option<Duration>,
 ) -> TestPeer {
-    endpoint_on(
-        server_runtime,
+    endpoint_on::<R>(
         UdpSocket::bind("127.0.0.1:0").unwrap(),
         uni_credit,
         bidi_credit,
@@ -110,16 +199,14 @@ pub(crate) fn endpoint_with_timeout(
     )
 }
 
-pub(crate) fn endpoint_on(
-    server_runtime: Arc<dyn quinn::Runtime>,
+pub(crate) fn endpoint_on<R: RuntimePoll>(
     server_socket: UdpSocket,
     uni_credit: u32,
     bidi_credit: u32,
-    idle_timeout: Option<std::time::Duration>,
+    idle_timeout: Option<Duration>,
 ) -> TestPeer {
-    let client_runtime = matching_client_runtime(&server_runtime);
-    endpoint_with_client_runtime(
-        server_runtime,
+    let client_runtime: Arc<dyn QuicRuntime> = Arc::new(RuntimePollQuic::<R>::new());
+    endpoint_with_client_runtime::<R>(
         client_runtime,
         server_socket,
         uni_credit,
@@ -128,14 +215,16 @@ pub(crate) fn endpoint_on(
     )
 }
 
-pub(crate) fn endpoint_with_client_runtime(
-    server_runtime: Arc<dyn quinn::Runtime>,
+pub(crate) fn endpoint_with_client_runtime<R: RuntimePoll>(
     client_runtime: Arc<dyn QuicRuntime>,
     server_socket: UdpSocket,
     uni_credit: u32,
     bidi_credit: u32,
-    idle_timeout: Option<std::time::Duration>,
+    idle_timeout: Option<Duration>,
 ) -> TestPeer {
+    let server_runtime: Arc<dyn ServerRuntime> = Arc::new(QuicServerRuntimeAdapter(Arc::new(
+        RuntimePollQuic::<R>::new(),
+    )));
     let cert = localhost_cert();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert.cert_der.clone()).unwrap();
@@ -147,10 +236,9 @@ pub(crate) fn endpoint_with_client_runtime(
         .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
         .unwrap();
     server_tls.alpn_protocols = vec![b"h3".to_vec()];
-    let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
-        quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
-    ));
-    let mut transport = quinn::TransportConfig::default();
+    let mut server_cfg =
+        ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(server_tls).unwrap()));
+    let mut transport = TransportConfig::default();
     transport.initial_rtt(Duration::from_millis(10));
     if let Some(timeout) = idle_timeout {
         transport.max_idle_timeout(Some(timeout.try_into().unwrap()));
@@ -161,8 +249,8 @@ pub(crate) fn endpoint_with_client_runtime(
     transport.stream_receive_window(4096u32.into());
     server_cfg.transport_config(Arc::new(transport));
 
-    let server = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
+    let server = ServerEndpoint::new(
+        EndpointConfig::default(),
         Some(server_cfg),
         server_socket,
         server_runtime,
@@ -195,29 +283,18 @@ pub(crate) fn endpoint_with_client_runtime(
 
 #[cfg(feature = "tokio")]
 pub(crate) async fn accept_request(
-    server: &quinn::Endpoint,
-) -> (
-    quinn::Connection,
-    h3::server::Connection<h3_quinn::Connection, Bytes>,
-    h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
-) {
+    server: &ServerEndpoint,
+) -> (ServerConnection, H3ServerConnection, RequestResolver) {
     let conn = server.accept().await.unwrap().await.unwrap();
-    let mut h3: h3::server::Connection<_, Bytes> =
-        h3::server::Connection::new(h3_quinn::Connection::new(conn.clone()))
-            .await
-            .unwrap();
+    let mut h3 = H3ServerConnection::new(conn.clone()).await.unwrap();
     let request = h3.accept().await.unwrap().unwrap();
     (conn, h3, request)
 }
 
 #[cfg(feature = "tokio")]
 pub(crate) async fn accept_sse(
-    server: &quinn::Endpoint,
-) -> (
-    quinn::Connection,
-    h3::server::Connection<h3_quinn::Connection, Bytes>,
-    aioduct_test_server::h3::H3RequestStream,
-) {
+    server: &ServerEndpoint,
+) -> (ServerConnection, H3ServerConnection, H3RequestStream) {
     let (conn, h3, request) = accept_request(server).await;
     let (head, mut stream) = request.resolve_request().await.unwrap();
     assert_eq!(head.uri().path(), "/events");

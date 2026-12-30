@@ -59,15 +59,14 @@ fn no_reuse_client() -> HttpEngine<TokioRuntime, TcpConnector> {
         .unwrap()
 }
 
-async fn request_reset_code<S>(stream: &mut h3::server::RequestStream<S, Bytes>) -> h3::error::Code
-where
-    S: h3::quic::RecvStream,
-{
+async fn request_reset_code(
+    stream: &mut aioduct_test_server::h3::H3RequestStream,
+) -> aioduct_test_server::h3::Code {
     loop {
         match stream.recv_data().await {
             Ok(Some(mut chunk)) => chunk.advance(chunk.remaining()),
             Ok(None) => panic!("HTTP/3 request direction finished without a reset"),
-            Err(h3::error::StreamError::RemoteTerminate { code, .. }) => return code,
+            Err(aioduct_test_server::h3::StreamError::RemoteTerminate { code }) => return code,
             Err(error) => panic!("unexpected H3 request-stream error: {error}"),
         }
     }
@@ -232,7 +231,7 @@ async fn h3_dropping_early_response_cancels_pending_upload() {
             .await
             .expect("dropping the response did not cancel the upload")
             .unwrap(),
-        h3::error::Code::H3_REQUEST_CANCELLED
+        aioduct_test_server::h3::Code::H3_REQUEST_CANCELLED
     );
     assert!(dropped.load(Ordering::SeqCst));
 }
@@ -279,19 +278,23 @@ async fn h3_request_timeout_cancels_pending_upload() {
             .await
             .expect("request timeout did not cancel the upload")
             .unwrap(),
-        h3::error::Code::H3_REQUEST_CANCELLED
+        aioduct_test_server::h3::Code::H3_REQUEST_CANCELLED
     );
     assert!(dropped.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
 async fn h3_peer_stop_preserves_early_response() {
-    for code in [h3::error::Code::H3_NO_ERROR, 0x21.into(), 0xdead.into()] {
+    for code in [
+        aioduct_test_server::h3::Code::H3_NO_ERROR,
+        0x21u64.into(),
+        0xdeadu64.into(),
+    ] {
         early_response_after_stop(code).await;
     }
 }
 
-async fn early_response_after_stop(code: h3::error::Code) {
+async fn early_response_after_stop(code: aioduct_test_server::h3::Code) {
     let (mut release_tx, release_rx) = tokio::sync::oneshot::channel::<Bytes>();
     let (addr, _, counter) =
         aioduct_test_server::h3::h3_server_streaming(move |_request, mut stream| async move {
@@ -371,7 +374,7 @@ async fn h3_detached_producer_timeout_resets_upload_without_replacing_response()
             .await
             .expect("detached producer ignored its write timeout")
             .unwrap(),
-        h3::error::Code::H3_REQUEST_CANCELLED
+        aioduct_test_server::h3::Code::H3_REQUEST_CANCELLED
     );
     assert!(dropped.load(Ordering::SeqCst));
     assert_eq!(response.text().await.unwrap(), "queued");

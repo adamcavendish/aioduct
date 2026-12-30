@@ -346,7 +346,7 @@ struct EndpointDriver {
 }
 
 impl EndpointDriver {
-    fn drain_endpoint_events(&mut self, shared: &EndpointShared) {
+    fn drain_endpoint_events(shared: &EndpointShared) {
         let mut to_notify = Vec::new();
         let mut dropped_conns = Vec::new();
         #[cfg(all(test, feature = "tokio"))]
@@ -436,12 +436,17 @@ impl Future for EndpointDriver {
         if this.finished {
             return Poll::Ready(());
         }
-        let Some(shared) = this.shared.as_ref().map(Arc::clone) else {
+        // Borrow `this.shared` rather than cloning the `Arc` across `poll`:
+        // `teardown()` drops `self.shared` before calling `mark_disposed()`, so
+        // keeping a stack-local `Arc<EndpointShared>` in `poll()` would retain
+        // the `H3UdpSocket` after `endpoint_driver.disposed()` wakes another
+        // thread.
+        let Some(shared) = this.shared.as_deref() else {
             return Poll::Ready(());
         };
 
         shared.driver_waker.register(cx.waker());
-        this.drain_endpoint_events(&shared);
+        Self::drain_endpoint_events(shared);
 
         let mut saw_pending = false;
         let slot_len = this.slot_len;
@@ -577,7 +582,7 @@ impl Future for EndpointDriver {
             }
         }
 
-        this.drain_endpoint_events(&shared);
+        Self::drain_endpoint_events(shared);
 
         let (should_exit, has_pending_events) = {
             let inner = shared.inner.lock();

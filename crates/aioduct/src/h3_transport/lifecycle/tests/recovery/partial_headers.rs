@@ -76,7 +76,7 @@ impl RequestObservation for Arc<RecoveredPostEvents> {
 }
 
 async fn respond(
-    resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
+    resolver: H3RequestResolver,
     path: &str,
     stream_id: u64,
     large_header: Option<&str>,
@@ -114,8 +114,7 @@ enum Shutdown {
 }
 
 async fn shutdown_during_partial_headers(shutdown: Shutdown) {
-    let endpoint = crate::h3_transport::test_peer::endpoint_with_timeout(
-        Arc::new(quinn::TokioRuntime),
+    let endpoint = crate::h3_transport::test_peer::endpoint_with_timeout::<TokioRuntime>(
         16,
         1,
         (shutdown == Shutdown::IdleTimeout).then_some(Duration::from_millis(200)),
@@ -227,7 +226,7 @@ async fn shutdown_during_partial_headers(shutdown: Shutdown) {
 
     let finish_started = async {
         if shutdown != Shutdown::FinishAfterGoaway {
-            let code = quinn::VarInt::from_u32(if shutdown == Shutdown::ImmediateClose {
+            let code = quinn_proto::VarInt::from_u32(if shutdown == Shutdown::ImmediateClose {
                 0x102 // H3_INTERNAL_ERROR
             } else {
                 0x100 // H3_NO_ERROR
@@ -235,7 +234,7 @@ async fn shutdown_during_partial_headers(shutdown: Shutdown) {
             if shutdown == Shutdown::IdleTimeout {
                 assert!(matches!(
                     peer.closed().await,
-                    quinn::ConnectionError::TimedOut
+                    ServerConnectionError::TimedOut
                 ));
             } else {
                 peer.close(code, b"closing before response");

@@ -405,7 +405,7 @@ async fn h3_advertisement_age_counts_only_time_after_the_first_headers_write() {
         let arrived = redirect_arrived.clone();
         let release_redirect = Arc::new(tokio::sync::Notify::new());
         let release = release_redirect.clone();
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = aioduct_test_server::h3::TransportConfig::default();
         transport.initial_rtt(Duration::from_millis(10));
         transport.max_concurrent_bidi_streams(1u32.into());
         let delay = Duration::from_millis(1250);
