@@ -462,6 +462,9 @@ SPECIFICATION: references/rfc/rfc4034.txt
     TEXT[!MUST,implementation,test]:    The digest is calculated by concatenating the canonical form of the
     TEXT[!MUST,implementation,test]:    fully qualified owner name of the DNSKEY RR with the DNSKEY RDATA,
     TEXT[!MUST,implementation,test]:    and then applying the digest algorithm.
+    TEXT[!MUST,implementation,test]:      digest = digest_algorithm( DNSKEY owner name | DNSKEY RDATA);
+    TEXT[!MUST,implementation,test]:       "|" denotes concatenation
+    TEXT[!MUST,implementation,test]:      DNSKEY RDATA = Flags | Protocol | Algorithm | Public Key.
 
   SECTION: [Canonical DNS Name Order](#section-6.1)
     TEXT[!MUST,implementation,test]:    For the purposes of DNS security, owner names are ordered by treating
@@ -504,6 +507,12 @@ SPECIFICATION: references/rfc/rfc4034.txt
     TEXT[!MUST,implementation,test]:    checksum.
 
 SPECIFICATION: references/rfc/rfc4035.txt
+  SECTION: [Checking the RRSIG RR Validity](#section-5.3.1)
+    TEXT[!MUST,implementation,test]:    o  The validator's notion of the current time MUST be less than or
+    TEXT[!MUST,implementation,test]:       equal to the time listed in the RRSIG RR's Expiration field.
+    TEXT[!MUST,implementation,test]:    o  The validator's notion of the current time MUST be greater than or
+    TEXT[!MUST,implementation,test]:       equal to the time listed in the RRSIG RR's Inception field.
+
   SECTION: [Reconstructing the Signed Data](#section-5.3.2)
     TEXT[!MUST,implementation,test]:                if rrsig_labels = fqdn_labels,
     TEXT[!MUST,implementation,test]:                    name = fqdn
@@ -514,6 +523,26 @@ SPECIFICATION: references/rfc/rfc4035.txt
     TEXT[!MUST,implementation,test]:                   the RRSIG RR did not pass the necessary validation
     TEXT[!MUST,implementation,test]:                   checks and MUST NOT be used to authenticate this
     TEXT[!MUST,implementation,test]:                   RRset.
+    TEXT[!MUST,implementation,test]: When reconstructing the original NSEC
+    TEXT[!MUST,implementation,test]:    RRset for the delegation from the parent zone, the NSEC RRs MUST NOT
+    TEXT[!MUST,implementation,test]:    be combined with NSEC RRs from the child zone.  When reconstructing
+    TEXT[!MUST,implementation,test]:    the original NSEC RRset for the apex of the child zone, the NSEC RRs
+    TEXT[!MUST,implementation,test]:    MUST NOT be combined with NSEC RRs from the parent zone.
+
+  SECTION: [Checking the Signature](#section-5.3.3)
+    TEXT[!MUST,implementation,test]:    If the resolver accepts the RRset as authentic, the validator MUST
+    TEXT[!MUST,implementation,test]:    set the TTL of the RRSIG RR and each RR in the authenticated RRset to
+    TEXT[!MUST,implementation,test]:    a value no greater than the minimum of:
+    TEXT[!MUST,implementation,test]:    o  the RRset's TTL as received in the response;
+    TEXT[!MUST,implementation,test]:    o  the RRSIG RR's TTL as received in the response;
+    TEXT[!MUST,implementation,test]:    o  the value in the RRSIG RR's Original TTL field; and
+    TEXT[!MUST,implementation,test]:    o  the difference of the RRSIG RR's Signature Expiration time and the
+    TEXT[!MUST,implementation,test]:       current time.
+
+  SECTION: [Authenticated Denial of Existence](#section-5.4)
+    TEXT[!MUST,implementation,test]:    Since a validated NSEC RR proves the existence of both itself and its
+    TEXT[!MUST,implementation,test]:    corresponding RRSIG RR, a validator MUST ignore the settings of the
+    TEXT[!MUST,implementation,test]:    NSEC and RRSIG bits in an NSEC RR.
 
 SPECIFICATION: references/rfc/rfc4343.txt
   SECTION: [Name Lookup, Label Types, and CLASS](#section-3)
@@ -527,10 +556,90 @@ SPECIFICATION: references/rfc/rfc4343.txt
     TEXT[!MUST,implementation,test]:    similarly match the identical value and also match the corresponding
     TEXT[!MUST,implementation,test]:    value in the uppercase ASCII letter range.
 
+SPECIFICATION: references/rfc/rfc4509.txt
+  SECTION: [DS Record Field Values](#section-2.1)
+    TEXT[!MUST,implementation,test]:         digest = SHA_256(DNSKEY owner name | DNSKEY RDATA)
+
+  SECTION: [Implementation Requirements](#section-3)
+    TEXT[!SHOULD,implementation,test]:    Implementations MUST support the use of the SHA-256 algorithm in DS
+    TEXT[!SHOULD,implementation,test]:    RRs.  Validator implementations SHOULD ignore DS RRs containing SHA-1
+    TEXT[!SHOULD,implementation,test]:    digests if DS RRs with SHA-256 digests are present in the DS RRset.
+
 SPECIFICATION: references/rfc/rfc5155.txt
   SECTION: [Hash Length](#section-3.1.6)
     TEXT[!MUST,implementation,test]:    The Hash Length field defines the length of the Next Hashed Owner
     TEXT[!MUST,implementation,test]:    Name field, ranging in value from 1 to 255 octets.
+
+  SECTION: [Calculation of the Hash](#section-5)
+    TEXT[!MUST,implementation,test]:    Define H(x) to be the hash of x using the Hash Algorithm selected by
+    TEXT[!MUST,implementation,test]:    the NSEC3 RR, k to be the number of Iterations, and || to indicate
+    TEXT[!MUST,implementation,test]:    concatenation.  Then define:
+    TEXT[!MUST,implementation,test]:       IH(salt, x, 0) = H(x || salt), and
+    TEXT[!MUST,implementation,test]:       IH(salt, x, k) = H(IH(salt, x, k-1) || salt), if k > 0
+
+  SECTION: [Responses with Unknown Hash Types](#section-8.1)
+    TEXT[!MUST,implementation,test]:    A validator MUST ignore NSEC3 RRs with unknown hash types.
+
+  SECTION: [Verifying NSEC3 RRs](#section-8.2)
+    TEXT[!MUST,implementation,test]:    A validator MUST ignore NSEC3 RRs with a Flag fields value other than
+    TEXT[!MUST,implementation,test]:    zero or one.
+
+  SECTION: [Closest Encloser Proof](#section-8.3)
+    TEXT[!MUST,implementation,test]:    In order to verify a closest encloser proof, the validator MUST find
+    TEXT[!MUST,implementation,test]:    the longest name, X, such that
+    TEXT[!MUST,implementation,test]:    o  X is an ancestor of QNAME that is matched by an NSEC3 RR present
+    TEXT[!MUST,implementation,test]:       in the response.  This is a candidate for the closest encloser,
+    TEXT[!MUST,implementation,test]:       and
+    TEXT[!MUST,implementation,test]:    o  The name one label longer than X (but still an ancestor of -- or
+    TEXT[!MUST,implementation,test]:       equal to -- QNAME) is covered by an NSEC3 RR present in the
+    TEXT[!MUST,implementation,test]:       response.
+    TEXT[!MUST,implementation,test]:    Once the closest encloser has been discovered, the validator MUST
+    TEXT[!MUST,implementation,test]:    check that the NSEC3 RR that has the closest encloser as the original
+    TEXT[!MUST,implementation,test]:    owner name is from the proper zone.  The DNAME type bit must not be
+    TEXT[!MUST,implementation,test]:    set and the NS type bit may only be set if the SOA type bit is set.
+
+  SECTION: [Validating Name Error Responses](#section-8.4)
+    TEXT[!MUST,implementation,test]:    A validator MUST verify that there is a closest encloser proof for
+    TEXT[!MUST,implementation,test]:    QNAME present in the response and that there is an NSEC3 RR that
+    TEXT[!MUST,implementation,test]:    covers the wildcard at the closest encloser (i.e., the name formed by
+    TEXT[!MUST,implementation,test]:    prepending the asterisk label to the closest encloser).
+
+  SECTION: [Validating No Data Responses, QTYPE is DS](#section-8.6)
+    TEXT[!MUST,implementation,test]:    If there is no such NSEC3 RR, then the validator MUST verify that a
+    TEXT[!MUST,implementation,test]:    closest provable encloser proof for QNAME is present in the response,
+    TEXT[!MUST,implementation,test]:    and that the NSEC3 RR that covers the "next closer" name has the Opt-
+    TEXT[!MUST,implementation,test]:    Out bit set.
+
+  SECTION: [Validating Wildcard No Data Responses](#section-8.7)
+    TEXT[!MUST,implementation,test]:    The validator MUST verify a closest encloser proof for QNAME and MUST
+    TEXT[!MUST,implementation,test]:    find an NSEC3 RR present in the response that matches the wildcard
+    TEXT[!MUST,implementation,test]:    name generated by prepending the asterisk label to the closest
+    TEXT[!MUST,implementation,test]:    encloser.  Furthermore, the bits corresponding to both QTYPE and
+    TEXT[!MUST,implementation,test]:    CNAME MUST NOT be set in the wildcard matching NSEC3 RR.
+
+  SECTION: [Validating Wildcard Answer Responses](#section-8.8)
+    TEXT[!MUST,implementation,test]:    Validators MUST verify that there is an NSEC3 RR that covers the
+    TEXT[!MUST,implementation,test]:    "next closer" name to QNAME present in the response.  This proves
+    TEXT[!MUST,implementation,test]:    that QNAME itself did not exist and that the correct wildcard was
+    TEXT[!MUST,implementation,test]:    used to generate the response.
+
+  SECTION: [Validating Referrals to Unsigned Subzones](#section-8.9)
+    TEXT[!MUST,implementation,test]:    If there is an NSEC3 RR present in the response that matches the
+    TEXT[!MUST,implementation,test]:    delegation name, then the validator MUST ensure that the NS bit is
+    TEXT[!MUST,implementation,test]:    set and that the DS bit is not set in the Type Bit Maps field of the
+    TEXT[!MUST,implementation,test]:    NSEC3 RR.  The validator MUST also ensure that the NSEC3 RR is from
+    TEXT[!MUST,implementation,test]:    the correct (i.e., parent) zone.  This is done by ensuring that the
+    TEXT[!MUST,implementation,test]:    SOA bit is not set in the Type Bit Maps field of this NSEC3 RR.
+    TEXT[!MUST,implementation,test]:    If there is no NSEC3 RR present that matches the delegation name,
+    TEXT[!MUST,implementation,test]:    then the validator MUST verify a closest provable encloser proof for
+    TEXT[!MUST,implementation,test]:    the delegation name.  The validator MUST verify that the Opt-Out bit
+    TEXT[!MUST,implementation,test]:    is set in the NSEC3 RR that covers the "next closer" name to the
+    TEXT[!MUST,implementation,test]:    delegation name.
+
+  SECTION: [Use of the AD Bit](#section-9.2)
+    TEXT[!MUST,implementation,test]:    The AD bit, as defined by [RFC4035], MUST NOT be set when returning a
+    TEXT[!MUST,implementation,test]:    response containing a closest (provable) encloser proof in which the
+    TEXT[!MUST,implementation,test]:    NSEC3 RR that covers the "next closer" name has the Opt-Out bit set.
 
 SPECIFICATION: references/rfc/rfc5452.txt
   SECTION: [Query Matching Rules](#section-9.1)
@@ -568,6 +677,16 @@ SPECIFICATION: references/rfc/rfc5681.txt
     TEXT[!MUST,implementation,test]:    generated for at least every second full-sized segment, and MUST be
     TEXT[!MUST,implementation,test]:    generated within 500 ms of the arrival of the first unacknowledged
     TEXT[!MUST,implementation,test]:    packet.
+
+SPECIFICATION: references/rfc/rfc5702.txt
+  SECTION: [RSA/SHA-256 DNSKEY Resource Records](#section-2.1)
+    TEXT[!MUST,exception]:    For interoperability, as in [RFC3110], the key size of RSA/SHA-256
+    TEXT[!MUST,exception]:    keys MUST NOT be less than 512 bits and MUST NOT be more than 4096
+    TEXT[!MUST,exception]:    bits.
+
+  SECTION: [RSA/SHA-512 DNSKEY Resource Records](#section-2.2)
+    TEXT[!MUST,implementation,test]:    The key size of RSA/SHA-512 keys MUST NOT be less than 1024 bits and
+    TEXT[!MUST,implementation,test]:    MUST NOT be more than 4096 bits.
 
 SPECIFICATION: references/rfc/rfc5861.txt
   SECTION: [The stale-while-revalidate Cache-Control Extension](#section-3)
@@ -878,6 +997,20 @@ SPECIFICATION: references/rfc/rfc6455.txt
     TEXT[!MUST,implementation,test]:    9.   The request MUST include a header field with the name
     TEXT[!MUST,implementation,test]:         |Sec-WebSocket-Version|.  The value of this header field MUST be
     TEXT[!MUST,implementation,test]:         13.
+
+SPECIFICATION: references/rfc/rfc6605.txt
+  SECTION: [SHA-384 DS Records](#section-2)
+    TEXT[!MUST,implementation,test]: The implementation of SHA-
+    TEXT[!MUST,implementation,test]:    384 in DNSSEC follows the implementation of SHA-256 as specified in
+    TEXT[!MUST,implementation,test]:    RFC 4509 except that the underlying algorithm is SHA-384, the digest
+    TEXT[!MUST,implementation,test]:    value is 48 bytes long, and the digest type code is 4.
+
+  SECTION: [DNSKEY and RRSIG Resource Records for ECDSA](#section-4)
+    TEXT[!MUST,implementation,test]:    ECDSA public keys consist of a single value, called "Q" in FIPS
+    TEXT[!MUST,implementation,test]:    186-3.  In DNSSEC keys, Q is a simple bit string that represents the
+    TEXT[!MUST,implementation,test]:    uncompressed form of a curve point, "x | y".
+    TEXT[!MUST,implementation,test]: For P-256, each integer MUST be encoded as 32 octets; for
+    TEXT[!MUST,implementation,test]:    P-384, each integer MUST be encoded as 48 octets.
 
 SPECIFICATION: references/rfc/rfc6675.txt
   SECTION: [Processing and Acting Upon SACK Information](#section-4)
@@ -1201,11 +1334,62 @@ SPECIFICATION: references/rfc/rfc6797.txt
     TEXT[!MUST,implementation,test]:    max-age value for the knowledge of that Known HSTS Host is reached.
 
 SPECIFICATION: references/rfc/rfc6840.txt
+  SECTION: [Clarifications on Nonexistence Proofs](#section-4.1)
+    TEXT[!MUST,implementation,test]:    An "ancestor delegation" NSEC RR (or NSEC3 RR) is one with:
+    TEXT[!MUST,implementation,test]:    o  the NS bit set,
+    TEXT[!MUST,implementation,test]:    o  the Start of Authority (SOA) bit clear, and
+    TEXT[!MUST,implementation,test]:    o  a signer field that is shorter than the owner name of the NSEC RR,
+    TEXT[!MUST,implementation,test]:       or the original owner name for the NSEC3 RR.
+    TEXT[!MUST,implementation,test]:    Ancestor delegation NSEC or NSEC3 RRs MUST NOT be used to assume
+    TEXT[!MUST,implementation,test]:    nonexistence of any RRs below that zone cut, which include all RRs at
+    TEXT[!MUST,implementation,test]:    that (original) owner name other than DS RRs, and all RRs below that
+    TEXT[!MUST,implementation,test]:    owner name regardless of type.
+    TEXT[!MUST,implementation,test]: An NSEC or NSEC3 RR with the DNAME bit set MUST NOT be used
+    TEXT[!MUST,implementation,test]:    to assume the nonexistence of any subdomain of that NSEC/NSEC3 RR's
+    TEXT[!MUST,implementation,test]:    (original) owner name.
+
+  SECTION: [Validating Responses to an ANY Query](#section-4.2)
+    TEXT[!MUST,implementation,test]:    When validating a response to QTYPE=*, all received RRsets that match
+    TEXT[!MUST,implementation,test]:    QNAME and QCLASS MUST be validated.  If any of those RRsets fail
+    TEXT[!MUST,implementation,test]:    validation, the answer is considered Bogus.  If there are no RRsets
+    TEXT[!MUST,implementation,test]:    matching QNAME and QCLASS, that fact MUST be validated according to
+    TEXT[!MUST,implementation,test]:    the rules in Section 5.4 of [RFC4035] (as clarified in this
+    TEXT[!MUST,implementation,test]:    document).
+
+  SECTION: [Check for CNAME](#section-4.3)
+    TEXT[!MUST,implementation,test]: When
+    TEXT[!MUST,implementation,test]:    validating a NOERROR/NODATA response, validators MUST check the CNAME
+    TEXT[!MUST,implementation,test]:    bit in the matching NSEC or NSEC3 RR's type bitmap in addition to the
+    TEXT[!MUST,implementation,test]:    bit for the query type.
+
+  SECTION: [Insecure Delegation Proofs](#section-4.4)
+    TEXT[!MUST,implementation,test]:    Section 5.2 of [RFC4035] specifies that a validator, when proving a
+    TEXT[!MUST,implementation,test]:    delegation is not secure, needs to check for the absence of the DS
+    TEXT[!MUST,implementation,test]:    and SOA bits in the NSEC (or NSEC3) type bitmap.  The validator also
+    TEXT[!MUST,implementation,test]:    MUST check for the presence of the NS bit in the matching NSEC (or
+    TEXT[!MUST,implementation,test]:    NSEC3) RR (proving that there is, indeed, a delegation), or
+    TEXT[!MUST,implementation,test]:    alternately make sure that the delegation is covered by an NSEC3 RR
+    TEXT[!MUST,implementation,test]:    with the Opt-Out flag set.
+
   SECTION: [Errors in Canonical Form Type Code List](#section-5.1)
     TEXT[!MUST,implementation,test]:    When canonicalizing DNS names (for both ordering and signing), DNS
     TEXT[!MUST,implementation,test]:    names in the RDATA section of NSEC resource records are not converted
     TEXT[!MUST,implementation,test]:    to lowercase.  DNS names in the RDATA section of RRSIG resource
     TEXT[!MUST,implementation,test]:    records are converted to lowercase.
+
+  SECTION: [Unknown DS Message Digest Algorithms](#section-5.2)
+    TEXT[!MUST,implementation,test]:    In other words, when determining the security status of a zone, a
+    TEXT[!MUST,implementation,test]:    validator disregards any authenticated DS records that specify
+    TEXT[!MUST,implementation,test]:    unknown or unsupported DNSKEY algorithms.  If none are left, the zone
+    TEXT[!MUST,implementation,test]:    is treated as if it were unsigned.
+    TEXT[!MUST,implementation,test]:    This document modifies the above text to additionally disregard
+    TEXT[!MUST,implementation,test]:    authenticated DS records using unknown or unsupported message digest
+    TEXT[!MUST,implementation,test]:    algorithms.
+
+  SECTION: [Caution about Local Policy and Multiple RRSIGs](#section-5.4)
+    TEXT[!SHOULD,implementation,test]:    This document specifies that a resolver SHOULD accept any valid RRSIG
+    TEXT[!SHOULD,implementation,test]:    as sufficient, and only determine that an RRset is Bogus if all
+    TEXT[!SHOULD,implementation,test]:    RRSIGs fail validation.
 
   SECTION: [Key Tag Calculation](#section-5.5)
     TEXT[!MUST,implementation,test]:    Appendix B.1 of [RFC4034] incorrectly defines the Key Tag field
@@ -1215,6 +1399,18 @@ SPECIFICATION: references/rfc/rfc6840.txt
     TEXT[!MUST,implementation,test]:    say that this is fourth-to-last and third-to-last octets of the
     TEXT[!MUST,implementation,test]:    public key modulus.  It is, in fact, the third-to-last and second-to-
     TEXT[!MUST,implementation,test]:    last octets.
+
+  SECTION: [Mandatory Algorithm Rules](#section-5.11)
+    TEXT[!SHOULD,implementation,test]: Validators
+    TEXT[!SHOULD,implementation,test]:    SHOULD accept any single valid path.  They SHOULD NOT insist that all
+    TEXT[!SHOULD,implementation,test]:    algorithms signaled in the DS RRset work, and they MUST NOT insist
+    TEXT[!SHOULD,implementation,test]:    that all algorithms signaled in the DNSKEY RRset work.
+
+  SECTION: [Ignore Extra Signatures from Unknown Keys](#section-5.12)
+    TEXT[!MUST,implementation,test]:    Validating resolvers MUST disregard RRSIGs in a zone that do not
+    TEXT[!MUST,implementation,test]:    (currently) have a corresponding DNSKEY in the zone.  Similarly, a
+    TEXT[!MUST,implementation,test]:    validating resolver MUST disregard RRSIGs with algorithm types that
+    TEXT[!MUST,implementation,test]:    don't exist in the DNSKEY RRset.
 
   SECTION: [Errors in RFC 5155](#section-6.4)
     TEXT[!MUST,implementation,test]:    An NSEC3 record that matches an Empty Non-Terminal effectively has no
@@ -1758,6 +1954,17 @@ SPECIFICATION: references/rfc/rfc791.txt
     TEXT[implementation,test]:       complement sum of all 16 bit words in the header.  For purposes of
     TEXT[implementation,test]:       computing the checksum, the value of the checksum field is zero.
 
+SPECIFICATION: references/rfc/rfc8080.txt
+  SECTION: [DNSKEY Resource Records](#section-3)
+    TEXT[!MUST,implementation,test]:    An Ed25519 public key consists of a 32-octet value, which is encoded
+    TEXT[!MUST,implementation,test]:    into the Public Key field of a DNSKEY resource record as a simple bit
+    TEXT[!MUST,implementation,test]:    string.
+
+  SECTION: [RRSIG Resource Records](#section-4)
+    TEXT[!MUST,implementation,test]:    An Ed25519 signature consists of a 64-octet value, which is encoded
+    TEXT[!MUST,implementation,test]:    into the Signature field of an RRSIG resource record as a simple bit
+    TEXT[!MUST,implementation,test]:    string.
+
 SPECIFICATION: references/rfc/rfc8246.txt
   SECTION: [The Immutable Cache-Control Extension](#section-2)
     TEXT[!SHOULD,implementation,test]:    The immutable extension only applies during the freshness lifetime of
@@ -1988,6 +2195,26 @@ SPECIFICATION: references/rfc/rfc8484.txt
     TEXT[!SHOULD,implementation,test]: HTTP cookies SHOULD
     TEXT[!SHOULD,implementation,test]:    NOT be accepted by DOH clients unless they are explicitly required by
     TEXT[!SHOULD,implementation,test]:    a use case.
+
+SPECIFICATION: references/rfc/rfc8624.txt
+  SECTION: [DNSKEY Algorithms](#section-3.1)
+    TEXT[!MUST,implementation,test]:    | 1      | RSAMD5             | MUST NOT        | MUST NOT          |
+    TEXT[!MUST,implementation,test]:    | 3      | DSA                | MUST NOT        | MUST NOT          |
+    TEXT[!MUST,exception]:    | 5      | RSASHA1            | NOT RECOMMENDED | MUST              |
+    TEXT[!MUST,implementation,test]:    | 6      | DSA-NSEC3-SHA1     | MUST NOT        | MUST NOT          |
+    TEXT[!MUST,exception]:    | 7      | RSASHA1-NSEC3-SHA1 | NOT RECOMMENDED | MUST              |
+    TEXT[!MUST,implementation,test]:    | 8      | RSASHA256          | MUST            | MUST              |
+    TEXT[!MUST,implementation,test]:    | 10     | RSASHA512          | NOT RECOMMENDED | MUST              |
+    TEXT[!MUST,implementation,test]:    | 13     | ECDSAP256SHA256    | MUST            | MUST              |
+    TEXT[!MUST,implementation,test]:    | 14     | ECDSAP384SHA384    | MAY             | RECOMMENDED       |
+    TEXT[!MUST,implementation,test]:    | 15     | ED25519            | RECOMMENDED     | RECOMMENDED       |
+    TEXT[!SHOULD,todo]:    | 16     | ED448              | MAY             | RECOMMENDED       |
+
+  SECTION: [DS and CDS Algorithms](#section-3.3)
+    TEXT[!MUST,implementation,test]:    | 1      | SHA-1           | MUST NOT          | MUST              |
+    TEXT[!MUST,implementation,test]:    | 2      | SHA-256         | MUST              | MUST              |
+    TEXT[!MUST,implementation,test]:    | 3      | GOST R 34.11-94 | MUST NOT          | MAY               |
+    TEXT[!MUST,implementation,test]:    | 4      | SHA-384         | MAY               | RECOMMENDED       |
 
 SPECIFICATION: references/rfc/rfc8767.txt
   SECTION: [Standards Action](#section-4)
@@ -3545,6 +3772,17 @@ SPECIFICATION: references/rfc/rfc9250.txt
     TEXT[!MUST,implementation,test]:    be set to 0.  The stream mapping for DoQ allows for unambiguous
     TEXT[!MUST,implementation,test]:    correlation of queries and responses, so the Message ID field is not
     TEXT[!MUST,implementation,test]:    required.
+
+SPECIFICATION: references/rfc/rfc9276.txt
+  SECTION: [Recommendation for Validating Resolvers](#section-3.2)
+    TEXT[!MAY,implementation,test]:    Validating resolvers MAY also return a SERVFAIL response when
+    TEXT[!MAY,implementation,test]:    processing NSEC3 records with iterations larger than 0.
+
+  SECTION: [Security Considerations](#section-4)
+    TEXT[!SHOULD,implementation,test]:    Thus, validating resolver operators and software implementers SHOULD
+    TEXT[!SHOULD,implementation,test]:    set the point above which a zone is treated as insecure for certain
+    TEXT[!SHOULD,implementation,test]:    values of NSEC3 iterations to the same as the point where a
+    TEXT[!SHOULD,implementation,test]:    validating resolver begins returning SERVFAIL.
 
 SPECIFICATION: references/rfc/rfc9293.txt
   SECTION: [State Machine Overview](#section-3.3.2)

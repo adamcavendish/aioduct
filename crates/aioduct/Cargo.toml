@@ -17,11 +17,13 @@ default = []
 json = ["dep:serde", "dep:serde_json", "dep:serde_urlencoded"]
 charset = ["dep:encoding_rs"]
 rustls = ["dep:rustls", "dep:webpki-roots", "dep:rustls-pemfile", "dep:x509-parser"]
-rustls-ring = ["rustls?/ring", "quinn-proto?/rustls-ring"]
-rustls-aws-lc-rs = ["rustls?/aws-lc-rs", "quinn-proto?/rustls-aws-lc-rs"]
+rustls-ring = ["rustls?/ring", "quinn-proto?/rustls-ring", "dep:ring"]
+rustls-aws-lc-rs = ["rustls?/aws-lc-rs", "quinn-proto?/rustls-aws-lc-rs", "dep:aws-lc-rs"]
 rustls-native-roots = ["rustls", "dep:rustls-native-certs"]
 # Runtime-agnostic Sans-IO DNS resolver (UDP + TCP + mDNS; works across tokio, smol, compio)
 dns = ["dep:socket2"]
+# Runtime-agnostic Sans-IO DNSSEC validation (RFC 4033/4034/4035/5155; requires rustls-ring or rustls-aws-lc-rs)
+dnssec = ["dns", "aws-lc-rs?/ring-sig-verify"]
 # Runtime-agnostic Sans-IO DNS-over-HTTPS (RFC 8484) and DNS-over-TLS (RFC 7858)
 doh = ["dns", "rustls"]
 dot = ["dns", "rustls"]
@@ -95,12 +97,14 @@ zstd = { workspace = true, optional = true }
 # Endpoint discovery deadlines use a timer independent of the resolver's runtime.
 async-io.workspace = true
 atomic-waker.workspace = true
+aws-lc-rs = { workspace = true, optional = true }
 blocking = { workspace = true, optional = true }
 event-listener.workspace = true
 futures-util.workspace = true
 parking_lot.workspace = true
 quinn-proto = { workspace = true, optional = true }
 quinn-udp = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
 serde_urlencoded = { workspace = true, optional = true }
 socket2 = { workspace = true, optional = true }
 wasmtime = { workspace = true, optional = true }
@@ -167,6 +171,7 @@ features = [
     "rustls-ring",
     "rustls-native-roots",
     "dns",
+    "dnssec",
     "doh",
     "dot",
     "blocking",

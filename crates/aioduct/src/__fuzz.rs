@@ -178,6 +178,10 @@ pub mod dns_wire {
     };
 }
 
+pub mod dnssec {
+    pub use crate::dns::dnssec::fuzz_harness::{check_dnssec_helpers, check_dnssec_validator_wire};
+}
+
 pub mod doh_response {
     pub use crate::dns::doh_response::fuzz_harness::{
         DOH_MEDIA_TYPE, MAX_DOH_RESPONSE_BYTES, append_bounded_dns_chunk, finalize_doh_reply,

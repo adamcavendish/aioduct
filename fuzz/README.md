@@ -125,6 +125,11 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   `FORMERR`/`BADVERS`/`NOTIMP` downgrade, CNAME hop cap (<= 8) and loop
   detection, RFC 7686 `.onion.` zero-wire-leak, RFC 2308 negative caching, and
   RFC 8767 serve-stale fallback.
+- `fuzz_dnssec_validator`: fuzzes internal Sans-IO `aioduct::dns::dnssec`
+  (RFC 4033/4034/4035/4509/5155/5702/6605/6672/6840/8080/8624/9276): base32hex
+  roundtrips, RFC 3110 RSA DNSKEY component parsing, DS digest/algorithm
+  selection, RRSIG validity and KeyTrap budgets, NSEC/NSEC3 denial-of-existence
+  proofs, and multi-hop chain-of-trust validation under arbitrary wire packets.
 - `parse_multipart`: fuzzes `aioduct::Multipart` / `Part` construction and
   validators (RFC 7578 / RFC 2046 §5.1.1) with raw boundary/token/header inputs
   and structure-aware multi-part generators verifying RFC 2046 `bcharsnospace`

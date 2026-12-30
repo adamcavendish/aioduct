@@ -24,6 +24,7 @@ on:
       - "crates/aioduct/src/digest_fields.rs"
       - "crates/aioduct/src/dns/cache/**"
       - "crates/aioduct/src/dns/config.rs"
+      - "crates/aioduct/src/dns/dnssec/**"
       - "crates/aioduct/src/dns/doh_response.rs"
       - "crates/aioduct/src/dns/driver/**"
       - "crates/aioduct/src/dns/hosts.rs"

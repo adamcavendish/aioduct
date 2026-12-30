@@ -6,23 +6,6 @@ mod rustls_connector;
 #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 pub use rustls_connector::{AlpnProtocol, RustlsConnector, TlsStream};
 
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    feature = "rustls",
-    not(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))
-))]
-compile_error!("rustls support requires either the `rustls-ring` or `rustls-aws-lc-rs` feature");
-
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    feature = "rustls",
-    feature = "rustls-ring",
-    feature = "rustls-aws-lc-rs"
-))]
-compile_error!(
-    "rustls support requires exactly one crypto provider; enable either `rustls-ring` or `rustls-aws-lc-rs`, not both"
-);
-
 #[cfg(not(target_arch = "wasm32"))]
 use std::future::Future;
 #[cfg(not(target_arch = "wasm32"))]

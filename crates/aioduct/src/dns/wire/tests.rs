@@ -5200,3 +5200,114 @@ fn dnssec_ns_ptr_dname_and_resilient_vs_strict_decode() {
         }))
     );
 }
+
+#[test]
+fn name_hierarchy_prepend_and_dname_synthesis_helpers() {
+    let root = Name::root();
+    let com = Name::from_ascii("com.").unwrap();
+    let example = Name::from_ascii("Example.COM.").unwrap();
+    let www = Name::from_ascii("www.example.com.").unwrap();
+
+    // `is_strict_subdomain_of` (case-insensitive, strictly deeper).
+    assert!(www.is_strict_subdomain_of(&example));
+    assert!(www.is_strict_subdomain_of(&com));
+    assert!(www.is_strict_subdomain_of(&root));
+    assert!(!example.is_strict_subdomain_of(&example));
+    assert!(!example.is_strict_subdomain_of(&Name::from_ascii("example.com.").unwrap()));
+    assert!(!root.is_strict_subdomain_of(&root));
+    assert!(!com.is_strict_subdomain_of(&example));
+
+    // `parent` walks cleanly up to root and returns `None` at root.
+    assert_eq!(
+        www.parent(),
+        Some(Name::from_ascii("example.com.").unwrap())
+    );
+    assert_eq!(example.parent(), Some(Name::from_ascii("COM.").unwrap()));
+    assert_eq!(com.parent(), Some(root.clone()));
+    assert_eq!(root.parent(), None);
+
+    // `prepend_label` enforces RFC 1035 label (1..=63) and wire (<= 255) limits.
+    assert_eq!(
+        example.prepend_label(b"*").unwrap(),
+        Name::from_ascii("*.Example.COM.").unwrap()
+    );
+    assert_eq!(
+        example.prepend_label(b""),
+        Err(DnsError::Wire(DnsWireKind::EmptyLabel))
+    );
+    assert_eq!(
+        example.prepend_label(&[b'a'; 64]),
+        Err(DnsError::Wire(DnsWireKind::LabelTooLong { len: 64 }))
+    );
+    // Construct a 253-byte name (4 * 63-byte labels = 252 + 1 root = 253 bytes):
+    // prepending a 1-byte label makes 255 bytes (ok), a 2-byte label makes 256 (err).
+    let long_base = Name::from_ascii(&format!(
+        "{}.{}.{}.{}.",
+        "a".repeat(62),
+        "b".repeat(62),
+        "c".repeat(62),
+        "d".repeat(62)
+    ))
+    .unwrap();
+    assert_eq!(long_base.as_wire().len(), 253);
+    assert_eq!(long_base.prepend_label(b"x").unwrap().as_wire().len(), 255);
+    assert_eq!(
+        long_base.prepend_label(b"xy"),
+        Err(DnsError::Wire(DnsWireKind::NameTooLong { len: 256 }))
+    );
+
+    // `synthesize_dname_target` (RFC 6672 §3.2): strict descendant only,
+    // replaces suffix with target, and detects YXDOMAIN (> 255 wire octets).
+    let old = Name::from_ascii("old.example.com.").unwrap();
+    let new_target = Name::from_ascii("new.net.").unwrap();
+    let sub = Name::from_ascii("a.b.OLD.example.com.").unwrap();
+    assert_eq!(
+        sub.synthesize_dname_target(&old, &new_target).unwrap(),
+        Some(Name::from_ascii("a.b.new.net.").unwrap())
+    );
+    // Exact match or unrelated name yields `Ok(None)`.
+    assert_eq!(
+        old.synthesize_dname_target(&old, &new_target).unwrap(),
+        None
+    );
+    assert_eq!(
+        www.synthesize_dname_target(&old, &new_target).unwrap(),
+        None
+    );
+    // Overflowing synthesized target yields `NameTooLong` (`YXDOMAIN`).
+    let deep_sub = Name::from_ascii(&format!("{}.old.example.com.", "z".repeat(50))).unwrap();
+    assert_eq!(
+        deep_sub.synthesize_dname_target(&old, &long_base),
+        Err(DnsError::Wire(DnsWireKind::NameTooLong { len: 304 }))
+    );
+
+    // `suffix_lowercase` retains the rightmost `keep_labels` lowercased labels.
+    let mixed = Name::from_ascii("A.B.ExAmPlE.CoM.").unwrap();
+    assert_eq!(mixed.suffix_lowercase(0), Some(Name::root()));
+    assert_eq!(
+        mixed.suffix_lowercase(2),
+        Some(Name::from_ascii("example.com.").unwrap())
+    );
+    assert_eq!(
+        mixed.suffix_lowercase(4),
+        Some(Name::from_ascii("a.b.example.com.").unwrap())
+    );
+    assert_eq!(mixed.suffix_lowercase(5), None);
+    assert_eq!(Name::root().suffix_lowercase(0), Some(Name::root()));
+    assert_eq!(Name::root().suffix_lowercase(1), None);
+
+    // `longest_common_ancestor` handles shared suffixes, equal names, root, and disjoint TLDs.
+    assert_eq!(
+        mixed.longest_common_ancestor(&Name::from_ascii("x.y.EXAMPLE.com.").unwrap()),
+        Name::from_ascii("example.com.").unwrap()
+    );
+    assert_eq!(
+        mixed.longest_common_ancestor(&Name::from_ascii("a.b.example.com.").unwrap()),
+        Name::from_ascii("a.b.example.com.").unwrap()
+    );
+    assert_eq!(
+        mixed.longest_common_ancestor(&Name::from_ascii("host.net.").unwrap()),
+        Name::root()
+    );
+    assert_eq!(mixed.longest_common_ancestor(&Name::root()), Name::root());
+}
