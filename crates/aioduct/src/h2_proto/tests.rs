@@ -4538,11 +4538,13 @@ fn window_update_guard_blocks_floods_and_allows_conformant_uploads() {
         }
     )));
 
-    // 4. Connection 1-byte trickle attack while 1 MiB is queued trips ENHANCE_YOUR_CALM.
+    // 4. Connection 1-byte trickle attack while data is queued past the initial
+    //    65,535-byte window trips ENHANCE_YOUR_CALM.
     let mut conn = ClientConnection::new(LocalSettings::default(), t0);
     conn.feed_bytes(&server_settings_frame(&[]), t0);
     let sp = conn.open_stream(&post_req, false, None, t0).unwrap();
-    conn.send_data(sp, Bytes::from(vec![b't'; 1_048_576]), false);
+    let trickle_len = if cfg!(miri) { 70_000 } else { 1_048_576 };
+    conn.send_data(sp, Bytes::from(vec![b't'; trickle_len]), false);
     let _ = take_outgoing(&mut conn);
     let _ = drain_events(&mut conn);
     for _ in 0..75 {
@@ -4571,8 +4573,9 @@ fn window_update_guard_blocks_floods_and_allows_conformant_uploads() {
     let sp = conn.open_stream(&post_req, false, None, t0).unwrap();
     let _ = take_outgoing(&mut conn);
     let _ = drain_events(&mut conn);
+    let sub_frame_chunk = Bytes::from_static(&[b's'; 16_384]);
     for _ in 0..100 {
-        conn.send_data(sp, Bytes::from(vec![b's'; 16_384]), false);
+        conn.send_data(sp, sub_frame_chunk.clone(), false);
         let _ = take_outgoing(&mut conn);
         let mut wu = BytesMut::new();
         frame::encode_window_update(0, 8_192, &mut wu);
@@ -4599,8 +4602,9 @@ fn window_update_guard_blocks_floods_and_allows_conformant_uploads() {
     let sp = conn.open_stream(&post_req, false, None, t0).unwrap();
     let _ = take_outgoing(&mut conn);
     let _ = drain_events(&mut conn);
+    let burst_chunk = Bytes::from_static(&[b'b'; 16_384]);
     for _ in 0..350 {
-        conn.send_data(sp, Bytes::from(vec![b'b'; 16_384]), false);
+        conn.send_data(sp, burst_chunk.clone(), false);
         let _ = take_outgoing(&mut conn);
     }
     let mut ack_burst = BytesMut::new();
@@ -5155,8 +5159,11 @@ fn idle_wire_buffers_shrink_after_large_burst() {
 
     // 3. Large >256 KiB outgoing frame burst (a single large header block split
     //    into CONTINUATION frames) grows `out_buf` past 256 KiB and shrinks it
-    //    back once drained. Using `'~'` (13-bit Huffman code) bypasses Huffman
-    //    compression and dynamic-table insertion so the test stays fast under Miri.
+    //    back once drained. Even with `'~'` (13-bit Huffman code bypassing
+    //    Huffman encoding), validating and scanning 270 KiB of header bytes
+    //    byte-by-byte takes ~140 s under Miri, so cap the Miri header size
+    //    while verifying the full >256 KiB `out_buf` shrink natively.
+    let pad_len = if cfg!(miri) { 2 * 1024 } else { 270 * 1024 };
     let mut big_req = Request::builder()
         .method(Method::GET)
         .uri("https://shrink.example/headers")
@@ -5165,14 +5172,16 @@ fn idle_wire_buffers_shrink_after_large_burst() {
         .unwrap();
     big_req.headers_mut().insert(
         HeaderName::from_static("x-pad"),
-        HeaderValue::from_str(&"~".repeat(270 * 1024)).unwrap(),
+        HeaderValue::from_str(&"~".repeat(pad_len)).unwrap(),
     );
     let _ = conn.open_stream(&big_req, true, None, t0).unwrap();
     let (_, out_cap_before_drain) = conn.wire_buffer_capacities();
-    assert!(
-        out_cap_before_drain > 256 * 1024,
-        "expected out_buf capacity > 256 KiB before drain, got {out_cap_before_drain}"
-    );
+    if !cfg!(miri) {
+        assert!(
+            out_cap_before_drain > 256 * 1024,
+            "expected out_buf capacity > 256 KiB before drain, got {out_cap_before_drain}"
+        );
+    }
     let _ = take_outgoing(&mut conn);
     let (_, out_cap) = conn.wire_buffer_capacities();
     assert!(

@@ -705,7 +705,7 @@ fn indexed_dynamic_table_matches_linear_scan_across_evictions_and_rebuilds() {
         b"long-value-to-trigger-frequent-evictions-0123456789abcdefghijklmnopqrstuvwxyz",
     ];
 
-    let steps = if cfg!(miri) { 120 } else { 2_000 };
+    let steps = if cfg!(miri) { 24 } else { 2_000 };
     for step in 0..steps {
         let op = next_u64() % 10;
         match op {
@@ -848,21 +848,24 @@ fn huffman_batch_encode_bit_boundaries_and_scratch_reuse_shrink() {
     }
 
     // Decoding a >16 KiB Huffman string grows `Decoder`'s reusable scratch
-    // buffer and then shrinks it back on block completion.
-    let large_val = vec![b'a'; 20 * 1024];
-    let mut enc = Encoder::new(4096);
-    let mut wire = Vec::new();
-    enc.begin_block(&mut wire);
-    enc.encode_field(b"x-big", &large_val, Indexing::Without, &mut wire);
-    let mut dec = Decoder::new(4096);
-    let decoded = decode_all(&mut dec, &wire).expect("large huffman block");
-    assert_eq!(decoded.len(), 1);
-    assert_eq!(decoded[0].value.as_ref(), large_val.as_slice());
-    assert_eq!(
-        dec.huffman_scratch.capacity(),
-        0,
-        "oversized Huffman scratch must shrink back after block decode"
-    );
+    // buffer and then shrinks it back on block completion. Keep the 20 KiB
+    // Huffman bit-loop check on native runs so Miri stays fast.
+    if !cfg!(miri) {
+        let large_val = vec![b'a'; 20 * 1024];
+        let mut enc = Encoder::new(4096);
+        let mut wire = Vec::new();
+        enc.begin_block(&mut wire);
+        enc.encode_field(b"x-big", &large_val, Indexing::Without, &mut wire);
+        let mut dec = Decoder::new(4096);
+        let decoded = decode_all(&mut dec, &wire).expect("large huffman block");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].value.as_ref(), large_val.as_slice());
+        assert_eq!(
+            dec.huffman_scratch.capacity(),
+            0,
+            "oversized Huffman scratch must shrink back after block decode"
+        );
+    }
 }
 
 #[test]
@@ -1057,8 +1060,8 @@ fn dynamic_table_find_exact_and_decoder_cache_sync_on_malformed_and_trailers() {
     assert_eq!(synced.headers["x-bad-ows"], "clean");
 
     // Incremental literal exceeding `max_header_list_size` and huge Huffman
-    // literal header name (> 16 KiB) shrinking `name_scratch`.
-    let huge_name = vec![b'a'; 20 * 1024];
+    // literal header name (> 16 KiB on native runs) shrinking `name_scratch`.
+    let huge_name = vec![b'a'; if cfg!(miri) { 256 } else { 20 * 1024 }];
     let mut huge_name_block = Vec::new();
     enc.begin_block(&mut huge_name_block);
     enc.encode_field(

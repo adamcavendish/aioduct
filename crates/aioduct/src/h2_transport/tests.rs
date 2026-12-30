@@ -54,7 +54,7 @@ use super::{H2SendOutcome, handshake, handshake_with_clock_instance};
 // ── Fault-injecting in-memory duplex ─────────────────────────────────────────
 
 struct DuplexState {
-    peer_to_client: VecDeque<u8>,
+    peer_to_client: BytesMut,
     client_to_peer: Vec<u8>,
     peer_eof: bool,
     read_error: Option<io::ErrorKind>,
@@ -77,7 +77,7 @@ struct MockClientIo {
 
 fn mock_duplex() -> (MockClientIo, MockPeer) {
     let state = Arc::new(FastMutex::new(DuplexState {
-        peer_to_client: VecDeque::new(),
+        peer_to_client: BytesMut::new(),
         client_to_peer: Vec::new(),
         peer_eof: false,
         read_error: None,
@@ -100,7 +100,7 @@ impl MockPeer {
     fn push_bytes(&self, bytes: &[u8]) {
         let waker = {
             let mut st = self.state.lock();
-            st.peer_to_client.extend(bytes);
+            st.peer_to_client.extend_from_slice(bytes);
             st.client_read_waker.take()
         };
         if let Some(w) = waker {
@@ -182,13 +182,8 @@ impl Read for MockClientIo {
         let mut st = self.state.lock();
         if !st.peer_to_client.is_empty() {
             let n = st.peer_to_client.len().min(buf.remaining());
-            let mut tmp = vec![0u8; n];
-            for slot in &mut tmp {
-                if let Some(b) = st.peer_to_client.pop_front() {
-                    *slot = b;
-                }
-            }
-            buf.put_slice(&tmp);
+            buf.put_slice(&st.peer_to_client[..n]);
+            st.peer_to_client.advance(n);
             return Poll::Ready(Ok(()));
         }
         if let Some(kind) = st.read_error.take() {
