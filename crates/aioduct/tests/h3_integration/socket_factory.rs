@@ -4,14 +4,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aioduct::runtime::TokioRuntime;
 use aioduct::tls::RustlsConnector;
 use aioduct::{
-    AddressFamily, AioductError, H3UdpSocketFactory, Http3Config, NoEndpointsReason, TokioClient,
+    AddressFamily, AioductError, H3UdpSocket, H3UdpSocketFactory, Http3Config, NoEndpointsReason,
+    TokioClient, wrap_h3_udp_socket,
 };
 use aioduct_test_server::h3::h3_server;
 use bytes::Bytes;
 use http::Version;
-use quinn::{AsyncUdpSocket, Runtime as _};
 
 struct CountingUdpFactory {
     shared_binds: AtomicUsize,
@@ -19,8 +20,6 @@ struct CountingUdpFactory {
     ipv4_only: bool,
     reject_bind: bool,
     exclusive_remotes: Mutex<Vec<SocketAddr>>,
-    retain_exclusive_clone: bool,
-    retained: Mutex<Vec<Arc<dyn AsyncUdpSocket>>>,
 }
 
 impl CountingUdpFactory {
@@ -31,26 +30,17 @@ impl CountingUdpFactory {
             ipv4_only,
             reject_bind: false,
             exclusive_remotes: Mutex::new(Vec::new()),
-            retain_exclusive_clone: false,
-            retained: Mutex::new(Vec::new()),
         }
     }
 
-    fn retaining_clones() -> Self {
-        Self {
-            retain_exclusive_clone: true,
-            ..Self::new(true)
-        }
-    }
-
-    fn wrap_os_udp(local: IpAddr) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    fn wrap_os_udp(local: IpAddr) -> io::Result<Box<dyn H3UdpSocket>> {
         let socket = UdpSocket::bind(SocketAddr::new(local, 0))?;
-        quinn::TokioRuntime.wrap_udp_socket(socket)
+        wrap_h3_udp_socket::<TokioRuntime>(socket)
     }
 }
 
 impl H3UdpSocketFactory for CountingUdpFactory {
-    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
         if self.ipv4_only && local.is_ipv6() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -58,24 +48,20 @@ impl H3UdpSocketFactory for CountingUdpFactory {
             ));
         }
         self.shared_binds.fetch_add(1, Ordering::Relaxed);
-        Self::wrap_os_udp(local)
+        Self::wrap_os_udp(local).map(Arc::from)
     }
 
     fn bind_exclusive(
         &self,
         local: IpAddr,
         remote: SocketAddr,
-    ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    ) -> io::Result<Box<dyn H3UdpSocket>> {
         self.exclusive_binds.fetch_add(1, Ordering::Relaxed);
         self.exclusive_remotes.lock().unwrap().push(remote);
         if self.reject_bind {
             return Err(io::ErrorKind::ConnectionRefused.into());
         }
-        let socket = Self::wrap_os_udp(local)?;
-        if self.retain_exclusive_clone {
-            self.retained.lock().unwrap().push(Arc::clone(&socket));
-        }
-        Ok(socket)
+        Self::wrap_os_udp(local)
     }
 }
 
@@ -109,9 +95,34 @@ async fn custom_udp_socket_factory_shared_mode_serves_requests() {
 
     assert_eq!(resp.status(), http::StatusCode::OK);
     assert_eq!(resp.version(), http::Version::HTTP_3);
+    let tls_info = resp
+        .tls_info()
+        .expect("HTTP/3 response must populate Response::tls_info()");
+    assert_eq!(tls_info.tls_version(), Some("TLSv1.3"));
+    assert_eq!(tls_info.peer_certificate(), Some(_cert.as_ref()));
     let echoed = resp.bytes().await.unwrap();
     assert_eq!(echoed, payload);
     assert_eq!(counter.requests(), 1);
+
+    // Pooled HTTP/3 connection reuse must continue populating Response::tls_info()
+    // with the exact same normalized TLS version and peer certificate.
+    let reused = client
+        .post(&format!("https://127.0.0.1:{}/echo2", addr.port()))
+        .unwrap()
+        .body(Bytes::from_static(b"reused"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reused.status(), http::StatusCode::OK);
+    assert_eq!(reused.version(), http::Version::HTTP_3);
+    let reused_tls = reused
+        .tls_info()
+        .expect("reused pooled HTTP/3 response must populate Response::tls_info()");
+    assert_eq!(reused_tls.tls_version(), Some("TLSv1.3"));
+    assert_eq!(reused_tls.peer_certificate(), Some(_cert.as_ref()));
+    assert_eq!(reused.bytes().await.unwrap(), Bytes::from_static(b"reused"));
+    assert_eq!(counter.requests(), 2);
+    assert_eq!(counter.connections(), 1);
 }
 
 #[tokio::test]
@@ -156,10 +167,13 @@ async fn custom_udp_socket_factory_exclusive_mode_serves_and_disposes() {
 }
 
 #[tokio::test]
-async fn custom_udp_socket_factory_exclusive_mode_rejects_retained_clone() {
+async fn custom_udp_socket_factory_exclusive_bind_error_releases_pool_slot() {
     let (addr, _cert, counter) = aioduct_test_server::h3::h3_server().await;
 
-    let factory = Arc::new(CountingUdpFactory::retaining_clones());
+    let factory = Arc::new(CountingUdpFactory {
+        reject_bind: true,
+        ..CountingUdpFactory::new(/* ipv4_only */ true)
+    });
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
@@ -177,8 +191,9 @@ async fn custom_udp_socket_factory_exclusive_mode_rejects_retained_clone() {
         .unwrap_err();
 
     assert!(
-        err.to_string().contains("uniquely owned"),
-        "expected unique ownership error, got: {err}"
+        matches!(err.inner().unwrap_or(&err), AioductError::Io(e)
+            if e.kind() == io::ErrorKind::ConnectionRefused),
+        "expected ConnectionRefused bind error, got: {err:?}"
     );
     assert_eq!(counter.requests(), 0);
 
@@ -189,6 +204,44 @@ async fn custom_udp_socket_factory_exclusive_mode_rejects_retained_clone() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn tls_info_version_format_is_consistent_across_http2_and_http3() {
+    let (h3_addr, _h3_cert, _h3_counter) = aioduct_test_server::h3::h3_server().await;
+    let (h2_addr, _h2_cert, _h2_counter) = aioduct_test_server::tls::tls_h2_server().await;
+
+    let client = TokioClient::builder()
+        .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
+        .http3(true)
+        .build()
+        .unwrap();
+
+    let h3_resp = client
+        .get(&format!("https://127.0.0.1:{}/", h3_addr.port()))
+        .unwrap()
+        .version(Version::HTTP_3)
+        .send()
+        .await
+        .unwrap();
+    let h2_resp = client
+        .get(&format!("https://127.0.0.1:{}/", h2_addr.port()))
+        .unwrap()
+        .version(Version::HTTP_2)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(h3_resp.version(), Version::HTTP_3);
+    assert_eq!(h2_resp.version(), Version::HTTP_2);
+    assert_eq!(
+        h3_resp.tls_info().and_then(|t| t.tls_version()),
+        Some("TLSv1.3")
+    );
+    assert_eq!(
+        h2_resp.tls_info().and_then(|t| t.tls_version()),
+        Some("TLSv1.3")
+    );
 }
 
 #[tokio::test]

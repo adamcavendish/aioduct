@@ -1,87 +1,26 @@
-//! Boundary converters from `quinn` and internal QUIC driver states into
+//! Boundary converters from `quinn-proto` and internal QUIC driver states into
 //! portable value-typed [`HttpProtocolError`].
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use std::error::Error;
-#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::io;
 
-use bytes::Bytes;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use quinn::{ConnectError, ConnectionError as QuinnConnectionError};
+use quinn_proto::{
+    ConnectError, ConnectionError as QuinnConnectionError, TransportError as QuinnTransportError,
+};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use rustls::Error as RustlsError;
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::error::io_error_contains;
+use crate::quic::driver_state::{DriverTermination, MappedConnectionClose};
 use crate::{
     HttpProtocolError, HttpProtocolVersion, PeerOrigin, QuicCloseKind, QuicConnectErrorKind,
     QuicDriverErrorKind,
 };
 
-use super::driver::DriverTermination;
-
-/// Owned, dependency-free projection of `quinn::ConnectionError` shared by
-/// production converters and the zero-TLS fuzz harness.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum MappedConnectionError {
-    TimedOut,
-    ApplicationClosed {
-        code: u64,
-        reason: Bytes,
-    },
-    TransportError {
-        code: u64,
-        frame_type: Option<String>,
-        reason: String,
-    },
-    ConnectionClosed {
-        code: u64,
-        frame_type: Option<String>,
-        reason: Bytes,
-    },
-    Reset,
-    VersionMismatch,
-    LocallyClosed,
-    CidsExhausted,
-}
-
 #[cfg(all(feature = "http3", feature = "rustls"))]
-impl From<QuinnConnectionError> for MappedConnectionError {
-    fn from(error: QuinnConnectionError) -> Self {
-        match error {
-            QuinnConnectionError::TimedOut => Self::TimedOut,
-            QuinnConnectionError::ApplicationClosed(close) => Self::ApplicationClosed {
-                code: close.error_code.into_inner(),
-                reason: close.reason,
-            },
-            QuinnConnectionError::TransportError(err) => Self::TransportError {
-                code: u64::from(err.code),
-                frame_type: err.frame.map(|frame| frame.to_string()),
-                reason: err.reason,
-            },
-            QuinnConnectionError::ConnectionClosed(close) => Self::ConnectionClosed {
-                code: u64::from(close.error_code),
-                frame_type: close.frame_type.map(|frame| frame.to_string()),
-                reason: close.reason,
-            },
-            QuinnConnectionError::Reset => Self::Reset,
-            QuinnConnectionError::VersionMismatch => Self::VersionMismatch,
-            QuinnConnectionError::LocallyClosed => Self::LocallyClosed,
-            QuinnConnectionError::CidsExhausted => Self::CidsExhausted,
-        }
-    }
-}
-
-#[cfg(all(feature = "http3", feature = "rustls"))]
-impl From<&QuinnConnectionError> for MappedConnectionError {
-    fn from(error: &QuinnConnectionError) -> Self {
-        Self::from(error.clone())
-    }
-}
-
-#[cfg(all(feature = "http3", feature = "rustls"))]
-pub(super) fn from_quinn_connect_error(error: ConnectError) -> HttpProtocolError {
+pub(super) fn from_quic_connect_error(error: ConnectError) -> HttpProtocolError {
     let message = error.to_string();
     let kind = match error {
         ConnectError::EndpointStopping => QuicConnectErrorKind::EndpointStopping,
@@ -101,13 +40,13 @@ pub(super) fn map_quic_connect_error(
     HttpProtocolError::QuicConnect { kind, message }
 }
 
-pub(super) fn map_connection_error(error: MappedConnectionError) -> HttpProtocolError {
+pub(super) fn map_connection_error(error: MappedConnectionClose) -> HttpProtocolError {
     match error {
-        MappedConnectionError::TimedOut => HttpProtocolError::Timeout {
+        MappedConnectionClose::TimedOut => HttpProtocolError::Timeout {
             version: Some(HttpProtocolVersion::Http3),
             message: "timed out".to_owned(),
         },
-        MappedConnectionError::ApplicationClosed { code, reason } => {
+        MappedConnectionClose::ApplicationClosed { code, reason } => {
             let reason = String::from_utf8_lossy(&reason);
             let message = if reason.is_empty() {
                 format!("closed by peer (code 0x{code:x})")
@@ -120,7 +59,7 @@ pub(super) fn map_connection_error(error: MappedConnectionError) -> HttpProtocol
                 message,
             }
         }
-        MappedConnectionError::TransportError {
+        MappedConnectionClose::TransportError {
             code,
             frame_type,
             reason,
@@ -130,7 +69,7 @@ pub(super) fn map_connection_error(error: MappedConnectionError) -> HttpProtocol
             frame_type,
             reason,
         },
-        MappedConnectionError::ConnectionClosed {
+        MappedConnectionClose::ConnectionClosed {
             code,
             frame_type,
             reason,
@@ -140,19 +79,19 @@ pub(super) fn map_connection_error(error: MappedConnectionError) -> HttpProtocol
             frame_type,
             reason: String::from_utf8_lossy(&reason).into_owned(),
         },
-        MappedConnectionError::Reset => HttpProtocolError::QuicClosed {
+        MappedConnectionClose::Reset => HttpProtocolError::QuicClosed {
             kind: QuicCloseKind::Reset,
             message: "reset by peer".to_owned(),
         },
-        MappedConnectionError::VersionMismatch => HttpProtocolError::QuicClosed {
+        MappedConnectionClose::VersionMismatch => HttpProtocolError::QuicClosed {
             kind: QuicCloseKind::VersionMismatch,
             message: "peer doesn't implement any supported version".to_owned(),
         },
-        MappedConnectionError::LocallyClosed => HttpProtocolError::QuicClosed {
+        MappedConnectionClose::LocallyClosed => HttpProtocolError::QuicClosed {
             kind: QuicCloseKind::LocallyClosed,
             message: "closed".to_owned(),
         },
-        MappedConnectionError::CidsExhausted => HttpProtocolError::QuicClosed {
+        MappedConnectionClose::CidsExhausted => HttpProtocolError::QuicClosed {
             kind: QuicCloseKind::CidsExhausted,
             message: "CIDs exhausted".to_owned(),
         },
@@ -160,12 +99,12 @@ pub(super) fn map_connection_error(error: MappedConnectionError) -> HttpProtocol
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-pub(super) fn from_quinn_connection_error(error: QuinnConnectionError) -> HttpProtocolError {
-    map_connection_error(MappedConnectionError::from(error))
+pub(super) fn from_quic_connection_error(error: QuinnConnectionError) -> HttpProtocolError {
+    map_connection_error(MappedConnectionClose::from(error))
 }
 
 #[cfg(not(all(feature = "http3", feature = "rustls")))]
-pub(super) fn from_quinn_connection_error(error: MappedConnectionError) -> HttpProtocolError {
+pub(super) fn from_quic_connection_error(error: MappedConnectionClose) -> HttpProtocolError {
     map_connection_error(error)
 }
 
@@ -186,7 +125,7 @@ pub(super) fn from_driver_termination(mut exit: &DriverTermination) -> HttpProto
                     message: format!("QUIC endpoint driver stopped: {reason:?}"),
                 }
             } else {
-                from_quinn_connection_error(reason.clone())
+                from_quic_connection_error(reason.clone())
             }
         }
         DriverTermination::Finished(None) => HttpProtocolError::QuicDriver {
@@ -251,17 +190,6 @@ pub(super) fn map_h3_stream_reset(code: u64) -> HttpProtocolError {
     }
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
-pub(super) fn from_quinn_stopped_error(error: quinn::StoppedError) -> HttpProtocolError {
-    match error {
-        quinn::StoppedError::ConnectionLost(cause) => from_quinn_connection_error(cause),
-        quinn::StoppedError::ZeroRttRejected => HttpProtocolError::Http3Stream {
-            code: None,
-            message: "0-RTT rejected".to_owned(),
-        },
-    }
-}
-
 /// Returns `true` when an `io::Error` carries a wrapped TLS or QUIC protocol error
 /// (for example from a custom `H3UdpSocketFactory`). Such errors must never be
 /// downgraded to a retryable UDP socket error.
@@ -269,15 +197,5 @@ pub(super) fn from_quinn_stopped_error(error: quinn::StoppedError) -> HttpProtoc
 pub(crate) fn io_error_embeds_protocol_error(error: &io::Error) -> bool {
     io_error_contains::<RustlsError>(error)
         || io_error_contains::<QuinnConnectionError>(error)
-        || contains_quinn_payload(error, QuinnConnectionError::TransportError)
-}
-
-// Quinn exposes the variant but does not re-export quinn-proto's transport
-// error type. Infer it from the constructor to match the exact linked type.
-#[cfg(all(feature = "http3", feature = "rustls"))]
-fn contains_quinn_payload<E: Error + 'static>(
-    error: &io::Error,
-    _variant: fn(E) -> QuinnConnectionError,
-) -> bool {
-    io_error_contains::<E>(error)
+        || io_error_contains::<QuinnTransportError>(error)
 }

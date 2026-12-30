@@ -42,16 +42,21 @@ fail=0
 skip=0
 failed_names=()
 
-# A path consumer resolves HTTP/3 without the workspace patch used by the test peer.
-quinn_sources() {
+# Verify that a standalone HTTP/3 path consumer resolves only crates.io
+# `quinn-proto` + `quinn-udp` (and never pulls in the `quinn` runtime crate).
+quinn_proto_sources() {
     awk '/^\[\[package\]\]/ { name = "" }
-         /^name = "(quinn|quinn-proto|quinn-udp)"$/ { name = $3 }
-         name && /^source = / { print name, $3 }' "$1" | sort
+         /^name = "(quinn-proto|quinn-udp)"$/ { name = $3 }
+         name && /^source = / { print name, $3 }' "$1" | sort -u
 }
 
 check_http3_lock() {
-    diff -u <(quinn_sources "$WORKSPACE_ROOT/Cargo.lock") <(quinn_sources "$1") || {
-        echo "error: the standalone HTTP/3 snippet resolved different Quinn sources"
+    if grep -q '^name = "quinn"$' "$1"; then
+        echo "error: the standalone HTTP/3 snippet unexpectedly resolved the quinn runtime crate"
+        return 1
+    fi
+    diff -u <(quinn_proto_sources "$WORKSPACE_ROOT/Cargo.lock") <(quinn_proto_sources "$1") || {
+        echo "error: the standalone HTTP/3 snippet resolved different quinn-proto/quinn-udp sources"
         return 1
     }
 }
@@ -141,7 +146,8 @@ check_group() {
     } > "$cargo_toml"
 
     # Keep the HTTP/3 check resolving standalone without inheriting workspace Cargo.lock
-    # so check_http3_lock verifies that path consumers resolve matching Quinn sources.
+    # so check_http3_lock verifies that path consumers resolve only crates.io
+    # quinn-proto/quinn-udp without pulling in the quinn runtime crate.
     if [[ ",$features," != *,http3,* ]]; then
         cp "$WORKSPACE_ROOT/Cargo.lock" "$proj_dir/Cargo.lock"
     fi

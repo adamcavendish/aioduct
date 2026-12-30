@@ -488,3 +488,55 @@ async fn client_does_not_auto_replay_post_after_interim_1xx_and_h3_request_rejec
     drop(client);
     server_task.abort();
 }
+
+#[tokio::test]
+async fn stop_sending_before_finish_classifies_as_peer_stopped_and_delivers_response() {
+    // When the peer sends STOP_SENDING(0) right after reading request headers
+    // (before the client calls `finish()`), `H3RequestSendStream::finish()`
+    // must classify `FinishRejection::Stopped(code)` as
+    // `StreamWriteRejection::PeerStopped` so the complete HTTP response is
+    // delivered cleanly rather than failing with an unstructured stream error.
+    let (_endpoint, connection, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+    let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
+    let HttpConnection::H3(sender) = &mut pooled.conn else {
+        unreachable!()
+    };
+    let mut control = peer.open_uni().await.unwrap();
+    control.write_all(&[0, 4, 0]).await.unwrap();
+
+    let (ready_tx, ready_rx) = oneshot::channel::<()>();
+    let body = futures_util::stream::once(async move {
+        let _ = ready_rx.await;
+        // Emit an empty trailing chunk so the upload reaches `finish()` only
+        // after peer `STOP_SENDING(0)` has already arrived at the QUIC stream.
+        Ok::<_, crate::AioductError>(http_body::Frame::data(Bytes::new()))
+    });
+    let uri: http::Uri = "https://localhost/early-stop-finish".parse().unwrap();
+    let request = http::Request::post(&uri)
+        .body(crate::body::box_send_body(http_body_util::StreamBody::new(
+            body,
+        )))
+        .unwrap();
+
+    let server_task = async move {
+        let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+        let _ = recv.read_chunk(4096, true).await.unwrap();
+        recv.stop(quinn::VarInt::from_u32(0)).unwrap();
+        // Give the client QUIC driver time to receive STOP_SENDING before body ends.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let _ = ready_tx.send(());
+        send.write_all(&[1, 3, 0, 0, 0xd9, 0, 2]).await.unwrap();
+        send.write_all(b"ok").await.unwrap();
+        send.finish().unwrap();
+        (send, recv)
+    };
+
+    let (resp, _keep_peer) = futures_util::future::join(
+        send_on_h3::<TokioRuntime>(sender, request, uri, None, None),
+        server_task,
+    )
+    .await;
+    let resp = resp.expect("STOP_SENDING(0) before finish() must not abort a complete response");
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    assert_eq!(resp.bytes().await.unwrap().as_ref(), b"ok");
+}

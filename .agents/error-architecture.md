@@ -29,7 +29,7 @@ Public sub-enums stay strictly payload-only (`pub fn` returns
 | `DnsError` | RFC 1035 / 5452 / 7766 / 7858 / 8484 wire, validation, exchange, RCODEs, and entropy | `dns()` | `dns` on native targets |
 | `TlsError` | TLS handshakes, verification, ALPN, WASI TLS failures, and strict PEM CA-bundle parsing | `tls()` | Portable value enum (native `rustls` + `wasi-p2`) |
 | `ProxyError` | HTTP `CONNECT`, SOCKS4/4a, SOCKS5 auth/protocol/target rejections, routing, and chains | `proxy()` | Portable value enum (portable config + native handshakes) |
-| `HttpProtocolError` | HTTP/1.1, HTTP/2, HTTP/3 framing, stream resets, `GOAWAY`, incomplete messages, QUIC transport | `http_protocol()` | Portable value enum (decoupled from `hyper`/`quinn` and internal `h2_proto`/`h3_proto`) |
+| `HttpProtocolError` | HTTP/1.1, HTTP/2, HTTP/3 framing, stream resets, `GOAWAY`, incomplete messages, QUIC transport | `http_protocol()` | Portable value enum (decoupled from `hyper`/`quinn-proto` and internal `h2_proto`/`h3_proto`) |
 | `ChunkDownloadError` | Parallel ranged downloads, RFC 9110 §14.4/§15.3.7 `Content-Range`, validators, worker coordination, and `ChunkSink` | `chunk_download()` | Portable value enum |
 | `WasiHostError` | Wasmtime WASI HTTP host setup, origin, header, body-limit, and trailer policy | `wasi_host()` | `wasmtime` on native targets |
 | `WasiError` | WASI Preview 2 guest-side HTTP error codes, request option configuration, and resource handles | `wasi()` | `wasi-p2` feature |
@@ -42,9 +42,10 @@ directly as payloads on `AioductError` variants.
 Fallible user-supplied extension boundaries map foreign failures into explicit
 domain variants rather than an opaque catch-all: `http_body::Body` stream
 errors map to `AioductError::BodyStream` (preserving `AioductError` intact when
-the body already returns it), and low-level `io::Result` extension traits
-(`ConnectorSend`, `ConnectorLocal`, `TlsConnect`, `SocketConfig`,
-`H3UdpSocketFactory`, plus `tower_layer::Layer` on `ConnectorService`) extract
+the body already returns it), and low-level `io::Result` extension traits and
+helpers (`ConnectorSend`, `ConnectorLocal`, `TlsConnect`, `SocketConfig`,
+`H3UdpSocket`, `H3UdpSender`, `H3UdpSocketFactory`, `wrap_h3_udp_socket`, plus
+`tower_layer::Layer` on `ConnectorService`) extract
 through the `std::io::Error` boundary rule below. Traits that already return
 `AioductError` (`Resolve`, `RuntimeCompletion`, `BlockingRuntime`,
 `ChunkSink`, `ChunkEngineProvider`, `MessageSignature*Signer`/`Verifier`) or
@@ -63,7 +64,7 @@ retry, pool, observer, and WASI classifiers match structured fields directly:
 | `http::Error` | Inspect the wrapped `http` error type (`InvalidHeaderName`, `InvalidHeaderValue`, `MaxSizeReached`, `InvalidUri`, `InvalidUriParts`, `InvalidMethod`, `InvalidStatusCode`) with structured `Protocol` fallback | `AioductError::InvalidHeader` / `InvalidUrl` / `InvalidMethod` / `HttpProtocol` |
 | `hyper::Error` | Extract HTTP/1.1 cancellation, closed connection, incomplete message, header-size/parse failure, and nested I/O kind | `AioductError::HttpProtocol(HttpProtocolError)` or `Io(IoError)` |
 | `h2_proto` / `h2_transport` | Emit HTTP/2 `GOAWAY` (including RFC 9113 §6.8 `last_stream_id`), `RST_STREAM`, protocol, header-size, keep-alive timeout, close, and nested socket/TLS errors directly alongside module-private `H2SendOutcome` replay proof | `AioductError::HttpProtocol(HttpProtocolError)` or `Tls(TlsError)` |
-| `h3_proto` / `quinn` errors | Emit HTTP/3 `GOAWAY` (including RFC 9114 §5.2 `last_stream_id`), H3/QPACK app codes (`H3_REQUEST_REJECTED`, `H3_VERSION_FALLBACK`, etc.), local vs peer close, idle timeout, QUIC transport error, driver/endpoint loss, and 0-byte unsent status | `AioductError::HttpProtocol(HttpProtocolError)` (with `h3_transport` replay metadata in module-private `*Outcome`) |
+| `h3_proto` / `quic` (`quinn-proto`) errors | Emit HTTP/3 `GOAWAY` (including RFC 9114 §5.2 `last_stream_id`), H3/QPACK app codes (`H3_REQUEST_REJECTED`, `H3_VERSION_FALLBACK`, etc.), local vs peer close, idle timeout, QUIC transport error, driver/endpoint loss, and 0-byte unsent status | `AioductError::HttpProtocol(HttpProtocolError)` (with `h3_transport` replay metadata in module-private `*Outcome`) |
 | `rustls::Error` / `rustls_pemfile` | Extract verification/certificate failure, peer alert, handshake/ALPN mismatch, or strict PEM CA-bundle parse failure (`Empty`, `PrivateKey`, `NoCertificates`, `UnsupportedSection`, `Malformed`, `InvalidCertificate`) | `AioductError::Tls(TlsError)` |
 | `getrandom::Error` | Extract OS error via `raw_os_error()` (`Option<i32>` on non-UEFI, matching `IoError::os_code`) and message | `AioductError::Entropy { .. }` (HTTP nonces) / `AioductError::Dns(DnsError::Entropy { .. })` (DNS) |
 | `serde_json::Error` / `serde_urlencoded::ser::Error` / `Utf8Error` / decoder `io::Error` | Extract codec kind (`Json`, `Form`, `Query`, `Utf8`, `Decompress`), JSON category/line/column, UTF-8 byte offsets, or decompression encoding + `ErrorKind` | `AioductError::BodyEncode` / `AioductError::BodyDecode` |

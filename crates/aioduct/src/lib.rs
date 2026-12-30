@@ -195,17 +195,16 @@ mod h3_admission;
     test
 ))]
 mod h3_proto;
-#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
-/// HTTP/3 transport layer using QUIC.
-pub mod h3_transport;
 #[cfg(all(
-    not(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32"))),
-    all(feature = "__fuzz", not(target_arch = "wasm32"))
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
 ))]
 pub(crate) mod h3_transport;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 /// HTTP/3 (QUIC) transport configuration.
 pub mod http3;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod quic;
 
 // ── Re-exports: portable ─────────────────────────────────────────────────────
 
@@ -307,11 +306,15 @@ pub use dns::{
 #[cfg(not(target_arch = "wasm32"))]
 pub use forward::ForwardBuilder;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
-pub use h3_transport::H3UdpSocketFactory;
-#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
 pub use http3::Http3Config;
 #[cfg(not(target_arch = "wasm32"))]
 pub use mode::{ChunkDownloadMode, ChunkParallelMode, ChunkSinkMode, EngineMode};
+#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+pub use quic::wrap_h3_udp_socket;
+#[cfg(not(target_arch = "wasm32"))]
+pub use quic::{
+    EcnCodepoint, H3UdpSender, H3UdpSocket, H3UdpSocketFactory, UdpRecvMeta, UdpTransmit,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use request::RequestBuilder;
 

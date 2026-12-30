@@ -261,7 +261,7 @@ async fn parked_recovery_dns_reports_the_earlier_connect_timeout() {
 fn shared_endpoint<R, C>(
     client: &crate::HttpEngine<R, C>,
     addr: std::net::SocketAddr,
-) -> &quinn::Endpoint {
+) -> &crate::quic::QuicEndpoint {
     let Some(crate::h3_transport::Endpoints::Shared(endpoints)) = &client.core.h3_endpoint else {
         panic!("expected shared H3 endpoint")
     };

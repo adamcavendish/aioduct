@@ -4,15 +4,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use aioduct::{H3UdpSocketFactory, Http3Config, TokioClient};
+use aioduct::{H3UdpSocket, H3UdpSocketFactory, Http3Config, TokioClient};
+use aioduct_dpdk_net::{
+    DpdkUdpSocket, LinkProfile, MacAddr, NetConfig, NetStack, SimNetwork, SimPacketDevice,
+    UdpPortEvent,
+};
 use atomic_waker::AtomicWaker;
 use bytes::{Buf, Bytes};
 use parking_lot::Mutex;
-use quinn::AsyncUdpSocket;
 
-use aioduct_dpdk_net::{
-    LinkProfile, MacAddr, NetConfig, NetStack, SimNetwork, SimPacketDevice, UdpPortEvent,
-};
+mod common;
+use common::h3_server::DpdkH3ServerEndpoint;
 
 struct SimHost {
     stack: Arc<Mutex<NetStack<SimPacketDevice>>>,
@@ -66,14 +68,14 @@ impl SimHost {
         }
     }
 
-    fn bind_udp(&self, port: Option<u16>) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    fn bind_udp(&self, port: Option<u16>) -> io::Result<DpdkUdpSocket> {
         let sock = self
             .stack
             .lock()
             .bind_udp(port)
             .map_err(|e| io::Error::other(e.to_string()))?;
         self.waker.wake();
-        Ok(Arc::new(sock))
+        Ok(sock)
     }
 
     fn drain_port_events(&self) -> Vec<UdpPortEvent> {
@@ -99,7 +101,16 @@ struct SimUdpFactory {
 }
 
 impl H3UdpSocketFactory for SimUdpFactory {
-    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
+        self.bind_exclusive(local, (Ipv4Addr::UNSPECIFIED, 0).into())
+            .map(Arc::from)
+    }
+
+    fn bind_exclusive(
+        &self,
+        local: IpAddr,
+        _remote: SocketAddr,
+    ) -> io::Result<Box<dyn H3UdpSocket>> {
         if local.is_ipv6() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -112,23 +123,13 @@ impl H3UdpSocketFactory for SimUdpFactory {
             .bind_udp(None)
             .map_err(|e| io::Error::other(e.to_string()))?;
         self.waker.wake();
-        Ok(Arc::new(sock))
-    }
-
-    fn bind_exclusive(
-        &self,
-        local: IpAddr,
-        _remote: SocketAddr,
-    ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-        self.bind_shared(local)
+        Ok(Box::new(sock))
     }
 }
 
 fn make_self_signed_tls() -> (quinn::ServerConfig, rustls::ClientConfig) {
-    #[allow(deprecated, reason = "simulated H3 test explicitly uses ring")]
-    let provider = rustls::crypto::ring::default_provider();
-    let _ = provider.clone().install_default();
-    let provider = Arc::new(provider);
+    aioduct_test_server::tls::install_crypto_provider();
+    let provider = aioduct_test_server::tls::crypto_provider();
     let cert =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), "10.42.0.2".to_owned()])
             .unwrap();
@@ -164,17 +165,12 @@ fn make_self_signed_tls() -> (quinn::ServerConfig, rustls::ClientConfig) {
 }
 
 async fn spawn_sim_h3_server(
-    socket: Arc<dyn AsyncUdpSocket>,
+    socket: DpdkUdpSocket,
     server_cfg: quinn::ServerConfig,
 ) -> tokio::task::JoinHandle<()> {
-    let runtime = Arc::new(quinn::TokioRuntime);
-    let endpoint = quinn::Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        Some(server_cfg),
-        socket,
-        runtime,
-    )
-    .unwrap();
+    let endpoint = DpdkH3ServerEndpoint::new(socket, server_cfg)
+        .unwrap()
+        .into_inner();
 
     tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {

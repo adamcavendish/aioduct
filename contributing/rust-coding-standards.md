@@ -119,8 +119,9 @@ and [matching non-exhaustive enums](https://google.github.io/styleguide/rustguid
   proxy), `T` directly when an operation is infallible by construction, and
   `Result<T, AioductError>` for `aioduct`'s public consumer APIs when callers
   must distinguish or recover from failures. Low-level `std::io` extension
-  traits (`ConnectorSend`, `ConnectorLocal`, `TlsConnect`, `SocketConfig`,
-  `H3UdpSocketFactory`), `#[doc(hidden)]` fuzz harnesses, and sibling workspace
+  traits and helpers (`ConnectorSend`, `ConnectorLocal`, `TlsConnect`,
+  `SocketConfig`, `H3UdpSocket`, `H3UdpSender`, `H3UdpSocketFactory`,
+  `wrap_h3_udp_socket`), `#[doc(hidden)]` fuzz harnesses, and sibling workspace
   crates keep their own documented error types. Keep protocol outcomes as
   ordinary values: a `4xx`/`5xx` response is a `Response` unless the caller
   opts into `error_for_status`, and the end of an SSE or body stream is `None`.

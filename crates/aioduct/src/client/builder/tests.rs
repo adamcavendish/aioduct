@@ -230,8 +230,8 @@ impl FailingH3SocketFactory {
     feature = "rustls",
     any(feature = "tokio", feature = "smol")
 ))]
-impl crate::h3_transport::H3UdpSocketFactory for FailingH3SocketFactory {
-    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+impl crate::H3UdpSocketFactory for FailingH3SocketFactory {
+    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn crate::H3UdpSocket>> {
         self.observed_locals
             .lock()
             .expect("factory mutex")
@@ -242,11 +242,7 @@ impl crate::h3_transport::H3UdpSocketFactory for FailingH3SocketFactory {
         ))
     }
 
-    fn bind_exclusive(
-        &self,
-        _: IpAddr,
-        _: SocketAddr,
-    ) -> io::Result<Arc<dyn quinn::AsyncUdpSocket>> {
+    fn bind_exclusive(&self, _: IpAddr, _: SocketAddr) -> io::Result<Box<dyn crate::H3UdpSocket>> {
         unreachable!("shared-endpoint test never binds exclusive UDP sockets")
     }
 }

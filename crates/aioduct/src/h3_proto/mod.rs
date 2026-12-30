@@ -5,7 +5,7 @@
 //! crate dependencies, zero ambient clocks, zero socket I/O, and zero `unsafe`
 //! code so every wire parser, frame state transition, QPACK codec, and RFC
 //! invariant can be verified deterministically under unit tests, fuzzers, and
-//! Miri, and reused unchanged across future QUIC backends (such as `quinn-proto`).
+//! Miri, and drives aioduct's `quinn-proto` QUIC driver without transport coupling.
 
 #![forbid(unsafe_code)]
 

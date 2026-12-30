@@ -20,7 +20,8 @@ pub mod error;
 pub mod hybrid;
 /// DPDK PMD runtime, port probing/setup, and queue packet device (`unsafe` isolated).
 pub mod pmd;
-/// Server-side QUIC / HTTP/3 endpoint helper over DPDK UDP.
+#[cfg(feature = "probe")]
+#[doc(hidden)]
 pub mod server;
 #[cfg(any(test, all(target_os = "linux", feature = "dpdk")))]
 mod steering;
@@ -49,7 +50,6 @@ pub use hybrid::{HybridH3SocketFactory, HybridUdpSocket};
 pub use pmd::{ActivePortCaps, PortInfo, PortStats, is_native_dpdk_available, pin_current_thread};
 #[cfg(all(target_os = "linux", feature = "dpdk"))]
 pub use pmd::{DpdkPort, DpdkQueueDevice, DpdkRuntime};
-pub use server::DpdkH3ServerEndpoint;
 pub use tcp::{DpdkTcpConnector, DpdkTcpTransport, HybridTcpConnector, HybridTcpStream};
 pub use work_stealing::{
     ByteChunk, ByteChunkIter, DpdkWorkStealing, WorkStealingError, WorkStealingRetry,

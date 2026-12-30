@@ -22,10 +22,11 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use aioduct::{Http3Config, TokioClient};
+use aioduct_dpdk::server::DpdkH3ServerEndpoint;
 use aioduct_dpdk::{
-    AioductDpdkError, DpdkEalConfig, DpdkH3ServerEndpoint, DpdkPort, DpdkPortConfig, DpdkRuntime,
-    DpdkWorker, HybridH3SocketFactory, Ipv4Cidr, MemoryMode, OffloadOverrides, PollMode,
-    PortOwnershipMode, pin_current_thread, read_linux_proc_arp, split_port_range,
+    AioductDpdkError, DpdkEalConfig, DpdkPort, DpdkPortConfig, DpdkRuntime, DpdkWorker,
+    HybridH3SocketFactory, Ipv4Cidr, MemoryMode, OffloadOverrides, PollMode, PortOwnershipMode,
+    pin_current_thread, read_linux_proc_arp, split_port_range,
 };
 use aioduct_dpdk_net::{ArpTable, MacAddr, NetConfig};
 use bytes::{Buf, Bytes};

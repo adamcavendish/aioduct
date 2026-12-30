@@ -448,7 +448,7 @@ impl ExchangeBudget {
     }
 }
 
-/// The reservation is reversible until Quinn allocates a request stream.
+/// The reservation is reversible until QUIC allocates a request stream.
 /// The header wait, upload and receive owners hold the charge through handoff.
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
 pub(crate) struct H3Lease {

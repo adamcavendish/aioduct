@@ -27,7 +27,7 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `dot`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-TLS (RFC 7858; requires one rustls provider, works across all native runtimes)   |
 | `tower`               | tower-service, tower-layer                  | Stable       | Tower Service/Layer integration                                                                                    |
 | `tracing`             | tracing                                     | Stable       | Transport tracing diagnostics                                                                                      |
-| `http3`               | quinn (in-house `h3_proto`)                 | Experimental | HTTP/3 transport; works with `tokio` or `smol`, `rustls`, and one rustls provider                                  |
+| `http3`               | quinn-proto, quinn-udp (in-house `h3_proto`) | Experimental | HTTP/3 transport; works with `tokio` or `smol`, `rustls`, and one rustls provider                                  |
 
 The native runtimes use the `blocking` crate for ordinary
 [`SystemResolver` lookups](runtime.md#native-dns-resolution). Enable the

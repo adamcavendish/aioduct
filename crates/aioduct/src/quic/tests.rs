@@ -1,0 +1,1543 @@
+//! Deterministic and multi-runtime unit tests for aioduct's `quinn-proto`
+//! async QUIC driver and UDP socket abstractions.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::future::Future;
+use std::io::{self, IoSliceMut};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
+#[cfg(any(feature = "tokio", feature = "smol"))]
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, Instant};
+
+use atomic_waker::AtomicWaker;
+use bytes::BytesMut;
+#[cfg(any(feature = "tokio", feature = "smol"))]
+use futures_util::future::join;
+use parking_lot::Mutex;
+use quinn_proto::{
+    ClientConfig, ConnectError, ConnectionError, DatagramEvent, Endpoint, EndpointConfig,
+    ServerConfig, TransportConfig, VarInt,
+};
+
+use super::driver_state::{DriverRole, DriverTermination, SocketOperation, should_record_io};
+use super::endpoint::MAX_RECV_LOOPS_PER_POLL;
+use super::runtime::BoxUnitFuture;
+use super::udp::{MAX_POLL_SEND_RETRIES, poll_send_loop};
+use super::{
+    EcnCodepoint, H3UdpSender, H3UdpSocket, QuicEndpoint, QuicRuntime, ReadRejection, UdpRecvMeta,
+    UdpTransmit, WriteRejection,
+};
+#[cfg(any(feature = "tokio", feature = "smol"))]
+use crate::runtime::RuntimePoll;
+
+#[derive(Default)]
+struct FlagWaker(AtomicBool);
+
+impl Wake for FlagWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Debug)]
+struct VirtualDatagram {
+    from: SocketAddr,
+    payload: Vec<u8>,
+    ecn: Option<EcnCodepoint>,
+}
+
+type SentDatagram = (SocketAddr, Vec<u8>, Option<EcnCodepoint>);
+
+#[derive(Debug)]
+struct VirtualUdpSocket {
+    local: SocketAddr,
+    rx: Mutex<VecDeque<VirtualDatagram>>,
+    rx_waker: AtomicWaker,
+    tx: Mutex<VecDeque<SentDatagram>>,
+    tx_blocked: AtomicBool,
+    tx_waker: AtomicWaker,
+    fail_send: Mutex<Option<io::ErrorKind>>,
+    fail_recv: Mutex<Option<io::ErrorKind>>,
+    eintr_sends_remaining: AtomicUsize,
+    ignored_recv_errors_remaining: AtomicUsize,
+    empty_recvs_remaining: AtomicUsize,
+    max_mtu_payload: Option<usize>,
+    max_tx_segments: AtomicUsize,
+    max_seen_tx_bytes: AtomicUsize,
+    tx_count: AtomicUsize,
+}
+
+impl VirtualUdpSocket {
+    fn new(local: SocketAddr) -> Arc<Self> {
+        Arc::new(Self {
+            local,
+            rx: Mutex::new(VecDeque::new()),
+            rx_waker: AtomicWaker::new(),
+            tx: Mutex::new(VecDeque::new()),
+            tx_blocked: AtomicBool::new(false),
+            tx_waker: AtomicWaker::new(),
+            fail_send: Mutex::new(None),
+            fail_recv: Mutex::new(None),
+            eintr_sends_remaining: AtomicUsize::new(0),
+            ignored_recv_errors_remaining: AtomicUsize::new(0),
+            empty_recvs_remaining: AtomicUsize::new(0),
+            max_mtu_payload: None,
+            max_tx_segments: AtomicUsize::new(1),
+            max_seen_tx_bytes: AtomicUsize::new(0),
+            tx_count: AtomicUsize::new(0),
+        })
+    }
+
+    fn push_rx(&self, from: SocketAddr, payload: Vec<u8>, ecn: Option<EcnCodepoint>) {
+        self.rx
+            .lock()
+            .push_back(VirtualDatagram { from, payload, ecn });
+        self.rx_waker.wake();
+    }
+
+    fn pop_tx(&self) -> Option<SentDatagram> {
+        let item = self.tx.lock().pop_front();
+        if item.is_some() {
+            self.tx_waker.wake();
+        }
+        item
+    }
+}
+
+#[derive(Debug)]
+struct VirtualSender(Arc<VirtualUdpSocket>);
+
+impl H3UdpSender for VirtualSender {
+    fn poll_send(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        transmit: &UdpTransmit<'_>,
+    ) -> Poll<io::Result<()>> {
+        let mut remaining = self.0.eintr_sends_remaining.load(Ordering::Acquire);
+        while let Some(next) = remaining.checked_sub(1) {
+            match self.0.eintr_sends_remaining.compare_exchange_weak(
+                remaining,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Poll::Ready(Err(io::Error::from(io::ErrorKind::Interrupted))),
+                Err(actual) => remaining = actual,
+            }
+        }
+        if let Some(kind) = *self.0.fail_send.lock() {
+            return Poll::Ready(Err(io::Error::from(kind)));
+        }
+        if self.0.tx_blocked.load(Ordering::Acquire) {
+            self.0.tx_waker.register(cx.waker());
+            if self.0.tx_blocked.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
+        }
+        self.0
+            .max_seen_tx_bytes
+            .fetch_max(transmit.contents.len(), Ordering::Relaxed);
+        if let Some(limit) = self.0.max_mtu_payload
+            && transmit.segment_size.is_none()
+            && transmit.contents.len() > limit
+        {
+            // Simulate DPLPMTUD EMSGSIZE probe drop.
+            return Poll::Ready(Ok(()));
+        }
+        let seg_size = transmit
+            .segment_size
+            .filter(|&s| s > 0)
+            .unwrap_or_else(|| transmit.contents.len().max(1));
+        for chunk in transmit.contents.chunks(seg_size) {
+            self.0.tx_count.fetch_add(1, Ordering::Relaxed);
+            self.0
+                .tx
+                .lock()
+                .push_back((transmit.destination, chunk.to_vec(), transmit.ecn));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl H3UdpSocket for VirtualUdpSocket {
+    fn create_sender(self: Arc<Self>) -> Pin<Box<dyn H3UdpSender>> {
+        Box::pin(VirtualSender(self))
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [UdpRecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let mut ignored = self.ignored_recv_errors_remaining.load(Ordering::Acquire);
+        while let Some(next) = ignored.checked_sub(1) {
+            match self.ignored_recv_errors_remaining.compare_exchange_weak(
+                ignored,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionReset)));
+                }
+                Err(actual) => ignored = actual,
+            }
+        }
+        let mut empties = self.empty_recvs_remaining.load(Ordering::Acquire);
+        while let Some(next) = empties.checked_sub(1) {
+            match self.empty_recvs_remaining.compare_exchange_weak(
+                empties,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Poll::Ready(Ok(0)),
+                Err(actual) => empties = actual,
+            }
+        }
+        if let Some(kind) = *self.fail_recv.lock() {
+            return Poll::Ready(Err(io::Error::from(kind)));
+        }
+        let mut rx = self.rx.lock();
+        if let Some(dgram) = rx.pop_front() {
+            let copy_len = dgram.payload.len().min(bufs[0].len());
+            bufs[0][..copy_len].copy_from_slice(&dgram.payload[..copy_len]);
+            meta[0] = UdpRecvMeta {
+                addr: dgram.from,
+                len: copy_len,
+                stride: copy_len.max(1),
+                ecn: dgram.ecn,
+                dst_ip: Some(self.local.ip()),
+            };
+            return Poll::Ready(Ok(1));
+        }
+        self.rx_waker.register(cx.waker());
+        Poll::Pending
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.local)
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.max_tx_segments.load(Ordering::Acquire).max(1)
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        1
+    }
+
+    fn may_fragment(&self) -> bool {
+        false
+    }
+}
+
+/// Pure in-process manual executor + virtual clock implementing [`QuicRuntime`]
+/// for deterministic, wall-clock-free QUIC driver testing.
+struct ManualQuicRuntime {
+    now: Mutex<Instant>,
+    tasks: Mutex<Vec<Option<BoxUnitFuture>>>,
+    timer_wakers: Mutex<Vec<(Instant, Waker)>>,
+}
+
+impl fmt::Debug for ManualQuicRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManualQuicRuntime")
+            .field("tasks", &self.tasks.lock().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ManualQuicRuntime {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            now: Mutex::new(Instant::now()),
+            tasks: Mutex::new(Vec::new()),
+            timer_wakers: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn advance(&self, delta: Duration) {
+        let now = {
+            let mut guard = self.now.lock();
+            *guard += delta;
+            *guard
+        };
+        let due: Vec<Waker> = {
+            let mut timers = self.timer_wakers.lock();
+            let mut ready = Vec::new();
+            let mut idx = 0;
+            while idx < timers.len() {
+                if timers[idx].0 <= now {
+                    ready.push(timers.swap_remove(idx).1);
+                } else {
+                    idx += 1;
+                }
+            }
+            ready
+        };
+        for w in due {
+            w.wake();
+        }
+    }
+
+    fn poll_all(&self) {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        for _ in 0..8 {
+            let count = self.tasks.lock().len();
+            for idx in 0..count {
+                let task = self.tasks.lock()[idx].take();
+                if let Some(mut fut) = task
+                    && fut.as_mut().poll(&mut cx).is_pending()
+                {
+                    self.tasks.lock()[idx] = Some(fut);
+                }
+            }
+        }
+    }
+
+    fn drop_task(&self, index: usize) {
+        let task = self.tasks.lock()[index].take();
+        drop(task);
+    }
+}
+
+struct ManualSleep {
+    rt: Arc<ManualQuicRuntime>,
+    deadline: Instant,
+}
+
+impl Future for ManualSleep {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if *self.rt.now.lock() >= self.deadline {
+            Poll::Ready(())
+        } else {
+            self.rt
+                .timer_wakers
+                .lock()
+                .push((self.deadline, cx.waker().clone()));
+            Poll::Pending
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ArcManualRuntime(Arc<ManualQuicRuntime>);
+
+impl QuicRuntime for ArcManualRuntime {
+    fn now(&self) -> Instant {
+        *self.0.now.lock()
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> BoxUnitFuture {
+        Box::pin(ManualSleep {
+            rt: Arc::clone(&self.0),
+            deadline,
+        })
+    }
+
+    fn spawn(&self, future: BoxUnitFuture) {
+        self.0.tasks.lock().push(Some(future));
+    }
+
+    fn wrap_udp_socket(&self, _socket: std::net::UdpSocket) -> io::Result<Box<dyn H3UdpSocket>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "manual runtime uses VirtualUdpSocket directly",
+        ))
+    }
+}
+
+fn make_tls_pair() -> (ClientConfig, ServerConfig) {
+    crate::tls::install_default_crypto_provider();
+    let cert = aioduct_test_server::tls::generate_self_signed(&["localhost"]);
+    let provider = crate::tls::crypto_provider();
+
+    let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
+        .unwrap();
+    server_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_server = quinn_proto::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
+    let mut server_cfg = ServerConfig::with_crypto(Arc::new(quic_server));
+    let mut server_transport = TransportConfig::default();
+    server_transport.initial_rtt(Duration::from_millis(10));
+    server_transport.stream_receive_window(VarInt::from_u32(4096));
+    server_cfg.transport_config(Arc::new(server_transport));
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert_der.clone()).unwrap();
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    client_tls.alpn_protocols = vec![b"h3".to_vec()];
+    let quic_client = quinn_proto::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+    let mut client_cfg = ClientConfig::new(Arc::new(quic_client));
+    let mut client_transport = TransportConfig::default();
+    client_transport.initial_rtt(Duration::from_millis(10));
+    client_transport.stream_receive_window(VarInt::from_u32(4096));
+    client_cfg.transport_config(Arc::new(client_transport));
+
+    (client_cfg, server_cfg)
+}
+
+fn pump_client_and_proto_server(
+    rt: &ManualQuicRuntime,
+    client_sock: &VirtualUdpSocket,
+    server_addr: SocketAddr,
+    server_ep: &mut Endpoint,
+    server_conn: &mut Option<(quinn_proto::ConnectionHandle, quinn_proto::Connection)>,
+) {
+    let mut buf = Vec::new();
+    for _ in 0..16 {
+        rt.poll_all();
+        let now = *rt.now.lock();
+        let mut moved = false;
+
+        while let Some((_dst, pkt, ecn)) = client_sock.pop_tx() {
+            moved = true;
+            buf.clear();
+            let proto_ecn = super::udp::ecn_to_proto(ecn);
+            match server_ep.handle(
+                now,
+                client_sock.local,
+                Some(server_addr.ip()),
+                proto_ecn,
+                BytesMut::from(pkt.as_slice()),
+                &mut buf,
+            ) {
+                Some(DatagramEvent::NewConnection(incoming)) => {
+                    buf.clear();
+                    let (ch, conn) = server_ep.accept(incoming, now, &mut buf, None).unwrap();
+                    if !buf.is_empty() {
+                        client_sock.push_rx(server_addr, buf.clone(), None);
+                    }
+                    *server_conn = Some((ch, conn));
+                }
+                Some(DatagramEvent::ConnectionEvent(_ch, ev)) => {
+                    if let Some((_, conn)) = server_conn.as_mut() {
+                        conn.handle_event(ev);
+                    }
+                }
+                Some(DatagramEvent::Response(tx)) => {
+                    client_sock.push_rx(
+                        server_addr,
+                        buf[..tx.size].to_vec(),
+                        super::udp::ecn_from_proto(tx.ecn),
+                    );
+                }
+                None => {}
+            }
+        }
+
+        if let Some((ch, conn)) = server_conn.as_mut() {
+            while let Some(ep_ev) = conn.poll_endpoint_events() {
+                if let Some(ev) = server_ep.handle_event(*ch, ep_ev) {
+                    conn.handle_event(ev);
+                }
+            }
+            while let Some(_ev) = conn.poll() {}
+            loop {
+                buf.clear();
+                let Some(tx) = conn.poll_transmit(now, 1, &mut buf) else {
+                    break;
+                };
+                moved = true;
+                client_sock.push_rx(
+                    server_addr,
+                    buf[..tx.size].to_vec(),
+                    super::udp::ecn_from_proto(tx.ecn),
+                );
+            }
+        }
+
+        if !moved {
+            break;
+        }
+    }
+    rt.poll_all();
+}
+
+#[test]
+fn deterministic_in_memory_handshake_stream_flow_control_and_stopped_cleanup() {
+    let (client_cfg, server_cfg) = make_tls_pair();
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 41001).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 41443).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+    // Inject transient EINTR on the first two sends to verify automatic retry.
+    client_sock
+        .eintr_sends_remaining
+        .store(2, Ordering::Release);
+
+    let mut client_ep = QuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([7u8; 32]),
+    );
+    client_ep.set_default_client_config(client_cfg);
+
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(server_cfg)),
+        false,
+        Some([9u8; 32]),
+    );
+    let mut server_conn = None;
+
+    let mut connecting = std::pin::pin!(client_ep.connect(server_addr, "localhost").unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    let client_conn = loop {
+        pump_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+        if let Poll::Ready(res) = connecting.as_mut().poll(&mut cx) {
+            break res.unwrap();
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    };
+
+    // Verify ALPN and peer certificate identity are available immediately.
+    assert_eq!(
+        client_conn.alpn_protocol().as_deref(),
+        Some(b"h3".as_slice())
+    );
+    let peer_certs = client_conn.peer_certificates().unwrap();
+    assert_eq!(peer_certs.len(), 1);
+
+    // Verify `QuicSendStream::stopped()` allocates zero state until polled and
+    // cleans up its waiter immediately on drop.
+    let mut open_bi = std::pin::pin!(client_conn.open_bi());
+    let Poll::Ready(Ok((mut send, mut recv))) = open_bi.as_mut().poll(&mut cx) else {
+        panic!("expected immediate bidi stream open");
+    };
+    let unpolled = send.stopped();
+    assert_eq!(client_conn.shared.send_stopped_waiter_count(None), 0);
+    drop(unpolled);
+
+    let mut stopped_a = Box::pin(send.stopped());
+    let mut stopped_b = Box::pin(send.stopped());
+    assert!(stopped_a.as_mut().poll(&mut cx).is_pending());
+    assert!(stopped_b.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        client_conn
+            .shared
+            .send_stopped_waiter_count(Some(send.id())),
+        2
+    );
+    drop(stopped_a);
+    assert_eq!(
+        client_conn
+            .shared
+            .send_stopped_waiter_count(Some(send.id())),
+        1
+    );
+    drop(stopped_b);
+    assert_eq!(client_conn.shared.send_stopped_waiter_count(None), 0);
+
+    // Stream transfer > 4x the 4 KiB stream_receive_window proves `Chunks::finalize()`
+    // emits MAX_STREAM_DATA updates across multiple flow-control windows.
+    let payload = vec![0x42u8; 20 * 1024];
+    let mut sent = 0usize;
+    let mut received_on_server = Vec::new();
+    let mut server_stream_id = None;
+    let mut received_on_client = Vec::new();
+    let mut server_replied = 0usize;
+    let mut client_fin_sent = false;
+    let mut server_fin_sent = false;
+
+    let mut client_saw_fin = false;
+
+    for _ in 0..128 {
+        if sent < payload.len()
+            && let Poll::Ready(Ok(n)) = Pin::new(&mut send).poll_write(&mut cx, &payload[sent..])
+        {
+            sent += n;
+        }
+        if sent == payload.len() && !client_fin_sent {
+            send.finish().unwrap();
+            client_fin_sent = true;
+        }
+
+        pump_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+
+        if let Some((_, sc)) = server_conn.as_mut() {
+            if server_stream_id.is_none() {
+                server_stream_id = sc.streams().accept(quinn_proto::Dir::Bi);
+            }
+            if let Some(sid) = server_stream_id {
+                if let Ok(mut chunks) = sc.recv_stream(sid).read(true) {
+                    while let Ok(Some(ch)) = chunks.next(usize::MAX) {
+                        received_on_server.extend_from_slice(&ch.bytes);
+                    }
+                    let _ = chunks.finalize();
+                }
+                if server_replied < payload.len()
+                    && let Ok(n) = sc.send_stream(sid).write(&payload[server_replied..])
+                {
+                    server_replied += n;
+                }
+                if server_replied == payload.len() && !server_fin_sent {
+                    sc.send_stream(sid).finish().unwrap();
+                    server_fin_sent = true;
+                }
+            }
+        }
+
+        pump_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+
+        loop {
+            match recv.poll_read_chunk(&mut cx, usize::MAX) {
+                Poll::Ready(Ok(Some(ch))) => received_on_client.extend_from_slice(&ch.bytes),
+                Poll::Ready(Ok(None)) => {
+                    client_saw_fin = true;
+                    break;
+                }
+                Poll::Pending => break,
+                Poll::Ready(Err(err)) => panic!("unexpected recv error: {err:?}"),
+            }
+        }
+        if client_saw_fin && received_on_server.len() == payload.len() {
+            break;
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    }
+
+    assert_eq!(received_on_server, payload);
+    assert_eq!(received_on_client, payload);
+    assert!(client_saw_fin);
+
+    // Clean FIN remains sticky on repeated polls.
+    assert!(matches!(
+        recv.poll_read_chunk(&mut cx, usize::MAX),
+        Poll::Ready(Ok(None))
+    ));
+
+    // RFC 9000 §3.5: dropping a send stream after peer STOP_SENDING must send
+    // RESET_STREAM with the peer's stop code so the server observes the reset.
+    let mut open_stop = std::pin::pin!(client_conn.open_bi());
+    let Poll::Ready(Ok((mut stop_send, _stop_recv))) = open_stop.as_mut().poll(&mut cx) else {
+        panic!("expected stop-sending test stream open");
+    };
+    let stop_sid = stop_send.id();
+    assert!(matches!(
+        Pin::new(&mut stop_send).poll_write(&mut cx, b"hello"),
+        Poll::Ready(Ok(5))
+    ));
+    pump_client_and_proto_server(
+        &rt_inner,
+        &client_sock,
+        server_addr,
+        &mut server_ep,
+        &mut server_conn,
+    );
+    let stop_code = VarInt::from_u32(0x10b);
+    if let Some((_, sc)) = server_conn.as_mut() {
+        assert_eq!(sc.streams().accept(quinn_proto::Dir::Bi), Some(stop_sid));
+        sc.recv_stream(stop_sid).stop(stop_code).unwrap();
+    }
+    pump_client_and_proto_server(
+        &rt_inner,
+        &client_sock,
+        server_addr,
+        &mut server_ep,
+        &mut server_conn,
+    );
+    assert!(matches!(
+        Pin::new(&mut stop_send).poll_write(&mut cx, b"more"),
+        Poll::Ready(Err(WriteRejection::Stopped(code))) if code == stop_code
+    ));
+    drop(stop_send);
+    pump_client_and_proto_server(
+        &rt_inner,
+        &client_sock,
+        server_addr,
+        &mut server_ep,
+        &mut server_conn,
+    );
+    if let Some((_, sc)) = server_conn.as_mut() {
+        // Server recv_stream was already stopped and freed upon receiving RESET_STREAM.
+        assert!(matches!(
+            sc.recv_stream(stop_sid).read(true),
+            Err(quinn_proto::ReadableError::ClosedStream)
+        ));
+    }
+
+    // `QuicSendStream::reset()` must wake any pending `QuicStopped` future
+    // with `Ok(None)`, and a cleanly ACKed stream must keep reporting `Ok(None)`
+    // even after the connection subsequently closes.
+    let mut open_reset = std::pin::pin!(client_conn.open_bi());
+    let Poll::Ready(Ok((mut reset_send, _reset_recv))) = open_reset.as_mut().poll(&mut cx) else {
+        panic!("expected reset test stream open");
+    };
+    let reset_wake = Arc::new(FlagWaker::default());
+    let reset_waker = Waker::from(Arc::clone(&reset_wake));
+    let mut reset_cx = Context::from_waker(&reset_waker);
+    let mut reset_stopped = std::pin::pin!(reset_send.stopped());
+    assert!(reset_stopped.as_mut().poll(&mut reset_cx).is_pending());
+    assert!(reset_send.reset(VarInt::from_u32(0x10c)));
+    assert!(reset_wake.0.load(Ordering::Acquire));
+    assert!(matches!(
+        reset_stopped.as_mut().poll(&mut reset_cx),
+        Poll::Ready(Ok(None))
+    ));
+
+    // Repeated polls on a connection-lost recv stream must keep reporting
+    // `ConnectionLost` and never degrade into a synthetic clean FIN (`Ok(None)`).
+    let mut open_bi2 = std::pin::pin!(client_conn.open_bi());
+    let Poll::Ready(Ok((_send2, mut recv2))) = open_bi2.as_mut().poll(&mut cx) else {
+        panic!("expected second bidi stream open");
+    };
+    let close_code = VarInt::from_u32(0x102);
+    if let Some((_, sc)) = server_conn.as_mut() {
+        sc.close(
+            *rt_inner.now.lock(),
+            close_code,
+            bytes::Bytes::from_static(b"bye"),
+        );
+    }
+    for _ in 0..8 {
+        pump_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+        if client_conn.close_reason().is_some() {
+            break;
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    }
+    // The earlier cleanly-ACKed `send` stream must report `Ok(None)`, not `ConnectionLost`.
+    let mut acked_stopped = std::pin::pin!(send.stopped());
+    assert!(matches!(
+        acked_stopped.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(None))
+    ));
+    for _ in 0..2 {
+        assert!(matches!(
+            recv2.poll_read_chunk(&mut cx, usize::MAX),
+            Poll::Ready(Err(ReadRejection::ConnectionLost(
+                ConnectionError::ApplicationClosed(close)
+            ))) if close.error_code == close_code
+        ));
+    }
+}
+
+#[test]
+fn gso_transmit_caps_payload_under_udp_datagram_limit_and_dead_conn_poll_write_fails_fast() {
+    let (client_cfg, server_cfg) = make_tls_pair();
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 41501).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 41943).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+    // Simulate Windows' huge 512-segment GSO advertisement; ConnectionDriver
+    // must cap total transmit payload <= 65,487 bytes (safe for both IPv4 & IPv6).
+    client_sock.max_tx_segments.store(512, Ordering::Release);
+
+    let mut client_ep = QuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([11u8; 32]),
+    );
+    client_ep.set_default_client_config(client_cfg);
+
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(server_cfg)),
+        false,
+        Some([13u8; 32]),
+    );
+    let mut server_conn = None;
+
+    let mut connecting = std::pin::pin!(client_ep.connect(server_addr, "localhost").unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    let client_conn = loop {
+        pump_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+        if let Poll::Ready(res) = connecting.as_mut().poll(&mut cx) {
+            break res.unwrap();
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    };
+
+    let mut open_bi = std::pin::pin!(client_conn.open_bi());
+    let Poll::Ready(Ok((mut send, _recv))) = open_bi.as_mut().poll(&mut cx) else {
+        panic!("expected bidi stream open");
+    };
+    let big = vec![0x77u8; 32 * 1024];
+    let mut written = 0usize;
+    for _ in 0..16 {
+        if written < big.len()
+            && let Poll::Ready(Ok(n)) = Pin::new(&mut send).poll_write(&mut cx, &big[written..])
+        {
+            written += n;
+        }
+        pump_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+    }
+    assert!(
+        client_sock.max_seen_tx_bytes.load(Ordering::Relaxed) <= 65_487,
+        "GSO transmit exceeded UDP datagram limit: {}",
+        client_sock.max_seen_tx_bytes.load(Ordering::Relaxed)
+    );
+
+    // After a fatal UDP send error kills the connection driver,
+    // `QuicSendStream::poll_write` must immediately return ConnectionLost rather
+    // than silently buffering bytes into a dead connection.
+    *client_sock.fail_send.lock() = Some(io::ErrorKind::PermissionDenied);
+    let _ = client_conn.send_datagram(bytes::Bytes::from_static(b"trigger"));
+    rt_inner.poll_all();
+    assert!(matches!(
+        Pin::new(&mut send).poll_write(&mut cx, b"after-death"),
+        Poll::Ready(Err(WriteRejection::ConnectionLost(_)))
+    ));
+}
+
+#[test]
+fn endpoint_driver_does_not_deadlock_on_ignored_error_burst_or_empty_recv() {
+    let (client_cfg, server_cfg) = make_tls_pair();
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 41601).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 41643).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+    // Exceed `EndpointDriver`'s `MAX_RECV_LOOPS_PER_POLL` (32) with ignored
+    // ICMP ConnectionReset errors and empty Ok(0) returns so the cooperative
+    // re-wake path is genuinely exercised; the handshake must still complete.
+    client_sock
+        .ignored_recv_errors_remaining
+        .store(MAX_RECV_LOOPS_PER_POLL + 8, Ordering::Release);
+    client_sock
+        .empty_recvs_remaining
+        .store(4, Ordering::Release);
+
+    let mut client_ep = QuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([17u8; 32]),
+    );
+    client_ep.set_default_client_config(client_cfg);
+
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(server_cfg)),
+        false,
+        Some([19u8; 32]),
+    );
+    let mut server_conn = None;
+
+    let mut connecting = std::pin::pin!(client_ep.connect(server_addr, "localhost").unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    let _client_conn = loop {
+        pump_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+        if let Poll::Ready(res) = connecting.as_mut().poll(&mut cx) {
+            break res.unwrap();
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    };
+    assert_eq!(
+        client_sock
+            .ignored_recv_errors_remaining
+            .load(Ordering::Acquire),
+        0
+    );
+    assert_eq!(client_sock.empty_recvs_remaining.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn connection_driver_yields_on_persistent_eintr_and_drives_attached_task_under_tx_burst() {
+    let (client_cfg, server_cfg) = make_tls_pair();
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 41701).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 41743).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+    // Persistent EINTR burst larger than `MAX_DRIVE_EINTR_RETRIES` (8) must
+    // yield cooperatively instead of spinning forever on one poll.
+    client_sock
+        .eintr_sends_remaining
+        .store(24, Ordering::Release);
+
+    let mut client_ep = QuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([23u8; 32]),
+    );
+    client_ep.set_default_client_config(client_cfg);
+
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(server_cfg)),
+        false,
+        Some([29u8; 32]),
+    );
+    let mut server_conn = None;
+
+    let mut connecting = std::pin::pin!(client_ep.connect(server_addr, "localhost").unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    let client_conn = loop {
+        pump_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+        if let Poll::Ready(res) = connecting.as_mut().poll(&mut cx) {
+            break res.unwrap();
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    };
+    assert_eq!(client_sock.eintr_sends_remaining.load(Ordering::Acquire), 0);
+
+    // Attach a supervisor future and blast a multi-datagram burst (> 20 packets)
+    // to verify `ConnectionDriver` still polls the attached task on TX budget
+    // yields instead of starving HTTP/3 control supervision.
+    let supervisor_polls = Arc::new(AtomicUsize::new(0));
+    let polls_clone = Arc::clone(&supervisor_polls);
+    client_conn.attach_driver_task(Box::pin(std::future::poll_fn(move |_cx| {
+        polls_clone.fetch_add(1, Ordering::SeqCst);
+        Poll::<()>::Pending
+    })));
+    rt_inner.poll_all();
+    let baseline = supervisor_polls.load(Ordering::SeqCst);
+    assert!(baseline >= 1);
+
+    let mut open_bi = std::pin::pin!(client_conn.open_bi());
+    let Poll::Ready(Ok((mut send, _recv))) = open_bi.as_mut().poll(&mut cx) else {
+        panic!("expected bidi stream open");
+    };
+    let burst = vec![0x33u8; 64 * 1024];
+    let _ = Pin::new(&mut send).poll_write(&mut cx, &burst);
+    // One direct poll of the connection task (index 1) must still invoke the
+    // attached supervisor even when TX hits the per-poll datagram budget.
+    let mut task = rt_inner.tasks.lock()[1].take().unwrap();
+    assert!(task.as_mut().poll(&mut cx).is_pending());
+    rt_inner.tasks.lock()[1] = Some(task);
+    assert!(
+        supervisor_polls.load(Ordering::SeqCst) > baseline,
+        "attached protocol supervisor was starved when TX hit its batch budget"
+    );
+}
+
+#[test]
+fn endpoint_connect_rejects_mismatched_ipv4_and_ipv6_families() {
+    let (client_cfg, _server_cfg) = make_tls_pair();
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let v4_sock = VirtualUdpSocket::new((IpAddr::V4(Ipv4Addr::LOCALHOST), 41801).into());
+    let mut v4_ep = QuicEndpoint::new(EndpointConfig::default(), v4_sock, Arc::clone(&rt));
+    v4_ep.set_default_client_config(client_cfg.clone());
+    assert!(matches!(
+        v4_ep.connect("[::1]:443".parse().unwrap(), "localhost"),
+        Err(ConnectError::InvalidRemoteAddress(_))
+    ));
+
+    let v6_sock = VirtualUdpSocket::new("[::1]:41802".parse().unwrap());
+    let mut v6_ep = QuicEndpoint::new(EndpointConfig::default(), v6_sock, rt);
+    v6_ep.set_default_client_config(client_cfg);
+    assert!(matches!(
+        v6_ep.connect("127.0.0.1:443".parse().unwrap(), "localhost"),
+        Err(ConnectError::InvalidRemoteAddress(_))
+    ));
+}
+
+#[test]
+fn fatal_send_and_recv_udp_errors_record_driver_termination_directly() {
+    let (client_cfg, _server_cfg) = make_tls_pair();
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 42001).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 42443).into();
+    let sock = VirtualUdpSocket::new(client_addr);
+    *sock.fail_send.lock() = Some(io::ErrorKind::PermissionDenied);
+
+    let mut ep = QuicEndpoint::new(
+        EndpointConfig::default(),
+        Arc::clone(&sock) as Arc<dyn H3UdpSocket>,
+        Arc::clone(&rt),
+    );
+    ep.set_default_client_config(client_cfg.clone());
+    let conn = ep.connect(server_addr, "localhost").unwrap();
+    let conn_driver = conn.driver().clone();
+    rt_inner.poll_all();
+
+    assert!(matches!(
+        conn_driver.outcome().as_deref(),
+        Some(DriverTermination::Io(err)) if err.kind() == io::ErrorKind::PermissionDenied
+    ));
+    // Endpoint driver must remain healthy when a single connection's send fails.
+    assert!(ep.driver().outcome().is_none());
+
+    // Now fail endpoint recv -> cascades EndpointLost to a second connection.
+    *sock.fail_send.lock() = None;
+    let conn2 = ep.connect(server_addr, "localhost").unwrap();
+    let conn2_driver = conn2.driver().clone();
+    *sock.fail_recv.lock() = Some(io::ErrorKind::HostUnreachable);
+    sock.rx_waker.wake();
+    rt_inner.poll_all();
+
+    assert!(matches!(
+        ep.driver().outcome().as_deref(),
+        Some(DriverTermination::Io(err)) if err.kind() == io::ErrorKind::HostUnreachable
+    ));
+    assert!(matches!(
+        conn2_driver.outcome().as_deref(),
+        Some(DriverTermination::EndpointLost(inner))
+            if matches!(&**inner, DriverTermination::Io(err) if err.kind() == io::ErrorKind::HostUnreachable)
+    ));
+    // First connection keeps its original send error intact.
+    assert!(matches!(
+        conn_driver.outcome().as_deref(),
+        Some(DriverTermination::Io(err)) if err.kind() == io::ErrorKind::PermissionDenied
+    ));
+}
+
+#[test]
+fn should_record_io_exempts_eintr_would_block_and_icmp_reset() {
+    assert!(!should_record_io(
+        DriverRole::Endpoint,
+        SocketOperation::Receive,
+        io::ErrorKind::Interrupted
+    ));
+    assert!(!should_record_io(
+        DriverRole::Connection,
+        SocketOperation::Send,
+        io::ErrorKind::Interrupted
+    ));
+    assert!(!should_record_io(
+        DriverRole::Connection,
+        SocketOperation::Send,
+        io::ErrorKind::WouldBlock
+    ));
+    assert!(!should_record_io(
+        DriverRole::Endpoint,
+        SocketOperation::Receive,
+        io::ErrorKind::ConnectionReset
+    ));
+    assert!(!should_record_io(
+        DriverRole::Endpoint,
+        SocketOperation::Send,
+        io::ErrorKind::PermissionDenied
+    ));
+    assert!(!should_record_io(
+        DriverRole::Connection,
+        SocketOperation::Receive,
+        io::ErrorKind::PermissionDenied
+    ));
+    assert!(should_record_io(
+        DriverRole::Endpoint,
+        SocketOperation::Receive,
+        io::ErrorKind::PermissionDenied
+    ));
+    assert!(should_record_io(
+        DriverRole::Connection,
+        SocketOperation::Send,
+        io::ErrorKind::PermissionDenied
+    ));
+}
+
+#[test]
+fn driver_drop_wakes_terminated_before_disposed_completes() {
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+    let sock = VirtualUdpSocket::new((IpAddr::V4(Ipv4Addr::LOCALHOST), 43001).into());
+    let ep = QuicEndpoint::new(EndpointConfig::default(), sock, rt);
+    let driver = ep.driver().clone();
+
+    let wake = Arc::new(FlagWaker::default());
+    let waker = Waker::from(Arc::clone(&wake));
+    let mut cx = Context::from_waker(&waker);
+    let mut ended = std::pin::pin!(driver.terminated());
+    let mut disposed = std::pin::pin!(driver.disposed());
+    assert!(ended.as_mut().poll(&mut cx).is_pending());
+    assert!(disposed.as_mut().poll(&mut cx).is_pending());
+
+    rt_inner.drop_task(0);
+    assert!(wake.0.load(Ordering::Acquire));
+    assert!(matches!(
+        ended.as_mut().poll(&mut cx),
+        Poll::Ready(exit) if matches!(*exit, DriverTermination::Stopped)
+    ));
+    assert!(disposed.as_mut().poll(&mut cx).is_ready());
+}
+
+#[test]
+fn ecn_codepoint_bit_roundtrip_matches_rfc3168() {
+    assert_eq!(EcnCodepoint::from_bits(0b00), None);
+    assert_eq!(EcnCodepoint::from_bits(0b01), Some(EcnCodepoint::Ect1));
+    assert_eq!(EcnCodepoint::from_bits(0b10), Some(EcnCodepoint::Ect0));
+    assert_eq!(EcnCodepoint::from_bits(0b11), Some(EcnCodepoint::Ce));
+    assert!(EcnCodepoint::Ect0.is_ect());
+    assert!(EcnCodepoint::Ect1.is_ect());
+    assert!(!EcnCodepoint::Ce.is_ect());
+    assert!(EcnCodepoint::Ce.is_ce());
+    assert!(!EcnCodepoint::Ect0.is_ce());
+}
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+async fn marked_stream(peer: quinn::Connection) -> (u8, quinn::Connection, quinn::SendStream) {
+    let (send, mut recv) = peer.accept_bi().await.unwrap();
+    let mut mark = [0];
+    recv.read_exact(&mut mark).await.unwrap();
+    (mark[0], peer, send)
+}
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+async fn concurrent_dials<R: RuntimePoll>(server_runtime: Arc<dyn quinn::Runtime>) {
+    let test = async {
+        let peer_ep = crate::h3_transport::test_peer::endpoint(server_runtime, 16, 16);
+        let remote = peer_ep.local_addr().unwrap();
+        let gate = Barrier::new(2);
+        #[cfg(feature = "tokio")]
+        let handle = tokio::runtime::Handle::try_current().ok();
+        let dial = || {
+            #[cfg(feature = "tokio")]
+            let _enter = handle.as_ref().map(tokio::runtime::Handle::enter);
+            gate.wait();
+            peer_ep.connect(remote, "localhost").unwrap()
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let first = scope.spawn(dial);
+            let second = dial();
+            (first.join().unwrap(), second)
+        });
+        let (clients, peers) = join(join(a, b), async {
+            let first = peer_ep.accept().await.unwrap().accept().unwrap();
+            let second = peer_ep.accept().await.unwrap().accept().unwrap();
+            join(first, second).await
+        })
+        .await;
+        let (a, b) = (clients.0.unwrap(), clients.1.unwrap());
+        let (mut tx_a, _rx_a) = a.open_bi().await.unwrap();
+        let (mut tx_b, mut rx_b) = b.open_bi().await.unwrap();
+        tx_a.write_all(b"A").await.unwrap();
+        tx_b.write_all(b"B").await.unwrap();
+        let (first, second) = join(
+            marked_stream(peers.0.unwrap()),
+            marked_stream(peers.1.unwrap()),
+        )
+        .await;
+        let (peer_a, mut peer_b) = if first.0 == b'A' {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert_eq!((peer_a.0, peer_b.0), (b'A', b'B'));
+        peer_a.1.close(0x110u32.into(), b"A");
+        assert!(matches!(&*a.driver().terminated().await,
+            DriverTermination::Finished(Some(ConnectionError::ApplicationClosed(close)))
+            if close.error_code == 0x110u32.into() && close.reason.as_ref() == b"A"
+        ));
+        assert!(b.driver().outcome().is_none());
+        assert!(peer_ep.driver().outcome().is_none());
+        peer_b.2.write_all(b"B").await.unwrap();
+        let mut reply = [0];
+        rx_b.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, *b"B");
+    };
+    crate::timeout::race_deadline(test, R::sleep(Duration::from_secs(15)))
+        .await
+        .expect("concurrent QUIC dials stalled");
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokio_concurrent_same_address_dials_have_independent_drivers() {
+    concurrent_dials::<crate::runtime::TokioRuntime>(Arc::new(quinn::TokioRuntime)).await;
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn smol_concurrent_same_address_dials_have_independent_drivers() {
+    smol::block_on(concurrent_dials::<crate::runtime::SmolRuntime>(Arc::new(
+        quinn::SmolRuntime,
+    )));
+}
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+async fn concurrent_multi_sender_transmits<R: RuntimePoll>(payload_a: &[u8], payload_b: &[u8]) {
+    let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dst = sink.local_addr().unwrap();
+    let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let wrapped: Arc<dyn H3UdpSocket> =
+        Arc::from(super::wrap_h3_udp_socket::<R>(std_sock).unwrap());
+
+    let mut sender_a = Arc::clone(&wrapped).create_sender();
+    let mut sender_b = Arc::clone(&wrapped).create_sender();
+    let tx_a = UdpTransmit {
+        destination: dst,
+        ecn: None,
+        contents: payload_a,
+        segment_size: None,
+        src_ip: None,
+    };
+    let tx_b = UdpTransmit {
+        destination: dst,
+        ecn: None,
+        contents: payload_b,
+        segment_size: None,
+        src_ip: None,
+    };
+    let (res_a, res_b) = join(
+        std::future::poll_fn(|cx| sender_a.as_mut().poll_send(cx, &tx_a)),
+        std::future::poll_fn(|cx| sender_b.as_mut().poll_send(cx, &tx_b)),
+    )
+    .await;
+    res_a.unwrap();
+    res_b.unwrap();
+
+    sink.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 64];
+    for _ in 0..2 {
+        let n = sink.recv(&mut buf).unwrap();
+        got.push(buf[..n].to_vec());
+    }
+    got.sort();
+    let mut expected = vec![payload_a.to_vec(), payload_b.to_vec()];
+    expected.sort();
+    assert_eq!(got, expected);
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn tokio_shared_udp_socket_supports_concurrent_multi_sender_transmits() {
+    concurrent_multi_sender_transmits::<crate::runtime::TokioRuntime>(b"sender-a", b"sender-b")
+        .await;
+}
+
+#[cfg(feature = "smol")]
+#[test]
+fn smol_shared_async_io_udp_socket_supports_concurrent_multi_sender_transmits() {
+    smol::block_on(concurrent_multi_sender_transmits::<
+        crate::runtime::SmolRuntime,
+    >(b"smol-a", b"smol-b"));
+}
+
+#[test]
+fn poll_send_loop_clears_failed_waiter_and_yields_after_retry_cap() {
+    struct OnceFuture {
+        result: Option<io::Result<()>>,
+    }
+
+    impl Future for OnceFuture {
+        type Output = io::Result<()>;
+
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let res = self
+                .result
+                .take()
+                .expect("completed wait future must never be polled again");
+            Poll::Ready(res)
+        }
+    }
+
+    let wake = Arc::new(FlagWaker::default());
+    let waker = Waker::from(Arc::clone(&wake));
+    let mut cx = Context::from_waker(&waker);
+
+    // 1. WouldBlock -> failed wait -> subsequent poll_send_loop succeeds
+    // without re-polling the completed waiter future.
+    let mut wait: Option<OnceFuture> = None;
+    let mut send_calls = 0usize;
+    let res = poll_send_loop(
+        &mut wait,
+        &mut cx,
+        || {
+            send_calls += 1;
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        },
+        || OnceFuture {
+            result: Some(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
+        },
+    );
+    assert!(matches!(
+        res,
+        Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe
+    ));
+    assert_eq!(send_calls, 1);
+    assert!(wait.is_none());
+
+    let res = poll_send_loop(
+        &mut wait,
+        &mut cx,
+        || Ok(()),
+        || unreachable!("fast-path send must not allocate a waiter"),
+    );
+    assert!(matches!(res, Poll::Ready(Ok(()))));
+
+    // 2. Repeated WouldBlock + immediately-ready wait yields Pending with
+    // waker notified after exactly MAX_POLL_SEND_RETRIES attempts.
+    wake.0.store(false, Ordering::Release);
+    let mut wait: Option<OnceFuture> = None;
+    let mut retries = 0usize;
+    let res = poll_send_loop(
+        &mut wait,
+        &mut cx,
+        || {
+            retries += 1;
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        },
+        || OnceFuture {
+            result: Some(Ok(())),
+        },
+    );
+    assert!(res.is_pending());
+    assert_eq!(retries, MAX_POLL_SEND_RETRIES);
+    assert!(wake.0.load(Ordering::Acquire));
+}
+
+#[test]
+fn draining_connection_discards_cached_pending_transmit() {
+    //= references/rfc/rfc9000.txt#section-10.2.2
+    //= type=test
+    //# While otherwise identical to the closing state, an
+    //# endpoint in the draining state MUST NOT send any packets.
+    let (client_cfg, server_cfg) = make_tls_pair();
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 41851).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 41893).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+
+    let mut client_ep = QuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([31u8; 32]),
+    );
+    client_ep.set_default_client_config(client_cfg);
+
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(server_cfg)),
+        false,
+        Some([37u8; 32]),
+    );
+    let mut server_conn = None;
+
+    let mut connecting = std::pin::pin!(client_ep.connect(server_addr, "localhost").unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    let client_conn = loop {
+        pump_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+        if let Poll::Ready(res) = connecting.as_mut().poll(&mut cx) {
+            break res.unwrap();
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    };
+
+    // Block client UDP TX, queue a large STREAM payload, and poll so
+    // `ConnectionDriver` caches an unsent pre-close datagram (>= 1000 bytes)
+    // in `pending_transmit`.
+    client_sock.tx_blocked.store(true, Ordering::Release);
+    let mut open_bi = std::pin::pin!(client_conn.open_bi());
+    let Poll::Ready(Ok((mut send, _recv))) = open_bi.as_mut().poll(&mut cx) else {
+        panic!("expected bidi stream open");
+    };
+    let pre_close_payload = vec![0x5au8; 1024];
+    assert!(matches!(
+        Pin::new(&mut send).poll_write(&mut cx, &pre_close_payload),
+        Poll::Ready(Ok(n)) if n == pre_close_payload.len()
+    ));
+    rt_inner.poll_all();
+
+    // Have the server close the connection and feed its CONNECTION_CLOSE
+    // packet directly to the client while client TX is still blocked.
+    let close_code = VarInt::from_u32(0x102);
+    let now = *rt_inner.now.lock();
+    let (_, sc) = server_conn.as_mut().unwrap();
+    sc.close(now, close_code, bytes::Bytes::from_static(b"drain"));
+    let mut buf = Vec::new();
+    while let Some(tx) = sc.poll_transmit(now, 1, &mut buf) {
+        client_sock.push_rx(server_addr, buf[..tx.size].to_vec(), None);
+        buf.clear();
+    }
+
+    // Drain any prior handshake datagrams, unblock client TX, and poll client
+    // drivers. Entering Draining MUST discard the cached >= 1000-byte pre-close
+    // STREAM datagram: RFC 9000 §10.2.2 permits at most a single small
+    // `CONNECTION_CLOSE(NO_ERROR)` packet before entering Draining, and zero
+    // packets thereafter.
+    client_sock.tx.lock().clear();
+    client_sock.tx_blocked.store(false, Ordering::Release);
+    client_sock.tx_waker.wake();
+    rt_inner.poll_all();
+
+    assert!(matches!(
+        client_conn.close_reason(),
+        Some(ConnectionError::ApplicationClosed(close)) if close.error_code == close_code
+    ));
+    let post_close_tx: Vec<SentDatagram> = client_sock.tx.lock().drain(..).collect();
+    assert!(
+        post_close_tx.len() <= 1,
+        "expected at most one RFC 9000 §10.2.2 CONNECTION_CLOSE reply, got {} packets",
+        post_close_tx.len()
+    );
+    assert!(
+        post_close_tx
+            .iter()
+            .all(|(_, payload, _)| payload.len() < 128),
+        "cached pre-close STREAM datagram leaked into Draining state: lens={:?}",
+        post_close_tx
+            .iter()
+            .map(|(_, payload, _)| payload.len())
+            .collect::<Vec<_>>()
+    );
+    // Subsequent polls in Draining state must send zero packets.
+    rt_inner.poll_all();
+    assert!(
+        client_sock.tx.lock().is_empty(),
+        "endpoint transmitted packets while in Draining state"
+    );
+}
+
+#[test]
+fn closing_to_draining_discards_cached_close_packet() {
+    //= references/rfc/rfc9000.txt#section-10.2.2
+    //= type=test
+    //# While otherwise identical to the closing state, an
+    //# endpoint in the draining state MUST NOT send any packets.
+    let (client_cfg, server_cfg) = make_tls_pair();
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 41951).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 41993).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+
+    let mut client_ep = QuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([41u8; 32]),
+    );
+    client_ep.set_default_client_config(client_cfg);
+
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(server_cfg)),
+        false,
+        Some([43u8; 32]),
+    );
+    let mut server_conn = None;
+
+    let mut connecting = std::pin::pin!(client_ep.connect(server_addr, "localhost").unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    let client_conn = loop {
+        pump_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+        if let Poll::Ready(res) = connecting.as_mut().poll(&mut cx) {
+            break res.unwrap();
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    };
+
+    // Block client UDP TX, locally close the client so `ConnectionDriver`
+    // caches the local `CONNECTION_CLOSE` packet (`pending_transmit_closed = true`).
+    client_sock.tx_blocked.store(true, Ordering::Release);
+    client_conn.close(VarInt::from_u32(0x100), b"local-close");
+    rt_inner.poll_all();
+
+    // While client TX is still blocked, the server also closes and its
+    // `CONNECTION_CLOSE` transitions the client from `Closed` -> `Draining`.
+    let now = *rt_inner.now.lock();
+    let (_, sc) = server_conn.as_mut().unwrap();
+    sc.close(
+        now,
+        VarInt::from_u32(0x100),
+        bytes::Bytes::from_static(b"peer-close"),
+    );
+    let mut buf = Vec::new();
+    while let Some(tx) = sc.poll_transmit(now, 1, &mut buf) {
+        client_sock.push_rx(server_addr, buf[..tx.size].to_vec(), None);
+        buf.clear();
+    }
+
+    // Unblock TX and poll: having transitioned `Closed` -> `Draining`, the
+    // cached local `CONNECTION_CLOSE` MUST be discarded and 0 packets sent.
+    client_sock.tx.lock().clear();
+    client_sock.tx_blocked.store(false, Ordering::Release);
+    client_sock.tx_waker.wake();
+    rt_inner.poll_all();
+
+    assert!(
+        client_sock.tx.lock().is_empty(),
+        "endpoint transmitted cached CONNECTION_CLOSE after entering Draining state"
+    );
+}

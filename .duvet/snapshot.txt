@@ -2037,6 +2037,10 @@ SPECIFICATION: references/rfc/rfc8985.txt
     TEXT[!MUST,implementation,test]:    ACK was lost for congestion control purposes.
 
 SPECIFICATION: references/rfc/rfc9000.txt
+  SECTION: [Draining Connection State](#section-10.2.2)
+    TEXT[!MUST,implementation,test]: While otherwise identical to the closing state, an
+    TEXT[!MUST,implementation,test]:    endpoint in the draining state MUST NOT send any packets.
+
   SECTION: [Initial Datagram Size](#section-14.1)
     TEXT[!MAY,implementation,test]:    Datagrams containing Initial packets MAY exceed 1200 bytes if the
     TEXT[!MAY,implementation,test]:    sender believes that the network path and peer both support the size

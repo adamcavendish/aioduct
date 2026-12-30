@@ -304,7 +304,11 @@ impl TlsInfo {
             .peer_certificates()
             .and_then(|certs| certs.first())
             .map(|c| c.as_ref().to_vec());
-        let tls_version = conn.protocol_version().map(|v| format!("{v:?}"));
+        let tls_version = conn.protocol_version().map(|v| match v {
+            rustls::ProtocolVersion::TLSv1_2 => "TLSv1.2".to_owned(),
+            rustls::ProtocolVersion::TLSv1_3 => "TLSv1.3".to_owned(),
+            other => format!("{other:?}"),
+        });
         let cipher_suite = conn
             .negotiated_cipher_suite()
             .map(|cs| format!("{:?}", cs.suite()));
@@ -312,6 +316,18 @@ impl TlsInfo {
             peer_certificate,
             tls_version,
             cipher_suite,
+        }
+    }
+
+    #[cfg(feature = "http3")]
+    pub(crate) fn from_quic(peer_certificate: Option<Vec<u8>>) -> Self {
+        // RFC 9001 §4.1 mandates TLS 1.3 for QUIC v1 connections; `quinn-proto`'s
+        // `crypto::Session` exposes peer certificates and ALPN but not the
+        // negotiated cipher suite.
+        Self {
+            peer_certificate,
+            tls_version: Some("TLSv1.3".to_owned()),
+            cipher_suite: None,
         }
     }
 }
@@ -691,11 +707,11 @@ mod tests {
     fn tls_info_with_peer_cert() {
         let info = TlsInfo {
             peer_certificate: Some(vec![1, 2, 3]),
-            tls_version: Some("TLSv1_3".into()),
+            tls_version: Some("TLSv1.3".into()),
             cipher_suite: Some("TLS13_AES_256_GCM_SHA384".into()),
         };
         assert_eq!(info.peer_certificate(), Some(&[1, 2, 3][..]));
-        assert_eq!(info.tls_version(), Some("TLSv1_3"));
+        assert_eq!(info.tls_version(), Some("TLSv1.3"));
         assert_eq!(info.cipher_suite(), Some("TLS13_AES_256_GCM_SHA384"));
     }
 

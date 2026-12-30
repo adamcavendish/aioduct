@@ -18,7 +18,9 @@ src/
   runtime/                # Runtime traits, executors, resolvers, and adapters
   pool/                   # Pool keys, connection handles, and accounting
   tls/                    # TLS traits plus the rustls connector state machine
-  h3/                     # HTTP/3 request lifecycle and Quinn adapter
+  h3_proto/               # Pure Sans-IO HTTP/3 framing, control/stream state machines, and QPACK
+  h3_transport/           # HTTP/3 connection lifecycle, GOAWAY replay, and request/response ownership
+  quic/                   # Multi-runtime QUIC async driver over quinn-proto + quinn-udp and H3 UDP traits
   message_signatures/     # RFC 9421 parsing, signing, and verification
   mode.rs                 # ExecutionMode, EngineMode, SendMode, and LocalMode
   upgrade/                # Upgraded<M> and RawUpgraded<M>
@@ -72,7 +74,7 @@ hyper 1.x provides raw connection-level primitives. hyper-util wraps them in a l
 
 - **I/O adapters** bridge Tokio, smol, and compio streams to `hyper::rt::Read` and `hyper::rt::Write`. Adapters that accept a mutable byte slice initialize the unfilled region before reading.
 - **Runtime-agnostic Sans-IO HTTP/2 engine**: `h2_proto` (pure Sans-IO HPACK RFC 7541, frames, flow control, RFC 9113 / RFC 8441 client state machine) paired with `h2_transport` (single-task, zero-`unsafe` driver spawned once per connection via `R::spawn_send` or `R::spawn_local`, with zero `h2` crate dependency and exact `GOAWAY last_stream_id` visibility).
-- **Pure Sans-IO HTTP/3 engine**: `h3_proto` (zero-`unsafe` RFC 9000 varint, RFC 9114 framing/control/stream state machines, RFC 9204 static-table QPACK reusing the shared RFC 7541 Huffman codec) paired with `h3_transport` directly over `quinn` (zero runtime `h3` crate dependency and exact `GOAWAY last_stream_id` replay visibility).
+- **Pure Sans-IO HTTP/3 engine and thin QUIC driver**: `h3_proto` (zero-`unsafe` RFC 9000 varint, RFC 9114 framing/control/stream state machines, RFC 9204 static-table QPACK reusing the shared RFC 7541 Huffman codec) paired with `h3_transport` and aioduct's own `quic` async driver directly over `quinn-proto` + `quinn-udp` (zero runtime `quinn` or `h3` crate dependency, `aioduct`-owned UDP socket traits, and exact `GOAWAY last_stream_id` replay visibility).
 
 ### Mode-Parameterized Engine: SendMode vs LocalMode
 

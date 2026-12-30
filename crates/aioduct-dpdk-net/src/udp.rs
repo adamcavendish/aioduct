@@ -8,10 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
+use aioduct::{
+    EcnCodepoint, H3UdpSender, H3UdpSocket, UdpRecvMeta as RecvMeta, UdpTransmit as Transmit,
+};
 use atomic_waker::AtomicWaker;
 use parking_lot::{Mutex, RwLock};
-use quinn::udp::{EcnCodepoint, RecvMeta, Transmit};
-use quinn::{AsyncUdpSocket, UdpPoller};
 
 use crate::arp::ArpTable;
 use crate::error::AioductDpdkNetError;
@@ -338,7 +339,7 @@ impl UdpSlotShared {
     }
 }
 
-/// User-space UDP socket backed by bounded safe rings implementing [`quinn::AsyncUdpSocket`].
+/// User-space UDP socket backed by bounded safe rings implementing [`aioduct::H3UdpSocket`].
 pub struct DpdkUdpSocket {
     shared: Arc<UdpSlotShared>,
 }
@@ -366,6 +367,17 @@ impl DpdkUdpSocket {
     pub fn bound_addr(&self) -> SocketAddrV4 {
         self.shared.local_addr
     }
+
+    /// Create a standalone writability poller for server-side `quinn::AsyncUdpSocket`
+    /// test/probe harnesses backed by this socket.
+    #[cfg(feature = "__server-test")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn create_writable_poller(self: Arc<Self>) -> DpdkUdpPoller {
+        DpdkUdpPoller {
+            slot: WriterSlotGuard::new(Arc::clone(&self.shared)),
+        }
+    }
 }
 
 impl Drop for DpdkUdpSocket {
@@ -376,42 +388,115 @@ impl Drop for DpdkUdpSocket {
     }
 }
 
-struct DpdkUdpPoller {
+struct WriterSlotGuard {
     id: usize,
     shared: Arc<UdpSlotShared>,
 }
 
-impl Drop for DpdkUdpPoller {
+impl WriterSlotGuard {
+    fn new(shared: Arc<UdpSlotShared>) -> Self {
+        let id = shared.next_poller.fetch_add(1, Ordering::Relaxed);
+        Self { id, shared }
+    }
+}
+
+impl Drop for WriterSlotGuard {
     fn drop(&mut self) {
         let removed = self.shared.tx_ring.queue.lock().writers.remove(&self.id);
         drop(removed);
     }
 }
 
+/// Writability poller for [`DpdkUdpSocket`] used solely by internal
+/// `quinn::AsyncUdpSocket` test/probe server harnesses.
+#[cfg(feature = "__server-test")]
+#[doc(hidden)]
+pub struct DpdkUdpPoller {
+    slot: WriterSlotGuard,
+}
+
+#[cfg(feature = "__server-test")]
 impl fmt::Debug for DpdkUdpPoller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DpdkUdpPoller")
-            .field("local_addr", &self.shared.local_addr)
+            .field("local_addr", &self.slot.shared.local_addr)
             .finish()
     }
 }
 
-impl UdpPoller for DpdkUdpPoller {
-    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let ready = self
-            .shared
-            .tx_ring
-            .poll_writer(cx, self.shared.max_transmit_segments, self.id);
+#[cfg(feature = "__server-test")]
+impl DpdkUdpPoller {
+    /// Poll until this socket's TX ring has space for a transmit batch.
+    pub fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let ready = self.slot.shared.tx_ring.poll_writer(
+            cx,
+            self.slot.shared.max_transmit_segments,
+            self.slot.id,
+        );
         // A close racing registration either wakes this poller or is observed here.
-        self.shared.check_open()?;
+        self.slot.shared.check_open()?;
         ready.map(Ok)
+    }
+}
+
+struct DpdkUdpSender {
+    slot: WriterSlotGuard,
+    socket: Arc<DpdkUdpSocket>,
+}
+
+impl fmt::Debug for DpdkUdpSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DpdkUdpSender")
+            .field("local_addr", &self.slot.shared.local_addr)
+            .finish()
+    }
+}
+
+impl H3UdpSender for DpdkUdpSender {
+    fn poll_send(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        transmit: &Transmit<'_>,
+    ) -> Poll<io::Result<()>> {
+        const MAX_POLL_SEND_RETRIES: usize = 4;
+        let needed = match transmit.segment_size {
+            Some(seg) if seg > 0 && !transmit.contents.is_empty() => {
+                transmit.contents.len().div_ceil(seg)
+            }
+            _ => 1,
+        };
+        for _ in 0..MAX_POLL_SEND_RETRIES {
+            match self.socket.try_send(transmit) {
+                Ok(()) => return Poll::Ready(Ok(())),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    if needed > self.slot.shared.tx_ring.capacity {
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "UDP transmit batch exceeds DPDK TX ring capacity",
+                        )));
+                    }
+                    let ready = self
+                        .slot
+                        .shared
+                        .tx_ring
+                        .poll_writer(cx, needed, self.slot.id);
+                    self.slot.shared.check_open()?;
+                    if ready.is_pending() {
+                        return Poll::Pending;
+                    }
+                }
+                Err(err) => return Poll::Ready(Err(err)),
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
 impl DpdkUdpSocket {
     /// Queue UDP datagrams, reporting [`AioductDpdkNetError::DatagramTooLarge`] when a
-    /// segment exceeds the interface MTU. The Quinn [`AsyncUdpSocket`]
-    /// adapter additionally handles MTU discovery probes as packet loss.
+    /// segment exceeds the interface MTU. The [`H3UdpSocket`] adapter additionally
+    /// handles MTU discovery probes as packet loss.
     pub fn try_send_datagrams(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         self.shared.check_open()?;
         let dst = match transmit.destination {
@@ -526,20 +611,11 @@ impl DpdkUdpSocket {
         self.shared.driver_waker.wake();
         Ok(())
     }
-}
-
-impl AsyncUdpSocket for DpdkUdpSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(DpdkUdpPoller {
-            id: self.shared.next_poller.fetch_add(1, Ordering::Relaxed),
-            shared: Arc::clone(&self.shared),
-        })
-    }
-
-    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        // Match quinn-udp's EMSGSIZE handling for DPLPMTUD (RFC 9000
-        // §14.3). Quinn emits probes as individual datagrams and does not
-        // mark them separately. Oversized GSO and invalid lengths are errors.
+    /// Queue UDP datagrams for transmission, treating oversized single-datagram
+    /// DPLPMTUD probes (RFC 9000 §14.3) as local packet loss.
+    pub fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        // Match quinn-udp's EMSGSIZE handling for DPLPMTUD (RFC 9000 §14.3).
+        // Oversized GSO batches and invalid lengths still return errors.
         match self.try_send_datagrams(transmit) {
             Err(error)
                 if transmit.segment_size.is_none()
@@ -557,6 +633,13 @@ impl AsyncUdpSocket for DpdkUdpSocket {
             }
             result => result,
         }
+    }
+}
+
+impl H3UdpSocket for DpdkUdpSocket {
+    fn create_sender(self: Arc<Self>) -> Pin<Box<dyn H3UdpSender>> {
+        let slot = WriterSlotGuard::new(Arc::clone(&self.shared));
+        Box::pin(DpdkUdpSender { slot, socket: self })
     }
 
     fn poll_recv(
@@ -638,7 +721,7 @@ impl AsyncUdpSocket for DpdkUdpSocket {
             return Poll::Pending;
         }
 
-        // Copy payloads into Quinn's IoSliceMut buffers completely outside the ring lock.
+        // Copy payloads into caller's IoSliceMut buffers completely outside the ring lock.
         let mut used_bufs: [Option<Vec<u8>>; MAX_POP] = std::array::from_fn(|_| None);
         let mut cur_slot = usize::MAX;
         let mut cur_off = 0usize;
@@ -736,7 +819,7 @@ pub struct UdpPortTableConfig {
     pub tx_ring_capacity: usize,
     /// Maximum UDP payload size in bytes (`MTU - 28`).
     pub max_payload_len: usize,
-    /// Maximum GSO transmit segments advertised to Quinn.
+    /// Maximum GSO transmit segments advertised by `max_transmit_segments`.
     pub max_transmit_segments: usize,
     /// Maximum software GRO receive segments coalesced per receive buffer.
     pub max_receive_segments: usize,
@@ -999,7 +1082,7 @@ mod tests {
     }
 
     #[test]
-    fn quinn_discards_oversized_probes_but_raw_udp_reports_the_error() {
+    fn h3_udp_discards_oversized_probes_but_raw_udp_reports_the_error() {
         let mut table = UdpPortTable::new(
             UdpPortTableConfig::new(Ipv4Addr::LOCALHOST, 1272),
             Arc::new(AtomicWaker::new()),

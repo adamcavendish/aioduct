@@ -48,7 +48,7 @@ pub(crate) struct H3BuildInputs<'a> {
     interface: Option<&'a str>,
     has_max_connections_per_key: bool,
     h3_config: Option<&'a crate::http3::Http3Config>,
-    h3_udp_socket_factory: Option<Arc<dyn crate::h3_transport::H3UdpSocketFactory>>,
+    h3_udp_socket_factory: Option<Arc<dyn crate::H3UdpSocketFactory>>,
 }
 
 /// Mode-specific assembly hooks used by [`HttpEngineBuilder::build_inner`].
@@ -260,7 +260,7 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: Executi
     #[cfg(all(feature = "http3", feature = "rustls"))]
     h3_config: Option<crate::http3::Http3Config>,
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    h3_udp_socket_factory: Option<Arc<dyn crate::h3_transport::H3UdpSocketFactory>>,
+    h3_udp_socket_factory: Option<Arc<dyn crate::H3UdpSocketFactory>>,
     builder_error: Option<AioductError>,
     _phantom: PhantomData<(R, C, M::ModeMarker)>,
 }

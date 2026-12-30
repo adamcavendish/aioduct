@@ -1,7 +1,7 @@
 //! Pure safe Rust L2/L3/ARP/ICMP/UDP/TCP user-space packet engine and deterministic simulator.
 //!
 //! This crate has zero C/DPDK dependencies and forbids `unsafe` code so protocol
-//! logic, Quinn `AsyncUdpSocket` integration, and Hyper `Read`/`Write` TCP
+//! logic, [`aioduct::H3UdpSocket`] integration, and Hyper `Read`/`Write` TCP
 //! integration can be unit-tested, simulated under packet loss/reordering/TSO,
 //! and checked with Miri on any host platform.
 
@@ -24,7 +24,7 @@ pub mod sim;
 pub mod stack;
 /// Pure safe Rust RFC-compliant user-space TCP engine (`hyper::rt::{Read, Write}`).
 pub mod tcp;
-/// User-space UDP socket (`quinn::AsyncUdpSocket`) and per-worker port table.
+/// User-space UDP socket ([`aioduct::H3UdpSocket`]) and per-worker port table.
 pub mod udp;
 /// Wire-format Ethernet II, 802.1Q VLAN, ARP, IPv4, ICMPv4, UDP, and TCP codecs.
 pub mod wire;
@@ -41,6 +41,9 @@ pub use tcp::{
     DpdkTcpListener, DpdkTcpStream, EcnAckFeedback, EcnMode, SeqNum, Swift, SwiftConfig, TcpConfig,
     TcpConnStats, TcpPortEvent, TcpState, TcpTable, TcpTuple, TcpWorkerStats,
 };
+#[cfg(feature = "__server-test")]
+#[doc(hidden)]
+pub use udp::DpdkUdpPoller;
 pub use udp::{
     BoundedRing, DpdkUdpSocket, UdpPortEvent, UdpPortTable, UdpPortTableConfig, UdpRxDatagram,
     UdpTxDatagram,

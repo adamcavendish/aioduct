@@ -1,6 +1,6 @@
 use std::net::Ipv4Addr;
 
-pub use quinn::udp::EcnCodepoint;
+pub use aioduct::EcnCodepoint;
 
 use crate::checksum::{
     ipv4_header_checksum, ipv4_pseudo_header_sum, ipv4_tcp_checksum, ipv4_udp_checksum,

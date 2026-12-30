@@ -437,7 +437,7 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   deterministic virtual clocks and in-memory doubles verifying revocation and
   late-registration drop invariants, reentrant `Drop`/`Wake` safety, response
   snapshot preservation and RFC 9114 head validation, driver terminal precedence
-  and `EndpointLost` propagation, `prefer_quinn_cause` and pool-retirement
+  and `EndpointLost` propagation, `prefer_driver_cause` and pool-retirement
   normalization, `H3_NO_ERROR` vs. `H3_INTERNAL_ERROR` close-code selection,
   identity-failure and handshake fallback classification, replay evidence,
   operation-prefix idempotence, and zero leaked registrations or admission

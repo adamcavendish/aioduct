@@ -12,7 +12,7 @@ use crate::pool::BalancedDial;
 struct Pair {
     service: Service,
     b: Member,
-    backup: h3_transport::ClientEndpoint,
+    backup: h3_transport::test_peer::TestPeer,
 }
 
 impl Pair {

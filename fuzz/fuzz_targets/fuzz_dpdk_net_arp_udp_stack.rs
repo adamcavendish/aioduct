@@ -23,11 +23,10 @@ use aioduct_dpdk_net::{
     PacketDevice, RxFrameMeta, RxPacket, TxPacket, UdpPortEvent, UdpPortTable, UdpPortTableConfig,
     UdpRxDatagram,
 };
+use aioduct::{H3UdpSocket, UdpRecvMeta as RecvMeta, UdpTransmit as Transmit};
 use arbitrary::Unstructured;
 use atomic_waker::AtomicWaker;
 use libfuzzer_sys::fuzz_target;
-use quinn::AsyncUdpSocket;
-use quinn::udp::{RecvMeta, Transmit};
 
 const MAX_INPUT_LEN: usize = 8192;
 const MAX_OPS: usize = 64;
@@ -942,7 +941,7 @@ fn scenario_udp_lifecycle_gso_gro(data: &[u8]) {
         io::ErrorKind::Unsupported
     );
 
-    // DPLPMTUD oversized single datagram swallowed by AsyncUdpSocket::try_send.
+    // DPLPMTUD oversized single datagram swallowed by DpdkUdpSocket::try_send.
     let probe = vec![0xeeu8; 1326];
     let probe_tx = Transmit {
         destination: SocketAddr::V4(SocketAddrV4::new(PEER_IP, 443)),
@@ -964,11 +963,11 @@ fn scenario_udp_lifecycle_gso_gro(data: &[u8]) {
     assert_eq!(table.reap_closed(), 1);
     let _s2_rebound = table.bind(Some(p2)).expect("rebind released port");
 
-    // Poller wake on socket drop.
+    // Sender wake on socket drop.
     let s1_arc = Arc::new(s1);
-    let mut poller = s1_arc.clone().create_io_poller();
+    let mut sender = s1_arc.clone().create_sender();
     let mut cx = Context::from_waker(Waker::noop());
-    let _ = poller.as_mut().poll_writable(&mut cx);
+    let _ = sender.as_mut().poll_send(&mut cx, &probe_tx);
 
     // Malformed payload_len > buffer.len() with fragmented IoSliceMut buffers.
     let mut batch = vec![

@@ -1,6 +1,14 @@
 # Curated RFC 9000 QUIC transport requirements directly enforced in aioduct and
-# aioduct-dpdk-net (excluding internals delegated to quinn).
+# aioduct-dpdk-net (excluding internals delegated to quinn-proto).
 # References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9000.txt#section-10.2.2"
+level = "MUST"
+quote = '''
+While otherwise identical to the closing state, an
+endpoint in the draining state MUST NOT send any packets.
+'''
 
 [[spec]]
 target = "references/rfc/rfc9000.txt#section-14.1"

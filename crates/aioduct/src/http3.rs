@@ -292,22 +292,27 @@ impl Http3Config {
         Ok(())
     }
 
-    pub(crate) fn apply(&self, transport: &mut quinn::TransportConfig) -> Result<(), AioductError> {
+    pub(crate) fn apply(
+        &self,
+        transport: &mut quinn_proto::TransportConfig,
+    ) -> Result<(), AioductError> {
         self.validate()?;
         if let Some(bytes) = self.stream_receive_window {
-            let value =
-                quinn::VarInt::try_from(bytes).map_err(|error| AioductError::InvalidConfig {
+            let value = quinn_proto::VarInt::try_from(bytes).map_err(|error| {
+                AioductError::InvalidConfig {
                     field: "http3.stream_receive_window",
                     message: format!("exceeds QUIC VarInt range: {error}"),
-                })?;
+                }
+            })?;
             transport.stream_receive_window(value);
         }
         if let Some(bytes) = self.receive_window {
-            let value =
-                quinn::VarInt::try_from(bytes).map_err(|error| AioductError::InvalidConfig {
+            let value = quinn_proto::VarInt::try_from(bytes).map_err(|error| {
+                AioductError::InvalidConfig {
                     field: "http3.receive_window",
                     message: format!("exceeds QUIC VarInt range: {error}"),
-                })?;
+                }
+            })?;
             transport.receive_window(value);
         }
         if let Some(bytes) = self.send_window {
@@ -324,7 +329,7 @@ impl Http3Config {
         if let Some(timeout) = self.max_idle_timeout {
             let idle = timeout
                 .map(|duration| {
-                    quinn::IdleTimeout::try_from(duration).map_err(|error| {
+                    quinn_proto::IdleTimeout::try_from(duration).map_err(|error| {
                         AioductError::InvalidConfig {
                             field: "http3.max_idle_timeout",
                             message: format!("exceeds QUIC VarInt range: {error}"),
@@ -335,10 +340,10 @@ impl Http3Config {
             transport.max_idle_timeout(idle);
         }
         if let Some(count) = self.max_concurrent_bidi_streams {
-            transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(count));
+            transport.max_concurrent_bidi_streams(quinn_proto::VarInt::from_u32(count));
         }
         if let Some(count) = self.max_concurrent_uni_streams {
-            transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(count));
+            transport.max_concurrent_uni_streams(quinn_proto::VarInt::from_u32(count));
         }
         if let Some(rtt) = self.initial_rtt {
             transport.initial_rtt(rtt);
@@ -347,7 +352,7 @@ impl Http3Config {
             transport.initial_mtu(mtu);
         }
         if let Some(enabled) = self.enable_mtu_discovery {
-            transport.mtu_discovery_config(enabled.then(quinn::MtuDiscoveryConfig::default));
+            transport.mtu_discovery_config(enabled.then(quinn_proto::MtuDiscoveryConfig::default));
         }
         if let Some(size) = self.datagram_receive_buffer_size {
             transport.datagram_receive_buffer_size(size);
@@ -366,7 +371,7 @@ mod tests {
     #[test]
     fn default_config_applies_without_error() {
         let config = Http3Config::new();
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = quinn_proto::TransportConfig::default();
         config.apply(&mut transport).unwrap();
     }
 
@@ -390,7 +395,7 @@ mod tests {
             .enable_mtu_discovery(true)
             .datagram_receive_buffer_size(Some(65536))
             .datagram_send_buffer_size(65536);
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = quinn_proto::TransportConfig::default();
         config.apply(&mut transport).unwrap();
     }
 
@@ -401,7 +406,7 @@ mod tests {
             .max_idle_timeout(None)
             .enable_mtu_discovery(false)
             .datagram_receive_buffer_size(None);
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = quinn_proto::TransportConfig::default();
         config.apply(&mut transport).unwrap();
     }
 
@@ -487,7 +492,7 @@ mod tests {
         ] {
             let config = Http3Config::new().max_idle_timeout(valid);
             config.validate().unwrap();
-            let mut transport = quinn::TransportConfig::default();
+            let mut transport = quinn_proto::TransportConfig::default();
             config.apply(&mut transport).unwrap();
         }
         assert!(matches!(
@@ -540,7 +545,7 @@ mod tests {
             })
         ));
 
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = quinn_proto::TransportConfig::default();
         assert!(matches!(
             Http3Config::new().initial_mtu(1199).apply(&mut transport),
             Err(AioductError::InvalidConfig {
@@ -558,7 +563,7 @@ mod tests {
     #[test]
     fn min_concurrent_uni_streams_accepts_three() {
         let config = Http3Config::new().max_concurrent_uni_streams(3);
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = quinn_proto::TransportConfig::default();
         config.apply(&mut transport).unwrap();
     }
 }

@@ -81,7 +81,7 @@ struct Service {
     client: TokioClient,
     key: PoolKey,
     a: Member,
-    peer: h3_transport::ClientEndpoint,
+    peer: h3_transport::test_peer::TestPeer,
 }
 
 type Peer = ::h3::server::Connection<h3_quinn::Connection, Bytes>;
@@ -92,7 +92,7 @@ impl Service {
         Self::with_peer(cap, streams, peer)
     }
 
-    fn with_peer(cap: usize, streams: usize, peer: h3_transport::ClientEndpoint) -> Self {
+    fn with_peer(cap: usize, streams: usize, peer: h3_transport::test_peer::TestPeer) -> Self {
         let address = peer.local_addr().unwrap();
         let key = h3_key(&format!("localhost:{}", address.port()));
         let client = TokioClient::builder()

@@ -141,13 +141,14 @@ let resp = client.get("https://httpbin.org/get")?.send().await?;
 | `dot`     | Runtime-agnostic DNS-over-TLS (implies `dns`, `rustls`)   | Stable |
 | `tower`   | Tower `Service` and `Layer` integration | Stable      |
 | `tracing` | Transport tracing diagnostics         | Stable       |
-| `http3`   | HTTP/3 via aioduct's pure Sans-IO `h3_proto` engine and [quinn](https://crates.io/crates/quinn); works with `tokio` or `smol`, `rustls`, and one rustls provider | Experimental |
+| `http3`   | HTTP/3 via aioduct's pure Sans-IO `h3_proto` engine and thin QUIC driver over [quinn-proto](https://crates.io/crates/quinn-proto) + [quinn-udp](https://crates.io/crates/quinn-udp); works with `tokio` or `smol`, `rustls`, and one rustls provider | Experimental |
 
 At least one runtime feature must be enabled or compilation will fail. When `rustls` is enabled, choose exactly one of `rustls-ring` or `rustls-aws-lc-rs`. The `native-tls` backend name is reserved for possible future OpenSSL/native TLS support and is not implemented today.
 
 HTTP/3 runs aioduct's in-house, zero-`unsafe` Sans-IO HTTP/3 + QPACK protocol
-engine directly over `quinn` with no runtime dependency on the upstream `h3`
-crate. Deferred capabilities fail closed until they can be implemented with
+engine and multi-runtime QUIC async driver directly over `quinn-proto` and
+`quinn-udp` with no runtime dependency on the upstream `quinn` or `h3`
+crates. Deferred capabilities fail closed until they can be implemented with
 complete validation and stream-lifecycle guarantees; see the
 [HTTP/3 limitations](https://adamcavendish.github.io/aioduct/http3.html#deferred-protocol-capabilities).
 
@@ -431,7 +432,7 @@ HttpEngine<R, C, O, LocalMode>  ← compio (R: RuntimeLocal, C: ConnectorLocal, 
   ├── RequestBuilder<'a, R, C, O, M>
   │                           ← fluent APIs (headers, body, auth, query, timeout)
   ├── ConnectionPool          ← keyed by origin, protocol, route, address, H3 endpoint
-  ├── TLS (rustls)            ← async handshake, ALPN → h1/h2; Quinn for h3
+  ├── TLS (rustls)            ← async handshake, ALPN → h1/h2; quinn-proto for h3
   ├── ConnectorSend / ConnectorLocal  ← pre-resolved socket connection and config
   └── Runtime traits
        ├── RuntimeCompletion  ← base: now, system_time, sleep, sleep_until, and block_on

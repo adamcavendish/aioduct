@@ -275,7 +275,7 @@ where
         };
         let mut upload = super::request_open::OpeningBody::prepare(request, return_to);
         let sender = connection_owner.clone_raw();
-        let quinn = lifecycle.quinn.clone();
+        let driver = lifecycle.driver.clone();
         let submitted_stream_id = Arc::new(AtomicU64::new(NO_SUBMITTED_STREAM));
         let opening_submitted_stream_id = Arc::clone(&submitted_stream_id);
         // Register before returning a future. A caller that never polls it must
@@ -306,8 +306,8 @@ where
                     }
                 }
             };
-            let opened = match super::lifecycle::until_quinn_ends(
-                &quinn,
+            let opened = match super::lifecycle::until_driver_ends(
+                &driver,
                 sender.open_request(
                     wire_frame,
                     method,
@@ -694,8 +694,8 @@ impl<'a> ExchangeFailureContext<'a> {
         //# contained in the GOAWAY frame, those requests will not be
         //# processed.  Clients can safely retry unprocessed requests on a
         //# different HTTP connection.
-        if let Some(protocol) = error.http_protocol()
-            && let Some(promoted) = resolve_goaway_promotion(
+        if let Some(protocol) = error.http_protocol() {
+            if let Some(promoted) = resolve_goaway_promotion(
                 protocol,
                 self.stream_id,
                 self.control_sync,
@@ -704,8 +704,24 @@ impl<'a> ExchangeFailureContext<'a> {
                 |proto| proto.is_h3_connection_unusable() && self.lifecycle.cause().is_none(),
             )
             .await
-        {
-            return h3_protocol_error(operation, promoted);
+            {
+                return h3_protocol_error(operation, promoted);
+            }
+            if matches!(protocol, HttpProtocolError::QuicDriver { .. })
+                && self.lifecycle.cause().is_none()
+            {
+                // `EndpointDriver::teardown` can wake `driver.terminated()`
+                // before `ConnectionDriver` drains a buffered peer close
+                // (such as `H3_VERSION_FALLBACK`) from `inbox` into
+                // `lifecycle.cause()`. Sync once with the H3 supervisor before
+                // surfacing `QuicDriver`.
+                self.control_sync.sync().await;
+                if let Some(cause) = self.lifecycle.cause()
+                    && should_replace_with_driver_cause(protocol, &cause)
+                {
+                    return h3_protocol_error(operation, cause);
+                }
+            }
         }
         error
     }
@@ -781,7 +797,7 @@ impl<'a> ExchangeFailureContext<'a> {
 }
 
 /// Consult the persisted transport cause only on the error path, resolve
-/// Quinn's endpoint-drop diagnostic before formatting, and apply the operation
+/// endpoint/driver loss diagnostics before formatting, and apply the operation
 /// prefix to the winning [`HttpProtocolError`].
 pub(super) fn prefer_driver_error(
     operation: H3Operation,
@@ -798,7 +814,7 @@ pub(super) fn prefer_driver_error(
                         protocol
                     }
                 } else {
-                    super::lifecycle::prefer_quinn_cause(protocol, &lifecycle.quinn)
+                    super::lifecycle::prefer_driver_cause(protocol, &lifecycle.driver)
                 }
             } else {
                 protocol
@@ -1133,10 +1149,10 @@ pub(super) fn h3_protocol_error(operation: H3Operation, cause: HttpProtocolError
 }
 
 #[cfg(all(test, feature = "http3", feature = "rustls"))]
-fn h3_stopped_error(error: quinn::StoppedError) -> AioductError {
+fn h3_stopped_error(err: quinn_proto::ConnectionError) -> AioductError {
     h3_protocol_error(
         H3Operation::SendData,
-        super::error::from_quinn_stopped_error(error),
+        super::error::from_quic_connection_error(err),
     )
 }
 
@@ -1192,31 +1208,24 @@ mod tests {
         use std::io::ErrorKind;
         use std::sync::Arc;
 
-        use quinn::{ConnectionError as QuinnConnectionError, TransportErrorCode};
+        use quinn_proto::{ConnectionError as QuinnConnectionError, TransportErrorCode};
 
-        use super::super::driver::{Driver, DriverTermination};
         use super::super::lifecycle::{Lifecycle, transport_cause};
         use crate::QuicDriverErrorKind;
+        use crate::quic::driver_state::{Driver, DriverTermination};
         use crate::runtime::task_group::TaskGroup;
 
         let driver = Driver::endpoint();
         driver.record_for_test(DriverTermination::EndpointLost(Arc::new(
-            DriverTermination::Io(Arc::new(std::io::Error::from(ErrorKind::HostUnreachable))),
+            DriverTermination::Io(std::io::Error::from(ErrorKind::HostUnreachable)),
         )));
         let lifecycle = Lifecycle::new(driver, TaskGroup::default());
 
-        let mut dropped =
-            QuinnConnectionError::TransportError(TransportErrorCode::INTERNAL_ERROR.into());
-        let QuinnConnectionError::TransportError(transport) = &mut dropped else {
-            unreachable!()
-        };
-        transport.reason = "endpoint driver future was dropped".into();
-
-        // Unprefixed transport error promoted by EndpointLost must preserve the
+        // Unprefixed local close promoted by EndpointLost must preserve the
         // operation context on the winning QuicDriver error.
         let promoted = prefer_driver_error(
             H3Operation::ReceiveResponse,
-            AioductError::HttpProtocol(transport_cause(dropped)),
+            AioductError::HttpProtocol(transport_cause(QuinnConnectionError::LocallyClosed)),
             &lifecycle,
         );
         assert!(
@@ -1320,7 +1329,7 @@ mod tests {
         let admission = super::super::admission::Admission::default();
         let control_sync = ControlSync::default();
         let lifecycle = super::super::lifecycle::Lifecycle::new(
-            super::super::driver::Driver::endpoint().connection(),
+            crate::quic::driver_state::Driver::endpoint().connection(),
             crate::runtime::task_group::TaskGroup::default(),
         );
         let ctx = |stream_id: u64| ExchangeFailureContext {
@@ -1518,7 +1527,7 @@ mod tests {
         // close with `lifecycle.cause() == None` must still sync via
         // `control_sync` so a concurrent fatal cause is never masked.
         let racing_lifecycle = super::super::lifecycle::Lifecycle::new(
-            super::super::driver::Driver::endpoint().connection(),
+            crate::quic::driver_state::Driver::endpoint().connection(),
             crate::runtime::task_group::TaskGroup::default(),
         );
         let racing_sync = ControlSync::default();
@@ -1578,7 +1587,7 @@ mod tests {
     #[test]
     fn prefer_driver_error_preserves_goaway_and_local_protocol_errors_over_graceful_close() {
         let graceful_lifecycle = super::super::lifecycle::Lifecycle::new(
-            super::super::driver::Driver::endpoint().connection(),
+            crate::quic::driver_state::Driver::endpoint().connection(),
             crate::runtime::task_group::TaskGroup::default(),
         );
         graceful_lifecycle.terminate_with(
@@ -1642,7 +1651,7 @@ mod tests {
         }
 
         let fatal_lifecycle = super::super::lifecycle::Lifecycle::new(
-            super::super::driver::Driver::endpoint().connection(),
+            crate::quic::driver_state::Driver::endpoint().connection(),
             crate::runtime::task_group::TaskGroup::default(),
         );
         fatal_lifecycle.terminate_with(
@@ -1750,7 +1759,7 @@ mod tests {
         let control_sync = ControlSync::default();
         control_sync.finish();
         let lifecycle = super::super::lifecycle::Lifecycle::new(
-            super::super::driver::Driver::endpoint().connection(),
+            crate::quic::driver_state::Driver::endpoint().connection(),
             crate::runtime::task_group::TaskGroup::default(),
         );
         let opening_ctx = ExchangeFailureContext {
@@ -1795,7 +1804,7 @@ mod tests {
         let control_sync = ControlSync::default();
         control_sync.finish();
         let lifecycle = super::super::lifecycle::Lifecycle::new(
-            super::super::driver::Driver::endpoint().connection(),
+            crate::quic::driver_state::Driver::endpoint().connection(),
             crate::runtime::task_group::TaskGroup::default(),
         );
         let make_rx = || {
@@ -1895,7 +1904,7 @@ mod tests {
     }
 
     #[test]
-    fn h3_and_quinn_report_the_same_endpoint_disposition() {
+    fn h3_and_quic_report_the_same_endpoint_disposition() {
         for (code, endpoint_failure) in [
             (0x100, false), // H3_NO_ERROR
             (0x40, false),  // second reserved code
@@ -1907,11 +1916,12 @@ mod tests {
             (0x202, true),  // QPACK_DECODER_STREAM_ERROR
             (0x33, true),   // H3_DATAGRAM_ERROR
         ] {
-            let cause = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
-                error_code: quinn::VarInt::from_u32(code),
-                reason: Bytes::from_static(b"peer close"),
-            });
-            let stopped = h3_stopped_error(quinn::StoppedError::ConnectionLost(cause.clone()));
+            let cause =
+                quinn_proto::ConnectionError::ApplicationClosed(quinn_proto::ApplicationClose {
+                    error_code: quinn_proto::VarInt::from_u32(code),
+                    reason: Bytes::from_static(b"peer close"),
+                });
+            let stopped = h3_stopped_error(cause.clone());
             assert!(matches!(
                 stopped.http_protocol(),
                 Some(HttpProtocolError::Http3Connection {
@@ -2181,9 +2191,9 @@ mod tests {
 
     #[test]
     fn remote_quic_connection_closed_maps_to_remote_quic_transport_error() {
-        let mapped = super::super::error::from_quinn_connection_error(
-            quinn::ConnectionError::ConnectionClosed(quinn::ConnectionClose {
-                error_code: quinn::TransportErrorCode::PROTOCOL_VIOLATION,
+        let mapped = super::super::error::from_quic_connection_error(
+            quinn_proto::ConnectionError::ConnectionClosed(quinn_proto::ConnectionClose {
+                error_code: quinn_proto::TransportErrorCode::PROTOCOL_VIOLATION,
                 frame_type: None,
                 reason: bytes::Bytes::new(),
             }),

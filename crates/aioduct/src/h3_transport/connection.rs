@@ -1,5 +1,5 @@
 //! Native HTTP/3 client connection, driver, and bidirectional request streams
-//! built directly on pure Sans-IO [`crate::h3_proto`] over `quinn::Connection`.
+//! built directly on pure Sans-IO [`crate::h3_proto`] over [`crate::quic`].
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -71,9 +71,8 @@ mod native {
 
     use bytes::Bytes;
     use futures_util::ready;
-    use futures_util::stream::{self, Stream, StreamExt as _};
     use http::Method;
-    use quinn::{AcceptBi, AcceptUni, ReadError, VarInt, WriteError};
+    use quinn_proto::{ConnectionError, VarInt};
 
     use crate::error::AioductError;
     use crate::h3_proto::control::{
@@ -87,28 +86,18 @@ mod native {
     use crate::h3_proto::stream::{ResponseEvent, ResponseStream};
     use crate::h3_transport::admission::Admission;
     use crate::h3_transport::control_sync::{ControlSync, ControlSyncPollGuard, SignalEvent};
-    use crate::h3_transport::driver::DriverTermination;
-    use crate::h3_transport::endpoint::{Connection as TrackedConnection, ConnectionOwner};
-    use crate::h3_transport::error::{
-        from_quinn_connection_error, from_quinn_stopped_error, map_h3_stream_reset,
-    };
-    use crate::h3_transport::lifecycle::quinn_cause;
+    use crate::h3_transport::error::{from_quic_connection_error, map_h3_stream_reset};
+    use crate::h3_transport::lifecycle::established_driver_cause;
     use crate::h3_transport::request::resolve_goaway_promotion;
+    use crate::quic::driver_state::DriverTermination;
+    use crate::quic::{
+        FinishRejection, QuicAcceptBi, QuicAcceptUni, QuicClosed, QuicConnection, QuicRecvStream,
+        QuicSendStream, QuicStopped, ReadRejection, WriteRejection,
+    };
     use crate::{HttpProtocolError, PeerOrigin};
 
     use super::WriteProgress;
 
-    type BoxStreamSync<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + Sync + 'a>>;
-    type StopFuture = Pin<
-        Box<
-            dyn Future<Output = Result<Option<VarInt>, quinn::StoppedError>>
-                + Send
-                + Sync
-                + 'static,
-        >,
-    >;
-    type ClosedFuture =
-        Pin<Box<dyn Future<Output = quinn::ConnectionError> + Send + Sync + 'static>>;
     type NotifyFuture = Pin<Box<dyn Future<Output = ()> + Send + Sync + 'static>>;
 
     /// Sentinel stored in `SharedState::goaway_id` when no peer `GOAWAY` has
@@ -181,10 +170,7 @@ mod native {
     }
 
     struct SharedState {
-        // Declare native Quinn handle BEFORE `_owner` so `quinn::Connection`
-        // drops before the endpoint's disposal receipt fires.
-        connection: quinn::Connection,
-        _owner: ConnectionOwner,
+        connection: QuicConnection,
         admission: Admission,
         control_sync: ControlSync,
         peer_settings: parking_lot::Mutex<PeerSettings>,
@@ -229,9 +215,9 @@ mod native {
         }
 
         /// Persist a local protocol-triggered QUIC connection close BEFORE
-        /// closing Quinn so `H3ClientDriver` and sibling streams observe the
+        /// closing QUIC so `H3ClientDriver` and sibling streams observe the
         /// exact protocol error instead of `QuicClosed::LocallyClosed`. Only
-        /// the winning caller closes Quinn so wire and local codes stay
+        /// the winning caller closes QUIC so wire and local codes stay
         /// consistent under concurrent closes.
         fn close_with(&self, close: H3ConnectionClose) -> HttpProtocolError {
             let code = close.code;
@@ -239,7 +225,7 @@ mod native {
             let proto = close.into_protocol_error();
             if self.local_close.set(proto.clone()).is_ok() {
                 self.connection
-                    .close(quinn_varint(code.value()), reason.as_bytes());
+                    .close(quic_varint(code.value()), reason.as_bytes());
                 proto
             } else {
                 self.local_close.get().cloned().unwrap_or(proto)
@@ -271,28 +257,28 @@ mod native {
             fallback
         }
 
-        fn resolve_connection_error(&self, err: quinn::ConnectionError) -> HttpProtocolError {
-            self.prefer_local_close(from_quinn_connection_error(err))
+        fn resolve_connection_error(&self, err: ConnectionError) -> HttpProtocolError {
+            self.prefer_local_close(from_quic_connection_error(err))
         }
 
-        fn map_read_error(&self, error: ReadError) -> HttpProtocolError {
+        fn map_read_rejection(&self, error: ReadRejection) -> HttpProtocolError {
             match error {
-                ReadError::Reset(code) => map_h3_stream_reset(code.into_inner()),
-                ReadError::ConnectionLost(cause) => self.resolve_connection_error(cause),
-                other => HttpProtocolError::Http3Stream {
+                ReadRejection::Reset(code) => map_h3_stream_reset(code.into_inner()),
+                ReadRejection::ConnectionLost(cause) => self.resolve_connection_error(cause),
+                ReadRejection::ClosedStream => HttpProtocolError::Http3Stream {
                     code: None,
-                    message: other.to_string(),
+                    message: "closed stream".to_owned(),
                 },
             }
         }
 
-        fn map_write_error(&self, error: WriteError) -> HttpProtocolError {
+        fn map_write_rejection(&self, error: WriteRejection) -> HttpProtocolError {
             match error {
-                WriteError::Stopped(code) => map_h3_stream_reset(code.into_inner()),
-                WriteError::ConnectionLost(cause) => self.resolve_connection_error(cause),
-                other => HttpProtocolError::Http3Stream {
+                WriteRejection::Stopped(code) => map_h3_stream_reset(code.into_inner()),
+                WriteRejection::ConnectionLost(cause) => self.resolve_connection_error(cause),
+                WriteRejection::ClosedStream => HttpProtocolError::Http3Stream {
                     code: None,
-                    message: other.to_string(),
+                    message: "closed stream".to_owned(),
                 },
             }
         }
@@ -364,7 +350,7 @@ mod native {
     }
 
     /// Cloneable HTTP/3 client sender handle backed directly by
-    /// `quinn::Connection` and `h3_proto`.
+    /// [`QuicConnection`] and `h3_proto`.
     #[derive(Clone)]
     pub(crate) struct H3ClientSender {
         shared: Arc<SharedState>,
@@ -392,7 +378,10 @@ mod native {
             &self,
             outcome: Arc<DriverTermination>,
         ) -> HttpProtocolError {
-            self.shared.prefer_local_close(quinn_cause(outcome))
+            self.shared.prefer_local_close(established_driver_cause(
+                outcome,
+                self.shared.connection.close_reason(),
+            ))
         }
 
         #[cfg(all(test, feature = "tokio"))]
@@ -502,7 +491,7 @@ mod native {
                 }));
             };
             let first_headers = write_progress.first_headers();
-            let stopped: StopFuture = Box::pin(send.stopped());
+            let stopped = send.stopped();
 
             Ok(OpenedRequest {
                 send: H3RequestSendStream {
@@ -532,7 +521,7 @@ mod native {
 
         async fn write_request_headers_frame(
             &self,
-            send: &mut quinn::SendStream,
+            send: &mut QuicSendStream,
             wire_frame: &[u8],
             stream_id: u64,
             write_progress: &WriteProgress,
@@ -542,9 +531,9 @@ mod native {
             enum OpenWriteOutcome {
                 Immediate(OpenRejection),
                 UnsentAdmission(HttpProtocolError),
-                UnsentConnectionLost(quinn::ConnectionError),
-                UnsentWriteError(WriteError),
-                NeedsGoawayCheck(WriteError),
+                UnsentConnectionLost(ConnectionError),
+                UnsentWriteRejection(WriteRejection),
+                NeedsGoawayCheck(WriteRejection),
             }
 
             let mut written_total = 0usize;
@@ -561,13 +550,15 @@ mod native {
                                 .map_err(OpenWriteOutcome::UnsentAdmission)?
                         ) {
                             Ok(n) => n,
-                            Err(WriteError::ConnectionLost(cause)) => {
+                            Err(WriteRejection::ConnectionLost(cause)) => {
                                 return Poll::Ready(Err(OpenWriteOutcome::UnsentConnectionLost(
                                     cause,
                                 )));
                             }
                             Err(error) => {
-                                return Poll::Ready(Err(OpenWriteOutcome::UnsentWriteError(error)));
+                                return Poll::Ready(Err(OpenWriteOutcome::UnsentWriteRejection(
+                                    error,
+                                )));
                             }
                         }
                     } else {
@@ -603,13 +594,13 @@ mod native {
                         let resolved = self.shared.promote_goaway_if_excluded(mapped, None).await;
                         return Err(OpenRejection::Unsent(resolved));
                     }
-                    Err(OpenWriteOutcome::UnsentWriteError(error)) => {
-                        let mapped = self.shared.map_write_error(error);
+                    Err(OpenWriteOutcome::UnsentWriteRejection(error)) => {
+                        let mapped = self.shared.map_write_rejection(error);
                         let resolved = self.shared.promote_goaway_if_excluded(mapped, None).await;
                         return Err(OpenRejection::Unsent(resolved));
                     }
                     Err(OpenWriteOutcome::NeedsGoawayCheck(error)) => {
-                        let mapped = self.shared.map_write_error(error);
+                        let mapped = self.shared.map_write_rejection(error);
                         let resolved = self
                             .shared
                             .promote_goaway_if_excluded(mapped, Some(stream_id))
@@ -635,8 +626,8 @@ mod native {
     }
 
     struct OpenStreamParts {
-        send: quinn::SendStream,
-        recv: quinn::RecvStream,
+        send: QuicSendStream,
+        recv: QuicRecvStream,
         #[cfg(all(test, feature = "tokio"))]
         active: ActiveStreamGuard,
     }
@@ -647,7 +638,7 @@ mod native {
 
     impl Drop for OpenStreamGuard {
         fn drop(&mut self) {
-            let code = quinn_varint(H3ErrorCode::H3_REQUEST_CANCELLED.value());
+            let code = quic_varint(H3ErrorCode::H3_REQUEST_CANCELLED.value());
             if let Some(mut parts) = self.parts.take() {
                 let _ = parts.send.reset(code);
                 let _ = parts.recv.stop(code);
@@ -659,10 +650,9 @@ mod native {
 
     /// Outgoing half of an HTTP/3 request stream.
     pub(in crate::h3_transport) struct H3RequestSendStream {
-        stream: quinn::SendStream,
+        stream: QuicSendStream,
         write_progress: WriteProgress,
         closed: bool,
-        // Keep last so `stream` drops before `shared`'s endpoint receipt.
         shared: Arc<SharedState>,
     }
 
@@ -703,11 +693,11 @@ mod native {
                             },
                         ))),
                         Ok(n) => Poll::Ready(Ok(n)),
-                        Err(WriteError::Stopped(code)) => Poll::Ready(Err(
+                        Err(WriteRejection::Stopped(code)) => Poll::Ready(Err(
                             StreamWriteRejection::PeerStopped(H3ErrorCode(code.into_inner())),
                         )),
                         Err(error) => Poll::Ready(Err(StreamWriteRejection::Transport(
-                            self.shared.map_write_error(error),
+                            self.shared.map_write_rejection(error),
                         ))),
                     }
                 })
@@ -728,12 +718,18 @@ mod native {
                     self.closed = true;
                     Ok(())
                 }
-                Err(error) => Err(StreamWriteRejection::Transport(
-                    HttpProtocolError::Http3Stream {
-                        code: None,
-                        message: error.to_string(),
-                    },
+                Err(FinishRejection::Stopped(code)) => Err(StreamWriteRejection::PeerStopped(
+                    H3ErrorCode(code.into_inner()),
                 )),
+                Err(FinishRejection::ClosedStream) => {
+                    self.closed = true;
+                    Err(StreamWriteRejection::Transport(
+                        HttpProtocolError::Http3Stream {
+                            code: None,
+                            message: "closed stream".to_owned(),
+                        },
+                    ))
+                }
             }
         }
 
@@ -743,7 +739,7 @@ mod native {
                 return;
             }
             self.closed = true;
-            let _ = self.stream.reset(quinn_varint(code.value()));
+            let _ = self.stream.reset(quic_varint(code.value()));
         }
     }
 
@@ -752,41 +748,35 @@ mod native {
             if !self.closed {
                 let _ = self
                     .stream
-                    .reset(quinn_varint(H3ErrorCode::H3_REQUEST_CANCELLED.value()));
+                    .reset(quic_varint(H3ErrorCode::H3_REQUEST_CANCELLED.value()));
             }
         }
     }
 
-    /// Owns the `quinn::SendStream::stopped()` future alongside the connection
-    /// receipt so the upload task can race writes against peer `STOP_SENDING`
-    /// and wait for final QUIC delivery ACK after `SendStream` finishes.
+    /// Owns the [`QuicStopped`] future alongside the connection receipt so the
+    /// upload task can race writes against peer `STOP_SENDING` and wait for
+    /// final QUIC delivery ACK after `QuicSendStream` finishes.
     pub(in crate::h3_transport) struct StoppedWatcher {
-        stopped: StopFuture,
+        stopped: QuicStopped,
         #[cfg(all(test, feature = "tokio"))]
         _active: ActiveStreamGuard,
-        // Keep last so `stopped` drops before `shared`'s endpoint receipt.
         shared: Arc<SharedState>,
     }
 
     impl StoppedWatcher {
         pub(in crate::h3_transport) fn resolve_error(
             &self,
-            error: quinn::StoppedError,
+            cause: ConnectionError,
         ) -> HttpProtocolError {
-            match error {
-                quinn::StoppedError::ConnectionLost(cause) => {
-                    self.shared.resolve_connection_error(cause)
-                }
-                other => from_quinn_stopped_error(other),
-            }
+            self.shared.resolve_connection_error(cause)
         }
     }
 
     impl Future for StoppedWatcher {
-        type Output = Result<Option<VarInt>, quinn::StoppedError>;
+        type Output = Result<Option<VarInt>, ConnectionError>;
 
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            self.stopped.as_mut().poll(cx)
+            Pin::new(&mut self.stopped).poll(cx)
         }
     }
 
@@ -797,14 +787,13 @@ mod native {
     }
 
     /// Incoming half of an HTTP/3 request stream backed directly by
-    /// `quinn::RecvStream` and pure Sans-IO [`ResponseStream`].
+    /// [`QuicRecvStream`] and pure Sans-IO [`ResponseStream`].
     pub(in crate::h3_transport) struct H3RequestRecvStream {
-        stream: quinn::RecvStream,
+        stream: QuicRecvStream,
         proto: ResponseStream,
         pending: Bytes,
         eof: bool,
         closed: bool,
-        // Keep last so `stream` drops before `shared`'s endpoint receipt.
         shared: Arc<SharedState>,
     }
 
@@ -814,7 +803,7 @@ mod native {
                 return;
             }
             self.closed = true;
-            let _ = self.stream.stop(quinn_varint(code.value()));
+            let _ = self.stream.stop(quic_varint(code.value()));
         }
 
         fn handle_rejection(&mut self, rejection: H3StreamRejection) -> AioductError {
@@ -857,7 +846,7 @@ mod native {
                 if self.eof {
                     return Poll::Ready(Ok(None));
                 }
-                // Quinn documents `read_chunk` as cancellation-safe.
+                // `QuicRecvStream::poll_read_chunk` is cancellation-safe.
                 match ready!(poll_read_chunk(&mut self.stream, cx)) {
                     Ok(Some(chunk)) => {
                         self.pending = chunk.bytes;
@@ -874,7 +863,7 @@ mod native {
                         self.eof = true;
                         self.closed = true;
                         return Poll::Ready(Err(AioductError::HttpProtocol(
-                            self.shared.map_read_error(error),
+                            self.shared.map_read_rejection(error),
                         )));
                     }
                 }
@@ -887,48 +876,49 @@ mod native {
             if !self.closed {
                 let _ = self
                     .stream
-                    .stop(quinn_varint(H3ErrorCode::H3_REQUEST_CANCELLED.value()));
+                    .stop(quic_varint(H3ErrorCode::H3_REQUEST_CANCELLED.value()));
             }
         }
     }
 
     /// Owns the client's outgoing HTTP/3 control stream and guarantees QUIC is
-    /// closed with `H3_NO_ERROR` BEFORE `quinn::SendStream::drop` runs so an
+    /// closed with `H3_NO_ERROR` BEFORE [`QuicSendStream::drop`] runs so an
     /// abandoned setup or retired driver never transmits `STREAM(FIN)` on the
     /// critical control stream (RFC 9114 §6.2.1).
     struct ControlSendGuard {
-        stream: quinn::SendStream,
-        connection: quinn::Connection,
+        stream: QuicSendStream,
+        connection: QuicConnection,
     }
 
     impl Drop for ControlSendGuard {
         fn drop(&mut self) {
             if self.connection.close_reason().is_none() {
                 self.connection.close(
-                    quinn_varint(H3ErrorCode::H3_NO_ERROR.value()),
+                    quic_varint(H3ErrorCode::H3_NO_ERROR.value()),
                     b"HTTP/3 control stream closed",
                 );
             }
         }
     }
 
-    /// Connection-level HTTP/3 driver monitoring incoming bidirectional streams,
-    /// peer unidirectional control and QPACK streams, outgoing control stream
-    /// closure, sender keep-alive drop, and QUIC connection closure.
+    /// Connection-level HTTP/3 supervisor monitoring incoming bidirectional
+    /// streams, peer unidirectional control and QPACK streams, outgoing control
+    /// stream closure, sender keep-alive drop, and QUIC connection closure.
+    ///
+    /// Attached directly onto [`QuicConnection`]'s single background driver task
+    /// in production so each HTTP/3 connection runs one unified async task.
     pub(in crate::h3_transport) struct H3ClientDriver {
-        // Keep native Quinn streams/futures declared before `shared` (which owns
-        // `ConnectionOwner`) so every native QUIC handle drops before the receipt.
         // Held open for the connection lifetime per RFC 9114 §6.2.1.
         _ctrl_send: ControlSendGuard,
-        ctrl_send_stopped: StopFuture,
-        incoming_bidi: BoxStreamSync<'static, <AcceptBi<'static> as Future>::Output>,
-        incoming_uni: BoxStreamSync<'static, <AcceptUni<'static> as Future>::Output>,
-        pending_uni: Vec<(quinn::RecvStream, UniStreamHeaderDecoder)>,
-        peer_control: Option<(quinn::RecvStream, ControlStreamState)>,
-        peer_qpack_encoder: Option<(quinn::RecvStream, EncoderStreamValidator)>,
-        peer_qpack_decoder: Option<(quinn::RecvStream, DecoderStreamValidator)>,
+        ctrl_send_stopped: QuicStopped,
+        incoming_bidi: QuicAcceptBi,
+        incoming_uni: QuicAcceptUni,
+        pending_uni: Vec<(QuicRecvStream, UniStreamHeaderDecoder)>,
+        peer_control: Option<(QuicRecvStream, ControlStreamState)>,
+        peer_qpack_encoder: Option<(QuicRecvStream, EncoderStreamValidator)>,
+        peer_qpack_decoder: Option<(QuicRecvStream, DecoderStreamValidator)>,
         peer_uni_streams: PeerUniStreams,
-        connection_closed: ClosedFuture,
+        connection_closed: QuicClosed,
         all_senders_dropped: NotifyFuture,
         shared: Arc<SharedState>,
     }
@@ -937,25 +927,18 @@ mod native {
         /// Open and send the client HTTP/3 control stream preface (`0x00` +
         /// `SETTINGS`), returning `(H3ClientDriver, H3ClientSender)` without
         /// waiting for the server's `SETTINGS` frame (RFC 9114 §§6.2.1, 7.2.4).
-        ///
-        /// Callers must drive the returned `H3ClientDriver` concurrently (as
-        /// `PreparedH3Connection::activate` does) before sending requests whose
-        /// failures may synchronize with peer `GOAWAY` via `ControlSync`.
         pub(in crate::h3_transport) async fn new(
-            tracked: &TrackedConnection,
+            connection: &QuicConnection,
             max_field_section_size: u64,
             now: fn() -> Instant,
         ) -> Result<(Self, H3ClientSender), HttpProtocolError> {
-            // Declare `owner` BEFORE `connection` so locals drop in reverse
-            // order (`connection` drops before `owner`) on early return or drop.
-            let owner = tracked.owner.clone();
-            let connection = (**tracked).clone();
+            let connection = connection.clone();
 
             let mut ctrl_send = ControlSendGuard {
                 stream: connection
                     .open_uni()
                     .await
-                    .map_err(from_quinn_connection_error)?,
+                    .map_err(from_quic_connection_error)?,
                 connection: connection.clone(),
             };
             let preface = LocalSettings {
@@ -971,18 +954,18 @@ mod native {
                 })
                 .await
                 .map_err(|err| match err {
-                    WriteError::ConnectionLost(cause) => from_quinn_connection_error(cause),
-                    WriteError::Stopped(_) => {
+                    WriteRejection::ConnectionLost(cause) => from_quic_connection_error(cause),
+                    WriteRejection::Stopped(_) => {
                         let close = H3ConnectionClose::closed_critical_stream(
                             "peer sent STOP_SENDING on client control stream during setup",
                         );
-                        connection.close(quinn_varint(close.code.value()), close.reason.as_bytes());
+                        connection.close(quic_varint(close.code.value()), close.reason.as_bytes());
                         close.into_protocol_error()
                     }
-                    other => HttpProtocolError::Http3Connection {
+                    WriteRejection::ClosedStream => HttpProtocolError::Http3Connection {
                         origin: PeerOrigin::Local,
                         code: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
-                        message: other.to_string(),
+                        message: "HTTP/3 control stream closed during setup".to_owned(),
                     },
                 })?;
                 if written == 0 {
@@ -996,12 +979,11 @@ mod native {
                 offset += written;
             }
 
-            let ctrl_send_stopped: StopFuture = Box::pin(ctrl_send.stream.stopped());
+            let ctrl_send_stopped = ctrl_send.stream.stopped();
             let sender_drop = Arc::new(SignalEvent::new());
             let wait_drop = Arc::clone(&sender_drop);
             let shared = Arc::new(SharedState {
                 connection: connection.clone(),
-                _owner: owner,
                 admission: Admission::default(),
                 control_sync: ControlSync::default(),
                 peer_settings: parking_lot::Mutex::new(PeerSettings::default()),
@@ -1019,22 +1001,17 @@ mod native {
                 shared: Arc::clone(&shared),
                 _keep_alive: Arc::new(SenderKeepAlive { event: sender_drop }),
             };
-            let closed_conn = connection.clone();
             let driver = Self {
                 _ctrl_send: ctrl_send,
                 ctrl_send_stopped,
-                incoming_bidi: Box::pin(stream::unfold(connection.clone(), |conn| async {
-                    Some((conn.accept_bi().await, conn))
-                })),
-                incoming_uni: Box::pin(stream::unfold(connection, |conn| async {
-                    Some((conn.accept_uni().await, conn))
-                })),
+                incoming_bidi: connection.accept_bi(),
+                incoming_uni: connection.accept_uni(),
                 pending_uni: Vec::new(),
                 peer_control: None,
                 peer_qpack_encoder: None,
                 peer_qpack_decoder: None,
                 peer_uni_streams: PeerUniStreams::default(),
-                connection_closed: Box::pin(async move { closed_conn.closed().await }),
+                connection_closed: connection.closed(),
                 all_senders_dropped: Box::pin(async move { wait_drop.wait().await }),
                 shared,
             };
@@ -1081,7 +1058,7 @@ mod native {
         /// unidirectional streams and transition `Admission` to `Terminal`
         /// atomically without waking `ControlSync` waiters early.
         ///
-        /// Called when `TaskGroup` cancels the driver or Quinn's endpoint
+        /// Called when `TaskGroup` cancels the driver or the QUIC endpoint
         /// reports termination before `poll_drive` finishes, so buffered peer
         /// `GOAWAY`, control/QPACK protocol violations, and any previously
         /// recorded `local_close` (such as `H3_FRAME_ERROR`) are preserved and
@@ -1115,7 +1092,7 @@ mod native {
         }
 
         /// Close `Admission` with `fallback` (preferring any persisted
-        /// `local_close`) without polling Quinn streams—used only when
+        /// `local_close`) without polling QUIC streams—used only when
         /// `ActivatedDriver::drop` runs during an active stack unwind.
         pub(in crate::h3_transport) fn close_admission_without_drain(
             &mut self,
@@ -1132,7 +1109,7 @@ mod native {
         fn drain_peer_uni(
             &mut self,
             cx: &mut Context<'_>,
-            connection_lost: &mut Option<quinn::ConnectionError>,
+            connection_lost: &mut Option<ConnectionError>,
             max_steps: usize,
         ) -> Result<DrainStatus, HttpProtocolError> {
             let mut budget = max_steps;
@@ -1169,15 +1146,14 @@ mod native {
             let mut accept_budget = budget.min(sub_cap);
             if accept_budget == 0 {
                 // `incoming_uni` was not polled this turn, so schedule another
-                // pass instead of risking a parked `stream::unfold` without an
-                // active Quinn `AcceptUni` waker.
+                // pass so newly opened peer streams are accepted promptly.
                 status = DrainStatus::MoreWork;
             }
             let accept_start = accept_budget;
             while accept_budget > 0 {
-                match self.incoming_uni.poll_next_unpin(cx) {
+                match self.incoming_uni.poll_accept(cx) {
                     Poll::Pending => break,
-                    Poll::Ready(Some(Ok(recv))) => {
+                    Poll::Ready(Ok(recv)) => {
                         if self.pending_uni.len() >= MAX_PENDING_UNI_STREAMS {
                             return Err(self.shared.close_with(H3ConnectionClose::excessive_load(
                                 "peer exceeded maximum concurrent unclassified HTTP/3 unidirectional streams",
@@ -1189,16 +1165,9 @@ mod native {
                             status = DrainStatus::MoreWork;
                         }
                     }
-                    Poll::Ready(Some(Err(err))) => {
+                    Poll::Ready(Err(err)) => {
                         connection_lost.get_or_insert(err);
                         break;
-                    }
-                    Poll::Ready(None) => {
-                        return Err(HttpProtocolError::Http3Connection {
-                            origin: PeerOrigin::Local,
-                            code: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
-                            message: "HTTP/3 unidirectional accept stream ended".to_owned(),
-                        });
                     }
                 }
             }
@@ -1240,7 +1209,7 @@ mod native {
         }
 
         fn poll_inner(&mut self, cx: &mut Context<'_>) -> DriverPoll {
-            let mut connection_lost: Option<quinn::ConnectionError> = None;
+            let mut connection_lost: Option<ConnectionError> = None;
 
             // 1. Accept and drain peer unidirectional streams (control + QPACK)
             //    BEFORE returning on ConnectionLost so a GOAWAY frame coalesced
@@ -1268,7 +1237,7 @@ mod native {
             //# The
             //# sender MUST NOT close the control stream, and the receiver MUST NOT
             //# request that the sender close the control stream.
-            if let Poll::Ready(stopped) = self.ctrl_send_stopped.as_mut().poll(cx) {
+            if let Poll::Ready(stopped) = Pin::new(&mut self.ctrl_send_stopped).poll(cx) {
                 // Re-drain peer uni streams (bounded) to close any TOCTOU window
                 // where a coalesced GOAWAY + CONNECTION_CLOSE arrived after step 1.
                 if let Err(err) = self.drain_terminal_peer_uni(cx) {
@@ -1281,26 +1250,17 @@ mod native {
                                 "peer stopped client HTTP/3 control stream",
                             ))
                     }
-                    Err(quinn::StoppedError::ConnectionLost(err)) => {
-                        self.shared.resolve_connection_error(err)
-                    }
-                    Err(quinn::StoppedError::ZeroRttRejected) => {
-                        HttpProtocolError::Http3Connection {
-                            origin: PeerOrigin::Local,
-                            code: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
-                            message: "0-RTT rejected on control stream".to_owned(),
-                        }
-                    }
+                    Err(err) => self.shared.resolve_connection_error(err),
                 });
             }
 
             // 3. Server-initiated bidirectional streams are forbidden for clients (RFC 9114 §6.1).
-            if let Poll::Ready(incoming) = self.incoming_bidi.poll_next_unpin(cx) {
+            if let Poll::Ready(incoming) = self.incoming_bidi.poll_accept(cx) {
                 if let Err(err) = self.drain_terminal_peer_uni(cx) {
                     return DriverPoll::Closed(err);
                 }
                 return DriverPoll::Closed(match incoming {
-                    Some(Ok(_)) => {
+                    Ok(_) => {
                         //= references/rfc/rfc9114.txt#section-6.1
                         //# Clients MUST treat
                         //# receipt of a server-initiated bidirectional stream as a connection
@@ -1310,17 +1270,12 @@ mod native {
                             "peer opened server-initiated bidirectional stream",
                         ))
                     }
-                    Some(Err(err)) => self.shared.resolve_connection_error(err),
-                    None => HttpProtocolError::Http3Connection {
-                        origin: PeerOrigin::Local,
-                        code: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
-                        message: "HTTP/3 bidirectional accept stream ended".to_owned(),
-                    },
+                    Err(err) => self.shared.resolve_connection_error(err),
                 });
             }
 
             // 4. Observe QUIC connection closure (idle timeout, peer close, reset).
-            if let Poll::Ready(err) = self.connection_closed.as_mut().poll(cx) {
+            if let Poll::Ready(err) = Pin::new(&mut self.connection_closed).poll(cx) {
                 if let Err(proto_err) = self.drain_terminal_peer_uni(cx) {
                     return DriverPoll::Closed(proto_err);
                 }
@@ -1329,8 +1284,13 @@ mod native {
 
             // 5. When the pool and every active upload/response drop their
             //    sender handles, close QUIC cleanly with H3_NO_ERROR (preserving
-            //    any previously recorded local protocol close).
-            if self.all_senders_dropped.as_mut().poll(cx).is_ready() {
+            //    any previously recorded local protocol close). Defer while the
+            //    QUIC driver is actively flushing a finite outgoing burst so
+            //    already-queued FIN/RESET_STREAM/STOP_SENDING frames hit the
+            //    wire before closing QUIC.
+            if !self.shared.connection.tx_flush_in_progress()
+                && self.all_senders_dropped.as_mut().poll(cx).is_ready()
+            {
                 if let Err(proto_err) = self.drain_terminal_peer_uni(cx) {
                     return DriverPoll::Closed(proto_err);
                 }
@@ -1352,7 +1312,7 @@ mod native {
         fn poll_pending_uni(
             &mut self,
             cx: &mut Context<'_>,
-            connection_lost: &mut Option<quinn::ConnectionError>,
+            connection_lost: &mut Option<ConnectionError>,
             budget: &mut usize,
         ) -> Result<DrainStatus, HttpProtocolError> {
             let mut idx = 0usize;
@@ -1364,7 +1324,7 @@ mod native {
                     Poll::Pending => {
                         idx += 1;
                     }
-                    Poll::Ready(Ok(None)) | Poll::Ready(Err(ReadError::Reset(_))) => {
+                    Poll::Ready(Ok(None)) | Poll::Ready(Err(ReadRejection::Reset(_))) => {
                         //= references/rfc/rfc9114.txt#section-6.2
                         //# A receiver MUST tolerate unidirectional streams being
                         //# closed or reset prior to the reception of the unidirectional stream
@@ -1375,13 +1335,13 @@ mod native {
                             return Err(self.shared.close_with(close));
                         }
                     }
-                    Poll::Ready(Err(ReadError::ConnectionLost(err))) => {
+                    Poll::Ready(Err(ReadRejection::ConnectionLost(err))) => {
                         connection_lost.get_or_insert(err);
                         self.pending_uni.swap_remove(idx);
                         *budget = budget.saturating_sub(1);
                     }
                     Poll::Ready(Err(error)) => {
-                        return Err(map_driver_read_error(error));
+                        return Err(map_driver_read_rejection(error));
                     }
                     Poll::Ready(Ok(Some(chunk))) => {
                         *budget = budget.saturating_sub(1);
@@ -1395,7 +1355,7 @@ mod native {
                         match self.peer_uni_streams.accept(kind) {
                             Err(close) => return Err(self.shared.close_with(close)),
                             Ok(UniStreamDecision::Ignore) => {
-                                let _ = recv.stop(quinn_varint(
+                                let _ = recv.stop(quic_varint(
                                     H3ErrorCode::H3_STREAM_CREATION_ERROR.value(),
                                 ));
                             }
@@ -1491,18 +1451,16 @@ mod native {
     }
 
     fn poll_read_chunk(
-        recv: &mut quinn::RecvStream,
+        recv: &mut QuicRecvStream,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<quinn::Chunk>, ReadError>> {
-        let read = recv.read_chunk(usize::MAX, true);
-        let mut read = std::pin::pin!(read);
-        read.as_mut().poll(cx)
+    ) -> Poll<Result<Option<crate::quic::QuicChunk>, ReadRejection>> {
+        recv.poll_read_chunk(cx, usize::MAX)
     }
 
     fn attach_critical_uni_stream<S: CriticalUniStream>(
         shared: &SharedState,
-        slot: &mut Option<(quinn::RecvStream, S)>,
-        recv: quinn::RecvStream,
+        slot: &mut Option<(QuicRecvStream, S)>,
+        recv: QuicRecvStream,
         mut state: S,
         initial_bytes: Bytes,
     ) -> Result<(), HttpProtocolError> {
@@ -1516,8 +1474,8 @@ mod native {
     fn poll_critical_uni_stream<S: CriticalUniStream>(
         cx: &mut Context<'_>,
         shared: &SharedState,
-        slot: &mut Option<(quinn::RecvStream, S)>,
-        connection_lost: &mut Option<quinn::ConnectionError>,
+        slot: &mut Option<(QuicRecvStream, S)>,
+        connection_lost: &mut Option<ConnectionError>,
         budget: &mut usize,
     ) -> Result<DrainStatus, HttpProtocolError> {
         loop {
@@ -1537,14 +1495,14 @@ mod native {
                     *budget = budget.saturating_sub(1);
                     state.on_chunk(shared, chunk.bytes)?;
                 }
-                Poll::Ready(Ok(None)) | Poll::Ready(Err(ReadError::Reset(_))) => {
+                Poll::Ready(Ok(None)) | Poll::Ready(Err(ReadRejection::Reset(_))) => {
                     return Err(shared.close_with(state.on_eof()));
                 }
-                Poll::Ready(Err(ReadError::ConnectionLost(err))) => {
+                Poll::Ready(Err(ReadRejection::ConnectionLost(err))) => {
                     connection_lost.get_or_insert(err);
                     return Ok(DrainStatus::Quiescent);
                 }
-                Poll::Ready(Err(error)) => return Err(map_driver_read_error(error)),
+                Poll::Ready(Err(error)) => return Err(map_driver_read_rejection(error)),
             }
         }
     }
@@ -1573,33 +1531,41 @@ mod native {
         Ok(())
     }
 
-    fn map_driver_read_error(error: ReadError) -> HttpProtocolError {
+    fn map_driver_read_rejection(error: ReadRejection) -> HttpProtocolError {
         match error {
-            ReadError::ConnectionLost(cause) => from_quinn_connection_error(cause),
-            other => HttpProtocolError::Http3Connection {
+            ReadRejection::ConnectionLost(cause) => from_quic_connection_error(cause),
+            ReadRejection::Reset(code) => HttpProtocolError::Http3Connection {
                 origin: PeerOrigin::Local,
                 code: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
-                message: format!("HTTP/3 critical unidirectional stream read failed: {other}"),
+                message: format!(
+                    "HTTP/3 critical unidirectional stream read failed: reset ({code})"
+                ),
+            },
+            ReadRejection::ClosedStream => HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Local,
+                code: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
+                message: "HTTP/3 critical unidirectional stream read failed: closed stream"
+                    .to_owned(),
             },
         }
     }
 
-    fn quinn_varint(value: u64) -> VarInt {
+    fn quic_varint(value: u64) -> VarInt {
         VarInt::from_u64(value).unwrap_or(VarInt::MAX)
     }
 
     #[cfg(test)]
     mod tests {
         #[test]
-        fn map_driver_read_error_marks_connection_unusable() {
-            let err = super::map_driver_read_error(quinn::ReadError::ClosedStream);
+        fn map_driver_read_rejection_marks_connection_unusable() {
+            let err = super::map_driver_read_rejection(super::ReadRejection::ClosedStream);
             assert!(err.is_h3_connection_unusable());
             assert_eq!(
                 err.h3_error_code(),
                 Some(crate::HttpProtocolError::H3_INTERNAL_ERROR)
             );
-            let lost = super::map_driver_read_error(quinn::ReadError::ConnectionLost(
-                quinn::ConnectionError::LocallyClosed,
+            let lost = super::map_driver_read_rejection(super::ReadRejection::ConnectionLost(
+                super::ConnectionError::LocallyClosed,
             ));
             assert!(lost.is_h3_connection_unusable());
         }
