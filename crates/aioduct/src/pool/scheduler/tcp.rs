@@ -108,6 +108,8 @@ impl<T> Scheduler<T> {
             pool: self.clone(),
             key: key.clone(),
             first: Mutex::new(first),
+            #[cfg(feature = "rustls")]
+            started: Mutex::new(Vec::new()),
         }
     }
 
@@ -496,6 +498,8 @@ pub(crate) struct DialCandidates<T> {
     pool: Scheduler<T>,
     key: PoolKey,
     first: Mutex<Option<Reservation<T>>>,
+    #[cfg(feature = "rustls")]
+    started: Mutex<Vec<PhysicalId>>,
 }
 
 impl<T> DialCandidates<T> {
@@ -593,18 +597,30 @@ impl<T> DialCandidates<T> {
         }
     }
 
+    /// Synchronously drop any unstarted initial reservation held by this handle.
+    #[cfg(feature = "rustls")]
+    pub(crate) fn release_unstarted(&self) {
+        drop(self.first.lock().take());
+    }
+
     pub(crate) async fn start<R: RuntimeCompletion>(
         &self,
     ) -> io::Result<(Candidate<T>, DialTicket, DialObservation<T>)> {
-        self.reserve::<R>()
-            .await?
-            .begin()
-            .map_err(|error| match error {
-                AcquireRejection::Withdrawn
-                | AcquireRejection::Stale
-                | AcquireRejection::Isolated => io::Error::from(io::ErrorKind::AddrNotAvailable),
-                _ => io::Error::other("connection pool is closed"),
-            })
+        let (candidate, ticket, observe) =
+            self.reserve::<R>()
+                .await?
+                .begin()
+                .map_err(|error| match error {
+                    AcquireRejection::Withdrawn
+                    | AcquireRejection::Stale
+                    | AcquireRejection::Isolated => {
+                        io::Error::from(io::ErrorKind::AddrNotAvailable)
+                    }
+                    _ => io::Error::other("connection pool is closed"),
+                })?;
+        #[cfg(feature = "rustls")]
+        self.started.lock().push(candidate.physical_id());
+        Ok((candidate, ticket, observe))
     }
 
     #[cfg(test)]

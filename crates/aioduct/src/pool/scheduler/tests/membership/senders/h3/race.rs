@@ -85,12 +85,12 @@ impl Pair {
         is_current: impl Fn() -> bool,
         on_quic_complete: impl FnOnce(),
     ) -> Result<Option<H3Acquisition>, AioductError> {
-        let TcpAdmission::Dial(dials, mut active) = admission else {
+        let TcpAdmission::Dial(mut dials, mut active) = admission else {
             panic!("expected a reserved dial")
         };
         let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
             endpoints,
-            dials,
+            &mut dials,
             &mut active,
             DialTarget {
                 deadline,
@@ -290,14 +290,14 @@ async fn tokio_h3_cancelled_fifo_waiter_leaves_the_backup_eligible_at_cap_one() 
     let service = &pair.service;
     let pool = service.pool();
     let physical = scheduler(pool);
-    let TcpAdmission::Dial(dials, mut active) = next(pool, &service.key).await else {
+    let TcpAdmission::Dial(mut dials, mut active) = next(pool, &service.key).await else {
         panic!("expected a fresh H3 dial")
     };
     pair.publish_both();
     let addresses = [service.a.address, pair.b.address];
     let dial = h3_transport::connect_h3_addrs::<TokioRuntime>(
         pair.endpoints(),
-        dials,
+        &mut dials,
         &mut active,
         DialTarget {
             deadline: DispatchDeadline::none(),
@@ -478,7 +478,7 @@ async fn tokio_h3_incompatible_family_releases_the_only_slot_for_a_compatible_me
         ..member(2, 2)
     };
     pool.publish_members(&key.origin, &[v6]);
-    let TcpAdmission::Dial(dials, mut active) = next(pool, key).await else {
+    let TcpAdmission::Dial(mut dials, mut active) = next(pool, key).await else {
         panic!("expected a fresh H3 dial")
     };
     pool.publish_members(&key.origin, &[v6, service.a]);
@@ -495,7 +495,7 @@ async fn tokio_h3_incompatible_family_releases_the_only_slot_for_a_compatible_me
     let addrs = [v6.address, service.a.address];
     let dial = h3_transport::connect_h3_addrs::<TokioRuntime>(
         &endpoints,
-        dials,
+        &mut dials,
         &mut active,
         DialTarget {
             deadline: DispatchDeadline::none(),
@@ -1015,7 +1015,7 @@ async fn tokio_h3_incompatible_first_family_can_still_claim_the_only_warm_sender
         ..member(2, 2)
     };
     pool.publish_members(&service.key.origin, &[v6, service.a]);
-    let TcpAdmission::Dial(dials, mut active) = next(pool, &service.key).await else {
+    let TcpAdmission::Dial(mut dials, mut active) = next(pool, &service.key).await else {
         panic!("expected the idle IPv6 member")
     };
     assert_eq!(dials.member_address(), Some(v6.address));
@@ -1031,7 +1031,7 @@ async fn tokio_h3_incompatible_first_family_can_still_claim_the_only_warm_sender
     .unwrap();
     let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
         &endpoints,
-        dials,
+        &mut dials,
         &mut active,
         DialTarget {
             deadline: DispatchDeadline::none(),

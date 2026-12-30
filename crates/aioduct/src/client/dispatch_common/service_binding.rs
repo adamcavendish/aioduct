@@ -665,6 +665,13 @@ where
                 if should_propagate_candidate_error(&error) {
                     Err(error)
                 } else {
+                    drop(active);
+                    if let Err(disposal_err) =
+                        dials.wait_for_disposal::<R>(*connection_deadline).await
+                        && should_propagate_candidate_error(&disposal_err)
+                    {
+                        return Err(disposal_err);
+                    }
                     Ok(ServiceBindingTierOutcome::Failed(error))
                 }
             }

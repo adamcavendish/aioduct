@@ -1262,3 +1262,63 @@ fn only_one_more_dial_is_allowed_after_a_cancelled_tcp_attempt() {
     tried.record(a, DialOutcome::Cancelled);
     assert!(!tried.allows(a));
 }
+
+#[cfg(feature = "rustls")]
+#[tokio::test(start_paused = true)]
+async fn tokio_wait_for_disposal_tracks_started_candidates_under_cap_one() {
+    use crate::error::PoolLimitKind;
+
+    for unconfirmed in [false, true] {
+        let pool =
+            Pool::for_runtime::<TokioRuntime>().with_max_active_per_host(NonZeroUsize::new(1));
+        let key = key();
+        let (dials, active) = pool.reserve_tcp(&key).unwrap();
+        let (candidate, ticket, observation) = dials.start::<TokioRuntime>().await.unwrap();
+        let (lifetime, returned) = ticket.start().unwrap();
+        drop((candidate, active));
+
+        let mut wait = pin!(dials.wait_for_disposal::<TokioRuntime>(deadline(&pool)));
+        // Must remain pending until `observe.run()` confirms disposal.
+        assert!(poll(&mut wait).is_pending());
+        assert_eq!(pool.snapshot().connections, 1);
+
+        returned.send(()).unwrap();
+        if unconfirmed {
+            lifetime.finish(Err(io::Error::other("disposal failed")));
+        } else {
+            lifetime.finish(Ok(()));
+        }
+        observation.run().await;
+
+        // Confirmed disposal releases the slot; unconfirmed disposal does not hang
+        // `wait_for_disposal` and leaves the slot charged.
+        assert!(matches!(poll(&mut wait), Poll::Ready(Ok(()))));
+        if unconfirmed {
+            assert_eq!(pool.snapshot().connections, 1);
+            assert!(matches!(
+                pool.reserve_tcp(&key),
+                Err(AioductError::PoolLimit {
+                    kind: PoolLimitKind::MaxConnectionsPerKey,
+                    limit: Some(1),
+                })
+            ));
+        } else {
+            assert_eq!(pool.snapshot().connections, 0);
+            let _ = pool.reserve_tcp(&key).unwrap();
+        }
+    }
+}
+
+#[cfg(feature = "rustls")]
+#[tokio::test(start_paused = true)]
+async fn tokio_wait_for_disposal_short_circuits_when_pool_is_unbounded() {
+    let pool = Pool::for_runtime::<TokioRuntime>();
+    let key = key();
+    let (dials, active) = pool.reserve_tcp(&key).unwrap();
+    let (candidate, ticket, observation) = dials.start::<TokioRuntime>().await.unwrap();
+    drop((candidate, ticket, active));
+
+    let mut wait = pin!(dials.wait_for_disposal::<TokioRuntime>(deadline(&pool)));
+    assert!(matches!(poll(&mut wait), Poll::Ready(Ok(()))));
+    observation.run().await;
+}

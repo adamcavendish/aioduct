@@ -77,12 +77,12 @@ impl<R: RuntimePoll, C: ConnectorSend + Default> Pair<R, C> {
         admission: TcpAdmission<BoxBodySend>,
         addrs: &[SocketAddr],
     ) -> Result<Option<H3Acquisition>, AioductError> {
-        let TcpAdmission::Dial(dials, mut active) = admission else {
+        let TcpAdmission::Dial(mut dials, mut active) = admission else {
             panic!("expected a reserved dial");
         };
         let mut result = connect_h3_addrs::<R>(
             self.client.core.h3_endpoint.as_ref().unwrap(),
-            dials,
+            &mut dials,
             &mut active,
             DialTarget {
                 deadline: crate::client::DispatchDeadline::none(),

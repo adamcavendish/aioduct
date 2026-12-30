@@ -4469,3 +4469,155 @@ fn adaptive_h2c_normalizes_https_route_and_first_byte_clears_on_pre_submit_reacq
         );
     });
 }
+
+#[cfg(feature = "rustls")]
+#[test]
+fn service_binding_tier1_waits_for_disposal_before_tier2_under_cap_one() {
+    use std::net::Ipv6Addr;
+
+    use super::service_binding::{ServiceBindingTcpAttempt, ServiceBindingTcpContext};
+    use crate::client::service_binding::{Http3Mode, client_alpn_support, plan_https_candidates};
+    use crate::error::PoolLimitKind;
+    use crate::{ServiceBindingAnswer, ServiceEndpoint};
+
+    #[derive(Clone)]
+    struct DelayedTier1Connector {
+        seen: Arc<Mutex<Vec<SocketAddr>>>,
+        held_tier1_lifetime: Arc<Mutex<Option<TransportLifetime>>>,
+    }
+
+    impl ConnectorSend for DelayedTier1Connector {
+        type Stream = TcpTransport<ScriptedHttpStream>;
+
+        async fn connect(
+            &self,
+            addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<Self::Stream> {
+            self.seen.lock().unwrap().push(addr);
+            if addr.is_ipv6() {
+                // Simulate delayed background disposal after a fast Tier 1 ECONNREFUSED:
+                // hold `TransportLifetime` until the test finishes it explicitly.
+                *self.held_tier1_lifetime.lock().unwrap() = Some(lifetime);
+                Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+            } else {
+                TcpTransport::connected(Ok(ScriptedHttpStream::new([ReadStep::Pending])), lifetime)
+            }
+        }
+    }
+
+    let tier1_addr: SocketAddr = (IpAddr::V6(Ipv6Addr::LOCALHOST), 443).into();
+    let tier2_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 443).into();
+
+    FakeRuntime::enter(|rt| {
+        let connector = DelayedTier1Connector {
+            seen: Arc::new(Mutex::new(Vec::new())),
+            held_tier1_lifetime: Arc::new(Mutex::new(None)),
+        };
+        let resolver = ScriptedResolver::ok(tier2_addr);
+        let engine = HttpEngineBuilder::<FakeRuntime, _, _, SendMode>::new(connector.clone())
+            .resolver(resolver)
+            .pool_max_connections_per_key(1)
+            .pool_connection_wait_timeout(Duration::ZERO)
+            .build()
+            .unwrap();
+
+        let mut answer = ServiceBindingAnswer::empty();
+        answer
+            .endpoints
+            .push(ServiceEndpoint::new(1, "stale-edge.example."));
+        answer
+            .additional_addresses
+            .insert("stale-edge.example.".to_owned(), vec![tier1_addr.ip()]);
+
+        let support = client_alpn_support(
+            ProtocolHint::Auto,
+            Http3Mode::Disabled,
+            &[b"h2".to_vec(), b"http/1.1".to_vec()],
+        );
+        let candidates = plan_https_candidates(&answer, 443, support, false);
+        assert_eq!(candidates.len(), 1);
+        let candidate = &candidates[0];
+
+        let uri = Uri::from_static("http://stale-glue.example:443/");
+        let destination = ProxyDispatchRoute::resolve(&uri, None, None, ProtocolHint::Http1, None)
+            .unwrap()
+            .destination()
+            .clone();
+        let cand_key = PoolKey::with_hint(
+            Scheme::HTTP,
+            uri.authority().unwrap().clone(),
+            ProtocolHint::Auto,
+        );
+        let direct = DirectRoute {
+            uri: &uri,
+            destination: &destination,
+            probe_key: None,
+            auto_h1_owner: None,
+            observer: None,
+        };
+        let mut pool_miss_recorded = false;
+        let mut connection_deadline =
+            AttemptTimeouts::for_runtime::<FakeRuntime>(Some(Duration::from_secs(2)), None)
+                .start_connection();
+
+        let mut attempt = pin!(engine.try_establish_service_binding_tcp_candidate(
+            ServiceBindingTcpContext {
+                candidate,
+                answer: &answer,
+                cand_key: &cand_key,
+                direct: &direct,
+                reuse: true,
+                version_fallback: false,
+                alias_tls: None,
+                excluded: None,
+                pool_miss_recorded: &mut pool_miss_recorded,
+                connection_deadline: &mut connection_deadline,
+            },
+        ));
+
+        // While Tier 1's failed candidate has not finished disposing, Tier 2
+        // MUST wait for disposal instead of failing with `PoolLimit`.
+        match rt.poll_until_stalled(attempt.as_mut()) {
+            Poll::Pending => {}
+            Poll::Ready(Ok(ServiceBindingTcpAttempt::Failed { error, .. })) => {
+                panic!("Tier 2 raced Tier 1 disposal and failed with: {error:?}");
+            }
+            Poll::Ready(Err(error)) => {
+                assert!(
+                    !matches!(
+                        error.unwrap_context(),
+                        AioductError::PoolLimit {
+                            kind: PoolLimitKind::MaxConnectionsPerKey,
+                            limit: Some(1),
+                        }
+                    ),
+                    "Tier 2 hit PoolLimit before Tier 1 disposed: {error:?}"
+                );
+                panic!("unexpected error: {error:?}");
+            }
+            Poll::Ready(Ok(_)) => panic!("Tier 2 ran before Tier 1 finished disposing"),
+        }
+        assert_eq!(connector.seen.lock().unwrap().as_slice(), &[tier1_addr]);
+
+        let lifetime = connector
+            .held_tier1_lifetime
+            .lock()
+            .unwrap()
+            .take()
+            .expect("Tier 1 must have captured TransportLifetime");
+        lifetime.finish(Ok(()));
+
+        match rt.block_on(attempt).expect("Tier 2 should succeed") {
+            ServiceBindingTcpAttempt::Established(_) => {}
+            ServiceBindingTcpAttempt::Reused(_) => panic!("expected fresh Tier 2 connection"),
+            ServiceBindingTcpAttempt::Failed { error, .. } => {
+                panic!("Tier 2 failed after Tier 1 disposal: {error:?}");
+            }
+        }
+        assert_eq!(
+            connector.seen.lock().unwrap().as_slice(),
+            &[tier1_addr, tier2_addr]
+        );
+    });
+}
