@@ -2,12 +2,16 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body::Body;
 use http_body::Frame;
 use pin_project_lite::pin_project;
+
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
+use crate::runtime::time::SleepUntilMono;
 
 mod upload;
 pub(crate) use upload::UploadProgress;
@@ -78,14 +82,14 @@ where
 }
 
 struct CompletionSignal {
-    now: fn() -> Instant,
-    completed_at: OnceLock<Instant>,
+    clock: MonoClock,
+    completed_at: OnceLock<MonoTime>,
     changed: event_listener::Event,
 }
 
 impl CompletionSignal {
-    fn deadline(&self, duration: Duration) -> Option<Instant> {
-        self.completed_at.get()?.checked_add(duration)
+    fn deadline(&self, duration: Duration) -> Option<MonoTime> {
+        Some(self.completed_at.get()?.saturating_add(duration))
     }
 
     /// The upload driver can finish while the caller is parked. Charge the
@@ -94,6 +98,7 @@ impl CompletionSignal {
         self: Arc<Self>,
         duration: Duration,
     ) {
+        self.clock.assert_runtime::<R>();
         let completed_at = loop {
             if let Some(at) = self.completed_at.get() {
                 break *at;
@@ -103,15 +108,12 @@ impl CompletionSignal {
                 listener.await;
             }
         };
-        if let Some(sleep) =
-            crate::runtime::time::DeadlineSleep::<R>::for_elapsed(completed_at, duration)
-        {
-            sleep.await;
-        }
+        let end = completed_at.saturating_add(duration);
+        self.clock.sleep_until::<R>(end).await;
     }
 
     fn finish(&self) {
-        if self.completed_at.get().is_none() && self.completed_at.set((self.now)()).is_ok() {
+        if self.completed_at.get().is_none() && self.completed_at.set(self.clock.now()).is_ok() {
             self.changed.notify(usize::MAX);
         }
     }
@@ -121,7 +123,7 @@ impl CompletionSignal {
 /// Hyper can return that exact body before submission. A reconstructed request
 /// starts a separate wait when its new body reaches the transport.
 pub(crate) struct FirstByte {
-    now: fn() -> Instant,
+    clock: MonoClock,
     duration: Duration,
     active: parking_lot::Mutex<Option<Arc<CompletionSignal>>>,
 }
@@ -129,16 +131,12 @@ pub(crate) struct FirstByte {
 impl FirstByte {
     #[cfg(test)]
     pub(crate) fn new(duration: Duration) -> Self {
-        Self {
-            now: Instant::now,
-            duration,
-            active: Default::default(),
-        }
+        Self::with_clock(MonoClock::system(), duration)
     }
 
-    pub(crate) fn for_runtime<R: crate::runtime::RuntimeCompletion>(duration: Duration) -> Self {
+    pub(crate) fn with_clock(clock: MonoClock, duration: Duration) -> Self {
         Self {
-            now: R::now,
+            clock,
             duration,
             active: Default::default(),
         }
@@ -158,11 +156,12 @@ impl FirstByte {
         wrap: impl FnOnce(BodyCompletion<B>) -> B,
     ) -> http::Request<B> {
         if let Some(signal) = request.extensions().get::<Arc<CompletionSignal>>() {
+            signal.clock.assert_same_timeline(self.clock);
             *self.active.lock() = Some(signal.clone());
             return request;
         }
         let (mut head, body) = request.into_parts();
-        let (body, signal) = mark_body_completion(body, self.now);
+        let (body, signal) = mark_body_completion(body, self.clock);
         *self.active.lock() = Some(signal.clone());
         head.extensions.insert(signal);
         http::Request::from_parts(head, wrap(body))
@@ -185,11 +184,16 @@ impl FirstByte {
         self.active.lock().is_some()
     }
 
-    pub(crate) fn deadline(&self) -> Option<Instant> {
+    pub(crate) fn clock(&self) -> MonoClock {
+        self.clock
+    }
+
+    pub(crate) fn deadline(&self) -> Option<MonoTime> {
         self.active.lock().as_ref()?.deadline(self.duration)
     }
 
     pub(crate) async fn expired<R: crate::runtime::RuntimeCompletion>(&self) {
+        self.clock.assert_runtime::<R>();
         let mut active = None;
         std::future::poll_fn(|cx| {
             let selected = self.active.lock().clone();
@@ -225,15 +229,12 @@ pin_project! {
     }
 }
 
-fn mark_body_completion<B>(
-    body: B,
-    now: fn() -> Instant,
-) -> (BodyCompletion<B>, Arc<CompletionSignal>)
+fn mark_body_completion<B>(body: B, clock: MonoClock) -> (BodyCompletion<B>, Arc<CompletionSignal>)
 where
     B: Body,
 {
     let complete = Arc::new(CompletionSignal {
-        now,
+        clock,
         completed_at: OnceLock::new(),
         changed: Default::default(),
     });
@@ -289,36 +290,6 @@ where
     }
 }
 
-/// Race a future against an optional connect timeout using the runtime's sleep.
-///
-/// Maps `AioductError::Timeout` to `AioductError::ConnectTimeout` so proxy handshake timeouts
-/// are classified correctly by `is_connect()`.
-pub(crate) async fn connect_timeout<R, F, T>(
-    future: F,
-    timeout: Option<Duration>,
-) -> Result<T, crate::error::AioductError>
-where
-    R: crate::runtime::RuntimeCompletion,
-    F: Future<Output = Result<T, crate::error::AioductError>>,
-{
-    match timeout {
-        Some(duration) => {
-            match (Timeout::WithTimeout {
-                future,
-                sleep: crate::runtime::time::DeadlineSleep::<R>::after(duration),
-            })
-            .await
-            {
-                Err(crate::error::AioductError::Timeout) => {
-                    Err(crate::error::AioductError::ConnectTimeout)
-                }
-                other => other,
-            }
-        }
-        None => future.await,
-    }
-}
-
 pin_project! {
     /// Body wrapper that enforces a timeout between data chunks.
     ///
@@ -329,7 +300,7 @@ pin_project! {
         inner: B,
         duration: Duration,
         #[pin]
-        sleep: Option<crate::runtime::time::DeadlineSleep<S>>,
+        sleep: Option<SleepUntilMono<S>>,
     }
 }
 
@@ -365,9 +336,7 @@ where
             Poll::Pending => {
                 if this.sleep.as_ref().get_ref().is_none() {
                     this.sleep
-                        .set(Some(crate::runtime::time::DeadlineSleep::<S>::after(
-                            *this.duration,
-                        )));
+                        .set(Some(SleepUntilMono::<S>::after(*this.duration)));
                 }
                 if let Some(sleep) = this.sleep.as_mut().as_pin_mut()
                     && let Poll::Ready(()) = sleep.poll(cx)
@@ -397,7 +366,7 @@ pin_project! {
         inner: B,
         duration: Duration,
         #[pin]
-        sleep: Option<crate::runtime::time::DeadlineSleep<S>>,
+        sleep: Option<SleepUntilMono<S>>,
     }
 }
 
@@ -433,9 +402,7 @@ where
             Poll::Pending => {
                 if this.sleep.as_ref().get_ref().is_none() {
                     this.sleep
-                        .set(Some(crate::runtime::time::DeadlineSleep::<S>::after(
-                            *this.duration,
-                        )));
+                        .set(Some(SleepUntilMono::<S>::after(*this.duration)));
                 }
                 if let Some(sleep) = this.sleep.as_mut().as_pin_mut()
                     && let Poll::Ready(()) = sleep.poll(cx)
@@ -512,12 +479,12 @@ pub(crate) mod fuzz_harness {
     use http_body::{Body, Frame, SizeHint};
 
     use super::upload::UploadProgress;
-    use super::{
-        FirstByte, ReadTimeoutBody, Timeout, WriteTimeoutBody, connect_timeout, race_deadline,
-    };
+    use super::{FirstByte, ReadTimeoutBody, Timeout, WriteTimeoutBody, race_deadline};
+    use crate::clock::MonoClock;
     use crate::error::AioductError;
     use crate::mode::{LocalMode, SendMode};
     use crate::runtime::RuntimeCompletion;
+    use crate::runtime::time::RaceDeadline;
 
     const MAX_VIRTUAL_ELAPSED_NS: u64 = 1_000_000_000_000_000;
     const UPLOAD_SLICE_LIMIT: usize = 16 * 1024;
@@ -837,7 +804,7 @@ pub(crate) mod fuzz_harness {
         }
     }
 
-    /// Operation driving `Timeout<F, S>`, `connect_timeout`, and `race_deadline`.
+    /// Operation driving `Timeout<F, S>`, `RaceDeadline`, and `race_deadline`.
     #[derive(Clone, Copy, Debug)]
     pub enum FuzzTimeoutFutureOp {
         Poll,
@@ -847,31 +814,16 @@ pub(crate) mod fuzz_harness {
         DropEarly,
     }
 
-    /// Outcome mode for `Timeout<F, S>`.
+    /// Outcome mode for `Timeout<F, S>` and deadline racers.
     #[derive(Clone, Copy, Debug)]
     pub enum FuzzTimeoutKind {
         NoTimeout,
         WithTimeout,
-        ConnectTimeout,
+        RaceMonoDeadline,
         RaceDeadline,
     }
 
-    struct ControlledFuture {
-        ready: Option<Result<u32, AioductError>>,
-    }
-
-    impl Future for ControlledFuture {
-        type Output = Result<u32, AioductError>;
-
-        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-            match self.ready.take() {
-                Some(res) => Poll::Ready(res),
-                None => Poll::Pending,
-            }
-        }
-    }
-
-    /// Drives `Timeout`, `connect_timeout`, and `race_deadline` against a
+    /// Drives `Timeout`, `RaceDeadline`, and `race_deadline` against a
     /// deterministic virtual clock, verifying deadline accuracy and zero leaked
     /// timers or wakers on completion or early drop.
     pub fn run_timeout_future_sequence(
@@ -954,7 +906,7 @@ pub(crate) mod fuzz_harness {
             FuzzTimeoutKind::WithTimeout => {
                 let mut fut = pin!(Timeout::WithTimeout {
                     future: inner_fut,
-                    sleep: crate::runtime::time::DeadlineSleep::<R>::after(duration),
+                    sleep: crate::runtime::time::SleepUntilMono::<R>::after(duration),
                 });
                 for &op in ops.iter().take(MAX_OPS) {
                     if finished {
@@ -1015,11 +967,10 @@ pub(crate) mod fuzz_harness {
                     }
                 }
             }
-            FuzzTimeoutKind::ConnectTimeout => {
-                // `connect_timeout` is a lazy `async fn`: `DeadlineSleep::after`
-                // captures `R::now()` on the first poll, not on call.
-                let mut lazy_deadline_ns: Option<u64> = None;
-                let mut fut = pin!(connect_timeout::<R, _, u32>(inner_fut, Some(duration)));
+            FuzzTimeoutKind::RaceMonoDeadline => {
+                let mono_clock = MonoClock::for_runtime::<R>();
+                let end = mono_clock.now().saturating_add(duration);
+                let mut fut = pin!(RaceDeadline::<R, _>::new(mono_clock, end, inner_fut));
                 for &op in ops.iter().take(MAX_OPS) {
                     if finished {
                         break;
@@ -1047,24 +998,29 @@ pub(crate) mod fuzz_harness {
                         FuzzTimeoutFutureOp::Poll => {
                             let mut cx = Context::from_waker(&waker);
                             let now_ns = clock.now_ns();
-                            let deadline_ns = *lazy_deadline_ns
-                                .get_or_insert_with(|| now_ns.saturating_add(duration_ns));
                             match fut.as_mut().poll(&mut cx) {
-                                Poll::Ready(Ok(v)) => {
-                                    finished = true;
-                                    assert_eq!(Some(v), resolved_ok);
-                                }
-                                Poll::Ready(Err(AioductError::ConnectTimeout)) => {
+                                Poll::Ready(Some(Ok(v))) => {
                                     finished = true;
                                     assert!(
-                                        now_ns >= deadline_ns
-                                            || matches!(resolved_err, Some(AioductError::Timeout)),
-                                        "connect_timeout fired early: now={now_ns} < deadline={deadline_ns}"
+                                        now_ns < deadline_ns,
+                                        "RaceDeadline must not poll inner future once expired"
                                     );
+                                    assert_eq!(Some(v), resolved_ok);
                                 }
-                                Poll::Ready(Err(err)) => {
+                                Poll::Ready(Some(Err(err))) => {
                                     finished = true;
+                                    assert!(
+                                        now_ns < deadline_ns,
+                                        "RaceDeadline must not poll inner future once expired"
+                                    );
                                     assert_eq!(Some(err), resolved_err);
+                                }
+                                Poll::Ready(None) => {
+                                    finished = true;
+                                    assert!(
+                                        now_ns >= deadline_ns,
+                                        "RaceDeadline fired early: now={now_ns} < deadline={deadline_ns}"
+                                    );
                                 }
                                 Poll::Pending => {
                                     assert!(
@@ -1080,7 +1036,7 @@ pub(crate) mod fuzz_harness {
             FuzzTimeoutKind::RaceDeadline => {
                 let mut fut = pin!(race_deadline(
                     inner_fut,
-                    crate::runtime::time::DeadlineSleep::<R>::after(duration),
+                    crate::runtime::time::SleepUntilMono::<R>::after(duration),
                 ));
                 for &op in ops.iter().take(MAX_OPS) {
                     if finished {
@@ -1140,19 +1096,6 @@ pub(crate) mod fuzz_harness {
                     }
                 }
             }
-        }
-
-        // Also sanity check `connect_timeout(.., None)` bypasses timers.
-        {
-            let mut none_fut = pin!(connect_timeout::<R, _, u32>(
-                ControlledFuture { ready: Some(Ok(7)) },
-                None,
-            ));
-            let mut cx = Context::from_waker(&waker);
-            assert!(matches!(
-                none_fut.as_mut().poll(&mut cx),
-                Poll::Ready(Ok(7))
-            ));
         }
 
         drop(waker);
@@ -1537,7 +1480,7 @@ pub(crate) mod fuzz_harness {
         let clock = ClockGuard::enter();
         let (waker_state, waker) = TrackedWaker::new_pair();
         let duration = Duration::from_nanos(duration_ns);
-        let fb = FirstByte::for_runtime::<R>(duration);
+        let fb = FirstByte::with_clock(MonoClock::for_runtime::<R>(), duration);
 
         let initial_events = if initially_empty {
             Vec::new()
@@ -1753,9 +1696,10 @@ pub(crate) mod fuzz_harness {
             .iter()
             .any(|e| matches!(e, FuzzBodyEvent::WriteTimeoutErr | FuzzBodyEvent::StreamErr));
 
+        let mono_clock = crate::clock::MonoClock::for_runtime::<R>();
         let req = http::Request::new(M::box_send_body(inner));
         let (prepared, upload_clock) =
-            UploadProgress::prepare_for_mode::<R, M>(req, version, timeout);
+            UploadProgress::prepare_for_mode::<M>(mono_clock, req, version, timeout);
 
         let should_skip = timeout.is_none() || version == Version::HTTP_3 || initially_empty;
         if should_skip {
@@ -1902,8 +1846,9 @@ pub(crate) mod fuzz_harness {
                         && let Some(body) = body_opt.take()
                     {
                         let req = http::Request::from_parts(head, body);
-                        let (re, re_clock) =
-                            UploadProgress::prepare_for_mode::<R, M>(req, version, timeout);
+                        let (re, re_clock) = UploadProgress::prepare_for_mode::<M>(
+                            mono_clock, req, version, timeout,
+                        );
                         if let Some(rc) = re_clock {
                             assert!(
                                 Arc::ptr_eq(&rc, &uclock),
@@ -2025,27 +1970,6 @@ mod tests {
             };
             let result = rt.block_on(t);
             assert!(matches!(result, Err(crate::error::AioductError::Timeout)));
-            assert_eq!(FakeRuntime::now(), start + Duration::from_millis(10));
-            assert_eq!(rt.pending_timers(), 0);
-        });
-    }
-
-    #[test]
-    fn connect_timeout_maps_timeout_classification() {
-        FakeRuntime::enter(|rt| {
-            let start = FakeRuntime::now();
-            let result = rt.block_on(connect_timeout::<FakeRuntime, _, i32>(
-                async {
-                    FakeRuntime::sleep(Duration::from_secs(10)).await;
-                    Ok(42)
-                },
-                Some(Duration::from_millis(10)),
-            ));
-
-            assert!(matches!(
-                result,
-                Err(crate::error::AioductError::ConnectTimeout)
-            ));
             assert_eq!(FakeRuntime::now(), start + Duration::from_millis(10));
             assert_eq!(rt.pending_timers(), 0);
         });
@@ -2315,6 +2239,153 @@ mod tests {
                 result
             );
             assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[test]
+    fn first_byte_deadline_saturates_on_duration_max_instead_of_dropping() {
+        use http_body_util::BodyExt;
+
+        FakeRuntime::enter(|_rt| {
+            let clock = MonoClock::for_runtime::<FakeRuntime>();
+            let fb = FirstByte::with_clock(clock, Duration::MAX);
+            let req = http::Request::new(crate::body::box_send_body(
+                http_body_util::Empty::new().map_err(|never| match never {}),
+            ));
+            let _prepared = fb.prepare_for_mode::<crate::mode::SendMode>(req);
+            assert_eq!(
+                fb.deadline(),
+                Some(MonoTime::ZERO.saturating_add(Duration::MAX))
+            );
+        });
+    }
+
+    #[test]
+    fn upload_read_and_write_timeouts_handle_duration_max_without_dropping_or_leaking() {
+        use http_body::Body;
+
+        struct OneChunkThenPending {
+            chunk: Option<Bytes>,
+        }
+        impl Body for OneChunkThenPending {
+            type Data = Bytes;
+            type Error = crate::error::AioductError;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                if let Some(chunk) = self.chunk.take() {
+                    Poll::Ready(Some(Ok(Frame::data(chunk))))
+                } else {
+                    Poll::Pending
+                }
+            }
+            fn is_end_stream(&self) -> bool {
+                false
+            }
+        }
+
+        FakeRuntime::enter(|rt| {
+            let clock = MonoClock::for_runtime::<FakeRuntime>();
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+
+            // 1. UploadProgress with `Duration::MAX` parks on segmented sleep and drops cleanly.
+            {
+                let req = http::Request::new(crate::body::box_send_body(OneChunkThenPending {
+                    chunk: Some(Bytes::from_static(b"hi")),
+                }));
+                let (mut tracked, progress) =
+                    UploadProgress::prepare_for_mode::<crate::mode::SendMode>(
+                        clock,
+                        req,
+                        http::Version::HTTP_11,
+                        Some(Duration::MAX),
+                    );
+                assert!(progress.is_some());
+                assert!(Pin::new(tracked.body_mut()).poll_frame(&mut cx).is_ready());
+                let mut watch = pin!(UploadProgress::watch::<
+                    FakeRuntime,
+                    (),
+                    crate::error::AioductError,
+                >(progress, std::future::pending()));
+                assert!(watch.as_mut().poll(&mut cx).is_pending());
+                rt.advance(Duration::from_secs(86_400 * 30));
+                assert!(watch.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(rt.pending_timers(), 0);
+
+            // 2. ReadTimeoutBody with `Duration::MAX` parks on segmented sleep and drops cleanly.
+            {
+                let inner = crate::response::ResponseBody::<crate::mode::SendMode>::from_boxed(
+                    crate::body::box_send_body(OneChunkThenPending { chunk: None }),
+                );
+                let mut body = pin!(ReadTimeoutBody::<_, FakeRuntime>::new(inner, Duration::MAX));
+                assert!(body.as_mut().poll_frame(&mut cx).is_pending());
+                rt.advance(Duration::from_secs(86_400 * 30));
+                assert!(body.as_mut().poll_frame(&mut cx).is_pending());
+            }
+            assert_eq!(rt.pending_timers(), 0);
+
+            // 3. WriteTimeoutBody with `Duration::MAX` parks on segmented sleep and drops cleanly.
+            {
+                let inner = crate::body::box_send_body(OneChunkThenPending { chunk: None });
+                let mut body = pin!(WriteTimeoutBody::<_, FakeRuntime>::new(
+                    inner,
+                    Duration::MAX,
+                ));
+                assert!(body.as_mut().poll_frame(&mut cx).is_pending());
+                rt.advance(Duration::from_secs(86_400 * 30));
+                assert!(body.as_mut().poll_frame(&mut cx).is_pending());
+            }
+            assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MonoClock instances must share one monotonic Timeline")]
+    fn first_byte_reprepare_rejects_mismatched_timeline_in_debug_builds() {
+        use http_body_util::BodyExt;
+
+        FakeRuntime::enter(|rt| {
+            let clock_a = MonoClock::for_runtime::<FakeRuntime>();
+            rt.advance(Duration::from_millis(1));
+            let clock_b = MonoClock::for_runtime::<FakeRuntime>();
+            let fb_a = FirstByte::with_clock(clock_a, Duration::from_secs(1));
+            let fb_b = FirstByte::with_clock(clock_b, Duration::from_secs(1));
+            let req = http::Request::new(crate::body::box_send_body(
+                http_body_util::Empty::new().map_err(|never| match never {}),
+            ));
+            let prepared = fb_a.prepare_for_mode::<crate::mode::SendMode>(req);
+            let _ = fb_b.prepare_for_mode::<crate::mode::SendMode>(prepared);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MonoClock instances must share one monotonic Timeline")]
+    fn upload_progress_reprepare_rejects_mismatched_timeline_in_debug_builds() {
+        use http_body_util::BodyExt;
+
+        FakeRuntime::enter(|rt| {
+            let clock_a = MonoClock::for_runtime::<FakeRuntime>();
+            rt.advance(Duration::from_millis(1));
+            let clock_b = MonoClock::for_runtime::<FakeRuntime>();
+            let req = http::Request::new(crate::body::box_send_body(
+                http_body_util::Full::new(Bytes::from_static(b"x")).map_err(|never| match never {}),
+            ));
+            let (prepared, _) = UploadProgress::prepare_for_mode::<crate::mode::SendMode>(
+                clock_a,
+                req,
+                http::Version::HTTP_11,
+                Some(Duration::from_secs(1)),
+            );
+            let _ = UploadProgress::prepare_for_mode::<crate::mode::SendMode>(
+                clock_b,
+                prepared,
+                http::Version::HTTP_11,
+                Some(Duration::from_secs(1)),
+            );
         });
     }
 }

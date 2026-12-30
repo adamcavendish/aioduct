@@ -520,8 +520,9 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         M: DispatchTransportMode<R>,
     {
         let mut send_guard = M::begin_send(conn);
+        let clock = self.core.clock.clock_for_runtime::<R>();
         let (request, upload) =
-            UploadProgress::prepare_for_mode::<R, M>(request, conn.version(), write_timeout);
+            UploadProgress::prepare_for_mode::<M>(clock, request, conn.version(), write_timeout);
         let request = match first_byte_timeout {
             Some(clock) => clock.prepare_for_mode::<M>(request),
             None => request,
@@ -547,8 +548,9 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         M: DispatchTransportMode<R>,
     {
         let mut send_guard = M::begin_send(conn);
+        let clock = self.core.clock.clock_for_runtime::<R>();
         let (request, upload) =
-            UploadProgress::prepare_for_mode::<R, M>(request, conn.version(), write_timeout);
+            UploadProgress::prepare_for_mode::<M>(clock, request, conn.version(), write_timeout);
         let request = match first_byte_timeout {
             Some(clock) => clock.prepare_for_mode::<M>(request),
             None => request,
@@ -973,7 +975,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             let lookup = self.core.resolve_all_authority_on::<R>(
                 host,
                 port,
-                connection_deadline.acquisition_deadline().end,
+                connection_deadline.acquisition_deadline(),
             );
             let resolved = connection_deadline.run::<R, _, _>(lookup).await;
             if let Some(acquisition) = &mut dns_acquisition {

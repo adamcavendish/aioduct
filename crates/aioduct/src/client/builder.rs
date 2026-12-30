@@ -18,7 +18,7 @@ use crate::auto_tune::AutoTuneConfig;
 use crate::bandwidth::BandwidthLimiter;
 use crate::cache::{CacheConfig, CacheStore, HttpCache};
 use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
-use crate::clock::SystemClock;
+use crate::clock::{LazyMonoClock, SystemClock};
 use crate::cookie::CookieJar;
 use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeCache;
@@ -434,6 +434,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
 
     fn build_pool(
         &self,
+        clock: LazyMonoClock,
         start_reaper: fn(&ConnectionPool<M::BoxBody>),
     ) -> Result<ConnectionPool<M::BoxBody>, AioductError>
     where
@@ -441,9 +442,9 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     {
         let exchange_limit = self.pool_exchange_limit()?;
         let pool = if self.no_connection_reuse {
-            ConnectionPool::for_runtime::<R>().without_connection_reuse()
+            ConnectionPool::from_lazy_clock(clock).without_connection_reuse()
         } else {
-            let pool = ConnectionPool::for_runtime::<R>()
+            let pool = ConnectionPool::from_lazy_clock(clock)
                 .with_max_idle_per_host(self.pool_max_idle_connections_per_key)
                 .with_idle_timeout(self.pool_idle_timeout);
             if let Some(max_lifetime) = self.pool_max_lifetime {
@@ -738,7 +739,8 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         };
 
         let resolver = self.build_resolver()?;
-        let pool = self.build_pool(M::start_reaper())?;
+        let clock = LazyMonoClock::for_runtime::<R>();
+        let pool = self.build_pool(clock.clone(), M::start_reaper())?;
 
         #[cfg(feature = "rustls")]
         let tls = self.build_tls()?;
@@ -766,8 +768,14 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         let has_discovery = discovery.is_some();
         let timing_precision = self.observer.timing_precision();
 
+        let h2c_probe_cache = self
+            .h2c_probe_ttl
+            .map(|ttl| H2cProbeCache::with_ttl_and_clock(ttl, clock.clone()))
+            .unwrap_or_else(|| H2cProbeCache::new_with_clock(clock.clone()));
+
         Ok(HttpEngine {
             core: HttpEngineCore {
+                clock,
                 pool,
                 wall_now: R::system_time,
                 fill_random: crate::entropy::fill_os_random,
@@ -813,10 +821,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
                 cache,
                 hsts,
                 adaptive_h2c: self.adaptive_h2c,
-                h2c_probe_cache: self
-                    .h2c_probe_ttl
-                    .map(|ttl| H2cProbeCache::with_ttl_and_clock(ttl, R::now))
-                    .unwrap_or_else(|| H2cProbeCache::new_with_clock(R::now)),
+                h2c_probe_cache,
                 connection_coalescing: M::resolve_connection_coalescing(self.connection_coalescing),
                 sensitive_headers: self.sensitive_headers,
                 #[cfg(feature = "rustls")]

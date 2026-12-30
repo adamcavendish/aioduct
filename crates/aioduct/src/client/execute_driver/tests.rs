@@ -912,7 +912,8 @@ where
     builder.build().unwrap()
 }
 
-fn base_execute_input<M: ExecutionMode>(
+fn base_execute_input<R: RuntimeCompletion, C, O, M: ExecutionMode>(
+    engine: &HttpEngine<R, C, O, M>,
     uri: &str,
     force_addr: Option<SocketAddr>,
 ) -> ExecuteInput<'static, M> {
@@ -922,7 +923,11 @@ fn base_execute_input<M: ExecutionMode>(
         headers: HeaderMap::new(),
         body: None,
         version: None,
-        timeouts: AttemptTimeouts::default(),
+        timeouts: AttemptTimeouts::with_clock(
+            engine.core.clock.clock_for_runtime::<R>(),
+            None,
+            None,
+        ),
         read_timeout: None,
         no_decompression: false,
         bypass_cache: false,
@@ -1076,7 +1081,7 @@ fn execute_https_only_rejects_http_without_dialing_in_send_and_local_modes() {
             build_test_engine(HttpEngineBuilder::<R, _, _, M>::new(connector).https_only(true));
         let err = engine
             .execute(
-                base_execute_input("http://example.test/path", None),
+                base_execute_input(&engine, "http://example.test/path", None),
                 None,
                 None,
                 None,
@@ -1121,7 +1126,7 @@ fn execute_drives_async_message_signing_and_dispatch_for_send_and_local_modes() 
         let observer = handle.attempt_observer().unwrap();
 
         let mut fut = pin!(engine.execute(
-            base_execute_input("http://example.test/signed", Some(forced)),
+            base_execute_input(&engine, "http://example.test/signed", Some(forced)),
             None,
             Some(&counter),
             Some(&observer),
@@ -1162,7 +1167,7 @@ fn execute_drives_async_message_signing_and_dispatch_for_send_and_local_modes() 
         let observer = handle.attempt_observer().unwrap();
 
         let mut fut = pin!(engine.execute(
-            base_execute_input("http://example.test/signed", Some(forced)),
+            base_execute_input(&engine, "http://example.test/signed", Some(forced)),
             None,
             Some(&counter),
             Some(&observer),
@@ -1198,7 +1203,7 @@ fn execute_drives_async_message_signing_and_dispatch_for_send_and_local_modes() 
 
             let err = engine
                 .execute(
-                    base_execute_input("http://example.test/sign-err", Some(forced)),
+                    base_execute_input(&engine, "http://example.test/sign-err", Some(forced)),
                     None,
                     Some(&counter),
                     Some(&observer),
@@ -1234,7 +1239,7 @@ fn execute_drives_async_message_signing_and_dispatch_for_send_and_local_modes() 
 
             let err = engine
                 .execute(
-                    base_execute_input("http://example.test/sign-err", Some(forced)),
+                    base_execute_input(&engine, "http://example.test/sign-err", Some(forced)),
                     None,
                     Some(&counter),
                     Some(&observer),
@@ -1286,7 +1291,7 @@ fn execute_recovers_stale_if_error_and_emits_failure_in_send_and_local_modes() {
 
         let pending = engine
             .execute(
-                base_execute_input("http://example.test/sie", Some(forced)),
+                base_execute_input(&engine, "http://example.test/sie", Some(forced)),
                 None,
                 Some(&counter),
                 Some(&observer),
@@ -1438,16 +1443,14 @@ fn execute_cache_clock_controls_stale_if_error_expiry_and_age_in_send_and_local_
 
         // 1. Both the SystemClock cache (unaffected by FakeRuntime) and the
         //    runtime-bound cache serve fresh hits.
-        let mut wall_input = base_execute_input(wall_uri_str, Some(forced));
-        wall_input.timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
+        let wall_input = base_execute_input(&wall_engine, wall_uri_str, Some(forced));
         let wall_fresh = wall_engine
             .execute(wall_input, None, None, None)
             .await
             .unwrap();
         assert_eq!(wall_fresh.source, ResponseSource::CacheHit);
 
-        let mut input = base_execute_input(uri_str, Some(forced));
-        input.timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
+        let input = base_execute_input(&engine, uri_str, Some(forced));
         let fresh = engine.execute(input, None, None, None).await.unwrap();
         assert_eq!(fresh.source, ResponseSource::CacheHit);
         assert_eq!(connector.dial_count(), 0);
@@ -1456,8 +1459,7 @@ fn execute_cache_clock_controls_stale_if_error_expiry_and_age_in_send_and_local_
         //    stays within the 30s stale-if-error window (5 + 20 = 25s <= 30s)
         //    and reports Age=35; meanwhile the SystemClock cache stays fresh.
         advance(Duration::from_secs(15));
-        let mut wall_still_fresh_input = base_execute_input(wall_uri_str, Some(forced));
-        wall_still_fresh_input.timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
+        let wall_still_fresh_input = base_execute_input(&wall_engine, wall_uri_str, Some(forced));
         let wall_still_fresh = wall_engine
             .execute(wall_still_fresh_input, None, None, None)
             .await
@@ -1465,8 +1467,7 @@ fn execute_cache_clock_controls_stale_if_error_expiry_and_age_in_send_and_local_
         assert_eq!(wall_still_fresh.source, ResponseSource::CacheHit);
 
         connector.set_delay(Duration::from_secs(20));
-        let mut within_input = base_execute_input(uri_str, Some(forced));
-        within_input.timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
+        let within_input = base_execute_input(&engine, uri_str, Some(forced));
         let recovered = engine
             .execute(within_input, None, None, None)
             .await
@@ -1478,8 +1479,7 @@ fn execute_cache_clock_controls_stale_if_error_expiry_and_age_in_send_and_local_
         // 3. Now at age 35s (25s stale). A 6s delayed dial failure crosses the
         //    30s stale-if-error window (25 + 6 = 31s > 30s), so fallback is rejected.
         connector.set_delay(Duration::from_secs(6));
-        let mut expired_input = base_execute_input(uri_str, Some(forced));
-        expired_input.timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
+        let expired_input = base_execute_input(&engine, uri_str, Some(forced));
         let err = engine
             .execute(expired_input, None, None, None)
             .await
@@ -1852,7 +1852,11 @@ fn execute_single_first_byte_timeout_fires_for_empty_body_in_both_modes() {
                     original_uri: &uri,
                     protocol_hint: ProtocolHint::Http1,
                     replay_body: None,
-                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    timeouts: AttemptTimeouts::with_clock(
+                        engine.core.clock.clock_for_runtime::<R>(),
+                        None,
+                        None,
+                    ),
                     write_timeout: None,
                     first_byte_timeout: Some(Duration::from_millis(75)),
                     force_addr: Some(forced),
@@ -1922,7 +1926,11 @@ fn execute_single_first_byte_timeout_waits_for_upload_completion_in_both_modes()
                     original_uri: &uri,
                     protocol_hint: ProtocolHint::Http1,
                     replay_body: None,
-                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    timeouts: AttemptTimeouts::with_clock(
+                        engine.core.clock.clock_for_runtime::<R>(),
+                        None,
+                        None,
+                    ),
                     write_timeout: None,
                     first_byte_timeout: Some(Duration::from_millis(75)),
                     force_addr: Some(forced),
@@ -2013,7 +2021,11 @@ fn execute_single_rate_limits_before_first_byte_and_cancels_in_both_modes() {
                     original_uri: &uri,
                     protocol_hint: ProtocolHint::Http1,
                     replay_body: None,
-                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    timeouts: AttemptTimeouts::with_clock(
+                        engine.core.clock.clock_for_runtime::<R>(),
+                        None,
+                        None,
+                    ),
                     write_timeout: None,
                     first_byte_timeout: Some(Duration::from_millis(75)),
                     force_addr: Some(forced),
@@ -2073,7 +2085,11 @@ fn execute_single_rate_limits_before_first_byte_and_cancels_in_both_modes() {
                     original_uri: &uri,
                     protocol_hint: ProtocolHint::Http1,
                     replay_body: None,
-                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    timeouts: AttemptTimeouts::with_clock(
+                        engine.core.clock.clock_for_runtime::<R>(),
+                        None,
+                        None,
+                    ),
                     write_timeout: None,
                     first_byte_timeout: Some(Duration::from_millis(75)),
                     force_addr: Some(forced),
@@ -2183,7 +2199,11 @@ fn rebuild_request_replays_body_observes_source_and_signs_for_both_modes() {
         );
 
         // 3. Expired deadline aborts yielding async signer with Timeout.
-        let timeouts = AttemptTimeouts::for_runtime::<R>(None, Some(Duration::from_millis(5)));
+        let timeouts = AttemptTimeouts::with_clock(
+            engine.core.clock.clock_for_runtime::<R>(),
+            None,
+            Some(Duration::from_millis(5)),
+        );
         let mut fut = pin!(engine.rebuild_request(
             head,
             payload.as_ref(),
@@ -2449,7 +2469,11 @@ fn execute_single_retries_exact_h2_return_in_both_modes() {
                     original_uri: &uri,
                     protocol_hint: ProtocolHint::H2c,
                     replay_body: None,
-                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    timeouts: AttemptTimeouts::with_clock(
+                        engine.core.clock.clock_for_runtime::<R>(),
+                        None,
+                        None,
+                    ),
                     write_timeout: None,
                     first_byte_timeout: Some(Duration::from_millis(50)),
                     force_addr: Some(forced),
@@ -2534,7 +2558,11 @@ fn execute_single_fresh_h2_refused_stream_clears_first_byte_in_both_modes() {
                     original_uri: &uri,
                     protocol_hint: ProtocolHint::H2c,
                     replay_body: None,
-                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    timeouts: AttemptTimeouts::with_clock(
+                        engine.core.clock.clock_for_runtime::<R>(),
+                        None,
+                        None,
+                    ),
                     write_timeout: None,
                     first_byte_timeout: Some(Duration::from_millis(30)),
                     force_addr: Some(forced),
@@ -2614,7 +2642,11 @@ fn execute_single_h2_goaway_keeps_first_byte_during_rebuild_in_both_modes() {
                     original_uri: &uri,
                     protocol_hint: ProtocolHint::H2c,
                     replay_body: None,
-                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    timeouts: AttemptTimeouts::with_clock(
+                        engine.core.clock.clock_for_runtime::<R>(),
+                        None,
+                        None,
+                    ),
                     write_timeout: None,
                     first_byte_timeout: Some(Duration::from_millis(30)),
                     force_addr: Some(forced),
@@ -2705,7 +2737,11 @@ fn execute_single_h2_goaway_unprocessed_clears_first_byte_in_both_modes() {
                     original_uri: &uri,
                     protocol_hint: ProtocolHint::H2c,
                     replay_body: Some(Bytes::new()),
-                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    timeouts: AttemptTimeouts::with_clock(
+                        engine.core.clock.clock_for_runtime::<R>(),
+                        None,
+                        None,
+                    ),
                     write_timeout: None,
                     first_byte_timeout: Some(Duration::from_millis(30)),
                     force_addr: Some(forced),
@@ -2966,14 +3002,15 @@ fn execute_preserves_pre_pending_await_retry_after_receipt_on_fresh_and_pooled_h
                 stream.arm_next(RETRY_AFTER_503);
             }
             let (body, gate) = ParkH1Body::new();
-            let t_before = R::now();
+            let clock = engine.core.clock.clock_for_runtime::<R>();
+            let t_before = clock.now();
             let input = ExecuteInput::<M> {
                 method: Method::POST,
                 original_uri: uri.clone(),
                 headers: HeaderMap::new(),
                 body: Some(RequestBody::Streaming(wrap_body(body))),
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: AttemptTimeouts::with_clock(clock, None, None),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3018,7 +3055,7 @@ fn execute_preserves_pre_pending_await_retry_after_receipt_on_fresh_and_pooled_h
                     "{label}: received_at must preserve the pre-pending.await timestamp"
                 );
                 assert_eq!(
-                    R::now().duration_since(t_before),
+                    clock.now().saturating_duration_since(t_before),
                     Duration::from_secs(2),
                     "{label}: 2s must have elapsed during pending.await"
                 );
@@ -3090,7 +3127,11 @@ fn execute_single_post_after_1xx_refused_stream_is_not_replayed_in_both_modes() 
                     original_uri: &uri,
                     protocol_hint: ProtocolHint::H2c,
                     replay_body: Some(body_bytes),
-                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    timeouts: AttemptTimeouts::with_clock(
+                        engine.core.clock.clock_for_runtime::<R>(),
+                        None,
+                        None,
+                    ),
                     write_timeout: None,
                     first_byte_timeout: None,
                     force_addr: Some(forced),
@@ -3186,7 +3227,11 @@ fn pooled_goaway_unprocessed_stream_releases_in_flight_charge_during_sibling_dra
                     original_uri: &uri,
                     protocol_hint: ProtocolHint::H2c,
                     replay_body: None,
-                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    timeouts: AttemptTimeouts::with_clock(
+                        engine.core.clock.clock_for_runtime::<R>(),
+                        None,
+                        None,
+                    ),
                     write_timeout: None,
                     first_byte_timeout: None,
                     force_addr: Some(forced),
@@ -3210,7 +3255,11 @@ fn pooled_goaway_unprocessed_stream_releases_in_flight_charge_during_sibling_dra
                     original_uri: &uri,
                     protocol_hint: ProtocolHint::H2c,
                     replay_body: None,
-                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    timeouts: AttemptTimeouts::with_clock(
+                        engine.core.clock.clock_for_runtime::<R>(),
+                        None,
+                        None,
+                    ),
                     write_timeout: None,
                     first_byte_timeout: None,
                     force_addr: Some(forced),
@@ -3480,7 +3529,11 @@ fn cache_request_time_excludes_rate_limit_dial_and_stale_retry_waits_across_send
             headers: HeaderMap::new(),
             body: None,
             version: None,
-            timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+            timeouts: AttemptTimeouts::with_clock(
+                engine.core.clock.clock_for_runtime::<R>(),
+                None,
+                None,
+            ),
             read_timeout: None,
             no_decompression: false,
             bypass_cache: false,

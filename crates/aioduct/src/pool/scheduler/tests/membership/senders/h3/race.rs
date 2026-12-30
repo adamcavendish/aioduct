@@ -65,7 +65,7 @@ impl Pair {
             admission,
             endpoints,
             addrs,
-            DispatchDeadline::none_for_runtime::<TokioRuntime>(),
+            DispatchDeadline::none(),
             || true,
             || panic!("unexpected new handshake"),
         )
@@ -116,7 +116,7 @@ impl Pair {
             admission,
             self.endpoints(),
             &[self.service.a.address, self.b.address],
-            DispatchDeadline::none_for_runtime::<TokioRuntime>(),
+            DispatchDeadline::none(),
             || true,
             || {},
         )
@@ -167,7 +167,7 @@ impl Pair {
                 admission,
                 endpoints,
                 &addresses,
-                DispatchDeadline::none_for_runtime::<TokioRuntime>(),
+                DispatchDeadline::none(),
                 is_current,
                 on_quic_complete,
             )
@@ -300,7 +300,7 @@ async fn tokio_h3_cancelled_fifo_waiter_leaves_the_backup_eligible_at_cap_one() 
         dials,
         &mut active,
         DialTarget {
-            deadline: DispatchDeadline::none_for_runtime::<TokioRuntime>(),
+            deadline: DispatchDeadline::none(),
             addrs: &addresses,
             server_name: "localhost",
             is_current: || true,
@@ -498,7 +498,7 @@ async fn tokio_h3_incompatible_family_releases_the_only_slot_for_a_compatible_me
         dials,
         &mut active,
         DialTarget {
-            deadline: DispatchDeadline::none_for_runtime::<TokioRuntime>(),
+            deadline: DispatchDeadline::none(),
             addrs: &addrs,
             server_name: "localhost",
             is_current: || true,
@@ -577,7 +577,7 @@ async fn tokio_h3_withdrawal_from_attempt_observer_cancels_before_transport_poll
             || true,
             Some(&observer),
             |_, _| async { panic!("withdrawn transport polled") },
-            DispatchDeadline::none_for_runtime::<TokioRuntime>(),
+            DispatchDeadline::none(),
         )
         .await
         .unwrap();
@@ -760,7 +760,7 @@ async fn tokio_h3_losing_the_warm_alternative_unblocks_a_staggered_cold_backup()
                 assert_eq!(addr, c.address);
                 Ok(())
             },
-            DispatchDeadline::none_for_runtime::<TokioRuntime>(),
+            DispatchDeadline::none(),
         );
         let mut race = pin!(race);
         // B must stay alone past the stagger while A has spare credit.
@@ -1034,7 +1034,7 @@ async fn tokio_h3_incompatible_first_family_can_still_claim_the_only_warm_sender
         dials,
         &mut active,
         DialTarget {
-            deadline: DispatchDeadline::none_for_runtime::<TokioRuntime>(),
+            deadline: DispatchDeadline::none(),
             addrs: &[v6.address, service.a.address],
             server_name: "localhost",
             is_current: || true,

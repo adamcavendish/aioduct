@@ -401,7 +401,7 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   enforcement, `alg`/`keyid`/required-component policy checks, and same-label
   header stripping prior to signing.
 - `fuzz_body_timeout_and_sse_stream`: fuzzes internal `aioduct::timeout`
-  (`Timeout`, `connect_timeout`, `race_deadline`, `ReadTimeoutBody`,
+  (`Timeout`, `RaceDeadline`, `race_deadline`, `ReadTimeoutBody`,
   `WriteTimeoutBody`, `FirstByte`/`BodyCompletion`, and
   `UploadProgress`/`TrackedUpload` across `SendMode` and `LocalMode`) under a
   deterministic virtual-clock `RuntimeCompletion`, `aioduct::response::body_transforms`

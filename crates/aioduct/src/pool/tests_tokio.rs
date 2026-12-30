@@ -126,7 +126,7 @@ async fn version_fallback_rechecks_h1_returned_between_lookup_and_admission() {
             .acquire_tcp::<TokioRuntime>(
                 &h1,
                 TcpReuse::Http1Fallback(&auto),
-                &mut crate::client::AttemptTimeouts::for_runtime::<TokioRuntime>(None, None)
+                &mut crate::client::AttemptTimeouts::with_clock(pool.clock(), None, None)
                     .start_connection(),
                 None,
             )
@@ -1359,7 +1359,7 @@ fn tokio_discovery_waiter_stats_exclude_expired_tickets_before_their_owner_resum
         .unwrap();
     let _active = pool.wait_for_discovery(key("infer.test:80"), None).unwrap();
     let _expired = pool
-        .wait_for_discovery(key("other.test:80"), Some(TokioRuntime::now()))
+        .wait_for_discovery(key("other.test:80"), Some(pool.now()))
         .unwrap();
     let stats = pool.snapshot();
     assert_eq!(stats.waiters, 1);

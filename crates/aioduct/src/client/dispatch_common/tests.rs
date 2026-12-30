@@ -484,6 +484,14 @@ where
     builder.build().expect("test engine should build")
 }
 
+fn engine_timeouts<R, C, O, M>(engine: &HttpEngine<R, C, O, M>) -> AttemptTimeouts
+where
+    R: RuntimeCompletion,
+    M: ExecutionMode,
+{
+    AttemptTimeouts::with_clock(engine.core.clock.clock_for_runtime::<R>(), None, None)
+}
+
 fn make_attempt_observer(
     observer: &RecordingObserver,
     uri: &Uri,
@@ -720,7 +728,8 @@ fn timeout_body_mode_prepares_first_byte_and_upload_progress_in_both_modes() {
         let mut cx = Context::from_waker(Waker::noop());
 
         // FirstByte::prepare_for_mode arms on EOF and re-prepare reuses the existing signal.
-        let fb = FirstByte::for_runtime::<R>(Duration::from_millis(50));
+        let clock = crate::clock::MonoClock::for_runtime::<R>();
+        let fb = FirstByte::with_clock(clock, Duration::from_millis(50));
         let req = Request::new(make_body(vec![
             Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"hi"))))),
             Poll::Ready(None),
@@ -740,7 +749,7 @@ fn timeout_body_mode_prepares_first_byte_and_upload_progress_in_both_modes() {
         assert!(matches!(eof, Poll::Ready(None)));
         assert_eq!(
             fb.deadline(),
-            Some(R::now() + Duration::from_millis(50)),
+            Some(clock.now().plus(Duration::from_millis(50))),
             "deadline must start at EOF virtual timestamp"
         );
 
@@ -749,17 +758,18 @@ fn timeout_body_mode_prepares_first_byte_and_upload_progress_in_both_modes() {
             Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"chunk"))))),
             Poll::Pending,
         ]));
-        let (mut tracked, clock) = UploadProgress::prepare_for_mode::<R, M>(
+        let (mut tracked, progress) = UploadProgress::prepare_for_mode::<M>(
+            clock,
             stall_req,
             Version::HTTP_11,
             Some(Duration::from_millis(30)),
         );
-        assert!(clock.is_some());
+        assert!(progress.is_some());
         let first = Pin::new(tracked.body_mut()).poll_frame(&mut cx);
         assert!(matches!(first, Poll::Ready(Some(Ok(_)))));
 
         let mut watch = pin!(UploadProgress::watch::<R, (), AioductError>(
-            clock,
+            progress,
             std::future::pending(),
         ));
         assert!(rt.poll_until_stalled(watch.as_mut()).is_pending());
@@ -934,7 +944,8 @@ fn finish_response_handles_keepalive_close_no_reuse_deferred_upload_and_upgrade_
                     !conn.is_ready(),
                     "{label}: open upload must hold H1 connection not yet ready so pending.await parks"
                 );
-                let t_before = R::now();
+                let clock = engine.core.clock.clock_for_runtime::<R>();
+                let t_before = clock.now();
                 let reads_before = rt.mono_reads();
                 let mut fin_fut = pin!(engine.finish_response_with_receipt(
                     key.clone(),
@@ -974,7 +985,7 @@ fn finish_response_handles_keepalive_close_no_reuse_deferred_upload_and_upgrade_
                 if expect_stamp {
                     assert_eq!(stamp, Some(t_before), "{label}");
                     assert_eq!(
-                        R::now().duration_since(t_before),
+                        clock.now().saturating_duration_since(t_before),
                         Duration::from_secs(2),
                         "{label}: stamp must precede the 2s pending.await delay"
                     );
@@ -1439,7 +1450,10 @@ fn pooled_send_clears_first_byte_on_failed_error_while_fresh_send_preserves_it_i
                 TaskGroup::default(),
             ))
             .unwrap();
-        let pooled_fb = FirstByte::for_runtime::<R>(Duration::from_millis(50));
+        let pooled_fb = FirstByte::with_clock(
+            engine.core.clock.clock_for_runtime::<R>(),
+            Duration::from_millis(50),
+        );
         let pooled_res = rt.block_on(
             engine.try_send_on_pooled_connection_with_first_byte_timeout(
                 &mut pooled_conn,
@@ -1469,7 +1483,10 @@ fn pooled_send_clears_first_byte_on_failed_error_while_fresh_send_preserves_it_i
                 TaskGroup::default(),
             ))
             .unwrap();
-        let fresh_fb = FirstByte::for_runtime::<R>(Duration::from_millis(50));
+        let fresh_fb = FirstByte::with_clock(
+            engine.core.clock.clock_for_runtime::<R>(),
+            Duration::from_millis(50),
+        );
         let fresh_res = rt.block_on(engine.send_on_connection_with_first_byte_timeout(
             &mut fresh_conn,
             make_get_request::<M>("/fail", "example.test"),
@@ -1498,7 +1515,10 @@ fn pooled_send_clears_first_byte_on_failed_error_while_fresh_send_preserves_it_i
             .unwrap();
         group.close();
         rt.run_until_stalled();
-        let recovered_fb = FirstByte::for_runtime::<R>(Duration::from_millis(50));
+        let recovered_fb = FirstByte::with_clock(
+            engine.core.clock.clock_for_runtime::<R>(),
+            Duration::from_millis(50),
+        );
         let recovered_res = rt.block_on(
             engine.try_send_on_pooled_connection_with_first_byte_timeout(
                 &mut recovered_conn,
@@ -1595,7 +1615,10 @@ fn send_on_connection_enforces_write_timeout_on_stalled_upload_in_both_modes() {
 
         // 2. Pooled send enforces WriteTimeout as PooledSendOutcome::Failed and clears FirstByte.
         let mut pooled_conn = make_stalled_h2();
-        let pooled_fb = FirstByte::for_runtime::<R>(Duration::from_millis(50));
+        let pooled_fb = FirstByte::with_clock(
+            engine.core.clock.clock_for_runtime::<R>(),
+            Duration::from_millis(50),
+        );
         {
             let mut fut = pin!(
                 engine.try_send_on_pooled_connection_with_first_byte_timeout(
@@ -1650,7 +1673,6 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
             + ConnectProtocolMode<R, S>,
     {
         let uri = Uri::from_static("http://example.test/res");
-        let timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
 
         // 5a. Healthy pooled H1 response -> Outcome::Response + checkout hit + ConnectionAcquired.
         {
@@ -1659,6 +1681,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                 HttpEngineBuilder::<R, _, _, M>::new(ScriptedConnector::new([]))
                     .observer(observer.clone()),
             );
+            let timeouts = engine_timeouts(&engine);
             let (_handle, attempt_observer) = make_attempt_observer(&observer, &uri);
             let key = http_pool_key("example.test:80", ProtocolHint::Http1);
             let conn = rt
@@ -1731,6 +1754,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                 HttpEngineBuilder::<R, _, _, M>::new(ScriptedConnector::new([]))
                     .observer(observer.clone()),
             );
+            let timeouts = engine_timeouts(&engine);
             let (_handle, attempt_observer) = make_attempt_observer(&observer, &uri);
             let key = http_pool_key("example.test:80", ProtocolHint::Http1);
             let conn = rt
@@ -1798,6 +1822,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                 HttpEngineBuilder::<R, _, _, M>::new(ScriptedConnector::new([]))
                     .observer(observer.clone()),
             );
+            let timeouts = engine_timeouts(&engine);
             let (_handle, attempt_observer) = make_attempt_observer(&observer, &uri);
             let key = http_pool_key("example.test:80", ProtocolHint::H2c);
             let group = TaskGroup::default();
@@ -1872,6 +1897,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                 HttpEngineBuilder::<R, _, _, M>::new(ScriptedConnector::new([]))
                     .observer(observer.clone()),
             );
+            let timeouts = engine_timeouts(&engine);
             let key = http_pool_key("example.test:80", ProtocolHint::H2c);
             let conn = rt
                 .block_on(engine.connect_h2_prior_knowledge_with_observation(
@@ -1936,6 +1962,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                 HttpEngineBuilder::<R, _, _, M>::new(ScriptedConnector::new([]))
                     .observer(observer.clone()),
             );
+            let timeouts = engine_timeouts(&engine);
             let (_handle, attempt_observer) = make_attempt_observer(&observer, &uri);
             let key = http_pool_key("example.test:80", ProtocolHint::Http1);
             let group = TaskGroup::default();
@@ -2023,7 +2050,11 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
                     TaskGroup::default(),
                 ))
                 .unwrap();
-            let bounded = AttemptTimeouts::for_runtime::<R>(None, Some(Duration::from_millis(5)));
+            let bounded = AttemptTimeouts::with_clock(
+                engine.core.clock.clock_for_runtime::<R>(),
+                None,
+                Some(Duration::from_millis(5)),
+            );
             let recovery = bounded.request_deadline();
             rt.advance(Duration::from_millis(5));
 
@@ -2071,6 +2102,7 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
             let engine = build_engine(
                 HttpEngineBuilder::<R, _, _, M>::new(ScriptedConnector::new([])).observer(observer),
             );
+            let timeouts = engine_timeouts(&engine);
             let key = http_pool_key("example.test:80", ProtocolHint::Http1);
             let conn = rt
                 .block_on(engine.connect_h1_with_observation(
@@ -2134,8 +2166,6 @@ fn dispatch_pooled_connection_handles_response_continue_rebuild_retry_and_recove
 #[test]
 fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner() {
     FakeRuntime::enter(|rt| {
-        let timeouts = AttemptTimeouts::for_runtime::<FakeRuntime>(None, None);
-
         // 1. Coalesced checkout hit + 421 Misdirected Request -> records coalesced hit,
         //    emits PoolLookupResult::Coalesced, and inserts RejectedAlias extension.
         {
@@ -2145,6 +2175,7 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
                 HttpEngineBuilder::<FakeRuntime, _, _, SendMode>::new(ScriptedConnector::new([]))
                     .observer(observer.clone()),
             );
+            let timeouts = engine_timeouts(&engine);
             let (_handle, attempt_observer) = make_attempt_observer(&observer, &uri);
             let owner_key = http_pool_key("origin.test:80", ProtocolHint::Http1);
             let alias_key = http_pool_key("alias.test:80", ProtocolHint::Http1);
@@ -2220,6 +2251,7 @@ fn dispatch_pooled_connection_send_mode_tracks_coalesced_421_and_auto_h1_owner()
             let engine = build_engine(HttpEngineBuilder::<FakeRuntime, _, _, SendMode>::new(
                 ScriptedConnector::new([]),
             ));
+            let timeouts = engine_timeouts(&engine);
             let h1_key = http_pool_key("fallback.test:80", ProtocolHint::Http1);
             let auto_owner = http_pool_key("fallback.test:80", ProtocolHint::Auto);
             let mut conn = rt
@@ -2363,8 +2395,6 @@ fn establish_direct_or_proxy_tcp_handles_force_addr_preresolved_and_dns_observat
             .unwrap()
             .destination()
             .clone();
-        let timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
-        let deadline = timeouts.start_connection_for(timeouts.request_deadline());
         let forced: SocketAddr = "192.0.2.10:80".parse().unwrap();
         let pre_addr: SocketAddr = "192.0.2.20:80".parse().unwrap();
         let dns_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 30));
@@ -2399,7 +2429,7 @@ fn establish_direct_or_proxy_tcp_handles_force_addr_preresolved_and_dns_observat
                         proxy_plan: None,
                         force_addr: Some(forced),
                         pre_resolved_addrs: None,
-                        connection_deadline: deadline,
+                        connection_deadline: engine_timeouts(&engine).start_connection(),
                     },
                 ))
                 .unwrap();
@@ -2442,7 +2472,7 @@ fn establish_direct_or_proxy_tcp_handles_force_addr_preresolved_and_dns_observat
                         proxy_plan: None,
                         force_addr: None,
                         pre_resolved_addrs: Some(Ok(vec![pre_addr])),
-                        connection_deadline: deadline,
+                        connection_deadline: engine_timeouts(&engine).start_connection(),
                     },
                 ))
                 .unwrap();
@@ -2489,7 +2519,7 @@ fn establish_direct_or_proxy_tcp_handles_force_addr_preresolved_and_dns_observat
                             io::ErrorKind::Other,
                             "dns: pre-dns boom",
                         )))),
-                        connection_deadline: deadline,
+                        connection_deadline: engine_timeouts(&engine).start_connection(),
                     },
                 ))
                 .err()
@@ -2534,7 +2564,7 @@ fn establish_direct_or_proxy_tcp_handles_force_addr_preresolved_and_dns_observat
                         proxy_plan: None,
                         force_addr: None,
                         pre_resolved_addrs: None,
-                        connection_deadline: deadline,
+                        connection_deadline: engine_timeouts(&engine).start_connection(),
                     },
                 ))
                 .unwrap();
@@ -2582,7 +2612,7 @@ fn establish_direct_or_proxy_tcp_handles_force_addr_preresolved_and_dns_observat
                         proxy_plan: None,
                         force_addr: None,
                         pre_resolved_addrs: None,
-                        connection_deadline: deadline,
+                        connection_deadline: engine_timeouts(&engine).start_connection(),
                     },
                 ))
                 .err()
@@ -2637,7 +2667,7 @@ fn establish_direct_or_proxy_tcp_handles_force_addr_preresolved_and_dns_observat
                         proxy_plan: Some(&proxy_plan),
                         force_addr: None,
                         pre_resolved_addrs: None,
-                        connection_deadline: deadline,
+                        connection_deadline: engine_timeouts(&engine).start_connection(),
                     },
                 ))
                 .unwrap();
@@ -2709,7 +2739,7 @@ fn establish_direct_or_proxy_tcp_handles_force_addr_preresolved_and_dns_observat
                         proxy_plan: Some(&adaptive_plan),
                         force_addr: None,
                         pre_resolved_addrs: None,
-                        connection_deadline: deadline,
+                        connection_deadline: engine_timeouts(&engine).start_connection(),
                     },
                 ))
                 .unwrap();
@@ -2748,7 +2778,7 @@ fn establish_direct_or_proxy_tcp_handles_force_addr_preresolved_and_dns_observat
                         proxy_plan: Some(&adaptive_plan),
                         force_addr: None,
                         pre_resolved_addrs: None,
-                        connection_deadline: deadline,
+                        connection_deadline: engine_timeouts(&engine).start_connection(),
                     },
                 ))
                 .unwrap();
@@ -2778,7 +2808,6 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
             + ConnectProtocolMode<R, S>,
     {
         let uri = Uri::from_static("http://fresh.test/data");
-        let timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
 
         // 7a. Fresh H1 connection: attaches reservation, sends, emits ConnectionAcquired(Fresh),
         //     and checks back into pool via finish_response.
@@ -2820,7 +2849,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                             BodyReplayability::Empty,
                         ),
                         can_use_pooled_connection: true,
-                        recovery: timeouts.request_deadline(),
+                        recovery: crate::client::DispatchDeadline::none(),
                         attempt_observer: Some(&attempt_observer),
                         budget: &mut budget,
                         retry_peers: None,
@@ -2887,7 +2916,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                             BodyReplayability::Empty,
                         ),
                         can_use_pooled_connection: true,
-                        recovery: timeouts.request_deadline(),
+                        recovery: crate::client::DispatchDeadline::none(),
                         attempt_observer: Some(&attempt_observer),
                         budget: &mut budget,
                         retry_peers: None,
@@ -2952,7 +2981,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                             BodyReplayability::Empty,
                         ),
                         can_use_pooled_connection: true,
-                        recovery: timeouts.request_deadline(),
+                        recovery: crate::client::DispatchDeadline::none(),
                         attempt_observer: None,
                         budget: &mut budget,
                         retry_peers: None,
@@ -3007,7 +3036,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                             BodyReplayability::Empty,
                         ),
                         can_use_pooled_connection: false,
-                        recovery: timeouts.request_deadline(),
+                        recovery: crate::client::DispatchDeadline::none(),
                         attempt_observer: None,
                         budget: &mut budget,
                         retry_peers: None,
@@ -3046,7 +3075,11 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                     TaskGroup::default(),
                 ))
                 .unwrap();
-            let bounded = AttemptTimeouts::for_runtime::<R>(None, Some(Duration::from_millis(5)));
+            let bounded = AttemptTimeouts::with_clock(
+                engine.core.clock.clock_for_runtime::<R>(),
+                None,
+                Some(Duration::from_millis(5)),
+            );
             let recovery = bounded.request_deadline();
             rt.advance(Duration::from_millis(5));
             let mut budget = StaleReplayBudget::default();
@@ -3112,7 +3145,7 @@ fn publish_and_send_fresh_connection_shares_h2_multiplex_and_finishes_h1_in_both
                             BodyReplayability::Empty,
                         ),
                         can_use_pooled_connection: true,
-                        recovery: timeouts.request_deadline(),
+                        recovery: crate::client::DispatchDeadline::none(),
                         attempt_observer: None,
                         budget: &mut budget,
                         retry_peers: None,
@@ -3162,8 +3195,6 @@ fn dispatch_common_cancellation_and_local_handoff_error_cleanup_in_both_modes() 
             .unwrap()
             .destination()
             .clone();
-        let timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
-        let deadline = timeouts.start_connection_for(timeouts.request_deadline());
         let pre_addr: SocketAddr = "192.0.2.44:80".parse().unwrap();
 
         // 8a. Dropping establish_direct_or_proxy_tcp mid-DNS emits acq_cancelled:Dns then
@@ -3183,7 +3214,11 @@ fn dispatch_common_cancellation_and_local_handoff_error_cleanup_in_both_modes() 
                 auto_h1_owner: None,
                 observer: Some(&attempt_observer),
             };
-            let timed = AttemptTimeouts::for_runtime::<R>(Some(Duration::from_secs(5)), None);
+            let timed = AttemptTimeouts::with_clock(
+                engine.core.clock.clock_for_runtime::<R>(),
+                Some(Duration::from_secs(5)),
+                None,
+            );
             let timed_deadline = timed.start_connection_for(timed.request_deadline());
             let key = http_pool_key("cancel.test:80", ProtocolHint::Http1);
             let (mut dials, mut active) = engine.core.pool.reserve_tcp(&key).unwrap();
@@ -3247,7 +3282,7 @@ fn dispatch_common_cancellation_and_local_handoff_error_cleanup_in_both_modes() 
                         proxy_plan: None,
                         force_addr: None,
                         pre_resolved_addrs: Some(Ok(vec![pre_addr])),
-                        connection_deadline: deadline,
+                        connection_deadline: engine_timeouts(&engine).start_connection(),
                     },
                 ));
                 assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
@@ -3289,7 +3324,7 @@ fn dispatch_common_cancellation_and_local_handoff_error_cleanup_in_both_modes() 
                         proxy_plan: None,
                         force_addr: Some(pre_addr),
                         pre_resolved_addrs: None,
-                        connection_deadline: deadline,
+                        connection_deadline: engine_timeouts(&engine).start_connection(),
                     },
                 ))
                 .unwrap();
@@ -3311,6 +3346,7 @@ fn dispatch_common_cancellation_and_local_handoff_error_cleanup_in_both_modes() 
                 .expect("established H1 connection must own a TaskGroup");
             let mut budget = StaleReplayBudget::default();
             {
+                let timeouts = engine_timeouts(&engine);
                 let mut connection_deadline = timeouts.start_connection();
                 let mut fut = pin!(engine.dispatch_pooled_connection(
                     key.clone(),
@@ -3765,11 +3801,14 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             let pool_key = http_pool_key("adaptive.test:80", ProtocolHint::AdaptiveH2c);
             let conn = M::share_and_spawn_multiplex(&engine.core, &pool_key, conn, true);
 
-            let timeouts =
-                AttemptTimeouts::for_runtime::<R>(Some(Duration::from_millis(165)), None);
+            let timeouts = AttemptTimeouts::with_clock(
+                engine.core.clock.clock_for_runtime::<R>(),
+                Some(Duration::from_millis(165)),
+                None,
+            );
             let recovery = timeouts.request_deadline();
             let mut connection_deadline = timeouts.start_connection_for(recovery);
-            let original_deadline = connection_deadline.acquisition_deadline().end;
+            let original_deadline = connection_deadline.acquisition_deadline().end();
             let mut budget = StaleReplayBudget::default();
 
             let step = {
@@ -3828,7 +3867,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             );
             assert_eq!(engine.core.pool.snapshot().stale_reuse_retries, 0);
             assert_eq!(
-                connection_deadline.acquisition_deadline().end,
+                connection_deadline.acquisition_deadline().end(),
                 original_deadline,
                 "connection_deadline must NOT be restarted on pre-submit Reacquire"
             );
@@ -3896,11 +3935,18 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             .as_ref()
             .and_then(RequestObservationHandle::attempt_observer);
 
-        let timeouts = AttemptTimeouts::for_runtime::<R>(Some(Duration::from_millis(165)), None);
+        let timeouts = AttemptTimeouts::with_clock(
+            engine.core.clock.clock_for_runtime::<R>(),
+            Some(Duration::from_millis(165)),
+            None,
+        );
         let recovery = timeouts.request_deadline();
         let mut connection_deadline = timeouts.start_connection_for(recovery);
-        let original_deadline = connection_deadline.acquisition_deadline().end;
-        let first_byte = FirstByte::for_runtime::<R>(Duration::from_millis(50));
+        let original_deadline = connection_deadline.acquisition_deadline().end();
+        let first_byte = FirstByte::with_clock(
+            engine.core.clock.clock_for_runtime::<R>(),
+            Duration::from_millis(50),
+        );
         let mut budget = StaleReplayBudget::default();
 
         let step = rt
@@ -3946,7 +3992,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
         };
         assert_eq!(engine.core.pool.snapshot().stale_reuse_retries, 0);
         assert_eq!(
-            connection_deadline.acquisition_deadline().end,
+            connection_deadline.acquisition_deadline().end(),
             original_deadline
         );
         assert_eq!(
@@ -4000,10 +4046,17 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                 },
             )))
             .unwrap();
-        let timeouts_rb = AttemptTimeouts::for_runtime::<R>(Some(Duration::from_millis(200)), None);
+        let timeouts_rb = AttemptTimeouts::with_clock(
+            engine_rb.core.clock.clock_for_runtime::<R>(),
+            Some(Duration::from_millis(200)),
+            None,
+        );
         let recovery_rb = timeouts_rb.request_deadline();
         let mut deadline_rb = timeouts_rb.start_connection_for(recovery_rb);
-        let first_byte_rb = FirstByte::for_runtime::<R>(Duration::from_millis(50));
+        let first_byte_rb = FirstByte::with_clock(
+            engine_rb.core.clock.clock_for_runtime::<R>(),
+            Duration::from_millis(50),
+        );
         let mut retry_peers = RetryPeers::default();
         let mut budget_rb = StaleReplayBudget::for_dispatch(Some(&retry_peers));
         let step_rb = rt
@@ -4074,7 +4127,11 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             ))
             .unwrap();
         let conn_sg = M::share_and_spawn_multiplex(&engine_sg.core, &pool_key, conn_sg, true);
-        let timeouts_sg = AttemptTimeouts::for_runtime::<R>(Some(Duration::from_millis(200)), None);
+        let timeouts_sg = AttemptTimeouts::with_clock(
+            engine_sg.core.clock.clock_for_runtime::<R>(),
+            Some(Duration::from_millis(200)),
+            None,
+        );
         let recovery_sg = timeouts_sg.request_deadline();
         let mut deadline_sg = timeouts_sg.start_connection_for(recovery_sg);
         let mut budget_sg = StaleReplayBudget::default();
@@ -4154,7 +4211,11 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
         };
         let conn_ka = M::share_and_spawn_multiplex(&engine.core, &pool_key, conn_ka, true);
 
-        let timeouts_ka = AttemptTimeouts::for_runtime::<R>(Some(Duration::from_millis(200)), None);
+        let timeouts_ka = AttemptTimeouts::with_clock(
+            engine.core.clock.clock_for_runtime::<R>(),
+            Some(Duration::from_millis(200)),
+            None,
+        );
         let recovery_ka = timeouts_ka.request_deadline();
         let mut deadline_ka = timeouts_ka.start_connection_for(recovery_ka);
         let mut budget_ka = StaleReplayBudget::default();
@@ -4220,7 +4281,8 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
         let uri = Uri::from_static("http://adaptive.test/post-submit");
         let conn = M::share_and_spawn_multiplex(&engine.core, &pool_key, conn, true);
 
-        let timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
+        let timeouts =
+            AttemptTimeouts::with_clock(engine.core.clock.clock_for_runtime::<R>(), None, None);
         let recovery = timeouts.request_deadline();
         let mut connection_deadline = timeouts.start_connection_for(recovery);
         let mut budget = StaleReplayBudget::default();
@@ -4357,7 +4419,11 @@ fn adaptive_h2c_normalizes_https_route_and_first_byte_clears_on_pre_submit_reacq
         // Direct HTTPS with AdaptiveH2c normalizes to ProtocolHint::Auto so it
         // shares the normal HTTPS pool and never constructs an h2c probe key.
         let https_uri = Uri::from_static("https://secure.example.test/resource");
-        let timeouts = AttemptTimeouts::for_runtime::<FakeRuntime>(None, None);
+        let timeouts = AttemptTimeouts::with_clock(
+            engine.core.clock.clock_for_runtime::<FakeRuntime>(),
+            None,
+            None,
+        );
         let budget = StaleReplayBudget::default();
         let plan = DispatchRoutePlan::resolve(
             &engine.core,
@@ -4383,7 +4449,8 @@ fn adaptive_h2c_normalizes_https_route_and_first_byte_clears_on_pre_submit_reacq
 
         // `FirstByte::clear_request` disarms an armed empty-body completion
         // signal so subsequent reacquire does not carry a stale timer.
-        let first_byte = FirstByte::for_runtime::<FakeRuntime>(Duration::from_millis(50));
+        let clock = engine.core.clock.clock_for_runtime::<FakeRuntime>();
+        let first_byte = FirstByte::with_clock(clock, Duration::from_millis(50));
         let req = make_get_request::<SendMode>("http://adaptive.test/empty", "adaptive.test");
         let mut prepared = first_byte.prepare_for_mode::<SendMode>(req);
         assert!(first_byte.has_active());
@@ -4398,7 +4465,7 @@ fn adaptive_h2c_normalizes_https_route_and_first_byte_clears_on_pre_submit_reacq
         let _reprepared = first_byte.prepare_for_mode::<SendMode>(prepared);
         assert_eq!(
             first_byte.deadline(),
-            Some(FakeRuntime::now() + Duration::from_millis(50))
+            Some(clock.now().plus(Duration::from_millis(50)))
         );
     });
 }

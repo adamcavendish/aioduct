@@ -211,11 +211,11 @@ fuzz_target!(|data: &[u8]| {
 
     match mode {
         0 => {
-            // Track A: Timeout<F, S>, connect_timeout, and race_deadline.
+            // Track A: Timeout<F, S>, RaceDeadline, and race_deadline.
             let kind = match u.int_in_range(0..=3).unwrap_or(1) {
                 0 => FuzzTimeoutKind::NoTimeout,
                 1 => FuzzTimeoutKind::WithTimeout,
-                2 => FuzzTimeoutKind::ConnectTimeout,
+                2 => FuzzTimeoutKind::RaceMonoDeadline,
                 _ => FuzzTimeoutKind::RaceDeadline,
             };
             let duration_ns = pick_duration_ns(&mut u);

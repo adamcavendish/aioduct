@@ -2,7 +2,7 @@
 #[cfg(all(test, feature = "tokio"))]
 mod tests {
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use crate::client::HttpEngineSend;
     use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
@@ -248,10 +248,14 @@ mod tests {
             })
             .build()
             .unwrap();
-        let expected = Instant::now() + Duration::from_secs(5);
+        let clock = engine.core.clock.clock_for_runtime::<TokioRuntime>();
+        let deadline =
+            crate::client::AttemptTimeouts::with_clock(clock, None, Some(Duration::from_secs(5)))
+                .request_deadline();
+        let expected = clock.to_instant_clamped(deadline.end().unwrap());
         engine
             .core
-            .resolve_all_authority_on::<TokioRuntime>("deadline.test", 443, Some(expected))
+            .resolve_all_authority_on::<TokioRuntime>("deadline.test", 443, deadline)
             .await
             .unwrap();
         assert_eq!(*seen.lock().unwrap(), Some(expected));

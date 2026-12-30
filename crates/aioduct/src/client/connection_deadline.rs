@@ -1,23 +1,26 @@
 use std::future::Future;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
 use crate::error::AioductError;
 use crate::runtime::RuntimeCompletion;
+use crate::runtime::time::RaceDeadline;
 
 /// The overall clock starts once per request attempt. Each new connection
 /// acquisition starts its own connect clock, including after protocol fallback.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AttemptTimeouts {
-    now: fn() -> Instant,
+    clock: MonoClock,
     connect: Option<Duration>,
-    request: Option<(Instant, Duration)>,
+    request: Option<(MonoTime, Duration)>,
 }
 
 #[cfg(test)]
 impl Default for AttemptTimeouts {
     fn default() -> Self {
         Self {
-            now: Instant::now,
+            clock: MonoClock::system(),
             connect: None,
             request: None,
         }
@@ -27,69 +30,67 @@ impl Default for AttemptTimeouts {
 impl AttemptTimeouts {
     #[cfg(test)]
     pub(crate) fn new(connect: Option<Duration>, total: Option<Duration>) -> Self {
-        Self::with_clock(Instant::now, connect, total)
+        Self::with_clock(MonoClock::system(), connect, total)
     }
 
+    #[cfg(test)]
     pub(crate) fn for_runtime<R: RuntimeCompletion>(
         connect: Option<Duration>,
         total: Option<Duration>,
     ) -> Self {
-        Self::with_clock(R::now, connect, total)
+        Self::with_clock(MonoClock::for_runtime::<R>(), connect, total)
     }
 
     pub(crate) fn with_clock(
-        now: fn() -> Instant,
+        clock: MonoClock,
         connect: Option<Duration>,
         total: Option<Duration>,
     ) -> Self {
         Self {
-            now,
+            clock,
             connect,
-            request: total.map(|limit| (now(), limit)),
+            request: total.map(|limit| (clock.now(), limit)),
         }
     }
 
-    pub(crate) fn now(self) -> Instant {
-        (self.now)()
+    pub(crate) fn clock(self) -> MonoClock {
+        self.clock
     }
 
-    pub(crate) fn request_budget(self) -> Option<(Instant, Duration)> {
-        self.request
+    pub(crate) fn now(self) -> MonoTime {
+        self.clock.now()
     }
 
     pub(crate) fn request_remaining(self) -> Option<Duration> {
-        self.request_remaining_at((self.now)())
-    }
-
-    fn request_remaining_at(self, now: Instant) -> Option<Duration> {
         self.request.map(|(start, limit)| {
-            if now >= start {
-                limit.saturating_sub(now.saturating_duration_since(start))
-            } else {
-                limit.saturating_add(start.saturating_duration_since(now))
-            }
+            start
+                .saturating_add(limit)
+                .saturating_duration_since(self.clock.now())
         })
     }
 
     pub(crate) fn request_deadline(self) -> DispatchDeadline {
-        DispatchDeadline {
-            now: self.now,
-            end: self
-                .request
-                .and_then(|(start, limit)| start.checked_add(limit)),
-            kind: DeadlineKind::Request,
-        }
+        DispatchDeadline::bounded(
+            self.clock,
+            self.request
+                .map(|(start, limit)| start.saturating_add(limit)),
+            DeadlineKind::Request,
+        )
     }
 
     pub(super) fn no_recovery_deadline(self) -> DispatchDeadline {
-        DispatchDeadline::with_clock(self.now)
+        DispatchDeadline::none()
     }
 
     pub(super) fn recovery_deadline(
         self,
         clock: Option<&crate::timeout::FirstByte>,
     ) -> DispatchDeadline {
+        if let Some(first_byte) = clock {
+            self.clock.assert_same_timeline(first_byte.clock());
+        }
         self.request_deadline().with_earlier(
+            self.clock,
             clock.and_then(crate::timeout::FirstByte::deadline),
             DeadlineKind::FirstByte,
         )
@@ -101,19 +102,20 @@ impl AttemptTimeouts {
 
     #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn start_connection(self) -> ConnectionDeadline {
-        self.start_connection_for(DispatchDeadline::with_clock(self.now))
+        self.start_connection_for(DispatchDeadline::none())
     }
 
     /// A fresh connect clock can start while an earlier send's first-byte
     /// deadline is still running. The pool needs that absolute deadline too.
     pub(super) fn start_connection_for(self, recovery: DispatchDeadline) -> ConnectionDeadline {
+        recovery.assert_same_timeline(self.clock);
         ConnectionDeadline {
-            now: self.now,
-            started: (self.now)(),
+            clock: self.clock,
+            started: self.clock.now(),
             timeout: self.connect,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             pool_wait_end: None,
-            request: if recovery.end.is_some() {
+            request: if recovery.end().is_some() {
                 recovery
             } else {
                 self.request_deadline()
@@ -131,57 +133,90 @@ enum DeadlineKind {
     PoolWait,
 }
 
-/// The earliest absolute deadline for the current phase of dispatch.
-/// Guards preparation only. A submitted request can have a final response ready.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DispatchDeadline {
-    now: fn() -> Instant,
-    pub(crate) end: Option<Instant>,
+struct BoundedDeadline {
+    clock: MonoClock,
+    end: MonoTime,
     kind: DeadlineKind,
 }
 
-#[cfg(test)]
-impl Default for DispatchDeadline {
-    fn default() -> Self {
-        Self::with_clock(Instant::now)
-    }
+/// The earliest absolute deadline for the current phase of dispatch.
+/// Guards preparation only. A submitted request can have a final response ready.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DispatchDeadline {
+    bounded: Option<BoundedDeadline>,
 }
 
 impl DispatchDeadline {
-    fn with_clock(now: fn() -> Instant) -> Self {
+    pub(crate) const fn none() -> Self {
+        Self { bounded: None }
+    }
+
+    fn bounded(clock: MonoClock, end: Option<MonoTime>, kind: DeadlineKind) -> Self {
         Self {
-            now,
-            end: None,
-            kind: DeadlineKind::Request,
+            bounded: end.map(|end| BoundedDeadline { clock, end, kind }),
         }
     }
 
-    #[cfg(any(test, all(feature = "http3", feature = "rustls")))]
-    pub(crate) fn none_for_runtime<R: RuntimeCompletion>() -> Self {
-        Self::with_clock(R::now)
+    pub(crate) const fn end(self) -> Option<MonoTime> {
+        match self.bounded {
+            Some(bounded) => Some(bounded.end),
+            None => None,
+        }
     }
 
-    fn with_earlier(self, other: Option<Instant>, kind: DeadlineKind) -> Self {
+    pub(crate) const fn clock_and_end(self) -> Option<(MonoClock, MonoTime)> {
+        match self.bounded {
+            Some(bounded) => Some((bounded.clock, bounded.end)),
+            None => None,
+        }
+    }
+
+    pub(crate) fn assert_same_timeline(self, clock: MonoClock) {
+        if let Some(bounded) = self.bounded {
+            clock.assert_same_timeline(bounded.clock);
+        }
+    }
+
+    fn with_earlier(self, clock: MonoClock, other: Option<MonoTime>, kind: DeadlineKind) -> Self {
+        if let Some(existing) = self.bounded {
+            existing.clock.assert_same_timeline(clock);
+        }
         if let Some(end) = other
-            && self.end.is_none_or(|current| end < current)
+            && self.bounded.is_none_or(|current| end < current.end)
         {
             return Self {
-                now: self.now,
-                end: Some(end),
-                kind,
+                bounded: Some(BoundedDeadline { clock, end, kind }),
             };
         }
         self
     }
 
     /// Only an actual connect budget can implicate a pending dial.
-    pub(crate) fn connect_end(self) -> Option<Instant> {
-        self.end
-            .filter(|_| matches!(self.kind, DeadlineKind::Connect))
+    pub(crate) fn connect_end(self) -> Option<MonoTime> {
+        self.bounded
+            .filter(|bounded| matches!(bounded.kind, DeadlineKind::Connect))
+            .map(|bounded| bounded.end)
+    }
+
+    /// Only an actual connect budget can implicate a pending dial.
+    pub(crate) const fn connect_clock_and_end(self) -> Option<(MonoClock, MonoTime)> {
+        match self.bounded {
+            Some(BoundedDeadline {
+                clock,
+                end,
+                kind: DeadlineKind::Connect,
+            }) => Some((clock, end)),
+            _ => None,
+        }
     }
 
     pub(crate) fn timeout_error(self) -> AioductError {
-        match self.kind {
+        match self
+            .bounded
+            .map(|b| b.kind)
+            .unwrap_or(DeadlineKind::Request)
+        {
             DeadlineKind::Request => AioductError::Timeout,
             DeadlineKind::FirstByte => AioductError::ReadTimeout,
             DeadlineKind::Connect => AioductError::ConnectTimeout,
@@ -190,7 +225,9 @@ impl DispatchDeadline {
     }
 
     pub(crate) fn check(self) -> Result<(), AioductError> {
-        if self.end.is_some_and(|end| (self.now)() >= end) {
+        if let Some(bounded) = self.bounded
+            && bounded.clock.now() >= bounded.end
+        {
             return Err(self.timeout_error());
         }
         Ok(())
@@ -205,7 +242,7 @@ impl DispatchDeadline {
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(super) fn guard_h3_opening(self, request: &mut http::Request<crate::body::BoxBodySend>) {
-        if self.end.is_some() {
+        if self.bounded.is_some() {
             request.extensions_mut().insert(self);
         }
     }
@@ -238,21 +275,25 @@ impl<F: Future> Future for BeforeDispatch<F> {
 /// value is created only when dispatch starts a distinct fresh acquisition.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ConnectionDeadline {
-    now: fn() -> Instant,
-    started: Instant,
+    clock: MonoClock,
+    started: MonoTime,
     timeout: Option<Duration>,
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(crate) pool_wait_end: Option<Instant>,
+    pub(crate) pool_wait_end: Option<MonoTime>,
     pub(crate) request: DispatchDeadline,
 }
 
 impl ConnectionDeadline {
-    pub(crate) fn admission_deadline(self, pool_end: Option<Instant>) -> DispatchDeadline {
-        self.acquisition_deadline()
-            .with_earlier(pool_end, DeadlineKind::PoolWait)
+    pub(crate) fn clock(self) -> MonoClock {
+        self.clock
     }
 
-    pub(crate) fn pool_wait_deadline(self, wait: Duration) -> Option<Instant> {
+    pub(crate) fn admission_deadline(self, pool_end: Option<MonoTime>) -> DispatchDeadline {
+        self.acquisition_deadline()
+            .with_earlier(self.clock, pool_end, DeadlineKind::PoolWait)
+    }
+
+    pub(crate) fn pool_wait_deadline(self, wait: Duration) -> Option<MonoTime> {
         if wait.is_zero() {
             return None;
         }
@@ -260,7 +301,7 @@ impl ConnectionDeadline {
         if self.pool_wait_end.is_some() {
             return self.pool_wait_end;
         }
-        (self.now)().checked_add(wait)
+        Some(self.clock.now().saturating_add(wait))
     }
 
     /// A route change before accepting a dial grant continues the same FIFO
@@ -273,17 +314,17 @@ impl ConnectionDeadline {
     }
 
     pub(crate) fn acquisition_deadline(self) -> DispatchDeadline {
-        let connect = self
-            .timeout
-            .and_then(|limit| self.started.checked_add(limit));
-        self.request.with_earlier(connect, DeadlineKind::Connect)
+        let connect = self.timeout.map(|limit| self.started.saturating_add(limit));
+        self.request
+            .with_earlier(self.clock, connect, DeadlineKind::Connect)
     }
 
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn remaining(self) -> Result<Option<Duration>, AioductError> {
         let Some(timeout) = self.timeout else {
             return Ok(None);
         };
-        let elapsed = (self.now)().saturating_duration_since(self.started);
+        let elapsed = self.clock.now().saturating_duration_since(self.started);
         if elapsed >= timeout {
             return Err(AioductError::ConnectTimeout);
         }
@@ -299,19 +340,21 @@ impl ConnectionDeadline {
         R: RuntimeCompletion,
         F: Future<Output = Result<T, AioductError>>,
     {
-        // The timer wakes a pending caller. Check the absolute deadline before
-        // each poll as well: a late poll can otherwise launch another address.
-        let future = std::pin::pin!(future);
-        let result = self
-            .acquisition_deadline()
-            .before_dispatch(async {
-                crate::timeout::connect_timeout::<R, _, _>(future, self.remaining()?).await
-            })
-            .await?;
+        self.clock.assert_runtime::<R>();
+        let deadline = self.acquisition_deadline();
+        // The timer wakes a pending caller. RaceDeadline also checks the
+        // absolute deadline before each poll so a late poll cannot launch
+        // another address.
+        let result = match deadline.clock_and_end() {
+            Some((clock, end)) => RaceDeadline::<R, _>::new(clock, end, future)
+                .await
+                .unwrap_or_else(|| Err(deadline.timeout_error())),
+            None => future.await,
+        };
         // If an inner operation with the same monotonic deadline returned a
         // timeout just as this budget elapsed, preserve the phase error.
         if result.as_ref().is_err_and(AioductError::is_timeout) {
-            self.acquisition_deadline().check()?;
+            deadline.check()?;
         }
         result
     }
@@ -347,16 +390,19 @@ mod tests {
     fn ending_a_pool_wait_preserves_the_acquisition_and_first_byte_deadlines() {
         let timeouts =
             AttemptTimeouts::new(Some(Duration::from_secs(5)), Some(Duration::from_secs(8)));
-        let first_byte = Instant::now() + Duration::from_secs(4);
-        let recovery = timeouts
-            .request_deadline()
-            .with_earlier(Some(first_byte), DeadlineKind::FirstByte);
+        let clock = timeouts.clock();
+        let first_byte = clock.now().plus(Duration::from_secs(4));
+        let recovery = timeouts.request_deadline().with_earlier(
+            clock,
+            Some(first_byte),
+            DeadlineKind::FirstByte,
+        );
         let mut dial = timeouts.start_connection_for(recovery);
         let started = dial.started;
-        dial.pool_wait_end = Some(Instant::now());
+        dial.pool_wait_end = Some(clock.now());
         dial.end_pool_wait();
         let admission = dial.admission_deadline(dial.pool_wait_deadline(Duration::from_secs(10)));
-        assert_eq!(admission.end, Some(first_byte));
+        assert_eq!(admission.end(), Some(first_byte));
         assert!(matches!(
             admission.timeout_error(),
             AioductError::ReadTimeout
@@ -368,9 +414,10 @@ mod tests {
     #[cfg(all(feature = "http3", feature = "rustls"))]
     #[test]
     fn reentered_admission_keeps_the_original_wait_and_the_earliest_timeout_kind() {
-        let now = Instant::now();
         let mut dial = AttemptTimeouts::new(Some(Duration::from_secs(8)), None).start_connection();
-        let end = now + Duration::from_secs(6);
+        let clock = dial.clock();
+        let now = clock.now();
+        let end = now.plus(Duration::from_secs(6));
         dial.pool_wait_end = Some(end);
         let pool = dial.pool_wait_deadline(Duration::from_secs(10));
         assert_eq!(pool, Some(end));
@@ -383,12 +430,14 @@ mod tests {
             dial.admission_deadline(pool).timeout_error(),
             AioductError::ConnectTimeout
         ));
-        dial.request = DispatchDeadline::default().with_earlier(Some(now), DeadlineKind::FirstByte);
+        dial.request =
+            DispatchDeadline::none().with_earlier(clock, Some(now), DeadlineKind::FirstByte);
         assert!(matches!(
             dial.admission_deadline(pool).timeout_error(),
             AioductError::ReadTimeout
         ));
-        dial.request = DispatchDeadline::default().with_earlier(Some(now), DeadlineKind::Request);
+        dial.request =
+            DispatchDeadline::none().with_earlier(clock, Some(now), DeadlineKind::Request);
         assert!(matches!(
             dial.admission_deadline(pool).timeout_error(),
             AioductError::Timeout
@@ -397,29 +446,30 @@ mod tests {
 
     #[test]
     fn recovery_reports_the_earlier_of_two_expired_deadlines() {
-        let end = Instant::now();
+        let clock = MonoClock::system();
+        let end = clock.now();
         let total = AttemptTimeouts {
-            now: Instant::now,
+            clock,
             connect: None,
             request: Some((end, Duration::ZERO)),
         }
         .request_deadline();
-        let earlier = end - Duration::from_millis(1);
+        let earlier = end.minus(Duration::from_millis(1));
         assert!(matches!(
             total
-                .with_earlier(Some(earlier), DeadlineKind::FirstByte)
+                .with_earlier(clock, Some(earlier), DeadlineKind::FirstByte)
                 .check(),
             Err(AioductError::ReadTimeout)
         ));
         assert!(matches!(
             total
-                .with_earlier(Some(end), DeadlineKind::FirstByte)
+                .with_earlier(clock, Some(end), DeadlineKind::FirstByte)
                 .check(),
             Err(AioductError::Timeout)
         ));
         assert!(matches!(
             total
-                .with_earlier(Some(Instant::now()), DeadlineKind::FirstByte)
+                .with_earlier(clock, Some(clock.now()), DeadlineKind::FirstByte)
                 .check(),
             Err(AioductError::Timeout)
         ));
@@ -427,14 +477,87 @@ mod tests {
 
     #[test]
     fn deadline_without_timeout_has_no_remaining_limit() {
-        let deadline = AttemptTimeouts::default().start_connection();
+        FakeRuntime::enter(|rt| {
+            let timeouts = AttemptTimeouts::for_runtime::<FakeRuntime>(None, None);
+            let reads_before = rt.mono_reads();
+            assert_eq!(timeouts.request_remaining(), None);
+            let deadline = timeouts.start_connection();
+            assert_eq!(deadline.remaining().unwrap(), None);
+            assert!(deadline.check().is_ok());
 
-        assert_eq!(deadline.remaining().unwrap(), None);
-        assert!(deadline.check().is_ok());
+            let none = DispatchDeadline::none();
+            assert_eq!(none.end(), None);
+            assert!(none.check().is_ok());
+            assert_eq!(
+                rt.block_on(none.before_dispatch(std::future::ready(7_u8)))
+                    .unwrap(),
+                7
+            );
+            assert_eq!(
+                rt.mono_reads(),
+                reads_before + 1,
+                "only start_connection should read the clock; unbounded request_remaining and DispatchDeadline::none must perform zero reads"
+            );
+        });
+    }
 
-        let none = DispatchDeadline::none_for_runtime::<FakeRuntime>();
-        assert_eq!(none.end, None);
-        assert!(none.check().is_ok());
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MonoClock instances must share one monotonic Timeline")]
+    fn recovery_deadline_rejects_mismatched_first_byte_timeline_in_debug_builds() {
+        use http_body_util::BodyExt;
+
+        FakeRuntime::enter(|rt| {
+            let clock_a = MonoClock::for_runtime::<FakeRuntime>();
+            rt.advance(Duration::from_millis(1));
+            let clock_b = MonoClock::for_runtime::<FakeRuntime>();
+            let timeouts = AttemptTimeouts::with_clock(clock_a, None, Some(Duration::from_secs(5)));
+            let fb = crate::timeout::FirstByte::with_clock(clock_b, Duration::from_secs(1));
+            let req = http::Request::new(crate::body::box_send_body(
+                http_body_util::Empty::new().map_err(|never| match never {}),
+            ));
+            let _prepared = fb.prepare_for_mode::<crate::mode::SendMode>(req);
+            let _ = timeouts.recovery_deadline(Some(&fb));
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MonoClock instances must share one monotonic Timeline")]
+    fn start_connection_for_rejects_mismatched_recovery_timeline_in_debug_builds() {
+        FakeRuntime::enter(|rt| {
+            let clock_a = MonoClock::for_runtime::<FakeRuntime>();
+            rt.advance(Duration::from_millis(1));
+            let clock_b = MonoClock::for_runtime::<FakeRuntime>();
+            let timeouts_a =
+                AttemptTimeouts::with_clock(clock_a, Some(Duration::from_secs(1)), None);
+            let timeouts_b =
+                AttemptTimeouts::with_clock(clock_b, None, Some(Duration::from_secs(5)));
+            let _ = timeouts_a.start_connection_for(timeouts_b.request_deadline());
+        });
+    }
+
+    #[test]
+    fn duration_max_budgets_never_drop_deadlines() {
+        FakeRuntime::enter(|_rt| {
+            let timeouts = AttemptTimeouts::for_runtime::<FakeRuntime>(
+                Some(Duration::MAX),
+                Some(Duration::MAX),
+            );
+            assert_eq!(
+                timeouts.request_deadline().end(),
+                Some(MonoTime::ZERO.saturating_add(Duration::MAX))
+            );
+            let dial = timeouts.start_connection();
+            assert_eq!(
+                dial.acquisition_deadline().end(),
+                Some(MonoTime::ZERO.saturating_add(Duration::MAX))
+            );
+            assert_eq!(
+                dial.pool_wait_deadline(Duration::MAX),
+                Some(MonoTime::ZERO.saturating_add(Duration::MAX))
+            );
+        });
     }
 
     #[test]
@@ -555,7 +678,8 @@ mod tests {
         use crate::runtime::TokioRuntime;
 
         let deadline =
-            AttemptTimeouts::new(Some(Duration::from_millis(200)), None).start_connection();
+            AttemptTimeouts::for_runtime::<TokioRuntime>(Some(Duration::from_millis(200)), None)
+                .start_connection();
         let ready_ok = deadline
             .run_proxy_step::<TokioRuntime, _, _, AioductError>(async { Ok::<_, AioductError>(42) })
             .await;
@@ -572,7 +696,8 @@ mod tests {
         ));
 
         let expired_connect =
-            AttemptTimeouts::new(Some(Duration::from_millis(10)), None).start_connection();
+            AttemptTimeouts::for_runtime::<TokioRuntime>(Some(Duration::from_millis(10)), None)
+                .start_connection();
         let connect_expired = expired_connect
             .run_proxy_step::<TokioRuntime, _, (), AioductError>(std::future::pending())
             .await;
@@ -581,7 +706,9 @@ mod tests {
             ProxyStepResult::DeadlineExpired(AioductError::ConnectTimeout)
         ));
 
-        let expired_request = AttemptTimeouts::new(None, Some(Duration::ZERO)).start_connection();
+        let expired_request =
+            AttemptTimeouts::for_runtime::<TokioRuntime>(None, Some(Duration::ZERO))
+                .start_connection();
         let polled = std::sync::atomic::AtomicBool::new(false);
         let request_expired = expired_request
             .run_proxy_step::<TokioRuntime, _, (), AioductError>(async {

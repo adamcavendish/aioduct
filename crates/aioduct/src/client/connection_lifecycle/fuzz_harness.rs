@@ -622,8 +622,10 @@ fn fuzz_deterministic_random(dest: &mut [u8]) -> Result<(), AioductError> {
 
 fn empty_core<R: RuntimeCompletion, B: 'static>(no_reuse: bool) -> HttpEngineCore<B> {
     FUZZ_RNG.with(|cell| cell.set(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)));
+    let clock = crate::clock::LazyMonoClock::for_runtime::<R>();
     HttpEngineCore {
-        pool: ConnectionPool::for_runtime::<R>().without_reaper(),
+        clock: clock.clone(),
+        pool: ConnectionPool::from_lazy_clock(clock.clone()).without_reaper(),
         wall_now: R::system_time,
         fill_random: fuzz_deterministic_random,
         base_url: None,
@@ -668,7 +670,7 @@ fn empty_core<R: RuntimeCompletion, B: 'static>(no_reuse: bool) -> HttpEngineCor
         cache: None,
         hsts: None,
         adaptive_h2c: false,
-        h2c_probe_cache: H2cProbeCache::new(),
+        h2c_probe_cache: H2cProbeCache::new_with_clock(clock),
         connection_coalescing: false,
         sensitive_headers: HashSet::new(),
         #[cfg(feature = "rustls")]
@@ -1000,7 +1002,7 @@ pub enum FuzzDeadlineOp {
     StartFirstByte {
         /// Whether to use `LocalMode` for `FirstByte::prepare_for_mode`.
         local_mode: bool,
-        /// Duration for `FirstByte::for_runtime`.
+        /// Duration for `FirstByte::with_clock`.
         duration: FuzzDurationSpec,
     },
     /// Clear the active `FirstByte` signal.
@@ -1030,14 +1032,16 @@ fn finish_first_byte_local(first_byte: &FirstByte) {
     }
 }
 
-fn checked_deadline(start: Instant, dur: Option<Duration>) -> Option<Instant> {
-    dur.and_then(|limit| start.checked_add(limit))
+fn saturating_deadline(start: MonoTime, dur: Option<Duration>) -> Option<MonoTime> {
+    dur.map(|limit| start.saturating_add(limit))
 }
 
 /// Expected `(earliest_end, expected_timeout_error)` from racing `(end, err)` pairs in priority
 /// order — strictly earlier replaces prior, ties keep prior (matching `with_earlier`).
-fn fold_earlier(candidates: &[(Option<Instant>, AioductError)]) -> (Option<Instant>, AioductError) {
-    let mut best_end: Option<Instant> = None;
+fn fold_earlier(
+    candidates: &[(Option<MonoTime>, AioductError)],
+) -> (Option<MonoTime>, AioductError) {
+    let mut best_end: Option<MonoTime> = None;
     let mut best_err = AioductError::Timeout;
     for (end_opt, err) in candidates {
         if let Some(end) = *end_opt
@@ -1052,12 +1056,12 @@ fn fold_earlier(candidates: &[(Option<Instant>, AioductError)]) -> (Option<Insta
 
 fn assert_deadline_matches(
     actual: DispatchDeadline,
-    expected_end: Option<Instant>,
+    expected_end: Option<MonoTime>,
     expected_err: &AioductError,
-    now: Instant,
+    now: MonoTime,
     label: &str,
 ) {
-    assert_eq!(actual.end, expected_end, "{label}: end mismatch");
+    assert_eq!(actual.end(), expected_end, "{label}: end mismatch");
     if expected_end.is_some() {
         assert_eq!(
             &actual.timeout_error(),
@@ -1097,34 +1101,35 @@ pub fn run_connection_deadline_sequence(
     ops: &[FuzzDeadlineOp],
 ) {
     let clock = ClockGuard::enter();
+    let mono_clock = crate::clock::MonoClock::for_runtime::<FuzzSendRuntime>();
     let connect_dur = connect.to_option();
     let total_dur = total.to_option();
-    let start = clock.now();
+    let start = mono_clock.now();
 
-    let timeouts = AttemptTimeouts::with_clock(fuzz_now, connect_dur, total_dur);
+    let timeouts = AttemptTimeouts::with_clock(mono_clock, connect_dur, total_dur);
     assert_eq!(timeouts.now(), start);
 
     let no_recovery = timeouts.no_recovery_deadline();
-    assert_eq!(no_recovery.end, None);
+    assert_eq!(no_recovery.end(), None);
     assert_eq!(no_recovery.connect_end(), None);
     assert!(no_recovery.check().is_ok());
 
     let mut first_byte_opt = initial_first_byte
         .to_option()
-        .map(FirstByte::for_runtime::<FuzzSendRuntime>);
-    let mut dial_started = clock.now();
+        .map(|dur| FirstByte::with_clock(mono_clock, dur));
+    let mut dial_started = mono_clock.now();
     let initial_recovery = timeouts.recovery_deadline(first_byte_opt.as_ref());
     let mut dial = timeouts.start_connection_for(initial_recovery);
 
-    let request_end = checked_deadline(start, total_dur);
-    let mut active_recovery_base = if initial_recovery.end.is_some() {
+    let request_end = saturating_deadline(start, total_dur);
+    let mut active_recovery_base = if initial_recovery.end().is_some() {
         initial_recovery
     } else {
         timeouts.request_deadline()
     };
 
     for op in ops.iter().take(MAX_OPS) {
-        let now = clock.now();
+        let now = mono_clock.now();
         match *op {
             FuzzDeadlineOp::AdvanceNanos(delta_ns) => {
                 // Keep advances bounded to avoid saturating the virtual clock instantly.
@@ -1165,14 +1170,17 @@ pub fn run_connection_deadline_sequence(
                     "recovery_deadline",
                 );
 
-                // `pool_wait_deadline` returns `None` for zero and overflowing `Duration::MAX`.
+                // `pool_wait_deadline` returns `None` for zero and preserves `Duration::MAX`.
                 assert_eq!(dial.pool_wait_deadline(Duration::ZERO), None);
-                assert_eq!(dial.pool_wait_deadline(Duration::MAX), None);
+                assert_eq!(
+                    dial.pool_wait_deadline(Duration::MAX),
+                    Some(now.saturating_add(Duration::MAX))
+                );
 
-                let conn_end = checked_deadline(dial_started, connect_dur);
+                let conn_end = saturating_deadline(dial_started, connect_dur);
                 let (exp_acq_end, exp_acq_err) = fold_earlier(&[
                     (
-                        active_recovery_base.end,
+                        active_recovery_base.end(),
                         active_recovery_base.timeout_error(),
                     ),
                     (conn_end, AioductError::ConnectTimeout),
@@ -1212,7 +1220,7 @@ pub fn run_connection_deadline_sequence(
                         let adm = dial.admission_deadline(pool_end);
                         let (exp_end, exp_err) = fold_earlier(&[
                             (
-                                dial.acquisition_deadline().end,
+                                dial.acquisition_deadline().end(),
                                 dial.acquisition_deadline().timeout_error(),
                             ),
                             (pool_end, AioductError::PoolWaitTimeout),
@@ -1227,7 +1235,7 @@ pub fn run_connection_deadline_sequence(
                     polled_inner.store(true, Ordering::SeqCst);
                     123u32
                 }));
-                if dl.end.is_some_and(|end| now >= end) {
+                if dl.end().is_some_and(|end| now >= end) {
                     assert_eq!(result, Some(Err(dl.timeout_error())));
                     assert!(
                         !polled.load(Ordering::SeqCst),
@@ -1269,9 +1277,11 @@ pub fn run_connection_deadline_sequence(
                             .and_then(|d| u64::try_from(d.as_nanos()).ok())
                             .unwrap_or(5_000_000_000)
                             .min(5_000_000_000);
-                        let acq_rem = acq.end.and_then(|end| {
-                            u64::try_from(end.saturating_duration_since(clock.now()).as_nanos())
-                                .ok()
+                        let acq_rem = acq.end().and_then(|end| {
+                            u64::try_from(
+                                end.saturating_duration_since(mono_clock.now()).as_nanos(),
+                            )
+                            .ok()
                         });
                         let jump = match (delay, acq_rem) {
                             (None, Some(rem)) => rem,
@@ -1291,11 +1301,11 @@ pub fn run_connection_deadline_sequence(
                     "ConnectionDeadline::run must leak zero timers"
                 );
                 if let Some(res) = outcome {
-                    if acq.end.is_some_and(|end| now >= end) {
+                    if acq.end().is_some_and(|end| now >= end) {
                         assert_eq!(res, Err(acq.timeout_error()));
                     } else if let Err(err) = res
                         && err.is_timeout()
-                        && acq.end.is_some_and(|end| clock.now() >= end)
+                        && acq.end().is_some_and(|end| mono_clock.now() >= end)
                     {
                         assert_eq!(err, acq.timeout_error());
                     }
@@ -1328,9 +1338,11 @@ pub fn run_connection_deadline_sequence(
                             out = Some(res);
                             break;
                         }
-                        let acq_rem = acq.end.and_then(|end| {
-                            u64::try_from(end.saturating_duration_since(clock.now()).as_nanos())
-                                .ok()
+                        let acq_rem = acq.end().and_then(|end| {
+                            u64::try_from(
+                                end.saturating_duration_since(mono_clock.now()).as_nanos(),
+                            )
+                            .ok()
                         });
                         let jump = acq_rem.unwrap_or(1_000_000).min(5_000_000_000);
                         if jump == 0 {
@@ -1356,7 +1368,7 @@ pub fn run_connection_deadline_sequence(
                         }
                         ProxyStepResult::DeadlineExpired(err) => {
                             assert!(err.is_timeout());
-                            if acq.end.is_some_and(|end| now >= end) {
+                            if acq.end().is_some_and(|end| now >= end) {
                                 assert_eq!(err, acq.timeout_error());
                             }
                         }
@@ -1368,16 +1380,13 @@ pub fn run_connection_deadline_sequence(
                 duration,
             } => {
                 if let Some(dur) = duration.to_option() {
-                    let fb = if local_mode {
-                        let fb = FirstByte::for_runtime::<FuzzLocalRuntime>(dur);
+                    let fb = FirstByte::with_clock(mono_clock, dur);
+                    if local_mode {
                         finish_first_byte_local(&fb);
-                        fb
                     } else {
-                        let fb = FirstByte::for_runtime::<FuzzSendRuntime>(dur);
                         finish_first_byte_send(&fb);
-                        fb
-                    };
-                    let expected_end = checked_deadline(clock.now(), Some(dur));
+                    }
+                    let expected_end = saturating_deadline(mono_clock.now(), Some(dur));
                     assert_eq!(fb.deadline(), expected_end);
                     first_byte_opt = Some(fb);
                 } else {
@@ -1394,10 +1403,10 @@ pub fn run_connection_deadline_sequence(
                 dial.end_pool_wait();
             }
             FuzzDeadlineOp::RestartConnection => {
-                dial_started = clock.now();
+                dial_started = mono_clock.now();
                 let recovery = timeouts.recovery_deadline(first_byte_opt.as_ref());
                 dial = timeouts.start_connection_for(recovery);
-                active_recovery_base = if recovery.end.is_some() {
+                active_recovery_base = if recovery.end().is_some() {
                     recovery
                 } else {
                     timeouts.request_deadline()
@@ -2773,8 +2782,8 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                     let _ = budget.claim(policy, replay_reason);
                 }
                 let total = request_expired.then_some(Duration::ZERO);
-                let timeouts = AttemptTimeouts::with_clock(fuzz_now, None, total);
-                let first_byte = FirstByte::for_runtime::<FuzzSendRuntime>(Duration::from_secs(5));
+                let timeouts = AttemptTimeouts::with_clock(pool.clock(), None, total);
+                let first_byte = FirstByte::with_clock(pool.clock(), Duration::from_secs(5));
                 finish_first_byte_send(&first_byte);
                 assert!(first_byte.deadline().is_some());
 

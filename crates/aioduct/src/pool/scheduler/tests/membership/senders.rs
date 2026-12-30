@@ -422,7 +422,7 @@ async fn tokio_alias_credit_skips_an_owner_waiter_for_a_different_member() {
     let _busy = pool.reserve_tcp(&alias).unwrap();
     let mut managed = Box::pin(acquire::<TokioRuntime, _>(&pool, &owner, selected));
     assert!(poll(&mut managed).is_pending());
-    let mut timeout = AttemptTimeouts::for_runtime::<TokioRuntime>(None, None).start_connection();
+    let mut timeout = AttemptTimeouts::with_clock(pool.clock(), None, None).start_connection();
     let mut other = Box::pin(pool.acquire_routed::<TokioRuntime>(
         &alias,
         true,

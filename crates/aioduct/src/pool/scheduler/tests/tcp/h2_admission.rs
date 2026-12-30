@@ -841,7 +841,7 @@ async fn a_late_setup_callback_cannot_displace_an_unclaimed_successor() {
     let key = PoolKey::new(http::uri::Scheme::HTTPS, "setup.test".parse().unwrap());
     let acquire = async |timeout| {
         let mut budget =
-            AttemptTimeouts::for_runtime::<TokioRuntime>(timeout, None).start_connection();
+            AttemptTimeouts::with_clock(pool.clock(), timeout, None).start_connection();
         pool.acquire_tcp::<TokioRuntime>(&key, true, &mut budget, None)
             .await
     };

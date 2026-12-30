@@ -376,27 +376,30 @@ fn discard_ready_frames_handles_eof_trailers_errors_pending_poll_cap_and_local_m
 #[test]
 fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
     FakeRuntime::enter(|rt| {
+        let clock = crate::clock::MonoClock::for_runtime::<FakeRuntime>();
         let (handle, events) = test_observation_handle();
         let observer = handle.attempt_observer().unwrap();
 
-        let t0 = FakeRuntime::now();
+        let t0 = clock.now();
         {
             let mut fut = pin!(sleep_backoff::<FakeRuntime>(
+                clock,
                 RetryBackoff::None,
                 Some(&observer),
             ));
             assert!(matches!(poll_once(fut.as_mut()), Poll::Ready(Ok(()))));
         }
         assert!(events.lock().unwrap().is_empty());
-        assert_eq!(FakeRuntime::now(), t0);
+        assert_eq!(clock.now(), t0);
         assert_eq!(rt.pending_timers(), 0);
 
         // Sleep completes normally -> Started + Completed at exact virtual deadline.
         {
             let mut fut = pin!(sleep_backoff::<FakeRuntime>(
+                clock,
                 RetryBackoff::Sleep {
                     delay: Duration::from_millis(30),
-                    end: Some(t0 + Duration::from_millis(30)),
+                    end: t0.plus(Duration::from_millis(30)),
                 },
                 Some(&observer),
             ));
@@ -420,55 +423,29 @@ fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
                 },
             ]
         );
-        assert_eq!(FakeRuntime::now(), t0 + Duration::from_millis(30));
-        assert_eq!(rt.pending_timers(), 0);
-        events.lock().unwrap().clear();
-
-        // Sleep with `end: None` (overflow fallback) falls back to relative `delay`.
-        let t_rel_start = FakeRuntime::now();
-        rt.block_on(sleep_backoff::<FakeRuntime>(
-            RetryBackoff::Sleep {
-                delay: Duration::from_millis(15),
-                end: None,
-            },
-            Some(&observer),
-        ))
-        .unwrap();
-        assert_eq!(FakeRuntime::now(), t_rel_start + Duration::from_millis(15));
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                RecordedAttemptEvent::Backoff {
-                    delay: Duration::from_millis(15),
-                    state: "started",
-                },
-                RecordedAttemptEvent::Backoff {
-                    delay: Duration::from_millis(15),
-                    state: "completed",
-                },
-            ]
-        );
+        assert_eq!(clock.now(), t0.plus(Duration::from_millis(30)));
         assert_eq!(rt.pending_timers(), 0);
         events.lock().unwrap().clear();
 
         // Zero-delay Sleep (e.g. Retry-After already elapsed during cleanup) observes
         // Started + Completed immediately without arming a timer or reading the clock
-        // (even with a future `end`, proving `if !delay.is_zero()` skips `DeadlineSleep`).
-        let t_zero_start = FakeRuntime::now();
-        let future_end = t_zero_start + Duration::from_secs(10);
+        // (even with a future `end`, proving `if !delay.is_zero()` skips `SleepUntilMono`).
+        let t_zero_start = clock.now();
+        let future_end = t_zero_start.plus(Duration::from_secs(10));
         let reads_before = rt.mono_reads();
         {
             let mut fut = pin!(sleep_backoff::<FakeRuntime>(
+                clock,
                 RetryBackoff::Sleep {
                     delay: Duration::ZERO,
-                    end: Some(future_end),
+                    end: future_end,
                 },
                 Some(&observer),
             ));
             assert!(matches!(poll_once(fut.as_mut()), Poll::Ready(Ok(()))));
         }
         assert_eq!(rt.mono_reads(), reads_before);
-        assert_eq!(FakeRuntime::now(), t_zero_start);
+        assert_eq!(clock.now(), t_zero_start);
         assert_eq!(
             *events.lock().unwrap(),
             vec![
@@ -486,12 +463,13 @@ fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
         events.lock().unwrap().clear();
 
         // Dropped mid-sleep -> Started + Cancelled, timer cleaned up.
-        let t_drop_start = FakeRuntime::now();
+        let t_drop_start = clock.now();
         {
             let mut fut = pin!(sleep_backoff::<FakeRuntime>(
+                clock,
                 RetryBackoff::Sleep {
                     delay: Duration::from_millis(45),
-                    end: Some(t_drop_start + Duration::from_millis(45)),
+                    end: t_drop_start.plus(Duration::from_millis(45)),
                 },
                 Some(&observer),
             ));
@@ -516,14 +494,15 @@ fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
 
         // DeadlineExceeded observes `delay`, sleeps until absolute `end`, drops
         // guard as Cancelled, and returns Timeout.
-        let t_deadline_start = FakeRuntime::now();
-        let deadline_end = t_deadline_start + Duration::from_millis(12);
+        let t_deadline_start = clock.now();
+        let deadline_end = t_deadline_start.plus(Duration::from_millis(12));
         {
             let mut fut = pin!(sleep_backoff::<FakeRuntime>(
+                clock,
                 RetryBackoff::DeadlineExceeded {
                     delay: Duration::from_secs(10),
                     remaining: Duration::from_millis(12),
-                    end: Some(deadline_end),
+                    end: deadline_end,
                 },
                 Some(&observer),
             ));
@@ -548,54 +527,22 @@ fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
                 },
             ]
         );
-        assert_eq!(FakeRuntime::now(), deadline_end);
-        assert_eq!(rt.pending_timers(), 0);
-        events.lock().unwrap().clear();
-
-        // DeadlineExceeded with `end: None` falls back to sleeping `remaining`.
-        let t_fallback_start = FakeRuntime::now();
-        let err = rt
-            .block_on(sleep_backoff::<FakeRuntime>(
-                RetryBackoff::DeadlineExceeded {
-                    delay: Duration::from_secs(8),
-                    remaining: Duration::from_millis(7),
-                    end: None,
-                },
-                Some(&observer),
-            ))
-            .unwrap_err();
-        assert!(matches!(err, AioductError::Timeout));
-        assert_eq!(
-            FakeRuntime::now(),
-            t_fallback_start + Duration::from_millis(7)
-        );
-        assert_eq!(
-            *events.lock().unwrap(),
-            vec![
-                RecordedAttemptEvent::Backoff {
-                    delay: Duration::from_secs(8),
-                    state: "started",
-                },
-                RecordedAttemptEvent::Backoff {
-                    delay: Duration::from_secs(8),
-                    state: "cancelled",
-                },
-            ]
-        );
+        assert_eq!(clock.now(), deadline_end);
         assert_eq!(rt.pending_timers(), 0);
         events.lock().unwrap().clear();
 
         // DeadlineExceeded with zero remaining and zero delay fails immediately without
         // arming a timer or reading the clock (even with a future `end`).
-        let t_zero_deadline = FakeRuntime::now();
-        let future_zero_end = t_zero_deadline + Duration::from_secs(10);
+        let t_zero_deadline = clock.now();
+        let future_zero_end = t_zero_deadline.plus(Duration::from_secs(10));
         let reads_before = rt.mono_reads();
         {
             let mut fut = pin!(sleep_backoff::<FakeRuntime>(
+                clock,
                 RetryBackoff::DeadlineExceeded {
                     delay: Duration::ZERO,
                     remaining: Duration::ZERO,
-                    end: Some(future_zero_end),
+                    end: future_zero_end,
                 },
                 Some(&observer),
             ));
@@ -605,7 +552,7 @@ fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
             ));
         }
         assert_eq!(rt.mono_reads(), reads_before);
-        assert_eq!(FakeRuntime::now(), t_zero_deadline);
+        assert_eq!(clock.now(), t_zero_deadline);
         assert_eq!(
             *events.lock().unwrap(),
             vec![
@@ -625,15 +572,16 @@ fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
         // DeadlineExceeded with non-zero delay and zero remaining (cleanup outlasted deadline
         // while Retry-After is still in the future) reports `delay`, cancels immediately, and
         // arms zero timers without reading the clock (even with a future `end`).
-        let t_nonzero_zero_rem = FakeRuntime::now();
-        let future_nonzero_end = t_nonzero_zero_rem + Duration::from_secs(10);
+        let t_nonzero_zero_rem = clock.now();
+        let future_nonzero_end = t_nonzero_zero_rem.plus(Duration::from_secs(10));
         let reads_before = rt.mono_reads();
         {
             let mut fut = pin!(sleep_backoff::<FakeRuntime>(
+                clock,
                 RetryBackoff::DeadlineExceeded {
                     delay: Duration::from_secs(5),
                     remaining: Duration::ZERO,
-                    end: Some(future_nonzero_end),
+                    end: future_nonzero_end,
                 },
                 Some(&observer),
             ));
@@ -643,7 +591,7 @@ fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
             ));
         }
         assert_eq!(rt.mono_reads(), reads_before);
-        assert_eq!(FakeRuntime::now(), t_nonzero_zero_rem);
+        assert_eq!(clock.now(), t_nonzero_zero_rem);
         assert_eq!(
             *events.lock().unwrap(),
             vec![
@@ -664,30 +612,32 @@ fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
         let (acq_handle, acq_events) =
             test_observation_handle_with(Interest::CONNECTION_ACQUISITION);
         let acq_observer = acq_handle.attempt_observer().unwrap();
-        let t_non_attempt = FakeRuntime::now();
+        let t_non_attempt = clock.now();
         rt.block_on(sleep_backoff::<FakeRuntime>(
+            clock,
             RetryBackoff::Sleep {
                 delay: Duration::from_millis(2),
-                end: Some(t_non_attempt + Duration::from_millis(2)),
+                end: t_non_attempt.plus(Duration::from_millis(2)),
             },
             Some(&acq_observer),
         ))
         .unwrap();
-        assert_eq!(FakeRuntime::now(), t_non_attempt + Duration::from_millis(2));
+        assert_eq!(clock.now(), t_non_attempt.plus(Duration::from_millis(2)));
         assert!(acq_events.lock().unwrap().is_empty());
         assert_eq!(rt.pending_timers(), 0);
 
         // No observer still sleeps for the requested virtual duration.
-        let t_unobserved = FakeRuntime::now();
+        let t_unobserved = clock.now();
         rt.block_on(sleep_backoff::<FakeRuntime>(
+            clock,
             RetryBackoff::Sleep {
                 delay: Duration::from_millis(1),
-                end: Some(t_unobserved + Duration::from_millis(1)),
+                end: t_unobserved.plus(Duration::from_millis(1)),
             },
             None,
         ))
         .unwrap();
-        assert_eq!(FakeRuntime::now(), t_unobserved + Duration::from_millis(1));
+        assert_eq!(clock.now(), t_unobserved.plus(Duration::from_millis(1)));
         assert_eq!(rt.pending_timers(), 0);
     });
 }
@@ -695,48 +645,50 @@ fn sleep_backoff_observes_completion_cancellation_and_deadline_exceeded() {
 #[test]
 fn with_optional_timeout_and_sleep_backoff_honor_virtual_deadlines() {
     FakeRuntime::enter(|rt| {
-        let start = FakeRuntime::now();
-        let backoff_end = start + Duration::from_secs(4);
+        let clock = crate::clock::MonoClock::for_runtime::<FakeRuntime>();
+        let start = clock.now();
+        let backoff_end = start.plus(Duration::from_secs(4));
         let err = rt
             .block_on(sleep_backoff::<FakeRuntime>(
+                clock,
                 RetryBackoff::DeadlineExceeded {
                     delay: Duration::from_secs(5),
                     remaining: Duration::from_secs(4),
-                    end: Some(backoff_end),
+                    end: backoff_end,
                 },
                 None,
             ))
             .unwrap_err();
         assert!(matches!(err, AioductError::Timeout));
-        assert_eq!(FakeRuntime::now(), backoff_end);
+        assert_eq!(clock.now(), backoff_end);
 
         // `with_optional_timeout` honors absolute virtual deadlines on `FakeRuntime`.
-        let t1 = FakeRuntime::now();
-        let end = t1 + Duration::from_secs(3);
+        let t1 = clock.now();
+        let end = t1.plus(Duration::from_secs(3));
         let timed_out = rt.block_on(with_optional_timeout::<FakeRuntime, _>(
             pending::<Result<(), AioductError>>(),
+            clock,
             Some(end),
-            Some(Duration::from_secs(3)),
         ));
         assert!(matches!(timed_out, Err(AioductError::Timeout)));
-        assert_eq!(FakeRuntime::now(), end);
+        assert_eq!(clock.now(), end);
         assert_eq!(rt.pending_timers(), 0);
 
         // `with_optional_timeout` returns inner value and cleans up timer when completing early.
-        let t2 = FakeRuntime::now();
+        let t2 = clock.now();
         let early = rt.block_on(with_optional_timeout::<FakeRuntime, _>(
             async { Ok::<_, AioductError>(7_u8) },
-            Some(t2 + Duration::from_secs(5)),
-            Some(Duration::from_secs(5)),
+            clock,
+            Some(t2.plus(Duration::from_secs(5))),
         ));
         assert_eq!(early.unwrap(), 7);
-        assert_eq!(FakeRuntime::now(), t2);
+        assert_eq!(clock.now(), t2);
         assert_eq!(rt.pending_timers(), 0);
 
         // `with_optional_timeout(..., None)` runs the future without arming a timer.
         let ready = rt.block_on(with_optional_timeout::<FakeRuntime, _>(
             async { Ok::<_, AioductError>(42_u8) },
-            None,
+            clock,
             None,
         ));
         assert_eq!(ready.unwrap(), 42);
@@ -2396,10 +2348,11 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
             };
 
             // 6a: succeeds before deadline.
+            let clock = crate::clock::MonoClock::for_runtime::<R>();
             let (handle_ok, ok_events) = test_observation_handle();
             let obs_ok = handle_ok.attempt_observer().unwrap();
             let mut machine_ok = RetryMachine::<M>::with_clocks(
-                R::now,
+                clock,
                 R::system_time,
                 &Method::POST,
                 None,
@@ -2409,10 +2362,10 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
                 0,
             );
             record_snapshot(&machine_ok);
-            let t0 = R::now();
+            let t0 = clock.now();
             let attempt0 = machine_ok.begin_attempt().unwrap();
             rt.advance(Duration::from_secs(2));
-            let t_recv = R::now();
+            let t_recv = clock.now();
             assert!(matches!(
                 machine_ok.on_attempt_result(
                     attempt0.active,
@@ -2430,11 +2383,18 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
                 }
             ));
             rt.advance(Duration::from_secs(3)); // cleanup -> T0 + 5s
-            rt.block_on(sleep_backoff::<R>(machine_ok.next_backoff(), Some(&obs_ok)))
-                .unwrap();
-            assert_eq!(R::now(), t0 + Duration::from_secs(8));
+            rt.block_on(sleep_backoff::<R>(
+                clock,
+                machine_ok.next_backoff(),
+                Some(&obs_ok),
+            ))
+            .unwrap();
+            assert_eq!(clock.now(), t0.plus(Duration::from_secs(8)));
             let attempt1 = machine_ok.begin_attempt().unwrap();
-            assert_eq!(attempt1.attempt_timeout, Some(Duration::from_secs(2)));
+            assert_eq!(
+                attempt1.active.timeouts().request_remaining(),
+                Some(Duration::from_secs(2))
+            );
             assert_eq!(
                 *ok_events.lock().unwrap(),
                 vec![
@@ -2453,7 +2413,7 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
             let (handle_to, to_events) = test_observation_handle();
             let obs_to = handle_to.attempt_observer().unwrap();
             let mut machine_to = RetryMachine::<M>::with_clocks(
-                R::now,
+                clock,
                 R::system_time,
                 &Method::POST,
                 None,
@@ -2463,10 +2423,10 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
                 0,
             );
             record_snapshot(&machine_to);
-            let t0 = R::now();
+            let t0 = clock.now();
             let attempt0 = machine_to.begin_attempt().unwrap();
             rt.advance(Duration::from_secs(2));
-            let t_recv = R::now();
+            let t_recv = clock.now();
             assert!(matches!(
                 machine_to.on_attempt_result(
                     attempt0.active,
@@ -2483,10 +2443,14 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
             ));
             rt.advance(Duration::from_secs(3)); // cleanup -> T0 + 5s
             let err = rt
-                .block_on(sleep_backoff::<R>(machine_to.next_backoff(), Some(&obs_to)))
+                .block_on(sleep_backoff::<R>(
+                    clock,
+                    machine_to.next_backoff(),
+                    Some(&obs_to),
+                ))
                 .unwrap_err();
             assert!(matches!(err, AioductError::Timeout));
-            assert_eq!(R::now(), t0 + Duration::from_secs(10));
+            assert_eq!(clock.now(), t0.plus(Duration::from_secs(10)));
             assert_eq!(
                 *to_events.lock().unwrap(),
                 vec![

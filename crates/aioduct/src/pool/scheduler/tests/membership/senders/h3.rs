@@ -17,11 +17,12 @@ use super::balance::{balanced_ticket, deadlines, next, poll_across_cutoff, reuse
 use super::*;
 use crate::body::RequestBody;
 use crate::client::{AttemptTimeouts, DispatchDeadline};
+use crate::core::time::MonoTime;
 use crate::h3_transport::test_peer::{endpoint, endpoint_on};
 use crate::h3_transport::{self, DialTarget, Endpoints, H3Acquisition};
 use crate::pool::scheduler::{AcquireRejection, SpareDemand};
 use crate::pool::{ActiveStreamPermit, HttpConnection, ProxyRoute};
-use crate::runtime::fake::FakeClock;
+use crate::runtime::time::MonoClock;
 use crate::{Http3Config, PoolLimitKind, ProxyConfig, Response, SseEvent, TokioClient};
 
 fn fresh(result: H3Acquisition) -> Connection {
@@ -140,7 +141,7 @@ impl Service {
                 dials,
                 &mut active,
                 DialTarget {
-                    deadline: DispatchDeadline::none_for_runtime::<TokioRuntime>(),
+                    deadline: DispatchDeadline::none(),
                     addrs: &[self.a.address],
                     server_name: "localhost",
                     is_current: || true,
@@ -205,13 +206,14 @@ async fn until(condition: impl Fn() -> bool) {
 // Control only the acquisition clock. Tokio continues driving real QUIC I/O.
 fn dial_deadline() -> (DispatchDeadline, impl FnOnce()) {
     thread_local! {
-        static CLOCK: FakeClock = FakeClock::new();
+        static CLOCK: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
     }
     let limit = Duration::from_secs(1);
-    let timeouts = AttemptTimeouts::with_clock(|| CLOCK.with(FakeClock::now), Some(limit), None);
+    let clock = MonoClock::from_mono_fn(|| CLOCK.with(Cell::get));
+    let timeouts = AttemptTimeouts::with_clock(clock, Some(limit), None);
     let deadline = timeouts.start_connection().acquisition_deadline();
     (deadline, move || {
-        CLOCK.with(|clock| clock.advance(limit));
+        CLOCK.with(|now| now.set(now.get().plus(limit)));
     })
 }
 
@@ -265,7 +267,7 @@ async fn tokio_h3_withdrawal_during_route_check_reselects_before_quic() {
             dials,
             &mut active,
             DialTarget {
-                deadline: DispatchDeadline::none_for_runtime::<TokioRuntime>(),
+                deadline: DispatchDeadline::none(),
                 addrs: &[service.a.address],
                 server_name: "localhost",
                 is_current: || {
@@ -297,7 +299,7 @@ async fn tokio_h3_dial_cannot_spend_a_reservation_on_another_address() {
         dials,
         &mut active,
         DialTarget {
-            deadline: DispatchDeadline::none_for_runtime::<TokioRuntime>(),
+            deadline: DispatchDeadline::none(),
             addrs: &[other],
             server_name: "localhost",
             is_current: || panic!("the route has no authorized address to dial"),
@@ -341,7 +343,7 @@ async fn tokio_h3_reservation_ignores_ipv6_flowinfo_but_requires_the_same_scope_
             dials,
             &mut active,
             DialTarget {
-                deadline: DispatchDeadline::none_for_runtime::<TokioRuntime>(),
+                deadline: DispatchDeadline::none(),
                 addrs: &[peer.into()],
                 server_name: "service.test",
                 is_current: || {
@@ -648,7 +650,7 @@ async fn tokio_h3_parked_handshake_wakes_on_removal_or_shortened_cutoff() {
             dials,
             &mut active,
             DialTarget {
-                deadline: DispatchDeadline::none_for_runtime::<TokioRuntime>(),
+                deadline: DispatchDeadline::none(),
                 addrs: &addresses,
                 server_name: "localhost",
                 is_current: || true,

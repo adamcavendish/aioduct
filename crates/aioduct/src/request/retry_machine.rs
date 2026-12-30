@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use http::{Method, StatusCode};
 
@@ -8,7 +8,8 @@ use crate::client::{
     AttemptTimeouts, BodyReplayability, FinalizedRequestState, PendingResponse, ReplayReason,
     RequestReplayPolicy,
 };
-use crate::core::time::UnixTime;
+use crate::clock::MonoClock;
+use crate::core::time::{MonoTime, UnixTime};
 use crate::error::AioductError;
 use crate::mode::ExecutionMode;
 use crate::pool::{ProtocolHint, RejectedAlias};
@@ -33,20 +34,16 @@ pub(super) struct EffectiveRequestOptions {
 pub(super) enum RetryBackoff {
     /// Initial attempt; dispatch immediately with no backoff sleep.
     None,
-    /// Observe backoff with `delay`, sleep until `end` (falling back to
-    /// relative `delay` if deadline arithmetic overflowed), complete the
-    /// backoff observation, and dispatch.
-    Sleep {
-        delay: Duration,
-        end: Option<Instant>,
-    },
+    /// Observe backoff with `delay`, sleep until `end`, complete the backoff
+    /// observation, and dispatch.
+    Sleep { delay: Duration, end: MonoTime },
     /// A coalesced 421 recovery's inherited deadline expires at or before the
-    /// target retry instant. Observe backoff with `delay`, sleep until `end`
-    /// (falling back to `remaining`), and fail with [`AioductError::Timeout`].
+    /// target retry instant. Observe backoff with `delay`, sleep until `end`,
+    /// and fail with [`AioductError::Timeout`].
     DeadlineExceeded {
         delay: Duration,
         remaining: Duration,
-        end: Option<Instant>,
+        end: MonoTime,
     },
 }
 
@@ -55,44 +52,17 @@ pub(super) enum RetryBackoff {
 /// configured exponential backoff continues to start after cleanup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RetryAfterAnchor {
-    received_at: Instant,
+    received_at: MonoTime,
     delay: Duration,
 }
 
 impl RetryAfterAnchor {
-    fn remaining_at(self, now: Instant) -> Duration {
-        remaining_until(self.received_at, self.delay, now)
+    fn retry_at(self) -> MonoTime {
+        self.received_at.saturating_add(self.delay)
     }
 
-    fn retry_at(self) -> Option<Instant> {
-        self.received_at.checked_add(self.delay)
-    }
-}
-
-/// Remaining duration from `now` until `origin + dur`, preserving exact
-/// distance even if a custom non-monotonic clock returns `now < origin`.
-fn remaining_until(origin: Instant, dur: Duration, now: Instant) -> Duration {
-    if now >= origin {
-        dur.saturating_sub(now.saturating_duration_since(origin))
-    } else {
-        dur.saturating_add(origin.saturating_duration_since(now))
-    }
-}
-
-/// Overflow-free comparison testing whether `a_origin + a_dur >= b_origin + b_dur`
-/// without relying on `Instant::checked_add`.
-fn target_at_or_after(
-    a_origin: Instant,
-    a_dur: Duration,
-    b_origin: Instant,
-    b_dur: Duration,
-) -> bool {
-    if a_origin >= b_origin {
-        a_dur >= b_dur.saturating_sub(a_origin.saturating_duration_since(b_origin))
-    } else {
-        b_dur
-            .checked_add(b_origin.saturating_duration_since(a_origin))
-            .is_some_and(|rhs| a_dur >= rhs)
+    fn remaining_at(self, now: MonoTime) -> Duration {
+        self.retry_at().saturating_duration_since(now)
     }
 }
 
@@ -113,7 +83,6 @@ impl ActiveAttempt {
 /// Prepared inputs for one wire attempt produced by [`RetryMachine::begin_attempt`].
 pub(super) struct RetryAttempt<M: ExecutionMode> {
     pub(super) body: Option<RequestBody<M>>,
-    pub(super) attempt_timeout: Option<Duration>,
     pub(super) active: ActiveAttempt,
 }
 
@@ -137,7 +106,7 @@ pub(super) enum RetryStepOutcome<M: ExecutionMode> {
 /// recovery across both [`SendMode`](crate::SendMode) and
 /// [`LocalMode`](crate::LocalMode).
 pub(super) struct RetryMachine<M: ExecutionMode> {
-    now: fn() -> Instant,
+    clock: MonoClock,
     wall_now: fn() -> SystemTime,
     config: RetryConfig,
     connect_timeout: Option<Duration>,
@@ -163,7 +132,7 @@ impl<M: ExecutionMode> RetryMachine<M> {
         first_attempt: u32,
     ) -> Self {
         Self::with_clocks(
-            Instant::now,
+            MonoClock::system(),
             SystemTime::now,
             method,
             body,
@@ -176,7 +145,7 @@ impl<M: ExecutionMode> RetryMachine<M> {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn with_clocks(
-        now: fn() -> Instant,
+        clock: MonoClock,
         wall_now: fn() -> SystemTime,
         method: &Method,
         body: Option<RequestBody<M>>,
@@ -200,7 +169,7 @@ impl<M: ExecutionMode> RetryMachine<M> {
             .with_retry_attempt(first_attempt),
         );
         Self {
-            now,
+            clock,
             wall_now,
             config,
             connect_timeout,
@@ -222,30 +191,23 @@ impl<M: ExecutionMode> RetryMachine<M> {
         if self.attempt <= self.first_attempt {
             return RetryBackoff::None;
         }
-        let now = (self.now)();
-        let (retry_origin, retry_dur, delay, retry_at) = match self.retry_after {
-            Some(anchor) => (
-                anchor.received_at,
-                anchor.delay,
-                anchor.remaining_at(now),
-                anchor.retry_at(),
-            ),
+        let now = self.clock.now();
+        let (delay, retry_at) = match self.retry_after {
+            Some(anchor) => (anchor.remaining_at(now), anchor.retry_at()),
             None => {
                 let delay = self.config.delay_for_attempt(self.attempt - 1);
-                (now, delay, delay, now.checked_add(delay))
+                (delay, now.saturating_add(delay))
             }
         };
         if let Some(recovery) = self.recovery_timeouts
-            && let Some((req_start, req_limit)) = recovery.request_budget()
+            && let Some(deadline) = recovery.request_deadline().end()
         {
-            let remaining = remaining_until(req_start, req_limit, now);
-            if remaining.is_zero()
-                || target_at_or_after(retry_origin, retry_dur, req_start, req_limit)
-            {
+            let remaining = deadline.saturating_duration_since(now);
+            if remaining.is_zero() || retry_at >= deadline {
                 return RetryBackoff::DeadlineExceeded {
                     delay,
                     remaining,
-                    end: recovery.request_deadline().end,
+                    end: deadline,
                 };
             }
         }
@@ -259,10 +221,9 @@ impl<M: ExecutionMode> RetryMachine<M> {
     pub(super) fn begin_attempt(&mut self) -> Result<RetryAttempt<M>, AioductError> {
         let recovering = self.recovery_timeouts.is_some();
         let timeouts = self.recovery_timeouts.unwrap_or_else(|| {
-            AttemptTimeouts::with_clock(self.now, self.connect_timeout, self.timeout)
+            AttemptTimeouts::with_clock(self.clock, self.connect_timeout, self.timeout)
         });
-        let attempt_timeout = timeouts.request_remaining();
-        if recovering && attempt_timeout == Some(Duration::ZERO) {
+        if recovering && timeouts.request_remaining() == Some(Duration::ZERO) {
             return Err(AioductError::Timeout);
         }
         self.recovery_timeouts = None;
@@ -273,7 +234,6 @@ impl<M: ExecutionMode> RetryMachine<M> {
         };
         Ok(RetryAttempt {
             body,
-            attempt_timeout,
             active: ActiveAttempt {
                 timeouts,
                 recovering,
@@ -379,16 +339,16 @@ impl<M: ExecutionMode> RetryMachine<M> {
                 // Sample wall clock before monotonic clock so preemption between
                 // the two reads errs on the RFC 9110 §10.2.3 minimum-wait side.
                 let wall = UnixTime::from_system_time_saturating((self.wall_now)());
-                sampled_at = Some((self.now)());
+                sampled_at = Some(self.clock.now());
                 wall
             })
             .map(|parsed| match parsed {
                 ParsedRetryAfter::DelaySeconds(delay) => RetryAfterAnchor {
-                    received_at: resp.received_at.unwrap_or_else(|| (self.now)()),
+                    received_at: resp.received_at.unwrap_or_else(|| self.clock.now()),
                     delay,
                 },
                 ParsedRetryAfter::HttpDateDelay(delay) => RetryAfterAnchor {
-                    received_at: sampled_at.unwrap_or_else(|| (self.now)()),
+                    received_at: sampled_at.unwrap_or_else(|| self.clock.now()),
                     delay,
                 },
             });
@@ -457,8 +417,8 @@ struct AttemptSnapshot {
 #[doc(hidden)]
 pub(crate) mod fuzz_harness {
     use std::cell::Cell;
-    use std::sync::{Arc, OnceLock};
-    use std::time::{Duration, Instant};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     use bytes::Bytes;
     use http::header::{HeaderMap, HeaderValue, RETRY_AFTER};
@@ -468,7 +428,8 @@ pub(crate) mod fuzz_harness {
     use crate::client::{
         BodyReplayability, FinalizedCacheState, FinalizedRequestSnapshot, PendingResponse,
     };
-    use crate::core::time::UnixTime;
+    use crate::clock::MonoClock;
+    use crate::core::time::{MonoTime, UnixTime};
     use crate::error::AioductError;
     use crate::mode::SendMode;
     use crate::mode::sealed::Sealed;
@@ -482,21 +443,19 @@ pub(crate) mod fuzz_harness {
 
     use super::{RetryBackoff, RetryMachine, RetryStepOutcome};
 
-    /// Independent `u128` nanosecond math relative to `fuzz_origin()` so the fuzz
-    /// oracle verifies `remaining_until` and `target_at_or_after` rather than
-    /// calling them. Since `FUZZ_CLOCK` starts at `fuzz_origin()` and advances
-    /// monotonically, `instant.duration_since(origin).as_nanos() + dur.as_nanos()`
-    /// never overflows `u128` (even for `Duration::MAX`).
-    fn oracle_target_ns(origin: Instant, start: Instant, dur: Duration) -> u128 {
+    /// Independent `u128` nanosecond math relative to `MonoTime::ZERO` so the
+    /// fuzz oracle verifies `MonoTime` deadline and remaining-delay math
+    /// independently.
+    fn oracle_target_ns(start: MonoTime, dur: Duration) -> u128 {
         start
-            .duration_since(origin)
+            .saturating_duration_since(MonoTime::ZERO)
             .as_nanos()
             .saturating_add(dur.as_nanos())
     }
 
-    fn oracle_remaining(origin: Instant, start: Instant, dur: Duration, now: Instant) -> Duration {
-        let target_ns = oracle_target_ns(origin, start, dur);
-        let now_ns = now.duration_since(origin).as_nanos();
+    fn oracle_remaining(start: MonoTime, dur: Duration, now: MonoTime) -> Duration {
+        let target_ns = oracle_target_ns(start, dur);
+        let now_ns = now.saturating_duration_since(MonoTime::ZERO).as_nanos();
         let rem_ns = target_ns.saturating_sub(now_ns);
         let secs = u64::try_from(rem_ns / 1_000_000_000).unwrap_or(u64::MAX);
         let nanos = u32::try_from(rem_ns % 1_000_000_000).unwrap_or(999_999_999);
@@ -504,23 +463,14 @@ pub(crate) mod fuzz_harness {
     }
 
     thread_local! {
-        static FUZZ_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+        static FUZZ_CLOCK: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
         static FUZZ_WALL_CLOCK: Cell<std::time::SystemTime> = const {
             Cell::new(std::time::SystemTime::UNIX_EPOCH)
         };
     }
 
-    fn fuzz_origin() -> Instant {
-        static ORIGIN: OnceLock<Instant> = OnceLock::new();
-        *ORIGIN.get_or_init(Instant::now)
-    }
-
-    fn fuzz_now() -> Instant {
-        FUZZ_CLOCK.with(|cell| {
-            let current = cell.get().unwrap_or_else(fuzz_origin);
-            cell.set(Some(current));
-            current
-        })
+    fn fuzz_now() -> MonoTime {
+        FUZZ_CLOCK.with(Cell::get)
     }
 
     fn fuzz_wall_now() -> std::time::SystemTime {
@@ -528,7 +478,7 @@ pub(crate) mod fuzz_harness {
     }
 
     fn reset_clock() {
-        FUZZ_CLOCK.with(|cell| cell.set(Some(fuzz_origin())));
+        FUZZ_CLOCK.with(|cell| cell.set(MonoTime::ZERO));
         FUZZ_WALL_CLOCK.with(|cell| {
             cell.set(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000));
         });
@@ -536,10 +486,7 @@ pub(crate) mod fuzz_harness {
 
     fn advance_clock(delta: Duration) {
         FUZZ_CLOCK.with(|cell| {
-            let base = cell.get().unwrap_or_else(fuzz_origin);
-            if let Some(next) = base.checked_add(delta) {
-                cell.set(Some(next));
-            }
+            cell.set(cell.get().saturating_add(delta));
         });
         FUZZ_WALL_CLOCK.with(|cell| {
             if let Some(next) = cell.get().checked_add(delta) {
@@ -681,7 +628,7 @@ pub(crate) mod fuzz_harness {
         let timeout_dur = timeout_ms.map(|ms| Duration::from_millis(ms.min(60_000)));
         let oracle_config = config.clone();
         let mut machine = RetryMachine::<SendMode>::with_clocks(
-            fuzz_now,
+            MonoClock::from_mono_fn(fuzz_now),
             fuzz_wall_now,
             &method,
             body,
@@ -696,8 +643,8 @@ pub(crate) mod fuzz_harness {
         let mut attempts_executed: u32 = 0;
         let mut recovered_421_count: u32 = 0;
         let max_total_attempts = max_retries.saturating_add(2);
-        let mut expected_anchor: Option<(Instant, Duration)> = None;
-        let mut expected_421_deadline: Option<(Instant, Duration)> = None;
+        let mut expected_anchor: Option<(MonoTime, Duration)> = None;
+        let mut expected_421_deadline: Option<(MonoTime, Duration)> = None;
         let mut expected_attempt = first_attempt;
 
         for step in steps.iter().take(16) {
@@ -716,21 +663,18 @@ pub(crate) mod fuzz_harness {
                         oracle_config.delay_for_attempt(expected_attempt - 1),
                     )
                 });
-                let origin = fuzz_origin();
-                let expected_delay =
-                    oracle_remaining(origin, retry_origin, retry_dur, now_before_backoff);
-                let expected_end = retry_origin.checked_add(retry_dur);
+                let expected_delay = oracle_remaining(retry_origin, retry_dur, now_before_backoff);
+                let expected_end = retry_origin.saturating_add(retry_dur);
                 if let Some((req_start, req_limit)) = expected_421_deadline {
                     let expected_remaining =
-                        oracle_remaining(origin, req_start, req_limit, now_before_backoff);
-                    let retry_at_or_after_deadline =
-                        oracle_target_ns(origin, retry_origin, retry_dur)
-                            >= oracle_target_ns(origin, req_start, req_limit);
+                        oracle_remaining(req_start, req_limit, now_before_backoff);
+                    let retry_at_or_after_deadline = oracle_target_ns(retry_origin, retry_dur)
+                        >= oracle_target_ns(req_start, req_limit);
                     if expected_remaining.is_zero() || retry_at_or_after_deadline {
                         let expected = RetryBackoff::DeadlineExceeded {
                             delay: expected_delay,
                             remaining: expected_remaining,
-                            end: req_start.checked_add(req_limit),
+                            end: req_start.saturating_add(req_limit),
                         };
                         assert_eq!(
                             backoff, expected,
@@ -1082,13 +1026,14 @@ pub(super) mod tests {
     #[test]
     fn retryable_status_honors_retry_after_fallback_max_retries_and_part_attempt() {
         FakeRuntime::enter(|_rt| {
+            let clock = MonoClock::for_runtime::<FakeRuntime>();
             let config = RetryConfig::default()
                 .max_retries(3)
                 .initial_backoff(Duration::from_millis(25))
                 .backoff_multiplier(2.0);
             let mut spent = 1_u32;
             let mut machine = RetryMachine::<SendMode>::with_clocks(
-                FakeRuntime::now,
+                clock,
                 FakeRuntime::system_time,
                 &Method::GET,
                 None,
@@ -1102,7 +1047,7 @@ pub(super) mod tests {
             // Attempt 1 (first attempt for this part): no backoff.
             assert_eq!(machine.next_backoff(), RetryBackoff::None);
             let attempt1 = machine.begin_attempt().unwrap();
-            let t_recv = FakeRuntime::now();
+            let t_recv = clock.now();
             let outcome = machine.on_attempt_result(
                 attempt1.active,
                 Ok(pending_response(
@@ -1134,7 +1079,7 @@ pub(super) mod tests {
                 machine.next_backoff(),
                 RetryBackoff::Sleep {
                     delay: Duration::from_secs(3),
-                    end: Some(t_recv + Duration::from_secs(3)),
+                    end: t_recv.plus(Duration::from_secs(3)),
                 }
             );
 
@@ -1167,12 +1112,12 @@ pub(super) mod tests {
             );
             // attempt == 3 -> delay_for_attempt(2) = 25ms * 2^2 = 100ms
             // (Retry-After was consumed once on the previous retry).
-            let t_backoff = FakeRuntime::now();
+            let t_backoff = clock.now();
             assert_eq!(
                 machine.next_backoff(),
                 RetryBackoff::Sleep {
                     delay: Duration::from_millis(100),
-                    end: Some(t_backoff + Duration::from_millis(100)),
+                    end: t_backoff.plus(Duration::from_millis(100)),
                 }
             );
 
@@ -1268,10 +1213,7 @@ pub(super) mod tests {
         );
         assert!(matches!(
             machine.next_backoff(),
-            RetryBackoff::Sleep {
-                delay,
-                end: Some(_),
-            } if delay == Duration::from_millis(5)
+            RetryBackoff::Sleep { delay, .. } if delay == Duration::from_millis(5)
         ));
 
         // A second 421 after recovery stops immediately without another retry.
@@ -1292,11 +1234,12 @@ pub(super) mod tests {
     #[test]
     fn coalesced_421_backoff_and_begin_attempt_fail_closed_without_mutating_state() {
         FakeRuntime::enter(|_rt| {
+            let clock = MonoClock::for_runtime::<FakeRuntime>();
             let config = RetryConfig::default()
                 .max_retries(2)
                 .initial_backoff(Duration::from_millis(5));
             let mut machine = RetryMachine::<SendMode>::with_clocks(
-                FakeRuntime::now,
+                clock,
                 FakeRuntime::system_time,
                 &Method::POST,
                 None,
@@ -1307,7 +1250,7 @@ pub(super) mod tests {
             );
             record_snapshot(&machine, Method::POST, BodyReplayability::Empty);
 
-            let start = FakeRuntime::now();
+            let start = clock.now();
             let attempt0 = machine.begin_attempt().unwrap();
             let outcome = machine.on_attempt_result(
                 attempt0.active,
@@ -1332,7 +1275,7 @@ pub(super) mod tests {
                     RetryBackoff::DeadlineExceeded {
                         delay: Duration::from_secs(10),
                         remaining: Duration::from_millis(50),
-                        end: Some(start + Duration::from_millis(50)),
+                        end: start.plus(Duration::from_millis(50)),
                     }
                 );
             }
@@ -1343,7 +1286,7 @@ pub(super) mod tests {
                 .max_retries(2)
                 .initial_backoff(Duration::ZERO);
             let mut expired_machine = RetryMachine::<SendMode>::with_clocks(
-                FakeRuntime::now,
+                clock,
                 FakeRuntime::system_time,
                 &Method::POST,
                 None,
@@ -1375,7 +1318,7 @@ pub(super) mod tests {
                 RetryBackoff::DeadlineExceeded {
                     delay: Duration::ZERO,
                     remaining: Duration::ZERO,
-                    end: Some(start),
+                    end: start,
                 }
             );
             // Repeated begin_attempt() continues to fail closed with Timeout.
@@ -1738,7 +1681,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn on_attempt_result_syncs_dispatch_advanced_attempt_and_populates_processing_timeout() {
+    fn on_attempt_result_syncs_dispatch_advanced_attempt_and_populates_processing_deadline() {
         let config = RetryConfig::default().max_retries(3);
         let mut spent = 0_u32;
         let mut machine = RetryMachine::<SendMode>::new(
@@ -1769,19 +1712,19 @@ pub(super) mod tests {
             panic!("expected ReturnResponse");
         };
         assert_eq!(spent, 1);
-        assert!(pending.processing_timeout.is_some());
         assert!(pending.processing_deadline.is_some());
     }
 
     #[test]
     fn with_clock_tracks_virtual_clock_across_recovery_backoff() {
         FakeRuntime::enter(|rt| {
-            let start = FakeRuntime::now();
+            let clock = MonoClock::for_runtime::<FakeRuntime>();
+            let start = clock.now();
             let config = RetryConfig::default()
                 .max_retries(2)
                 .initial_backoff(Duration::from_secs(5));
             let mut machine = RetryMachine::<SendMode>::with_clocks(
-                FakeRuntime::now,
+                clock,
                 FakeRuntime::system_time,
                 &Method::POST,
                 None,
@@ -1793,8 +1736,8 @@ pub(super) mod tests {
             record_snapshot(&machine, Method::POST, BodyReplayability::Empty);
 
             let attempt0 = machine.begin_attempt().unwrap();
-            let attempt0_end = attempt0.active.timeouts().request_deadline().end;
-            assert_eq!(attempt0_end, Some(start + Duration::from_secs(10)));
+            let attempt0_end = attempt0.active.timeouts().request_deadline().end();
+            assert_eq!(attempt0_end, Some(start.plus(Duration::from_secs(10))));
 
             // Advance 6s of virtual time during attempt 0 before receiving a
             // coalesced 421; inherited recovery budget now has 4s remaining (< 5s backoff).
@@ -1822,7 +1765,7 @@ pub(super) mod tests {
                 RetryBackoff::DeadlineExceeded {
                     delay: Duration::from_secs(5),
                     remaining: Duration::from_secs(4),
-                    end: Some(start + Duration::from_secs(10)),
+                    end: start.plus(Duration::from_secs(10)),
                 }
             );
         });
@@ -1838,11 +1781,12 @@ pub(super) mod tests {
                 rt.set_system_time(wall_anchor);
                 assert_eq!(rt.wall_reads(), 0);
 
+                let clock = MonoClock::for_runtime::<R>();
                 let config = RetryConfig::default()
                     .max_retries(3)
                     .initial_backoff(Duration::from_secs(1));
                 let mut machine = RetryMachine::<M>::with_clocks(
-                    R::now,
+                    clock,
                     R::system_time,
                     &Method::GET,
                     None,
@@ -1854,7 +1798,7 @@ pub(super) mod tests {
                 record_snapshot(&machine, Method::GET, BodyReplayability::Empty);
 
                 let attempt0 = machine.begin_attempt().unwrap();
-                let t0 = R::now();
+                let t0 = clock.now();
                 let outcome0 = machine.on_attempt_result(
                     attempt0.active,
                     Ok(pending_response(
@@ -1870,7 +1814,7 @@ pub(super) mod tests {
                     machine.next_backoff(),
                     RetryBackoff::Sleep {
                         delay: Duration::new(9, 750_000_000),
-                        end: Some(t0 + Duration::new(9, 750_000_000)),
+                        end: t0.plus(Duration::new(9, 750_000_000)),
                     }
                 );
                 assert!(
@@ -1885,7 +1829,7 @@ pub(super) mod tests {
                 // Jumping virtual wall clock past the Retry-After HTTP-date yields zero delay.
                 rt.advance_system_time(Duration::from_secs(20));
                 let attempt1 = machine.begin_attempt().unwrap();
-                let t1 = R::now();
+                let t1 = clock.now();
                 let outcome1 = machine.on_attempt_result(
                     attempt1.active,
                     Ok(pending_response(
@@ -1901,7 +1845,7 @@ pub(super) mod tests {
                     machine.next_backoff(),
                     RetryBackoff::Sleep {
                         delay: Duration::ZERO,
-                        end: Some(t1),
+                        end: t1,
                     }
                 );
             });
@@ -1920,12 +1864,13 @@ pub(super) mod tests {
                     std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_947_200);
                 rt.set_system_time(wall_anchor);
 
+                let clock = MonoClock::for_runtime::<R>();
                 let config = RetryConfig::default()
                     .max_retries(6)
                     .initial_backoff(Duration::from_secs(4))
                     .backoff_multiplier(1.0);
                 let mut machine = RetryMachine::<M>::with_clocks(
-                    R::now,
+                    clock,
                     R::system_time,
                     &Method::GET,
                     None,
@@ -1939,7 +1884,7 @@ pub(super) mod tests {
                 // 1. delay-seconds anchored at explicit `PendingResponse::received_at` across
                 //    both pre-decision delay and post-decision cleanup delay.
                 let attempt0 = machine.begin_attempt().unwrap();
-                let t_recv = R::now();
+                let t_recv = clock.now();
                 rt.advance(Duration::from_millis(500)); // pre-decision handoff
                 let resp0 = pending_response(StatusCode::SERVICE_UNAVAILABLE, Some("5"), None)
                     .with_received_at(t_recv);
@@ -1951,7 +1896,7 @@ pub(super) mod tests {
                     machine.next_backoff(),
                     RetryBackoff::Sleep {
                         delay: Duration::from_secs(3),
-                        end: Some(t_recv + Duration::from_secs(5)),
+                        end: t_recv.plus(Duration::from_secs(5)),
                     }
                 );
                 assert!(
@@ -1965,7 +1910,7 @@ pub(super) mod tests {
 
                 // 2. delay-seconds completely elapsed during cleanup -> zero remaining delay.
                 let attempt1 = machine.begin_attempt().unwrap();
-                let t_recv1 = R::now();
+                let t_recv1 = clock.now();
                 let resp1 = pending_response(StatusCode::TOO_MANY_REQUESTS, Some("2"), None)
                     .with_received_at(t_recv1);
                 assert!(matches!(
@@ -1977,7 +1922,7 @@ pub(super) mod tests {
                     machine.next_backoff(),
                     RetryBackoff::Sleep {
                         delay: Duration::ZERO,
-                        end: Some(t_recv1 + Duration::from_secs(2)),
+                        end: t_recv1.plus(Duration::from_secs(2)),
                     }
                 );
                 assert!(
@@ -1992,7 +1937,7 @@ pub(super) mod tests {
                 // 3. HTTP-date anchored monotonically at receipt; cleanup time is deducted and
                 //    a wall-clock jump during cleanup does not perturb the monotonic target.
                 let attempt2 = machine.begin_attempt().unwrap();
-                let t_recv2 = R::now();
+                let t_recv2 = clock.now();
                 rt.set_system_time(wall_anchor);
                 // Even if `received_at` was earlier, HTTP-date pairs with wall_now at parse
                 // so pre-decision advance is never double-subtracted.
@@ -2003,7 +1948,7 @@ pub(super) mod tests {
                 )
                 .with_received_at(t_recv2);
                 rt.advance(Duration::from_secs(2)); // both mono & wall advance 2s before parse
-                let t_parse2 = R::now();
+                let t_parse2 = clock.now();
                 assert!(matches!(
                     machine.on_attempt_result(attempt2.active, Ok(resp2), None),
                     RetryStepOutcome::RetryResponse { .. }
@@ -2015,12 +1960,12 @@ pub(super) mod tests {
                     machine.next_backoff(),
                     RetryBackoff::Sleep {
                         delay: Duration::from_secs(5),
-                        end: Some(t_parse2 + Duration::from_secs(8)),
+                        end: t_parse2.plus(Duration::from_secs(8)),
                     }
                 );
                 assert_eq!(
-                    t_parse2 + Duration::from_secs(8),
-                    t_recv2 + Duration::from_secs(10)
+                    t_parse2.plus(Duration::from_secs(8)),
+                    t_recv2.plus(Duration::from_secs(10))
                 );
                 assert!(
                     machine
@@ -2046,12 +1991,12 @@ pub(super) mod tests {
                     RetryStepOutcome::RetryResponse { .. }
                 ));
                 rt.advance(Duration::from_secs(2)); // cleanup does NOT reduce configured backoff
-                let t_after_cleanup = R::now();
+                let t_after_cleanup = clock.now();
                 assert_eq!(
                     machine.next_backoff(),
                     RetryBackoff::Sleep {
                         delay: Duration::from_secs(4),
-                        end: Some(t_after_cleanup + Duration::from_secs(4)),
+                        end: t_after_cleanup.plus(Duration::from_secs(4)),
                     }
                 );
                 assert!(
@@ -2096,12 +2041,12 @@ pub(super) mod tests {
                 ));
                 assert!(machine.retry_after.is_none());
                 rt.advance(Duration::from_secs(1));
-                let t_err_after_cleanup = R::now();
+                let t_err_after_cleanup = clock.now();
                 assert_eq!(
                     machine.next_backoff(),
                     RetryBackoff::Sleep {
                         delay: Duration::from_secs(4),
-                        end: Some(t_err_after_cleanup + Duration::from_secs(4)),
+                        end: t_err_after_cleanup.plus(Duration::from_secs(4)),
                     }
                 );
             }));
@@ -2115,6 +2060,7 @@ pub(super) mod tests {
     fn retry_after_with_inherited_421_deadline_uses_half_open_interval_and_handles_overflow() {
         fn run<R: RuntimeCompletion, M: ExecutionMode>(enter: EnterFakeContext) {
             enter(Box::new(|rt| {
+                let clock = MonoClock::for_runtime::<R>();
                 let alias = Arc::new(RejectedAlias::for_test("alt.example"));
 
                 // 1. retry_at < deadline AFTER cleanup:
@@ -2126,7 +2072,7 @@ pub(super) mod tests {
                     .max_retries(2)
                     .initial_backoff(Duration::from_secs(6));
                 let mut machine = RetryMachine::<M>::with_clocks(
-                    R::now,
+                    clock,
                     R::system_time,
                     &Method::POST,
                     None,
@@ -2136,11 +2082,11 @@ pub(super) mod tests {
                     0,
                 );
                 record_snapshot(&machine, Method::POST, BodyReplayability::Empty);
-                let t0 = R::now();
-                let deadline = t0 + Duration::from_secs(10);
+                let t0 = clock.now();
+                let deadline = t0.plus(Duration::from_secs(10));
                 let attempt0 = machine.begin_attempt().unwrap();
                 rt.advance(Duration::from_secs(2));
-                let t_recv = R::now();
+                let t_recv = clock.now();
                 assert!(matches!(
                     machine.on_attempt_result(
                         attempt0.active,
@@ -2162,21 +2108,24 @@ pub(super) mod tests {
                     machine.next_backoff(),
                     RetryBackoff::Sleep {
                         delay: Duration::from_secs(3),
-                        end: Some(t0 + Duration::from_secs(8)),
+                        end: t0.plus(Duration::from_secs(8)),
                     }
                 );
                 rt.advance(Duration::from_secs(3)); // now = T0 + 8s
                 let recovery = machine.begin_attempt().unwrap();
-                assert_eq!(recovery.attempt_timeout, Some(Duration::from_secs(2)));
                 assert_eq!(
-                    recovery.active.timeouts().request_deadline().end,
+                    recovery.active.timeouts().request_remaining(),
+                    Some(Duration::from_secs(2))
+                );
+                assert_eq!(
+                    recovery.active.timeouts().request_deadline().end(),
                     Some(deadline)
                 );
 
                 // 2. Exact half-open boundary retry_at == deadline fails closed as DeadlineExceeded:
                 //    421 at T0 + 2s with Retry-After: 8 -> retry_at = T0 + 10s == deadline.
                 let mut exact_eq = RetryMachine::<M>::with_clocks(
-                    R::now,
+                    clock,
                     R::system_time,
                     &Method::POST,
                     None,
@@ -2186,11 +2135,11 @@ pub(super) mod tests {
                     0,
                 );
                 record_snapshot(&exact_eq, Method::POST, BodyReplayability::Empty);
-                let t0 = R::now();
-                let deadline = t0 + Duration::from_secs(10);
+                let t0 = clock.now();
+                let deadline = t0.plus(Duration::from_secs(10));
                 let attempt0 = exact_eq.begin_attempt().unwrap();
                 rt.advance(Duration::from_secs(2));
-                let t_recv = R::now();
+                let t_recv = clock.now();
                 assert!(matches!(
                     exact_eq.on_attempt_result(
                         attempt0.active,
@@ -2213,13 +2162,13 @@ pub(super) mod tests {
                     RetryBackoff::DeadlineExceeded {
                         delay: Duration::from_secs(5),
                         remaining: Duration::from_secs(5),
-                        end: Some(deadline),
+                        end: deadline,
                     }
                 );
 
                 // 3. Sub-nanosecond strictly before deadline (retry_at = deadline - 1ns) succeeds:
                 let mut just_before = RetryMachine::<M>::with_clocks(
-                    R::now,
+                    clock,
                     R::system_time,
                     &Method::POST,
                     None,
@@ -2229,11 +2178,11 @@ pub(super) mod tests {
                     0,
                 );
                 record_snapshot(&just_before, Method::POST, BodyReplayability::Empty);
-                let t0 = R::now();
-                let deadline = t0 + Duration::from_secs(10);
+                let t0 = clock.now();
+                let deadline = t0.plus(Duration::from_secs(10));
                 let attempt0 = just_before.begin_attempt().unwrap();
                 rt.advance(Duration::new(1, 999_999_999)); // T0 + 2s - 1ns
-                let t_recv = R::now();
+                let t_recv = clock.now();
                 assert!(matches!(
                     just_before.on_attempt_result(
                         attempt0.active,
@@ -2255,13 +2204,13 @@ pub(super) mod tests {
                     just_before.next_backoff(),
                     RetryBackoff::Sleep {
                         delay: Duration::from_secs(5),
-                        end: Some(deadline - Duration::from_nanos(1)),
+                        end: deadline.minus(Duration::from_nanos(1)),
                     }
                 );
 
                 // 4. Cleanup outlasts retry_at while now < deadline -> Sleep(ZERO).
                 let mut elapsed_before_deadline = RetryMachine::<M>::with_clocks(
-                    R::now,
+                    clock,
                     R::system_time,
                     &Method::POST,
                     None,
@@ -2275,10 +2224,10 @@ pub(super) mod tests {
                     Method::POST,
                     BodyReplayability::Empty,
                 );
-                let t0 = R::now();
+                let t0 = clock.now();
                 let attempt0 = elapsed_before_deadline.begin_attempt().unwrap();
                 rt.advance(Duration::from_secs(2));
-                let t_recv = R::now();
+                let t_recv = clock.now();
                 assert!(matches!(
                     elapsed_before_deadline.on_attempt_result(
                         attempt0.active,
@@ -2300,13 +2249,13 @@ pub(super) mod tests {
                     elapsed_before_deadline.next_backoff(),
                     RetryBackoff::Sleep {
                         delay: Duration::ZERO,
-                        end: Some(t0 + Duration::from_secs(4)),
+                        end: t0.plus(Duration::from_secs(4)),
                     }
                 );
 
                 // 5. Cleanup outlasts BOTH retry_at and deadline -> DeadlineExceeded(ZERO, ZERO).
                 let mut elapsed_past_deadline = RetryMachine::<M>::with_clocks(
-                    R::now,
+                    clock,
                     R::system_time,
                     &Method::POST,
                     None,
@@ -2320,11 +2269,11 @@ pub(super) mod tests {
                     Method::POST,
                     BodyReplayability::Empty,
                 );
-                let t0 = R::now();
-                let deadline = t0 + Duration::from_secs(10);
+                let t0 = clock.now();
+                let deadline = t0.plus(Duration::from_secs(10));
                 let attempt0 = elapsed_past_deadline.begin_attempt().unwrap();
                 rt.advance(Duration::from_secs(2));
-                let t_recv = R::now();
+                let t_recv = clock.now();
                 assert!(matches!(
                     elapsed_past_deadline.on_attempt_result(
                         attempt0.active,
@@ -2347,14 +2296,14 @@ pub(super) mod tests {
                     RetryBackoff::DeadlineExceeded {
                         delay: Duration::ZERO,
                         remaining: Duration::ZERO,
-                        end: Some(deadline),
+                        end: deadline,
                     }
                 );
 
                 // 6. Coalesced 421 WITHOUT Retry-After keeps configured backoff AFTER cleanup:
                 //    initial_backoff = 6s, 2s attempt + 3s cleanup leaves 5s remaining -> 6s >= 5s -> DeadlineExceeded.
                 let mut cfg_backoff = RetryMachine::<M>::with_clocks(
-                    R::now,
+                    clock,
                     R::system_time,
                     &Method::POST,
                     None,
@@ -2364,8 +2313,8 @@ pub(super) mod tests {
                     0,
                 );
                 record_snapshot(&cfg_backoff, Method::POST, BodyReplayability::Empty);
-                let t0 = R::now();
-                let deadline = t0 + Duration::from_secs(10);
+                let t0 = clock.now();
+                let deadline = t0.plus(Duration::from_secs(10));
                 let attempt0 = cfg_backoff.begin_attempt().unwrap();
                 rt.advance(Duration::from_secs(2));
                 assert!(matches!(
@@ -2389,15 +2338,15 @@ pub(super) mod tests {
                     RetryBackoff::DeadlineExceeded {
                         delay: Duration::from_secs(6),
                         remaining: Duration::from_secs(5),
-                        end: Some(deadline),
+                        end: deadline,
                     }
                 );
 
-                // 7. Overflowing Retry-After (u64::MAX seconds):
-                //    - Without deadline: Sleep { delay: u64::MAX - elapsed, end: None } (no panic).
+                // 7. Huge Retry-After (u64::MAX seconds):
+                //    - Without deadline: Sleep { delay: u64::MAX - elapsed, end } stays exact in MonoTime.
                 //    - With inherited deadline: DeadlineExceeded at deadline.
                 let mut overflow_no_deadline = RetryMachine::<M>::with_clocks(
-                    R::now,
+                    clock,
                     R::system_time,
                     &Method::GET,
                     None,
@@ -2408,7 +2357,7 @@ pub(super) mod tests {
                 );
                 record_snapshot(&overflow_no_deadline, Method::GET, BodyReplayability::Empty);
                 let attempt0 = overflow_no_deadline.begin_attempt().unwrap();
-                let t_recv = R::now();
+                let t_recv = clock.now();
                 assert!(matches!(
                     overflow_no_deadline.on_attempt_result(
                         attempt0.active,
@@ -2427,12 +2376,12 @@ pub(super) mod tests {
                     overflow_no_deadline.next_backoff(),
                     RetryBackoff::Sleep {
                         delay: Duration::from_secs(u64::MAX - 4),
-                        end: None,
+                        end: t_recv.saturating_add(Duration::from_secs(u64::MAX)),
                     }
                 );
 
                 let mut overflow_with_deadline = RetryMachine::<M>::with_clocks(
-                    R::now,
+                    clock,
                     R::system_time,
                     &Method::POST,
                     None,
@@ -2446,11 +2395,11 @@ pub(super) mod tests {
                     Method::POST,
                     BodyReplayability::Empty,
                 );
-                let t0 = R::now();
-                let deadline = t0 + Duration::from_secs(10);
+                let t0 = clock.now();
+                let deadline = t0.plus(Duration::from_secs(10));
                 let attempt0 = overflow_with_deadline.begin_attempt().unwrap();
                 rt.advance(Duration::from_secs(2));
-                let t_recv = R::now();
+                let t_recv = clock.now();
                 assert!(matches!(
                     overflow_with_deadline.on_attempt_result(
                         attempt0.active,
@@ -2473,40 +2422,15 @@ pub(super) mod tests {
                     RetryBackoff::DeadlineExceeded {
                         delay: Duration::from_secs(u64::MAX - 3),
                         remaining: Duration::from_secs(5),
-                        end: Some(deadline),
+                        end: deadline,
                     }
                 );
 
-                // 8. Non-monotonic clock guard (`now < received_at` and `now < req_start`):
-                //    exact distance and overflow-free target comparison prevent sleeping past
-                //    an inherited deadline or falsely timing out.
-                let base = R::now();
-                assert_eq!(
-                    remaining_until(
-                        base + Duration::from_secs(5),
-                        Duration::from_secs(6),
-                        base + Duration::from_secs(3)
-                    ),
-                    Duration::from_secs(8)
-                );
-                assert!(target_at_or_after(
-                    base + Duration::from_secs(5),
-                    Duration::from_secs(6),
-                    base,
-                    Duration::from_secs(10),
-                ));
-                assert!(!target_at_or_after(
-                    base,
-                    Duration::from_secs(11),
-                    base + Duration::from_secs(2),
-                    Duration::from_secs(10),
-                ));
-
-                // Exercise `RetryMachine::next_backoff` directly with `received_at > now`
-                // (`req_start = t0`, `deadline = t0 + 10s`, `received_at = t0 + 5s`,
-                // `Retry-After: 6` -> `retry_at = t0 + 11s > deadline`, `now = t0 + 3s`).
+                // 8. Exercise `RetryMachine::next_backoff` directly with `received_at > now`
+                //    (`req_start = t0`, `deadline = t0 + 10s`, `received_at = t0 + 5s`,
+                //    `Retry-After: 6` -> `retry_at = t0 + 11s > deadline`, `now = t0 + 3s`).
                 let mut backward_machine = RetryMachine::<M>::with_clocks(
-                    R::now,
+                    clock,
                     R::system_time,
                     &Method::POST,
                     None,
@@ -2516,7 +2440,7 @@ pub(super) mod tests {
                     0,
                 );
                 record_snapshot(&backward_machine, Method::POST, BodyReplayability::Empty);
-                let t0 = R::now();
+                let t0 = clock.now();
                 let attempt0 = backward_machine.begin_attempt().unwrap();
                 rt.advance(Duration::from_secs(3));
                 assert!(matches!(
@@ -2527,7 +2451,7 @@ pub(super) mod tests {
                             Some("6"),
                             Some(Arc::new(RejectedAlias::for_test("alt.example"))),
                         )
-                        .with_received_at(t0 + Duration::from_secs(5))),
+                        .with_received_at(t0.plus(Duration::from_secs(5)))),
                         None,
                     ),
                     RetryStepOutcome::RetryResponse {
@@ -2540,7 +2464,46 @@ pub(super) mod tests {
                     RetryBackoff::DeadlineExceeded {
                         delay: Duration::from_secs(8),
                         remaining: Duration::from_secs(7),
-                        end: Some(t0 + Duration::from_secs(10)),
+                        end: t0.plus(Duration::from_secs(10)),
+                    }
+                );
+
+                // 9. Inherited `Duration::MAX` request timeout preserves the deadline
+                //    in `MonoTime` without overflowing or dropping backoff.
+                let mut max_machine = RetryMachine::<M>::with_clocks(
+                    clock,
+                    R::system_time,
+                    &Method::POST,
+                    None,
+                    RetryConfig::default().max_retries(2),
+                    None,
+                    Some(Duration::MAX),
+                    0,
+                );
+                record_snapshot(&max_machine, Method::POST, BodyReplayability::Empty);
+                let attempt_max = max_machine.begin_attempt().unwrap();
+                let t_recv = clock.now();
+                assert!(matches!(
+                    max_machine.on_attempt_result(
+                        attempt_max.active,
+                        Ok(pending_response(
+                            StatusCode::MISDIRECTED_REQUEST,
+                            Some("6"),
+                            Some(Arc::new(RejectedAlias::for_test("alt.example"))),
+                        )
+                        .with_received_at(t_recv)),
+                        None,
+                    ),
+                    RetryStepOutcome::RetryResponse {
+                        coalesced_421: true,
+                        ..
+                    }
+                ));
+                assert_eq!(
+                    max_machine.next_backoff(),
+                    RetryBackoff::Sleep {
+                        delay: Duration::from_secs(6),
+                        end: t_recv.plus(Duration::from_secs(6)),
                     }
                 );
             }));

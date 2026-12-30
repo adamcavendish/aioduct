@@ -297,8 +297,10 @@ fn fuzz_deterministic_random(dest: &mut [u8]) -> Result<(), AioductError> {
 
 fn build_empty_core() -> HttpEngineCore<()> {
     FUZZ_RNG.with(|cell| cell.set(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)));
+    let clock = crate::clock::LazyMonoClock::for_runtime::<FuzzRuntime>();
     HttpEngineCore {
-        pool: ConnectionPool::for_runtime::<FuzzRuntime>(),
+        clock: clock.clone(),
+        pool: ConnectionPool::from_lazy_clock(clock.clone()),
         wall_now: FuzzRuntime::system_time,
         fill_random: fuzz_deterministic_random,
         base_url: None,
@@ -343,7 +345,7 @@ fn build_empty_core() -> HttpEngineCore<()> {
         cache: None,
         hsts: None,
         adaptive_h2c: false,
-        h2c_probe_cache: H2cProbeCache::new(),
+        h2c_probe_cache: H2cProbeCache::new_with_clock(clock),
         connection_coalescing: false,
         sensitive_headers: HashSet::new(),
         #[cfg(feature = "rustls")]
@@ -845,13 +847,17 @@ pub fn check_resolve_invariants(input: FuzzResolveInput) {
         }));
     }
 
-    let deadline = input
+    let mono_clock = core.clock.clock_for_runtime::<FuzzRuntime>();
+    let offset = input
         .has_deadline
-        .then(|| virtual_now() + Duration::from_millis(u64::from(input.deadline_offset_ms)));
+        .then(|| Duration::from_millis(u64::from(input.deadline_offset_ms)));
+    let expected_deadline = offset.map(|d| virtual_now() + d);
+    let dispatch_deadline =
+        crate::client::AttemptTimeouts::with_clock(mono_clock, None, offset).request_deadline();
 
     let res = poll_with_clock(
         &clock,
-        core.resolve_all_authority_on::<FuzzRuntime>(&input.host, input.port, deadline),
+        core.resolve_all_authority_on::<FuzzRuntime>(&input.host, input.port, dispatch_deadline),
     );
     assert_eq!(clock.pending_timers(), 0);
 
@@ -872,7 +878,10 @@ pub fn check_resolve_invariants(input: FuzzResolveInput) {
         );
         assert_eq!(seen_port.lock().ok().and_then(|g| *g), Some(input.port));
         assert_eq!(seen_family.lock().ok().and_then(|g| *g), Some(af));
-        assert_eq!(seen_deadline.lock().ok().and_then(|g| *g), Some(deadline));
+        assert_eq!(
+            seen_deadline.lock().ok().and_then(|g| *g),
+            Some(expected_deadline)
+        );
 
         match input.resolve_error {
             FuzzResolveErrorKind::None => {

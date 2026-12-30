@@ -3480,7 +3480,7 @@ pub(crate) mod fuzz_harness {
                     let key = native_key(origin_idx, 0);
                     let deadline = deadline_ms
                         .map(|ms| fuzz_now().saturating_add(Duration::from_millis(ms.min(30_000))));
-                    if let Ok(guard) = pool.wait_for_discovery_mono(key, deadline)
+                    if let Ok(guard) = pool.wait_for_discovery(key, deadline)
                         && discovery_guards.len() < 12
                     {
                         discovery_guards.push(Box::new(guard));

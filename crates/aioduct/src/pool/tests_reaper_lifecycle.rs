@@ -733,13 +733,77 @@ fn acquire_tcp_rejects_mismatched_runtime_clock_in_debug_builds() {
     FakeRuntime::enter(|_| {
         let pool = ConnectionPool::<BoxBodySend>::for_runtime::<FakeRuntime>();
         let key = PoolKey::new(Scheme::HTTP, "mismatch.example:80".parse().unwrap());
-        let mut deadline = crate::client::AttemptTimeouts::for_runtime::<FakeRuntime>(None, None)
-            .start_connection();
+        let mut deadline =
+            crate::client::AttemptTimeouts::with_clock(pool.clock(), None, None).start_connection();
         let mut cx = Context::from_waker(Waker::noop());
         let _ =
             pin!(pool.acquire_tcp::<FakeLocalRuntime>(&key, TcpReuse::Exact, &mut deadline, None,))
                 .as_mut()
                 .poll(&mut cx);
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn pool_entry_points_reject_same_runtime_different_timeline_deadlines_in_debug_builds() {
+    fn assert_timeline_mismatch_panic(f: impl FnOnce()) {
+        let err = catch_unwind(AssertUnwindSafe(f))
+            .expect_err("expected timeline mismatch panic in debug build");
+        let msg = err
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| err.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("<non-string panic>");
+        assert!(
+            msg.contains("MonoClock instances must share one monotonic Timeline"),
+            "unexpected panic payload: {msg}"
+        );
+    }
+
+    FakeRuntime::enter(|rt| {
+        let pool = ConnectionPool::<BoxBodySend>::for_runtime::<FakeRuntime>();
+        let key = PoolKey::new(
+            Scheme::HTTP,
+            "timeline-mismatch.example:80".parse().unwrap(),
+        );
+        let _ = pool.clock();
+        rt.advance(Duration::from_millis(1));
+        let other_clock = MonoClock::for_runtime::<FakeRuntime>();
+
+        assert_timeline_mismatch_panic(|| {
+            let mut deadline = crate::client::AttemptTimeouts::with_clock(other_clock, None, None)
+                .start_connection();
+            let mut cx = Context::from_waker(Waker::noop());
+            let _ =
+                pin!(pool.acquire_tcp::<FakeRuntime>(&key, TcpReuse::Exact, &mut deadline, None))
+                    .as_mut()
+                    .poll(&mut cx);
+        });
+
+        let (mut dials, mut active) = pool.reserve_tcp(&key).unwrap();
+        assert_timeline_mismatch_panic(|| {
+            let budget = crate::client::AttemptTimeouts::with_clock(other_clock, None, None)
+                .start_connection();
+            let mut cx = Context::from_waker(Waker::noop());
+            let _ = pin!(dials.race::<FakeRuntime, (), _>(
+                &mut active,
+                budget,
+                None::<&crate::observer::ConnectionObservationOwner>,
+                |_| {},
+                |_, _| std::future::ready(Ok(())),
+                |_, _, _| {},
+            ))
+            .as_mut()
+            .poll(&mut cx);
+        });
+        assert_timeline_mismatch_panic(|| {
+            let budget = crate::client::AttemptTimeouts::with_clock(other_clock, None, None)
+                .start_connection();
+            let mut cx = Context::from_waker(Waker::noop());
+            let _ = pin!(dials.wait_for_failover::<FakeRuntime>(budget))
+                .as_mut()
+                .poll(&mut cx);
+        });
     });
 }
 
@@ -1123,9 +1187,8 @@ fn fake_local_runtime_reaper_and_acquire_tcp_parity() {
         // 2. Local `acquire_tcp` waiter times out deterministically on FakeLocalRuntime.
         let _held = pool.reserve_tcp(&key).unwrap();
         {
-            let mut deadline =
-                crate::client::AttemptTimeouts::for_runtime::<FakeLocalRuntime>(None, None)
-                    .start_connection();
+            let mut deadline = crate::client::AttemptTimeouts::with_clock(pool.clock(), None, None)
+                .start_connection();
             let mut waiter = pin!(pool.acquire_tcp::<FakeLocalRuntime>(
                 &key,
                 TcpReuse::Exact,

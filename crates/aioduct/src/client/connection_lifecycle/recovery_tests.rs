@@ -786,7 +786,8 @@ async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
                 original_uri: &uri,
                 protocol_hint: ProtocolHint::Auto,
                 replay_body: None,
-                timeouts: crate::client::AttemptTimeouts::new(
+                timeouts: crate::client::AttemptTimeouts::with_clock(
+                    engine.core.clock.clock_for_runtime::<TokioRuntime>(),
                     Some(std::time::Duration::from_secs(5)),
                     None,
                 ),

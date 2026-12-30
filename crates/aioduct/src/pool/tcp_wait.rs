@@ -10,7 +10,7 @@ use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use http::uri::Scheme;
 
@@ -108,15 +108,6 @@ impl<B: 'static> ConnectionPool<B> {
     }
 
     pub(crate) fn wait_for_discovery(
-        &self,
-        key: PoolKey,
-        deadline: Option<Instant>,
-    ) -> Result<impl Drop + use<B>, AioductError> {
-        let deadline = deadline.map(|end| self.clock.at(end));
-        self.wait_for_discovery_mono(key, deadline)
-    }
-
-    pub(super) fn wait_for_discovery_mono(
         &self,
         key: PoolKey,
         deadline: Option<MonoTime>,
@@ -302,9 +293,11 @@ impl<B: 'static> ConnectionPool<B> {
         };
         // The FIFO must be able to expire a ticket while its caller is unpolled.
         // Use the attempt's absolute deadline for queued and unclaimed assignments.
+        let clock = self.clock.clock_for_runtime::<R>();
+        clock.assert_same_timeline(connection.clock());
         let pool_end = connection.pool_wait_deadline(wait);
         let admission = connection.admission_deadline(pool_end);
-        let deadline = admission.end.map(|end| self.clock.at(end));
+        let deadline = admission.end();
         let mut acquisition = physical.acquire_tcp(key.clone(), reuse, deadline, queue);
         acquisition.join_recovery = self.wait_timeout != Some(Duration::ZERO);
         acquisition.member = member;
@@ -328,7 +321,7 @@ impl<B: 'static> ConnectionPool<B> {
             let initial = mem::take(&mut first_poll);
             let result = loop {
                 if initial
-                    && deadline.is_none_or(|end| self.clock.now() < end)
+                    && deadline.is_none_or(|end| clock.now() < end)
                     && let Some(conn) = lookup.checkout(key, |owner, h1_only| {
                         self.checkout_locked(
                             &mut inner,
@@ -460,9 +453,7 @@ impl<B: 'static> ConnectionPool<B> {
                 let end = deadline.into_iter().chain(acquisition.member_until).min();
                 if end != wake_at {
                     wake_at = end;
-                    timer
-                        .as_mut()
-                        .set(end.map(|at| self.clock.sleep_until::<R>(at)));
+                    timer.as_mut().set(end.map(|at| clock.sleep_until::<R>(at)));
                 }
                 if let Some(sleep) = timer.as_mut().as_pin_mut()
                     && sleep.poll(cx).is_ready()

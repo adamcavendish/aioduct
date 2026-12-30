@@ -16,12 +16,14 @@ use super::{
     ExactOriginPolicy, RejectionReason, RequestBodyErrorSlot, RequestLimitBody, ResponseLimitBody,
     WasiHostError, WasiHostTransport, map_aioduct_error, map_wasi_body_error_into_slot,
 };
+use crate::core::time::MonoTime;
 
 /// Host-side implementation of Wasmtime's WASI HTTP hooks.
 #[derive(Clone)]
 pub struct WasiHttpHost {
     transport: Arc<dyn WasiHostTransport>,
     policy: ExactOriginPolicy,
+    deadline: Option<MonoTime>,
 }
 
 impl std::fmt::Debug for WasiHttpHost {
@@ -47,15 +49,20 @@ impl WasiHttpHost {
         // Wasmtime passes unset guest options through to the host hook.
         // Retain the ten-minute defaults previously applied by its P2 handler.
         let default_timeout = Duration::from_secs(600);
-        let now = self.transport.clock_now();
-        let total_timeout = self.policy.deadline_remaining(now)?;
+        let total_timeout = match self.deadline {
+            Some(deadline) => Some(
+                self.policy
+                    .deadline_remaining(deadline, self.transport.clock().now())?,
+            ),
+            None => None,
+        };
         let cap = |guest: Option<Duration>| {
             let requested = guest.unwrap_or(default_timeout);
             total_timeout.map_or(requested, |remaining| requested.min(remaining))
         };
         let options = HostForwardOptions {
             upstream: self.policy.origin_uri.clone(),
-            deadline: self.policy.deadline,
+            deadline: self.deadline,
             timeout: total_timeout,
             connect_timeout: cap(config.connect_timeout),
             first_byte_timeout: cap(config.first_byte_timeout),
@@ -68,13 +75,19 @@ impl WasiHttpHost {
             .forward_wasi_http(native_request, options)
             .await
             .map_err(|error| {
+                let expired = self
+                    .deadline
+                    .is_some_and(|deadline| self.transport.clock().now() >= deadline);
                 self.policy
-                    .map_forward_error(error, &body_error_slot, self.transport.clock_now())
+                    .map_forward_error(error, &body_error_slot, expired)
             })?;
         // Recheck the host deadline after receiving response headers so a
         // response arriving at or after `deadline` (including empty bodies or
         // channel handoffs) never bypasses host deadline enforcement.
-        self.policy.deadline_remaining(self.transport.clock_now())?;
+        if let Some(deadline) = self.deadline {
+            self.policy
+                .deadline_remaining(deadline, self.transport.clock().now())?;
+        }
         self.policy
             .check_response_header_limit(response.response.headers())?;
 
@@ -91,7 +104,7 @@ impl WasiHttpHost {
             )
             .boxed_unsync();
         }
-        if let Some(deadline) = self.policy.deadline {
+        if let Some(deadline) = self.deadline {
             body = self.transport.apply_response_deadline(
                 body,
                 deadline,
@@ -247,6 +260,10 @@ impl WasiHttpHostBuilder {
     }
 
     /// Build the Wasmtime WASI HTTP hook.
+    ///
+    /// When [`ExactOriginPolicy::lifetime`] is configured, this anchors the
+    /// host-wide deadline once against the transport's monotonic clock. Leaving
+    /// `lifetime` unset avoids reading the clock at build time.
     pub fn build(self) -> Result<WasiHttpHost, crate::AioductError> {
         let policy = self.policy.ok_or(WasiHostError::MissingPolicy)?;
         policy.validate_config()?;
@@ -256,7 +273,14 @@ impl WasiHttpHostBuilder {
             Some(TransportConfig::TokioBuilder(builder)) => Arc::new((*builder).build()?),
             None => default_transport()?,
         };
-        Ok(WasiHttpHost { transport, policy })
+        let deadline = policy
+            .lifetime
+            .map(|lifetime| transport.clock().now().saturating_add(lifetime));
+        Ok(WasiHttpHost {
+            transport,
+            policy,
+            deadline,
+        })
     }
 }
 

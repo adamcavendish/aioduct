@@ -1,4 +1,11 @@
-use super::*;
+use std::marker::PhantomData;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+#[cfg(any(feature = "tokio", feature = "compio"))]
+use std::time::Instant;
+
 use ::wasmtime_wasi::p2::{InputStream, Pollable, StreamError};
 use ::wasmtime_wasi_http::p2::body::HostIncomingBody;
 use ::wasmtime_wasi_http::p2::body::{HyperIncomingBody, HyperOutgoingBody};
@@ -9,13 +16,14 @@ use http::header::{AUTHORIZATION, FORWARDED, HeaderName};
 use http::{HeaderMap, HeaderValue};
 use http_body::{Body, Frame};
 use http_body_util::{BodyExt, Empty, Full, StreamBody};
-use std::marker::PhantomData;
-use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[cfg(any(feature = "tokio", feature = "compio"))]
+use super::sealed::Sealed as _;
+use super::transport::{BoxFuture, HostForwardOptions, HostResponse};
+use super::*;
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
 
 fn config() -> RequestOptions {
     RequestOptions {
@@ -87,17 +95,19 @@ impl<E> Body for PendingBody<E> {
     }
 }
 
-fn test_transport_clock_now() -> Instant {
-    <crate::runtime::resolve_plan::TestRuntime as crate::RuntimeCompletion>::now()
+fn test_transport_clock() -> MonoClock {
+    static CLOCK: std::sync::OnceLock<MonoClock> = std::sync::OnceLock::new();
+    *CLOCK.get_or_init(MonoClock::for_runtime::<crate::runtime::resolve_plan::TestRuntime>)
 }
 
 fn test_transport_apply_response_deadline(
     body: HyperIncomingBody,
-    deadline: Instant,
+    deadline: MonoTime,
     rejection_observer: Option<RejectionObserver>,
 ) -> HyperIncomingBody {
     DeadlineBody::<_, crate::runtime::resolve_plan::TestRuntime>::new(
         body,
+        test_transport_clock(),
         deadline,
         rejection_observer,
     )
@@ -107,9 +117,7 @@ fn test_transport_apply_response_deadline(
 #[derive(Clone, Copy)]
 struct PendingResponseTransport;
 
-impl sealed::Sealed for PendingResponseTransport {}
-
-impl WasiHostTransport for PendingResponseTransport {
+impl sealed::Sealed for PendingResponseTransport {
     fn forward_wasi_http(
         &self,
         _request: http::Request<crate::body::BoxBodySend>,
@@ -125,26 +133,26 @@ impl WasiHostTransport for PendingResponseTransport {
         })
     }
 
-    fn clock_now(&self) -> Instant {
-        test_transport_clock_now()
+    fn clock(&self) -> MonoClock {
+        test_transport_clock()
     }
 
     fn apply_response_deadline(
         &self,
         body: HyperIncomingBody,
-        deadline: Instant,
+        deadline: MonoTime,
         rejection_observer: Option<RejectionObserver>,
     ) -> HyperIncomingBody {
         test_transport_apply_response_deadline(body, deadline, rejection_observer)
     }
 }
 
+impl WasiHostTransport for PendingResponseTransport {}
+
 #[derive(Clone, Copy)]
 struct CollectingTransport;
 
-impl sealed::Sealed for CollectingTransport {}
-
-impl WasiHostTransport for CollectingTransport {
+impl sealed::Sealed for CollectingTransport {
     fn forward_wasi_http(
         &self,
         request: http::Request<crate::body::BoxBodySend>,
@@ -163,26 +171,26 @@ impl WasiHostTransport for CollectingTransport {
         })
     }
 
-    fn clock_now(&self) -> Instant {
-        test_transport_clock_now()
+    fn clock(&self) -> MonoClock {
+        test_transport_clock()
     }
 
     fn apply_response_deadline(
         &self,
         body: HyperIncomingBody,
-        deadline: Instant,
+        deadline: MonoTime,
         rejection_observer: Option<RejectionObserver>,
     ) -> HyperIncomingBody {
         test_transport_apply_response_deadline(body, deadline, rejection_observer)
     }
 }
 
+impl WasiHostTransport for CollectingTransport {}
+
 #[derive(Clone, Copy)]
 struct PanickingTransport;
 
-impl sealed::Sealed for PanickingTransport {}
-
-impl WasiHostTransport for PanickingTransport {
+impl sealed::Sealed for PanickingTransport {
     fn forward_wasi_http(
         &self,
         _request: http::Request<crate::body::BoxBodySend>,
@@ -191,28 +199,28 @@ impl WasiHostTransport for PanickingTransport {
         panic!("denied request must not reach transport")
     }
 
-    fn clock_now(&self) -> Instant {
-        test_transport_clock_now()
+    fn clock(&self) -> MonoClock {
+        test_transport_clock()
     }
 
     fn apply_response_deadline(
         &self,
         body: HyperIncomingBody,
-        deadline: Instant,
+        deadline: MonoTime,
         rejection_observer: Option<RejectionObserver>,
     ) -> HyperIncomingBody {
         test_transport_apply_response_deadline(body, deadline, rejection_observer)
     }
 }
 
+impl WasiHostTransport for PanickingTransport {}
+
 #[derive(Clone)]
 struct TrailerResponseTransport {
     trailers: HeaderMap,
 }
 
-impl sealed::Sealed for TrailerResponseTransport {}
-
-impl WasiHostTransport for TrailerResponseTransport {
+impl sealed::Sealed for TrailerResponseTransport {
     fn forward_wasi_http(
         &self,
         _request: http::Request<crate::body::BoxBodySend>,
@@ -229,19 +237,21 @@ impl WasiHostTransport for TrailerResponseTransport {
         })
     }
 
-    fn clock_now(&self) -> Instant {
-        test_transport_clock_now()
+    fn clock(&self) -> MonoClock {
+        test_transport_clock()
     }
 
     fn apply_response_deadline(
         &self,
         body: HyperIncomingBody,
-        deadline: Instant,
+        deadline: MonoTime,
         rejection_observer: Option<RejectionObserver>,
     ) -> HyperIncomingBody {
         test_transport_apply_response_deadline(body, deadline, rejection_observer)
     }
 }
+
+impl WasiHostTransport for TrailerResponseTransport {}
 
 fn request(uri: String) -> hyper::Request<HyperOutgoingBody> {
     hyper::Request::builder()
@@ -326,12 +336,14 @@ mod transport;
 fn debug_formats_wasmtime_host_policy_and_transports_without_leaking_secrets() {
     let policy = ExactOriginPolicy::new("https://api.example.test:8443")
         .expect("policy should parse")
+        .lifetime(Duration::from_secs(5))
         .inject_header(
             http::header::AUTHORIZATION,
             http::HeaderValue::from_static("Bearer wasmtime-secret"),
         );
     let policy_dbg = format!("{policy:?}");
     assert!(policy_dbg.contains("ExactOriginPolicy"), "{policy_dbg}");
+    assert!(policy_dbg.contains("lifetime: Some(5s)"), "{policy_dbg}");
     assert!(
         policy_dbg.contains("injected_header_count: 1"),
         "{policy_dbg}"

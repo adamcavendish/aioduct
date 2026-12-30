@@ -21,7 +21,6 @@ use crate::observer::{
 };
 use crate::pool::ProtocolHint;
 use crate::response::{Response, ResponseBody};
-use crate::runtime::time::DeadlineSleep;
 use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::timeout::Timeout;
 
@@ -233,8 +232,9 @@ where
     // Bound the stack footprint of concurrent broker handlers. The
     // forwarding lifecycle includes dispatch and response finalization,
     // but callers should retain only one pointer per in-flight request.
-    let timeouts = AttemptTimeouts::for_runtime::<R>(connect_timeout, timeout);
-    let request_deadline_end = timeouts.request_deadline().end;
+    let clock = client.core.clock.clock_for_runtime::<R>();
+    let timeouts = AttemptTimeouts::with_clock(clock, connect_timeout, timeout);
+    let request_deadline_end = timeouts.request_deadline().end();
     let send_fut = M::box_dispatch(ForwardDispatchTask {
         client,
         request,
@@ -251,10 +251,10 @@ where
     });
 
     async move {
-        let result = if let Some(duration) = timeout {
+        let result = if let Some(end) = request_deadline_end {
             Timeout::WithTimeout {
                 future: send_fut,
-                sleep: DeadlineSleep::<R>::new(request_deadline_end, duration),
+                sleep: clock.sleep_until::<R>(end),
             }
             .await
         } else {

@@ -474,7 +474,9 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
                             || resp.status() == http::StatusCode::NOT_MODIFIED)
                     {
                         resp.extensions_mut()
-                            .insert(crate::client::RetryAfterReceivedAt(R::now()));
+                            .insert(crate::client::RetryAfterReceivedAt(
+                                self.core.clock.clock_for_runtime::<R>().now(),
+                            ));
                     }
                     pending.await;
                 }
