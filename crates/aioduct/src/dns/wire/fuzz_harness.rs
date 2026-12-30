@@ -1,12 +1,22 @@
 #![allow(missing_docs)]
 
+use std::cmp::Ordering;
+use std::iter;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use super::dnssec::{
+    DNSKEY_PROTOCOL_DNSSEC, DnskeyRecord, DsRecord, NSEC3_HASH_SHA1, Nsec3ParamRecord, Nsec3Record,
+    RrsigRecord, build_type_bit_maps, decode_dnskey_rdata, decode_ds_rdata,
+    decode_nsec_rdata_unicast, decode_nsec3_rdata, decode_nsec3param_rdata, decode_rrsig_rdata,
+    encode_canonical_rdata, encode_dnskey_rdata, encode_ds_rdata, encode_nsec_rdata_uncompressed,
+    encode_nsec3_rdata, encode_nsec3param_rdata, encode_rrsig_rdata, encode_rrsig_signed_data,
+    is_known_typed_rtype, is_untyped_rfc4034_canonical_rtype,
+};
 use super::framing::{TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame, encode_tcp_frame};
 use super::header::{HEADER_LEN, Opcode, decode_header};
 use super::message::{
-    Message, QueryOptions, build_query, decode_message, encode_message, encode_message_compressed,
-    encode_query,
+    Message, QueryOptions, build_query, decode_message, decode_message_resilient, encode_message,
+    encode_message_compressed, encode_query,
 };
 use super::name::{MAX_NAME_WIRE_LEN, Name};
 use super::record::{
@@ -56,6 +66,23 @@ pub struct StructuredWireInput {
     pub svcb_unknown_key: u16,
     pub svcb_dohpath_variant: u8,
     pub svcb_alpn_extra: Vec<u8>,
+    pub dnskey_flags: u16,
+    pub dnskey_algorithm: u8,
+    pub dnskey_pubkey: Vec<u8>,
+    pub rrsig_labels_offset: u8,
+    pub rrsig_inception: u32,
+    pub rrsig_expiration: u32,
+    pub nsec3_flags: u8,
+    pub nsec3_iterations: u16,
+    pub nsec3_salt: Vec<u8>,
+    pub nsec3_populated: bool,
+    pub use_wildcard_owner: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FuzzDecodeMode {
+    Strict,
+    Resilient,
 }
 
 pub fn check_raw_packet(data: &[u8]) -> Result<(), String> {
@@ -69,9 +96,171 @@ pub fn check_raw_packet(data: &[u8]) -> Result<(), String> {
 
     for mode in [WireMode::Unicast, WireMode::Multicast] {
         if let Ok(msg) = decode_message(data, mode) {
-            verify_decoded_message(&msg, mode)?;
+            verify_decoded_message(&msg, mode, FuzzDecodeMode::Strict)?;
+        }
+        if let Ok(msg) = decode_message_resilient(data, mode) {
+            verify_decoded_message(&msg, mode, FuzzDecodeMode::Resilient)?;
         }
     }
+    Ok(())
+}
+
+fn verify_rdata_roundtrip<T: PartialEq>(
+    label: &str,
+    raw: &[u8],
+    decoded: &T,
+    encode: impl FnOnce(&T, &mut Vec<u8>) -> Result<(), DnsError>,
+    decode: impl FnOnce(&[u8]) -> Result<T, DnsError>,
+) -> Result<T, String> {
+    let mut reencoded = Vec::new();
+    encode(decoded, &mut reencoded)
+        .map_err(|err| format!("re-encoding decoded {label} failed: {err}"))?;
+    if reencoded != raw {
+        return Err(format!(
+            "{label} RDATA re-encoding differed from wire bytes"
+        ));
+    }
+    let redecoded =
+        decode(&reencoded).map_err(|err| format!("re-decoding {label} failed: {err}"))?;
+    if &redecoded != decoded {
+        return Err(format!("{label} decode/encode/decode mismatch"));
+    }
+    Ok(redecoded)
+}
+
+/// Directly exercise DNSSEC RDATA decoding (`DNSKEY`, `DS`, `RRSIG`, unicast
+/// `NSEC`, `NSEC3`, `NSEC3PARAM`), canonical re-encoding, key tag, serial
+/// validity, and signing-input construction against arbitrary fuzz bytes.
+pub fn check_dnssec_rdata(data: &[u8]) -> Result<(), String> {
+    let owner = Name::from_ascii("Owner.Example.Test.")
+        .map_err(|err| format!("static owner name failed: {err}"))?;
+
+    if let Ok(dnskey) = decode_dnskey_rdata(data) {
+        let redecoded = verify_rdata_roundtrip(
+            "DNSKEY",
+            data,
+            &dnskey,
+            encode_dnskey_rdata,
+            decode_dnskey_rdata,
+        )?;
+        let tag = dnskey.key_tag();
+        if tag != redecoded.key_tag() {
+            return Err("DNSKEY key_tag was not deterministic".to_owned());
+        }
+        let _ = (
+            dnskey.is_zone_key(),
+            dnskey.is_sep(),
+            dnskey.is_revoked(),
+            dnskey.is_valid_zone_signing_key(),
+        );
+        let ds_input = dnskey.ds_digest_input(&owner);
+        if ds_input.len() != owner.as_wire().len() + data.len() {
+            return Err("DNSKEY ds_digest_input length mismatch".to_owned());
+        }
+        let mut canon = Vec::new();
+        encode_canonical_rdata(DnsClass::In, &Rdata::Dnskey(dnskey), &mut canon)
+            .map_err(|err| format!("DNSKEY canonical encode failed: {err}"))?;
+        if canon != data {
+            return Err("DNSKEY canonical encoding differed from wire bytes".to_owned());
+        }
+    }
+
+    if let Ok(ds) = decode_ds_rdata(data) {
+        let _ = verify_rdata_roundtrip("DS", data, &ds, encode_ds_rdata, decode_ds_rdata)?;
+    }
+
+    if let Ok(rrsig) = decode_rrsig_rdata(data, 0, data.len()) {
+        let redecoded = verify_rdata_roundtrip("RRSIG", data, &rrsig, encode_rrsig_rdata, |buf| {
+            decode_rrsig_rdata(buf, 0, buf.len())
+        })?;
+        if !redecoded.signer_name.eq_exact_case(&rrsig.signer_name) {
+            return Err("RRSIG signer_name lost case on round-trip".to_owned());
+        }
+        for sample_now in [
+            u64::from(rrsig.inception),
+            u64::from(rrsig.expiration),
+            u64::from(rrsig.inception.wrapping_sub(1)),
+            u64::from(rrsig.expiration.wrapping_add(1)),
+        ] {
+            if rrsig.is_valid_at(sample_now) != rrsig.remaining_validity_secs(sample_now).is_some()
+            {
+                return Err("RRSIG is_valid_at disagreed with remaining_validity_secs".to_owned());
+            }
+        }
+        let mut canon = Vec::new();
+        encode_canonical_rdata(DnsClass::In, &Rdata::Rrsig(rrsig.clone()), &mut canon)
+            .map_err(|err| format!("RRSIG canonical encode failed: {err}"))?;
+        if canon.len() != data.len() {
+            return Err("RRSIG canonical encoding changed byte length".to_owned());
+        }
+        if rrsig.type_covered == RecordType::A {
+            let rr = Record::new(
+                owner.clone(),
+                DnsClass::In,
+                60,
+                Rdata::A(Ipv4Addr::new(192, 0, 2, 1)),
+            );
+            let res = encode_rrsig_signed_data(&owner, DnsClass::In, &rrsig, &[&rr]);
+            if usize::from(rrsig.labels) <= owner.dnssec_label_count() {
+                if res.is_err() {
+                    return Err(format!(
+                        "encode_rrsig_signed_data failed on valid A RRset: {res:?}"
+                    ));
+                }
+            } else if !matches!(
+                res,
+                Err(DnsError::Wire(DnsWireKind::RrsigLabelsExceedOwner { .. }))
+            ) {
+                return Err(format!(
+                    "encode_rrsig_signed_data expected RrsigLabelsExceedOwner, got {res:?}"
+                ));
+            }
+        }
+    }
+
+    if let Ok(nsec) = decode_nsec_rdata_unicast(data, 0, data.len()) {
+        let redecoded =
+            verify_rdata_roundtrip("NSEC", data, &nsec, encode_nsec_rdata_uncompressed, |buf| {
+                decode_nsec_rdata_unicast(buf, 0, buf.len())
+            })?;
+        if !redecoded
+            .next_domain_name
+            .eq_exact_case(&nsec.next_domain_name)
+        {
+            return Err("NSEC next_domain_name lost case on round-trip".to_owned());
+        }
+        let mut canon = Vec::new();
+        encode_canonical_rdata(DnsClass::In, &Rdata::Nsec(nsec), &mut canon)
+            .map_err(|err| format!("NSEC canonical encode failed: {err}"))?;
+        if canon != data {
+            return Err("NSEC canonical encoding must preserve Next Domain Name case".to_owned());
+        }
+    }
+
+    if let Ok(nsec3) = decode_nsec3_rdata(data) {
+        let _ = verify_rdata_roundtrip(
+            "NSEC3",
+            data,
+            &nsec3,
+            encode_nsec3_rdata,
+            decode_nsec3_rdata,
+        )?;
+        let _ = nsec3.is_opt_out();
+        let _ = nsec3.has_unknown_flags();
+        let _ = nsec3.contains_type(RecordType::A);
+        let _ = nsec3.has_any_non_pseudo_type();
+    }
+
+    if let Ok(param) = decode_nsec3param_rdata(data) {
+        let _ = verify_rdata_roundtrip(
+            "NSEC3PARAM",
+            data,
+            &param,
+            encode_nsec3param_rdata,
+            decode_nsec3param_rdata,
+        )?;
+    }
+
     Ok(())
 }
 
@@ -150,6 +339,43 @@ pub fn check_name_from_ascii(input: &str) -> Result<(), String> {
     }
     if !name.eq_exact_case(&name) || !name.eq_ignore_ascii_case(&name.to_lowercase()) {
         return Err("name reflexivity invariant violated".to_owned());
+    }
+    if name.cmp_canonical(&name) != Ordering::Equal
+        || name.cmp_canonical(&name.to_lowercase()) != Ordering::Equal
+    {
+        return Err("name canonical ordering reflexivity invariant violated".to_owned());
+    }
+    let effective_labels = name.dnssec_label_count();
+    if effective_labels <= usize::from(u8::MAX) {
+        for k in 0..=effective_labels {
+            let Some(reconstructed) = name.canonical_owner_for_rrsig_labels(k as u8) else {
+                return Err(format!(
+                    "canonical_owner_for_rrsig_labels({k}) failed for `{}` (effective_labels={effective_labels})",
+                    name.to_fqdn()
+                ));
+            };
+            if k == effective_labels {
+                if reconstructed.as_wire() != name.to_lowercase().as_wire() {
+                    return Err("canonical_owner_for_rrsig_labels exact match mismatch".to_owned());
+                }
+            } else if reconstructed.labels().next() != Some(b"*".as_slice())
+                || reconstructed.dnssec_label_count() != k
+            {
+                return Err(format!(
+                    "canonical_owner_for_rrsig_labels({k}) produced invalid wildcard `{}`",
+                    reconstructed.to_fqdn()
+                ));
+            }
+        }
+        if effective_labels < usize::from(u8::MAX)
+            && name
+                .canonical_owner_for_rrsig_labels((effective_labels + 1) as u8)
+                .is_some()
+        {
+            return Err(
+                "canonical_owner_for_rrsig_labels accepted labels > owner labels".to_owned(),
+            );
+        }
     }
     if !name.zone_of(&name) || !Name::root().zone_of(&name) {
         return Err("name zone ownership invariant violated".to_owned());
@@ -240,17 +466,13 @@ pub fn check_structured_roundtrip(input: StructuredWireInput) -> Result<(), Stri
     resp_header.aa = input.aa;
     resp_header.ra = input.ra;
 
-    let unknown_rtype = match RecordType::from_u16(input.unknown_rtype) {
-        RecordType::A
-        | RecordType::Aaaa
-        | RecordType::Cname
-        | RecordType::Soa
-        | RecordType::Opt
-        | RecordType::Nsec
-        | RecordType::Svcb
-        | RecordType::Https => RecordType::Unknown(65_280),
-        other => other,
-    };
+    let candidate = RecordType::from_u16(input.unknown_rtype);
+    let unknown_rtype =
+        if candidate == RecordType::Opt || is_known_typed_rtype(DnsClass::In, candidate) {
+            RecordType::Unknown(65_280)
+        } else {
+            candidate
+        };
 
     // RFC 9848 Figure 1 valid 0xfe0d ECHConfigList (74 bytes).
     const SAMPLE_ECH: &[u8] = &[
@@ -393,7 +615,7 @@ pub fn check_structured_roundtrip(input: StructuredWireInput) -> Result<(), Stri
         DnsClass::In,
         input.soa_ttl,
         Rdata::Soa(SoaRecord {
-            mname: soa_mname,
+            mname: soa_mname.clone(),
             rname: soa_rname,
             serial: 1,
             refresh: 3600,
@@ -403,6 +625,60 @@ pub fn check_structured_roundtrip(input: StructuredWireInput) -> Result<(), Stri
         }),
     )
     .with_cache_flush(flush);
+
+    let dnskey = DnskeyRecord {
+        flags: input.dnskey_flags,
+        protocol: DNSKEY_PROTOCOL_DNSSEC,
+        algorithm: input.dnskey_algorithm,
+        public_key: input.dnskey_pubkey,
+    };
+    let ds = DsRecord {
+        key_tag: dnskey.key_tag(),
+        algorithm: dnskey.algorithm,
+        digest_type: 2,
+        digest: vec![0x11; 32],
+    };
+    let signed_owner = if input.use_wildcard_owner {
+        Name::from_labels(iter::once(&b"*"[..]).chain(qname.labels().skip(1)))
+            .unwrap_or_else(|_| qname.clone())
+    } else {
+        qname.clone()
+    };
+    let effective_owner_labels = signed_owner.dnssec_label_count() as u8;
+    let rrsig_labels = effective_owner_labels.saturating_sub(input.rrsig_labels_offset);
+    let rrsig_a = RrsigRecord {
+        type_covered: RecordType::A,
+        algorithm: dnskey.algorithm,
+        labels: rrsig_labels,
+        orig_ttl: 300,
+        expiration: input.rrsig_expiration,
+        inception: input.rrsig_inception,
+        key_tag: dnskey.key_tag(),
+        signer_name: soa_owner.clone(),
+        signature: vec![0x55; 64],
+    };
+    let _ = rrsig_a.is_valid_at(u64::from(input.rrsig_inception));
+    let _ = rrsig_a.remaining_validity_secs(u64::from(input.rrsig_inception));
+    let salt: Vec<u8> = input.nsec3_salt.into_iter().take(255).collect();
+    let nsec3_bitmaps = if input.nsec3_populated {
+        build_type_bit_maps(&[RecordType::A, RecordType::Ns, RecordType::Rrsig])
+    } else {
+        Vec::new()
+    };
+    let nsec3_record = Nsec3Record {
+        hash_algorithm: NSEC3_HASH_SHA1,
+        flags: input.nsec3_flags,
+        iterations: input.nsec3_iterations,
+        salt: salt.clone(),
+        next_hashed_owner_name: vec![0x22; 20],
+        type_bit_maps: nsec3_bitmaps,
+    };
+    let nsec3_param = Nsec3ParamRecord {
+        hash_algorithm: NSEC3_HASH_SHA1,
+        flags: input.nsec3_flags,
+        iterations: input.nsec3_iterations,
+        salt,
+    };
 
     let mut answers = vec![
         Record::new(
@@ -427,6 +703,72 @@ pub fn check_structured_roundtrip(input: StructuredWireInput) -> Result<(), Stri
         )
         .with_cache_flush(flush),
         Record::new(
+            soa_owner.clone(),
+            DnsClass::In,
+            input.answer_ttl,
+            Rdata::Ns(soa_mname.clone()),
+        )
+        .with_cache_flush(flush),
+        Record::new(
+            qname.clone(),
+            DnsClass::In,
+            input.answer_ttl,
+            Rdata::Ptr(cname_target.clone()),
+        )
+        .with_cache_flush(flush),
+        Record::new(
+            soa_owner.clone(),
+            DnsClass::In,
+            input.answer_ttl,
+            Rdata::Dname(cname_target.clone()),
+        )
+        .with_cache_flush(flush),
+        Record::new(
+            soa_owner.clone(),
+            DnsClass::In,
+            input.answer_ttl,
+            Rdata::Dnskey(dnskey),
+        )
+        .with_cache_flush(flush),
+        Record::new(
+            soa_owner.clone(),
+            DnsClass::In,
+            input.answer_ttl,
+            Rdata::Ds(ds),
+        )
+        .with_cache_flush(flush),
+        Record::new(
+            qname.clone(),
+            DnsClass::In,
+            input.answer_ttl,
+            Rdata::Rrsig(rrsig_a.clone()),
+        )
+        .with_cache_flush(flush),
+        Record::new(
+            qname.clone(),
+            DnsClass::In,
+            input.answer_ttl,
+            Rdata::Nsec(NsecRecord {
+                next_domain_name: cname_target.clone(),
+                type_bit_maps: vec![(0, vec![0x40]), (1, vec![0x40])],
+            }),
+        )
+        .with_cache_flush(flush),
+        Record::new(
+            qname.clone(),
+            DnsClass::In,
+            input.answer_ttl,
+            Rdata::Nsec3(nsec3_record),
+        )
+        .with_cache_flush(flush),
+        Record::new(
+            soa_owner.clone(),
+            DnsClass::In,
+            input.answer_ttl,
+            Rdata::Nsec3Param(nsec3_param),
+        )
+        .with_cache_flush(flush),
+        Record::new(
             qname.clone(),
             DnsClass::In,
             input.answer_ttl,
@@ -446,19 +788,56 @@ pub fn check_structured_roundtrip(input: StructuredWireInput) -> Result<(), Stri
         )
         .with_cache_flush(flush),
     ];
-    if input.multicast {
-        answers.push(
-            Record::new(
-                qname.clone(),
-                DnsClass::In,
-                input.answer_ttl,
-                Rdata::Nsec(NsecRecord {
-                    next_domain_name: qname.clone(),
-                    type_bit_maps: vec![(0, vec![0x40]), (1, vec![0x40])],
-                }),
-            )
-            .with_cache_flush(flush),
-        );
+
+    // Verify canonical ordering antisymmetry, Eq consistency, and transitivity
+    // across generated names.
+    let names = [&qname, &cname_target, &soa_owner, &signed_owner];
+    for &a in &names {
+        for &b in &names {
+            let ab = a.cmp_canonical(b);
+            let ba = b.cmp_canonical(a);
+            if ab != ba.reverse() {
+                return Err("Name::cmp_canonical violated antisymmetry".to_owned());
+            }
+            if (ab == Ordering::Equal) != (a == b) {
+                return Err("Name::cmp_canonical disagreed with Eq".to_owned());
+            }
+            for &c in &names {
+                let bc = b.cmp_canonical(c);
+                let ac = a.cmp_canonical(c);
+                if ab != Ordering::Greater && bc != Ordering::Greater && ac == Ordering::Greater {
+                    return Err("Name::cmp_canonical violated transitivity".to_owned());
+                }
+            }
+        }
+    }
+
+    // Verify RRSIG signed-data ordering, wildcard synthesis, and duplicate
+    // removal invariance.
+    let rr_a1 = Record::new(signed_owner.clone(), DnsClass::In, 10, Rdata::A(input.ipv4));
+    let rr_a2 = Record::new(
+        signed_owner.clone(),
+        DnsClass::In,
+        20,
+        Rdata::A(Ipv4Addr::new(
+            input.ipv4.octets()[0].wrapping_add(1),
+            input.ipv4.octets()[1],
+            input.ipv4.octets()[2],
+            input.ipv4.octets()[3],
+        )),
+    );
+    let tbs_fwd =
+        encode_rrsig_signed_data(&signed_owner, DnsClass::In, &rrsig_a, &[&rr_a1, &rr_a2])
+            .map_err(|err| format!("encode_rrsig_signed_data fwd failed: {err}"))?;
+    let tbs_rev_dup = encode_rrsig_signed_data(
+        &signed_owner,
+        DnsClass::In,
+        &rrsig_a,
+        &[&rr_a2, &rr_a1, &rr_a1],
+    )
+    .map_err(|err| format!("encode_rrsig_signed_data rev+dup failed: {err}"))?;
+    if tbs_fwd != tbs_rev_dup {
+        return Err("encode_rrsig_signed_data was not order/dedup invariant".to_owned());
     }
     let authorities = vec![soa_record.clone()];
     resp_header.ancount = answers.len() as u16;
@@ -569,12 +948,17 @@ pub fn check_structured_roundtrip(input: StructuredWireInput) -> Result<(), Stri
     Ok(())
 }
 
-fn verify_decoded_message(msg: &Message, mode: WireMode) -> Result<(), String> {
+fn verify_decoded_message(
+    msg: &Message,
+    mode: WireMode,
+    decode_mode: FuzzDecodeMode,
+) -> Result<(), String> {
     let _ = msg.rcode();
     for q in &msg.questions {
         let _ = q.qname.to_fqdn();
         let _ = msg.negative_ttl(&q.qname);
     }
+    let mut skip_roundtrip = false;
     for rr in msg
         .answers
         .iter()
@@ -584,8 +968,86 @@ fn verify_decoded_message(msg: &Message, mode: WireMode) -> Result<(), String> {
         if let Some(svcb) = rr.rdata.as_svcb() {
             verify_svcb_invariants(svcb, &rr.name)?;
         }
+        match &rr.rdata {
+            Rdata::MalformedSvcb { .. } => {
+                skip_roundtrip = true;
+            }
+            Rdata::Unknown {
+                rtype: RecordType::Nsec,
+                ..
+            } if mode == WireMode::Multicast => {
+                // RFC 6762 §6.1 malformed Multicast NSEC fallback preserves raw
+                // wire bytes that may contain offset-dependent invalid pointers;
+                // expanding earlier names on re-encode can shift offsets and turn
+                // an invalid pointer into a valid backward pointer.
+                skip_roundtrip = true;
+            }
+            Rdata::Dnskey(key) => {
+                let _ = (
+                    key.key_tag(),
+                    key.is_zone_key(),
+                    key.is_sep(),
+                    key.is_revoked(),
+                    key.is_valid_zone_signing_key(),
+                );
+                let _ = key.ds_digest_input(&rr.name);
+            }
+            Rdata::Rrsig(sig) => {
+                let _ = sig.is_valid_at(u64::from(sig.inception));
+            }
+            Rdata::Nsec(nsec) => {
+                let _ = nsec.contains_type(RecordType::A);
+                let _ = nsec.has_any_non_pseudo_type();
+            }
+            Rdata::Nsec3(nsec3) => {
+                let _ = nsec3.contains_type(RecordType::A);
+                let _ = nsec3.has_any_non_pseudo_type();
+            }
+            _ => {}
+        }
+
+        let mut canon = Vec::new();
+        let canon_res = encode_canonical_rdata(rr.class, &rr.rdata, &mut canon);
+        match &rr.rdata {
+            Rdata::MalformedSvcb { .. } => {
+                if canon_res.is_ok() {
+                    return Err("encode_canonical_rdata accepted MalformedSvcb".to_owned());
+                }
+            }
+            Rdata::Unknown { rtype, .. } if is_known_typed_rtype(rr.class, *rtype) => {
+                if !matches!(
+                    canon_res,
+                    Err(DnsError::Wire(DnsWireKind::OpaqueKnownRdata { .. }))
+                ) {
+                    return Err(format!(
+                        "encode_canonical_rdata must reject opaque known RR {rtype:?}: {canon_res:?}"
+                    ));
+                }
+            }
+            Rdata::Unknown { rtype, .. } if is_untyped_rfc4034_canonical_rtype(*rtype) => {
+                if !matches!(
+                    canon_res,
+                    Err(DnsError::Wire(
+                        DnsWireKind::UnsupportedCanonicalRdata { .. }
+                    ))
+                ) {
+                    return Err(format!(
+                        "encode_canonical_rdata must fail closed on untyped RFC 4034 legacy RR {rtype:?}: {canon_res:?}"
+                    ));
+                }
+            }
+            _ => {
+                canon_res.map_err(|err| {
+                    format!("canonical RDATA encoding failed on decoded RR: {err}")
+                })?;
+            }
+        }
     }
     let _ = validate_response_matches_query(msg, msg);
+
+    if skip_roundtrip {
+        return Ok(());
+    }
 
     for compress in [false, true] {
         let encoded = if compress {
@@ -597,13 +1059,17 @@ fn verify_decoded_message(msg: &Message, mode: WireMode) -> Result<(), String> {
             Err(DnsError::Wire(DnsWireKind::MessageTooLarge { .. })) => continue,
             Err(err) => {
                 return Err(format!(
-                    "re-encoding decoded message (compress={compress}, mode={mode:?}) failed: {err}"
+                    "re-encoding decoded message (compress={compress}, mode={mode:?}, decode_mode={decode_mode:?}) failed: {err}"
                 ));
             }
             Ok(wire) => {
-                let redecoded = decode_message(&wire, mode).map_err(|err| {
+                let redecoded = match decode_mode {
+                    FuzzDecodeMode::Strict => decode_message(&wire, mode),
+                    FuzzDecodeMode::Resilient => decode_message_resilient(&wire, mode),
+                }
+                .map_err(|err| {
                     format!(
-                        "re-decoding re-encoded message (compress={compress}, mode={mode:?}) failed: {err}"
+                        "re-decoding re-encoded message (compress={compress}, mode={mode:?}, decode_mode={decode_mode:?}) failed: {err}"
                     )
                 })?;
                 verify_equivalent(msg, &redecoded)?;
@@ -658,13 +1124,27 @@ fn verify_equivalent(orig: &Message, roundtrip: &Message) -> Result<(), String> 
                 return Err("record mismatch after round-trip".to_owned());
             }
             match (&a.rdata, &b.rdata) {
+                (Rdata::Ns(na), Rdata::Ns(nb)) if !na.eq_exact_case(nb) => {
+                    return Err("NS target lost case after round-trip".to_owned());
+                }
                 (Rdata::Cname(na), Rdata::Cname(nb)) if !na.eq_exact_case(nb) => {
                     return Err("CNAME target lost case after round-trip".to_owned());
+                }
+                (Rdata::Ptr(na), Rdata::Ptr(nb)) if !na.eq_exact_case(nb) => {
+                    return Err("PTR target lost case after round-trip".to_owned());
+                }
+                (Rdata::Dname(na), Rdata::Dname(nb)) if !na.eq_exact_case(nb) => {
+                    return Err("DNAME target lost case after round-trip".to_owned());
                 }
                 (Rdata::Soa(sa), Rdata::Soa(sb))
                     if !sa.mname.eq_exact_case(&sb.mname) || !sa.rname.eq_exact_case(&sb.rname) =>
                 {
                     return Err("SOA name lost case after round-trip".to_owned());
+                }
+                (Rdata::Rrsig(ra), Rdata::Rrsig(rb))
+                    if !ra.signer_name.eq_exact_case(&rb.signer_name) =>
+                {
+                    return Err("RRSIG signer_name lost case after round-trip".to_owned());
                 }
                 (Rdata::Nsec(na), Rdata::Nsec(nb))
                     if !na.next_domain_name.eq_exact_case(&nb.next_domain_name) =>

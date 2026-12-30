@@ -1,0 +1,221 @@
+# Curated RFC 4034, RFC 4035, RFC 5155, and RFC 6840 DNSSEC wire codec and
+# canonicalization requirements tracked by Duvet.
+# References point directly to vendored canonical RFC texts in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-3.1.3"
+level = "MUST"
+quote = '''
+The value of the Labels field MUST NOT count either the null (root)
+label that terminates the owner name or the wildcard label (if
+present).  The value of the Labels field MUST be less than or equal
+to the number of labels in the RRSIG owner name.  For example,
+"www.example.com." has a Labels field value of 3, and
+"*.example.com." has a Labels field value of 2.  Root (".") has a
+Labels field value of 0.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-3.1.5"
+level = "MUST"
+quote = '''
+The Signature Expiration and Inception fields specify a validity
+period for the signature.  The RRSIG record MUST NOT be used for
+authentication prior to the inception date and MUST NOT be used for
+authentication after the expiration date.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-3.1.5"
+level = "MUST"
+quote = '''
+Because of this, all comparisons involving these fields MUST use
+"Serial number arithmetic", as defined in [RFC1982].
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-3.1.7"
+level = "MUST"
+quote = '''
+A sender MUST NOT use DNS name compression on the Signer's Name field
+when transmitting a RRSIG RR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-3.1.8.1"
+level = "MUST"
+quote = '''
+A signature covers the RRSIG RDATA (excluding the Signature Field)
+and covers the data RRset specified by the RRSIG owner name, RRSIG
+class, and RRSIG Type Covered fields.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-4.1.1"
+level = "MUST"
+quote = '''
+A sender MUST NOT use DNS name compression on the Next Domain Name
+field when transmitting an NSEC RR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-4.1.2"
+level = "MUST"
+quote = '''
+Blocks are present in the NSEC RR RDATA in increasing numerical
+order.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-4.1.2"
+level = "MUST"
+quote = '''
+Blocks with no types present MUST NOT be included.  Trailing zero
+octets in the bitmap MUST be omitted.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-5.1.4"
+level = "MUST"
+quote = '''
+The digest is calculated by concatenating the canonical form of the
+fully qualified owner name of the DNSKEY RR with the DNSKEY RDATA,
+and then applying the digest algorithm.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-6.1"
+level = "MUST"
+quote = '''
+For the purposes of DNS security, owner names are ordered by treating
+individual labels as unsigned left-justified octet strings.  The
+absence of a octet sorts before a zero value octet, and uppercase
+US-ASCII letters are treated as if they were lowercase US-ASCII
+letters.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-6.1"
+level = "MUST"
+quote = '''
+To compute the canonical ordering of a set of DNS names, start by
+sorting the names according to their most significant (rightmost)
+labels.  For names in which the most significant label is identical,
+continue sorting according to their next most significant label, and
+so forth.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-6.2"
+level = "MUST"
+quote = '''
+1.  every domain name in the RR is fully expanded (no DNS name
+    compression) and fully qualified;
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-6.2"
+level = "MUST"
+quote = '''
+2.  all uppercase US-ASCII letters in the owner name of the RR are
+    replaced by the corresponding lowercase US-ASCII letters;
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-6.2"
+level = "MUST"
+quote = '''
+3.  if the type of the RR is NS, MD, MF, CNAME, SOA, MB, MG, MR, PTR,
+    HINFO, MINFO, MX, HINFO, RP, AFSDB, RT, SIG, PX, NXT, NAPTR, KX,
+    SRV, DNAME, A6, RRSIG, or NSEC, all uppercase US-ASCII letters in
+    the DNS names contained within the RDATA are replaced by the
+    corresponding lowercase US-ASCII letters;
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-6.3"
+level = "MUST"
+quote = '''
+For the purposes of DNS security, RRs with the same owner name,
+class, and type are sorted by treating the RDATA portion of the
+canonical form of each RR as a left-justified unsigned octet sequence
+in which the absence of an octet sorts before a zero octet.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#section-6.3"
+level = "MUST"
+quote = '''
+If the implementation chooses to handle this protocol error
+in the spirit of the robustness principle (being liberal in what it
+accepts), it MUST remove all but one of the duplicate RR(s) for the
+purposes of calculating the canonical form of the RRset.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4034.txt#appendix-B"
+level = "MUST"
+quote = '''
+Please note that the algorithm for calculating the Key Tag is almost
+but not completely identical to the familiar ones-complement checksum
+used in many other Internet protocols.  Key Tags MUST be calculated
+using the algorithm described here rather than the ones complement
+checksum.
+'''
+
+[[spec]]
+target = "references/rfc/rfc4035.txt#section-5.3.2"
+level = "MUST"
+quote = '''
+if rrsig_labels = fqdn_labels,
+    name = fqdn
+
+if rrsig_labels < fqdn_labels,
+   name = "*." | the rightmost rrsig_label labels of the
+                 fqdn
+
+if rrsig_labels > fqdn_labels
+   the RRSIG RR did not pass the necessary validation
+   checks and MUST NOT be used to authenticate this
+   RRset.
+'''
+
+[[spec]]
+target = "references/rfc/rfc5155.txt#section-3.1.6"
+level = "MUST"
+quote = '''
+The Hash Length field defines the length of the Next Hashed Owner
+Name field, ranging in value from 1 to 255 octets.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6840.txt#section-5.1"
+level = "MUST"
+quote = '''
+When canonicalizing DNS names (for both ordering and signing), DNS
+names in the RDATA section of NSEC resource records are not converted
+to lowercase.  DNS names in the RDATA section of RRSIG resource
+records are converted to lowercase.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6840.txt#section-5.5"
+level = "MUST"
+quote = '''
+Appendix B.1 of [RFC4034] incorrectly defines the Key Tag field
+calculation for algorithm 1.  It correctly says that the Key Tag is
+the most significant 16 of the least significant 24 bits of the
+public key modulus.  However, [RFC4034] then goes on to incorrectly
+say that this is fourth-to-last and third-to-last octets of the
+public key modulus.  It is, in fact, the third-to-last and second-to-
+last octets.
+'''
+
+[[spec]]
+target = "references/rfc/rfc6840.txt#section-6.4"
+level = "MUST"
+quote = '''
+An NSEC3 record that matches an Empty Non-Terminal effectively has no
+type associated with it.  This NSEC3 record has an empty type bit
+map.
+'''

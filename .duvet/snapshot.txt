@@ -420,6 +420,101 @@ SPECIFICATION: references/rfc/rfc3986.txt
     TEXT[!SHOULD,implementation,test]:    scheme, is equivalent to one where the port and its ":" delimiter are
     TEXT[!SHOULD,implementation,test]:    elided and thus should be removed by scheme-based normalization.
 
+SPECIFICATION: references/rfc/rfc4034.txt
+  SECTION: [The Labels Field](#section-3.1.3)
+    TEXT[!MUST,implementation,test]:    The value of the Labels field MUST NOT count either the null (root)
+    TEXT[!MUST,implementation,test]:    label that terminates the owner name or the wildcard label (if
+    TEXT[!MUST,implementation,test]:    present).  The value of the Labels field MUST be less than or equal
+    TEXT[!MUST,implementation,test]:    to the number of labels in the RRSIG owner name.  For example,
+    TEXT[!MUST,implementation,test]:    "www.example.com." has a Labels field value of 3, and
+    TEXT[!MUST,implementation,test]:    "*.example.com." has a Labels field value of 2.  Root (".") has a
+    TEXT[!MUST,implementation,test]:    Labels field value of 0.
+
+  SECTION: [Signature Expiration and Inception Fields](#section-3.1.5)
+    TEXT[!MUST,implementation,test]:    The Signature Expiration and Inception fields specify a validity
+    TEXT[!MUST,implementation,test]:    period for the signature.  The RRSIG record MUST NOT be used for
+    TEXT[!MUST,implementation,test]:    authentication prior to the inception date and MUST NOT be used for
+    TEXT[!MUST,implementation,test]:    authentication after the expiration date.
+    TEXT[!MUST,implementation,test]: Because
+    TEXT[!MUST,implementation,test]:    of this, all comparisons involving these fields MUST use "Serial
+    TEXT[!MUST,implementation,test]:    number arithmetic", as defined in [RFC1982].
+
+  SECTION: [The Signer's Name Field](#section-3.1.7)
+    TEXT[!MUST,implementation,test]: A sender MUST NOT use DNS name compression on the
+    TEXT[!MUST,implementation,test]:    Signer's Name field when transmitting a RRSIG RR.
+
+  SECTION: [Signature Calculation](#section-3.1.8.1)
+    TEXT[!MUST,implementation,test]:    A signature covers the RRSIG RDATA (excluding the Signature Field)
+    TEXT[!MUST,implementation,test]:    and covers the data RRset specified by the RRSIG owner name, RRSIG
+    TEXT[!MUST,implementation,test]:    class, and RRSIG Type Covered fields.
+
+  SECTION: [The Next Domain Name Field](#section-4.1.1)
+    TEXT[!MUST,implementation,test]:    A sender MUST NOT use DNS name compression on the Next Domain Name
+    TEXT[!MUST,implementation,test]:    field when transmitting an NSEC RR.
+
+  SECTION: [The Type Bit Maps Field](#section-4.1.2)
+    TEXT[!MUST,implementation,test]:    Blocks are present in the NSEC RR RDATA in increasing numerical
+    TEXT[!MUST,implementation,test]:    order.
+    TEXT[!MUST,implementation,test]:    Blocks with no types present MUST NOT be included.  Trailing zero
+    TEXT[!MUST,implementation,test]:    octets in the bitmap MUST be omitted.
+
+  SECTION: [The Digest Field](#section-5.1.4)
+    TEXT[!MUST,implementation,test]:    The digest is calculated by concatenating the canonical form of the
+    TEXT[!MUST,implementation,test]:    fully qualified owner name of the DNSKEY RR with the DNSKEY RDATA,
+    TEXT[!MUST,implementation,test]:    and then applying the digest algorithm.
+
+  SECTION: [Canonical DNS Name Order](#section-6.1)
+    TEXT[!MUST,implementation,test]:    For the purposes of DNS security, owner names are ordered by treating
+    TEXT[!MUST,implementation,test]:    individual labels as unsigned left-justified octet strings.  The
+    TEXT[!MUST,implementation,test]:    absence of a octet sorts before a zero value octet, and uppercase
+    TEXT[!MUST,implementation,test]:    US-ASCII letters are treated as if they were lowercase US-ASCII
+    TEXT[!MUST,implementation,test]:    letters.
+    TEXT[!MUST,implementation,test]:    To compute the canonical ordering of a set of DNS names, start by
+    TEXT[!MUST,implementation,test]:    sorting the names according to their most significant (rightmost)
+    TEXT[!MUST,implementation,test]:    labels.  For names in which the most significant label is identical,
+    TEXT[!MUST,implementation,test]:    continue sorting according to their next most significant label, and
+    TEXT[!MUST,implementation,test]:    so forth.
+
+  SECTION: [Canonical RR Form](#section-6.2)
+    TEXT[!MUST,implementation,test,todo]:    1.  every domain name in the RR is fully expanded (no DNS name
+    TEXT[!MUST,implementation,test,todo]:        compression) and fully qualified;
+    TEXT[!MUST,implementation,test]:    2.  all uppercase US-ASCII letters in the owner name of the RR are
+    TEXT[!MUST,implementation,test]:        replaced by the corresponding lowercase US-ASCII letters;
+    TEXT[!MUST,implementation,test,todo]:    3.  if the type of the RR is NS, MD, MF, CNAME, SOA, MB, MG, MR, PTR,
+    TEXT[!MUST,implementation,test,todo]:        HINFO, MINFO, MX, HINFO, RP, AFSDB, RT, SIG, PX, NXT, NAPTR, KX,
+    TEXT[!MUST,implementation,test,todo]:        SRV, DNAME, A6, RRSIG, or NSEC, all uppercase US-ASCII letters in
+    TEXT[!MUST,implementation,test,todo]:        the DNS names contained within the RDATA are replaced by the
+    TEXT[!MUST,implementation,test,todo]:        corresponding lowercase US-ASCII letters;
+
+  SECTION: [Canonical RR Ordering within an RRset](#section-6.3)
+    TEXT[!MUST,implementation,test]:    For the purposes of DNS security, RRs with the same owner name,
+    TEXT[!MUST,implementation,test]:    class, and type are sorted by treating the RDATA portion of the
+    TEXT[!MUST,implementation,test]:    canonical form of each RR as a left-justified unsigned octet sequence
+    TEXT[!MUST,implementation,test]:    in which the absence of an octet sorts before a zero octet.
+    TEXT[!MUST,implementation,test]: If the implementation chooses to handle this protocol error
+    TEXT[!MUST,implementation,test]:    in the spirit of the robustness principle (being liberal in what it
+    TEXT[!MUST,implementation,test]:    accepts), it MUST remove all but one of the duplicate RR(s) for the
+    TEXT[!MUST,implementation,test]:    purposes of calculating the canonical form of the RRset.
+
+  SECTION: [Key Tag Calculation](#appendix-B)
+    TEXT[!MUST,implementation,test]:    Please note that the algorithm for calculating the Key Tag is almost
+    TEXT[!MUST,implementation,test]:    but not completely identical to the familiar ones-complement checksum
+    TEXT[!MUST,implementation,test]:    used in many other Internet protocols.  Key Tags MUST be calculated
+    TEXT[!MUST,implementation,test]:    using the algorithm described here rather than the ones complement
+    TEXT[!MUST,implementation,test]:    checksum.
+
+SPECIFICATION: references/rfc/rfc4035.txt
+  SECTION: [Reconstructing the Signed Data](#section-5.3.2)
+    TEXT[!MUST,implementation,test]:                if rrsig_labels = fqdn_labels,
+    TEXT[!MUST,implementation,test]:                    name = fqdn
+    TEXT[!MUST,implementation,test]:                if rrsig_labels < fqdn_labels,
+    TEXT[!MUST,implementation,test]:                   name = "*." | the rightmost rrsig_label labels of the
+    TEXT[!MUST,implementation,test]:                                 fqdn
+    TEXT[!MUST,implementation,test]:                if rrsig_labels > fqdn_labels
+    TEXT[!MUST,implementation,test]:                   the RRSIG RR did not pass the necessary validation
+    TEXT[!MUST,implementation,test]:                   checks and MUST NOT be used to authenticate this
+    TEXT[!MUST,implementation,test]:                   RRset.
+
 SPECIFICATION: references/rfc/rfc4343.txt
   SECTION: [Name Lookup, Label Types, and CLASS](#section-3)
     TEXT[!MUST,implementation,test]:    According to the original DNS design decision, comparisons on name
@@ -431,6 +526,11 @@ SPECIFICATION: references/rfc/rfc4343.txt
     TEXT[!MUST,implementation,test]:    lookup string octet with a lowercase ASCII letter value MUST
     TEXT[!MUST,implementation,test]:    similarly match the identical value and also match the corresponding
     TEXT[!MUST,implementation,test]:    value in the uppercase ASCII letter range.
+
+SPECIFICATION: references/rfc/rfc5155.txt
+  SECTION: [Hash Length](#section-3.1.6)
+    TEXT[!MUST,implementation,test]:    The Hash Length field defines the length of the Next Hashed Owner
+    TEXT[!MUST,implementation,test]:    Name field, ranging in value from 1 to 255 octets.
 
 SPECIFICATION: references/rfc/rfc5452.txt
   SECTION: [Query Matching Rules](#section-9.1)
@@ -1099,6 +1199,27 @@ SPECIFICATION: references/rfc/rfc6797.txt
     TEXT[!MUST,implementation,test]:    channel but the responses are missing the STS header field, the UA
     TEXT[!MUST,implementation,test]:    MUST continue to treat the host as a Known HSTS Host until the
     TEXT[!MUST,implementation,test]:    max-age value for the knowledge of that Known HSTS Host is reached.
+
+SPECIFICATION: references/rfc/rfc6840.txt
+  SECTION: [Errors in Canonical Form Type Code List](#section-5.1)
+    TEXT[!MUST,implementation,test]:    When canonicalizing DNS names (for both ordering and signing), DNS
+    TEXT[!MUST,implementation,test]:    names in the RDATA section of NSEC resource records are not converted
+    TEXT[!MUST,implementation,test]:    to lowercase.  DNS names in the RDATA section of RRSIG resource
+    TEXT[!MUST,implementation,test]:    records are converted to lowercase.
+
+  SECTION: [Key Tag Calculation](#section-5.5)
+    TEXT[!MUST,implementation,test]:    Appendix B.1 of [RFC4034] incorrectly defines the Key Tag field
+    TEXT[!MUST,implementation,test]:    calculation for algorithm 1.  It correctly says that the Key Tag is
+    TEXT[!MUST,implementation,test]:    the most significant 16 of the least significant 24 bits of the
+    TEXT[!MUST,implementation,test]:    public key modulus.  However, [RFC4034] then goes on to incorrectly
+    TEXT[!MUST,implementation,test]:    say that this is fourth-to-last and third-to-last octets of the
+    TEXT[!MUST,implementation,test]:    public key modulus.  It is, in fact, the third-to-last and second-to-
+    TEXT[!MUST,implementation,test]:    last octets.
+
+  SECTION: [Errors in RFC 5155](#section-6.4)
+    TEXT[!MUST,implementation,test]:    An NSEC3 record that matches an Empty Non-Terminal effectively has no
+    TEXT[!MUST,implementation,test]:    type associated with it.  This NSEC3 record has an empty type bit
+    TEXT[!MUST,implementation,test]:    map.
 
 SPECIFICATION: references/rfc/rfc6891.txt
   SECTION: [Basic Elements](#section-6.1.1)

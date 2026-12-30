@@ -43,7 +43,7 @@ pub enum DnsRdataLengthExpectation {
     /// 16 bytes for `AAAA`).
     Exact(usize),
     /// RDATA must contain a single domain name with no trailing bytes (such as
-    /// `CNAME`).
+    /// `NS`, `CNAME`, `PTR`, or `DNAME`).
     SingleDomainName,
     /// SOA RDATA must consist of `MNAME`, `RNAME`, and the exact 20-byte timer
     /// block.
@@ -69,6 +69,53 @@ pub enum DnsRdataLengthExpectation {
         /// Byte length declared in the parameter's length field.
         expected: usize,
     },
+    /// DNSKEY RDATA was shorter than the 4-byte fixed header
+    /// (`Flags + Protocol + Algorithm`, RFC 4034 §2.1).
+    DnskeyHeader,
+    /// DS RDATA was shorter than 5 bytes (`KeyTag + Algorithm + DigestType +
+    /// non-empty Digest`, RFC 4034 §5.1).
+    DsRecord,
+    /// RRSIG RDATA ended before the 18-byte fixed header and uncompressed
+    /// `Signer's Name` completed (RFC 4034 §3.1).
+    RrsigHeader,
+    /// NSEC RDATA ended before the uncompressed `Next Domain Name` completed
+    /// (RFC 4034 §4.1.1).
+    NsecNextDomainName,
+    /// NSEC3 RDATA was shorter than the 5-byte fixed header
+    /// (`HashAlg + Flags + Iterations + SaltLength`, RFC 5155 §3.2).
+    Nsec3Header,
+    /// NSEC3 RDATA ended before the declared `Salt` and following `Hash Length`
+    /// octet completed (RFC 5155 §3.2).
+    Nsec3Salt {
+        /// Salt byte length declared in `Salt Length`.
+        expected: usize,
+    },
+    /// NSEC3 RDATA ended before the declared `Next Hashed Owner Name`
+    /// completed (RFC 5155 §3.2).
+    Nsec3NextHashedOwnerName {
+        /// Hash byte length declared in `Hash Length`.
+        expected: usize,
+    },
+    /// NSEC3PARAM RDATA was shorter than the 5-byte fixed header
+    /// (`HashAlg + Flags + Iterations + SaltLength`, RFC 5155 §4.2).
+    Nsec3ParamHeader,
+    /// NSEC3PARAM RDATA length did not equal the 5-byte header plus the exact
+    /// declared `Salt` byte length (RFC 5155 §4.2).
+    Nsec3ParamSalt {
+        /// Salt byte length declared in `Salt Length`.
+        expected: usize,
+    },
+    /// NSEC or NSEC3 Type Bit Maps ended mid-header before the 2-byte window
+    /// number and bitmap length completed (RFC 4034 §4.1.2, RFC 5155 §3.2.1).
+    TypeBitMapHeader,
+    /// NSEC or NSEC3 Type Bit Maps ended before the declared bitmap octets for
+    /// `window` completed (RFC 4034 §4.1.2, RFC 5155 §3.2.1).
+    TypeBitMapPayload {
+        /// Window block number whose bitmap payload was truncated.
+        window: u8,
+        /// Declared bitmap length in octets (`1..=32`).
+        expected: usize,
+    },
 }
 
 impl fmt::Display for DnsRdataLengthExpectation {
@@ -87,6 +134,38 @@ impl fmt::Display for DnsRdataLengthExpectation {
             Self::SvcbParamHeader => f.write_str("4-byte SvcParam key/length header"),
             Self::SvcbParamValue { key, expected } => {
                 write!(f, "complete {expected}-byte SvcParam key{key} value")
+            }
+            Self::DnskeyHeader => f.write_str("at least 4-byte DNSKEY fixed header"),
+            Self::DsRecord => {
+                f.write_str("4-byte DS header plus non-empty digest (at least 5 bytes)")
+            }
+            Self::RrsigHeader => {
+                f.write_str("18-byte RRSIG fixed header + uncompressed Signer's Name")
+            }
+            Self::NsecNextDomainName => f.write_str("uncompressed NSEC Next Domain Name"),
+            Self::Nsec3Header => f.write_str("at least 5-byte NSEC3 fixed header"),
+            Self::Nsec3Salt { expected } => {
+                write!(
+                    f,
+                    "complete {expected}-byte NSEC3 salt + 1-byte Hash Length"
+                )
+            }
+            Self::Nsec3NextHashedOwnerName { expected } => {
+                write!(f, "complete {expected}-byte NSEC3 Next Hashed Owner Name")
+            }
+            Self::Nsec3ParamHeader => f.write_str("at least 5-byte NSEC3PARAM fixed header"),
+            Self::Nsec3ParamSalt { expected } => {
+                write!(
+                    f,
+                    "exact {expected}-byte NSEC3PARAM salt with no trailing bytes"
+                )
+            }
+            Self::TypeBitMapHeader => f.write_str("2-byte NSEC/NSEC3 Type Bit Map window header"),
+            Self::TypeBitMapPayload { window, expected } => {
+                write!(
+                    f,
+                    "complete {expected}-byte NSEC/NSEC3 Type Bit Map payload for window {window}"
+                )
             }
         }
     }
@@ -156,7 +235,8 @@ pub enum DnsWireKind {
         max_hops: usize,
     },
     /// Embedded RDATA domain name used a compression pointer where the record
-    /// type requires an uncompressed name (RFC 3597 §4, RFC 9460 §2.2).
+    /// type requires an uncompressed name (RFC 3597 §4, RFC 4034 §§3.1.7,
+    /// 4.1.1, RFC 6672 §2.1, RFC 9460 §2.2).
     CompressedNameNotAllowed {
         /// Byte offset of the forbidden compression pointer within the packet.
         offset: usize,
@@ -281,23 +361,97 @@ pub enum DnsWireKind {
     /// ServiceMode SVCB or HTTPS record included `no-default-alpn` without an
     /// `alpn` parameter (RFC 9460 §§2.4.3, 7.1.1).
     SvcbNoDefaultAlpnWithoutAlpn,
-    /// Outbound NSEC record had an empty Type Bit Maps field (RFC 4034 §4.1.2).
+    /// Outbound or unicast NSEC record had an empty Type Bit Maps field
+    /// (RFC 4034 §4.1.2).
     NsecEmptyTypeBitMaps,
-    /// Outbound NSEC Type Bit Map window blocks were repeated or not in
-    /// strictly increasing numeric order (RFC 4034 §4.1.2).
+    /// NSEC or NSEC3 Type Bit Map window blocks were repeated or not in
+    /// strictly increasing numeric order (RFC 4034 §4.1.2, RFC 5155 §3.2.1).
     NsecWindowsNotAscending {
         /// Preceding window block number.
         previous: u8,
         /// Out-of-order or duplicate window block number.
         current: u8,
     },
-    /// Outbound NSEC Type Bit Map block had an invalid length (`0` or `> 32`)
-    /// or ended with a forbidden trailing zero octet (RFC 4034 §4.1.2).
+    /// NSEC or NSEC3 Type Bit Map block had an invalid length (`0` or `> 32`)
+    /// or ended with a forbidden trailing zero octet (RFC 4034 §4.1.2,
+    /// RFC 5155 §3.2.1).
     NsecInvalidBitmapBlock {
         /// Window block number containing the malformed bitmap.
         window: u8,
-        /// Observed bitmap length in octets (`0` when empty, or `> 32`).
+        /// Observed bitmap length in octets (`0` when empty, `> 32` when
+        /// oversized, or `1..=32` when ending in a trailing zero octet).
         len: usize,
+    },
+    /// NSEC3 `Next Hashed Owner Name` length was `0` or exceeded 255 octets
+    /// (RFC 5155 §3.1.6).
+    Nsec3InvalidHashLength {
+        /// Observed hash length in octets.
+        len: usize,
+    },
+    /// NSEC3 or NSEC3PARAM `Salt` exceeded the 255-octet wire length field
+    /// (RFC 5155 §§3.1.4, 4.1.4).
+    Nsec3SaltTooLong {
+        /// Observed salt length in octets.
+        len: usize,
+    },
+    /// RRSIG signed-data canonicalization was invoked with an empty RRset
+    /// (RFC 4034 §3.1.8.1).
+    RrsigSignedDataEmptyRrset,
+    /// RRSIG `Type Covered` named a record type that cannot be signed
+    /// (`TYPE0`, `RRSIG`, or Meta-TYPE/QTYPE ranges such as `OPT=41`,
+    /// `128..=255`, or `65535`; RFC 4034 §4.1.2, RFC 4035 §2.2, RFC 6895 §3.1).
+    RrsigInvalidTypeCovered {
+        /// Numeric RR type code carried in `Type Covered`.
+        rtype: u16,
+    },
+    /// RRSIG signing-input construction was invoked with a reserved or
+    /// meta/QCLASS value (`0`, `128..=255` including `NONE=254` and `ANY=255`,
+    /// `57344..=65279`, or `65535`; RFC 6895 §3.2) that cannot exist in zone
+    /// data.
+    RrsigInvalidClass {
+        /// Numeric DNS class code.
+        class: u16,
+    },
+    /// A known typed RR (such as a malformed resilient-mode DNSSEC RR) was
+    /// passed as opaque `Rdata::Unknown` where a parsed canonical
+    /// representation is required.
+    OpaqueKnownRdata {
+        /// Numeric RR type code carried in the opaque payload.
+        rtype: u16,
+    },
+    /// An RFC 4034 §6.2 / RFC 3597 §7 legacy RR type with embedded domain
+    /// names (such as `MX`, `SRV`, or `NAPTR`) has no typed canonicalizer yet;
+    /// canonicalization fails closed rather than emitting non-canonical octets.
+    UnsupportedCanonicalRdata {
+        /// Numeric RR type code lacking a typed canonicalizer.
+        rtype: u16,
+    },
+    /// RRSIG `Labels` field exceeded the owner name's non-wildcard label count
+    /// (RFC 4034 §3.1.3, RFC 4035 §5.3.2).
+    RrsigLabelsExceedOwner {
+        /// Value of the RRSIG `Labels` field.
+        labels: u8,
+        /// Owner name's non-wildcard label count.
+        owner_labels: usize,
+    },
+    /// An RR in the covered RRset had a different owner name than the RRSIG
+    /// owner (RFC 4034 §3.1.8.1, RFC 4035 §5.3.1).
+    RrsigRrsetOwnerMismatch,
+    /// An RR in the covered RRset had a different DNS class than the RRSIG
+    /// (RFC 4034 §3.1.8.1, RFC 4035 §5.3.1).
+    RrsigRrsetClassMismatch {
+        /// Expected numeric DNS class code.
+        expected: u16,
+        /// Observed numeric DNS class code on the RR.
+        actual: u16,
+    },
+    /// An RR in the covered RRset had a different RR type than the RRSIG
+    /// `Type Covered` field (RFC 4034 §3.1.8.1, RFC 4035 §5.3.1).
+    RrsigRrsetTypeMismatch {
+        /// Expected numeric RR type code (`Type Covered`).
+        expected: u16,
+        /// Observed numeric RR type code on the RR.
+        actual: u16,
     },
 }
 
@@ -441,11 +595,56 @@ impl fmt::Display for DnsWireKind {
             }
             Self::NsecWindowsNotAscending { previous, current } => write!(
                 f,
-                "NSEC Type Bit Map windows must be strictly increasing: window {current} followed window {previous}"
+                "NSEC/NSEC3 Type Bit Map windows must be strictly increasing: window {current} followed window {previous}"
             ),
             Self::NsecInvalidBitmapBlock { window, len } => write!(
                 f,
-                "NSEC Type Bit Map window {window} is empty, exceeds 32 octets, or has a trailing zero octet (len {len})"
+                "NSEC/NSEC3 Type Bit Map window {window} is empty, exceeds 32 octets, or has a trailing zero octet (len {len})"
+            ),
+            Self::Nsec3InvalidHashLength { len } => write!(
+                f,
+                "NSEC3 Next Hashed Owner Name length {len} must be in 1..=255"
+            ),
+            Self::Nsec3SaltTooLong { len } => {
+                write!(
+                    f,
+                    "NSEC3/NSEC3PARAM salt length {len} exceeds 255-octet limit"
+                )
+            }
+            Self::RrsigSignedDataEmptyRrset => {
+                f.write_str("RRSIG signed data requires a non-empty covered RRset")
+            }
+            Self::RrsigInvalidTypeCovered { rtype } => {
+                write!(f, "RRSIG Type Covered TYPE{rtype} cannot be signed")
+            }
+            Self::RrsigInvalidClass { class } => {
+                write!(f, "RRSIG class CLASS{class} cannot be signed")
+            }
+            Self::OpaqueKnownRdata { rtype } => write!(
+                f,
+                "known TYPE{rtype} RR cannot be canonicalized from opaque unknown RDATA"
+            ),
+            Self::UnsupportedCanonicalRdata { rtype } => write!(
+                f,
+                "RFC 4034 legacy TYPE{rtype} RR lacks a typed DNSSEC canonicalizer"
+            ),
+            Self::RrsigLabelsExceedOwner {
+                labels,
+                owner_labels,
+            } => write!(
+                f,
+                "RRSIG Labels field ({labels}) exceeds owner label count ({owner_labels})"
+            ),
+            Self::RrsigRrsetOwnerMismatch => {
+                f.write_str("RR in covered RRset does not match RRSIG owner name")
+            }
+            Self::RrsigRrsetClassMismatch { expected, actual } => write!(
+                f,
+                "RR in covered RRset has CLASS{actual}, expected CLASS{expected}"
+            ),
+            Self::RrsigRrsetTypeMismatch { expected, actual } => write!(
+                f,
+                "RR in covered RRset has TYPE{actual}, expected TYPE{expected}"
             ),
         }
     }
@@ -1087,6 +1286,31 @@ mod tests {
                 key: 3,
                 expected: 2,
             },
+            DnsRdataLengthExpectation::DnskeyHeader,
+            DnsRdataLengthExpectation::DsRecord,
+            DnsRdataLengthExpectation::RrsigHeader,
+            DnsRdataLengthExpectation::NsecNextDomainName,
+            DnsRdataLengthExpectation::Nsec3Header,
+            DnsRdataLengthExpectation::Nsec3Salt { expected: 4 },
+            DnsRdataLengthExpectation::Nsec3Salt { expected: 8 },
+            DnsRdataLengthExpectation::Nsec3NextHashedOwnerName { expected: 20 },
+            DnsRdataLengthExpectation::Nsec3NextHashedOwnerName { expected: 32 },
+            DnsRdataLengthExpectation::Nsec3ParamHeader,
+            DnsRdataLengthExpectation::Nsec3ParamSalt { expected: 4 },
+            DnsRdataLengthExpectation::Nsec3ParamSalt { expected: 8 },
+            DnsRdataLengthExpectation::TypeBitMapHeader,
+            DnsRdataLengthExpectation::TypeBitMapPayload {
+                window: 0,
+                expected: 5,
+            },
+            DnsRdataLengthExpectation::TypeBitMapPayload {
+                window: 0,
+                expected: 32,
+            },
+            DnsRdataLengthExpectation::TypeBitMapPayload {
+                window: 1,
+                expected: 5,
+            },
         ]);
 
         assert_pairwise_distinct_clone_and_display(&[
@@ -1190,6 +1414,44 @@ mod tests {
             DnsWireKind::NsecInvalidBitmapBlock { window: 0, len: 0 },
             DnsWireKind::NsecInvalidBitmapBlock { window: 0, len: 2 },
             DnsWireKind::NsecInvalidBitmapBlock { window: 1, len: 2 },
+            DnsWireKind::Nsec3InvalidHashLength { len: 0 },
+            DnsWireKind::Nsec3InvalidHashLength { len: 256 },
+            DnsWireKind::Nsec3SaltTooLong { len: 256 },
+            DnsWireKind::Nsec3SaltTooLong { len: 300 },
+            DnsWireKind::RrsigSignedDataEmptyRrset,
+            DnsWireKind::RrsigInvalidTypeCovered { rtype: 46 },
+            DnsWireKind::RrsigInvalidTypeCovered { rtype: 41 },
+            DnsWireKind::RrsigInvalidClass { class: 255 },
+            DnsWireKind::RrsigInvalidClass { class: 254 },
+            DnsWireKind::OpaqueKnownRdata { rtype: 48 },
+            DnsWireKind::OpaqueKnownRdata { rtype: 47 },
+            DnsWireKind::UnsupportedCanonicalRdata { rtype: 15 },
+            DnsWireKind::UnsupportedCanonicalRdata { rtype: 33 },
+            DnsWireKind::RrsigLabelsExceedOwner {
+                labels: 4,
+                owner_labels: 2,
+            },
+            DnsWireKind::RrsigLabelsExceedOwner {
+                labels: 3,
+                owner_labels: 2,
+            },
+            DnsWireKind::RrsigRrsetOwnerMismatch,
+            DnsWireKind::RrsigRrsetClassMismatch {
+                expected: 1,
+                actual: 3,
+            },
+            DnsWireKind::RrsigRrsetClassMismatch {
+                expected: 1,
+                actual: 4,
+            },
+            DnsWireKind::RrsigRrsetTypeMismatch {
+                expected: 1,
+                actual: 28,
+            },
+            DnsWireKind::RrsigRrsetTypeMismatch {
+                expected: 1,
+                actual: 16,
+            },
         ]);
 
         assert_pairwise_distinct_clone_and_display(&[

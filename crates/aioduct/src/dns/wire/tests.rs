@@ -1,6 +1,13 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use super::dnssec::{
+    build_type_bit_maps, decode_dnskey_rdata, decode_ds_rdata, decode_nsec_rdata_unicast,
+    decode_nsec3_rdata, decode_nsec3param_rdata, decode_rrsig_rdata, encode_dnskey_rdata,
+    encode_ds_rdata, encode_nsec_rdata_uncompressed, encode_nsec3_rdata, encode_nsec3param_rdata,
+    encode_rrsig_rdata,
+};
 use super::*;
 use crate::dns::{
     DnsError, DnsRdataLengthExpectation, DnsResponseMismatchKind, DnsSection, DnsWireKind,
@@ -1506,12 +1513,14 @@ fn encode_guards_and_enum_round_trips() {
         RecordType::Txt,
         RecordType::Aaaa,
         RecordType::Srv,
+        RecordType::Dname,
         RecordType::Opt,
         RecordType::Ds,
         RecordType::Rrsig,
         RecordType::Nsec,
         RecordType::Dnskey,
         RecordType::Nsec3,
+        RecordType::Nsec3Param,
         RecordType::Svcb,
         RecordType::Https,
         RecordType::Any,
@@ -1580,7 +1589,7 @@ fn fuzz_harness_replays_all_committed_seeds_and_structured_checks() {
         .filter(|path| path.is_file())
         .collect();
     entries.sort();
-    assert!(entries.len() >= 9, "expected committed DNS wire seeds");
+    assert!(entries.len() >= 12, "expected committed DNS wire seeds");
 
     for path in &entries {
         let bytes = std::fs::read(path).unwrap();
@@ -1589,6 +1598,9 @@ fn fuzz_harness_replays_all_committed_seeds_and_structured_checks() {
         });
         super::fuzz_harness::check_svcb_rdata(&bytes).unwrap_or_else(|err| {
             panic!("seed `{}` failed check_svcb_rdata: {err}", path.display());
+        });
+        super::fuzz_harness::check_dnssec_rdata(&bytes).unwrap_or_else(|err| {
+            panic!("seed `{}` failed check_dnssec_rdata: {err}", path.display());
         });
         super::fuzz_harness::check_tcp_framing(&bytes).unwrap_or_else(|err| {
             panic!("seed `{}` failed check_tcp_framing: {err}", path.display());
@@ -1642,15 +1654,52 @@ fn fuzz_harness_replays_all_committed_seeds_and_structured_checks() {
 
     let s9 = std::fs::read(seeds_dir.join("09_raw_svcb_rdata.bin")).unwrap();
     super::fuzz_harness::check_svcb_rdata(&s9).unwrap();
+
+    let s10 = std::fs::read(seeds_dir.join("10_dnssec_signed_response.bin")).unwrap();
+    let m10 = decode_message(&s10, WireMode::Unicast).unwrap();
+    assert_eq!(m10.answers.len(), 7);
+    assert!(matches!(m10.answers[0].rdata, Rdata::Dnskey(_)));
+    assert!(matches!(m10.answers[1].rdata, Rdata::Ds(_)));
+    assert!(matches!(m10.answers[2].rdata, Rdata::Rrsig(_)));
+    assert!(matches!(m10.answers[3].rdata, Rdata::Nsec(_)));
+    assert!(matches!(m10.answers[4].rdata, Rdata::Nsec3(_)));
+    assert!(matches!(m10.answers[5].rdata, Rdata::Nsec3Param(_)));
+    assert!(matches!(m10.answers[6].rdata, Rdata::Dname(_)));
+    assert!(m10.edns.as_ref().unwrap().dnssec_ok);
+
+    let s11 = std::fs::read(seeds_dir.join("11_raw_dnssec_rrsig_rdata.bin")).unwrap();
+    let rrsig_seed = decode_rrsig_rdata(&s11, 0, s11.len()).unwrap();
+    assert_eq!(rrsig_seed.type_covered, RecordType::A);
+    assert_eq!(rrsig_seed.labels, 3);
+    super::fuzz_harness::check_dnssec_rdata(&s11).unwrap();
+
+    let s12 = std::fs::read(seeds_dir.join("12_raw_dnssec_nsec3_rdata.bin")).unwrap();
+    let nsec3_seed = decode_nsec3_rdata(&s12).unwrap();
+    assert!(nsec3_seed.is_opt_out());
+    assert!(nsec3_seed.contains_type(RecordType::A));
+    assert!(nsec3_seed.contains_type(RecordType::Ns));
+    assert!(nsec3_seed.contains_type(RecordType::Rrsig));
+    super::fuzz_harness::check_dnssec_rdata(&s12).unwrap();
+
+    // Replay the shifted-pointer Multicast NSEC regression directly through `check_raw_packet`.
+    let multicast_shifted_nsec: &[u8] = &[
+        0x00, 0x01, 0x80, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x03, b'a', b'a',
+        b'a', 0x00, 0x00, 0x01, 0x00, 0x01, 0xC0, 0x0C, 0x00, 0x2F, 0x00, 0x01, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x05, 0xC0, 0x21, 0x00, 0x01, 0x40,
+    ];
+    super::fuzz_harness::check_raw_packet(multicast_shifted_nsec).unwrap();
+
     super::fuzz_harness::check_svcb_rdata(b"\x00\x00\x03svc\x07example\x03net\x00").unwrap();
-    // Oversized >65,535-byte structurally valid SVCB buffer is rejected cleanly by decode_svcb_rdata.
+    // Oversized >65,535-byte buffers are rejected cleanly by both SVCB and DNSSEC RDATA fuzzers.
     let mut oversized_svcb = vec![0x00, 0x01, 0x00, 0x00, 0x08, 0x80, 0x00];
     oversized_svcb.resize(7 + 32_768, 0x11);
     oversized_svcb.extend_from_slice(&[0x00, 0x09, 0x7F, 0xF5]);
     oversized_svcb.resize(65_536, 0x22);
     super::fuzz_harness::check_svcb_rdata(&oversized_svcb).unwrap();
+    super::fuzz_harness::check_dnssec_rdata(&vec![0x01u8; 65_536]).unwrap();
 
     super::fuzz_harness::check_name_from_ascii("wWw.ExAmPlE.CoM.").unwrap();
+    super::fuzz_harness::check_name_from_ascii("*.ExAmPlE.CoM.").unwrap();
     super::fuzz_harness::check_name_from_ascii("invalid host").unwrap();
 
     for (multicast, svcb_priority, svcb_use_https, svcb_root_target, svcb_param_mask) in [
@@ -1694,6 +1743,17 @@ fn fuzz_harness_replays_all_committed_seeds_and_structured_checks() {
             svcb_unknown_key: 65_300,
             svcb_dohpath_variant: 0,
             svcb_alpn_extra: vec![0x00, 0xFF, b'x'],
+            dnskey_flags: DNSKEY_FLAG_ZONE | DNSKEY_FLAG_SEP,
+            dnskey_algorithm: if multicast { DNSSEC_ALG_RSAMD5 } else { 13 },
+            dnskey_pubkey: vec![0xAA; 32],
+            rrsig_labels_offset: u8::from(multicast),
+            rrsig_inception: 1_900_000_000,
+            rrsig_expiration: 2_000_000_000,
+            nsec3_flags: if multicast { 0 } else { NSEC3_FLAG_OPT_OUT },
+            nsec3_iterations: 2,
+            nsec3_salt: vec![0xAB, 0xCD],
+            nsec3_populated: !multicast,
+            use_wildcard_owner: multicast,
         })
         .unwrap();
     }
@@ -3196,17 +3256,25 @@ fn mdns_nsec_wire_round_trips_compressed_and_survives_malformed_nsec() {
     assert!(compressed.len() < uncompressed.len());
 
     let decoded = decode_message(&compressed, WireMode::Multicast).unwrap();
-    assert_eq!(decoded.answers[0].rdata, Rdata::Nsec(nsec));
+    assert_eq!(decoded.answers[0].rdata, Rdata::Nsec(nsec.clone()));
     assert_eq!(
         decoded.answers[1].rdata,
         Rdata::A(Ipv4Addr::new(192, 168, 1, 50))
     );
 
-    // Unicast decode keeps NSEC as opaque `Rdata::Unknown` so unicast behavior
-    // stays unchanged.
+    // Unicast decode parses uncompressed NSEC into `Rdata::Nsec` (RFC 4034 §4.1),
+    // rejects compressed NSEC strictly per RFC 4034 §4.1.1, and falls back to
+    // `Rdata::Unknown` in resilient mode.
     let decoded_unicast = decode_message(&uncompressed, WireMode::Unicast).unwrap();
+    assert_eq!(decoded_unicast.answers[0].rdata, Rdata::Nsec(nsec));
     assert!(matches!(
-        decoded_unicast.answers[0].rdata,
+        decode_message(&compressed, WireMode::Unicast),
+        Err(DnsError::Wire(DnsWireKind::CompressedNameNotAllowed { .. }))
+    ));
+    let decoded_unicast_resilient =
+        decode_message_resilient(&compressed, WireMode::Unicast).unwrap();
+    assert!(matches!(
+        decoded_unicast_resilient.answers[0].rdata,
         Rdata::Unknown {
             rtype: RecordType::Nsec,
             ..
@@ -3446,4 +3514,1689 @@ fn mdns_nsec_wire_round_trips_compressed_and_survives_malformed_nsec() {
             assert_ne!(a, b);
         }
     }
+}
+
+#[test]
+fn dnssec_dnskey_and_ds_wire_key_tag_and_digest_input() {
+    //= references/rfc/rfc4034.txt#appendix-B
+    //= type=test
+    //# Please note that the algorithm for calculating the Key Tag is almost
+    //# but not completely identical to the familiar ones-complement checksum
+    //# used in many other Internet protocols.  Key Tags MUST be calculated
+    //# using the algorithm described here rather than the ones complement
+    //# checksum.
+    //
+    //= references/rfc/rfc6840.txt#section-5.5
+    //= type=test
+    //# Appendix B.1 of [RFC4034] incorrectly defines the Key Tag field
+    //# calculation for algorithm 1.  It correctly says that the Key Tag is
+    //# the most significant 16 of the least significant 24 bits of the
+    //# public key modulus.  However, [RFC4034] then goes on to incorrectly
+    //# say that this is fourth-to-last and third-to-last octets of the
+    //# public key modulus.  It is, in fact, the third-to-last and second-to-
+    //# last octets.
+    //
+    //= references/rfc/rfc4034.txt#section-5.1.4
+    //= type=test
+    //# The digest is calculated by concatenating the canonical form of the
+    //# fully qualified owner name of the DNSKEY RR with the DNSKEY RDATA,
+    //# and then applying the digest algorithm.
+
+    // RFC 4034 §5.4 worked DNSKEY + DS example (`dskey.example.com.`, key tag 60485).
+    const RFC4034_5_4_PUBKEY: &[u8] = &[
+        0x01, 0x03, 0x9E, 0x8A, 0x24, 0x74, 0x18, 0xE3, 0x18, 0x90, 0x3B, 0x21, 0x5A, 0x84, 0x8A,
+        0xCF, 0xD5, 0xF3, 0x7F, 0x02, 0x6B, 0xD4, 0x06, 0x2D, 0xB2, 0x6C, 0x77, 0x4C, 0x69, 0x09,
+        0x68, 0xD5, 0xD5, 0x6D, 0xF8, 0xBF, 0xDA, 0x91, 0xE6, 0xF3, 0x6D, 0x9A, 0x27, 0x98, 0x88,
+        0xF4, 0x13, 0x33, 0x35, 0x7C, 0x5E, 0x60, 0x29, 0x99, 0x0D, 0x10, 0xFD, 0xF5, 0x66, 0x30,
+        0x62, 0xA5, 0x12, 0x76, 0x33, 0x26, 0x98, 0x0A, 0x61, 0x5D, 0xDB, 0xF1, 0x7A, 0x05, 0xDD,
+        0xFC, 0xCE, 0x7E, 0x5F, 0xB3, 0xAB, 0xCC, 0xA0, 0x5A, 0x31, 0xB0, 0x95, 0x74, 0x52, 0xD4,
+        0x52, 0x1E, 0x83, 0x87, 0x07, 0x89, 0x06, 0x31, 0x15, 0xBF, 0x97, 0xF6, 0xC3, 0x08, 0xCC,
+        0xF5, 0x7C, 0xDC, 0x9C, 0xE7, 0xFE, 0x10, 0xF6, 0xED, 0x1B, 0xD0, 0xCC, 0x06, 0x60, 0x03,
+        0x8C, 0x50, 0xDC, 0xDB, 0x0F, 0xEB, 0x96, 0x3C, 0x2F, 0x17,
+    ];
+    let dnskey = DnskeyRecord {
+        flags: DNSKEY_FLAG_ZONE,
+        protocol: DNSKEY_PROTOCOL_DNSSEC,
+        algorithm: 5,
+        public_key: RFC4034_5_4_PUBKEY.to_vec(),
+    };
+    assert!(dnskey.is_zone_key());
+    assert!(!dnskey.is_sep());
+    assert!(!dnskey.is_revoked());
+    assert!(dnskey.is_valid_zone_signing_key());
+    assert_eq!(dnskey.key_tag(), 60_485);
+
+    // Flags helpers: SEP + REVOKE + non-3 protocol.
+    let ksk = DnskeyRecord {
+        flags: DNSKEY_FLAG_ZONE | DNSKEY_FLAG_SEP,
+        protocol: 3,
+        algorithm: 13,
+        public_key: vec![1, 2, 3, 4],
+    };
+    assert!(ksk.is_zone_key() && ksk.is_sep() && ksk.is_valid_zone_signing_key());
+    let revoked = DnskeyRecord {
+        flags: DNSKEY_FLAG_ZONE | DNSKEY_FLAG_REVOKE,
+        protocol: 3,
+        algorithm: 13,
+        public_key: vec![1, 2, 3, 4],
+    };
+    assert!(revoked.is_revoked() && !revoked.is_valid_zone_signing_key());
+    let bad_proto = DnskeyRecord {
+        flags: DNSKEY_FLAG_ZONE,
+        protocol: 2,
+        algorithm: 13,
+        public_key: vec![1, 2, 3, 4],
+    };
+    assert!(!bad_proto.is_valid_zone_signing_key());
+
+    // Single-carry boundary distinguishing RFC 4034 App. B from ones-complement:
+    // sum = 0xFFFF + 0xFFFF + 0x0001 = 0x0001_FFFF; ac + (ac >> 16) = 0x0002_0000 -> 0x0000.
+    let carry_key = DnskeyRecord {
+        flags: 0xFFFF,
+        protocol: 0xFF,
+        algorithm: 0xFF,
+        public_key: vec![0x00, 0x01],
+    };
+    assert_eq!(carry_key.key_tag(), 0x0000);
+
+    // Odd-length public key exercises `(i & 1) == 0` shifting the trailing byte into high 8 bits.
+    let odd_key = DnskeyRecord {
+        flags: 0,
+        protocol: 0,
+        algorithm: 8,
+        public_key: vec![0x12],
+    };
+    assert_eq!(odd_key.key_tag(), 0x1208);
+
+    // Max wire DNSKEY RDATA (65,535 bytes = 4-byte header + 65,531-byte all-0xFF key)
+    // stays overflow-free and matches RFC 4034 Appendix B's single carry fold.
+    let max_wire_key = DnskeyRecord {
+        flags: 0xFFFF,
+        protocol: 0xFF,
+        algorithm: 0xFF,
+        public_key: vec![0xFF; 65_531],
+    };
+    // 32,767 pairs of 0xFFFF (0x7FFE_8001) + trailing 0xFF00 = 0x7FFF_7F01;
+    // single carry fold + 0x7FFF = 0x7FFF_FF00 -> 0xFF00.
+    assert_eq!(max_wire_key.key_tag(), 0xFF00);
+    let mut max_buf = Vec::new();
+    encode_dnskey_rdata(&max_wire_key, &mut max_buf).unwrap();
+    assert_eq!(max_buf.len(), 65_535);
+    assert_eq!(decode_dnskey_rdata(&max_buf).unwrap(), max_wire_key);
+
+    // Algorithm 1 (RSA/MD5) per RFC 6840 §5.5 uses 3rd-to-last and 2nd-to-last octets.
+    let rsa_md5 = DnskeyRecord {
+        flags: DNSKEY_FLAG_ZONE,
+        protocol: 3,
+        algorithm: DNSSEC_ALG_RSAMD5,
+        public_key: vec![0x11, 0x22, 0x33, 0x44, 0x55],
+    };
+    assert_eq!(rsa_md5.key_tag(), 0x3344);
+    let rsa_md5_exact3 = DnskeyRecord {
+        flags: DNSKEY_FLAG_ZONE,
+        protocol: 3,
+        algorithm: DNSSEC_ALG_RSAMD5,
+        public_key: vec![0xAB, 0xCD, 0xEF],
+    };
+    assert_eq!(rsa_md5_exact3.key_tag(), 0xABCD);
+    let rsa_md5_short = DnskeyRecord {
+        flags: DNSKEY_FLAG_ZONE,
+        protocol: 3,
+        algorithm: DNSSEC_ALG_RSAMD5,
+        public_key: vec![0x11, 0x22],
+    };
+    assert_eq!(rsa_md5_short.key_tag(), 0);
+
+    // DS digest input lowercases mixed-case owner name and appends DNSKEY RDATA verbatim.
+    let mixed_owner = Name::from_ascii("DsKey.ExAmPlE.CoM.").unwrap();
+    let ds_input = dnskey.ds_digest_input(&mixed_owner);
+    let lower_owner = Name::from_ascii("dskey.example.com.").unwrap();
+    let mut expected_input = lower_owner.as_wire().to_vec();
+    encode_dnskey_rdata(&dnskey, &mut expected_input).unwrap();
+    assert_eq!(ds_input, expected_input);
+
+    // DNSKEY wire decode/encode round-trip (including 0-byte public key) & <4-byte rejection.
+    let mut buf = Vec::new();
+    encode_dnskey_rdata(&dnskey, &mut buf).unwrap();
+    assert_eq!(decode_dnskey_rdata(&buf).unwrap(), dnskey);
+    let empty_pk = DnskeyRecord {
+        flags: 0,
+        protocol: 3,
+        algorithm: 13,
+        public_key: Vec::new(),
+    };
+    buf.clear();
+    encode_dnskey_rdata(&empty_pk, &mut buf).unwrap();
+    assert_eq!(buf.len(), 4);
+    assert_eq!(decode_dnskey_rdata(&buf).unwrap(), empty_pk);
+    assert_eq!(
+        decode_dnskey_rdata(&[0x01, 0x00, 0x03]),
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: RecordType::Dnskey.to_u16(),
+            expected: DnsRdataLengthExpectation::DnskeyHeader,
+            actual: 3,
+        }))
+    );
+
+    // DS wire decode/encode round-trip & <5-byte / empty-digest rejection.
+    let ds = DsRecord {
+        key_tag: 60_485,
+        algorithm: 5,
+        digest_type: 1,
+        digest: vec![
+            0x2B, 0xB1, 0x83, 0xAF, 0x5F, 0x22, 0x58, 0x81, 0x79, 0xA5, 0x3B, 0x0A, 0x98, 0x63,
+            0x1F, 0xAD, 0x1A, 0x29, 0x21, 0x18,
+        ],
+    };
+    buf.clear();
+    encode_ds_rdata(&ds, &mut buf).unwrap();
+    assert_eq!(decode_ds_rdata(&buf).unwrap(), ds);
+    assert_eq!(
+        decode_ds_rdata(&[0xEC, 0x45, 0x05, 0x01]),
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: RecordType::Ds.to_u16(),
+            expected: DnsRdataLengthExpectation::DsRecord,
+            actual: 4,
+        }))
+    );
+    let empty_ds = DsRecord {
+        key_tag: 1,
+        algorithm: 13,
+        digest_type: 2,
+        digest: Vec::new(),
+    };
+    assert_eq!(
+        encode_ds_rdata(&empty_ds, &mut Vec::new()),
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: RecordType::Ds.to_u16(),
+            expected: DnsRdataLengthExpectation::DsRecord,
+            actual: 4,
+        }))
+    );
+}
+
+#[test]
+fn dnssec_rrsig_wire_compression_and_rfc1982_serial_arithmetic() {
+    //= references/rfc/rfc4034.txt#section-3.1.5
+    //= type=test
+    //# The Signature Expiration and Inception fields specify a validity
+    //# period for the signature.  The RRSIG record MUST NOT be used for
+    //# authentication prior to the inception date and MUST NOT be used for
+    //# authentication after the expiration date.
+    //
+    //= references/rfc/rfc4034.txt#section-3.1.5
+    //= type=test
+    //# Because of this, all comparisons involving these fields MUST use
+    //# "Serial number arithmetic", as defined in [RFC1982].
+    //
+    //= references/rfc/rfc4034.txt#section-3.1.7
+    //= type=test
+    //# A sender MUST NOT use DNS name compression on the Signer's Name field
+    //# when transmitting a RRSIG RR.
+    let signer = Name::from_ascii("ExAmPlE.CoM.").unwrap();
+    let rrsig = RrsigRecord {
+        type_covered: RecordType::A,
+        algorithm: 13,
+        labels: 3,
+        orig_ttl: 3600,
+        expiration: 1_750_000_000,
+        inception: 1_700_000_000,
+        key_tag: 12_345,
+        signer_name: signer.clone(),
+        signature: vec![0xDE, 0xAD, 0xBE, 0xEF],
+    };
+
+    // Direct RRSIG RDATA encode/decode round-trip preserves exact Signer's Name case.
+    let mut rrsig_raw = Vec::new();
+    encode_rrsig_rdata(&rrsig, &mut rrsig_raw).unwrap();
+    let decoded_raw = decode_rrsig_rdata(&rrsig_raw, 0, rrsig_raw.len()).unwrap();
+    assert_eq!(decoded_raw, rrsig);
+    assert!(decoded_raw.signer_name.eq_exact_case(&signer));
+
+    // Wire round-trip preserves exact Signer's Name case and never compresses it.
+    let owner = Name::from_ascii("www.ExAmPlE.CoM.").unwrap();
+    let msg = Message {
+        header: Header {
+            id: 0x1111,
+            qr: true,
+            opcode: Opcode::Query,
+            aa: true,
+            tc: false,
+            rd: true,
+            ra: true,
+            z: false,
+            ad: false,
+            cd: true,
+            rcode: Rcode::NoError,
+            qdcount: 1,
+            ancount: 1,
+            nscount: 0,
+            arcount: 0,
+        },
+        questions: vec![Question::new(owner.clone(), RecordType::A, DnsClass::In)],
+        answers: vec![Record::new(
+            owner.clone(),
+            DnsClass::In,
+            300,
+            Rdata::Rrsig(rrsig.clone()),
+        )],
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: None,
+    };
+    let wire_comp = encode_message_compressed(&msg, WireMode::Unicast).unwrap();
+    // Verify RRSIG RDATA `signer_name` stayed completely uncompressed even though
+    // `ExAmPlE.CoM.` appeared earlier as a suffix of the question & owner name!
+    let rrsig_rdlen = u16::from_be_bytes([
+        wire_comp[wire_comp.len() - rrsig_raw.len() - 2],
+        wire_comp[wire_comp.len() - rrsig_raw.len() - 1],
+    ]);
+    assert_eq!(usize::from(rrsig_rdlen), rrsig_raw.len());
+    assert_eq!(
+        &wire_comp[wire_comp.len() - rrsig_raw.len()..],
+        rrsig_raw.as_slice()
+    );
+
+    let dec = decode_message(&wire_comp, WireMode::Unicast).unwrap();
+    assert_eq!(dec.answers[0].rdata, Rdata::Rrsig(rrsig.clone()));
+    if let Rdata::Rrsig(decoded_sig) = &dec.answers[0].rdata {
+        assert!(decoded_sig.signer_name.eq_exact_case(&signer));
+    }
+
+    // Reject compressed Signer's Name pointer inside RRSIG RDATA.
+    let mut bad_pkt = vec![0u8; HEADER_LEN];
+    signer.encode_uncompressed(&mut bad_pkt);
+    let rdata_start = bad_pkt.len();
+    bad_pkt.extend_from_slice(&[0u8; 18]);
+    bad_pkt.extend_from_slice(&[0xC0, HEADER_LEN as u8]); // pointer to signer at offset 12
+    let rdata_end = bad_pkt.len();
+    assert_eq!(
+        decode_rrsig_rdata(&bad_pkt, rdata_start, rdata_end),
+        Err(DnsError::Wire(DnsWireKind::CompressedNameNotAllowed {
+            offset: rdata_start + 18,
+        }))
+    );
+
+    // Reject truncated RRSIG (< 19 bytes and truncated Signer's Name).
+    assert_eq!(
+        decode_rrsig_rdata(&[0u8; 18], 0, 18),
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: RecordType::Rrsig.to_u16(),
+            expected: DnsRdataLengthExpectation::RrsigHeader,
+            actual: 18,
+        }))
+    );
+    let mut trunc_signer = vec![0u8; 18];
+    trunc_signer.extend_from_slice(&[5, b'a', b'b']); // claims 5-byte label, only 2 bytes
+    assert_eq!(
+        decode_rrsig_rdata(&trunc_signer, 0, trunc_signer.len()),
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: RecordType::Rrsig.to_u16(),
+            expected: DnsRdataLengthExpectation::RrsigHeader,
+            actual: trunc_signer.len(),
+        }))
+    );
+
+    // RFC 1982 serial arithmetic: normal bounds, wraparound across u32::MAX,
+    // antipode (2^31) fail-closed, and inverted window rejection.
+    assert!(rrsig.is_valid_at(1_700_000_000));
+    assert!(rrsig.is_valid_at(1_725_000_000));
+    assert!(rrsig.is_valid_at(1_750_000_000));
+    assert_eq!(rrsig.remaining_validity_secs(1_750_000_000), Some(0));
+    assert_eq!(
+        rrsig.remaining_validity_secs(1_725_000_000),
+        Some(25_000_000)
+    );
+    assert!(!rrsig.is_valid_at(1_699_999_999));
+    assert!(!rrsig.is_valid_at(1_750_000_001));
+    assert_eq!(rrsig.remaining_validity_secs(1_750_000_001), None);
+
+    // Wraparound across year 2106 (u32::MAX -> 0):
+    let wrap_sig = RrsigRecord {
+        inception: 0xFFFF_FF00,
+        expiration: 0x0000_0100,
+        ..rrsig.clone()
+    };
+    assert!(wrap_sig.is_valid_at(0xFFFF_FF00));
+    assert!(wrap_sig.is_valid_at(0xFFFF_FFFF));
+    assert!(wrap_sig.is_valid_at(0x1_0000_0000)); // 64-bit Unix timestamp after wrap
+    assert!(wrap_sig.is_valid_at(0x1_0000_0100));
+    assert_eq!(wrap_sig.remaining_validity_secs(0xFFFF_FFFF), Some(0x101));
+    assert!(!wrap_sig.is_valid_at(0xFFFF_FEFF));
+    assert!(!wrap_sig.is_valid_at(0x1_0000_0101));
+
+    // Antipode (exact 2^31 distance) fails closed.
+    assert!(!dnssec_serial_le(0, 0x8000_0000));
+    assert!(!dnssec_serial_le(0x8000_0000, 0));
+    assert!(dnssec_serial_le(0, 0x7FFF_FFFF));
+
+    // Inverted window (`expiration < inception`) MUST be rejected even when `now`
+    // is on the far side of the 32-bit circle.
+    let inverted = RrsigRecord {
+        inception: 100,
+        expiration: 50,
+        ..rrsig.clone()
+    };
+    assert!(!inverted.is_valid_at(75));
+    assert!(!inverted.is_valid_at(0x8000_0040));
+
+    // Zero-duration (`inception == expiration`) is valid only at that exact second.
+    let instant_sig = RrsigRecord {
+        inception: 12_345,
+        expiration: 12_345,
+        ..rrsig.clone()
+    };
+    assert!(instant_sig.is_valid_at(12_345));
+    assert_eq!(instant_sig.remaining_validity_secs(12_345), Some(0));
+    assert!(!instant_sig.is_valid_at(12_344));
+    assert!(!instant_sig.is_valid_at(12_346));
+
+    // Max accepted span `2^31 - 1` succeeds; `2^31` antipode fails closed.
+    let max_span_sig = RrsigRecord {
+        inception: 0,
+        expiration: 0x7FFF_FFFF,
+        ..rrsig.clone()
+    };
+    assert!(max_span_sig.is_valid_at(0));
+    assert_eq!(max_span_sig.remaining_validity_secs(0), Some(0x7FFF_FFFF));
+    let antipode_span_sig = RrsigRecord {
+        inception: 0,
+        expiration: 0x8000_0000,
+        ..rrsig
+    };
+    assert!(!antipode_span_sig.is_valid_at(0));
+    assert!(!antipode_span_sig.is_valid_at(0x4000_0000));
+}
+
+#[test]
+fn dnssec_nsec_nsec3_and_nsec3param_wire_codecs() {
+    //= references/rfc/rfc4034.txt#section-4.1.1
+    //= type=test
+    //# A sender MUST NOT use DNS name compression on the Next Domain Name
+    //# field when transmitting an NSEC RR.
+    //
+    //= references/rfc/rfc4034.txt#section-4.1.2
+    //= type=test
+    //# Blocks are present in the NSEC RR RDATA in increasing numerical
+    //# order.
+    //
+    //= references/rfc/rfc4034.txt#section-4.1.2
+    //= type=test
+    //# Blocks with no types present MUST NOT be included.  Trailing zero
+    //# octets in the bitmap MUST be omitted.
+    //
+    //= references/rfc/rfc5155.txt#section-3.1.6
+    //= type=test
+    //# The Hash Length field defines the length of the Next Hashed Owner
+    //# Name field, ranging in value from 1 to 255 octets.
+    //
+    //= references/rfc/rfc6840.txt#section-6.4
+    //= type=test
+    //# An NSEC3 record that matches an Empty Non-Terminal effectively has no
+    //# type associated with it.  This NSEC3 record has an empty type bit
+    //# map.
+
+    // RFC 4034 §4.3 worked NSEC RDATA vector:
+    // `host.example.com.` + `A MX RRSIG NSEC TYPE1234`
+    let rfc4034_4_3_rdata: &[u8] = &[
+        0x04, b'h', b'o', b's', b't', 0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c',
+        b'o', b'm', 0x00, 0x00, 0x06, 0x40, 0x01, 0x00, 0x00, 0x00, 0x03, 0x04, 0x1B, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20,
+    ];
+    let nsec = decode_nsec_rdata_unicast(rfc4034_4_3_rdata, 0, rfc4034_4_3_rdata.len()).unwrap();
+    assert_eq!(
+        nsec.next_domain_name,
+        Name::from_ascii("host.example.com.").unwrap()
+    );
+    assert!(nsec.contains_type(RecordType::A));
+    assert!(nsec.contains_type(RecordType::Unknown(15))); // MX
+    assert!(nsec.contains_type(RecordType::Rrsig));
+    assert!(nsec.contains_type(RecordType::Nsec));
+    assert!(nsec.contains_type(RecordType::Unknown(1234)));
+    assert!(!nsec.contains_type(RecordType::Aaaa));
+    assert!(nsec.has_any_non_pseudo_type());
+    let mut reencoded = Vec::new();
+    encode_nsec_rdata_uncompressed(&nsec, &mut reencoded).unwrap();
+    assert_eq!(reencoded.as_slice(), rfc4034_4_3_rdata);
+    let built = NsecRecord::from_types(
+        Name::from_ascii("host.example.com.").unwrap(),
+        &[
+            RecordType::A,
+            RecordType::Unknown(15),
+            RecordType::Rrsig,
+            RecordType::Nsec,
+            RecordType::Unknown(1234),
+        ],
+    );
+    assert_eq!(built, nsec);
+
+    // Verify unicast `encode_message_compressed` NEVER compresses NSEC's
+    // `Next Domain Name` even when it matches an earlier name in the message
+    // (RFC 4034 §4.1.1), while rejecting compressed unicast NSEC on decode.
+    let nsec_owner = Name::from_ascii("alfa.example.com.").unwrap();
+    let nsec_msg = Message {
+        header: Header {
+            id: 0x4343,
+            qr: true,
+            opcode: Opcode::Query,
+            aa: true,
+            tc: false,
+            rd: true,
+            ra: true,
+            z: false,
+            ad: false,
+            cd: false,
+            rcode: Rcode::NoError,
+            qdcount: 1,
+            ancount: 1,
+            nscount: 0,
+            arcount: 0,
+        },
+        questions: vec![Question::new(
+            nsec_owner.clone(),
+            RecordType::Nsec,
+            DnsClass::In,
+        )],
+        answers: vec![Record::new(
+            nsec_owner,
+            DnsClass::In,
+            86400,
+            Rdata::Nsec(nsec.clone()),
+        )],
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: None,
+    };
+    let nsec_comp_uni = encode_message_compressed(&nsec_msg, WireMode::Unicast).unwrap();
+    let nsec_comp_mc = encode_message_compressed(&nsec_msg, WireMode::Multicast).unwrap();
+    assert_eq!(
+        &nsec_comp_uni[nsec_comp_uni.len() - rfc4034_4_3_rdata.len()..],
+        rfc4034_4_3_rdata,
+        "unicast compressed message must emit NSEC Next Domain Name uncompressed"
+    );
+    assert!(
+        nsec_comp_mc.len() < nsec_comp_uni.len(),
+        "multicast compressed message compresses shared `.example.com.` suffix in NSEC"
+    );
+    assert!(matches!(
+        decode_message(&nsec_comp_mc, WireMode::Unicast),
+        Err(DnsError::Wire(DnsWireKind::CompressedNameNotAllowed { .. }))
+    ));
+
+    // Pseudo-type / TYPE0 bits present on the wire are preserved verbatim for
+    // signature verification but ignored on read by `contains_type` and
+    // `has_any_non_pseudo_type` (RFC 4034 §4.1.2, RFC 5155 §3.2.1).
+    let pseudo_only_rdata: &[u8] = &[
+        0x00, // Next Domain Name = `.`
+        0x00, 0x06, 0x80, 0x00, 0x00, 0x00, 0x00,
+        0x40, // TYPE0 (bit 0) + OPT=41 (byte 5 bit 1)
+    ];
+    let pseudo_nsec =
+        decode_nsec_rdata_unicast(pseudo_only_rdata, 0, pseudo_only_rdata.len()).unwrap();
+    assert!(!pseudo_nsec.contains_type(RecordType::Unknown(0)));
+    assert!(!pseudo_nsec.contains_type(RecordType::Opt));
+    assert!(!pseudo_nsec.has_any_non_pseudo_type());
+    let mut pseudo_reencoded = Vec::new();
+    encode_nsec_rdata_uncompressed(&pseudo_nsec, &mut pseudo_reencoded).unwrap();
+    assert_eq!(pseudo_reencoded.as_slice(), pseudo_only_rdata);
+
+    // Window 0 boundaries (TYPE127 non-pseudo vs TYPE128/TYPE255 pseudo) and
+    // window 255 boundaries (TYPE65534 non-pseudo vs TYPE65535 pseudo, max
+    // valid 32-byte bitmap length).
+    let win255_pseudo_only = NsecRecord::from_types(Name::root(), &[RecordType::Unknown(65_535)]);
+    assert_eq!(win255_pseudo_only.type_bit_maps[0].1.len(), 32);
+    assert!(!win255_pseudo_only.contains_type(RecordType::Unknown(65_535)));
+    assert!(!win255_pseudo_only.has_any_non_pseudo_type());
+    let win255_valid = NsecRecord::from_types(Name::root(), &[RecordType::Unknown(65_534)]);
+    assert_eq!(win255_valid.type_bit_maps[0].1.len(), 32);
+    assert!(win255_valid.contains_type(RecordType::Unknown(65_534)));
+    assert!(win255_valid.has_any_non_pseudo_type());
+    let win0_boundary = NsecRecord::from_types(
+        Name::root(),
+        &[RecordType::Unknown(127), RecordType::Unknown(128)],
+    );
+    assert!(win0_boundary.contains_type(RecordType::Unknown(127)));
+    assert!(!win0_boundary.contains_type(RecordType::Unknown(128)));
+    assert!(win0_boundary.has_any_non_pseudo_type());
+    let mut win255_wire = Vec::new();
+    encode_nsec_rdata_uncompressed(&win255_valid, &mut win255_wire).unwrap();
+    assert_eq!(
+        decode_nsec_rdata_unicast(&win255_wire, 0, win255_wire.len()).unwrap(),
+        win255_valid
+    );
+
+    // Unicast NSEC rejects empty bitmaps, non-ascending windows, trailing zero,
+    // invalid length (>32 or 0), truncated 1-byte block header, and truncated
+    // bitmap payload (comparing unequal under `PartialEq`).
+    let root_only = [0x00u8];
+    assert_eq!(
+        decode_nsec_rdata_unicast(&root_only, 0, root_only.len()),
+        Err(DnsError::Wire(DnsWireKind::NsecEmptyTypeBitMaps))
+    );
+    assert_eq!(
+        decode_nsec_rdata_unicast(&[0x00, 0x01, 0x01, 0x80, 0x01, 0x01, 0x40], 0, 7),
+        Err(DnsError::Wire(DnsWireKind::NsecWindowsNotAscending {
+            previous: 1,
+            current: 1,
+        }))
+    );
+    assert_eq!(
+        decode_nsec_rdata_unicast(&[0x00, 0x00, 0x02, 0x40, 0x00], 0, 5),
+        Err(DnsError::Wire(DnsWireKind::NsecInvalidBitmapBlock {
+            window: 0,
+            len: 2,
+        }))
+    );
+    let err_trunc_hdr = decode_nsec_rdata_unicast(&[0x00, 0x00], 0, 2).unwrap_err();
+    assert_eq!(
+        err_trunc_hdr,
+        DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: RecordType::Nsec.to_u16(),
+            expected: DnsRdataLengthExpectation::TypeBitMapHeader,
+            actual: 1,
+        })
+    );
+    let err_trunc_payload = decode_nsec_rdata_unicast(&[0x00, 0x00, 0x05, 0x40], 0, 4).unwrap_err();
+    assert_eq!(
+        err_trunc_payload,
+        DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: RecordType::Nsec.to_u16(),
+            expected: DnsRdataLengthExpectation::TypeBitMapPayload {
+                window: 0,
+                expected: 5,
+            },
+            actual: 1,
+        })
+    );
+    assert_ne!(err_trunc_hdr, err_trunc_payload);
+
+    // NSEC3 with empty Type Bit Maps (Empty Non-Terminal, RFC 6840 §6.4) and
+    // with populated Type Bit Maps.
+    let nsec3_ent = Nsec3Record {
+        hash_algorithm: NSEC3_HASH_SHA1,
+        flags: NSEC3_FLAG_OPT_OUT,
+        iterations: 12,
+        salt: vec![0xAA, 0xBB],
+        next_hashed_owner_name: vec![0x42; 20],
+        type_bit_maps: Vec::new(),
+    };
+    assert!(nsec3_ent.is_opt_out());
+    assert!(!nsec3_ent.has_unknown_flags());
+    assert!(!nsec3_ent.contains_type(RecordType::A));
+    assert!(!nsec3_ent.has_any_non_pseudo_type());
+    let mut nsec3_wire = Vec::new();
+    encode_nsec3_rdata(&nsec3_ent, &mut nsec3_wire).unwrap();
+    assert_eq!(decode_nsec3_rdata(&nsec3_wire).unwrap(), nsec3_ent);
+
+    let nsec3_populated = Nsec3Record {
+        hash_algorithm: NSEC3_HASH_SHA1,
+        flags: 0x02, // undefined flag bit
+        iterations: 0,
+        salt: Vec::new(),
+        next_hashed_owner_name: vec![0x99; 20],
+        type_bit_maps: build_type_bit_maps(&[RecordType::A, RecordType::Rrsig, RecordType::Ns]),
+    };
+    assert!(!nsec3_populated.is_opt_out());
+    assert!(nsec3_populated.has_unknown_flags());
+    assert!(nsec3_populated.contains_type(RecordType::A));
+    assert!(nsec3_populated.contains_type(RecordType::Ns));
+    assert!(nsec3_populated.contains_type(RecordType::Rrsig));
+    assert!(!nsec3_populated.contains_type(RecordType::Aaaa));
+    assert!(nsec3_populated.has_any_non_pseudo_type());
+    nsec3_wire.clear();
+    encode_nsec3_rdata(&nsec3_populated, &mut nsec3_wire).unwrap();
+    assert_eq!(decode_nsec3_rdata(&nsec3_wire).unwrap(), nsec3_populated);
+
+    // NSEC3 boundary values: max 255-byte salt, 1-byte and 255-byte hash,
+    // max `iterations = u16::MAX`, and 5-byte truncated RDATA (missing Hash Length).
+    let nsec3_max_bounds = Nsec3Record {
+        hash_algorithm: NSEC3_HASH_SHA1,
+        flags: 0,
+        iterations: u16::MAX,
+        salt: vec![0x5A; 255],
+        next_hashed_owner_name: vec![0xA5; 255],
+        type_bit_maps: Vec::new(),
+    };
+    nsec3_wire.clear();
+    encode_nsec3_rdata(&nsec3_max_bounds, &mut nsec3_wire).unwrap();
+    assert_eq!(decode_nsec3_rdata(&nsec3_wire).unwrap(), nsec3_max_bounds);
+    let nsec3_min_hash = Nsec3Record {
+        hash_algorithm: NSEC3_HASH_SHA1,
+        flags: 0,
+        iterations: 0,
+        salt: Vec::new(),
+        next_hashed_owner_name: vec![0x01],
+        type_bit_maps: Vec::new(),
+    };
+    nsec3_wire.clear();
+    encode_nsec3_rdata(&nsec3_min_hash, &mut nsec3_wire).unwrap();
+    assert_eq!(decode_nsec3_rdata(&nsec3_wire).unwrap(), nsec3_min_hash);
+    assert_eq!(
+        decode_nsec3_rdata(&[1, 0, 0, 0, 0]),
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: RecordType::Nsec3.to_u16(),
+            expected: DnsRdataLengthExpectation::Nsec3Salt { expected: 0 },
+            actual: 0,
+        }))
+    );
+
+    // NSEC3 rejects hash_len == 0 (RFC 5155 §3.1.6), short headers/salts/hashes,
+    // and oversized salt/hash on encode.
+    assert_eq!(
+        decode_nsec3_rdata(&[1, 0, 0, 0]),
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: RecordType::Nsec3.to_u16(),
+            expected: DnsRdataLengthExpectation::Nsec3Header,
+            actual: 4,
+        }))
+    );
+    assert_eq!(
+        decode_nsec3_rdata(&[1, 0, 0, 0, 4, 0xAA, 0xBB]),
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: RecordType::Nsec3.to_u16(),
+            expected: DnsRdataLengthExpectation::Nsec3Salt { expected: 4 },
+            actual: 2,
+        }))
+    );
+    assert_eq!(
+        decode_nsec3_rdata(&[1, 0, 0, 0, 0, 0]),
+        Err(DnsError::Wire(DnsWireKind::Nsec3InvalidHashLength {
+            len: 0
+        }))
+    );
+    assert_eq!(
+        decode_nsec3_rdata(&[1, 0, 0, 0, 0, 20, 0x01, 0x02]),
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: RecordType::Nsec3.to_u16(),
+            expected: DnsRdataLengthExpectation::Nsec3NextHashedOwnerName { expected: 20 },
+            actual: 2,
+        }))
+    );
+    let mut bad_nsec3 = nsec3_ent.clone();
+    bad_nsec3.salt = vec![0; 256];
+    assert_eq!(
+        encode_nsec3_rdata(&bad_nsec3, &mut Vec::new()),
+        Err(DnsError::Wire(DnsWireKind::Nsec3SaltTooLong { len: 256 }))
+    );
+    let mut empty_hash = nsec3_ent.clone();
+    empty_hash.next_hashed_owner_name.clear();
+    assert_eq!(
+        encode_nsec3_rdata(&empty_hash, &mut Vec::new()),
+        Err(DnsError::Wire(DnsWireKind::Nsec3InvalidHashLength {
+            len: 0
+        }))
+    );
+    let mut oversized_hash = nsec3_ent;
+    oversized_hash.next_hashed_owner_name = vec![0x11; 256];
+    assert_eq!(
+        encode_nsec3_rdata(&oversized_hash, &mut Vec::new()),
+        Err(DnsError::Wire(DnsWireKind::Nsec3InvalidHashLength {
+            len: 256
+        }))
+    );
+    // NSEC3 rejects malformed Type Bit Maps on both decode and encode without partial writes.
+    let mut nsec3_bad_bitmap_wire = vec![1, 0, 0, 0, 0, 1, 0xAB, 0x00, 0x02, 0x40, 0x00];
+    assert_eq!(
+        decode_nsec3_rdata(&nsec3_bad_bitmap_wire),
+        Err(DnsError::Wire(DnsWireKind::NsecInvalidBitmapBlock {
+            window: 0,
+            len: 2,
+        }))
+    );
+    nsec3_bad_bitmap_wire.truncate(8); // 1-byte truncated Type Bit Map header
+    assert_eq!(
+        decode_nsec3_rdata(&nsec3_bad_bitmap_wire),
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: RecordType::Nsec3.to_u16(),
+            expected: DnsRdataLengthExpectation::TypeBitMapHeader,
+            actual: 1,
+        }))
+    );
+    let mut atomic_out = vec![0xFE, 0xED];
+    let bad_nsec3_bmp = Nsec3Record {
+        hash_algorithm: NSEC3_HASH_SHA1,
+        flags: 0,
+        iterations: 0,
+        salt: vec![1, 2],
+        next_hashed_owner_name: vec![3, 4],
+        type_bit_maps: vec![(0, vec![0x40, 0x00])],
+    };
+    assert!(encode_nsec3_rdata(&bad_nsec3_bmp, &mut atomic_out).is_err());
+    assert_eq!(atomic_out, vec![0xFE, 0xED]);
+
+    // NSEC3PARAM round-trip (preserving non-zero flags on wire), short header,
+    // truncated salt, and trailing byte rejection.
+    let param = Nsec3ParamRecord {
+        hash_algorithm: NSEC3_HASH_SHA1,
+        flags: 0x01,
+        iterations: 5,
+        salt: vec![0xDE, 0xAD],
+    };
+    let mut pwire = Vec::new();
+    encode_nsec3param_rdata(&param, &mut pwire).unwrap();
+    assert_eq!(decode_nsec3param_rdata(&pwire).unwrap(), param);
+    assert_eq!(
+        decode_nsec3param_rdata(&[1, 0, 0, 0]),
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: RecordType::Nsec3Param.to_u16(),
+            expected: DnsRdataLengthExpectation::Nsec3ParamHeader,
+            actual: 4,
+        }))
+    );
+    // Trailing byte beyond salt_len must fail.
+    assert_eq!(
+        decode_nsec3param_rdata(&[1, 0, 0, 5, 2, 0xDE, 0xAD, 0xFF]),
+        Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
+            rtype: RecordType::Nsec3Param.to_u16(),
+            expected: DnsRdataLengthExpectation::Nsec3ParamSalt { expected: 2 },
+            actual: 3,
+        }))
+    );
+    // Max 255-byte salt in NSEC3PARAM round-trips cleanly.
+    let param_max_salt = Nsec3ParamRecord {
+        hash_algorithm: NSEC3_HASH_SHA1,
+        flags: 0,
+        iterations: u16::MAX,
+        salt: vec![0x77; 255],
+    };
+    pwire.clear();
+    encode_nsec3param_rdata(&param_max_salt, &mut pwire).unwrap();
+    assert_eq!(decode_nsec3param_rdata(&pwire).unwrap(), param_max_salt);
+
+    let mut oversized_param = param;
+    oversized_param.salt = vec![0; 256];
+    assert_eq!(
+        encode_nsec3param_rdata(&oversized_param, &mut Vec::new()),
+        Err(DnsError::Wire(DnsWireKind::Nsec3SaltTooLong { len: 256 }))
+    );
+}
+
+#[test]
+fn dnssec_canonical_name_order_and_wildcard_reconstruction() {
+    //= references/rfc/rfc4034.txt#section-6.1
+    //= type=test
+    //# For the purposes of DNS security, owner names are ordered by treating
+    //# individual labels as unsigned left-justified octet strings.  The
+    //# absence of a octet sorts before a zero value octet, and uppercase
+    //# US-ASCII letters are treated as if they were lowercase US-ASCII
+    //# letters.
+    //
+    //= references/rfc/rfc4034.txt#section-6.1
+    //= type=test
+    //# To compute the canonical ordering of a set of DNS names, start by
+    //# sorting the names according to their most significant (rightmost)
+    //# labels.  For names in which the most significant label is identical,
+    //# continue sorting according to their next most significant label, and
+    //# so forth.
+    //
+    //= references/rfc/rfc4034.txt#section-3.1.3
+    //= type=test
+    //# The value of the Labels field MUST NOT count either the null (root)
+    //# label that terminates the owner name or the wildcard label (if
+    //# present).  The value of the Labels field MUST be less than or equal
+    //# to the number of labels in the RRSIG owner name.  For example,
+    //# "www.example.com." has a Labels field value of 3, and
+    //# "*.example.com." has a Labels field value of 2.  Root (".") has a
+    //# Labels field value of 0.
+    //
+    //= references/rfc/rfc4035.txt#section-5.3.2
+    //= type=test
+    //# if rrsig_labels = fqdn_labels,
+    //#     name = fqdn
+    //#
+    //# if rrsig_labels < fqdn_labels,
+    //#    name = "*." | the rightmost rrsig_label labels of the
+    //#                  fqdn
+    //#
+    //# if rrsig_labels > fqdn_labels
+    //#    the RRSIG RR did not pass the necessary validation
+    //#    checks and MUST NOT be used to authenticate this
+    //#    RRset.
+
+    // Exact RFC 4034 §6.1 canonical ordering list (including root `.` first,
+    // binary labels `\000`, `\001`, `*`, `\200` (200 = 0xC8), and mixed case).
+    let ordered = vec![
+        Name::root(),
+        Name::from_ascii("example.").unwrap(),
+        Name::from_ascii("a.example.").unwrap(),
+        Name::from_ascii("yljkjljk.a.example.").unwrap(),
+        Name::from_ascii("Z.a.example.").unwrap(),
+        Name::from_ascii("zABC.a.EXAMPLE.").unwrap(),
+        Name::from_ascii("z.example.").unwrap(),
+        Name::from_labels([&b"\x00"[..], &b"z"[..], &b"example"[..]]).unwrap(),
+        Name::from_labels([&b"\x01"[..], &b"z"[..], &b"example"[..]]).unwrap(),
+        Name::from_ascii("*.z.example.").unwrap(),
+        Name::from_labels([&[200u8][..], &b"z"[..], &b"example"[..]]).unwrap(),
+    ];
+    for (i, lhs) in ordered.iter().enumerate() {
+        assert_eq!(lhs.cmp_canonical(lhs), Ordering::Equal);
+        for (j, rhs) in ordered.iter().enumerate() {
+            assert_eq!(
+                lhs.cmp_canonical(rhs),
+                i.cmp(&j),
+                "expected `{lhs}` vs `{rhs}` to match {:?}",
+                i.cmp(&j)
+            );
+        }
+    }
+
+    // Reverse and sort back via `cmp_canonical`.
+    let mut shuffled = ordered.clone();
+    shuffled.reverse();
+    shuffled.sort_by(Name::cmp_canonical);
+    assert_eq!(shuffled, ordered);
+
+    // Verify ASCII-lowercase folding puts `_` (0x5F) BEFORE `A`/`a` (0x61),
+    // and `{` (0x7B) AFTER `Z`/`z` (0x7A); also verify intra-label absence
+    // sorts before 0x00 and 127-label (255-byte) names stay bounds-safe.
+    let underscore = Name::from_ascii("_tcp.example.").unwrap();
+    let upper_a = Name::from_ascii("A.example.").unwrap();
+    let upper_z = Name::from_ascii("Z.example.").unwrap();
+    let open_brace = Name::from_ascii("{.example.").unwrap();
+    assert_eq!(underscore.cmp_canonical(&upper_a), Ordering::Less);
+    assert_eq!(upper_a.cmp_canonical(&upper_z), Ordering::Less);
+    assert_eq!(upper_z.cmp_canonical(&open_brace), Ordering::Less);
+
+    let prefix_a = Name::from_labels([&b"a"[..], &b"example"[..]]).unwrap();
+    let prefix_a_nul = Name::from_labels([&b"a\x00"[..], &b"example"[..]]).unwrap();
+    assert_eq!(prefix_a.cmp_canonical(&prefix_a_nul), Ordering::Less);
+
+    let max_labels: Vec<&[u8]> = vec![b"a"; 127];
+    let max_name = Name::from_labels(max_labels).unwrap();
+    assert_eq!(max_name.as_wire().len(), MAX_NAME_WIRE_LEN);
+    assert_eq!(max_name.dnssec_label_count(), 127);
+    assert_eq!(max_name.cmp_canonical(&max_name), Ordering::Equal);
+    assert_eq!(
+        max_name.canonical_owner_for_rrsig_labels(127).unwrap(),
+        max_name
+    );
+    assert_eq!(
+        max_name
+            .canonical_owner_for_rrsig_labels(126)
+            .unwrap()
+            .as_wire()
+            .len(),
+        MAX_NAME_WIRE_LEN
+    );
+
+    // Label counts and canonical owner reconstruction per RFC 4034 §3.1.3 & RFC 4035 §5.3.2.
+    let root = Name::root();
+    assert_eq!(root.dnssec_label_count(), 0);
+    assert_eq!(root.canonical_owner_for_rrsig_labels(0), Some(Name::root()));
+    assert_eq!(root.canonical_owner_for_rrsig_labels(1), None);
+
+    let www = Name::from_ascii("WwW.ExAmPlE.CoM.").unwrap();
+    assert_eq!(www.dnssec_label_count(), 3);
+    assert_eq!(
+        www.canonical_owner_for_rrsig_labels(3).unwrap().as_wire(),
+        Name::from_ascii("www.example.com.").unwrap().as_wire()
+    );
+    assert_eq!(
+        www.canonical_owner_for_rrsig_labels(2).unwrap().as_wire(),
+        Name::from_ascii("*.example.com.").unwrap().as_wire()
+    );
+    assert_eq!(
+        www.canonical_owner_for_rrsig_labels(1).unwrap().as_wire(),
+        Name::from_ascii("*.com.").unwrap().as_wire()
+    );
+    assert_eq!(
+        www.canonical_owner_for_rrsig_labels(0).unwrap().as_wire(),
+        Name::from_ascii("*.").unwrap().as_wire()
+    );
+    assert_eq!(www.canonical_owner_for_rrsig_labels(4), None);
+
+    // Literal wildcard owner `"*.ExAmPlE.CoM."` has `dnssec_label_count == 2`
+    // (must not count `"*"`).
+    let lit_wild = Name::from_ascii("*.ExAmPlE.CoM.").unwrap();
+    assert_eq!(lit_wild.dnssec_label_count(), 2);
+    assert_eq!(
+        lit_wild
+            .canonical_owner_for_rrsig_labels(2)
+            .unwrap()
+            .as_wire(),
+        Name::from_ascii("*.example.com.").unwrap().as_wire()
+    );
+    assert_eq!(
+        lit_wild
+            .canonical_owner_for_rrsig_labels(1)
+            .unwrap()
+            .as_wire(),
+        Name::from_ascii("*.com.").unwrap().as_wire()
+    );
+    assert_eq!(lit_wild.canonical_owner_for_rrsig_labels(3), None);
+
+    // Non-leftmost `"*"` is a normal label per RFC 4592 §2.1.1; literal `"*."`
+    // and nested `"*.*.example.com."` exclude only the single leftmost wildcard.
+    let root_wild = Name::from_ascii("*.").unwrap();
+    assert_eq!(root_wild.dnssec_label_count(), 0);
+    assert_eq!(
+        root_wild
+            .canonical_owner_for_rrsig_labels(0)
+            .unwrap()
+            .as_wire(),
+        root_wild.as_wire()
+    );
+    assert_eq!(root_wild.canonical_owner_for_rrsig_labels(1), None);
+
+    let nested_wild = Name::from_ascii("*.*.ExAmPlE.CoM.").unwrap();
+    assert_eq!(nested_wild.dnssec_label_count(), 3);
+    assert_eq!(
+        nested_wild
+            .canonical_owner_for_rrsig_labels(3)
+            .unwrap()
+            .as_wire(),
+        Name::from_ascii("*.*.example.com.").unwrap().as_wire()
+    );
+    assert_eq!(
+        nested_wild
+            .canonical_owner_for_rrsig_labels(2)
+            .unwrap()
+            .as_wire(),
+        Name::from_ascii("*.example.com.").unwrap().as_wire()
+    );
+    assert_eq!(nested_wild.canonical_owner_for_rrsig_labels(4), None);
+
+    let inner_star = Name::from_ascii("a.*.Example.Com.").unwrap();
+    assert_eq!(inner_star.dnssec_label_count(), 4);
+    assert_eq!(
+        inner_star
+            .canonical_owner_for_rrsig_labels(4)
+            .unwrap()
+            .as_wire(),
+        Name::from_ascii("a.*.example.com.").unwrap().as_wire()
+    );
+}
+
+#[test]
+fn dnssec_canonical_rdata_rfc6840_and_rrsig_signed_data() {
+    //= references/rfc/rfc4034.txt#section-3.1.8.1
+    //= type=test
+    //# A signature covers the RRSIG RDATA (excluding the Signature Field)
+    //# and covers the data RRset specified by the RRSIG owner name, RRSIG
+    //# class, and RRSIG Type Covered fields.
+    //
+    //= references/rfc/rfc4034.txt#section-6.2
+    //= type=test
+    //# 1.  every domain name in the RR is fully expanded (no DNS name
+    //#     compression) and fully qualified;
+    //
+    //= references/rfc/rfc4034.txt#section-6.2
+    //= type=test
+    //# 2.  all uppercase US-ASCII letters in the owner name of the RR are
+    //#     replaced by the corresponding lowercase US-ASCII letters;
+    //
+    //= references/rfc/rfc4034.txt#section-6.2
+    //= type=test
+    //# 3.  if the type of the RR is NS, MD, MF, CNAME, SOA, MB, MG, MR, PTR,
+    //#     HINFO, MINFO, MX, HINFO, RP, AFSDB, RT, SIG, PX, NXT, NAPTR, KX,
+    //#     SRV, DNAME, A6, RRSIG, or NSEC, all uppercase US-ASCII letters in
+    //#     the DNS names contained within the RDATA are replaced by the
+    //#     corresponding lowercase US-ASCII letters;
+    //
+    //= references/rfc/rfc4034.txt#section-6.3
+    //= type=test
+    //# For the purposes of DNS security, RRs with the same owner name,
+    //# class, and type are sorted by treating the RDATA portion of the
+    //# canonical form of each RR as a left-justified unsigned octet sequence
+    //# in which the absence of an octet sorts before a zero octet.
+    //
+    //= references/rfc/rfc4034.txt#section-6.3
+    //= type=test
+    //# If the implementation chooses to handle this protocol error
+    //# in the spirit of the robustness principle (being liberal in what it
+    //# accepts), it MUST remove all but one of the duplicate RR(s) for the
+    //# purposes of calculating the canonical form of the RRset.
+    //
+    //= references/rfc/rfc6840.txt#section-5.1
+    //= type=test
+    //# When canonicalizing DNS names (for both ordering and signing), DNS
+    //# names in the RDATA section of NSEC resource records are not converted
+    //# to lowercase.  DNS names in the RDATA section of RRSIG resource
+    //# records are converted to lowercase.
+
+    let mixed = Name::from_ascii("TaRgEt.ExAmPlE.CoM.").unwrap();
+    let lower = Name::from_ascii("target.example.com.").unwrap();
+
+    // RFC 4034 §6.2 + RFC 6840 §5.1: NS, CNAME, PTR, DNAME, SOA, RRSIG lowercase
+    // embedded names; NSEC and SVCB/HTTPS preserve original wire case!
+    for rdata in [
+        Rdata::Ns(mixed.clone()),
+        Rdata::Cname(mixed.clone()),
+        Rdata::Ptr(mixed.clone()),
+        Rdata::Dname(mixed.clone()),
+    ] {
+        let mut canon = Vec::new();
+        encode_canonical_rdata(DnsClass::In, &rdata, &mut canon).unwrap();
+        assert_eq!(canon.as_slice(), lower.as_wire());
+    }
+
+    let soa = Rdata::Soa(SoaRecord {
+        mname: Name::from_ascii("NS1.ExAmPlE.CoM.").unwrap(),
+        rname: Name::from_ascii("HoStMaStEr.ExAmPlE.CoM.").unwrap(),
+        serial: 1,
+        refresh: 2,
+        retry: 3,
+        expire: 4,
+        minimum: 5,
+    });
+    let mut soa_canon = Vec::new();
+    encode_canonical_rdata(DnsClass::In, &soa, &mut soa_canon).unwrap();
+    let mut expected_soa = Name::from_ascii("ns1.example.com.")
+        .unwrap()
+        .as_wire()
+        .to_vec();
+    expected_soa.extend_from_slice(
+        Name::from_ascii("hostmaster.example.com.")
+            .unwrap()
+            .as_wire(),
+    );
+    for v in [1u32, 2, 3, 4, 5] {
+        expected_soa.extend_from_slice(&v.to_be_bytes());
+    }
+    assert_eq!(soa_canon, expected_soa);
+
+    let rrsig_mixed = RrsigRecord {
+        type_covered: RecordType::Ns,
+        algorithm: 13,
+        labels: 2,
+        orig_ttl: 3600,
+        expiration: 2_000_000_000,
+        inception: 1_900_000_000,
+        key_tag: 0xABCD,
+        signer_name: Name::from_ascii("ExAmPlE.CoM.").unwrap(),
+        signature: vec![0x01, 0x02],
+    };
+    let mut rrsig_canon = Vec::new();
+    encode_canonical_rdata(
+        DnsClass::In,
+        &Rdata::Rrsig(rrsig_mixed.clone()),
+        &mut rrsig_canon,
+    )
+    .unwrap();
+    assert!(
+        rrsig_canon
+            .windows(Name::from_ascii("example.com.").unwrap().as_wire().len())
+            .any(|w| w == Name::from_ascii("example.com.").unwrap().as_wire()),
+        "RRSIG canonical RDATA must lowercase signer_name per RFC 6840 §5.1"
+    );
+
+    // NSEC MUST preserve Next Domain Name case per RFC 6840 §5.1!
+    let nsec_mixed = NsecRecord::from_types(mixed.clone(), &[RecordType::A, RecordType::Nsec]);
+    let mut nsec_canon = Vec::new();
+    encode_canonical_rdata(DnsClass::In, &Rdata::Nsec(nsec_mixed), &mut nsec_canon).unwrap();
+    assert!(
+        nsec_canon.starts_with(mixed.as_wire()),
+        "NSEC canonical RDATA must NOT lowercase Next Domain Name per RFC 6840 §5.1"
+    );
+
+    // HTTPS / SVCB MUST preserve TargetName case per RFC 3597 §7 & RFC 9460 §2.2!
+    let https_mixed = SvcbRecord::alias(mixed.clone());
+    let mut https_canon = Vec::new();
+    encode_canonical_rdata(DnsClass::In, &Rdata::Https(https_mixed), &mut https_canon).unwrap();
+    assert_eq!(&https_canon[2..], mixed.as_wire());
+
+    // Fail closed when `Rdata::Unknown` wraps a known typed RR (such as a
+    // malformed resilient-mode DNSSEC RR) or an untyped RFC 4034 §6.2 legacy
+    // RR type (`MX`, `SRV`), while allowing opaque non-IN `A` per RFC 3597 §2.
+    assert_eq!(
+        encode_canonical_rdata(
+            DnsClass::In,
+            &Rdata::Unknown {
+                rtype: RecordType::Dnskey,
+                data: vec![1, 2, 3],
+            },
+            &mut Vec::new(),
+        ),
+        Err(DnsError::Wire(DnsWireKind::OpaqueKnownRdata {
+            rtype: RecordType::Dnskey.to_u16(),
+        }))
+    );
+    assert_eq!(
+        encode_canonical_rdata(
+            DnsClass::In,
+            &Rdata::Unknown {
+                rtype: RecordType::Unknown(15), // MX
+                data: vec![0, 10, 0],
+            },
+            &mut Vec::new(),
+        ),
+        Err(DnsError::Wire(DnsWireKind::UnsupportedCanonicalRdata {
+            rtype: 15,
+        }))
+    );
+    assert_eq!(
+        encode_canonical_rdata(
+            DnsClass::In,
+            &Rdata::Unknown {
+                rtype: RecordType::Srv,
+                data: vec![0, 1, 0, 1, 0, 80, 0],
+            },
+            &mut Vec::new(),
+        ),
+        Err(DnsError::Wire(DnsWireKind::UnsupportedCanonicalRdata {
+            rtype: RecordType::Srv.to_u16(),
+        }))
+    );
+    let mut non_in_a = Vec::new();
+    encode_canonical_rdata(
+        DnsClass::Ch,
+        &Rdata::Unknown {
+            rtype: RecordType::A,
+            data: vec![0xDE, 0xAD],
+        },
+        &mut non_in_a,
+    )
+    .unwrap();
+    assert_eq!(non_in_a, vec![0xDE, 0xAD]);
+
+    // `encode_rrsig_signed_data`: sorting by canonical RDATA, duplicate RR removal
+    // (including duplicates that differ only by case in NS RDATA), wildcard
+    // expansion, and OrigTTL substitution.
+    let owner = Name::from_ascii("Sub.ExAmPlE.CoM.").unwrap();
+    let rr_z = Record::new(
+        owner.clone(),
+        DnsClass::In,
+        42, // decremented cache TTL must be replaced by rrsig.orig_ttl (3600)
+        Rdata::Ns(Name::from_ascii("NS2.ExAmPlE.CoM.").unwrap()),
+    );
+    let rr_a_upper = Record::new(
+        owner.clone(),
+        DnsClass::In,
+        99,
+        Rdata::Ns(Name::from_ascii("NS1.ExAmPlE.CoM.").unwrap()),
+    );
+    let rr_a_lower_dup = Record::new(
+        Name::from_ascii("sub.example.com.").unwrap(),
+        DnsClass::In,
+        12,
+        Rdata::Ns(Name::from_ascii("ns1.example.com.").unwrap()),
+    );
+
+    // Wildcard signature (`labels = 2` on 3-label owner -> `*.example.com.`).
+    let tbs = encode_rrsig_signed_data(
+        &owner,
+        DnsClass::In,
+        &rrsig_mixed,
+        &[&rr_z, &rr_a_upper, &rr_a_lower_dup],
+    )
+    .unwrap();
+
+    let mut expected = Vec::new();
+    rrsig_mixed.encode_signed_data_prefix(&mut expected);
+    let wild_owner = Name::from_ascii("*.example.com.").unwrap();
+    for target in ["ns1.example.com.", "ns2.example.com."] {
+        let rdata = Name::from_ascii(target).unwrap();
+        wild_owner.encode_uncompressed(&mut expected);
+        expected.extend_from_slice(&RecordType::Ns.to_u16().to_be_bytes());
+        expected.extend_from_slice(&DnsClass::In.to_u16().to_be_bytes());
+        expected.extend_from_slice(&3600u32.to_be_bytes()); // OrigTTL!
+        expected.extend_from_slice(&(rdata.as_wire().len() as u16).to_be_bytes());
+        expected.extend_from_slice(rdata.as_wire());
+    }
+    assert_eq!(tbs, expected);
+
+    // RFC 6840 §5.1 erratum: HINFO (TYPE13) contains no domain names and must
+    // preserve uppercase bytes verbatim in canonical form.
+    let hinfo_raw = b"\x04X86A\x05LINUX".to_vec();
+    let mut hinfo_canon = Vec::new();
+    encode_canonical_rdata(
+        DnsClass::In,
+        &Rdata::Unknown {
+            rtype: RecordType::Unknown(13),
+            data: hinfo_raw.clone(),
+        },
+        &mut hinfo_canon,
+    )
+    .unwrap();
+    assert_eq!(hinfo_canon, hinfo_raw);
+
+    // RFC 4034 §6.3 sort key excludes RDLENGTH: `[0x01, 0xFF]` (len 2) MUST
+    // sort BEFORE `[0x02]` (len 1).
+    let sig_txt = RrsigRecord {
+        type_covered: RecordType::Txt,
+        labels: 3,
+        ..rrsig_mixed.clone()
+    };
+    let rr_long_small = Record::new(
+        owner.clone(),
+        DnsClass::In,
+        10,
+        Rdata::Unknown {
+            rtype: RecordType::Txt,
+            data: vec![0x01, 0xFF],
+        },
+    );
+    let rr_short_big = Record::new(
+        owner.clone(),
+        DnsClass::In,
+        10,
+        Rdata::Unknown {
+            rtype: RecordType::Txt,
+            data: vec![0x02],
+        },
+    );
+    let tbs_rdlen_excl = encode_rrsig_signed_data(
+        &owner,
+        DnsClass::In,
+        &sig_txt,
+        &[&rr_short_big, &rr_long_small],
+    )
+    .unwrap();
+    let mut expected_rdlen_excl = Vec::new();
+    sig_txt.encode_signed_data_prefix(&mut expected_rdlen_excl);
+    let lower_owner = owner.to_lowercase();
+    for data in [&[0x01u8, 0xFF][..], &[0x02u8][..]] {
+        lower_owner.encode_uncompressed(&mut expected_rdlen_excl);
+        expected_rdlen_excl.extend_from_slice(&RecordType::Txt.to_u16().to_be_bytes());
+        expected_rdlen_excl.extend_from_slice(&DnsClass::In.to_u16().to_be_bytes());
+        expected_rdlen_excl.extend_from_slice(&sig_txt.orig_ttl.to_be_bytes());
+        expected_rdlen_excl.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        expected_rdlen_excl.extend_from_slice(data);
+    }
+    assert_eq!(tbs_rdlen_excl, expected_rdlen_excl);
+
+    // Two NSEC RRs differing only in Next Domain Name case MUST remain distinct
+    // in `encode_rrsig_signed_data` (RFC 6840 §5.1).
+    let sig_nsec = RrsigRecord {
+        type_covered: RecordType::Nsec,
+        labels: 3,
+        ..rrsig_mixed.clone()
+    };
+    let nsec_upper = Record::new(
+        owner.clone(),
+        DnsClass::In,
+        60,
+        Rdata::Nsec(NsecRecord::from_types(
+            Name::from_ascii("Next.Example.Com.").unwrap(),
+            &[RecordType::A],
+        )),
+    );
+    let nsec_lower = Record::new(
+        owner.clone(),
+        DnsClass::In,
+        60,
+        Rdata::Nsec(NsecRecord::from_types(
+            Name::from_ascii("next.example.com.").unwrap(),
+            &[RecordType::A],
+        )),
+    );
+    let tbs_two_nsec =
+        encode_rrsig_signed_data(&owner, DnsClass::In, &sig_nsec, &[&nsec_lower, &nsec_upper])
+            .unwrap();
+    let tbs_one_nsec =
+        encode_rrsig_signed_data(&owner, DnsClass::In, &sig_nsec, &[&nsec_lower]).unwrap();
+    assert!(
+        tbs_two_nsec.len() > tbs_one_nsec.len(),
+        "NSEC RRs differing only in Next Domain Name case must not be deduplicated"
+    );
+
+    // Shorter RDATA prefix sorts before longer RDATA with trailing 0x00 (RFC 4034 §6.3).
+    let rr_longer = Record::new(
+        owner.clone(),
+        DnsClass::In,
+        10,
+        Rdata::Unknown {
+            rtype: RecordType::Txt,
+            data: vec![0x01, b'a', 0x00],
+        },
+    );
+    let rr_shorter = Record::new(
+        owner.clone(),
+        DnsClass::In,
+        10,
+        Rdata::Unknown {
+            rtype: RecordType::Txt,
+            data: vec![0x01, b'a'],
+        },
+    );
+    let tbs_order =
+        encode_rrsig_signed_data(&owner, DnsClass::In, &sig_txt, &[&rr_longer, &rr_shorter])
+            .unwrap();
+    let tbs_same =
+        encode_rrsig_signed_data(&owner, DnsClass::In, &sig_txt, &[&rr_shorter, &rr_longer])
+            .unwrap();
+    assert_eq!(tbs_order, tbs_same);
+
+    // Error cases in `encode_rrsig_signed_data`.
+    assert_eq!(
+        encode_rrsig_signed_data(&owner, DnsClass::In, &rrsig_mixed, &[]),
+        Err(DnsError::Wire(DnsWireKind::RrsigSignedDataEmptyRrset))
+    );
+    for forbidden in [
+        RecordType::Unknown(0),
+        RecordType::Opt,
+        RecordType::Rrsig,
+        RecordType::Unknown(250), // TSIG
+        RecordType::Any,
+        RecordType::Unknown(65_535),
+    ] {
+        let mut bad_sig = rrsig_mixed.clone();
+        bad_sig.type_covered = forbidden;
+        assert_eq!(
+            encode_rrsig_signed_data(&owner, DnsClass::In, &bad_sig, &[&rr_z]),
+            Err(DnsError::Wire(DnsWireKind::RrsigInvalidTypeCovered {
+                rtype: forbidden.to_u16(),
+            }))
+        );
+    }
+    for forbidden_class in [
+        DnsClass::Unknown(0),
+        DnsClass::Unknown(128),
+        DnsClass::Unknown(253),
+        DnsClass::Unknown(254),
+        DnsClass::Any,
+        DnsClass::Unknown(57_344),
+        DnsClass::Unknown(65_279),
+        DnsClass::Unknown(65_535),
+    ] {
+        assert_eq!(
+            encode_rrsig_signed_data(&owner, forbidden_class, &rrsig_mixed, &[&rr_z]),
+            Err(DnsError::Wire(DnsWireKind::RrsigInvalidClass {
+                class: forbidden_class.to_u16(),
+            }))
+        );
+    }
+    // Boundary data classes just outside RFC 6895 §3.2 QCLASS/Meta-CLASS ranges succeed.
+    for allowed_class in [
+        DnsClass::Unknown(127),
+        DnsClass::Unknown(57_343),
+        DnsClass::Unknown(65_280),
+    ] {
+        let rr_cls = Record::new(
+            owner.clone(),
+            allowed_class,
+            10,
+            Rdata::Ns(Name::from_ascii("ns1.example.com.").unwrap()),
+        );
+        assert!(encode_rrsig_signed_data(&owner, allowed_class, &rrsig_mixed, &[&rr_cls]).is_ok());
+    }
+
+    // Encode atomicity: failing encoders must leave caller-supplied `out` untouched.
+    let sentinel = vec![0xFE, 0xED];
+    let mut out = sentinel.clone();
+    assert!(
+        encode_dnskey_rdata(
+            &DnskeyRecord {
+                flags: 0,
+                protocol: 3,
+                algorithm: 13,
+                public_key: vec![0; 65_532],
+            },
+            &mut out,
+        )
+        .is_err()
+    );
+    assert_eq!(out, sentinel);
+    assert!(
+        encode_ds_rdata(
+            &DsRecord {
+                key_tag: 1,
+                algorithm: 13,
+                digest_type: 2,
+                digest: Vec::new(),
+            },
+            &mut out,
+        )
+        .is_err()
+    );
+    assert_eq!(out, sentinel);
+    assert!(
+        encode_rrsig_rdata(
+            &RrsigRecord {
+                signature: vec![0; 65_536],
+                ..rrsig_mixed.clone()
+            },
+            &mut out,
+        )
+        .is_err()
+    );
+    assert_eq!(out, sentinel);
+    assert!(
+        encode_nsec_rdata_uncompressed(
+            &NsecRecord {
+                next_domain_name: Name::root(),
+                type_bit_maps: Vec::new(),
+            },
+            &mut out,
+        )
+        .is_err()
+    );
+    assert_eq!(out, sentinel);
+    assert!(
+        encode_nsec3param_rdata(
+            &Nsec3ParamRecord {
+                hash_algorithm: 1,
+                flags: 0,
+                iterations: 0,
+                salt: vec![0; 256],
+            },
+            &mut out,
+        )
+        .is_err()
+    );
+    assert_eq!(out, sentinel);
+    assert!(
+        encode_canonical_rdata(
+            DnsClass::In,
+            &Rdata::Unknown {
+                rtype: RecordType::Dnskey,
+                data: vec![1, 2, 3],
+            },
+            &mut out,
+        )
+        .is_err()
+    );
+    assert_eq!(out, sentinel);
+    let mut too_many_labels = rrsig_mixed.clone();
+    too_many_labels.labels = 4;
+    assert_eq!(
+        encode_rrsig_signed_data(&owner, DnsClass::In, &too_many_labels, &[&rr_z]),
+        Err(DnsError::Wire(DnsWireKind::RrsigLabelsExceedOwner {
+            labels: 4,
+            owner_labels: 3,
+        }))
+    );
+    let wrong_owner_rr = Record::new(
+        Name::from_ascii("other.example.com.").unwrap(),
+        DnsClass::In,
+        10,
+        Rdata::Ns(Name::from_ascii("ns1.example.com.").unwrap()),
+    );
+    assert_eq!(
+        encode_rrsig_signed_data(&owner, DnsClass::In, &rrsig_mixed, &[&wrong_owner_rr]),
+        Err(DnsError::Wire(DnsWireKind::RrsigRrsetOwnerMismatch))
+    );
+    let wrong_class_rr = Record::new(
+        owner.clone(),
+        DnsClass::Ch,
+        10,
+        Rdata::Ns(Name::from_ascii("ns1.example.com.").unwrap()),
+    );
+    assert_eq!(
+        encode_rrsig_signed_data(&owner, DnsClass::In, &rrsig_mixed, &[&wrong_class_rr]),
+        Err(DnsError::Wire(DnsWireKind::RrsigRrsetClassMismatch {
+            expected: DnsClass::In.to_u16(),
+            actual: DnsClass::Ch.to_u16(),
+        }))
+    );
+    let wrong_type_rr = Record::new(
+        owner.clone(),
+        DnsClass::In,
+        10,
+        Rdata::A(Ipv4Addr::new(192, 0, 2, 1)),
+    );
+    assert_eq!(
+        encode_rrsig_signed_data(&owner, DnsClass::In, &rrsig_mixed, &[&wrong_type_rr]),
+        Err(DnsError::Wire(DnsWireKind::RrsigRrsetTypeMismatch {
+            expected: RecordType::Ns.to_u16(),
+            actual: RecordType::A.to_u16(),
+        }))
+    );
+}
+
+#[test]
+fn dnssec_ns_ptr_dname_and_resilient_vs_strict_decode() {
+    let zone = Name::from_ascii("ExAmPlE.CoM.").unwrap();
+    let ns_target = Name::from_ascii("NS1.ExAmPlE.CoM.").unwrap();
+    let ptr_target = Name::from_ascii("Host.ExAmPlE.CoM.").unwrap();
+    let dname_target = Name::from_ascii("Alias.ExAmPlE.CoM.").unwrap();
+
+    // NS & PTR compress in unicast; DNAME does NOT compress in unicast (RFC 3597 §4)
+    // but DOES compress in Multicast DNS (RFC 6762 §18.14).
+    let dname_msg = Message {
+        header: Header {
+            id: 0x2222,
+            qr: true,
+            opcode: Opcode::Query,
+            aa: true,
+            tc: false,
+            rd: true,
+            ra: true,
+            z: false,
+            ad: false,
+            cd: false,
+            rcode: Rcode::NoError,
+            qdcount: 1,
+            ancount: 3,
+            nscount: 0,
+            arcount: 0,
+        },
+        questions: vec![Question::new(zone.clone(), RecordType::Ns, DnsClass::In)],
+        answers: vec![
+            Record::new(zone.clone(), DnsClass::In, 60, Rdata::Ns(ns_target.clone())),
+            Record::new(
+                zone.clone(),
+                DnsClass::In,
+                60,
+                Rdata::Ptr(ptr_target.clone()),
+            ),
+            Record::new(
+                zone.clone(),
+                DnsClass::In,
+                60,
+                Rdata::Dname(dname_target.clone()),
+            ),
+        ],
+        authorities: Vec::new(),
+        additionals: Vec::new(),
+        edns: None,
+    };
+
+    let unicast_plain = encode_message(&dname_msg, WireMode::Unicast).unwrap();
+    let unicast_comp = encode_message_compressed(&dname_msg, WireMode::Unicast).unwrap();
+    let multicast_comp = encode_message_compressed(&dname_msg, WireMode::Multicast).unwrap();
+    // Unicast compresses NS & PTR suffixes; Multicast additionally compresses DNAME.
+    assert!(unicast_comp.len() < unicast_plain.len());
+    assert!(multicast_comp.len() < unicast_comp.len());
+
+    let dec_uni = decode_message(&unicast_comp, WireMode::Unicast).unwrap();
+    let dec_mc = decode_message(&multicast_comp, WireMode::Multicast).unwrap();
+    assert_eq!(dec_uni, dname_msg);
+    assert_eq!(dec_mc, dname_msg);
+    // Compressed DNAME packet from Multicast MUST be rejected in Unicast mode.
+    assert!(matches!(
+        decode_message(&multicast_comp, WireMode::Unicast),
+        Err(DnsError::Wire(DnsWireKind::CompressedNameNotAllowed { .. }))
+    ));
+
+    // Malformed DNSSEC RRs (`DNSKEY`, `DS`, `RRSIG`, unicast `NSEC`, `NSEC3`,
+    // `NSEC3PARAM`) fail strictly in `decode_message` but fall back to
+    // `Rdata::Unknown` preserving raw bytes in `decode_message_resilient`.
+    let malformed_cases: &[(RecordType, &[u8])] = &[
+        (RecordType::Dnskey, &[0x01, 0x00, 0x03]),
+        (RecordType::Ds, &[0x00, 0x01, 0x0D, 0x02]),
+        (RecordType::Rrsig, &[0x00, 0x01, 0x0D, 0x02]),
+        (RecordType::Nsec, &[0x00]),
+        (RecordType::Nsec3, &[1, 0, 0, 0, 0, 0]),
+        (RecordType::Nsec3Param, &[1, 0, 0, 0, 1]),
+    ];
+    for &(rtype, raw) in malformed_cases {
+        let msg = Message {
+            header: Header {
+                id: 0x3333,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: true,
+                tc: false,
+                rd: true,
+                ra: true,
+                z: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qdcount: 1,
+                ancount: 2,
+                nscount: 0,
+                arcount: 0,
+            },
+            questions: vec![Question::new(zone.clone(), RecordType::A, DnsClass::In)],
+            answers: vec![
+                Record::new(
+                    zone.clone(),
+                    DnsClass::In,
+                    60,
+                    Rdata::Unknown {
+                        rtype,
+                        data: raw.to_vec(),
+                    },
+                ),
+                Record::new(
+                    zone.clone(),
+                    DnsClass::In,
+                    60,
+                    Rdata::A(Ipv4Addr::new(192, 0, 2, 7)),
+                ),
+            ],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+            edns: None,
+        };
+        let wire = encode_message(&msg, WireMode::Unicast).unwrap();
+        assert!(
+            decode_message(&wire, WireMode::Unicast).is_err(),
+            "strict unicast decode must reject malformed {rtype:?}"
+        );
+        let resilient = decode_message_resilient(&wire, WireMode::Unicast).unwrap();
+        assert_eq!(
+            resilient.answers[0].rdata,
+            Rdata::Unknown {
+                rtype,
+                data: raw.to_vec(),
+            }
+        );
+        assert_eq!(
+            resilient.answers[1].rdata,
+            Rdata::A(Ipv4Addr::new(192, 0, 2, 7))
+        );
+    }
+
+    // Regression: malformed Multicast NSEC whose invalid compression pointer
+    // would become valid if an earlier compressed owner name expands on
+    // re-encode must fall back cleanly to `Rdata::Unknown` and fail closed in
+    // `encode_canonical_rdata`.
+    let multicast_shifted_nsec: &[u8] = &[
+        0x00, 0x01, 0x80, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, // Header
+        0x03, b'a', b'a', b'a', 0x00, 0x00, 0x01, 0x00, 0x01, // Question: aaa. A IN
+        0xC0, 0x0C, 0x00, 0x2F, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, // NSEC hdr
+        0xC0, 0x21, 0x00, 0x01, 0x40, // RDATA: self-pointer at offset 33 + bitmap {A}
+    ];
+    let mc_dec = decode_message(multicast_shifted_nsec, WireMode::Multicast).unwrap();
+    assert!(matches!(
+        mc_dec.answers[0].rdata,
+        Rdata::Unknown {
+            rtype: RecordType::Nsec,
+            ..
+        }
+    ));
+    assert_eq!(
+        encode_canonical_rdata(
+            mc_dec.answers[0].class,
+            &mc_dec.answers[0].rdata,
+            &mut Vec::new(),
+        ),
+        Err(DnsError::Wire(DnsWireKind::OpaqueKnownRdata {
+            rtype: RecordType::Nsec.to_u16(),
+        }))
+    );
 }

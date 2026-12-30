@@ -173,8 +173,8 @@ pub mod dns_system_conf {
 
 pub mod dns_wire {
     pub use crate::dns::wire::fuzz_harness::{
-        StructuredWireInput, check_name_from_ascii, check_raw_packet, check_structured_roundtrip,
-        check_svcb_rdata, check_tcp_framing,
+        StructuredWireInput, check_dnssec_rdata, check_name_from_ascii, check_raw_packet,
+        check_structured_roundtrip, check_svcb_rdata, check_tcp_framing,
     };
 }
 

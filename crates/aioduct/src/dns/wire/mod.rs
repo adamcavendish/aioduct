@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), allow(dead_code))]
 
+mod dnssec;
 mod framing;
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
@@ -20,6 +21,13 @@ mod validate;
 #[cfg(test)]
 mod tests;
 
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use dnssec::{
+    DNSKEY_FLAG_REVOKE, DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE, DNSKEY_PROTOCOL_DNSSEC,
+    DNSSEC_ALG_RSAMD5, DnskeyRecord, DsRecord, NSEC3_FLAG_OPT_OUT, NSEC3_HASH_SHA1,
+    Nsec3ParamRecord, Nsec3Record, RrsigRecord, dnssec_serial_le, encode_canonical_rdata,
+    encode_rrsig_signed_data,
+};
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use framing::{
     TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame, encode_tcp_frame,
