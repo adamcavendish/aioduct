@@ -144,7 +144,8 @@ pub mod dns_engine_and_doh_pool {
         run_doh_pooled_h2_sequence,
     };
     pub use crate::dns::driver::engine_fuzz_harness::{
-        FuzzDnsReplyMode, FuzzDnsServerSpec, FuzzEngineScenario, run_engine_scenario,
+        FuzzDnsReplyMode, FuzzDnsServerSpec, FuzzEngineScenario, FuzzMdnsIfProfile,
+        FuzzMdnsReplyMode, FuzzMdnsScenario, run_engine_scenario, run_mdns_engine_scenario,
     };
 }
 
@@ -157,11 +158,12 @@ pub mod dns_endpoint {
 pub mod dns_machine {
     pub use crate::dns::machine::fuzz_harness::{
         FuzzAddressFamily, FuzzDomainRouteSpec, FuzzEndpointSelection, FuzzExchangeAnswer,
-        FuzzExchangeStep, FuzzExchangeStepKind, FuzzLookupOrder, FuzzLookupReply, FuzzPreCacheSpec,
-        FuzzRcode, FuzzServerHealth, FuzzServerProtocol, FuzzServerSpec,
+        FuzzExchangeStep, FuzzExchangeStepKind, FuzzLookupOrder, FuzzLookupReply, FuzzMdnsScenario,
+        FuzzPreCacheSpec, FuzzRcode, FuzzServerHealth, FuzzServerProtocol, FuzzServerSpec,
         FuzzServiceBindingScenario, StructuredExchangeInput, StructuredLookupInput,
-        StructuredServiceBindingInput, check_raw_exchange_and_lookup, check_structured_exchange,
-        check_structured_lookup, check_structured_service_binding,
+        StructuredMdnsInput, StructuredServiceBindingInput, check_mdns_primitives,
+        check_raw_exchange_and_lookup, check_structured_exchange, check_structured_lookup,
+        check_structured_mdns, check_structured_service_binding,
     };
 }
 

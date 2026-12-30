@@ -1,0 +1,3 @@
+@mdns-lookup-dual
+# Dual-stack A + AAAA mDNS LookupMachine with fe80:: scope_id propagation and fail-closed 0
+printer.local. PRINTER.LOCAL 10.1.254.169.in-addr.arpa. 1.0.0.0.b.e.f.ip6.arpa.

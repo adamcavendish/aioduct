@@ -4,11 +4,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use aioduct::__fuzz::dns_machine::{
     FuzzAddressFamily, FuzzDomainRouteSpec, FuzzEndpointSelection, FuzzExchangeAnswer,
-    FuzzExchangeStep, FuzzExchangeStepKind, FuzzLookupOrder, FuzzLookupReply, FuzzPreCacheSpec,
-    FuzzRcode, FuzzServerHealth, FuzzServerProtocol, FuzzServerSpec, FuzzServiceBindingScenario,
-    StructuredExchangeInput, StructuredLookupInput, StructuredServiceBindingInput,
+    FuzzExchangeStep, FuzzExchangeStepKind, FuzzLookupOrder, FuzzLookupReply, FuzzMdnsScenario,
+    FuzzPreCacheSpec, FuzzRcode, FuzzServerHealth, FuzzServerProtocol, FuzzServerSpec,
+    FuzzServiceBindingScenario, StructuredExchangeInput, StructuredLookupInput,
+    StructuredMdnsInput, StructuredServiceBindingInput, check_mdns_primitives,
     check_raw_exchange_and_lookup, check_structured_exchange, check_structured_lookup,
-    check_structured_service_binding,
+    check_structured_mdns, check_structured_service_binding,
 };
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
@@ -27,6 +28,12 @@ fuzz_target!(|data: &[u8]| {
         "raw DNS exchange/lookup invariant failed: {raw_res:?}"
     );
 
+    let mdns_prim_res = check_mdns_primitives(data);
+    assert!(
+        mdns_prim_res.is_ok(),
+        "mDNS primitives invariant failed: {mdns_prim_res:?}"
+    );
+
     if let Some((scenario, tail)) = split_scenario_prefix(data) {
         run_named_scenario(scenario, tail);
     }
@@ -34,6 +41,7 @@ fuzz_target!(|data: &[u8]| {
     fuzz_structured_exchange(data);
     fuzz_structured_lookup(data);
     fuzz_structured_service_binding(data);
+    fuzz_structured_mdns(data);
 });
 
 fn split_scenario_prefix(data: &[u8]) -> Option<(&str, &[u8])> {
@@ -587,6 +595,202 @@ fn run_named_scenario(tag: &str, tail: &[u8]) {
                 );
             }
         }
+        "mdns-domains" | "mdns-subnets" | "mdns-nsec" => {
+            assert_eq!(check_mdns_primitives(tail), Ok(()));
+            let res = check_structured_mdns(StructuredMdnsInput {
+                seed,
+                scenario: FuzzMdnsScenario::NsecNegativeAndCache,
+                host_variant: u.arbitrary().unwrap_or(0),
+                ttl_secs: u.int_in_range(0..=300).unwrap_or(120),
+                cache_flush: u.arbitrary().unwrap_or(true),
+                flip_case: true,
+                scope_id: u.int_in_range(0..=32).unwrap_or(22),
+                nsec_in_authority: tag == "mdns-nsec" && u.arbitrary().unwrap_or(true),
+                include_nsec_bit: tag == "mdns-nsec" && u.arbitrary().unwrap_or(false),
+                include_cname_bit: tag == "mdns-nsec" && u.arbitrary().unwrap_or(false),
+                trust_ad: true,
+                no_aaaa: false,
+                use_endpoints: false,
+                advance_secs: u.int_in_range(0..=15).unwrap_or(11),
+            });
+            assert_eq!(res, Ok(()));
+        }
+        "mdns-exchange" => {
+            assert_eq!(
+                check_structured_mdns(StructuredMdnsInput {
+                    seed,
+                    scenario: FuzzMdnsScenario::ExchangeFilters,
+                    host_variant: 0,
+                    ttl_secs: 120,
+                    cache_flush: false,
+                    flip_case: false,
+                    scope_id: 22,
+                    nsec_in_authority: false,
+                    include_nsec_bit: false,
+                    include_cname_bit: false,
+                    trust_ad: true,
+                    no_aaaa: false,
+                    use_endpoints: false,
+                    advance_secs: 0,
+                }),
+                Ok(())
+            );
+            assert_eq!(
+                check_structured_mdns(StructuredMdnsInput {
+                    seed: seed ^ 1,
+                    scenario: FuzzMdnsScenario::TimeoutAndNoPoison,
+                    host_variant: 0,
+                    ttl_secs: 10,
+                    cache_flush: false,
+                    flip_case: false,
+                    scope_id: 0,
+                    nsec_in_authority: false,
+                    include_nsec_bit: false,
+                    include_cname_bit: false,
+                    trust_ad: false,
+                    no_aaaa: false,
+                    use_endpoints: false,
+                    advance_secs: 0,
+                }),
+                Ok(())
+            );
+        }
+        "mdns-exchange-flush" => {
+            for (scope_id, cache_flush) in [(0, true), (22, true), (0, false)] {
+                assert_eq!(
+                    check_structured_mdns(StructuredMdnsInput {
+                        seed,
+                        scenario: FuzzMdnsScenario::ExchangeCaseFlushAndTtl,
+                        host_variant: 1,
+                        ttl_secs: 3600,
+                        cache_flush,
+                        flip_case: true,
+                        scope_id,
+                        nsec_in_authority: false,
+                        include_nsec_bit: false,
+                        include_cname_bit: false,
+                        trust_ad: true,
+                        no_aaaa: false,
+                        use_endpoints: false,
+                        advance_secs: 0,
+                    }),
+                    Ok(())
+                );
+            }
+        }
+        "mdns-lookup-dual" => {
+            for host_variant in 0..=3 {
+                assert_eq!(
+                    check_structured_mdns(StructuredMdnsInput {
+                        seed: seed ^ u64::from(host_variant),
+                        scenario: FuzzMdnsScenario::LookupDualStackScope,
+                        host_variant,
+                        ttl_secs: 120,
+                        cache_flush: true,
+                        flip_case: true,
+                        scope_id: if host_variant % 2 == 0 { 22 } else { 0 },
+                        nsec_in_authority: false,
+                        include_nsec_bit: false,
+                        include_cname_bit: false,
+                        trust_ad: true,
+                        no_aaaa: false,
+                        use_endpoints: host_variant % 2 == 1,
+                        advance_secs: 0,
+                    }),
+                    Ok(())
+                );
+            }
+        }
+        "mdns-policy-precedence" => {
+            for host_variant in 0..=2 {
+                assert_eq!(
+                    check_structured_mdns(StructuredMdnsInput {
+                        seed: seed ^ u64::from(host_variant),
+                        scenario: FuzzMdnsScenario::PolicyPrecedenceAndSearch,
+                        host_variant,
+                        ttl_secs: 60,
+                        cache_flush: false,
+                        flip_case: false,
+                        scope_id: 22,
+                        nsec_in_authority: false,
+                        include_nsec_bit: false,
+                        include_cname_bit: false,
+                        trust_ad: false,
+                        no_aaaa: false,
+                        use_endpoints: host_variant == 1,
+                        advance_secs: 0,
+                    }),
+                    Ok(())
+                );
+            }
+        }
+        "mdns-cname-cross" => {
+            for host_variant in 0..=2 {
+                assert_eq!(
+                    check_structured_mdns(StructuredMdnsInput {
+                        seed: seed ^ u64::from(host_variant),
+                        scenario: FuzzMdnsScenario::CnameCrossScope,
+                        host_variant,
+                        ttl_secs: 60,
+                        cache_flush: false,
+                        flip_case: false,
+                        scope_id: 22,
+                        nsec_in_authority: false,
+                        include_nsec_bit: false,
+                        include_cname_bit: false,
+                        trust_ad: true,
+                        no_aaaa: false,
+                        use_endpoints: false,
+                        advance_secs: 0,
+                    }),
+                    Ok(())
+                );
+            }
+        }
+        "mdns-goodbye-cache" => {
+            assert_eq!(
+                check_structured_mdns(StructuredMdnsInput {
+                    seed,
+                    scenario: FuzzMdnsScenario::GoodbyeTtlZero,
+                    host_variant: 0,
+                    ttl_secs: 0,
+                    cache_flush: true,
+                    flip_case: false,
+                    scope_id: 22,
+                    nsec_in_authority: false,
+                    include_nsec_bit: false,
+                    include_cname_bit: false,
+                    trust_ad: false,
+                    no_aaaa: false,
+                    use_endpoints: false,
+                    advance_secs: 0,
+                }),
+                Ok(())
+            );
+        }
+        "mdns-svcb" => {
+            for (host_variant, include_nsec_bit) in [(0, false), (1, false), (0, true)] {
+                assert_eq!(
+                    check_structured_mdns(StructuredMdnsInput {
+                        seed: seed ^ u64::from(host_variant),
+                        scenario: FuzzMdnsScenario::ServiceBindingMdns,
+                        host_variant,
+                        ttl_secs: 10,
+                        cache_flush: false,
+                        flip_case: false,
+                        scope_id: 22,
+                        nsec_in_authority: false,
+                        include_nsec_bit,
+                        include_cname_bit: false,
+                        trust_ad: true,
+                        no_aaaa: false,
+                        use_endpoints: false,
+                        advance_secs: 0,
+                    }),
+                    Ok(())
+                );
+            }
+        }
         _ => {}
     }
 }
@@ -719,6 +923,42 @@ fn fuzz_structured_service_binding(data: &[u8]) {
         res.is_ok(),
         "structured ServiceBinding LookupMachine invariant failed: {res:?}"
     );
+}
+
+fn fuzz_structured_mdns(data: &[u8]) {
+    let mut u = Unstructured::new(data);
+    let Ok(seed) = u.arbitrary::<u64>() else {
+        return;
+    };
+    let Ok(raw_scenario) = u.int_in_range(0u8..=8) else {
+        return;
+    };
+    let res = check_structured_mdns(StructuredMdnsInput {
+        seed,
+        scenario: FuzzMdnsScenario::from_u8(raw_scenario),
+        host_variant: u.arbitrary().unwrap_or(0),
+        ttl_secs: match u.int_in_range(0u8..=3).unwrap_or(0) {
+            0 => 0,
+            1 => 10,
+            2 => 120,
+            _ => u.arbitrary().unwrap_or(30),
+        },
+        cache_flush: u.arbitrary().unwrap_or(false),
+        flip_case: u.arbitrary().unwrap_or(false),
+        scope_id: match u.int_in_range(0u8..=2).unwrap_or(0) {
+            0 => 0,
+            1 => 22,
+            _ => u.arbitrary().unwrap_or(5),
+        },
+        nsec_in_authority: u.arbitrary().unwrap_or(false),
+        include_nsec_bit: u.arbitrary().unwrap_or(false),
+        include_cname_bit: u.arbitrary().unwrap_or(false),
+        trust_ad: u.arbitrary().unwrap_or(false),
+        no_aaaa: u.arbitrary().unwrap_or(false),
+        use_endpoints: u.arbitrary().unwrap_or(false),
+        advance_secs: u.int_in_range(0u64..=30).unwrap_or(5),
+    });
+    assert!(res.is_ok(), "structured mDNS invariant failed: {res:?}");
 }
 
 fn build_exchange_input(u: &mut Unstructured<'_>) -> arbitrary::Result<StructuredExchangeInput> {

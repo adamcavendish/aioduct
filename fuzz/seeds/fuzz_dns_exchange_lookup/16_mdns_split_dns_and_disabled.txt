@@ -1,0 +1,3 @@
+@mdns-policy-precedence
+# MdnsPolicy::Disabled, split-DNS svc.cluster.local. precedence, and RFC 6762 s21 no-suffix rule
+api.svc.cluster.local. two.labels printer.local.

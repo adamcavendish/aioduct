@@ -1,0 +1,3 @@
+@mdns-exchange
+# One-shot mDNS ExchangeMachine filtering (port/IP/opcode/RCODE/TC/txid/DNSSEC-NSEC/contradiction)
+printer.local. 224.0.0.251:5353

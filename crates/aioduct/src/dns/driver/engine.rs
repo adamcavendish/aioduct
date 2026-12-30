@@ -5854,17 +5854,22 @@ pub(crate) mod fuzz_harness {
 
     use futures_core::Stream;
 
-    use super::{DnsTransport, FramedDnsQuery, drive_endpoints, run_resolve};
+    use super::{DnsTransport, FramedDnsQuery, IpFamily, drive_endpoints, run_resolve};
     use crate::AddressFamily;
     use crate::dns::DnsError;
     use crate::dns::addr_select::SourceAddressInfo;
     use crate::dns::config::{
-        DnsConfig, LookupSource, NameServer, NameServerProtocol, SystemConfigSnapshot,
+        DnsConfig, DomainRoute, LookupSource, MdnsPolicy, NameServer, NameServerProtocol,
+        SystemConfigSnapshot,
+    };
+    use crate::dns::mdns::{
+        DEFAULT_MDNS_PORT, Ipv4Subnet, Ipv6Prefix, MAX_MDNS_CACHE_TTL_SECS, MDNS_MAX_RECV_BUF_LEN,
+        MdnsInterfaceSnapshot, is_ipv6_link_local,
     };
     use crate::dns::resolver::DnsResolverState;
     use crate::dns::wire::{
-        DnsClass, Header, Message, Name, Rcode, Rdata, Record, RecordType, SoaRecord, WireMode,
-        decode_message, encode_message,
+        DnsClass, Header, Message, Name, NsecRecord, Opcode, Rcode, Rdata, Record, RecordType,
+        SoaRecord, WireMode, decode_message, encode_message, encode_message_compressed,
     };
     use crate::endpoint_discovery::types::{EndpointQuery, EndpointSelection, ResolveRequest};
 
@@ -5925,15 +5930,159 @@ pub(crate) mod fuzz_harness {
         pub tcp_mode: FuzzDnsReplyMode,
     }
 
+    /// Scripted mDNS socket behavior for deterministic virtual-clock mDNS
+    /// driver fuzzing.
+    #[derive(Clone, Debug)]
+    pub enum FuzzMdnsReplyMode {
+        /// Valid legacy-unicast `A`/`AAAA` response from an on-link port-5353
+        /// peer (optional `fe80::` link-local IPv6, cache-flush bit, and case
+        /// flip).
+        ValidAnswer {
+            ttl: u32,
+            last_octet: u8,
+            link_local_v6: bool,
+            cache_flush: bool,
+            flip_case: bool,
+        },
+        /// Multiple matching records in a single reply packet.
+        MultiRecord { ttl: u32, count: u8 },
+        /// Synthesized RFC 6762 §6.1 `NSEC` negative proof (Answer or Authority,
+        /// optionally tampered with `NSEC` or `CNAME` bit).
+        NsecNegative {
+            in_authority: bool,
+            ttl: u32,
+            include_nsec_bit: bool,
+            include_cname_bit: bool,
+        },
+        /// Contradictory positive record paired with an omitting `NSEC`.
+        ContradictoryAnswerAndNsec { ttl: u32 },
+        /// `CNAME` chain staying within `.local.` (or looping back).
+        CnameToLocal { hops: u8, loop_back: bool },
+        /// Cross-scope `CNAME` from `.local.` to unicast `target.test.`.
+        CnameToUnicast { last_octet: u8 },
+        /// Reply from non-5353 source port (must be silently ignored).
+        SpoofedPort { wrong_port: u16 },
+        /// Off-link / excluded-scope / IPv4-mapped source (must be ignored).
+        OffLinkSource { variant: u8 },
+        /// Burst of spoofed / off-link / wrong-port packets followed by a valid
+        /// answer (exercises `MAX_CONSECUTIVE_UDP_CYCLES` yield & buffer reuse).
+        SpoofBurstThenAnswer { count: u8, last_octet: u8 },
+        /// Header-invalid packet (`qr=false`, `tc=true`, bad opcode, or rcode).
+        BadHeader {
+            qr_false: bool,
+            tc: bool,
+            opcode: u8,
+            rcode: u8,
+        },
+        /// Transient recv errors (`EINTR`, `ConnectionReset`, `ConnectionRefused`)
+        /// followed by a valid answer.
+        TransientRecvErrThenAnswer { count: u8, last_octet: u8 },
+        /// Fatal recv error (`NetworkDown`).
+        FatalRecvErr,
+        /// Short or failing `mdns_send_to`.
+        SendErrOrShort { short: bool },
+        /// Arbitrary raw wire bytes from an on-link port-5353 peer.
+        RawBytes(Vec<u8>),
+        /// Drop silently until deadline expires.
+        Timeout,
+    }
+
+    /// Interface snapshot profile for deterministic mDNS driver fuzzing.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FuzzMdnsIfProfile {
+        /// Dual-stack LAN interfaces (v4 + v6 with distinct indices).
+        DualStack,
+        /// IPv4-only interface snapshot.
+        Ipv4Only,
+        /// IPv6-only interface snapshot (including unscoped `fe80::`).
+        Ipv6Only,
+        /// Empty interface snapshot (unreachable).
+        Empty,
+        /// Multi-interface snapshot exceeding `MAX_MDNS_INTERFACES` (64) with
+        /// `169.254/16` -> LAN upgrade and `if_index == 0` entries.
+        MultiIfCapAndUpgrade,
+        /// Overlapping subnets with ambiguous/zero `ipv6_scope_id`.
+        AmbiguousOverlap,
+        /// IPv6 snapshot containing only `if_index == 0` entries (exercises
+        /// default-interface IPv6 fallback send and fail-closed `scope_id`).
+        ZeroIfIndexV6,
+    }
+
+    impl FuzzMdnsIfProfile {
+        /// Map a raw byte to a [`FuzzMdnsIfProfile`].
+        pub const fn from_u8(raw: u8) -> Self {
+            match raw % 7 {
+                0 => Self::DualStack,
+                1 => Self::Ipv4Only,
+                2 => Self::Ipv6Only,
+                3 => Self::Empty,
+                4 => Self::MultiIfCapAndUpgrade,
+                5 => Self::AmbiguousOverlap,
+                _ => Self::ZeroIfIndexV6,
+            }
+        }
+    }
+
+    /// Parameters for one deterministic virtual-clock mDNS driver fuzz run.
+    #[derive(Clone, Debug)]
+    pub struct FuzzMdnsScenario {
+        pub if_profile: FuzzMdnsIfProfile,
+        pub v4_mode: FuzzMdnsReplyMode,
+        pub v6_mode: FuzzMdnsReplyMode,
+        pub unicast_mode: FuzzDnsReplyMode,
+        pub host_variant: u8,
+        pub family_sel: u8,
+        pub port: u16,
+        pub timeout_ms: u64,
+        pub overall_deadline_ms: Option<u64>,
+        pub enable_cache: bool,
+        pub second_lookup_refresh_if: bool,
+        pub fail_bind_v4: bool,
+        pub fail_bind_v6: bool,
+        pub fail_set_if_v4: bool,
+        pub fail_set_if_v6: bool,
+        pub drive_stream: bool,
+        pub drop_stream_after_polls: Option<u8>,
+    }
+
+    struct SimMdnsConfig {
+        interfaces: Option<MdnsInterfaceSnapshot>,
+        v4_mode: FuzzMdnsReplyMode,
+        v6_mode: FuzzMdnsReplyMode,
+        v6_peer_scope_id: u32,
+        fail_bind_v4: bool,
+        fail_bind_v6: bool,
+        fail_set_if_v4: bool,
+        fail_set_if_v6: bool,
+    }
+
+    impl Default for SimMdnsConfig {
+        fn default() -> Self {
+            Self {
+                interfaces: None,
+                v4_mode: FuzzMdnsReplyMode::Timeout,
+                v6_mode: FuzzMdnsReplyMode::Timeout,
+                v6_peer_scope_id: 22,
+                fail_bind_v4: false,
+                fail_bind_v6: false,
+                fail_set_if_v4: false,
+                fail_set_if_v6: false,
+            }
+        }
+    }
+
     struct SimState {
         now: Instant,
         active_udp_sockets: usize,
+        active_mdns_sockets: usize,
         active_timers: usize,
         active_route_probes: usize,
         next_timer_deadline: Option<Instant>,
         servers: Vec<FuzzDnsServerSpec>,
         udp_queries_seen: usize,
         tcp_queries_seen: usize,
+        mdns_queries_seen: usize,
+        mdns: SimMdnsConfig,
     }
 
     impl SimState {
@@ -5941,12 +6090,15 @@ pub(crate) mod fuzz_harness {
             Self {
                 now: base,
                 active_udp_sockets: 0,
+                active_mdns_sockets: 0,
                 active_timers: 0,
                 active_route_probes: 0,
                 next_timer_deadline: None,
                 servers: Vec::new(),
                 udp_queries_seen: 0,
                 tcp_queries_seen: 0,
+                mdns_queries_seen: 0,
+                mdns: SimMdnsConfig::default(),
             }
         }
 
@@ -6058,6 +6210,10 @@ pub(crate) mod fuzz_harness {
         remaining_send_eintr: u8,
         short_send: bool,
         populated: bool,
+        is_mdns: bool,
+        mdns_family: IpFamily,
+        mdns_mode: FuzzMdnsReplyMode,
+        mdns_responses: VecDeque<Result<(Vec<u8>, SocketAddr), io::ErrorKind>>,
     }
 
     impl SimUdpSocket {
@@ -6077,6 +6233,28 @@ pub(crate) mod fuzz_harness {
                 remaining_send_eintr,
                 short_send,
                 populated: false,
+                is_mdns: false,
+                mdns_family: IpFamily::V4,
+                mdns_mode: FuzzMdnsReplyMode::Timeout,
+                mdns_responses: VecDeque::new(),
+            }
+        }
+
+        fn open_mdns(family: IpFamily, mdns_mode: FuzzMdnsReplyMode) -> Self {
+            with_sim(|sim| {
+                sim.active_mdns_sockets = sim.active_mdns_sockets.saturating_add(1);
+            });
+            Self {
+                server: SocketAddr::from((Ipv4Addr::UNSPECIFIED, DEFAULT_MDNS_PORT)),
+                mode: FuzzDnsReplyMode::Timeout,
+                responses: VecDeque::new(),
+                remaining_send_eintr: 0,
+                short_send: false,
+                populated: false,
+                is_mdns: true,
+                mdns_family: family,
+                mdns_mode,
+                mdns_responses: VecDeque::new(),
             }
         }
     }
@@ -6084,7 +6262,11 @@ pub(crate) mod fuzz_harness {
     impl Drop for SimUdpSocket {
         fn drop(&mut self) {
             with_sim(|sim| {
-                sim.active_udp_sockets = sim.active_udp_sockets.saturating_sub(1);
+                if self.is_mdns {
+                    sim.active_mdns_sockets = sim.active_mdns_sockets.saturating_sub(1);
+                } else {
+                    sim.active_udp_sockets = sim.active_udp_sockets.saturating_sub(1);
+                }
             });
         }
     }
@@ -6193,6 +6375,99 @@ pub(crate) mod fuzz_harness {
                 Some(Err(kind)) => (Err(io::Error::new(kind, "fuzz udp recv err")), buf),
                 None => std::future::pending().await,
             }
+        }
+
+        async fn mdns_bind(family: IpFamily) -> io::Result<Self::UdpSocket> {
+            let (fail, mode) = with_sim(|sim| match family {
+                IpFamily::V4 => (sim.mdns.fail_bind_v4, sim.mdns.v4_mode.clone()),
+                IpFamily::V6 => (sim.mdns.fail_bind_v6, sim.mdns.v6_mode.clone()),
+            });
+            if fail {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "fuzz mdns bind failure",
+                ));
+            }
+            Ok(SimUdpSocketHandle(RefCell::new(SimUdpSocket::open_mdns(
+                family, mode,
+            ))))
+        }
+
+        fn mdns_set_multicast_if_v4(_sock: &Self::UdpSocket, _iface: Ipv4Addr) -> io::Result<()> {
+            if with_sim(|sim| sim.mdns.fail_set_if_v4) {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "fuzz set_multicast_if_v4 failure",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        fn mdns_set_multicast_if_v6(_sock: &Self::UdpSocket, _if_index: u32) -> io::Result<()> {
+            if with_sim(|sim| sim.mdns.fail_set_if_v6) {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "fuzz set_multicast_if_v6 failure",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+
+        async fn mdns_send_to(
+            sock: &Self::UdpSocket,
+            packet: Vec<u8>,
+            _target: SocketAddr,
+        ) -> (io::Result<usize>, Vec<u8>) {
+            let mut st = sock.0.borrow_mut();
+            if let FuzzMdnsReplyMode::SendErrOrShort { short } = st.mdns_mode {
+                return if short {
+                    (Ok(packet.len().saturating_sub(1)), packet)
+                } else {
+                    (
+                        Err(io::Error::new(
+                            io::ErrorKind::NetworkUnreachable,
+                            "fuzz mdns send err",
+                        )),
+                        packet,
+                    )
+                };
+            }
+            if !st.populated {
+                st.populated = true;
+                with_sim(|sim| {
+                    sim.mdns_queries_seen = sim.mdns_queries_seen.saturating_add(1);
+                });
+                let (family, mode, v6_scope) = (
+                    st.mdns_family,
+                    st.mdns_mode.clone(),
+                    with_sim(|sim| sim.mdns.v6_peer_scope_id),
+                );
+                populate_mdns_responses(&mut st.mdns_responses, &packet, &mode, family, v6_scope);
+            }
+            (Ok(packet.len()), packet)
+        }
+
+        async fn mdns_recv_from(
+            sock: &Self::UdpSocket,
+            mut buf: Vec<u8>,
+        ) -> (io::Result<(usize, SocketAddr)>, Vec<u8>) {
+            let next = sock.0.borrow_mut().mdns_responses.pop_front();
+            match next {
+                Some(Ok((bytes, from))) => {
+                    buf.clear();
+                    buf.extend_from_slice(&bytes);
+                    let len = bytes.len();
+                    (Ok((len, from)), buf)
+                }
+                Some(Err(kind)) => (Err(io::Error::new(kind, "fuzz mdns recv err")), buf),
+                None => std::future::pending().await,
+            }
+        }
+
+        fn mdns_interfaces_override() -> Option<MdnsInterfaceSnapshot> {
+            with_sim(|sim| sim.mdns.interfaces.clone())
         }
 
         async fn probe_route(destination: SocketAddr) -> Option<SourceAddressInfo> {
@@ -6712,9 +6987,10 @@ pub(crate) mod fuzz_harness {
             drop(stream);
         }
 
-        let (leaked_sockets, leaked_timers, leaked_probes) = with_sim(|sim| {
+        let (leaked_sockets, leaked_mdns, leaked_timers, leaked_probes) = with_sim(|sim| {
             (
                 sim.active_udp_sockets,
+                sim.active_mdns_sockets,
                 sim.active_timers,
                 sim.active_route_probes,
             )
@@ -6724,12 +7000,713 @@ pub(crate) mod fuzz_harness {
             "engine leaked {leaked_sockets} UDP socket(s) after teardown"
         );
         assert_eq!(
+            leaked_mdns, 0,
+            "engine leaked {leaked_mdns} mDNS socket(s) after teardown"
+        );
+        assert_eq!(
             leaked_timers, 0,
             "engine leaked {leaked_timers} sleep timer(s) after teardown"
         );
         assert_eq!(
             leaked_probes, 0,
             "engine leaked {leaked_probes} route probe(s) after teardown"
+        );
+    }
+
+    fn build_mdns_if_snapshot(profile: FuzzMdnsIfProfile) -> MdnsInterfaceSnapshot {
+        match profile {
+            FuzzMdnsIfProfile::DualStack => MdnsInterfaceSnapshot {
+                ipv4: vec![Ipv4Subnet {
+                    addr: Ipv4Addr::new(192, 168, 1, 10),
+                    prefix_len: 24,
+                    if_index: 2,
+                    ipv6_scope_id: 22,
+                }],
+                ipv6: vec![Ipv6Prefix {
+                    addr: Ipv6Addr::new(0x2001, 0x0db8, 0xabcd, 0, 0, 0, 0, 1),
+                    prefix_len: 64,
+                    if_index: 22,
+                }],
+            },
+            FuzzMdnsIfProfile::Ipv4Only => MdnsInterfaceSnapshot {
+                ipv4: vec![Ipv4Subnet {
+                    addr: Ipv4Addr::new(192, 168, 1, 10),
+                    prefix_len: 24,
+                    if_index: 2,
+                    ipv6_scope_id: 0,
+                }],
+                ipv6: Vec::new(),
+            },
+            FuzzMdnsIfProfile::Ipv6Only => MdnsInterfaceSnapshot {
+                ipv4: Vec::new(),
+                ipv6: vec![Ipv6Prefix {
+                    addr: Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+                    prefix_len: 64,
+                    if_index: 22,
+                }],
+            },
+            FuzzMdnsIfProfile::Empty => MdnsInterfaceSnapshot::default(),
+            FuzzMdnsIfProfile::MultiIfCapAndUpgrade => {
+                let mut ipv4 = vec![
+                    Ipv4Subnet {
+                        addr: Ipv4Addr::new(169, 254, 1, 10),
+                        prefix_len: 16,
+                        if_index: 2,
+                        ipv6_scope_id: 22,
+                    },
+                    Ipv4Subnet {
+                        addr: Ipv4Addr::new(192, 168, 1, 10),
+                        prefix_len: 24,
+                        if_index: 2,
+                        ipv6_scope_id: 22,
+                    },
+                ];
+                let mut ipv6 = Vec::new();
+                for i in 0..70u32 {
+                    ipv4.push(Ipv4Subnet {
+                        addr: Ipv4Addr::new(10, 0, (i / 255) as u8, (i % 254 + 1) as u8),
+                        prefix_len: 24,
+                        if_index: i + 10,
+                        ipv6_scope_id: i + 100,
+                    });
+                    ipv6.push(Ipv6Prefix {
+                        addr: Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, (i as u16) + 1),
+                        prefix_len: 64,
+                        if_index: i + 100,
+                    });
+                }
+                MdnsInterfaceSnapshot { ipv4, ipv6 }
+            }
+            FuzzMdnsIfProfile::AmbiguousOverlap => MdnsInterfaceSnapshot {
+                ipv4: vec![
+                    Ipv4Subnet {
+                        addr: Ipv4Addr::new(192, 168, 1, 10),
+                        prefix_len: 24,
+                        if_index: 2,
+                        ipv6_scope_id: 22,
+                    },
+                    Ipv4Subnet {
+                        addr: Ipv4Addr::new(192, 168, 1, 20),
+                        prefix_len: 24,
+                        if_index: 3,
+                        ipv6_scope_id: 33,
+                    },
+                ],
+                ipv6: vec![
+                    Ipv6Prefix {
+                        addr: Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+                        prefix_len: 64,
+                        if_index: 22,
+                    },
+                    Ipv6Prefix {
+                        addr: Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2),
+                        prefix_len: 128,
+                        if_index: 33,
+                    },
+                ],
+            },
+            FuzzMdnsIfProfile::ZeroIfIndexV6 => MdnsInterfaceSnapshot {
+                ipv4: Vec::new(),
+                ipv6: vec![Ipv6Prefix {
+                    addr: Ipv6Addr::new(0x2001, 0x0db8, 0xabcd, 0, 0, 0, 0, 1),
+                    prefix_len: 64,
+                    if_index: 0,
+                }],
+            },
+        }
+    }
+
+    fn mdns_peer_for(family: IpFamily, port: u16, v6_scope_id: u32) -> SocketAddr {
+        match family {
+            IpFamily::V4 => SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), port),
+            IpFamily::V6 => SocketAddr::V6(std::net::SocketAddrV6::new(
+                Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0x50),
+                port,
+                0,
+                v6_scope_id,
+            )),
+        }
+    }
+
+    fn build_mdns_reply(
+        query_wire: &[u8],
+        mode: &FuzzMdnsReplyMode,
+        family: IpFamily,
+        v6_scope_id: u32,
+    ) -> Option<(Vec<u8>, SocketAddr)> {
+        let on_link = mdns_peer_for(family, DEFAULT_MDNS_PORT, v6_scope_id);
+        if let FuzzMdnsReplyMode::RawBytes(raw) = mode {
+            return Some((
+                raw[..raw.len().min(MDNS_MAX_RECV_BUF_LEN)].to_vec(),
+                on_link,
+            ));
+        }
+        let req = decode_message(query_wire, WireMode::Multicast).ok()?;
+        let mut q = req.questions.first()?.clone();
+        let mut header = Header {
+            id: req.header.id,
+            qr: true,
+            opcode: Opcode::Query,
+            aa: true,
+            tc: false,
+            rd: false,
+            ra: false,
+            z: false,
+            ad: false,
+            cd: false,
+            rcode: Rcode::NoError,
+            qdcount: 1,
+            ancount: 0,
+            nscount: 0,
+            arcount: 0,
+        };
+        let mut answers = Vec::new();
+        let mut authorities = Vec::new();
+        let mut from = on_link;
+
+        match mode {
+            FuzzMdnsReplyMode::ValidAnswer {
+                ttl,
+                last_octet,
+                link_local_v6,
+                cache_flush,
+                flip_case,
+            } => {
+                if *flip_case {
+                    q.qname = q.qname.apply_0x20_bits(&[0xFF]);
+                }
+                let rdata = match q.qtype {
+                    RecordType::Aaaa if *link_local_v6 => Rdata::Aaaa(Ipv6Addr::new(
+                        0xfe80,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        u16::from((*last_octet).max(1)),
+                    )),
+                    RecordType::Aaaa => Rdata::Aaaa(Ipv6Addr::new(
+                        0x2001,
+                        0x0db8,
+                        0xabcd,
+                        0,
+                        0,
+                        0,
+                        0,
+                        u16::from((*last_octet).max(1)),
+                    )),
+                    _ => Rdata::A(Ipv4Addr::new(192, 168, 1, (*last_octet).max(1))),
+                };
+                answers.push(
+                    Record::new(q.qname.clone(), DnsClass::In, *ttl, rdata)
+                        .with_cache_flush(*cache_flush),
+                );
+            }
+            FuzzMdnsReplyMode::MultiRecord { ttl, count } => {
+                let n = (*count).clamp(1, 8);
+                for idx in 1..=n {
+                    let rdata = match q.qtype {
+                        RecordType::Aaaa => Rdata::Aaaa(Ipv6Addr::new(
+                            0xfe80,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            u16::from(idx) + 10,
+                        )),
+                        _ => Rdata::A(Ipv4Addr::new(192, 168, 1, idx + 10)),
+                    };
+                    answers.push(Record::new(q.qname.clone(), DnsClass::In, *ttl, rdata));
+                }
+            }
+            FuzzMdnsReplyMode::NsecNegative {
+                in_authority,
+                ttl,
+                include_nsec_bit,
+                include_cname_bit,
+            } => {
+                let mut types = vec![if q.qtype == RecordType::A {
+                    RecordType::Aaaa
+                } else {
+                    RecordType::A
+                }];
+                if *include_nsec_bit {
+                    types.push(RecordType::Nsec);
+                }
+                if *include_cname_bit {
+                    types.push(RecordType::Cname);
+                }
+                let rr = Record::new(
+                    q.qname.clone(),
+                    DnsClass::In,
+                    *ttl,
+                    Rdata::Nsec(NsecRecord::from_types(q.qname.clone(), &types)),
+                );
+                if *in_authority {
+                    authorities.push(rr);
+                } else {
+                    answers.push(rr);
+                }
+            }
+            FuzzMdnsReplyMode::ContradictoryAnswerAndNsec { ttl } => {
+                let (ans_rdata, other_type) = match q.qtype {
+                    RecordType::Aaaa => (
+                        Rdata::Aaaa(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 77)),
+                        RecordType::A,
+                    ),
+                    _ => (Rdata::A(Ipv4Addr::new(192, 168, 1, 77)), RecordType::Aaaa),
+                };
+                answers.push(Record::new(q.qname.clone(), DnsClass::In, *ttl, ans_rdata));
+                answers.push(Record::new(
+                    q.qname.clone(),
+                    DnsClass::In,
+                    (*ttl).max(1),
+                    Rdata::Nsec(NsecRecord::from_types(q.qname.clone(), &[other_type])),
+                ));
+            }
+            FuzzMdnsReplyMode::CnameToLocal { hops, loop_back } => {
+                let n = usize::from((*hops).clamp(1, 5));
+                let mut cur = q.qname.clone();
+                for idx in 0..n {
+                    let target_s = if *loop_back && idx + 1 == n {
+                        q.qname.to_fqdn()
+                    } else {
+                        format!("hop{idx}.local.")
+                    };
+                    let target = Name::from_ascii(&target_s).ok()?;
+                    answers.push(Record::new(
+                        cur,
+                        DnsClass::In,
+                        10,
+                        Rdata::Cname(target.clone()),
+                    ));
+                    cur = target;
+                }
+                if !*loop_back {
+                    answers.push(Record::new(
+                        cur,
+                        DnsClass::In,
+                        10,
+                        match q.qtype {
+                            RecordType::Aaaa => {
+                                Rdata::Aaaa(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 88))
+                            }
+                            _ => Rdata::A(Ipv4Addr::new(192, 168, 1, 88)),
+                        },
+                    ));
+                }
+            }
+            FuzzMdnsReplyMode::CnameToUnicast { last_octet } => {
+                let target = Name::from_ascii("unicast.test.").ok()?;
+                answers.push(Record::new(
+                    q.qname.clone(),
+                    DnsClass::In,
+                    10,
+                    Rdata::Cname(target),
+                ));
+                let _ = last_octet;
+            }
+            FuzzMdnsReplyMode::SpoofedPort { wrong_port } => {
+                let port = if *wrong_port == DEFAULT_MDNS_PORT {
+                    5354
+                } else {
+                    *wrong_port
+                };
+                from = mdns_peer_for(family, port, v6_scope_id);
+                answers.push(Record::new(
+                    q.qname.clone(),
+                    DnsClass::In,
+                    10,
+                    Rdata::A(Ipv4Addr::new(192, 168, 1, 91)),
+                ));
+            }
+            FuzzMdnsReplyMode::OffLinkSource { variant } => {
+                from = match variant % 4 {
+                    0 => SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), DEFAULT_MDNS_PORT),
+                    1 => SocketAddr::V6(std::net::SocketAddrV6::new(
+                        Ipv6Addr::new(0x2001, 0x0db8, 0xbeef, 0, 0, 0, 0, 1),
+                        DEFAULT_MDNS_PORT,
+                        0,
+                        0,
+                    )),
+                    2 => SocketAddr::new(
+                        IpAddr::V6(Ipv4Addr::new(192, 168, 1, 99).to_ipv6_mapped()),
+                        DEFAULT_MDNS_PORT,
+                    ),
+                    _ => SocketAddr::V6(std::net::SocketAddrV6::new(
+                        Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0xdead),
+                        DEFAULT_MDNS_PORT,
+                        0,
+                        12, // excluded VPN scope_id
+                    )),
+                };
+                answers.push(Record::new(
+                    q.qname.clone(),
+                    DnsClass::In,
+                    10,
+                    Rdata::A(Ipv4Addr::new(192, 168, 1, 92)),
+                ));
+            }
+            FuzzMdnsReplyMode::BadHeader {
+                qr_false,
+                tc,
+                opcode,
+                rcode,
+            } => {
+                header.qr = !*qr_false;
+                header.tc = *tc;
+                header.opcode = match opcode % 3 {
+                    0 => Opcode::Query,
+                    1 => Opcode::IQuery,
+                    _ => Opcode::Status,
+                };
+                header.rcode = match rcode % 4 {
+                    0 => Rcode::NoError,
+                    1 => Rcode::NxDomain,
+                    2 => Rcode::ServFail,
+                    _ => Rcode::Refused,
+                };
+            }
+            _ => return None,
+        }
+
+        header.ancount = answers.len() as u16;
+        header.nscount = authorities.len() as u16;
+        let msg = Message {
+            header,
+            questions: vec![q],
+            answers,
+            authorities,
+            additionals: Vec::new(),
+            edns: None,
+        };
+        Some((
+            encode_message_compressed(&msg, WireMode::Multicast).ok()?,
+            from,
+        ))
+    }
+
+    fn populate_mdns_responses(
+        out: &mut VecDeque<Result<(Vec<u8>, SocketAddr), io::ErrorKind>>,
+        query_wire: &[u8],
+        mode: &FuzzMdnsReplyMode,
+        family: IpFamily,
+        v6_scope_id: u32,
+    ) {
+        match mode {
+            FuzzMdnsReplyMode::Timeout | FuzzMdnsReplyMode::SendErrOrShort { .. } => {}
+            FuzzMdnsReplyMode::FatalRecvErr => {
+                out.push_back(Err(io::ErrorKind::NetworkDown));
+            }
+            FuzzMdnsReplyMode::SpoofBurstThenAnswer { count, last_octet } => {
+                let burst = usize::from((*count).min(24));
+                for i in 0..burst {
+                    if i % 3 == 0 {
+                        if let Some(bad) = build_mdns_reply(
+                            query_wire,
+                            &FuzzMdnsReplyMode::OffLinkSource { variant: i as u8 },
+                            family,
+                            v6_scope_id,
+                        ) {
+                            out.push_back(Ok(bad));
+                        }
+                    } else if i % 3 == 1 {
+                        if let Some(bad) = build_mdns_reply(
+                            query_wire,
+                            &FuzzMdnsReplyMode::SpoofedPort { wrong_port: 5354 },
+                            family,
+                            v6_scope_id,
+                        ) {
+                            out.push_back(Ok(bad));
+                        }
+                    } else if let Some(bad) = build_mdns_reply(
+                        query_wire,
+                        &FuzzMdnsReplyMode::BadHeader {
+                            qr_false: false,
+                            tc: true,
+                            opcode: 0,
+                            rcode: 0,
+                        },
+                        family,
+                        v6_scope_id,
+                    ) {
+                        out.push_back(Ok(bad));
+                    }
+                }
+                if let Some(good) = build_mdns_reply(
+                    query_wire,
+                    &FuzzMdnsReplyMode::ValidAnswer {
+                        ttl: 120,
+                        last_octet: *last_octet,
+                        link_local_v6: family == IpFamily::V6,
+                        cache_flush: true,
+                        flip_case: true,
+                    },
+                    family,
+                    v6_scope_id,
+                ) {
+                    out.push_back(Ok(good));
+                }
+            }
+            FuzzMdnsReplyMode::TransientRecvErrThenAnswer { count, last_octet } => {
+                for i in 0..(*count).min(18) {
+                    let kind = match i % 3 {
+                        0 => io::ErrorKind::Interrupted,
+                        1 => io::ErrorKind::ConnectionReset,
+                        _ => io::ErrorKind::ConnectionRefused,
+                    };
+                    out.push_back(Err(kind));
+                }
+                if let Some(good) = build_mdns_reply(
+                    query_wire,
+                    &FuzzMdnsReplyMode::ValidAnswer {
+                        ttl: 10,
+                        last_octet: *last_octet,
+                        link_local_v6: family == IpFamily::V6,
+                        cache_flush: false,
+                        flip_case: false,
+                    },
+                    family,
+                    v6_scope_id,
+                ) {
+                    out.push_back(Ok(good));
+                }
+            }
+            other => {
+                if let Some(pair) = build_mdns_reply(query_wire, other, family, v6_scope_id) {
+                    out.push_back(Ok(pair));
+                }
+            }
+        }
+    }
+
+    /// Drive `run_resolve::<FuzzDnsTransport>` and
+    /// `drive_endpoints::<FuzzDnsTransport>` over mDNS paths (`MdnsPolicy::Rfc6762`)
+    /// with zero OS sockets, zero threads, and zero wall-clock sleeps.
+    pub fn run_mdns_engine_scenario(scenario: &FuzzMdnsScenario) {
+        let family = match scenario.family_sel % 5 {
+            0 => AddressFamily::Ipv4Only,
+            1 => AddressFamily::Ipv6Only,
+            2 => AddressFamily::PreferIpv4,
+            3 => AddressFamily::PreferIpv6,
+            _ => AddressFamily::Any,
+        };
+        let port = if scenario.port == 0 {
+            443
+        } else {
+            scenario.port
+        };
+        let (host, with_split_route) = match scenario.host_variant % 6 {
+            0 => ("printer.local.", false),
+            1 => ("PRINTER.LOCAL", false),
+            2 => ("10.1.254.169.in-addr.arpa.", false),
+            3 => ("1.0.0.0.b.e.f.ip6.arpa.", false),
+            4 => ("local.", false),
+            _ => ("api.svc.cluster.local.", true),
+        };
+        let base = base_instant();
+        let snapshot_if = build_mdns_if_snapshot(scenario.if_profile);
+        let v6_peer_scope_id = match scenario.if_profile {
+            FuzzMdnsIfProfile::AmbiguousOverlap | FuzzMdnsIfProfile::ZeroIfIndexV6 => 0,
+            _ => 22,
+        };
+        with_sim(|sim| {
+            *sim = SimState::new(base);
+            sim.servers = vec![FuzzDnsServerSpec {
+                is_tcp: false,
+                invalid_target: false,
+                udp_mode: scenario.unicast_mode.clone(),
+                tcp_mode: FuzzDnsReplyMode::Timeout,
+            }];
+            sim.mdns = SimMdnsConfig {
+                interfaces: Some(snapshot_if),
+                v4_mode: scenario.v4_mode.clone(),
+                v6_mode: scenario.v6_mode.clone(),
+                v6_peer_scope_id,
+                fail_bind_v4: scenario.fail_bind_v4,
+                fail_bind_v6: scenario.fail_bind_v6,
+                fail_set_if_v4: scenario.fail_set_if_v4,
+                fail_set_if_v6: scenario.fail_set_if_v6,
+            };
+        });
+
+        let unicast_ns = NameServer::new(
+            SocketAddr::from((Ipv4Addr::new(198, 51, 100, 1), 5300)),
+            NameServerProtocol::Udp,
+        );
+        let max_entries = if scenario.enable_cache { 16 } else { 0 };
+        let mut config = DnsConfig::from_name_servers(vec![unicast_ns.clone()])
+            .with_mdns(MdnsPolicy::Rfc6762)
+            .with_lookup_order([LookupSource::Dns])
+            .with_timeout(Duration::from_millis(scenario.timeout_ms.clamp(10, 1_000)))
+            .with_attempts(2)
+            .with_cache_max_entries(max_entries);
+        if with_split_route
+            && let Ok(route) = DomainRoute::new("svc.cluster.local.", vec![unicast_ns])
+        {
+            config = config.with_domain_route(route);
+        }
+        let state = DnsResolverState::from_snapshot_for_harness(
+            SystemConfigSnapshot {
+                config,
+                hosts: Default::default(),
+            },
+            max_entries,
+        );
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let deadline = scenario
+            .overall_deadline_ms
+            .map(|ms| base + Duration::from_millis(ms.clamp(0, 3_000)));
+
+        let rounds = if scenario.second_lookup_refresh_if {
+            2
+        } else {
+            1
+        };
+        for round in 0..rounds {
+            if round == 1 {
+                // Simulate interface snapshot refresh + advancing past 10s clamp.
+                with_sim(|sim| {
+                    sim.mdns.interfaces =
+                        Some(build_mdns_if_snapshot(FuzzMdnsIfProfile::DualStack));
+                    sim.mdns.v6_peer_scope_id = 22;
+                    if let Some(next) = sim
+                        .now
+                        .checked_add(Duration::from_secs(u64::from(MAX_MDNS_CACHE_TTL_SECS) + 1))
+                    {
+                        sim.now = next;
+                    }
+                });
+            }
+            let round_deadline = if round == 1 {
+                deadline.map(|_| sim_now() + Duration::from_millis(1_500))
+            } else {
+                deadline
+            };
+
+            if !scenario.drive_stream {
+                let req = ResolveRequest::new(host, port)
+                    .with_address_family(family)
+                    .with_deadline(round_deadline);
+                let mut fut = Box::pin(run_resolve::<FuzzDnsTransport>(
+                    Arc::clone(&state),
+                    req,
+                    None,
+                ));
+                let mut outcome = None;
+                for _ in 0..MAX_POLL_STEPS {
+                    match fut.as_mut().poll(&mut cx) {
+                        Poll::Ready(res) => {
+                            outcome = Some(res);
+                            break;
+                        }
+                        Poll::Pending => {
+                            let _ = advance_sim_to_next_timer();
+                        }
+                    }
+                }
+                drop(fut);
+                let res = outcome;
+                assert!(
+                    res.is_some(),
+                    "mDNS run_resolve failed to terminate within {MAX_POLL_STEPS} polls"
+                );
+                if let Some(Ok(addrs)) = res {
+                    assert!(!addrs.is_empty(), "mDNS run_resolve returned empty Ok");
+                    verify_addr_consistency(&addrs, port, family);
+                    if scenario.if_profile == FuzzMdnsIfProfile::AmbiguousOverlap && round == 0 {
+                        for addr in &addrs {
+                            if let SocketAddr::V6(v6) = addr
+                                && is_ipv6_link_local(*v6.ip())
+                            {
+                                assert_eq!(
+                                    v6.scope_id(),
+                                    0,
+                                    "ambiguous overlap snapshot fabricated scope_id {}",
+                                    v6.scope_id()
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                let query = EndpointQuery {
+                    host: host.to_owned(),
+                    port,
+                    address_family: family,
+                    selection: EndpointSelection::Initial,
+                    deadline: round_deadline,
+                };
+                let mut stream = drive_endpoints::<FuzzDnsTransport>(Arc::clone(&state), query);
+                let mut finished = false;
+                let drop_at = scenario
+                    .drop_stream_after_polls
+                    .map(|n| usize::from(n % 12));
+                for step in 0..MAX_POLL_STEPS {
+                    if drop_at == Some(step) {
+                        break;
+                    }
+                    match Pin::new(&mut stream).poll_next(&mut cx) {
+                        Poll::Ready(Some(Ok(answer))) => {
+                            if let crate::endpoint_discovery::types::EndpointOutcome::Addresses(
+                                addrs,
+                            ) = &answer.outcome
+                            {
+                                verify_addr_consistency(addrs, port, family);
+                            }
+                        }
+                        Poll::Ready(Some(Err(_))) => {}
+                        Poll::Ready(None) => {
+                            finished = true;
+                            break;
+                        }
+                        Poll::Pending => {
+                            let _ = advance_sim_to_next_timer();
+                        }
+                    }
+                }
+                if finished {
+                    assert!(
+                        Pin::new(&mut stream).poll_next(&mut cx).is_ready(),
+                        "completed mDNS endpoint stream returned Pending after None"
+                    );
+                } else {
+                    assert!(
+                        drop_at.is_some(),
+                        "mDNS drive_endpoints failed to terminate within {MAX_POLL_STEPS} polls"
+                    );
+                }
+                drop(stream);
+            }
+        }
+
+        let (leaked_sockets, leaked_mdns, leaked_timers, leaked_probes) = with_sim(|sim| {
+            (
+                sim.active_udp_sockets,
+                sim.active_mdns_sockets,
+                sim.active_timers,
+                sim.active_route_probes,
+            )
+        });
+        assert_eq!(
+            leaked_sockets, 0,
+            "mDNS engine leaked {leaked_sockets} UDP socket(s)"
+        );
+        assert_eq!(
+            leaked_mdns, 0,
+            "mDNS engine leaked {leaked_mdns} mDNS socket(s)"
+        );
+        assert_eq!(
+            leaked_timers, 0,
+            "mDNS engine leaked {leaked_timers} timer(s)"
+        );
+        assert_eq!(
+            leaked_probes, 0,
+            "mDNS engine leaked {leaked_probes} route probe(s)"
         );
     }
 }

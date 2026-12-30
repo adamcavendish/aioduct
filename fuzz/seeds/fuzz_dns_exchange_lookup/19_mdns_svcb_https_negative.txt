@@ -1,0 +1,3 @@
+@mdns-svcb
+# RFC 9460 HTTPS ServiceBinding over mDNS (NSEC negative, fe80:: suppression, AliasMode cross-scope)
+svc.local. edge.example.test.

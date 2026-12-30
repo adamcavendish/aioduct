@@ -1,0 +1,3 @@
+@mdns-nsec
+# Synthesized RFC 6762 s6.1 NSEC negative proof (Answer/Authority, NSEC/CNAME bit, multi-window)
+sensor.local. 120 11 0 1 0

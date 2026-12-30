@@ -118,13 +118,19 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   lists, OpenBSD `lookup`, IPv6 `%zone` and macOS trailing-dot ports, RFC 3879
   site-local IPv6 filtering, BOM/CRLF handling, and canonical deduplication.
 - `fuzz_dns_exchange_lookup`: fuzzes internal Sans-IO DNS state machines
-  (`ExchangeMachine`, `LookupMachine`, `DnsCache`, and `ServerTracker`) under
-  deterministic synthetic time and deterministic `SeededDnsRng` with raw wire
-  packets and structure-aware scripts verifying bounded stepping, RFC 5452
-  TxId/0x20/peer-address validation, `TC=1` UDP-to-TCP fallback, EDNS0
-  `FORMERR`/`BADVERS`/`NOTIMP` downgrade, CNAME hop cap (<= 8) and loop
-  detection, RFC 7686 `.onion.` zero-wire-leak, RFC 2308 negative caching, and
-  RFC 8767 serve-stale fallback.
+  (`ExchangeMachine`, `LookupMachine`, `DnsCache`, `ServerTracker`, and
+  `dns::mdns`) under deterministic synthetic time and deterministic
+  `SeededDnsRng` with raw wire packets and structure-aware scripts verifying
+  bounded stepping, RFC 5452 TxId/0x20/peer-address validation, `TC=1`
+  UDP-to-TCP fallback, EDNS0 `FORMERR`/`BADVERS`/`NOTIMP` downgrade, CNAME hop
+  cap (<= 8) and loop detection, RFC 7686 `.onion.` zero-wire-leak, RFC 2308
+  negative caching, RFC 8767 serve-stale fallback, and RFC 6762 one-shot
+  Multicast DNS (`.local.` / `254.169.in-addr.arpa.` / `{8,9,a,b}.e.f.ip6.arpa.`
+  routing, `MdnsInterfaceSnapshot` local-link/scope validation, KAME link-local
+  normalization, synthesized `NSEC` negative proofs and contradiction
+  rejection, `CacheScope::Mdns` `<= 10s` TTL clamping and `TTL == 0` goodbye
+  non-retention, cross-scope `CNAME`/`ServiceBinding` isolation, and split-DNS
+  precedence over mDNS).
 - `fuzz_dnssec_validator`: fuzzes internal Sans-IO `aioduct::dns::dnssec`
   (RFC 4033/4034/4035/4509/5155/5702/6605/6672/6840/8080/8624/9276): base32hex
   roundtrips, RFC 3110 RSA DNSKEY component parsing, DS digest/algorithm
@@ -311,14 +317,19 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   bounded shutdown eviction, single-flight leader-cancel wakeups, and LRU/TTL
   bounds.
 - `fuzz_dns_engine_and_doh_pool`: fuzzes internal `aioduct::dns::driver::engine`
-  (`run_resolve`, `drive_endpoints`) over a deterministic virtual-clock
-  in-memory `DnsTransport` and `aioduct::dns::driver::pool::doh` (HTTP/1.1
-  keep-alive, inline HTTP/2, and multiplexed pooled HTTP/2 over zero-TLS
-  `doh_http` helpers) over deterministic chunked/fault-injecting duplex
-  streams verifying bounded polling termination, `MAX_CONSECUTIVE_UDP_CYCLES`
-  burst handling, `TC=1` TCP fallback, RFC 8484 §5.2 framing/status/media-type/
-  65,535-byte cap enforcement, single-stream `RST_STREAM` isolation, `GOAWAY`
-  and idle-timeout eviction, and zero leaked sockets, timers, or handles.
+  (`run_resolve`, `drive_endpoints`, including RFC 6762 dual-stack mDNS
+  multicast/unicast paths, multi-interface caps and `169.254/16` LAN upgrades,
+  off-link/wrong-port spoof bursts, synthesized `NSEC` caching and
+  contradictions, ambiguous `fe80::` `scope_id` fail-closed handling,
+  single-stack bind failures, transient receive errors, short sends, and
+  interface snapshot refreshes) over a deterministic virtual-clock in-memory
+  `DnsTransport` and `aioduct::dns::driver::pool::doh` (HTTP/1.1 keep-alive,
+  inline HTTP/2, and multiplexed pooled HTTP/2 over zero-TLS `doh_http` helpers)
+  over deterministic chunked/fault-injecting duplex streams verifying bounded
+  polling termination, `MAX_CONSECUTIVE_UDP_CYCLES` burst handling, `TC=1` TCP
+  fallback, RFC 8484 §5.2 framing/status/media-type/65,535-byte cap
+  enforcement, single-stream `RST_STREAM` isolation, `GOAWAY` and idle-timeout
+  eviction, and zero leaked sockets, timers, or handles.
 - `fuzz_client_execute_machine`: fuzzes internal Sans-IO
   `aioduct::client::execute_machine` (`ExecuteMachine`) and
   `aioduct::client::replay` (`FinalizedRequestState`, `StaleReplayBudget`,
