@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Wake, Waker};
 use std::time::{Duration, Instant};
 
-use aioduct::H3UdpSocketFactory;
+use aioduct::{
+    H3UdpSocket, H3UdpSocketFactory, UdpRecvMeta, UdpTransmit as Transmit, runtime::TokioRuntime,
+    wrap_h3_udp_socket,
+};
 use aioduct_dpdk::{
     AioductDpdkError, DpdkWorker, FlowHook, HybridH3SocketFactory, HybridUdpSocket, NoopFlowHook,
     PollMode,
@@ -16,7 +19,6 @@ use aioduct_dpdk_net::{
     SimNetwork, TxPacket, UdpPortTable, UdpPortTableConfig,
 };
 use atomic_waker::AtomicWaker;
-use quinn::{AsyncUdpSocket, Runtime, udp::Transmit};
 
 const A: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 const B: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
@@ -51,70 +53,68 @@ impl Wake for Count {
 }
 
 #[test]
-fn all_pending_quinn_pollers_are_notified_after_tx_drain() {
+fn all_pending_udp_senders_are_notified_after_tx_drain() {
     let (table, s) = small();
     for _ in 0..4 {
         s.try_send(&pkt(B)).unwrap()
     }
     let counts = [Arc::new(Count::default()), Arc::new(Count::default())];
-    let mut pollers = [s.clone().create_io_poller(), s.clone().create_io_poller()];
-    for (p, c) in pollers.iter_mut().zip(&counts) {
+    let mut senders = [s.clone().create_sender(), s.clone().create_sender()];
+    let tx = pkt(B);
+    for (sender, c) in senders.iter_mut().zip(&counts) {
         let w = Waker::from(c.clone());
         assert!(
-            p.as_mut()
-                .poll_writable(&mut Context::from_waker(&w))
+            sender
+                .as_mut()
+                .poll_send(&mut Context::from_waker(&w), &tx)
                 .is_pending()
         );
     }
     assert_eq!(table.drain_tx(&mut vec![], 4), 4);
     let wakes = counts.each_ref().map(|x| x.0.load(SeqCst));
-    assert!(wakes.iter().all(|n| *n > 0), "poller wakes = {wakes:?}");
+    assert!(wakes.iter().all(|n| *n > 0), "sender wakes = {wakes:?}");
 }
 
 #[tokio::test]
 async fn kernel_connection_can_start_while_dpdk_is_full() {
     let (_table, s) = small();
-    let k = quinn::TokioRuntime
-        .wrap_udp_socket(std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
-        .unwrap();
-    let mut kp = k.clone().create_io_poller();
-    std::future::poll_fn(|cx| kp.as_mut().poll_writable(cx))
-        .await
-        .unwrap();
+    let k: Arc<dyn H3UdpSocket> = Arc::from(
+        wrap_h3_udp_socket::<TokioRuntime>(std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+            .unwrap(),
+    );
     let hybrid = Arc::new(HybridUdpSocket::new(
         s,
         k,
         Arc::from(["10.0.0.0/24".parse().unwrap()]),
     ));
-    let mut first = hybrid.clone().create_io_poller();
-    let mut second = hybrid.clone().create_io_poller();
+    let mut first = hybrid.clone().create_sender();
+    let mut second = hybrid.clone().create_sender();
     let mut cx = Context::from_waker(Waker::noop());
+    let dpdk_tx = pkt(B);
     for _ in 0..4 {
-        assert!(first.as_mut().poll_writable(&mut cx).is_ready());
-        hybrid.try_send(&pkt(B)).unwrap()
+        assert!(matches!(
+            first.as_mut().poll_send(&mut cx, &dpdk_tx),
+            std::task::Poll::Ready(Ok(()))
+        ));
     }
-    assert!(first.as_mut().poll_writable(&mut cx).is_ready());
-    assert_eq!(
-        hybrid.try_send(&pkt(B)).unwrap_err().kind(),
-        ErrorKind::WouldBlock
-    );
+    assert!(first.as_mut().poll_send(&mut cx, &dpdk_tx).is_pending());
 
-    // Quinn checks this before try_send, even on an independent connection.
-    let ready = second.as_mut().poll_writable(&mut cx);
+    // An independent connection targeting loopback sends over the kernel path
+    // without blocking behind the full DPDK ring.
     let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut local = pkt(Ipv4Addr::LOCALHOST);
     local.destination = sink.local_addr().unwrap();
-    hybrid.try_send(&local).unwrap();
-    // A retry may move to another executor thread after the failed send.
+    let ready = std::future::poll_fn(|cx| second.as_mut().poll_send(cx, &local)).await;
+    // A retry may move to another executor thread after the blocked send.
     std::thread::spawn(move || {
         let mut cx = Context::from_waker(Waker::noop());
-        assert!(first.as_mut().poll_writable(&mut cx).is_pending());
+        assert!(first.as_mut().poll_send(&mut cx, &dpdk_tx).is_pending());
     })
     .join()
     .unwrap();
     assert!(
-        ready.is_ready(),
-        "second poller = {ready:?} while loopback try_send succeeded"
+        ready.is_ok(),
+        "second sender failed while loopback send should succeed: {ready:?}"
     );
 }
 
@@ -226,12 +226,17 @@ async fn explicit_local_address_is_respected_or_rejected() {
     let worker = sim_worker();
     let factory = HybridH3SocketFactory::new(worker.handle(), vec!["10.0.0.0/24".parse().unwrap()]);
     let requested = Ipv4Addr::LOCALHOST;
-    for result in [
-        factory.bind_exclusive(requested.into(), (B, 443).into()),
-        factory.bind_shared(requested.into()),
-    ] {
-        assert_eq!(result.unwrap_err().kind(), ErrorKind::AddrNotAvailable);
-    }
+    assert_eq!(
+        factory
+            .bind_exclusive(requested.into(), (B, 443).into())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::AddrNotAvailable
+    );
+    assert_eq!(
+        factory.bind_shared(requested.into()).unwrap_err().kind(),
+        ErrorKind::AddrNotAvailable
+    );
 }
 
 #[test]
@@ -259,18 +264,14 @@ fn simulated_tx_checksum_offload_delivers_the_same_udp_payload() {
 }
 
 #[test]
-fn kernel_fallback_uses_the_available_quinn_runtime_or_returns_an_error() {
+fn kernel_fallback_requires_active_tokio_runtime_and_returns_unsupported_outside() {
     let worker = sim_worker();
     let factory = HybridH3SocketFactory::new(worker.handle(), vec![]);
     let fallback = factory.bind_exclusive(
         Ipv4Addr::UNSPECIFIED.into(),
         (Ipv4Addr::LOCALHOST, 443).into(),
     );
-    if quinn::default_runtime().is_some() {
-        fallback.unwrap();
-    } else {
-        assert_eq!(fallback.unwrap_err().kind(), ErrorKind::Unsupported);
-    }
+    assert_eq!(fallback.unwrap_err().kind(), ErrorKind::Unsupported);
 }
 
 #[test]
@@ -305,16 +306,17 @@ fn shutting_down_the_table_wakes_pending_readers_and_writers() {
     for _ in 0..4 {
         socket.try_send(&pkt(B)).unwrap();
     }
-    let mut poller = socket.clone().create_io_poller();
-    assert!(poller.as_mut().poll_writable(&mut cx).is_pending());
+    let mut sender = socket.clone().create_sender();
+    let tx = pkt(B);
+    assert!(sender.as_mut().poll_send(&mut cx, &tx).is_pending());
     let mut buf = [0; 100];
     let mut bufs = [IoSliceMut::new(&mut buf)];
-    let mut meta = [quinn::udp::RecvMeta::default()];
+    let mut meta = [UdpRecvMeta::default()];
     assert!(socket.poll_recv(&mut cx, &mut bufs, &mut meta).is_pending());
     drop(table);
     assert_eq!(count.0.load(SeqCst), 2);
     assert!(
-        matches!(poller.as_mut().poll_writable(&mut cx), Poll::Ready(Err(e)) if e.kind() == ErrorKind::BrokenPipe)
+        matches!(sender.as_mut().poll_send(&mut cx, &tx), Poll::Ready(Err(e)) if e.kind() == ErrorKind::BrokenPipe)
     );
     assert!(
         matches!(socket.poll_recv(&mut cx, &mut bufs, &mut meta), Poll::Ready(Err(e)) if e.kind() == ErrorKind::BrokenPipe)

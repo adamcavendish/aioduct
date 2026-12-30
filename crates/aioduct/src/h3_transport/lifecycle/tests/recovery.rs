@@ -3,11 +3,11 @@ use std::sync::atomic::AtomicUsize;
 use futures_util::StreamExt as _;
 
 use super::*;
-use crate::h3_transport::driver::DriverTermination;
 use crate::h3_transport::test_peer::accept_sse;
 use crate::h3_transport::{
     H3ReplayEvidence, H3SendOutcome, connection_is_unusable, is_endpoint_failure, replay_evidence,
 };
+use crate::quic::driver_state::DriverTermination;
 use crate::{HttpProtocolError, HttpProtocolVersion, QuicCloseKind};
 
 mod cancel;
@@ -333,7 +333,7 @@ async fn partial_headers<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>, end: 
         assert_eq!(a_polls.load(Ordering::SeqCst), 0);
         within::<R, _>(lifecycle.tasks.drained()).await;
         assert!(!pooled.is_ready());
-        let outcome = within::<R, _>(lifecycle.quinn.terminated()).await;
+        let outcome = within::<R, _>(lifecycle.driver.terminated()).await;
         let DriverTermination::Finished(Some(exit)) = &*outcome else {
             panic!("unexpected driver outcome: {outcome:?}");
         };

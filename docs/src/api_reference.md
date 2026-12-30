@@ -96,6 +96,9 @@ All methods return `Result<RequestBuilder<'_, R, C, O, M>>` — the URL is parse
 | `system_proxy()`        | —           | Read proxy from HTTP_PROXY/HTTPS_PROXY/NO_PROXY env vars |
 | `proxy_settings(ProxySettings)` | None | Fine-grained HTTP/HTTPS proxy with bypass rules |
 | `http2(Http2Config)`    | None   | Configure HTTP/2 parameters (window sizes, keepalive, frame size); validated at `build()` (`InvalidConfig` / `ZeroLimit`) |
+| `http3(bool)`           | false  | Enable HTTP/3 over QUIC (`http3` + `rustls` on `SendMode` builders) |
+| `http3_config(Http3Config)` | None | Configure HTTP/3 and QUIC transport parameters (enables HTTP/3; validated at `build()`) |
+| `h3_udp_socket_factory(Arc<dyn H3UdpSocketFactory>)` | None | Supply custom shared/exclusive UDP sockets for HTTP/3 (`http3` + `rustls` on `SendMode` builders; see [HTTP/3](http3.md)) |
 | `adaptive_h2c(bool)` | false | [Probe for HTTP/2](request_dispatch.md#adaptive-cleartext-http2) on ordinary cleartext TCP requests, with HTTP/1.1 fallback |
 | `h2c_probe_ttl(Duration)` | 5 min | Cache adaptive h2c results for requests and forwards; does not enable probing |
 | `auto_tune(AutoTuneConfig)` | Off | Use HTTP/1.1 for known request bodies at or above the configured threshold |
@@ -986,6 +989,23 @@ while let Some(frame) = body.frame().await {
 }
 ```
 
+
+## HTTP/3 UDP Transport Types
+
+Available on native targets (`#[cfg(not(target_arch = "wasm32"))]`) for custom
+UDP transports (such as kernel-bypass DPDK sockets or test harnesses) without
+exposing any third-party QUIC runtime crate. See [HTTP/3](http3.md) for the full
+transport architecture and disposal lifecycle.
+
+| Item | Description |
+|------|-------------|
+| `H3UdpSocket` | Async UDP socket trait (`create_sender`, `poll_recv`, `local_addr`, GSO/GRO capability queries) |
+| `H3UdpSender` | Per-connection send handle (`poll_send`) returned by `H3UdpSocket::create_sender` for multi-waiter shared-socket backpressure |
+| `H3UdpSocketFactory` | Factory trait (`bind_shared`, `bind_exclusive`) supplied to `HttpEngineBuilder::h3_udp_socket_factory` |
+| `UdpTransmit<'a>` | Outbound UDP datagram or GSO batch descriptor passed to `H3UdpSender::poll_send` |
+| `UdpRecvMeta` | Inbound datagram/GRO metadata populated by `H3UdpSocket::poll_recv` |
+| `EcnCodepoint` | Explicit Congestion Notification codepoint (`Ect0`, `Ect1`, `Ce`) |
+| `wrap_h3_udp_socket<R: RuntimePoll>` | Wrap a standard `std::net::UdpSocket` into `Box<dyn H3UdpSocket>` using runtime `R`'s reactor (`http3` + `rustls` on native targets) |
 
 ## Error Types
 

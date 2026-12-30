@@ -5,9 +5,9 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
+use aioduct::EcnCodepoint;
 use atomic_waker::AtomicWaker;
 use parking_lot::RwLock;
-use quinn::udp::EcnCodepoint;
 
 use crate::arp::{ArpLookup, ArpTable, PendingUdp};
 use crate::checksum::ipv4_header_checksum;
@@ -49,7 +49,7 @@ pub struct NetConfig {
     pub rx_ring_capacity: usize,
     /// Per-socket TX ring capacity in datagrams.
     pub tx_ring_capacity: usize,
-    /// Maximum GSO transmit segments advertised to Quinn (`max_transmit_segments`).
+    /// Maximum GSO transmit segments advertised by `max_transmit_segments`.
     pub max_transmit_segments: usize,
     /// Maximum software GRO receive segments coalesced per buffer (`max_receive_segments`).
     pub max_receive_segments: usize,
@@ -1259,8 +1259,9 @@ mod tests {
     use std::net::SocketAddrV4;
     use std::task::{Context, Poll, Waker};
 
-    use quinn::AsyncUdpSocket as _;
-    use quinn::udp::{EcnCodepoint, RecvMeta, Transmit};
+    use aioduct::{
+        EcnCodepoint, H3UdpSocket as _, UdpRecvMeta as RecvMeta, UdpTransmit as Transmit,
+    };
 
     use super::*;
     use crate::checksum::ipv4_header_checksum;

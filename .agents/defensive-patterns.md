@@ -109,8 +109,8 @@ reviewing a PR. For general Rust rules, see the
   client executor on peer join can deadlock HTTP/1 driver cleanup (for example,
   closing an unopened upgrade after the response drops).
 - **Use a short loopback initial RTT for QUIC disposal tests.** Give stalled
-  loopback QUIC handshakes a ~25 ms initial RTT so Quinn drains abandoned
-  candidates well inside test deadlines.
+  loopback QUIC handshakes a ~25 ms initial RTT so the QUIC driver drains
+  abandoned candidates well inside test deadlines.
 - **Isolate process-wide environment tests in a child process.** Under edition
   2024 (`std::env::set_var` is `unsafe`), run system-proxy env tests in a
   subprocess rather than mutating the shared test runner environment.

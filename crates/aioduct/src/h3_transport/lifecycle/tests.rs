@@ -13,11 +13,15 @@ use futures_channel::oneshot;
 use http_body_util::BodyExt;
 
 use crate::body::BoxBodySend;
-use crate::h3_transport::endpoint::{ClientEndpoint, Connection as ObservedConnection};
-use crate::h3_transport::test_peer::endpoint;
+use crate::h3_transport::test_peer::{TestPeer, endpoint, endpoint_with_client_runtime};
 use crate::h3_transport::{connect_h3, send_on_h3};
 use crate::pool::HttpConnection;
+use crate::quic::driver_state::DriverTermination;
+use crate::quic::{
+    BoxUnitFuture, QuicConnection as ObservedConnection, QuicRuntime, RuntimePollQuic,
+};
 use crate::runtime::{RuntimeCompletion, RuntimePoll, TokioRuntime};
+use crate::{HttpProtocolError, HttpProtocolVersion, PeerOrigin, QuicDriverErrorKind};
 
 struct PendingBody(Arc<AtomicBool>);
 
@@ -46,13 +50,30 @@ mod transport;
 async fn pair(
     runtime: Arc<dyn quinn::Runtime>,
     uni_credit: u32,
-) -> (ClientEndpoint, ObservedConnection, quinn::Connection) {
+) -> (TestPeer, ObservedConnection, quinn::Connection) {
     let endpoint = endpoint(runtime, uni_credit, 16);
     let (client, peer) = connect_pair(&endpoint).await;
     (endpoint, client, peer)
 }
 
-async fn connect_pair(endpoint: &ClientEndpoint) -> (ObservedConnection, quinn::Connection) {
+async fn pair_with_client_runtime(
+    server_runtime: Arc<dyn quinn::Runtime>,
+    client_runtime: Arc<dyn QuicRuntime>,
+    uni_credit: u32,
+) -> (TestPeer, ObservedConnection, quinn::Connection) {
+    let endpoint = endpoint_with_client_runtime(
+        server_runtime,
+        client_runtime,
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        uni_credit,
+        16,
+        None,
+    );
+    let (client, peer) = connect_pair(&endpoint).await;
+    (endpoint, client, peer)
+}
+
+async fn connect_pair(endpoint: &TestPeer) -> (ObservedConnection, quinn::Connection) {
     let (client, peer) = futures_util::future::join(
         endpoint
             .connect(endpoint.local_addr().unwrap(), "localhost")
@@ -216,52 +237,63 @@ async fn abandoned_handshake_preserves_existing_remote_close_cause() {
 
 struct DiscardTasks;
 
-type ParkedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
-
 thread_local! {
-    static CAPTURE_TASK: std::cell::RefCell<Option<oneshot::Sender<tokio::task::AbortHandle>>> = const { std::cell::RefCell::new(None) };
-    static PARKED_DRIVER: std::cell::RefCell<Option<ParkedTask>> = const { std::cell::RefCell::new(None) };
+    static PARKED_DRIVER: std::cell::RefCell<Option<BoxUnitFuture>> = const { std::cell::RefCell::new(None) };
 }
 
-struct DiscardUploadRuntime;
-
-impl RuntimeCompletion for DiscardUploadRuntime {
-    type Mode = crate::mode::SendMode;
-    type Sleep = <TokioRuntime as RuntimeCompletion>::Sleep;
-
-    fn now() -> std::time::Instant {
-        TokioRuntime::now()
-    }
-    fn system_time() -> std::time::SystemTime {
-        TokioRuntime::system_time()
-    }
-    fn sleep(duration: Duration) -> Self::Sleep {
-        TokioRuntime::sleep(duration)
-    }
-    fn sleep_until(deadline: std::time::Instant) -> Self::Sleep {
-        TokioRuntime::sleep_until(deadline)
-    }
-    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::AioductError> {
-        TokioRuntime::block_on(future)
-    }
+#[derive(Debug)]
+struct AbortableQuicRuntime {
+    inner: Arc<dyn QuicRuntime>,
+    tasks: std::sync::Mutex<Vec<Option<tokio::task::AbortHandle>>>,
 }
 
-impl RuntimePoll for DiscardUploadRuntime {
-    fn spawn_send<F: Future<Output = ()> + Send + 'static>(future: F) {
-        if PARKED_DRIVER.with(|slot| slot.borrow().is_none()) {
-            PARKED_DRIVER.with(|slot| *slot.borrow_mut() = Some(Box::pin(future)));
-        } else {
-            drop(future);
+impl AbortableQuicRuntime {
+    fn new(inner: Arc<dyn QuicRuntime>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            tasks: std::sync::Mutex::default(),
+        })
+    }
+
+    fn abort(&self, index: usize) {
+        if let Some(handle) = self.tasks.lock().unwrap()[index].take() {
+            handle.abort();
         }
+    }
+}
+
+impl QuicRuntime for AbortableQuicRuntime {
+    fn now(&self) -> std::time::Instant {
+        self.inner.now()
+    }
+
+    fn sleep_until(&self, deadline: std::time::Instant) -> BoxUnitFuture {
+        self.inner.sleep_until(deadline)
+    }
+
+    fn wrap_udp_socket(&self, socket: UdpSocket) -> std::io::Result<Box<dyn crate::H3UdpSocket>> {
+        self.inner.wrap_udp_socket(socket)
+    }
+
+    fn spawn(&self, mut future: BoxUnitFuture) {
+        let index = {
+            let mut tasks = self.tasks.lock().unwrap();
+            let idx = tasks.len();
+            tasks.push(None);
+            idx
+        };
+        let handle = tokio::spawn(async move {
+            future.as_mut().await;
+        })
+        .abort_handle();
+        self.tasks.lock().unwrap()[index] = Some(handle);
     }
 }
 
 #[tokio::test]
 async fn lost_upload_waits_for_driver_outcome_instead_of_inventing_internal_error() {
     let (_endpoint, connection, _peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
-    let mut pooled = connect_h3::<DiscardUploadRuntime>(connection, None)
-        .await
-        .unwrap();
+    let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
     let group = pooled.task_group.clone().unwrap();
     let dropped = Arc::new(AtomicBool::new(false));
     let request = http::Request::post("https://localhost/pending")
@@ -271,69 +303,29 @@ async fn lost_upload_waits_for_driver_outcome_instead_of_inventing_internal_erro
         unreachable!()
     };
     let lifecycle = sender.lifecycle.clone();
-    let mut sending = Box::pin(send_on_h3::<DiscardUploadRuntime>(
+    // `DiscardTasks` drops the spawned per-request upload task immediately.
+    // The unified QUIC+H3 driver must wake on `group.close()` and commit the
+    // driver-stopped outcome rather than synthesizing an internal upload error.
+    let error = within::<TokioRuntime, _>(send_on_h3::<DiscardTasks>(
         sender,
         request,
         "https://localhost/pending".parse().unwrap(),
         None,
         None,
-    ));
-    within::<TokioRuntime, _>(futures_util::future::poll_fn(|cx| {
-        assert!(sending.as_mut().poll(cx).is_pending());
-        if group.is_closing() {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    }))
-    .await;
-    assert!(dropped.load(Ordering::SeqCst));
-    assert!(lifecycle.cause().is_none());
-    let driver = PARKED_DRIVER.with(|slot| slot.borrow_mut().take());
-    drop(driver);
+    ))
+    .await
+    .unwrap_err();
     within::<TokioRuntime, _>(group.drained()).await;
-    let error = within::<TokioRuntime, _>(sending).await.unwrap_err();
+    assert!(dropped.load(Ordering::SeqCst));
     assert!(error.to_string().contains("driver stopped"), "{error}");
     assert_eq!(lifecycle.responses.active(), 0);
 }
 
-struct CapturedRuntime;
-
-impl RuntimeCompletion for CapturedRuntime {
-    type Mode = crate::mode::SendMode;
-    type Sleep = <TokioRuntime as RuntimeCompletion>::Sleep;
-
-    fn now() -> std::time::Instant {
-        TokioRuntime::now()
-    }
-    fn system_time() -> std::time::SystemTime {
-        TokioRuntime::system_time()
-    }
-    fn sleep(duration: Duration) -> Self::Sleep {
-        TokioRuntime::sleep(duration)
-    }
-    fn sleep_until(deadline: std::time::Instant) -> Self::Sleep {
-        TokioRuntime::sleep_until(deadline)
-    }
-    fn block_on<F: Future>(future: F) -> Result<F::Output, crate::AioductError> {
-        TokioRuntime::block_on(future)
-    }
-}
-
-impl RuntimePoll for CapturedRuntime {
-    fn spawn_send<F: Future<Output = ()> + Send + 'static>(future: F) {
-        let task = tokio::spawn(future);
-        CAPTURE_TASK.with(|slot| {
-            if let Some(capture) = slot.borrow_mut().take() {
-                capture.send(task.abort_handle()).unwrap();
-            }
-        });
-    }
-}
-
 #[tokio::test]
 async fn lost_h3_driver_detaches_retained_sse_and_pending_upload() {
-    let (_endpoint, connection, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+    let runtime = AbortableQuicRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()));
+    let (_endpoint, connection, peer) =
+        pair_with_client_runtime(Arc::new(quinn::TokioRuntime), runtime.clone(), 16).await;
     let retained = connection.clone();
     let server = tokio::spawn(async move {
         let mut control = peer.open_uni().await.unwrap();
@@ -346,12 +338,7 @@ async fn lost_h3_driver_detaches_retained_sse_and_pending_upload() {
         peer.closed().await;
         drop((send, recv, control));
     });
-    let (capture, captured) = oneshot::channel();
-    CAPTURE_TASK.with(|slot| *slot.borrow_mut() = Some(capture));
-    let mut pooled = connect_h3::<CapturedRuntime>(connection, None)
-        .await
-        .unwrap();
-    let driver = captured.await.unwrap();
+    let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
     let group = pooled.task_group.clone().unwrap();
     let dropped = Arc::new(AtomicBool::new(false));
     let request = http::Request::post("https://localhost/events")
@@ -361,7 +348,7 @@ async fn lost_h3_driver_detaches_retained_sse_and_pending_upload() {
         unreachable!()
     };
     let lifecycle = sender.lifecycle.clone();
-    let response = within::<TokioRuntime, _>(send_on_h3::<CapturedRuntime>(
+    let response = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
         sender,
         request,
         "https://localhost/events".parse().unwrap(),
@@ -385,17 +372,20 @@ async fn lost_h3_driver_detaches_retained_sse_and_pending_upload() {
             .poll(&mut Context::from_waker(Waker::noop()))
             .is_pending()
     );
-    driver.abort();
+    // Abort task 1 (the unified QUIC+H3 connection driver).
+    runtime.abort(1);
     within::<TokioRuntime, _>(group.drained()).await;
     assert!(dropped.load(Ordering::SeqCst));
     assert_eq!(lifecycle.responses.active(), 0);
     assert!(matches!(
         retained.close_reason(),
-        Some(quinn::ConnectionError::LocallyClosed)
+        Some(quinn_proto::ConnectionError::LocallyClosed)
     ));
     let error = within::<TokioRuntime, _>(next).await.unwrap().unwrap_err();
     assert!(error.to_string().contains("driver stopped"), "{error}");
     assert!(sse.next().await.is_none());
+    drop(retained);
+    drop(pooled);
     within::<TokioRuntime, _>(server).await.unwrap();
 }
 
@@ -428,16 +418,32 @@ impl RuntimePoll for DiscardTasks {
 
 #[tokio::test]
 async fn unpolled_driver_loss_is_persistent_and_explicitly_closes_quic() {
-    let (_endpoint, connection, _peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+    let runtime = AbortableQuicRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()));
+    let (_endpoint, connection, _peer) =
+        pair_with_client_runtime(Arc::new(quinn::TokioRuntime), runtime.clone(), 16).await;
     let retained = connection.clone();
-    let pooled: crate::pool::PooledConnection<BoxBodySend> =
-        connect_h3::<DiscardTasks>(connection, None).await.unwrap();
+    let driver_receipt = connection.driver().clone();
+    let prepared = crate::h3_transport::prepare_h3_with_group::<TokioRuntime>(
+        crate::h3_transport::lifecycle::HandshakeGuard::new(connection),
+        None,
+        crate::runtime::task_group::TaskGroup::default(),
+        crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+        crate::core::time::MonoTime::ZERO,
+    )
+    .await
+    .unwrap();
+    // Abort the unified connection driver before activate() attaches the H3
+    // driver task; attach_driver_task must synchronously finalize the unpolled
+    // H3 supervisor and mark the connection unusable.
+    runtime.abort(1);
+    within::<TokioRuntime, _>(driver_receipt.disposed()).await;
+    let pooled = prepared.activate().unwrap().unwrap();
     let group = pooled.task_group.as_ref().unwrap();
     within::<TokioRuntime, _>(group.drained()).await;
     assert!(!pooled.is_ready());
     assert!(matches!(
         retained.close_reason(),
-        Some(quinn::ConnectionError::LocallyClosed)
+        Some(quinn_proto::ConnectionError::LocallyClosed)
     ));
     let HttpConnection::H3(sender) = &pooled.conn else {
         unreachable!()
@@ -445,4 +451,130 @@ async fn unpolled_driver_loss_is_persistent_and_explicitly_closes_quic() {
     let cause = sender.lifecycle.cause().unwrap();
     assert!(!cause.is_h3_no_error_equivalent());
     assert!(cause.to_string().contains("driver stopped"));
+}
+
+#[test]
+fn established_driver_cause_preserves_peer_protocol_close_over_concurrent_driver_fault() {
+    let endpoint_lost_io = Arc::new(DriverTermination::EndpointLost(Arc::new(
+        DriverTermination::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+    )));
+    let version_fallback =
+        quinn_proto::ConnectionError::ApplicationClosed(quinn_proto::ApplicationClose {
+            error_code: quinn_proto::VarInt::from_u32(
+                HttpProtocolError::H3_VERSION_FALLBACK as u32,
+            ),
+            reason: Bytes::from_static(b"use h1"),
+        });
+
+    assert!(matches!(
+        super::established_driver_cause(endpoint_lost_io.clone(), Some(version_fallback)),
+        HttpProtocolError::Http3Connection {
+            origin: PeerOrigin::Remote,
+            code: Some(HttpProtocolError::H3_VERSION_FALLBACK),
+            ..
+        }
+    ));
+    assert!(matches!(
+        super::established_driver_cause(
+            endpoint_lost_io.clone(),
+            Some(quinn_proto::ConnectionError::TimedOut),
+        ),
+        HttpProtocolError::Timeout {
+            version: Some(HttpProtocolVersion::Http3),
+            ..
+        }
+    ));
+    // Synthetic LocallyClosed from endpoint loss must still yield to the real driver fault.
+    assert!(matches!(
+        super::established_driver_cause(
+            endpoint_lost_io,
+            Some(quinn_proto::ConnectionError::LocallyClosed),
+        ),
+        HttpProtocolError::QuicDriver {
+            kind: QuicDriverErrorKind::Io {
+                kind: std::io::ErrorKind::ConnectionRefused,
+                ..
+            },
+            endpoint_lost: true,
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn established_peer_version_fallback_survives_concurrent_endpoint_loss() {
+    let runtime = AbortableQuicRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()));
+    let (endpoint, connection, peer) =
+        pair_with_client_runtime(Arc::new(quinn::TokioRuntime), runtime.clone(), 16).await;
+    let prepared = crate::h3_transport::prepare_h3_with_group::<TokioRuntime>(
+        crate::h3_transport::lifecycle::HandshakeGuard::new(connection.clone()),
+        None,
+        crate::runtime::task_group::TaskGroup::default(),
+        crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+        crate::core::time::MonoTime::ZERO,
+    )
+    .await
+    .unwrap();
+    // Peer closes with H3_VERSION_FALLBACK and the client decodes it into
+    // `connection.close_reason()`, then the endpoint driver concurrently fails
+    // before `activate()` finalizes the attached H3 supervisor.
+    peer.close(
+        quinn::VarInt::from_u32(crate::HttpProtocolError::H3_VERSION_FALLBACK as u32),
+        b"fallback",
+    );
+    within::<TokioRuntime, _>(connection.closed()).await;
+    endpoint
+        .client()
+        .driver()
+        .record_io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+    let pooled = prepared.activate().unwrap().unwrap();
+    let group = pooled.task_group.as_ref().unwrap();
+    within::<TokioRuntime, _>(group.drained()).await;
+    let HttpConnection::H3(sender) = &pooled.conn else {
+        unreachable!()
+    };
+    assert!(matches!(
+        sender.lifecycle.cause(),
+        Some(HttpProtocolError::Http3Connection {
+            origin: PeerOrigin::Remote,
+            code: Some(HttpProtocolError::H3_VERSION_FALLBACK),
+            ..
+        })
+    ));
+
+    // Also verify `H3ClientSender::resolve_driver_termination` on a live
+    // established connection preserves decoded `H3_VERSION_FALLBACK` over
+    // concurrent `EndpointLost(Io)`.
+    let (endpoint2, connection2, peer2) =
+        pair_with_client_runtime(Arc::new(quinn::TokioRuntime), runtime, 16).await;
+    let pooled2 = connect_h3::<TokioRuntime>(connection2.clone(), None)
+        .await
+        .unwrap();
+    let raw_sender = match &pooled2.conn {
+        HttpConnection::H3(sender) => sender.send_request.clone_raw().unwrap(),
+        _ => unreachable!(),
+    };
+    peer2.close(
+        quinn::VarInt::from_u32(HttpProtocolError::H3_VERSION_FALLBACK as u32),
+        b"fallback",
+    );
+    within::<TokioRuntime, _>(connection2.closed()).await;
+    endpoint2
+        .client()
+        .driver()
+        .record_io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+    let resolved =
+        raw_sender.resolve_driver_termination(Arc::new(DriverTermination::EndpointLost(Arc::new(
+            DriverTermination::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused)),
+        ))));
+    assert!(matches!(
+        resolved,
+        HttpProtocolError::Http3Connection {
+            origin: PeerOrigin::Remote,
+            code: Some(HttpProtocolError::H3_VERSION_FALLBACK),
+            ..
+        }
+    ));
+    drop(raw_sender);
+    drop(pooled2);
 }

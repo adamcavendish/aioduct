@@ -24,18 +24,21 @@ use aioduct::{
     TokioClient, TransportLifetime,
 };
 use aioduct_dpdk::{
-    AioductDpdkError, DpdkClient, DpdkClientBuilder, DpdkH3ServerEndpoint, DpdkTcpConnector,
-    DpdkTcpListener, DpdkTcpStream, DpdkWorker, EcmpRehashConfig, FlowHook, HybridH3SocketFactory,
+    AioductDpdkError, DpdkClient, DpdkClientBuilder, DpdkTcpConnector, DpdkTcpListener,
+    DpdkTcpStream, DpdkWorker, EcmpRehashConfig, FlowHook, HybridH3SocketFactory,
     HybridTcpConnector, Ipv4Cidr, NoopFlowHook, PollMode, TokioDpdkClient, WorkStealingError,
     WorkStealingRetry, balanced_port_spread, lacp_xor_fold_port, split_bytes_chunks,
     split_port_range,
 };
+
+mod common;
 use aioduct_dpdk_net::{
     LinkProfile, MacAddr, NetConfig, OffloadCaps, PacketDevice, RxPacket, SimNetwork,
     SimPacketDevice, TcpTuple, TxPacket,
 };
 use atomic_waker::AtomicWaker;
 use bytes::{Buf, Bytes};
+use common::h3_server::DpdkH3ServerEndpoint;
 use http::header::{self, HeaderName, HeaderValue};
 use http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Full};

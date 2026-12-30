@@ -1,11 +1,13 @@
 # HTTP/3
 
 aioduct has experimental HTTP/3 support built on an in-house, zero-`unsafe` pure
-Sans-IO HTTP/3 + QPACK protocol engine (`h3_proto`, RFC 9114 / RFC 9204) directly
-over [quinn](https://crates.io/crates/quinn) — with no runtime dependency on the
-upstream `h3` crate. Unsupported higher-level protocol features (such as
-extended CONNECT, 0-RTT, and request/response trailer forwarding) fail closed
-explicitly.
+Sans-IO HTTP/3 + QPACK protocol engine (`h3_proto`, RFC 9114 / RFC 9204) and a
+thin multi-runtime QUIC async driver (`quic`) directly over
+[quinn-proto](https://crates.io/crates/quinn-proto) and
+[quinn-udp](https://crates.io/crates/quinn-udp) — with no runtime dependency on
+the upstream `quinn` or `h3` crates. Unsupported higher-level protocol features
+(such as extended CONNECT, 0-RTT, and request/response trailer forwarding) fail
+closed explicitly.
 
 The Tokio-only
 [`http3-streaming-upload`](https://github.com/adamcavendish/aioduct/tree/main/examples/tokio/http3-streaming-upload)
@@ -28,13 +30,14 @@ To use AWS-LC instead of ring, select the AWS-LC rustls provider:
 aioduct = { version = "0.2.6", features = ["tokio", "http3", "rustls", "rustls-aws-lc-rs"] }
 ```
 
-The `http3` feature only selects the QUIC/HTTP/3 transport dependencies. Today HTTP/3 still requires the rustls backend because quinn uses rustls for QUIC TLS; choose exactly one of `rustls-ring` or `rustls-aws-lc-rs`.
+The `http3` feature only selects the QUIC/HTTP/3 transport dependencies (`quinn-proto` and `quinn-udp`). Today HTTP/3 still requires the rustls backend because `quinn-proto` uses rustls for QUIC TLS; choose exactly one of `rustls-ring` or `rustls-aws-lc-rs`.
 
-The supported built-in HTTP/3 setups use `SendMode` runtimes (`tokio` or `smol`),
-selecting Quinn's matching runtime (`quinn::TokioRuntime` for `TokioRuntime`,
-`quinn::SmolRuntime` for `SmolRuntime`) explicitly from the client runtime type
-rather than ambient runtime sniffing. Compio's local client supports HTTP/1.1
-and HTTP/2; its native HTTP/1.1 and HTTP/2 support is validated separately.
+The supported built-in HTTP/3 setups use `SendMode` runtimes (`tokio`, `smol`,
+or any custom `RuntimePoll`), driving `quinn-proto` directly through aioduct's
+runtime clock/timer (`RuntimeCompletion::now` / `SleepUntil`) and OS UDP
+adapters (`tokio::net::UdpSocket` on `TokioRuntime`, `async-io` on `SmolRuntime`
+and custom `RuntimePoll` runtimes) with zero ambient runtime sniffing. Compio's
+local client currently supports HTTP/1.1 and HTTP/2.
 
 ## Endpoint selection
 
@@ -91,54 +94,39 @@ connect timeout and keeps the original request and first-byte deadlines.
 
 For passive isolation the pool uses local TLS certificate and authentication
 alerts exposed as QUIC crypto errors. These include invalid certificates,
-invalid certificate signatures and a failed Finished check. Quinn can report
+invalid certificate signatures and a failed Finished check. `quinn-proto` can report
 a TLS failure without an alert as a generic protocol violation. Such errors
 and alerts sent by the peer fail the request without isolating the address.
 A receive error on a shared UDP socket can interrupt several handshakes and
 does not count against individual peers.
 
-## Quinn revision for the 0.3 source tree
+## QUIC driver over `quinn-proto` and `quinn-udp`
 
-The HTTP/3 client depends directly on official Quinn 0.11.x at
-`6cbe088396c45e7e443295966b463814d467f90a`. Cargo uses this revision when
-another workspace builds aioduct from source. Quinn loads quinn-proto and
-quinn-udp from that same commit. A workspace patch selects the same Quinn
-for the test peers that use h3-quinn.
-[Official Quinn commit](https://github.com/quinn-rs/quinn/commit/6cbe088396c45e7e443295966b463814d467f90a)
+The HTTP/3 client drives pure Sans-IO `quinn-proto` (`0.11.x`) and `quinn-udp`
+(`0.6.x`) directly from crates.io without depending on the `quinn` runtime
+crate or any Git patch. Each client endpoint owns one `EndpointDriver` task for
+UDP receive/demultiplexing and spawns a single unified `ConnectionDriver` task
+per outbound connection on the configured `RuntimePoll` executor (hosting both
+QUIC I/O/timers and HTTP/3 control/QPACK supervision in one task):
 
-At this revision, creating a client endpoint or starting a successful outbound
-dial synchronously submits one driver to Quinn's runtime. Aioduct captures
-that future during the call, associates it with the endpoint or candidate
-and then submits it to the configured executor. Two concurrent dials to the
-same peer receive distinct driver receipts. On a fatal UDP error, the
-receipt retains the original I/O error before Quinn wakes stream waiters.
-If the endpoint stops, Quinn can report a local `INTERNAL_ERROR` before the
-HTTP/3 task observes the driver exit. Aioduct preserves the typed driver
-cause only when the endpoint-loss receipt and the pinned Quinn revision's
-local shutdown signal agree. Peer close frames and unrelated transport
-errors retain their own causes.
-Quinn upgrades must pass the constructor, concurrent-dial, driver-loss and
-socket-disposal regression tests. The public runtime trait leaves the
-timing of driver submission unspecified.
-[Endpoint constructor](https://github.com/quinn-rs/quinn/blob/6cbe088396c45e7e443295966b463814d467f90a/quinn/src/endpoint.rs#L152) ·
-[Connection constructor](https://github.com/quinn-rs/quinn/blob/6cbe088396c45e7e443295966b463814d467f90a/quinn/src/connection.rs#L65)
-
-This revision includes cleanup for cancelled `SendStream::stopped()` waiters.
-The pool keeps each opened HTTP/3 request stream charged until connection
-disposal. Once the connection exhausts its stream budget and the last active
-exchange ends, it retires the connection. This also covers stream scheduling
-entries that Quinn may retain while the peer has granted no write credit.
-[Waiter fix](https://github.com/quinn-rs/quinn/pull/2959) ·
-[Stream queue cleanup proposal](https://github.com/quinn-rs/quinn/pull/2960)
-
-Cargo replaces the Git dependency with a registry version when packaging for
-crates.io. The packaged HTTP/3 code compiles with Quinn 0.11.12. On that
-release, after a fatal UDP write error, an active SSE read can remain pending
-if the HTTP/3 driver has yet to run cleanup. The pinned revision closes QUIC
-on the write failure, allowing the reader to observe the original I/O error.
-Before publishing, run the transport regressions against the registry version
-selected by the packaged manifest.
-[Upstream transmit fix](https://github.com/quinn-rs/quinn/commit/12d7f077b18d7f63a76769443a931944243aed5e)
+- **Direct error and disposal tracking**: fatal UDP `poll_recv` and
+  `H3UdpSender::poll_send` I/O errors are recorded directly on the owning
+  endpoint or connection driver receipt (`DriverTermination::Io`), while
+  `EINTR`, transient `WouldBlock`, unconnected receive `ConnectionReset`, and
+  `EMSGSIZE` MTU rejections (RFC 9000 §14.3) are handled without terminating
+  healthy connections. Fatal UDP write errors immediately fail the connection,
+  finalize attached HTTP/3 supervision synchronously, and wake active
+  response/SSE readers.
+- **Self-cleaning stream waiters**: `QuicSendStream::stopped()` allocates no
+  waiter state until polled and removes its waiter entry immediately on drop,
+  preventing waiter accumulation across cancelled streams.
+- **TLS metadata**: established HTTP/3 connections populate `Response::tls_info()`
+  with `"TLSv1.3"` (RFC 9001 §4.1) and the peer leaf certificate DER when
+  available (matching `"TLSv1.2"` / `"TLSv1.3"` on HTTP/1.1 and HTTP/2).
+- **Exclusive socket disposal**: finite-cap endpoints take a uniquely owned
+  `Box<dyn H3UdpSocket>` from `H3UdpSocketFactory::bind_exclusive` and wait for
+  connection driver, stream/future handles, endpoint driver, and socket release
+  receipts before returning pool capacity.
 
 ## Local task and request cleanup
 
@@ -166,16 +154,16 @@ after the actual destructor, not merely after taking the value out of a slot.
 Cancelling one opening does not cancel healthy sibling requests.
 
 With a finite connection cap, each candidate owns its endpoint. Normal
-cancellation follows Quinn's closing and draining timers. If a driver stops
+cancellation follows QUIC's closing and draining timers. If a driver stops
 unexpectedly, the affected request retains its driver error. During the QUIC
-handshake and HTTP/3 setup, a fatal error reported by Quinn takes precedence
-over a concurrent driver failure. This preserves TLS alerts and version
-mismatches. If the driver failure causes a local close, the original driver
-error explains the failure.
+handshake and HTTP/3 setup, a fatal protocol error reported by `quinn-proto`
+takes precedence over a concurrent driver failure. This preserves TLS alerts
+and version mismatches. If the driver failure causes a local close, the
+original driver error explains the failure.
 
 For both cancellation and driver failure, aioduct waits for the connection
 driver (if started), the endpoint driver, the last local QUIC connection and
-stream handles, and the socket and write-poller owners. It drops the
+stream handles, and the socket and `H3UdpSender` owners. It drops the
 exclusively owned UDP socket before acknowledging I/O disposal. The pool
 returns the slot after setup, local tasks and I/O have all been released.
 A missing or failed disposal receipt keeps the slot charged.
@@ -188,7 +176,7 @@ Aioduct watches its driver receipt during QUIC/H3 handshakes,
 request opening and established H3 operation. Driver loss initiates local H3
 cleanup even when ordinary stream/close waiters would not wake. Incomplete
 responses preserve the original value-typed driver or Endpoint cause through
-`AioductError::http_protocol()`. Buffered complete responses remain successful. A later Quinn
+`AioductError::http_protocol()`. Buffered complete responses remain successful. A later QUIC driver
 failure during closing remains in its separate receipt and does not rewrite
 an already committed H3 outcome. No healthy shared Endpoint is closed merely
 to clean up one failed connection.
@@ -436,8 +424,8 @@ request before another caller can reuse its connection. The upload and the
 response each retain the reservation. An early response can finish while
 its upload continues. Cancelling a request before QUIC allocates a stream
 makes the slot available to a queued caller on the same connection.
-An opened stream stays charged for the connection's lifetime with the pinned
-Quinn transport. At a finite limit of `n`, the pool can reuse the connection
+An opened stream stays charged for the connection's lifetime in the current
+QUIC pool accounting. At a finite limit of `n`, the pool can reuse the connection
 for up to `n` opened requests. After exhaustion it closes the connection
 when the last exchange finishes. If a server responds early and keeps reading,
 the client continues uploading. After local FIN, a tracked upload keeps
@@ -532,9 +520,9 @@ reaches them.
 
 ### Recovery during request opening
 
-When a pooled connection starts draining before Quinn accepts any request
+When a pooled connection starts draining before QUIC accepts any request
 bytes, aioduct can recover the original request with its body still unread.
-If Quinn has accepted part of a one-shot POST's HEADERS, the POST can finish
+If QUIC has accepted part of a one-shot POST's HEADERS, the POST can finish
 on the draining connection while the peer continues reading. If the peer sends
 a `GOAWAY` frame whose `last_stream_id` excludes that request stream
 (`stream_id >= last_stream_id`) before any `1xx` interim response arrives,
@@ -637,7 +625,7 @@ Use `Http3Config` with `HttpEngineBuilder::http3_config(...)` to tune QUIC
 flow-control windows, idle timeout, keep-alive interval, initial RTT, MTU
 settings, and `max_field_section_size` (`SETTINGS_MAX_FIELD_SECTION_SIZE`,
 default 16 KiB) for high-BDP or intra-datacenter links. When unset, aioduct
-keeps Quinn's default transport parameters with a 15-second keep-alive interval
+keeps `quinn-proto`'s default transport parameters with a 15-second keep-alive interval
 and a 16 KiB received field-section limit. QUIC encodes `max_idle_timeout` in
 whole milliseconds (RFC 9000 §18.2), so `Some(Duration::ZERO)` returns
 `AioductError::ZeroLimit`, and values below 1 millisecond or above
@@ -673,9 +661,13 @@ pass it to `HttpEngineBuilder::h3_udp_socket_factory(...)`.
   `ErrorKind::AddrNotAvailable` / `ErrorKind::Unsupported` as family
   unavailability.
 - In finite-cap mode (`pool_max_connections_per_key` set), aioduct calls
-  `bind_exclusive(local, remote)` per outbound dial candidate and requires the
-  returned `Arc<dyn quinn::AsyncUdpSocket>` to be uniquely owned
-  (`Arc::strong_count == 1`) so exclusive socket disposal receipts remain exact.
+  `bind_exclusive(local, remote)` per outbound dial candidate and takes a
+  uniquely owned `Box<dyn H3UdpSocket>` so exclusive socket disposal receipts
+  remain exact at compile time.
+  Custom factories that also need standard OS UDP fallback sockets can wrap a
+  `std::net::UdpSocket` with `aioduct::wrap_h3_udp_socket::<R>(socket)` (which
+  returns `Box<dyn H3UdpSocket>`, convertible to `Arc<dyn H3UdpSocket>` via
+  `Arc::from` for `bind_shared`).
   The factory runs on a blocking worker. If a dial is cancelled during a bind,
   its pool slot stays reserved until the bind returns and the socket is dropped.
   Shared factories still run synchronously during client construction.
@@ -698,13 +690,14 @@ the kernel neighbor cache at startup and accepts an explicit next-hop
 `--peer-mac` with `--peer-ip`.
 
 An explicit IPv4 source must match the DPDK worker for a DPDK route.
-The hybrid socket uses the available Quinn runtime for kernel UDP. With the
-pinned Quinn version each connection polls writability immediately before
-a synchronous send. The adapter associates backpressure only with that
-poller and path. Recheck this call order when upgrading Quinn.
+The hybrid socket wraps kernel fallback sockets via
+`aioduct::wrap_h3_udp_socket::<TokioRuntime>`. Aioduct's connection driver
+transmits through a per-connection `H3UdpSender::poll_send` handle so the hybrid
+adapter routes each transmit by destination CIDR and tracks per-path
+backpressure directly without thread-local state.
 
 Keep the initial QUIC datagram size within the link MTU minus 28 bytes for
-IPv4/UDP. Quinn's UDP interface does not distinguish probes from data.
+IPv4/UDP. The UDP socket interface does not distinguish probes from data.
 As in `quinn-udp`, oversized individual datagrams are lost locally so
 DPLPMTUD can recover. Direct UDP callers can use
 `DpdkUdpSocket::try_send_datagrams` for a strict link-size error.
@@ -719,13 +712,12 @@ and cannot be repeated after cleanup.
 
 ## Limitations
 
-- **Experimental** — HTTP/3 transport and QUIC integration are still evolving toward `quinn-proto` runtime neutrality.
+- **Experimental** — HTTP/3 transport and QUIC integration are still evolving; `LocalMode` (`compio`) native HTTP/3 support is planned next.
 - **No fallback** — when a request requires HTTP/3, a server without QUIC support causes the request to fail. Use Alt-Svc mode or the default (non-h3) client for servers where QUIC support is uncertain.
-- **QUIC runtime** — `SendMode` clients select Quinn's runtime explicitly from
-  the client runtime type (`TokioRuntime` -> `quinn::TokioRuntime`,
-  `SmolRuntime` -> `quinn::SmolRuntime`, falling back to `quinn::default_runtime()`
-  only for custom `RuntimePoll` runtimes). Shared Tokio endpoints still require
-  a Tokio reactor context when wrapping OS UDP sockets at build time. Compio's
-  local client supports HTTP/1.1 and HTTP/2. Forwarded HTTP/3 requests require
-  a configured QUIC endpoint.
+- **QUIC runtime** — `SendMode` clients drive `quinn-proto` directly using the
+  configured `RuntimePoll` clock, timers, and task spawner (`TokioRuntime` uses
+  `tokio::net::UdpSocket`, while `SmolRuntime` and custom `RuntimePoll` runtimes
+  use `async-io`). Shared Tokio endpoints still require an active Tokio runtime
+  context at build time. Compio's local client currently supports HTTP/1.1 and
+  HTTP/2. Forwarded HTTP/3 requests require a configured QUIC endpoint.
 - **rustls required today** — future TLS backend work may change the available combinations, but current HTTP/3 support composes with rustls provider features.

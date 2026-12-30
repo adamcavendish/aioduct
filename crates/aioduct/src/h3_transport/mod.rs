@@ -1,6 +1,4 @@
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use std::any::TypeId;
-#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::borrow::Cow;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use std::future::poll_fn;
@@ -32,6 +30,8 @@ use crate::observer::{ConnectionObservationOwner, TransportKind};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::pool::{ActiveReservation, BalancedDial, DialCandidates, PooledConnection};
 #[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::quic::{H3UdpSocketFactory, QuicConnection};
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::runtime::RuntimePoll;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::runtime::task_group::TaskGroup;
@@ -40,7 +40,6 @@ mod admission;
 mod connection;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 mod control_sync;
-mod driver;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 mod endpoint;
 pub(crate) mod error;
@@ -48,10 +47,6 @@ pub(crate) mod error;
 #[allow(missing_docs)]
 pub(crate) mod fuzz_harness;
 mod handshake;
-#[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
-pub(crate) use endpoint::ClientEndpoint;
-#[cfg(all(feature = "http3", feature = "rustls"))]
-pub use endpoint::H3UdpSocketFactory;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use endpoint::SharedEndpoints;
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -82,13 +77,15 @@ pub(crate) use request::{
     H3ReplayEvidence, H3SendOutcome, connection_is_unusable, is_endpoint_failure, replay_evidence,
     send_request, send_request_pooled,
 };
+#[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
+use transport_impl::prepare_h3_with_group;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) use transport_impl::{
     DialTarget, Endpoints, ExclusiveConfig, H3Acquisition, H3Connection, H3SendRequest,
     connect_h3_addrs, permits_tcp_fallback, transport_addr,
 };
 #[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
-pub(crate) use transport_impl::{connect_h3, quinn_client_config};
+pub(crate) use transport_impl::{connect_h3, quic_client_config};
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 mod transport_impl {
@@ -161,11 +158,11 @@ mod transport_impl {
 
     #[cfg(all(test, feature = "tokio"))]
     pub(crate) fn connect_h3<R: RuntimePoll>(
-        quinn_conn: endpoint::Connection,
+        quic_conn: QuicConnection,
         observation: Option<ConnectionObservationOwner>,
     ) -> impl std::future::Future<Output = Result<PooledConnection<BoxBodySend>, AioductError>>
     {
-        let handshake = lifecycle::HandshakeGuard::new(quinn_conn);
+        let handshake = lifecycle::HandshakeGuard::new(quic_conn);
         async move {
             let prepared = prepare_h3_with_group::<R>(
                 handshake,
@@ -175,14 +172,14 @@ mod transport_impl {
                 MonoTime::ZERO,
             )
             .await?;
-            match prepared.activate::<R>()? {
+            match prepared.activate()? {
                 Some(pooled) => Ok(pooled),
                 None => Err(lifecycle::connection_error(lifecycle::pool_retired())),
             }
         }
     }
 
-    struct PreparedH3Connection {
+    pub(super) struct PreparedH3Connection {
         // Declare `handshake` BEFORE `driver` so dropping an unactivated
         // `PreparedH3Connection` closes QUIC with `H3_NO_ERROR` before the
         // client's outgoing control stream drops (RFC 9114 §6.2.1).
@@ -190,11 +187,11 @@ mod transport_impl {
         pooled: PooledConnection<BoxBodySend>,
         driver: connection::H3ClientDriver,
         lifecycle: Arc<lifecycle::Lifecycle>,
-        driver_connection: endpoint::Connection,
+        driver_connection: QuicConnection,
     }
 
     impl PreparedH3Connection {
-        fn activate<R: RuntimePoll>(
+        pub(super) fn activate(
             self,
         ) -> Result<Option<PooledConnection<BoxBodySend>>, AioductError> {
             let Self {
@@ -204,65 +201,73 @@ mod transport_impl {
                 driver_connection,
                 handshake,
             } = self;
-            let quinn = lifecycle.quinn.clone();
-            let driver_task = lifecycle.tasks.track_with(|| {
-                // Struct field drop order is declaration order even when the
-                // spawned async task is dropped while still `Unresumed` before
-                // its first poll: `Drop::drop` runs first (draining any
-                // already-buffered peer `GOAWAY` or protocol error before
-                // finalizing `outcome` and closing QUIC), and THEN `driver`
-                // drops (`ControlSendGuard` and `control_sync.finish()`).
-                struct ActivatedDriver {
-                    outcome: Option<lifecycle::DriverOutcome>,
-                    driver: connection::H3ClientDriver,
-                }
+            let quic_driver = lifecycle.driver.clone();
+            let driver_conn_for_task = driver_connection.clone();
+            let driver_task =
+                lifecycle.tasks.track_with(|| {
+                    // Struct field drop order is declaration order even when the
+                    // attached future is dropped while still `Unresumed` before
+                    // its first poll: `Drop::drop` runs first (draining any
+                    // already-buffered peer `GOAWAY` or protocol error before
+                    // finalizing `outcome` and closing QUIC), and THEN `driver`
+                    // drops (`ControlSendGuard` and `control_sync.finish()`).
+                    struct ActivatedDriver {
+                        outcome: Option<lifecycle::DriverOutcome>,
+                        driver: connection::H3ClientDriver,
+                    }
 
-                impl Drop for ActivatedDriver {
-                    fn drop(&mut self) {
-                        if let Some(outcome) = self.outcome.take() {
-                            let fallback = outcome.cancel_cause();
-                            let cause = if std::thread::panicking() {
-                                self.driver.close_admission_without_drain(fallback)
-                            } else {
-                                self.driver.finalize_terminal(fallback)
-                            };
-                            outcome.finish(cause);
+                    impl Drop for ActivatedDriver {
+                        fn drop(&mut self) {
+                            if let Some(outcome) = self.outcome.take() {
+                                let fallback = outcome.cancel_cause();
+                                let cause = if std::thread::panicking() {
+                                    self.driver.close_admission_without_drain(fallback)
+                                } else {
+                                    self.driver.finalize_terminal(fallback)
+                                };
+                                outcome.finish(cause);
+                            }
                         }
                     }
-                }
 
-                // Only emit `Established` and arm `DriverOutcome` once the
-                // task slot is reserved in the group; a concurrent retirement
-                // before this point must drop `HandshakeGuard` cleanly with
-                // `H3_NO_ERROR` and zero `Established`/`Closed` callbacks.
-                pooled.observe_established();
-                let metrics = std::sync::Arc::clone(&pooled.metrics);
-                let mut activated = ActivatedDriver {
-                    outcome: Some(lifecycle.driver(metrics, driver_connection)),
-                    driver,
-                };
-                async move {
-                    let result = lifecycle::until_quinn_ends(
-                        &quinn,
-                        poll_fn(|cx| activated.driver.poll_drive(cx)),
-                    )
-                    .await
-                    .unwrap_or_else(|quinn_err| {
-                        // If Quinn's endpoint reported termination first, run
-                        // one bounded non-blocking drain and drive `Admission`
-                        // to `Terminal` (preserving buffered GOAWAY, protocol
-                        // violations, and `local_close`) before `outcome.finish`
-                        // and `driver` drop wake `ControlSync` waiters.
-                        activated
-                            .driver
-                            .finalize_terminal(lifecycle::quinn_cause(quinn_err))
-                    });
-                    if let Some(outcome) = activated.outcome.take() {
-                        outcome.finish(result);
+                    // Only emit `Established` and arm `DriverOutcome` once the
+                    // task slot is reserved in the group; a concurrent retirement
+                    // before this point must drop `HandshakeGuard` cleanly with
+                    // `H3_NO_ERROR` and zero `Established`/`Closed` callbacks.
+                    pooled.observe_established();
+                    let metrics = std::sync::Arc::clone(&pooled.metrics);
+                    let mut activated = ActivatedDriver {
+                        outcome: Some(lifecycle.driver(metrics, driver_conn_for_task)),
+                        driver,
+                    };
+                    async move {
+                        let result =
+                            lifecycle::until_driver_ends(
+                                &quic_driver,
+                                poll_fn(|cx| activated.driver.poll_drive(cx)),
+                            )
+                            .await
+                            .unwrap_or_else(|driver_err| {
+                                // If the QUIC driver reported termination first, run
+                                // one bounded non-blocking drain and drive `Admission`
+                                // to `Terminal` (preserving buffered GOAWAY, protocol
+                                // violations, `local_close`, and any already-decoded
+                                // peer QUIC close reason) before `outcome.finish` and
+                                // `driver` drop wake `ControlSync` waiters.
+                                let close_reason = activated
+                                    .outcome
+                                    .as_ref()
+                                    .and_then(lifecycle::DriverOutcome::connection_close_reason);
+                                activated.driver.finalize_terminal(
+                                    lifecycle::established_driver_cause(driver_err, close_reason),
+                                )
+                            });
+                        if let Some(outcome) = activated.outcome.take() {
+                            outcome.finish(result);
+                        }
+                        drop(activated);
                     }
-                    drop(activated);
-                }
-            });
+                });
             let Some(driver_task) = driver_task else {
                 // Keep `handshake` armed so dropping it closes QUIC cleanly
                 // with `H3_NO_ERROR` instead of `H3_INTERNAL_ERROR`.
@@ -275,14 +280,16 @@ mod transport_impl {
                 pooled.metrics.observe_establishment_failed(&error);
                 return Err(error);
             };
-            R::spawn_send(driver_task);
+            // Attach HTTP/3 supervision directly onto the connection's single
+            // unified QUIC driver task (no second background task per connection).
+            driver_connection.attach_driver_task(Box::pin(driver_task));
             pooled.task_group = Some(lifecycle.tasks.clone());
             handshake.disarm();
             Ok(Some(pooled))
         }
     }
 
-    async fn prepare_h3_with_group<R: RuntimePoll>(
+    pub(super) async fn prepare_h3_with_group<R: RuntimePoll>(
         handshake: lifecycle::HandshakeGuard,
         observation: Option<ConnectionObservationOwner>,
         tasks: TaskGroup,
@@ -290,12 +297,12 @@ mod transport_impl {
         created_at: MonoTime,
     ) -> Result<PreparedH3Connection, AioductError> {
         let lifecycle = Arc::new(lifecycle::Lifecycle::new(
-            handshake.connection.driver.clone(),
+            handshake.connection.driver().clone(),
             tasks,
         ));
         let driver_connection = handshake.connection.clone();
-        let result = lifecycle::until_quinn_ends(
-            &lifecycle.quinn,
+        let result = lifecycle::until_driver_ends(
+            &lifecycle.driver,
             connection::H3ClientDriver::new(&driver_connection, max_field_section_size, R::now),
         )
         .await;
@@ -307,7 +314,7 @@ mod transport_impl {
                 ))
             })
             .map_err(|e| {
-                let e = lifecycle::prefer_quinn_cause(e, &lifecycle.quinn);
+                let e = lifecycle::prefer_driver_cause(e, &lifecycle.driver);
                 let error = lifecycle::connection_error(e);
                 if let Some(observation) = observation.as_ref() {
                     observation.establishment_failed(&error);
@@ -338,28 +345,13 @@ mod transport_impl {
 
     #[derive(Clone)]
     pub(crate) struct ExclusiveConfig {
-        pub(super) runtime: Arc<dyn quinn::Runtime>,
-        pub(super) client: quinn::ClientConfig,
+        pub(super) runtime: Arc<dyn crate::quic::QuicRuntime>,
+        pub(super) client: quinn_proto::ClientConfig,
         pub(super) local: Option<IpAddr>,
         #[cfg(target_os = "linux")]
         pub(crate) interface: Option<String>,
         pub(super) socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
         pub(super) max_field_section_size: u64,
-    }
-
-    fn select_quinn_runtime<R: RuntimePoll>() -> Result<Arc<dyn quinn::Runtime>, AioductError> {
-        let runtime_id = TypeId::of::<R>();
-        #[cfg(feature = "tokio")]
-        if runtime_id == TypeId::of::<crate::runtime::TokioRuntime>() {
-            return Ok(Arc::new(quinn::TokioRuntime));
-        }
-        #[cfg(feature = "smol")]
-        if runtime_id == TypeId::of::<crate::runtime::SmolRuntime>() {
-            return Ok(Arc::new(quinn::SmolRuntime));
-        }
-        let _ = runtime_id;
-        quinn::default_runtime()
-            .ok_or_else(|| std::io::Error::other("no async runtime found for HTTP/3").into())
     }
 
     impl Endpoints {
@@ -427,9 +419,10 @@ mod transport_impl {
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
                 crate::http3::Http3Config::resolved_max_field_section_size,
             );
-            let client = quinn_client_config_with(tls, h3_config)?;
+            let client = quic_client_config_with(tls, h3_config)?;
             bind.local = bind.local.map(|ip| ip.to_canonical());
-            let runtime = select_quinn_runtime::<R>()?;
+            let runtime: Arc<dyn crate::quic::QuicRuntime> =
+                Arc::new(crate::quic::RuntimePollQuic::<R>::new());
             if finite {
                 Ok(Self::Exclusive(ExclusiveConfig {
                     runtime,
@@ -441,15 +434,7 @@ mod transport_impl {
                     max_field_section_size,
                 }))
             } else {
-                #[cfg(feature = "tokio")]
-                if TypeId::of::<R>() == TypeId::of::<crate::runtime::TokioRuntime>()
-                    && tokio::runtime::Handle::try_current().is_err()
-                {
-                    return Err(std::io::Error::other(
-                    "HTTP/3 shared endpoint on TokioRuntime must be built inside a Tokio runtime",
-                )
-                .into());
-                }
+                runtime.ensure_spawn_context()?;
                 Ok(Self::Shared(Arc::new(SharedEndpoints::bind_with_factory(
                     runtime,
                     &client,
@@ -621,15 +606,14 @@ mod transport_impl {
                 crate::observer::ConnectionEstablishmentPhase::QuicConnect,
             );
         }
+        let peer_certs = handshake.connection.peer_certificates();
+        let leaf_cert = peer_certs
+            .as_deref()
+            .and_then(|chain| chain.first())
+            .map(|cert| cert.as_ref().to_vec());
+        let tls_info = Arc::new(crate::tls::TlsInfo::from_quic(leaf_cert));
         let peer_chain = if retain_peer_chain {
-            handshake
-                .connection
-                .peer_identity()
-                .and_then(|peer| {
-                    peer.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
-                        .ok()
-                })
-                .map(|chain| Arc::from(*chain))
+            peer_certs.map(Arc::from)
         } else {
             None
         };
@@ -676,6 +660,7 @@ mod transport_impl {
                 drop(candidate);
                 return Err(error);
             }
+            prepared.pooled.tls_info = Some(tls_info);
             prepared.pooled.peer_chain = peer_chain;
             prepared.pooled.remote_addr = Some(addr);
             // Attaching claims the first exchange under the publication lock.
@@ -683,7 +668,7 @@ mod transport_impl {
             // succeeds so withdrawn or mismatched setups close cleanly with
             // `H3_NO_ERROR` and never fabricate a `QuicDriver::Stopped` failure.
             if candidate.attach(&mut prepared.pooled) {
-                match prepared.activate::<R>() {
+                match prepared.activate() {
                     Ok(Some(pooled)) => return Ok(Some(H3Acquisition::Fresh(pooled))),
                     Ok(None) => {}
                     Err(error) => {
@@ -761,17 +746,17 @@ mod transport_impl {
     }
 
     #[cfg(all(test, feature = "tokio"))]
-    pub(crate) fn quinn_client_config(
+    pub(crate) fn quic_client_config(
         tls_config: Arc<rustls::ClientConfig>,
-    ) -> Result<quinn::ClientConfig, AioductError> {
-        quinn_client_config_with(tls_config, None)
+    ) -> Result<quinn_proto::ClientConfig, AioductError> {
+        quic_client_config_with(tls_config, None)
     }
 
-    fn quinn_client_config_with(
+    fn quic_client_config_with(
         tls_config: Arc<rustls::ClientConfig>,
         h3_config: Option<&crate::http3::Http3Config>,
-    ) -> Result<quinn::ClientConfig, AioductError> {
-        let mut transport_config = quinn::TransportConfig::default();
+    ) -> Result<quinn_proto::ClientConfig, AioductError> {
+        let mut transport_config = quinn_proto::TransportConfig::default();
         match h3_config {
             Some(config) => config.apply(&mut transport_config)?,
             None => {
@@ -781,14 +766,14 @@ mod transport_impl {
         }
 
         let tls_config = ensure_h3_alpn(tls_config);
-        let quic_config =
-            quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).map_err(|e| {
+        let quic_config = quinn_proto::crypto::rustls::QuicClientConfig::try_from(tls_config)
+            .map_err(|e| {
                 AioductError::Tls(crate::tls::TlsError::InvalidConfig {
                     message: e.to_string(),
                 })
             })?;
 
-        let mut client_config = quinn::ClientConfig::new(Arc::new(quic_config));
+        let mut client_config = quinn_proto::ClientConfig::new(Arc::new(quic_config));
         client_config.transport_config(Arc::new(transport_config));
 
         Ok(client_config)
@@ -906,19 +891,18 @@ mod transport_impl {
 
         #[cfg(feature = "tokio")]
         #[test]
-        fn tokio_runtime_selects_quinn_tokio_runtime_outside_tokio() {
+        fn tokio_runtime_builds_exclusive_outside_tokio_and_rejects_shared_without_panic() {
             assert!(
                 tokio::runtime::Handle::try_current().is_err(),
                 "test must run outside any Tokio runtime context"
             );
-            let runtime = select_quinn_runtime::<crate::runtime::TokioRuntime>().unwrap();
-            assert_eq!(format!("{runtime:?}"), "TokioRuntime");
-
+            let _runtime: Arc<dyn crate::quic::QuicRuntime> =
+                Arc::new(crate::quic::RuntimePollQuic::<crate::runtime::TokioRuntime>::new());
             let tls = make_rustls_config(&[b"h3"]);
 
             // Shared endpoints (`finite == false`) eagerly bind Tokio UDP sockets and
-            // spawn Quinn's endpoint driver; outside Tokio this must return a clean
-            // error rather than panicking inside `quinn::TokioRuntime`.
+            // spawn the endpoint driver; outside Tokio this must return a clean
+            // error rather than panicking inside `tokio::spawn`.
             let shared_err =
                 match Endpoints::new::<crate::runtime::TokioRuntime>(Arc::clone(&tls), None, false)
                 {
@@ -935,42 +919,36 @@ mod transport_impl {
             );
 
             // Exclusive endpoints (`finite == true`) defer socket/driver creation to
-            // `connect()` and succeed outside Tokio while retaining `quinn::TokioRuntime`.
+            // `connect()` and succeed outside Tokio.
             let endpoints =
                 Endpoints::new::<crate::runtime::TokioRuntime>(tls, None, true).unwrap();
-            let Endpoints::Exclusive(config) = endpoints else {
-                unreachable!()
-            };
-            assert_eq!(format!("{:?}", config.runtime), "TokioRuntime");
+            assert!(matches!(endpoints, Endpoints::Exclusive(_)));
         }
 
         #[cfg(feature = "smol")]
         #[tokio::test(start_paused = true)]
-        async fn smol_runtime_selects_quinn_smol_runtime_inside_tokio() {
+        async fn smol_runtime_uses_smol_clock_and_binds_cleanly_inside_tokio() {
             assert!(
                 tokio::runtime::Handle::try_current().is_ok(),
                 "test must run inside an active Tokio runtime context"
             );
-            // Advance paused Tokio clock ahead of wall clock so `quinn::TokioRuntime::now()`
-            // diverges measurably from `quinn::SmolRuntime::now()`.
+            // Advance paused Tokio clock ahead of wall clock so `TokioRuntime::now()`
+            // diverges measurably from `SmolRuntime::now()`.
             tokio::time::advance(std::time::Duration::from_secs(30)).await;
             let tokio_now = tokio::time::Instant::now().into_std();
 
-            let runtime = select_quinn_runtime::<crate::runtime::SmolRuntime>().unwrap();
-            assert_eq!(format!("{runtime:?}"), "SmolRuntime");
+            let runtime: Arc<dyn crate::quic::QuicRuntime> =
+                Arc::new(crate::quic::RuntimePollQuic::<crate::runtime::SmolRuntime>::new());
             assert!(
                 runtime.now() < tokio_now,
-                "SmolRuntime's quinn::Runtime must not inherit ambient paused Tokio time"
+                "SmolRuntime's QuicRuntime must not inherit ambient paused Tokio time"
             );
 
             let tls = make_rustls_config(&[b"h3"]);
             let exclusive =
                 Endpoints::new::<crate::runtime::SmolRuntime>(Arc::clone(&tls), None, true)
                     .unwrap();
-            let Endpoints::Exclusive(config) = exclusive else {
-                unreachable!()
-            };
-            assert_eq!(format!("{:?}", config.runtime), "SmolRuntime");
+            assert!(matches!(exclusive, Endpoints::Exclusive(_)));
 
             let shared = Endpoints::new::<crate::runtime::SmolRuntime>(tls, None, false).unwrap();
             let Endpoints::Shared(endpoints) = shared else {
@@ -983,32 +961,24 @@ mod transport_impl {
             );
         }
 
-        #[cfg(feature = "tokio")]
-        #[tokio::test]
-        async fn custom_poll_runtime_falls_back_to_ambient_quinn_runtime_inside_tokio() {
-            let runtime = select_quinn_runtime::<crate::runtime::fake::FakeRuntime>().unwrap();
-            assert_eq!(format!("{runtime:?}"), "TokioRuntime");
-        }
-
         #[test]
-        fn custom_poll_runtime_fallback_outside_tokio() {
+        fn custom_poll_runtime_selects_runtime_native_quic_adapter_without_ambient_tokio() {
             assert!(
                 tokio::runtime::Handle::try_current().is_err(),
                 "test must run outside any Tokio runtime context"
             );
-            let result = select_quinn_runtime::<crate::runtime::fake::FakeRuntime>();
-            match quinn::default_runtime() {
-                Some(expected) => {
-                    let actual = result.unwrap();
-                    assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
-                }
-                None => {
-                    assert!(
-                        matches!(result, Err(AioductError::Io(_))),
-                        "expected Io error when no ambient quinn runtime is available"
-                    );
-                }
-            }
+            crate::runtime::fake::FakeRuntime::enter(|rt| {
+                let runtime: Arc<dyn crate::quic::QuicRuntime> =
+                    Arc::new(crate::quic::RuntimePollQuic::<
+                        crate::runtime::fake::FakeRuntime,
+                    >::new());
+                let t0 = runtime.now();
+                rt.advance(std::time::Duration::from_secs(5));
+                assert_eq!(
+                    runtime.now().duration_since(t0),
+                    std::time::Duration::from_secs(5)
+                );
+            });
         }
 
         #[cfg(feature = "tokio")]
@@ -1055,9 +1025,9 @@ mod transport_impl {
                 }
             }
 
-            let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
             for retired_by_pool in [true, false] {
-                let endpoint = super::super::test_peer::endpoint(runtime.clone(), 16, 16);
+                let endpoint =
+                    super::super::test_peer::endpoint(Arc::new(quinn::TokioRuntime), 16, 16);
                 let addr = endpoint.local_addr().unwrap();
                 let connecting = endpoint.connect(addr, "localhost").unwrap();
                 let (client_conn, peer_conn) =
@@ -1087,7 +1057,7 @@ mod transport_impl {
 
                 if retired_by_pool {
                     tasks.retire();
-                    let activated = prepared.activate::<crate::runtime::TokioRuntime>().unwrap();
+                    let activated = prepared.activate().unwrap();
                     assert!(activated.is_none());
                     assert!(
                         events.lock().unwrap().is_empty(),
@@ -1096,7 +1066,7 @@ mod transport_impl {
                     );
                 } else {
                     tasks.close();
-                    let err = match prepared.activate::<crate::runtime::TokioRuntime>() {
+                    let err = match prepared.activate() {
                         Ok(_) => panic!("cancelled group must fail activate"),
                         Err(err) => err,
                     };
@@ -1154,8 +1124,7 @@ mod transport_impl {
                 "scheduler teardown must retire TaskGroup with CloseReason::PoolRetirement"
             );
 
-            let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
-            let endpoint = super::super::test_peer::endpoint(runtime, 16, 16);
+            let endpoint = super::super::test_peer::endpoint(Arc::new(quinn::TokioRuntime), 16, 16);
             let addr = endpoint.local_addr().unwrap();
             let connecting = endpoint.connect(addr, "localhost").unwrap();
             let (client_conn, peer_conn) =
@@ -1177,12 +1146,7 @@ mod transport_impl {
             );
             // Even if retirement races after attach, activate() returns Ok(None)
             // because scheduler teardown uses TaskGroup::retire().
-            assert!(
-                prepared
-                    .activate::<crate::runtime::TokioRuntime>()
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(prepared.activate().unwrap().is_none());
             let peer_close =
                 tokio::time::timeout(std::time::Duration::from_secs(5), peer_conn.closed())
                     .await
@@ -1202,8 +1166,7 @@ mod transport_impl {
         #[cfg(feature = "tokio")]
         #[tokio::test]
         async fn pool_retirement_before_driver_poll_drains_buffered_goaway() {
-            let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
-            let endpoint = super::super::test_peer::endpoint(runtime, 16, 16);
+            let endpoint = super::super::test_peer::endpoint(Arc::new(quinn::TokioRuntime), 16, 16);
             let addr = endpoint.local_addr().unwrap();
             let connecting = endpoint.connect(addr, "localhost").unwrap();
             let (client_conn, peer_conn) =
@@ -1224,9 +1187,9 @@ mod transport_impl {
             .await
             .unwrap();
 
-            // Buffer peer SETTINGS + GOAWAY(4) in Quinn BEFORE activating the
-            // driver, then retire the TaskGroup immediately before the spawned
-            // driver task gets its first poll.
+            // Buffer peer SETTINGS + GOAWAY(4) in the QUIC driver BEFORE
+            // activating the H3 supervisor, then retire the TaskGroup
+            // immediately before the attached supervisor gets its first poll.
             let mut ctrl = peer_conn.open_uni().await.unwrap();
             ctrl.write_all(&[0x00, 0x04, 0x00, 0x07, 0x01, 0x04])
                 .await
@@ -1239,10 +1202,7 @@ mod transport_impl {
             .await
             .unwrap();
 
-            let pooled = prepared
-                .activate::<crate::runtime::TokioRuntime>()
-                .unwrap()
-                .unwrap();
+            let pooled = prepared.activate().unwrap().unwrap();
             let crate::pool::HttpConnection::H3(h3) = &pooled.conn else {
                 unreachable!()
             };
@@ -1293,8 +1253,7 @@ mod transport_impl {
         #[cfg(feature = "tokio")]
         #[tokio::test]
         async fn local_close_preserved_and_admission_closed_on_driver_finalization() {
-            let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
-            let endpoint = super::super::test_peer::endpoint(runtime, 16, 16);
+            let endpoint = super::super::test_peer::endpoint(Arc::new(quinn::TokioRuntime), 16, 16);
             let addr = endpoint.local_addr().unwrap();
             let connecting = endpoint.connect(addr, "localhost").unwrap();
             let (client_conn, _peer_conn) =
@@ -1311,10 +1270,7 @@ mod transport_impl {
             )
             .await
             .unwrap();
-            let pooled = prepared
-                .activate::<crate::runtime::TokioRuntime>()
-                .unwrap()
-                .unwrap();
+            let pooled = prepared.activate().unwrap().unwrap();
             let crate::pool::HttpConnection::H3(h3) = &pooled.conn else {
                 unreachable!()
             };
@@ -1345,6 +1301,59 @@ mod transport_impl {
             );
             drop(raw_sender);
             drop(pooled);
+        }
+
+        #[cfg(feature = "tokio")]
+        #[tokio::test]
+        async fn activate_after_normal_quic_drain_preserves_peer_h3_version_fallback() {
+            let endpoint = super::super::test_peer::endpoint(Arc::new(quinn::TokioRuntime), 16, 16);
+            let addr = endpoint.local_addr().unwrap();
+            let connecting = endpoint.connect(addr, "localhost").unwrap();
+            let (client_conn, peer_conn) =
+                tokio::join!(super::super::finish_connect(connecting), async {
+                    endpoint.accept().await.unwrap().await.unwrap()
+                });
+            let client_conn = client_conn.unwrap();
+            let quic_driver = client_conn.driver().clone();
+
+            let group = TaskGroup::default();
+            let prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime>(
+                lifecycle::HandshakeGuard::new(client_conn),
+                None,
+                group.clone(),
+                crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+                MonoTime::ZERO,
+            )
+            .await
+            .unwrap();
+
+            // Peer closes with H3_VERSION_FALLBACK and the QUIC ConnectionDriver
+            // drains cleanly BEFORE `prepared.activate()` attaches the H3 driver.
+            peer_conn.close(
+                quinn::VarInt::from_u32(crate::HttpProtocolError::H3_VERSION_FALLBACK as u32),
+                b"use h2",
+            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), quic_driver.disposed())
+                .await
+                .unwrap();
+
+            let pooled = prepared.activate().unwrap().unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), group.drained())
+                .await
+                .unwrap();
+            let crate::pool::HttpConnection::H3(h3) = &pooled.conn else {
+                unreachable!()
+            };
+            let cause = h3.lifecycle.cause().expect("lifecycle cause must be set");
+            assert_eq!(
+                cause.h3_error_code(),
+                Some(crate::HttpProtocolError::H3_VERSION_FALLBACK),
+                "attaching H3 supervisor to an already-drained QUIC driver must preserve peer H3_VERSION_FALLBACK, got {cause:?}"
+            );
+            assert_eq!(
+                super::super::replay_evidence(&AioductError::HttpProtocol(cause)),
+                Some(super::super::H3ReplayEvidence::VersionFallback)
+            );
         }
     }
 
@@ -1394,10 +1403,7 @@ mod transport_impl {
                 )
                 .await
                 .unwrap();
-                let pooled = prepared
-                    .activate::<crate::runtime::SmolRuntime>()
-                    .unwrap()
-                    .unwrap();
+                let pooled = prepared.activate().unwrap().unwrap();
                 let crate::pool::HttpConnection::H3(h3_conn) = &pooled.conn else {
                     unreachable!()
                 };

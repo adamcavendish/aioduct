@@ -1,13 +1,14 @@
-use super::*;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::h3_transport::driver::DriverTermination;
-use crate::{HttpProtocolError, PeerOrigin, QuicDriverErrorKind};
 use futures_util::task::AtomicWaker;
-use quinn::{AsyncTimer, AsyncUdpSocket, UdpPoller};
+
+use super::*;
+use crate::quic::driver_state::DriverTermination;
+use crate::quic::{H3UdpSender, H3UdpSocket, QuicEndpoint, UdpRecvMeta, UdpTransmit};
+use crate::{HttpProtocolError, PeerOrigin, QuicDriverErrorKind};
 
 mod candidates;
 use candidates::{SocketEvent, SocketRelease};
@@ -51,7 +52,7 @@ struct SocketFault;
 
 #[derive(Debug)]
 struct FaultSocket {
-    inner: Arc<dyn AsyncUdpSocket>,
+    inner: Arc<dyn H3UdpSocket>,
     receive: Arc<Fault>,
     writes: Arc<Mutex<Vec<Arc<Fault>>>>,
     // Observe the real runtime socket after this wrapper drops its owner.
@@ -59,15 +60,19 @@ struct FaultSocket {
 }
 
 #[derive(Debug)]
-struct FaultPoller {
-    inner: Pin<Box<dyn UdpPoller>>,
+struct FaultSender {
+    inner: Pin<Box<dyn H3UdpSender>>,
     fault: Arc<Fault>,
-    // Last field: Weak expiry observes destruction of the actual poller.
+    // Last field: Weak expiry observes destruction of the actual sender.
     _owner: Arc<()>,
 }
 
-impl UdpPoller for FaultPoller {
-    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+impl H3UdpSender for FaultSender {
+    fn poll_send(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        transmit: &UdpTransmit<'_>,
+    ) -> Poll<io::Result<()>> {
         self.fault.check(cx)?;
         {
             let mut gate = self.fault.writes.lock().unwrap();
@@ -80,30 +85,27 @@ impl UdpPoller for FaultPoller {
                 WriteGate::PassOne => *gate = WriteGate::Paused,
             }
         }
-        self.inner.as_mut().poll_writable(cx)
+        self.inner.as_mut().poll_send(cx, transmit)
     }
 }
 
-impl AsyncUdpSocket for FaultSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+impl H3UdpSocket for FaultSocket {
+    fn create_sender(self: Arc<Self>) -> Pin<Box<dyn H3UdpSender>> {
         let fault = Arc::new(Fault::default());
         let owner = Arc::new(());
         *fault.poller_owner.lock().unwrap() = Arc::downgrade(&owner);
         self.writes.lock().unwrap().push(fault.clone());
-        Box::pin(FaultPoller {
-            inner: self.inner.clone().create_io_poller(),
+        Box::pin(FaultSender {
+            inner: self.inner.clone().create_sender(),
             fault,
             _owner: owner,
         })
-    }
-    fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
-        self.inner.try_send(transmit)
     }
     fn poll_recv(
         &self,
         cx: &mut Context<'_>,
         bufs: &mut [IoSliceMut<'_>],
-        meta: &mut [quinn::udp::RecvMeta],
+        meta: &mut [UdpRecvMeta],
     ) -> Poll<io::Result<usize>> {
         self.receive.check(cx)?;
         self.inner.poll_recv(cx, bufs, meta)
@@ -124,7 +126,7 @@ impl AsyncUdpSocket for FaultSocket {
 
 #[derive(Debug)]
 struct ControlledRuntime {
-    inner: Arc<dyn quinn::Runtime>,
+    inner: Arc<dyn QuicRuntime>,
     tasks: Mutex<Vec<Option<oneshot::Sender<()>>>>,
     receive: Arc<Fault>,
     writes: Arc<Mutex<Vec<Arc<Fault>>>>,
@@ -133,7 +135,7 @@ struct ControlledRuntime {
 }
 
 impl ControlledRuntime {
-    fn new(inner: Arc<dyn quinn::Runtime>, discard: usize) -> Arc<Self> {
+    fn new(inner: Arc<dyn QuicRuntime>, discard: usize) -> Arc<Self> {
         Arc::new(Self {
             inner,
             tasks: Mutex::default(),
@@ -153,25 +155,25 @@ impl ControlledRuntime {
     }
 }
 
-impl quinn::Runtime for ControlledRuntime {
-    fn new_timer(&self, deadline: Instant) -> Pin<Box<dyn AsyncTimer>> {
-        self.inner.new_timer(deadline)
+impl QuicRuntime for ControlledRuntime {
+    fn sleep_until(&self, deadline: Instant) -> crate::quic::BoxUnitFuture {
+        self.inner.sleep_until(deadline)
     }
     fn now(&self) -> Instant {
         self.inner.now()
     }
-    fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Box<dyn H3UdpSocket>> {
         let addr = socket.local_addr()?;
-        let inner = self.inner.wrap_udp_socket(socket)?;
+        let inner: Arc<dyn H3UdpSocket> = Arc::from(self.inner.wrap_udp_socket(socket)?);
         let release = SocketRelease::new(addr, &inner, self.sockets.clone());
-        Ok(Arc::new(FaultSocket {
+        Ok(Box::new(FaultSocket {
             inner,
             receive: self.receive.clone(),
             writes: self.writes.clone(),
             _release: release,
         }))
     }
-    fn spawn(&self, mut future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+    fn spawn(&self, mut future: crate::quic::BoxUnitFuture) {
         let (cancel, mut cancelled) = oneshot::channel();
         let index = {
             let mut tasks = self.tasks.lock().unwrap();
@@ -213,7 +215,7 @@ const FAILURES: [Failure; 4] = [
 ];
 
 impl Failure {
-    fn trigger(self, runtime: &ControlledRuntime, connection: &quinn::Connection) {
+    fn trigger(self, runtime: &ControlledRuntime, connection: &ObservedConnection) {
         if matches!(self, Self::WriteIo) {
             // Queue a transmission before publishing the fault. A parallel
             // executor may otherwise close the connection before send_datagram.
@@ -331,15 +333,16 @@ enum ResponseMode {
 }
 
 async fn exchange_failure<R: RuntimePoll>(
-    inner: Arc<dyn quinn::Runtime>,
+    server_runtime: Arc<dyn quinn::Runtime>,
     failure: Failure,
     mode: ResponseMode,
 ) {
-    let runtime = ControlledRuntime::new(inner, usize::MAX);
-    let (endpoint, connection, peer) = pair(runtime.clone(), 16).await;
+    let runtime = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
+    let (endpoint, connection, peer) =
+        pair_with_client_runtime(server_runtime, runtime.clone(), 16).await;
     let (sibling, sibling_peer) = connect_pair(&endpoint).await;
     let retained = connection.clone();
-    let receipt = connection.driver.clone();
+    let receipt = connection.driver().clone();
     let (acked, response_acked) = oneshot::channel();
     let (request_received, received) = oneshot::channel();
     let (respond, responding) = oneshot::channel();
@@ -426,7 +429,7 @@ async fn exchange_failure<R: RuntimePoll>(
     drop(sending);
     assert!(!pooled.is_ready());
     if matches!(failure, Failure::ConnectionDrop | Failure::WriteIo) {
-        assert!(endpoint.driver.clone().outcome().is_none());
+        assert!(endpoint.driver().outcome().is_none());
         within::<R, _>(async {
             let mut send = sibling.open_uni().await.unwrap();
             send.write_all(b"healthy").await.unwrap();
@@ -448,24 +451,27 @@ enum OpeningMode {
 }
 
 async fn parked_opening<R: RuntimePoll>(
-    inner: Arc<dyn quinn::Runtime>,
+    server_runtime: Arc<dyn quinn::Runtime>,
     failure: Failure,
     mode: OpeningMode,
 ) {
-    let runtime = ControlledRuntime::new(inner, usize::MAX);
-    let endpoint = endpoint(
+    let runtime = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
+    let endpoint = endpoint_with_client_runtime(
+        server_runtime,
         runtime.clone(),
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
         16,
         if matches!(mode, OpeningMode::StreamCredit) {
             0
         } else {
             16
         },
+        None,
     );
     let (connection, peer) = connect_pair(&endpoint).await;
     let (sibling, sibling_peer) = connect_pair(&endpoint).await;
     let retained = connection.clone();
-    let receipt = connection.driver.clone();
+    let receipt = connection.driver().clone();
     let poller = runtime.writes.lock().unwrap()[0].clone();
     let mut pooled = connect_h3::<R>(connection, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
@@ -535,7 +541,7 @@ async fn parked_opening<R: RuntimePoll>(
     );
     failure.check(&within::<R, _>(late).await.unwrap_err());
     if matches!(failure, Failure::ConnectionDrop | Failure::WriteIo) {
-        assert!(endpoint.driver.clone().outcome().is_none());
+        assert!(endpoint.driver().outcome().is_none());
         within::<R, _>(async {
             let mut send = sibling.open_uni().await.unwrap();
             send.write_all(b"healthy").await.unwrap();
@@ -572,8 +578,9 @@ async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
         ] {
             parked_opening::<R>(runtime.clone(), failure, mode).await;
         }
-        let controlled = ControlledRuntime::new(runtime.clone(), usize::MAX);
-        let (_endpoint, connection, _peer) = pair(controlled.clone(), 0).await;
+        let controlled = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
+        let (_endpoint, connection, _peer) =
+            pair_with_client_runtime(runtime.clone(), controlled.clone(), 0).await;
         let retained = connection.clone();
         let mut setup = Box::pin(connect_h3::<R>(connection, None));
         assert!(
@@ -592,8 +599,15 @@ async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
 
         // No bidirectional stream credit: failure must wake the request opener
         // even though the peer never grants credit and no receive owner exists.
-        let controlled = ControlledRuntime::new(runtime.clone(), usize::MAX);
-        let endpoint = endpoint(controlled.clone(), 16, 0);
+        let controlled = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
+        let endpoint = endpoint_with_client_runtime(
+            runtime.clone(),
+            controlled.clone(),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            16,
+            0,
+            None,
+        );
         let (connection, _peer) = connect_pair(&endpoint).await;
         let retained = connection.clone();
         let mut pooled = connect_h3::<R>(connection, None).await.unwrap();
@@ -625,8 +639,9 @@ async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
     // Commit normal H3 shutdown, then fail QUIC's closing write. The persisted
     // H3 result and the later driver outcome must remain distinct.
     {
-        let controlled = ControlledRuntime::new(runtime.clone(), usize::MAX);
-        let (_endpoint, connection, _peer) = pair(controlled.clone(), 16).await;
+        let controlled = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
+        let (_endpoint, connection, _peer) =
+            pair_with_client_runtime(runtime.clone(), controlled.clone(), 16).await;
         let retained = connection.clone();
         let pooled = connect_h3::<R>(connection, None).await.unwrap();
         let HttpConnection::H3(sender) = &pooled.conn else {
@@ -644,7 +659,7 @@ async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
             &retained,
         );
         write.trigger();
-        let outcome = within::<R, _>(lifecycle.quinn.terminated()).await;
+        let outcome = within::<R, _>(lifecycle.driver.terminated()).await;
         Failure::WriteIo.check_termination(&outcome);
         within::<R, _>(lifecycle.tasks.drained()).await;
         assert!(lifecycle.cause().unwrap().is_h3_no_error_equivalent());
@@ -667,10 +682,17 @@ async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
     // Runtime can destroy either task synchronously inside spawn, before the
     // caller obtains Connecting/Endpoint. The persisted cause must still win.
     for discard in [0, 1] {
-        let controlled = ControlledRuntime::new(runtime.clone(), discard);
-        let endpoint = endpoint(controlled, 16, 16);
+        let controlled = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), discard);
+        let endpoint = endpoint_with_client_runtime(
+            runtime.clone(),
+            controlled,
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            16,
+            16,
+            None,
+        );
         let error = within::<R, _>(quic_connect(
-            &endpoint,
+            endpoint.client(),
             endpoint.local_addr().unwrap(),
             "localhost",
         ))
@@ -681,11 +703,18 @@ async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
 
     // Outgoing QUIC setup has not received any handshake packets when its
     // driver is lost. This must not wait for a transport idle timeout.
-    let controlled = ControlledRuntime::new(runtime, usize::MAX);
-    let endpoint = endpoint(controlled.clone(), 16, 16);
+    let controlled = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
+    let endpoint = endpoint_with_client_runtime(
+        runtime,
+        controlled.clone(),
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        16,
+        16,
+        None,
+    );
     let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut setup = Box::pin(quic_connect(
-        &endpoint,
+        endpoint.client(),
         sink.local_addr().unwrap(),
         "localhost",
     ));
@@ -700,11 +729,16 @@ async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
 }
 
 async fn quic_connect(
-    endpoint: &ClientEndpoint,
+    endpoint: &QuicEndpoint,
     addr: SocketAddr,
     server_name: &str,
 ) -> Result<ObservedConnection, crate::AioductError> {
-    crate::h3_transport::finish_connect(endpoint.connect(addr, server_name)?).await
+    crate::h3_transport::finish_connect(crate::h3_transport::endpoint::connect_endpoint(
+        endpoint,
+        addr,
+        server_name,
+    )?)
+    .await
 }
 
 struct PausedH3Runtime;
@@ -740,20 +774,21 @@ impl RuntimePoll for PausedH3Runtime {
 }
 
 #[tokio::test]
-async fn cancelled_shared_dial_waits_for_the_unpolled_quinn_driver() {
-    use crate::h3_transport::{endpoint::SharedEndpoints, quinn_client_config};
+async fn cancelled_shared_dial_waits_for_the_unpolled_quic_driver() {
+    use crate::h3_transport::{endpoint::SharedEndpoints, quic_client_config};
     let tls = crate::tls::RustlsConnector::danger_accept_invalid_certs();
-    let config = quinn_client_config(tls.config().clone()).unwrap();
+    let config = quic_client_config(tls.config().clone()).unwrap();
     let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
     let remote = sink.local_addr().unwrap();
-    let runtime = ControlledRuntime::new(Arc::new(quinn::TokioRuntime), usize::MAX);
+    let runtime =
+        ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
     let shared = SharedEndpoints::bind(runtime.clone(), &config, Some(remote.ip())).unwrap();
     let (ticket, receipt) = crate::runtime::transport::DialTicket::new();
     let mut candidate = Box::pin(shared.connect::<PausedH3Runtime>(ticket, remote, "localhost"));
     assert!(futures_util::poll!(&mut candidate).is_pending());
     drop(candidate);
-    // This current-thread runtime has not polled Quinn since connect() spawned it.
-    // Run aioduct's observer first, with the only Connecting already dropped.
+    // This current-thread runtime has not polled the QUIC driver since connect() spawned it.
+    // Run aioduct's observer first, with the only QuicConnecting already dropped.
     let mut observer = PARKED_DRIVER.with(|slot| slot.borrow_mut().take().unwrap());
     assert!(futures_util::poll!(&mut observer).is_pending());
     let mut disposed = std::pin::pin!(receipt.disposed());
@@ -765,8 +800,10 @@ async fn cancelled_shared_dial_waits_for_the_unpolled_quinn_driver() {
 
 #[tokio::test]
 async fn active_read_keeps_io_cause_before_h3_driver_observes_failure() {
-    let runtime = ControlledRuntime::new(Arc::new(quinn::TokioRuntime), usize::MAX);
-    let (_endpoint, connection, peer) = pair(runtime.clone(), 16).await;
+    let runtime =
+        ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
+    let (_endpoint, connection, peer) =
+        pair_with_client_runtime(Arc::new(quinn::TokioRuntime), runtime.clone(), 16).await;
     let retained = connection.clone();
     let (release, released) = oneshot::channel();
     let server = tokio::spawn(async move {
@@ -776,9 +813,7 @@ async fn active_read_keeps_io_cause_before_h3_driver_observes_failure() {
         let _ = released.await;
         drop((send, recv, peer));
     });
-    let mut pooled = connect_h3::<PausedH3Runtime>(connection, None)
-        .await
-        .unwrap();
+    let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
     let group = pooled.task_group.clone().unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
@@ -789,23 +824,21 @@ async fn active_read_keeps_io_cause_before_h3_driver_observes_failure() {
     let request = http::Request::post(uri.clone())
         .body(crate::body::box_send_body(PendingBody(dropped.clone())))
         .unwrap();
-    let response = within::<TokioRuntime, _>(send_on_h3::<PausedH3Runtime>(
-        sender, request, uri, None, None,
-    ))
-    .await
-    .unwrap();
+    let response =
+        within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(sender, request, uri, None, None))
+            .await
+            .unwrap();
     let mut sse = response.into_sse_stream();
     Failure::WriteIo.trigger(&runtime, &retained);
-    within::<TokioRuntime, _>(lifecycle.quinn.disposed()).await;
-    assert!(lifecycle.cause().is_none());
+    within::<TokioRuntime, _>(lifecycle.driver.disposed()).await;
+    // Unified QUIC+H3 driver finishes H3 supervision synchronously before marking disposed.
+    within::<TokioRuntime, _>(group.drained()).await;
+    Failure::WriteIo.check_protocol(&lifecycle.cause().unwrap());
     let item = tokio::time::timeout(Duration::from_secs(5), sse.next())
         .await
         .expect("SSE read stayed pending after the QUIC driver was disposed")
         .expect("SSE ended before reporting the transport error");
     Failure::WriteIo.check(&item.unwrap_err());
-    let driver = PARKED_DRIVER.with(|slot| slot.borrow_mut().take());
-    drop(driver);
-    within::<TokioRuntime, _>(group.drained()).await;
     assert!(dropped.load(Ordering::SeqCst));
     release.send(()).unwrap();
     within::<TokioRuntime, _>(server).await.unwrap();
@@ -817,34 +850,22 @@ async fn tokio_transport_failure_cleans_h3_and_preserves_results() {
 }
 
 #[tokio::test]
-async fn endpoint_loss_wins_even_after_quinn_records_dropped_endpoint_driver() {
+async fn endpoint_loss_wins_even_after_connection_driver_observes_closed_endpoint() {
     for failure in [Failure::EndpointDrop, Failure::ReadIo] {
-        let runtime = ControlledRuntime::new(Arc::new(quinn::TokioRuntime), usize::MAX);
-        let (_endpoint, connection, _peer) = pair(runtime.clone(), 16).await;
-        // Mirror H3's two ConnectionRef handles (`driver_connection` + adapter)
-        // so Quinn's ConnectionDriver drop does not overwrite the synthetic
-        // endpoint-dropped TransportError with LocallyClosed.
-        let quinn_handle = quinn::Connection::clone(&connection);
-        let driver = connection.driver.clone();
-        failure.trigger(&runtime, &quinn_handle);
-        // Wait until Quinn's ConnectionDriver observes the closed endpoint
-        // channel and records its synthetic INTERNAL_ERROR close reason first.
-        let closed = within::<TokioRuntime, _>(quinn_handle.closed()).await;
-        assert!(
-            matches!(
-                &closed,
-                quinn::ConnectionError::TransportError(error)
-                    if error.code == quinn::TransportErrorCode::INTERNAL_ERROR
-                        && error.frame.is_none()
-                        && error.reason == "endpoint driver future was dropped"
-            ),
-            "unexpected Quinn close reason for {failure:?}: {closed:?}"
-        );
+        let runtime =
+            ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
+        let (_endpoint, connection, _peer) =
+            pair_with_client_runtime(Arc::new(quinn::TokioRuntime), runtime.clone(), 16).await;
+        let conn_handle = connection.clone();
+        let driver = connection.driver().clone();
+        failure.trigger(&runtime, &conn_handle);
+        let closed = within::<TokioRuntime, _>(conn_handle.closed()).await;
+        assert_eq!(closed, quinn_proto::ConnectionError::LocallyClosed);
         let outcome = within::<TokioRuntime, _>(driver.terminated()).await;
-        let setup_cause = super::super::setup_driver_cause(outcome, quinn_handle.close_reason());
+        let setup_cause = super::super::setup_driver_cause(outcome, conn_handle.close_reason());
         failure.check_protocol(&setup_cause);
         let preferred =
-            super::super::prefer_quinn_cause(super::super::transport_cause(closed), &driver);
+            super::super::prefer_driver_cause(super::super::transport_cause(closed), &driver);
         failure.check_protocol(&preferred);
         let connect_err = within::<TokioRuntime, _>(connect_h3::<TokioRuntime>(connection, None))
             .await
@@ -854,10 +875,13 @@ async fn endpoint_loss_wins_even_after_quinn_records_dropped_endpoint_driver() {
     }
 }
 
-async fn dropping_pool_senders_closes_normally<R: RuntimePoll>(inner: Arc<dyn quinn::Runtime>) {
-    let runtime = ControlledRuntime::new(inner, usize::MAX);
-    let (_endpoint, connection, peer) = pair(runtime.clone(), 16).await;
-    let receipt = connection.driver.clone();
+async fn dropping_pool_senders_closes_normally<R: RuntimePoll>(
+    server_runtime: Arc<dyn quinn::Runtime>,
+) {
+    let runtime = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
+    let (_endpoint, connection, peer) =
+        pair_with_client_runtime(server_runtime, runtime.clone(), 16).await;
+    let receipt = connection.driver().clone();
     let poller = runtime.writes.lock().unwrap()[0].clone();
     let pooled = connect_h3::<R>(connection, None).await.unwrap();
     let HttpConnection::H3(sender) = &pooled.conn else {
@@ -889,11 +913,12 @@ async fn tokio_pool_sender_registry_does_not_keep_a_connection_alive() {
 }
 
 #[tokio::test]
-async fn single_slot_admits_waiter_after_quinn_driver_loss() {
+async fn single_slot_admits_waiter_after_quic_driver_loss() {
     let (server, _, count) = aioduct_test_server::h3::h3_server().await;
     let url = format!("https://{server}/");
     for (index, failure) in [(1, Failure::ConnectionDrop), (0, Failure::EndpointDrop)] {
-        let runtime = ControlledRuntime::new(Arc::new(quinn::TokioRuntime), usize::MAX);
+        let runtime =
+            ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
         let mut client = crate::TokioClient::builder()
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
             .http3(true)
@@ -923,20 +948,21 @@ async fn single_slot_admits_waiter_after_quinn_driver_loss() {
 
 #[tokio::test]
 async fn exclusive_socket_disposal_preserves_abnormal_driver_outcome() {
-    use crate::h3_transport::{endpoint::ExclusiveEndpoint, quinn_client_config};
+    use crate::h3_transport::{endpoint::ExclusiveEndpoint, quic_client_config};
 
     aioduct_test_server::tls::install_crypto_provider();
     let tls = crate::tls::RustlsConnector::danger_accept_invalid_certs();
-    let config = quinn_client_config(tls.config().clone()).unwrap();
+    let config = quic_client_config(tls.config().clone()).unwrap();
     let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
     let remote = sink.local_addr().unwrap();
     for index in [0, 1] {
-        let runtime = ControlledRuntime::new(Arc::new(quinn::TokioRuntime), usize::MAX);
+        let runtime =
+            ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
         let endpoint =
             ExclusiveEndpoint::bind(runtime.clone(), &config, Some(remote.ip()), remote).unwrap();
         let local = endpoint.endpoint.local_addr().unwrap();
         let connecting = endpoint.endpoint.connect(remote, "localhost").unwrap();
-        let driver = connecting.driver.clone();
+        let driver = connecting.driver().clone();
         runtime.cancel(index);
         let outcome = within::<TokioRuntime, _>(driver.terminated()).await;
         if index == 0 {
@@ -969,17 +995,18 @@ async fn candidate_handle_disposal<R: RuntimePoll>(
     use crate::h3_proto::headers::encode_request_headers;
     use crate::h3_transport::{
         Endpoints, ExclusiveConfig, connection::H3ClientDriver, endpoint::SharedEndpoints,
-        quinn_client_config,
+        quic_client_config,
     };
     use crate::runtime::transport::DialTicket;
 
-    let peer = endpoint(runtime.clone(), 16, 16);
+    let peer = endpoint(runtime, 16, 16);
     let remote = peer.local_addr().unwrap();
     let tls = crate::tls::RustlsConnector::danger_accept_invalid_certs();
-    let config = quinn_client_config(tls.config().clone()).unwrap();
+    let config = quic_client_config(tls.config().clone()).unwrap();
+    let client_runtime: Arc<dyn QuicRuntime> = Arc::new(RuntimePollQuic::<R>::new());
     let endpoints = if exclusive {
         Endpoints::Exclusive(ExclusiveConfig {
-            runtime,
+            runtime: client_runtime,
             client: config,
             local: Some(remote.ip()),
             #[cfg(target_os = "linux")]
@@ -989,7 +1016,7 @@ async fn candidate_handle_disposal<R: RuntimePoll>(
         })
     } else {
         Endpoints::Shared(Arc::new(
-            SharedEndpoints::bind(runtime, &config, Some(remote.ip())).unwrap(),
+            SharedEndpoints::bind(client_runtime, &config, Some(remote.ip())).unwrap(),
         ))
     };
     for keep_receive in [true, false] {
@@ -1009,7 +1036,7 @@ async fn candidate_handle_disposal<R: RuntimePoll>(
         if let Endpoints::Shared(ep) = &endpoints {
             assert_eq!(local, ep.for_addr(remote).unwrap().local_addr().unwrap());
         }
-        let driver = handshake.connection.driver.clone();
+        let driver = handshake.connection.driver().clone();
         let (h3_driver, sender) = H3ClientDriver::new(
             &handshake.connection,
             crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
@@ -1105,8 +1132,9 @@ async fn retirement_with_buffered_upload<R: RuntimePoll>(runtime: Arc<dyn quinn:
     use futures_util::StreamExt as _;
 
     for abandon_response in [false, true] {
-        let controlled = ControlledRuntime::new(runtime.clone(), usize::MAX);
-        let (_endpoint, connection, peer) = pair(controlled.clone(), 16).await;
+        let controlled = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
+        let (_endpoint, connection, peer) =
+            pair_with_client_runtime(runtime.clone(), controlled.clone(), 16).await;
         let mut pooled = connect_h3::<R>(connection, None).await.unwrap();
         let pool = ConnectionPool::for_runtime::<R>()
             .with_max_active_streams_per_connection(Some(std::num::NonZeroUsize::MIN));
@@ -1210,24 +1238,30 @@ fn smol_h3_retirement_protects_buffered_upload_and_allows_cancellation() {
 
 // One bidirectional QUIC stream, with no HTTP/3 control streams. Every
 // MAX_STREAM_DATA sent by the client therefore belongs to this exchange.
-async fn finished_stream_has_buffered_credit<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
-    let peer_endpoint = endpoint(runtime.clone(), 0, 1);
-    let controlled = ControlledRuntime::new(runtime, usize::MAX);
-    let client_endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        None,
-        UdpSocket::bind("127.0.0.1:0").unwrap(),
+async fn finished_stream_has_buffered_credit<R: RuntimePoll>(
+    server_runtime: Arc<dyn quinn::Runtime>,
+) {
+    let peer_endpoint = endpoint(server_runtime, 0, 1);
+    let controlled = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
+    let sock: Arc<dyn H3UdpSocket> = Arc::from(
+        controlled
+            .wrap_udp_socket(UdpSocket::bind("127.0.0.1:0").unwrap())
+            .unwrap(),
+    );
+    let mut client_endpoint = QuicEndpoint::new(
+        quinn_proto::EndpointConfig::default(),
+        sock,
         controlled.clone(),
-    )
-    .unwrap();
+    );
     let tls = crate::tls::RustlsConnector::danger_accept_invalid_certs();
-    let mut config = crate::h3_transport::quinn_client_config(tls.config().clone()).unwrap();
-    let mut transport = quinn::TransportConfig::default();
+    let mut config = crate::h3_transport::quic_client_config(tls.config().clone()).unwrap();
+    let mut transport = quinn_proto::TransportConfig::default();
     transport.stream_receive_window(4096u32.into());
     config.transport_config(Arc::new(transport));
+    client_endpoint.set_default_client_config(config);
     let (client, peer) = futures_util::future::join(
         client_endpoint
-            .connect_with(config, peer_endpoint.local_addr().unwrap(), "localhost")
+            .connect(peer_endpoint.local_addr().unwrap(), "localhost")
             .unwrap(),
         async { peer_endpoint.accept().await.unwrap().await },
     )
@@ -1258,7 +1292,7 @@ async fn finished_stream_has_buffered_credit<R: RuntimePoll>(runtime: Arc<dyn qu
     assert_eq!(client.stats().frame_tx.max_stream_data, 0);
     response.read_exact(&mut [0; 1]).await.unwrap();
     loop {
-        // Once parked, Quinn holds this exact transmit until we permit it.
+        // Once parked, the QUIC driver holds this exact transmit until we permit it.
         // Release earlier batches one at a time, keeping the credit parked.
         let parked = *write.writes.lock().unwrap() == WriteGate::Parked;
         if parked {
@@ -1276,7 +1310,7 @@ async fn finished_stream_has_buffered_credit<R: RuntimePoll>(runtime: Arc<dyn qu
     drop(response);
     assert_eq!(peer.stats().frame_rx.max_stream_data, 0);
 
-    // The packet was still in the client's Quinn driver after both local
+    // The packet was still in the client's QUIC driver after both local
     // handles were destroyed. Only now allow its first actual UDP write.
     *write.writes.lock().unwrap() = WriteGate::Open;
     write.waker.wake();

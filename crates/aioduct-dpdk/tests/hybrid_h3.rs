@@ -3,12 +3,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aioduct::{Http3Config, TokioClient};
-use aioduct_dpdk::{
-    DpdkH3ServerEndpoint, DpdkWorker, HybridH3SocketFactory, Ipv4Cidr, NoopFlowHook, PollMode,
-};
+use aioduct_dpdk::{DpdkWorker, HybridH3SocketFactory, Ipv4Cidr, NoopFlowHook, PollMode};
 use aioduct_dpdk_net::{LinkProfile, MacAddr, NetConfig, SimNetwork};
 use atomic_waker::AtomicWaker;
 use bytes::{Buf, Bytes};
+
+mod common;
+use common::h3_server::DpdkH3ServerEndpoint;
 
 fn make_dpdk_server_tls() -> (
     quinn::ServerConfig,

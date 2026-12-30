@@ -1,17 +1,16 @@
-use std::cell::Cell;
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
-use aioduct::H3UdpSocketFactory;
+use aioduct::{
+    H3UdpSender, H3UdpSocket, H3UdpSocketFactory, UdpRecvMeta as RecvMeta, UdpTransmit as Transmit,
+    runtime::TokioRuntime, wrap_h3_udp_socket,
+};
 use aioduct_dpdk_net::DpdkUdpSocket;
-use parking_lot::Mutex;
-use quinn::udp::{RecvMeta, Transmit};
-use quinn::{AsyncUdpSocket, UdpPoller};
 use socket2::{Domain, Protocol, Socket, Type};
 
 use crate::config::Ipv4Cidr;
@@ -28,7 +27,7 @@ pub(crate) fn matches_dpdk_target(dest: SocketAddr, cidrs: &[Ipv4Cidr]) -> bool 
     cidrs.iter().any(|cidr| cidr.contains(ip4))
 }
 
-fn bind_kernel_udp(ip: IpAddr) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+fn bind_kernel_udp(ip: IpAddr) -> io::Result<Box<dyn H3UdpSocket>> {
     let addr = SocketAddr::new(ip, 0);
     let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     if addr.is_ipv6() {
@@ -36,14 +35,7 @@ fn bind_kernel_udp(ip: IpAddr) -> io::Result<Arc<dyn AsyncUdpSocket>> {
     }
     socket.bind(&addr.into())?;
     let std_socket: UdpSocket = socket.into();
-    quinn::default_runtime()
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "no Quinn runtime for kernel UDP",
-            )
-        })?
-        .wrap_udp_socket(std_socket)
+    wrap_h3_udp_socket::<TokioRuntime>(std_socket)
 }
 
 fn resolve_kernel_bind_ip(local: IpAddr, kernel_local_v4: Option<Ipv4Addr>) -> IpAddr {
@@ -53,30 +45,11 @@ fn resolve_kernel_bind_ip(local: IpAddr, kernel_local_v4: Option<Ipv4Addr>) -> I
     }
 }
 
-#[derive(Clone, Copy)]
-enum Path {
-    Dpdk,
-    Kernel,
-}
-
-// Quinn's drive_transmit pairs a ready poll with a synchronous try_send
-// on the same thread. Only this handoff is thread-local. A failed attempt
-// records its path on the actual poller, even if the next poll migrates to
-// another executor thread or another connection sends before the retry.
-struct Attempt {
-    socket: usize,
-    blocked: Mutex<Option<Path>>,
-}
-
-thread_local! {
-    static ATTEMPT: Cell<Weak<Attempt>> = const { Cell::new(Weak::new()) };
-}
-
 /// Dual-path QUIC UDP socket routing matching CIDRs over DPDK and all other destinations
 /// transparently over a standard OS kernel UDP socket.
 pub struct HybridUdpSocket {
     dpdk: Arc<DpdkUdpSocket>,
-    kernel: Arc<dyn AsyncUdpSocket>,
+    kernel: Arc<dyn H3UdpSocket>,
     dpdk_cidrs: Arc<[Ipv4Cidr]>,
     dpdk_rx_streak: AtomicUsize,
     dpdk_tx_count: AtomicUsize,
@@ -98,7 +71,7 @@ impl HybridUdpSocket {
     #[must_use]
     pub fn new(
         dpdk: Arc<DpdkUdpSocket>,
-        kernel: Arc<dyn AsyncUdpSocket>,
+        kernel: Arc<dyn H3UdpSocket>,
         dpdk_cidrs: Arc<[Ipv4Cidr]>,
     ) -> Self {
         Self {
@@ -111,77 +84,56 @@ impl HybridUdpSocket {
         }
     }
 
-    /// Return the count of `try_send` calls routed onto the DPDK socket.
+    /// Return the count of `poll_send` calls routed onto the DPDK socket.
     #[must_use]
     pub fn dpdk_tx_count(&self) -> usize {
         self.dpdk_tx_count.load(Ordering::Relaxed)
     }
 
-    /// Return the count of `try_send` calls routed onto the kernel fallback socket.
+    /// Return the count of `poll_send` calls routed onto the kernel fallback socket.
     #[must_use]
     pub fn kernel_tx_count(&self) -> usize {
         self.kernel_tx_count.load(Ordering::Relaxed)
     }
 }
 
-struct HybridUdpPoller {
-    dpdk: Pin<Box<dyn UdpPoller>>,
-    kernel: Pin<Box<dyn UdpPoller>>,
-    attempt: Arc<Attempt>,
+struct HybridUdpSender {
+    socket: Arc<HybridUdpSocket>,
+    dpdk: Pin<Box<dyn H3UdpSender>>,
+    kernel: Pin<Box<dyn H3UdpSender>>,
 }
 
-impl fmt::Debug for HybridUdpPoller {
+impl fmt::Debug for HybridUdpSender {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HybridUdpPoller").finish()
+        f.debug_struct("HybridUdpSender").finish()
     }
 }
 
-impl UdpPoller for HybridUdpPoller {
-    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let blocked = *self.attempt.blocked.lock();
-        if let Some(path) = blocked {
-            let poller = match path {
-                Path::Dpdk => &mut self.dpdk,
-                Path::Kernel => &mut self.kernel,
-            };
-            std::task::ready!(poller.as_mut().poll_writable(cx))?;
-            *self.attempt.blocked.lock() = None;
-        }
-        ATTEMPT.set(Arc::downgrade(&self.attempt));
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl AsyncUdpSocket for HybridUdpSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(HybridUdpPoller {
-            dpdk: Arc::clone(&self.dpdk).create_io_poller(),
-            kernel: Arc::clone(&self.kernel).create_io_poller(),
-            attempt: Arc::new(Attempt {
-                socket: Arc::as_ptr(&self).addr(),
-                blocked: Mutex::new(None),
-            }),
-        })
-    }
-
-    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
-        let attempt = ATTEMPT.take();
-        let (path, result) = if matches_dpdk_target(transmit.destination, &self.dpdk_cidrs) {
-            self.dpdk_tx_count.fetch_add(1, Ordering::Relaxed);
-            (Path::Dpdk, self.dpdk.try_send(transmit))
+impl H3UdpSender for HybridUdpSender {
+    fn poll_send(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        transmit: &Transmit<'_>,
+    ) -> Poll<io::Result<()>> {
+        if matches_dpdk_target(transmit.destination, &self.socket.dpdk_cidrs) {
+            self.socket.dpdk_tx_count.fetch_add(1, Ordering::Relaxed);
+            self.dpdk.as_mut().poll_send(cx, transmit)
         } else {
-            self.kernel_tx_count.fetch_add(1, Ordering::Relaxed);
-            (Path::Kernel, self.kernel.try_send(transmit))
-        };
-        if result
-            .as_ref()
-            .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
-            && let Some(attempt) = attempt.upgrade()
-            && attempt.socket == std::ptr::from_ref(self).addr()
-        {
-            *attempt.blocked.lock() = Some(path);
+            self.socket.kernel_tx_count.fetch_add(1, Ordering::Relaxed);
+            self.kernel.as_mut().poll_send(cx, transmit)
         }
-        result
+    }
+}
+
+impl H3UdpSocket for HybridUdpSocket {
+    fn create_sender(self: Arc<Self>) -> Pin<Box<dyn H3UdpSender>> {
+        let dpdk = Arc::clone(&self.dpdk).create_sender();
+        let kernel = Arc::clone(&self.kernel).create_sender();
+        Box::pin(HybridUdpSender {
+            socket: self,
+            dpdk,
+            kernel,
+        })
     }
 
     fn poll_recv(
@@ -197,24 +149,32 @@ impl AsyncUdpSocket for HybridUdpSocket {
         let poll_kernel_first = streak >= 64;
         if poll_kernel_first {
             self.dpdk_rx_streak.store(0, Ordering::Relaxed);
-            match self.kernel.poll_recv(cx, bufs, meta) {
+            let kernel_yielded = match self.kernel.poll_recv(cx, bufs, meta) {
                 Poll::Ready(Ok(n)) if n > 0 => return Poll::Ready(Ok(n)),
+                Poll::Ready(Ok(_)) => true,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                _ => {}
-            }
-            return self.dpdk.poll_recv(cx, bufs, meta);
+                Poll::Pending => false,
+            };
+            return match self.dpdk.poll_recv(cx, bufs, meta) {
+                Poll::Pending if kernel_yielded => Poll::Ready(Ok(0)),
+                other => other,
+            };
         }
 
-        match self.dpdk.poll_recv(cx, bufs, meta) {
+        let dpdk_yielded = match self.dpdk.poll_recv(cx, bufs, meta) {
             Poll::Ready(Ok(n)) if n > 0 => {
                 self.dpdk_rx_streak.fetch_add(1, Ordering::Relaxed);
                 return Poll::Ready(Ok(n));
             }
+            Poll::Ready(Ok(_)) => true,
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            _ => {}
-        }
+            Poll::Pending => false,
+        };
         self.dpdk_rx_streak.store(0, Ordering::Relaxed);
-        self.kernel.poll_recv(cx, bufs, meta)
+        match self.kernel.poll_recv(cx, bufs, meta) {
+            Poll::Pending if dpdk_yielded => Poll::Ready(Ok(0)),
+            other => other,
+        }
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -242,12 +202,16 @@ impl AsyncUdpSocket for HybridUdpSocket {
 
 /// [`aioduct::H3UdpSocketFactory`] combining a DPDK worker with automatic OS kernel fallback.
 ///
+/// Kernel fallback sockets are wrapped with `aioduct::wrap_h3_udp_socket::<TokioRuntime>`,
+/// so this factory is intended for `TokioClient` / active Tokio runtime contexts and returns
+/// [`io::ErrorKind::Unsupported`] if kernel fallback is invoked outside Tokio.
+///
 /// - In shared mode (`bind_shared`), IPv4 binds a [`HybridUdpSocket`] (routing matching
 ///   `dpdk_cidrs` over DPDK and all other destinations over the OS kernel) while IPv6
 ///   falls back directly to a kernel IPv6 UDP socket.
 /// - In exclusive finite-cap mode (`bind_exclusive`), each dial candidate inspects
-///   `remote` and returns either a uniquely owned `Arc<DpdkUdpSocket>` or a uniquely
-///   owned kernel `AsyncUdpSocket` (`Arc::strong_count == 1`).
+///   `remote` and returns either a uniquely owned `Box<DpdkUdpSocket>` or a uniquely
+///   owned kernel `Box<dyn H3UdpSocket>`.
 pub struct HybridH3SocketFactory {
     worker: WorkerHandle,
     dpdk_cidrs: Arc<[Ipv4Cidr]>,
@@ -308,14 +272,14 @@ impl HybridH3SocketFactory {
 }
 
 impl H3UdpSocketFactory for HybridH3SocketFactory {
-    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    fn bind_shared(&self, local: IpAddr) -> io::Result<Arc<dyn H3UdpSocket>> {
         if local.is_ipv6() {
-            return bind_kernel_udp(local);
+            return bind_kernel_udp(local).map(Arc::from);
         }
         self.check_local(local)?;
         let dpdk = Arc::new(self.worker.bind_udp(None)?);
         let kernel_ip = resolve_kernel_bind_ip(local, self.kernel_local_v4);
-        let kernel = bind_kernel_udp(kernel_ip)?;
+        let kernel: Arc<dyn H3UdpSocket> = Arc::from(bind_kernel_udp(kernel_ip)?);
         self.dpdk_shared_binds.fetch_add(1, Ordering::Relaxed);
         Ok(Arc::new(HybridUdpSocket::new(
             dpdk,
@@ -328,12 +292,12 @@ impl H3UdpSocketFactory for HybridH3SocketFactory {
         &self,
         local: IpAddr,
         remote: SocketAddr,
-    ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+    ) -> io::Result<Box<dyn H3UdpSocket>> {
         if matches_dpdk_target(remote, &self.dpdk_cidrs) {
             self.check_local(local)?;
             let dpdk = self.worker.bind_udp_exclusive()?;
             self.dpdk_exclusive_binds.fetch_add(1, Ordering::Relaxed);
-            Ok(Arc::new(dpdk))
+            Ok(Box::new(dpdk))
         } else {
             let bind_ip = resolve_kernel_bind_ip(local, self.kernel_local_v4);
             let kernel = bind_kernel_udp(bind_ip)?;
@@ -362,10 +326,14 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct MockPoller(Arc<AtomicBool>);
+    struct MockSender(Arc<AtomicBool>);
 
-    impl UdpPoller for MockPoller {
-        fn poll_writable(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    impl H3UdpSender for MockSender {
+        fn poll_send(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _transmit: &Transmit<'_>,
+        ) -> Poll<io::Result<()>> {
             if self.0.load(Ordering::Acquire) {
                 Poll::Ready(Ok(()))
             } else {
@@ -374,17 +342,9 @@ mod tests {
         }
     }
 
-    impl AsyncUdpSocket for MockKernelSocket {
-        fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-            Box::pin(MockPoller(Arc::clone(&self.writable)))
-        }
-
-        fn try_send(&self, _transmit: &Transmit<'_>) -> io::Result<()> {
-            if self.writable.load(Ordering::Acquire) {
-                Ok(())
-            } else {
-                Err(io::ErrorKind::WouldBlock.into())
-            }
+    impl H3UdpSocket for MockKernelSocket {
+        fn create_sender(self: Arc<Self>) -> Pin<Box<dyn H3UdpSender>> {
+            Box::pin(MockSender(Arc::clone(&self.writable)))
         }
 
         fn poll_recv(
@@ -410,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn hybrid_poller_tracks_per_path_backpressure_without_cross_path_deadlock() {
+    fn hybrid_sender_tracks_per_path_backpressure_without_cross_path_deadlock() {
         let waker = Arc::new(AtomicWaker::new());
         let mut cfg = UdpPortTableConfig::new(Ipv4Addr::new(10, 0, 0, 1), 1472);
         cfg.tx_ring_capacity = 4;
@@ -419,7 +379,7 @@ mod tests {
         let dpdk = Arc::new(table.bind(Some(40001)).unwrap());
 
         let kernel_writable = Arc::new(AtomicBool::new(true));
-        let kernel: Arc<dyn AsyncUdpSocket> = Arc::new(MockKernelSocket {
+        let kernel: Arc<dyn H3UdpSocket> = Arc::new(MockKernelSocket {
             writable: Arc::clone(&kernel_writable),
             max_tx_segs: 8,
             may_frag: true,
@@ -430,10 +390,10 @@ mod tests {
         assert_eq!(hybrid.max_transmit_segments(), 1);
         assert!(hybrid.may_fragment());
 
-        let mut poller = Arc::clone(&hybrid).create_io_poller();
+        let mut dpdk_sender = Arc::clone(&hybrid).create_sender();
         let mut cx = Context::from_waker(Waker::noop());
 
-        // Fill the 4-slot DPDK TX ring until WouldBlock while kernel stays writable.
+        // Fill the 4-slot DPDK TX ring until Pending while kernel stays writable.
         let dpdk_tx = Transmit {
             destination: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 443)),
             ecn: None,
@@ -442,24 +402,20 @@ mod tests {
             src_ip: None,
         };
         for _ in 0..4 {
-            assert!(poller.as_mut().poll_writable(&mut cx).is_ready());
-            hybrid.try_send(&dpdk_tx).unwrap();
+            assert!(matches!(
+                dpdk_sender.as_mut().poll_send(&mut cx, &dpdk_tx),
+                Poll::Ready(Ok(()))
+            ));
         }
-        assert!(poller.as_mut().poll_writable(&mut cx).is_ready());
-        assert_eq!(
-            hybrid.try_send(&dpdk_tx).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
 
-        // Even though kernel is writable, poller MUST stay Pending (no busy-spin) until DPDK frees space.
+        // Even though kernel is writable, DPDK sends MUST stay Pending (no busy-spin) until drained.
         assert!(matches!(
-            poller.as_mut().poll_writable(&mut cx),
+            dpdk_sender.as_mut().poll_send(&mut cx, &dpdk_tx),
             Poll::Pending
         ));
 
-        // A second Quinn connection waits independently on the kernel socket.
-        let mut kernel_poller = hybrid.clone().create_io_poller();
-        assert!(kernel_poller.as_mut().poll_writable(&mut cx).is_ready());
+        // A second connection waits independently on the kernel socket.
+        let mut kernel_sender = hybrid.clone().create_sender();
         kernel_writable.store(false, Ordering::Release);
         let kernel_tx = Transmit {
             destination: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 2), 443)),
@@ -468,30 +424,26 @@ mod tests {
             segment_size: None,
             src_ip: None,
         };
-        assert_eq!(
-            hybrid.try_send(&kernel_tx).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
         assert!(matches!(
-            kernel_poller.as_mut().poll_writable(&mut cx),
+            kernel_sender.as_mut().poll_send(&mut cx, &kernel_tx),
             Poll::Pending
         ));
 
         kernel_writable.store(true, Ordering::Release);
         assert!(matches!(
-            kernel_poller.as_mut().poll_writable(&mut cx),
+            kernel_sender.as_mut().poll_send(&mut cx, &kernel_tx),
             Poll::Ready(Ok(()))
         ));
 
-        // Next poll still tracks DPDK as blocked until drained.
+        // DPDK sender still blocks until the TX ring is drained.
         assert!(matches!(
-            poller.as_mut().poll_writable(&mut cx),
+            dpdk_sender.as_mut().poll_send(&mut cx, &dpdk_tx),
             Poll::Pending
         ));
         let mut drained = Vec::new();
         assert_eq!(table.drain_tx(&mut drained, 4), 4);
         assert!(matches!(
-            poller.as_mut().poll_writable(&mut cx),
+            dpdk_sender.as_mut().poll_send(&mut cx, &dpdk_tx),
             Poll::Ready(Ok(()))
         ));
     }

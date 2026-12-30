@@ -135,7 +135,7 @@ pub(crate) struct PooledConnection<B> {
     /// so observer events report transport totals, not per-handle values.
     pub(crate) metrics: Arc<ConnectionMetrics>,
     /// Explicit cancellation of Hyper tasks or the local H3 driver/uploads.
-    /// This does not certify disposal of Quinn's protocol core or routes.
+    /// This does not certify disposal of QUIC's protocol core or routes.
     pub(crate) task_group: Option<crate::runtime::task_group::TaskGroup>,
     /// True when this is a cloned handle for H2/H3 multiplexing.
     pub(crate) is_multiplex_clone: bool,

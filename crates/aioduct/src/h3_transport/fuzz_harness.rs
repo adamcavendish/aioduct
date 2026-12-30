@@ -17,6 +17,10 @@ use crate::error::AioductError;
 use crate::h3_proto::error::{H3ConnectionClose, H3ErrorCode, H3StreamRejection};
 use crate::h3_proto::headers::{decode_response_headers, response_forbids_content};
 use crate::h3_proto::qpack::{Indexing, encode_empty_prefix, encode_field_line};
+use crate::quic::driver_state::{
+    Driver, DriverReason, DriverRole, DriverTermination, HandleOwner, MappedConnectionClose,
+    SocketOperation, should_record_io,
+};
 use crate::runtime::task_group::TaskGroup;
 use crate::{
     HttpProtocolError, HttpProtocolVersion, PeerOrigin, QuicCloseKind, QuicConnectErrorKind,
@@ -25,20 +29,18 @@ use crate::{
 
 use super::admission::Admission;
 use super::connection::WriteProgress;
-#[cfg(not(all(feature = "http3", feature = "rustls")))]
-use super::driver::DriverConnection;
-use super::driver::{Driver, DriverReason, DriverTermination, HandleOwner, SocketOperation};
 use super::error::{
-    MappedConnectionError, from_driver_termination, map_connection_error, map_h3_remote_closing,
-    map_h3_stream_reset, map_quic_connect_error,
+    from_driver_termination, map_connection_error, map_h3_remote_closing, map_h3_stream_reset,
+    map_quic_connect_error,
 };
 use super::handshake::{
     HandshakeFailure, classify, connect_error_mapped, driver_can_explain_mapped, identity_failure,
     retryable,
 };
 use super::lifecycle::{
-    Lifecycle, connection_error, driver_lost, failed_driver_cause, h3_close_code,
-    normalize_close_cause, pool_retired, prefer_quinn_cause, setup_driver_cause, until_quinn_ends,
+    Lifecycle, connection_error, driver_lost, established_driver_cause, h3_close_code,
+    normalize_close_cause, pool_retired, prefer_driver_cause, setup_driver_cause,
+    until_driver_ends,
 };
 use super::ownership::{Opened, Opening, OwnerSender, RequestOwners};
 use super::request::{
@@ -46,6 +48,17 @@ use super::request::{
     is_endpoint_failure, prefer_driver_error, replay_evidence,
 };
 use super::response::{ResponseBody, ResponseOwners, closed_error};
+
+#[cfg(not(all(feature = "http3", feature = "rustls")))]
+#[derive(Default)]
+struct DriverConnection(Mutex<Option<MappedConnectionClose>>);
+
+#[cfg(not(all(feature = "http3", feature = "rustls")))]
+impl DriverConnection {
+    fn close_reason(&self) -> Option<DriverReason> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
 
 thread_local! {
     static VIRTUAL_OFFSET_NS: AtomicU64 = const { AtomicU64::new(0) };
@@ -145,7 +158,7 @@ pub enum FuzzProtocolCause {
     NonH3Io(u8),
 }
 
-/// Synthetic `quinn::ConnectionError` projection for zero-TLS fuzzing.
+/// Synthetic `quinn_proto::ConnectionError` projection for zero-TLS fuzzing.
 #[derive(Clone, Debug)]
 pub enum FuzzConnError {
     TimedOut,
@@ -239,7 +252,7 @@ pub enum FuzzResponseOp {
     Close(FuzzProtocolCause),
 }
 
-/// Operations for `driver.rs` (`Driver`, `HandleOwner`, `SocketOperation`).
+/// Operations for `quic/driver_state.rs` (`Driver`, `HandleOwner`, `SocketOperation`).
 #[derive(Clone, Debug)]
 pub enum FuzzDriverOp {
     RecordEndpoint(FuzzDriverExit),
@@ -434,11 +447,11 @@ fn build_protocol(spec: &FuzzProtocolCause) -> HttpProtocolError {
     }
 }
 
-fn build_conn_error(spec: &FuzzConnError) -> MappedConnectionError {
+fn build_conn_error(spec: &FuzzConnError) -> MappedConnectionClose {
     match spec {
-        FuzzConnError::TimedOut => MappedConnectionError::TimedOut,
+        FuzzConnError::TimedOut => MappedConnectionClose::TimedOut,
         FuzzConnError::ApplicationClosed { code, reason } => {
-            MappedConnectionError::ApplicationClosed {
+            MappedConnectionClose::ApplicationClosed {
                 code: *code,
                 reason: Bytes::copy_from_slice(reason),
             }
@@ -447,7 +460,7 @@ fn build_conn_error(spec: &FuzzConnError) -> MappedConnectionError {
             code,
             frame_type,
             reason,
-        } => MappedConnectionError::TransportError {
+        } => MappedConnectionClose::TransportError {
             code: *code,
             frame_type: frame_type.clone(),
             reason: reason.clone(),
@@ -456,19 +469,19 @@ fn build_conn_error(spec: &FuzzConnError) -> MappedConnectionError {
             code,
             frame_type,
             reason,
-        } => MappedConnectionError::ConnectionClosed {
+        } => MappedConnectionClose::ConnectionClosed {
             code: *code,
             frame_type: frame_type.clone(),
             reason: Bytes::copy_from_slice(reason),
         },
-        FuzzConnError::Reset => MappedConnectionError::Reset,
-        FuzzConnError::VersionMismatch => MappedConnectionError::VersionMismatch,
-        FuzzConnError::LocallyClosed => MappedConnectionError::LocallyClosed,
-        FuzzConnError::CidsExhausted => MappedConnectionError::CidsExhausted,
+        FuzzConnError::Reset => MappedConnectionClose::Reset,
+        FuzzConnError::VersionMismatch => MappedConnectionClose::VersionMismatch,
+        FuzzConnError::LocallyClosed => MappedConnectionClose::LocallyClosed,
+        FuzzConnError::CidsExhausted => MappedConnectionClose::CidsExhausted,
     }
 }
 
-fn to_driver_reason(mapped: &MappedConnectionError) -> Option<DriverReason> {
+fn to_driver_reason(mapped: &MappedConnectionClose) -> Option<DriverReason> {
     #[cfg(not(all(feature = "http3", feature = "rustls")))]
     {
         Some(mapped.clone())
@@ -476,19 +489,26 @@ fn to_driver_reason(mapped: &MappedConnectionError) -> Option<DriverReason> {
     #[cfg(all(feature = "http3", feature = "rustls"))]
     {
         match mapped {
-            MappedConnectionError::TimedOut => Some(quinn::ConnectionError::TimedOut),
-            MappedConnectionError::ApplicationClosed { code, reason } => Some(
-                quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
-                    error_code: quinn::VarInt::from_u64(*code).unwrap_or(quinn::VarInt::MAX),
+            MappedConnectionClose::TimedOut => Some(quinn_proto::ConnectionError::TimedOut),
+            MappedConnectionClose::ApplicationClosed { code, reason } => Some(
+                quinn_proto::ConnectionError::ApplicationClosed(quinn_proto::ApplicationClose {
+                    error_code: quinn_proto::VarInt::from_u64(*code)
+                        .unwrap_or(quinn_proto::VarInt::MAX),
                     reason: reason.clone(),
                 }),
             ),
-            MappedConnectionError::Reset => Some(quinn::ConnectionError::Reset),
-            MappedConnectionError::VersionMismatch => Some(quinn::ConnectionError::VersionMismatch),
-            MappedConnectionError::LocallyClosed => Some(quinn::ConnectionError::LocallyClosed),
-            MappedConnectionError::CidsExhausted => Some(quinn::ConnectionError::CidsExhausted),
-            MappedConnectionError::TransportError { .. }
-            | MappedConnectionError::ConnectionClosed { .. } => None,
+            MappedConnectionClose::Reset => Some(quinn_proto::ConnectionError::Reset),
+            MappedConnectionClose::VersionMismatch => {
+                Some(quinn_proto::ConnectionError::VersionMismatch)
+            }
+            MappedConnectionClose::LocallyClosed => {
+                Some(quinn_proto::ConnectionError::LocallyClosed)
+            }
+            MappedConnectionClose::CidsExhausted => {
+                Some(quinn_proto::ConnectionError::CidsExhausted)
+            }
+            MappedConnectionClose::TransportError { .. }
+            | MappedConnectionClose::ConnectionClosed { .. } => None,
         }
     }
 }
@@ -509,7 +529,7 @@ fn build_driver_exit(spec: &FuzzDriverExit, depth: usize) -> DriverTermination {
                 Some(code) => io::Error::from_raw_os_error(*code),
                 None => io::Error::from(io_kind_from_byte(*kind)),
             };
-            DriverTermination::Io(Arc::new(err))
+            DriverTermination::Io(err)
         }
         FuzzDriverExit::EndpointLost(inner) => {
             DriverTermination::EndpointLost(Arc::new(build_driver_exit(inner, depth + 1)))
@@ -1068,7 +1088,7 @@ pub fn check_response_head_validation(method_idx: u8, status_code: u16, headers:
     }
 }
 
-/// Fuzz `driver.rs` (`Driver`, `DriverTermination`, `HandleOwner`, `should_record_io`).
+/// Fuzz `quic/driver_state.rs` (`Driver`, `DriverTermination`, `HandleOwner`, `should_record_io`).
 pub fn run_driver_sequence(ops: &[FuzzDriverOp]) {
     let endpoint = Driver::endpoint();
     #[cfg(not(all(feature = "http3", feature = "rustls")))]
@@ -1076,7 +1096,6 @@ pub fn run_driver_sequence(ops: &[FuzzDriverOp]) {
         .map(|_| {
             let conn_driver = endpoint.connection();
             let conn = Arc::new(DriverConnection::default());
-            conn_driver.established(&conn);
             let owner = HandleOwner {
                 driver: conn_driver.clone(),
             };
@@ -1107,7 +1126,6 @@ pub fn run_driver_sequence(ops: &[FuzzDriverOp]) {
                     endpoint_exit_is_finished = is_fin;
                 }
                 endpoint.record_for_test(term);
-                endpoint.notify_changed_for_fuzz();
                 assert!(endpoint.outcome().is_some());
             }
             FuzzDriverOp::RecordConn { index, exit } => {
@@ -1118,7 +1136,6 @@ pub fn run_driver_sequence(ops: &[FuzzDriverOp]) {
                     conn_has_direct_exit[idx] = true;
                 }
                 conns[idx].0.record_for_test(term);
-                conns[idx].0.notify_changed_for_fuzz();
                 assert!(conns[idx].0.outcome().is_some());
             }
             FuzzDriverOp::RememberClose { index, reason } => {
@@ -1154,7 +1171,14 @@ pub fn run_driver_sequence(ops: &[FuzzDriverOp]) {
             FuzzDriverOp::FinishConn { index } => {
                 let idx = (*index as usize) % conns.len();
                 let before = conns[idx].0.outcome();
-                conns[idx].0.finish_for_fuzz();
+                #[cfg(not(all(feature = "http3", feature = "rustls")))]
+                let reason = conns[idx]
+                    .1
+                    .as_deref()
+                    .and_then(DriverConnection::close_reason);
+                #[cfg(all(feature = "http3", feature = "rustls"))]
+                let reason = None;
+                conns[idx].0.record_finished(reason);
                 let Some(after) = conns[idx].0.outcome() else {
                     unreachable!("finish must set outcome");
                 };
@@ -1172,7 +1196,7 @@ pub fn run_driver_sequence(ops: &[FuzzDriverOp]) {
             }
             FuzzDriverOp::FinishEndpoint => {
                 let before = endpoint.outcome();
-                endpoint.finish_for_fuzz();
+                endpoint.record_finished(None);
                 endpoint_exit_recorded = true;
                 if before.is_none() {
                     endpoint_exit_is_finished = true;
@@ -1184,7 +1208,7 @@ pub fn run_driver_sequence(ops: &[FuzzDriverOp]) {
                 index,
             } => {
                 if *is_ep {
-                    endpoint.mark_disposed_for_fuzz();
+                    endpoint.mark_disposed();
                     let waker = Waker::noop();
                     let mut cx = Context::from_waker(waker);
                     assert!(
@@ -1194,7 +1218,7 @@ pub fn run_driver_sequence(ops: &[FuzzDriverOp]) {
                     );
                 } else {
                     let idx = (*index as usize) % conns.len();
-                    conns[idx].0.mark_disposed_for_fuzz();
+                    conns[idx].0.mark_disposed();
                     let waker = Waker::noop();
                     let mut cx = Context::from_waker(waker);
                     assert!(
@@ -1221,13 +1245,18 @@ pub fn run_driver_sequence(ops: &[FuzzDriverOp]) {
                 op,
                 kind,
             } => {
-                let sock_op = match op % 3 {
-                    0 => SocketOperation::Send,
-                    1 => SocketOperation::Writable,
-                    _ => SocketOperation::Receive,
+                let sock_op = if op % 2 == 0 {
+                    SocketOperation::Send
+                } else {
+                    SocketOperation::Receive
                 };
                 let io_kind = io_kind_from_byte(*kind);
-                let record = super::driver::should_record_io(*is_endpoint, sock_op, io_kind);
+                let role = if *is_endpoint {
+                    DriverRole::Endpoint
+                } else {
+                    DriverRole::Connection
+                };
+                let record = should_record_io(role, sock_op, io_kind);
                 if sock_op == SocketOperation::Send && io_kind == io::ErrorKind::WouldBlock {
                     assert!(!record);
                 }
@@ -1261,10 +1290,10 @@ pub fn run_driver_sequence(ops: &[FuzzDriverOp]) {
 /// Fuzz `lifecycle.rs` (`Lifecycle::terminate_with`, `normalize_close_cause`, `h3_close_code`).
 pub fn run_lifecycle_sequence(ops: &[FuzzLifecycleOp]) {
     let endpoint = Driver::endpoint();
-    let quinn = endpoint.connection();
+    let driver = endpoint.connection();
     let tasks = TaskGroup::default();
-    let lifecycle = Lifecycle::new(quinn.clone(), tasks.clone());
-    let conn_close = Arc::new(Mutex::new(None::<MappedConnectionError>));
+    let lifecycle = Lifecycle::new(driver.clone(), tasks.clone());
+    let conn_close = Arc::new(Mutex::new(None::<MappedConnectionClose>));
     let mut openings: Vec<Opening<ScriptFuture>> = Vec::new();
     let mut responses: Vec<ResponseBody<ScriptBody>> = Vec::new();
     let mut first_cause: Option<HttpProtocolError> = None;
@@ -1292,8 +1321,7 @@ pub fn run_lifecycle_sequence(ops: &[FuzzLifecycleOp]) {
                 }));
             }
             FuzzLifecycleOp::RecordDriver(exit) => {
-                quinn.record_for_test(build_driver_exit(exit, 0));
-                quinn.notify_changed_for_fuzz();
+                driver.record_for_test(build_driver_exit(exit, 0));
             }
             FuzzLifecycleOp::RetireByPool => {
                 let was_closing = tasks.is_closing();
@@ -1325,7 +1353,7 @@ pub fn run_lifecycle_sequence(ops: &[FuzzLifecycleOp]) {
                     |code| {
                         close_code_recorded = Some(code);
                         *conn_close.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(MappedConnectionError::LocallyClosed);
+                            Some(MappedConnectionClose::LocallyClosed);
                     },
                 );
                 assert!(tasks.is_closing());
@@ -1417,12 +1445,9 @@ pub fn check_lifecycle_error_handshake_and_request(
     let driver = Driver::endpoint();
     driver.record_for_test(build_driver_exit(exit_spec, 0));
     let normalized = normalize_close_cause(cause.clone(), &driver, retired_by_pool);
-    let preferred = prefer_quinn_cause(cause.clone(), &driver);
+    let preferred = prefer_driver_cause(cause.clone(), &driver);
     if matches!(*exit, DriverTermination::Finished(_)) {
         assert_eq!(preferred, cause);
-        assert!(failed_driver_cause(&driver).is_none());
-    } else {
-        assert!(failed_driver_cause(&driver).is_some());
     }
     if retired_by_pool
         && matches!(
@@ -1438,16 +1463,27 @@ pub fn check_lifecycle_error_handshake_and_request(
 
     let setup = setup_driver_cause(exit.clone(), to_driver_reason(&conn_err));
     if let Some(reason) = to_driver_reason(&conn_err)
-        && !driver_can_explain_mapped(&conn_err, &exit)
+        && !driver_can_explain_mapped(&conn_err)
     {
         let _ = reason;
         assert_eq!(setup, mapped_conn);
     }
+    let established = established_driver_cause(exit.clone(), to_driver_reason(&conn_err));
+    if to_driver_reason(&conn_err).is_some()
+        && matches!(
+            conn_err,
+            MappedConnectionClose::ApplicationClosed { .. }
+                | MappedConnectionClose::TimedOut
+                | MappedConnectionClose::VersionMismatch
+        )
+    {
+        assert_eq!(established, mapped_conn);
+    }
 
-    // until_quinn_ends must let Finished(None) wait for the inner future.
+    // until_driver_ends must let Finished(None) wait for the inner future.
     let ep = Driver::endpoint();
     ep.record_for_test(DriverTermination::Finished(None));
-    let mut fut = Box::pin(until_quinn_ends(&ep, async { 99u8 }));
+    let mut fut = Box::pin(until_driver_ends(&ep, async { 99u8 }));
     let res = Pin::new(&mut fut).poll(&mut Context::from_waker(Waker::noop()));
     assert!(matches!(res, Poll::Ready(Ok(99u8))));
 
@@ -1480,12 +1516,12 @@ pub fn check_lifecycle_error_handshake_and_request(
     let _ = identity_failure(&ce);
     if matches!(
         conn_err,
-        MappedConnectionError::VersionMismatch
-            | MappedConnectionError::ApplicationClosed { .. }
-            | MappedConnectionError::ConnectionClosed { .. }
+        MappedConnectionClose::VersionMismatch
+            | MappedConnectionClose::ApplicationClosed { .. }
+            | MappedConnectionClose::ConnectionClosed { .. }
     ) && !matches!(
         conn_err,
-        MappedConnectionError::ConnectionClosed { code: 2, .. }
+        MappedConnectionClose::ConnectionClosed { code: 2, .. }
     ) {
         assert_eq!(ce.http_protocol(), Some(&mapped_conn));
     }

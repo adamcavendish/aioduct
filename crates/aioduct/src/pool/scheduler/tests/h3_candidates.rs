@@ -1,19 +1,19 @@
 use super::*;
 use crate::body::{BoxBodySend, RequestBody};
-use crate::h3_transport::{ClientEndpoint, Endpoints, connect_h3, send_on_h3};
+use crate::h3_transport::{Endpoints, connect_h3, send_on_h3};
 use crate::pool::{HttpConnection, PooledConnection, ProtocolHint};
+use crate::quic::{H3UdpSocket, QuicEndpoint, QuicRuntime, RuntimePollQuic};
 use crate::runtime::TokioRuntime;
 use bytes::Bytes;
-use quinn::Runtime as _;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::net::UdpSocket;
 
-// Keep Quinn's actual disposal ordering with a loopback RTT for the
+// Keep QUIC's actual disposal ordering with a loopback RTT for the
 // abandoned candidate, whether it shares a socket or owns one.
 const INITIAL_RTT: Duration = Duration::from_millis(10);
 
-fn build_quinn_endpoint(tls: Arc<rustls::ClientConfig>, local: IpAddr) -> ClientEndpoint {
+fn build_quic_endpoint(tls: Arc<rustls::ClientConfig>, local: IpAddr) -> QuicEndpoint {
     let config = crate::Http3Config::new().initial_rtt(INITIAL_RTT);
     let Endpoints::Shared(endpoints) = Endpoints::new_with::<TokioRuntime>(
         tls,
@@ -81,18 +81,24 @@ async fn exclusive_h3_endpoint_releases_loser_slot_while_winner_streams() {
 fn exclusive_endpoint(
     ip: IpAddr,
     tls: &Arc<rustls::ClientConfig>,
-) -> (ClientEndpoint, Arc<dyn quinn::AsyncUdpSocket>) {
-    let runtime = Arc::new(quinn::TokioRuntime);
-    let socket = runtime
-        .wrap_udp_socket(std::net::UdpSocket::bind((ip, 0)).unwrap())
-        .unwrap();
+) -> (QuicEndpoint, Arc<dyn H3UdpSocket>) {
+    let runtime: Arc<dyn QuicRuntime> = Arc::new(RuntimePollQuic::<TokioRuntime>::new());
+    let socket: Arc<dyn H3UdpSocket> = Arc::from(
+        runtime
+            .wrap_udp_socket(std::net::UdpSocket::bind((ip, 0)).unwrap())
+            .unwrap(),
+    );
     let mut tls = (**tls).clone();
     tls.alpn_protocols = vec![b"h3".to_vec()];
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
-    let mut ep = ClientEndpoint::new(None, socket.clone(), None, runtime).unwrap();
-    let mut transport = quinn::TransportConfig::default();
+    let crypto = quinn_proto::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    let mut ep = QuicEndpoint::new(
+        quinn_proto::EndpointConfig::default(),
+        socket.clone(),
+        runtime,
+    );
+    let mut transport = quinn_proto::TransportConfig::default();
     transport.initial_rtt(INITIAL_RTT);
-    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut config = quinn_proto::ClientConfig::new(Arc::new(crypto));
     config.transport_config(Arc::new(transport));
     ep.set_default_client_config(config);
     (ep, socket)
@@ -130,7 +136,7 @@ async fn exercise_two_slots(exclusive: bool) {
     let c_addr = c_ingress.local_addr().unwrap();
 
     let a = dial(&pool, &key);
-    let endpoint = build_quinn_endpoint(tls.clone(), server.ip());
+    let endpoint = build_quic_endpoint(tls.clone(), server.ip());
     let a_connect = endpoint
         .connect(a_ingress.local_addr().unwrap(), "localhost")
         .unwrap();
@@ -148,8 +154,8 @@ async fn exercise_two_slots(exclusive: bool) {
     let b_connect = b_endpoint
         .connect(sink.local_addr().unwrap(), "localhost")
         .unwrap();
-    let b_driver = b_connect.driver.clone();
-    let b_endpoint_driver = b_endpoint.driver.clone();
+    let b_driver = b_connect.driver().clone();
+    let b_endpoint_driver = b_endpoint.driver().clone();
     let held_endpoint = exclusive.then(|| b_endpoint.clone());
     assert!(sink.recv(&mut [0; 2048]).await.unwrap() >= 1200);
     // Only now can A's first datagram reach the H3 server.
@@ -189,7 +195,7 @@ async fn exercise_two_slots(exclusive: bool) {
         };
         let candidate = slot.start().unwrap();
         let ep = if exclusive {
-            build_quinn_endpoint(tls.clone(), server.ip())
+            build_quic_endpoint(tls.clone(), server.ip())
         } else {
             endpoint.clone()
         };

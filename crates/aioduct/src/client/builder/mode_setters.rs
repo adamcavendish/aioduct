@@ -124,10 +124,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
     /// HTTP/3 is enabled fails [`build`](Self::build) with
     /// [`crate::error::AioductError::Unsupported`] because custom factories
     /// cannot enforce `SO_BINDTODEVICE`.
-    pub fn h3_udp_socket_factory(
-        mut self,
-        factory: Arc<dyn crate::h3_transport::H3UdpSocketFactory>,
-    ) -> Self {
+    pub fn h3_udp_socket_factory(mut self, factory: Arc<dyn crate::H3UdpSocketFactory>) -> Self {
         self.h3_udp_socket_factory = Some(factory);
         self
     }

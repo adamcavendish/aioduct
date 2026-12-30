@@ -6,50 +6,54 @@ use std::sync::Arc;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use futures_util::FutureExt;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use quinn::ConnectionError;
+use quinn_proto::ConnectionError;
 
-use super::driver::DriverTermination;
-#[cfg(all(feature = "http3", feature = "rustls"))]
-use super::endpoint;
-use super::error::{MappedConnectionError, from_driver_termination, map_connection_error};
+use super::error::{from_driver_termination, map_connection_error};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use super::lifecycle;
+use crate::quic::driver_state::{DriverTermination, MappedConnectionClose};
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::quic::{QuicConnecting, QuicConnection};
 use crate::{
     AioductError, HttpProtocolError, HttpProtocolVersion, QuicCloseKind, QuicDriverErrorKind,
 };
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) async fn finish_connect(
-    mut connecting: endpoint::Connecting,
-) -> Result<endpoint::Connection, AioductError> {
-    let driver = connecting.driver.clone();
-    match lifecycle::until_quinn_ends(&driver, &mut connecting).await {
+    mut connecting: QuicConnecting,
+) -> Result<QuicConnection, AioductError> {
+    let driver = connecting.driver().clone();
+    match lifecycle::until_driver_ends(&driver, &mut connecting).await {
         Ok(Err(error)) => Err(connect_error(error, driver.outcome())),
         Ok(Ok(connection)) => match driver.outcome() {
-            Some(exit) => Err(AioductError::HttpProtocol(from_driver_termination(&exit))),
+            Some(exit) => Err(AioductError::HttpProtocol(lifecycle::setup_driver_cause(
+                exit,
+                connection.close_reason(),
+            ))),
             None => {
                 verify_h3_alpn(&connection)?;
                 Ok(connection)
             }
         },
-        // A driver can exit after Quinn has already delivered a TLS alert.
+        // A driver can exit after QUIC has already delivered a TLS alert.
         // Check once without waiting for work the driver can no longer do.
         Err(exit) => match connecting.now_or_never() {
             Some(Err(error)) => Err(connect_error(error, Some(exit))),
-            _ => Err(AioductError::HttpProtocol(from_driver_termination(&exit))),
+            Some(Ok(connection)) => Err(AioductError::HttpProtocol(lifecycle::setup_driver_cause(
+                exit,
+                connection.close_reason(),
+            ))),
+            None => Err(AioductError::HttpProtocol(from_driver_termination(&exit))),
         },
     }
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-fn verify_h3_alpn(connection: &endpoint::Connection) -> Result<(), AioductError> {
+fn verify_h3_alpn(connection: &QuicConnection) -> Result<(), AioductError> {
     //= references/rfc/rfc9114.txt#section-3.2
     //# During connection establishment, HTTP/3 support is indicated by
     //# selecting the ALPN token "h3" in the TLS handshake.
-    let negotiated = connection
-        .handshake_data()
-        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-        .and_then(|data| data.protocol);
+    let negotiated = connection.alpn_protocol();
     if negotiated.as_deref() == Some(b"h3") {
         return Ok(());
     }
@@ -61,11 +65,11 @@ fn verify_h3_alpn(connection: &endpoint::Connection) -> Result<(), AioductError>
         None => "QUIC handshake completed without negotiating HTTP/3 ALPN".to_owned(),
     };
     // RFC 9001 §8.1 prescribes closing with CRYPTO_ERROR(no_application_protocol)
-    // (0x0178) when ALPN negotiation fails; Quinn's public `Connection::close`
-    // only emits application-layer close frames, so fail closed with
+    // (0x0178) when ALPN negotiation fails; `quinn_proto::Connection::close`
+    // emits application-layer close frames, so fail closed with
     // `H3_GENERAL_PROTOCOL_ERROR` (0x101).
     connection.close(
-        quinn::VarInt::from_u32(HttpProtocolError::H3_GENERAL_PROTOCOL_ERROR as u32),
+        quinn_proto::VarInt::from_u32(HttpProtocolError::H3_GENERAL_PROTOCOL_ERROR as u32),
         b"unexpected ALPN",
     );
     Err(AioductError::HttpProtocol(
@@ -79,18 +83,18 @@ fn verify_h3_alpn(connection: &endpoint::Connection) -> Result<(), AioductError>
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 fn connect_error(error: ConnectionError, exit: Option<Arc<DriverTermination>>) -> AioductError {
-    connect_error_mapped(MappedConnectionError::from(error), exit)
+    connect_error_mapped(MappedConnectionClose::from(error), exit)
 }
 
 pub(super) fn connect_error_mapped(
-    error: MappedConnectionError,
+    error: MappedConnectionClose,
     exit: Option<Arc<DriverTermination>>,
 ) -> AioductError {
     // Local closure can be a consequence of driver failure. Keep a concrete
     // driver cause in that case, and never downgrade a fatal protocol error.
     if let Some(exit) = exit
         && !matches!(*exit, DriverTermination::Finished(_))
-        && driver_can_explain_mapped(&error, &exit)
+        && driver_can_explain_mapped(&error)
     {
         return AioductError::HttpProtocol(from_driver_termination(&exit));
     }
@@ -98,32 +102,15 @@ pub(super) fn connect_error_mapped(
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-pub(super) fn driver_can_explain(error: &ConnectionError, exit: &DriverTermination) -> bool {
-    driver_can_explain_mapped(&MappedConnectionError::from(error), exit)
+pub(super) fn driver_can_explain(error: &ConnectionError) -> bool {
+    driver_can_explain_mapped(&MappedConnectionClose::from(error))
 }
 
-pub(super) fn driver_can_explain_mapped(
-    error: &MappedConnectionError,
-    exit: &DriverTermination,
-) -> bool {
-    // Quinn's process_conn_events synthesizes this local error when the
-    // endpoint channel closes. The pinned version has no dedicated variant.
-    // Require the matching driver receipt too. Neither a peer close nor an
-    // unrelated local INTERNAL_ERROR should inherit a later socket failure.
-    if let (
-        MappedConnectionError::TransportError {
-            code,
-            frame_type: None,
-            reason,
-        },
-        DriverTermination::EndpointLost(_),
-    ) = (error, exit)
-        && *code == HttpProtocolError::QUIC_INTERNAL_ERROR
-        && reason == "endpoint driver future was dropped"
-    {
-        return true;
-    }
-    matches!(error, MappedConnectionError::LocallyClosed) || quinn_error_mapped(error)
+pub(super) fn driver_can_explain_mapped(error: &MappedConnectionClose) -> bool {
+    // Only local closure or retryable peer refusal/timeout/reset can be
+    // superseded by a concurrent driver failure; fatal protocol/crypto errors
+    // are never masked.
+    matches!(error, MappedConnectionClose::LocallyClosed) || quic_error_mapped(error)
 }
 
 /// RFC 9001 §4.8 maps a TLS alert to CRYPTO_ERROR. Only a locally
@@ -195,13 +182,13 @@ fn is_retryable_udp_kind(kind: ErrorKind) -> bool {
     )
 }
 
-fn quinn_error_mapped(error: &MappedConnectionError) -> bool {
+fn quic_error_mapped(error: &MappedConnectionClose) -> bool {
     // RFC 9000 §20.1. Only a transport CONNECTION_REFUSED permits fallback.
     // Application codes use a separate namespace, even for the same value.
     match error {
-        MappedConnectionError::TimedOut | MappedConnectionError::Reset => true,
-        MappedConnectionError::ConnectionClosed { code, .. }
-        | MappedConnectionError::TransportError { code, .. } => {
+        MappedConnectionClose::TimedOut | MappedConnectionClose::Reset => true,
+        MappedConnectionClose::ConnectionClosed { code, .. }
+        | MappedConnectionClose::TransportError { code, .. } => {
             *code == HttpProtocolError::QUIC_CONNECTION_REFUSED
         }
         _ => false,
@@ -214,10 +201,10 @@ mod tests {
     use std::io;
 
     use bytes::Bytes;
-    use quinn::{ApplicationClose, ConnectionClose, TransportErrorCode};
+    use quinn_proto::{ApplicationClose, ConnectionClose, TransportErrorCode};
     use rustls::Error as RustlsError;
 
-    use super::super::error::from_quinn_connection_error;
+    use super::super::error::from_quic_connection_error;
     use super::*;
     use crate::PeerOrigin;
 
@@ -250,7 +237,7 @@ mod tests {
                 false,
             ),
         ] {
-            let direct = AioductError::HttpProtocol(from_quinn_connection_error(reason.clone()));
+            let direct = AioductError::HttpProtocol(from_quic_connection_error(reason.clone()));
             let local_cert_error =
                 matches!(&reason, ConnectionError::TransportError(err) if err.code == crypto);
             assert_eq!(identity_failure(&direct), local_cert_error, "{direct}");
@@ -269,9 +256,7 @@ mod tests {
 
     #[test]
     fn concurrent_driver_failure_preserves_version_mismatch_and_explains_local_close() {
-        let exit = Arc::new(DriverTermination::Io(Arc::new(
-            ErrorKind::ConnectionRefused.into(),
-        )));
+        let exit = Arc::new(DriverTermination::Io(ErrorKind::ConnectionRefused.into()));
         let mismatch = connect_error(ConnectionError::VersionMismatch, Some(exit.clone()));
         assert!(matches!(
             mismatch.http_protocol(),
@@ -290,18 +275,13 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_loss_explains_only_quinns_local_driver_shutdown() {
+    fn endpoint_loss_explains_only_local_shutdown_and_preserves_protocol_errors() {
         let lost = Arc::new(DriverTermination::EndpointLost(Arc::new(
-            DriverTermination::Io(Arc::new(io::Error::from(ErrorKind::PermissionDenied))),
+            DriverTermination::Io(io::Error::from(ErrorKind::PermissionDenied)),
         )));
-        let code = TransportErrorCode::INTERNAL_ERROR;
-        let mut dropped = ConnectionError::TransportError(code.into());
-        let ConnectionError::TransportError(transport) = &mut dropped else {
-            unreachable!()
-        };
-        transport.reason = "endpoint driver future was dropped".into();
+        let local = ConnectionError::LocallyClosed;
 
-        let setup = lifecycle::setup_driver_cause(lost.clone(), Some(dropped.clone()));
+        let setup = lifecycle::setup_driver_cause(lost.clone(), Some(local.clone()));
         assert!(matches!(
             setup,
             HttpProtocolError::QuicDriver {
@@ -313,7 +293,7 @@ mod tests {
                 ..
             }
         ));
-        let connecting = connect_error(dropped.clone(), Some(lost.clone()));
+        let connecting = connect_error(local, Some(lost.clone()));
         assert_eq!(
             connecting
                 .http_protocol()
@@ -322,10 +302,11 @@ mod tests {
         );
         assert!(!retryable(&connecting));
 
+        let code = TransportErrorCode::INTERNAL_ERROR;
         let peer = ConnectionError::ConnectionClosed(ConnectionClose {
             error_code: code,
             frame_type: None,
-            reason: Bytes::from_static(b"endpoint driver future was dropped"),
+            reason: Bytes::from_static(b"peer internal error"),
         });
         for (reason, exit) in [
             (peer, lost.clone()),
@@ -334,9 +315,8 @@ mod tests {
                 ConnectionError::TransportError(TransportErrorCode::crypto(42).into()),
                 lost,
             ),
-            (dropped, Arc::new(DriverTermination::Stopped)),
         ] {
-            let expected = from_quinn_connection_error(reason.clone());
+            let expected = from_quic_connection_error(reason.clone());
             let setup = lifecycle::setup_driver_cause(exit.clone(), Some(reason.clone()));
             assert_eq!(setup, expected);
             let connecting = connect_error(reason, Some(exit));
@@ -357,7 +337,7 @@ mod tests {
             let direct = io::Error::new(ErrorKind::ConnectionRefused, cause.clone());
             assert!(!retryable(&AioductError::from(direct)));
             let wrapped = io::Error::new(ErrorKind::HostUnreachable, io::Error::other(cause));
-            let driver = DriverTermination::Io(Arc::new(wrapped));
+            let driver = DriverTermination::Io(wrapped);
             let proto = from_driver_termination(&driver);
             assert!(matches!(
                 proto,
@@ -382,9 +362,9 @@ mod tests {
         ] {
             let io = io::Error::from(kind);
             assert_eq!(retryable(&AioductError::from(io)), allowed);
-            let exit = DriverTermination::Io(Arc::new(kind.into()));
+            let exit = DriverTermination::Io(kind.into());
             let lost = Arc::new(DriverTermination::EndpointLost(Arc::new(exit)));
-            let setup = lifecycle::connection_error(lifecycle::quinn_cause(lost.clone()));
+            let setup = lifecycle::connection_error(lifecycle::driver_cause(lost.clone()));
             assert_eq!(retryable(&setup), allowed, "{setup}");
             let dial = AioductError::HttpProtocol(from_driver_termination(&lost));
             assert_eq!(retryable(&dial), allowed);
@@ -451,14 +431,13 @@ mod tests {
         let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
         ));
-        let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
         let server_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let server_addr = server_sock.local_addr().unwrap();
-        let server = endpoint::ClientEndpoint::new(
+        let server = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
             Some(server_cfg),
-            runtime.wrap_udp_socket(server_sock).unwrap(),
-            None,
-            runtime.clone(),
+            server_sock,
+            Arc::new(quinn::TokioRuntime),
         )
         .unwrap();
 
@@ -470,24 +449,24 @@ mod tests {
         let client_cfg = match client_alpn {
             Some(alpns) => {
                 client_tls.alpn_protocols = alpns;
-                quinn::ClientConfig::new(Arc::new(
-                    quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+                quinn_proto::ClientConfig::new(Arc::new(
+                    quinn_proto::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
                 ))
             }
             None => {
                 client_tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-                super::super::quinn_client_config(Arc::new(client_tls)).unwrap()
+                super::super::quic_client_config(Arc::new(client_tls)).unwrap()
             }
         };
 
+        let runtime: Arc<dyn crate::quic::QuicRuntime> =
+            Arc::new(crate::quic::RuntimePollQuic::<crate::runtime::TokioRuntime>::new());
         let client_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut client = endpoint::ClientEndpoint::new(
-            None,
-            runtime.wrap_udp_socket(client_sock).unwrap(),
-            None,
+        let mut client = crate::quic::QuicEndpoint::new(
+            quinn_proto::EndpointConfig::default(),
+            Arc::from(runtime.wrap_udp_socket(client_sock).unwrap()),
             runtime,
-        )
-        .unwrap();
+        );
         client.set_default_client_config(client_cfg);
 
         let server_task = tokio::spawn(async move {
@@ -546,7 +525,7 @@ mod tests {
 
     #[cfg(feature = "tokio")]
     #[tokio::test]
-    async fn quinn_client_config_never_negotiates_h2_or_missing_alpn_over_quic() {
+    async fn quic_client_config_never_negotiates_h2_or_missing_alpn_over_quic() {
         for server_alpn in [vec![b"h2".to_vec()], vec![]] {
             let (err, peer_close) = run_alpn_handshake(server_alpn, None).await;
             assert_eq!(classify(&err), HandshakeFailure::Fatal);
@@ -565,5 +544,80 @@ mod tests {
                 "server must not accept a QUIC connection without h3 ALPN: {peer_close:?}"
             );
         }
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn tokio_h3_ready_crypto_error_survives_concurrent_udp_refusal() {
+        aioduct_test_server::tls::install_crypto_provider();
+        let tls = crate::tls::RustlsConnector::with_webpki_roots();
+        let config = super::super::quic_client_config(tls.config().clone()).unwrap();
+        let server = super::super::test_peer::endpoint(Arc::new(quinn::TokioRuntime), 16, 16);
+        let remote = server.local_addr().unwrap();
+        let runtime: Arc<dyn crate::quic::QuicRuntime> =
+            Arc::new(crate::quic::RuntimePollQuic::<crate::runtime::TokioRuntime>::new());
+        let sock: Arc<dyn crate::quic::H3UdpSocket> = Arc::from(
+            runtime
+                .wrap_udp_socket(std::net::UdpSocket::bind((remote.ip(), 0)).unwrap())
+                .unwrap(),
+        );
+        let mut client =
+            crate::quic::QuicEndpoint::new(quinn_proto::EndpointConfig::default(), sock, runtime);
+        client.set_default_client_config(config);
+        let connecting = client.connect(remote, "localhost").unwrap();
+        // Leave Connecting unpolled until the peer sees the certificate alert.
+        let peer_error = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            server.accept().await.unwrap().await.unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(peer_error, quinn::ConnectionError::ConnectionClosed(c) if (0x100..0x200).contains(&u64::from(c.error_code)))
+        );
+        assert!(connecting.driver().outcome().is_none());
+        client
+            .driver()
+            .record_io(io::Error::from(ErrorKind::ConnectionRefused));
+        let error = finish_connect(connecting).await.unwrap_err();
+        assert_eq!(
+            classify(&error),
+            HandshakeFailure::Fatal,
+            "retryable TLS failure: {error:?}"
+        );
+        assert!(matches!(
+            error.http_protocol(),
+            Some(HttpProtocolError::QuicTransport {
+                origin: PeerOrigin::Local,
+                error_code,
+                ..
+            }) if (0x100..0x200).contains(error_code)
+        ));
+    }
+
+    #[test]
+    fn setup_preserves_a_fatal_quic_close_in_either_driver_poll_order() {
+        let driver = crate::quic::driver_state::Driver::endpoint();
+        driver.record_for_test(DriverTermination::Io(ErrorKind::ConnectionRefused.into()));
+        let exit = driver.outcome().unwrap();
+        let crypto = ConnectionError::TransportError(TransportErrorCode::crypto(42).into());
+        for cause in [
+            lifecycle::setup_driver_cause(exit.clone(), Some(crypto.clone())),
+            lifecycle::prefer_driver_cause(lifecycle::transport_cause(crypto), &driver),
+        ] {
+            let error = lifecycle::connection_error(cause);
+            assert!(!super::super::permits_tcp_fallback(&error));
+            assert!(matches!(
+                error.http_protocol(),
+                Some(HttpProtocolError::QuicTransport {
+                    origin: PeerOrigin::Local,
+                    error_code,
+                    ..
+                }) if *error_code == u64::from(TransportErrorCode::crypto(42))
+            ));
+        }
+        let local = lifecycle::setup_driver_cause(exit, Some(ConnectionError::LocallyClosed));
+        assert!(super::super::permits_tcp_fallback(
+            &lifecycle::connection_error(local)
+        ));
     }
 }

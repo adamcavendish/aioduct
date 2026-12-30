@@ -1,8 +1,95 @@
-use std::io;
+use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, ready};
 
-use aioduct_dpdk_net::DpdkUdpSocket;
+use aioduct::{EcnCodepoint, H3UdpSocket, UdpRecvMeta, UdpTransmit};
+use aioduct_dpdk_net::{DpdkUdpPoller, DpdkUdpSocket};
+use quinn::{AsyncUdpSocket, UdpPoller};
+
+#[derive(Debug)]
+struct QuinnUdpPollerAdapter(DpdkUdpPoller);
+
+impl UdpPoller for QuinnUdpPollerAdapter {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().0).poll_writable(cx)
+    }
+}
+
+/// Bridges a [`DpdkUdpSocket`] to [`quinn::AsyncUdpSocket`] for server-side
+/// `quinn::Endpoint` deployments.
+#[derive(Debug)]
+struct QuinnUdpSocketAdapter(Arc<DpdkUdpSocket>);
+
+impl AsyncUdpSocket for QuinnUdpSocketAdapter {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
+        Box::pin(QuinnUdpPollerAdapter(
+            Arc::clone(&self.0).create_writable_poller(),
+        ))
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+        let tx = UdpTransmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn.map(|code| match code {
+                quinn::udp::EcnCodepoint::Ect0 => EcnCodepoint::Ect0,
+                quinn::udp::EcnCodepoint::Ect1 => EcnCodepoint::Ect1,
+                quinn::udp::EcnCodepoint::Ce => EcnCodepoint::Ce,
+            }),
+            contents: transmit.contents,
+            segment_size: transmit.segment_size,
+            src_ip: transmit.src_ip,
+        };
+        self.0.try_send(&tx)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        const STACK_META: usize = 64;
+        let mut stack_meta = [UdpRecvMeta::default(); STACK_META];
+        let mut heap_meta = Vec::new();
+        let local_meta: &mut [UdpRecvMeta] = if meta.len() <= STACK_META {
+            &mut stack_meta[..meta.len()]
+        } else {
+            heap_meta.resize(meta.len(), UdpRecvMeta::default());
+            heap_meta.as_mut_slice()
+        };
+        let count = ready!(self.0.poll_recv(cx, bufs, local_meta))?;
+        for (dst, src) in meta.iter_mut().zip(local_meta.iter()).take(count) {
+            dst.addr = src.addr;
+            dst.len = src.len;
+            dst.stride = src.stride;
+            dst.ecn = src.ecn.map(|code| match code {
+                EcnCodepoint::Ect0 => quinn::udp::EcnCodepoint::Ect0,
+                EcnCodepoint::Ect1 => quinn::udp::EcnCodepoint::Ect1,
+                EcnCodepoint::Ce => quinn::udp::EcnCodepoint::Ce,
+            });
+            dst.dst_ip = src.dst_ip;
+        }
+        Poll::Ready(Ok(count))
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.0.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.0.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.0.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.0.may_fragment()
+    }
+}
 
 /// Server-side QUIC / HTTP/3 endpoint backed by a user-space [`DpdkUdpSocket`].
 ///
@@ -20,7 +107,7 @@ impl DpdkH3ServerEndpoint {
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             Some(server_config),
-            Arc::new(socket),
+            Arc::new(QuinnUdpSocketAdapter(Arc::new(socket))),
             quinn::default_runtime().ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::Unsupported,

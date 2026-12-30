@@ -62,7 +62,9 @@ parking_lot = "0.13"
 percent-encoding = "2"
 pin-project-lite = "0.2"
 quick-xml = "0.42"
-quinn = { version = "0.11.12", git = "https://github.com/quinn-rs/quinn", rev = "ae95a333f7e3c56406b357b013438a75abbdf94d", default-features = false }
+quinn = { version = "0.11.12", default-features = false }
+quinn-proto = { version = "0.11.19", default-features = false }
+quinn-udp = { version = "0.6.3", default-features = false }
 ratatui = "0.30"
 rcgen = "0.14"
 rustix = "1"
@@ -98,10 +100,6 @@ zstd = { version = "0.14", default-features = false }
 
 [profile.dev]
 debug = false
-
-# h3-quinn in the test peer must use the same Quinn types as the client.
-[patch.crates-io]
-quinn = { git = "https://github.com/quinn-rs/quinn", rev = "ae95a333f7e3c56406b357b013438a75abbdf94d" }
 
 [profile.release]
 lto = "thin"

@@ -2,7 +2,7 @@
 //!
 //! This module is unconditionally compiled across all targets (including
 //! `wasm32-wasip2`) and carries only owned value payloads with no foreign
-//! `hyper`, `h3`, `quinn`, or `rustls` types.
+//! `hyper`, `quinn-proto`, or `rustls` types.
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -926,7 +926,7 @@ impl HttpProtocolError {
             | Self::QuicDriver { message, .. }
             | Self::Protocol { message, .. } => message,
             // Preserve QUIC transport reason phrases verbatim so semantic equality
-            // and Quinn's endpoint-drop diagnostic are never corrupted.
+            // and peer transport diagnostics are never corrupted.
             Self::QuicTransport { .. } => return self,
         };
         if field

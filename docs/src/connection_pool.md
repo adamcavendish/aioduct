@@ -425,9 +425,9 @@ request ends recovery.
 When the `http3` feature is enabled with the rustls backend and one rustls provider, QUIC connections are pooled alongside TCP connections. Like HTTP/2, HTTP/3 multiplexes streams over a single connection, so a pooled QUIC connection can serve multiple sequential requests to the same origin without re-establishing the handshake. TCP and QUIC candidates retain the same origin identity but are segregated by the full pool key, including protocol hint and any forced transport endpoint.
 
 H3 defaults to 1,024 local exchanges per connection. Aioduct reserves the first request's slot before making the connection available
-to other callers. Cancelling before Quinn opens a stream returns that slot.
-Once a stream opens, the current Quinn transport has no per-stream retirement
-notification. A finite limit of `n` therefore allows at most `n` opened
+to other callers. Cancelling before QUIC opens a stream returns that slot.
+Once a stream opens, the current QUIC pool accounting tracks total opened
+requests per connection rather than reclaiming finished slots. A finite limit of `n` therefore allows at most `n` opened
 requests over the lifetime of each QUIC connection, including sequential
 requests. Unused slots remain available for reuse. When all slots have been
 used and the last exchange ends, the pool closes the connection even if
@@ -443,7 +443,7 @@ can still receive `MaxConnectionsPerKey` during disposal.
 
 An ordinary one-shot upload can use a spare stream while another response
 on the same connection is still open, including an SSE stream. When a
-pooled connection starts draining before Quinn accepts any request bytes,
+pooled connection starts draining before QUIC accepts any request bytes,
 aioduct can send the original headers and unread body on a fresh connection.
 If capacity is full after that first checkout, the recovered request joins
 the FIFO behind callers already waiting. Its total deadline still applies.

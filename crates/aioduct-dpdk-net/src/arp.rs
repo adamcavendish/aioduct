@@ -1,7 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 
-use quinn::udp::EcnCodepoint;
+use aioduct::EcnCodepoint;
 
 use crate::device::MacAddr;
 

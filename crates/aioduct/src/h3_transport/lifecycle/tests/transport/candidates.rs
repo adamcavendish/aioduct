@@ -11,14 +11,14 @@ pub(super) enum SocketEvent {
 #[derive(Debug)]
 pub(super) struct SocketRelease {
     addr: SocketAddr,
-    native: Weak<dyn AsyncUdpSocket>,
+    native: Weak<dyn H3UdpSocket>,
     events: Arc<Mutex<Vec<SocketEvent>>>,
 }
 
 impl SocketRelease {
     pub(super) fn new(
         addr: SocketAddr,
-        native: &Arc<dyn AsyncUdpSocket>,
+        native: &Arc<dyn H3UdpSocket>,
         events: Arc<Mutex<Vec<SocketEvent>>>,
     ) -> Self {
         events.lock().unwrap().push(SocketEvent::Bound(addr));
@@ -42,7 +42,8 @@ impl Drop for SocketRelease {
 }
 
 fn observe_sockets(client: &mut crate::TokioClient) -> Arc<ControlledRuntime> {
-    let runtime = ControlledRuntime::new(Arc::new(quinn::TokioRuntime), usize::MAX);
+    let runtime =
+        ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
     let Some(crate::h3_transport::Endpoints::Exclusive(config)) = &mut client.core.h3_endpoint
     else {
         panic!("expected a finite physical cap");

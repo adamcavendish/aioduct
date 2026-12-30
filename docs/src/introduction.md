@@ -18,7 +18,7 @@ aioduct fills this gap: a production-quality HTTP client that uses hyper 1.x **t
 2. **No default runtime** — the core crate is pure types, traits, and logic. Opt into a runtime via feature flags.
 3. **No default TLS** — plain HTTP works out of the box. Enable `rustls` for HTTPS.
 4. **Runtime-agnostic core** — `HttpEngine<R, C, O, M>` is generic over runtime, connector, observer, and execution mode (`SendMode` / `LocalMode`). All pool, TLS, and HTTP logic works with any conforming runtime.
-5. **HTTP/3 as experimental** — in-house pure Sans-IO `h3_proto` over `quinn`
+5. **HTTP/3 as experimental** — in-house pure Sans-IO `h3_proto` and thin QUIC async driver directly over `quinn-proto` + `quinn-udp`
    behind a feature flag, with unsupported protocol edges failing closed.
 
 ## Comparison with reqwest
