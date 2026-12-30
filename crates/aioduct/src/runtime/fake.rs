@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -146,10 +146,7 @@ struct FakeEntropyState {
     reads: u64,
 }
 
-static NEXT_FAKE_CLOCK_ID: AtomicU64 = AtomicU64::new(1);
-
 struct FakeClockInner {
-    id: u64,
     origin: Instant,
     state: Mutex<FakeClockState>,
     entropy: Mutex<FakeEntropyState>,
@@ -220,7 +217,6 @@ impl FakeClock {
     pub(crate) fn new() -> Self {
         Self {
             inner: Arc::new(FakeClockInner {
-                id: NEXT_FAKE_CLOCK_ID.fetch_add(1, Ordering::Relaxed),
                 origin: Instant::now(),
                 state: Mutex::new(FakeClockState {
                     elapsed: Duration::ZERO,
@@ -340,9 +336,8 @@ impl FakeClock {
         self.inner.state.lock().elapsed
     }
 
-    /// Return saturating elapsed nanoseconds for token-bucket / coarse-clock
-    /// callers (`crate::clock::monotonic_nanos`, `BandwidthLimiter`,
-    /// `RateLimiter`).
+    /// Return saturating elapsed nanoseconds for coarse-clock test-hook
+    /// callers (`crate::clock::monotonic_nanos` / `CoarseInstant`).
     pub(crate) fn now_nanos(&self) -> u64 {
         u64::try_from(self.inner.state.lock().elapsed.as_nanos()).unwrap_or(u64::MAX)
     }
@@ -589,57 +584,8 @@ impl Wake for RootWaker {
 
 type BoxedLocalTask = Pin<Box<dyn Future<Output = ()> + 'static>>;
 
-/// Weak monotonic clock handle bound to a single [`FakeRuntime::enter`] /
-/// [`FakeLocalRuntime::enter`] scope.
-///
-/// Ages entries on the originating [`FakeClock`] while that scope is alive,
-/// and yields `None` once the scope exits without panicking.
-#[derive(Clone)]
-pub(crate) struct FakeClockWeak {
-    inner: Weak<FakeClockInner>,
-    liveness: Weak<()>,
-}
-
-impl FakeClockWeak {
-    pub(crate) fn try_now(&self) -> Option<Instant> {
-        let _alive = self.liveness.upgrade()?;
-        let inner = self.inner.upgrade()?;
-        let mut state = inner.state.lock();
-        state.mono_reads = state.mono_reads.saturating_add(1);
-        Some(current_instant(inner.origin, state.elapsed))
-    }
-}
-
-/// Capture the current active [`FakeRuntime`] / [`FakeLocalRuntime`] instant
-/// and a scope-bound weak clock handle, or return `None` when called outside
-/// an active scope.
-pub(crate) fn try_capture_current_clock() -> Option<(Instant, FakeClockWeak)> {
-    let ctx = try_current_context()?;
-    let now = ctx.clock.read_now();
-    Some((
-        now,
-        FakeClockWeak {
-            inner: Arc::downgrade(&ctx.clock.inner),
-            liveness: Arc::downgrade(&ctx.liveness),
-        },
-    ))
-}
-
-/// Capture the current active [`FakeRuntime`] / [`FakeLocalRuntime`] instant,
-/// its unique monotonic clock ID, and its elapsed nanosecond count, or return
-/// `None` when called outside an active scope.
-pub(crate) fn try_capture_current_clock_with_id() -> Option<(Instant, u64, u64)> {
-    let ctx = try_current_context()?;
-    let mut state = ctx.clock.inner.state.lock();
-    state.mono_reads = state.mono_reads.saturating_add(1);
-    let now = current_instant(ctx.clock.inner.origin, state.elapsed);
-    let nanos = u64::try_from(state.elapsed.as_nanos()).unwrap_or(u64::MAX);
-    Some((now, ctx.clock.inner.id, nanos))
-}
-
 struct FakeContext {
     clock: FakeClock,
-    liveness: Arc<()>,
     next_task_id: Cell<u64>,
     spawned_count: Cell<usize>,
     polling_task: Cell<bool>,
@@ -659,7 +605,6 @@ impl FakeContext {
     fn new() -> Self {
         Self {
             clock: FakeClock::new(),
-            liveness: Arc::new(()),
             next_task_id: Cell::new(0),
             spawned_count: Cell::new(0),
             polling_task: Cell::new(false),

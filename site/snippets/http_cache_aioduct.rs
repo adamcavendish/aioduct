@@ -4,9 +4,9 @@ use aioduct::{TokioClient, HttpCache, InMemoryCacheStore};
 
 #[tokio::main]
 async fn main() -> Result<(), aioduct::AioductError> {
-    let cache = HttpCache::with_store(
-        InMemoryCacheStore::new(256),
-    );
+    let cache = HttpCache::builder()
+        .store(InMemoryCacheStore::new(256))
+        .build_for_runtime();
 
     let client = TokioClient::builder()
         .cache(cache)

@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use aioduct::{HttpCache, ResponseExt, RetryConfig, RuntimeCompletion};
+use aioduct::{ResponseExt, RetryConfig, RuntimeCompletion};
 use aioduct_test_server::h1::H1Server;
 use bytes::Bytes;
 use http::header::{
@@ -331,15 +331,15 @@ macro_rules! cache_contract {
                 use http::header::{ACCEPT_LANGUAGE, HeaderValue};
 
                 use super::super::super::{
-                    CacheOrigin, Duration, HttpCache, RetryConfig, RuntimeCompletion,
-                    assert_cached_ok_body, assert_etag_response, assert_ok_body,
+                    CacheOrigin, Duration, RetryConfig, RuntimeCompletion, assert_cached_ok_body,
+                    assert_etag_response, assert_ok_body,
                 };
 
                 #[test]
                 fn max_age_serves_fresh_hit_from_cache() {
                     $runtime::block_on(async {
                         let origin = CacheOrigin::spawn_max_age_resource();
-                        let client = Client::builder().cache(HttpCache::new()).build().unwrap();
+                        let client = Client::builder().with_default_cache().build().unwrap();
                         let url = origin.url("/resource");
 
                         let first = client.get(&url).unwrap().send().await.unwrap();
@@ -357,7 +357,7 @@ macro_rules! cache_contract {
                 fn no_store_bypasses_cache() {
                     $runtime::block_on(async {
                         let origin = CacheOrigin::spawn_no_store_resource();
-                        let client = Client::builder().cache(HttpCache::new()).build().unwrap();
+                        let client = Client::builder().with_default_cache().build().unwrap();
                         let url = origin.url("/secret");
 
                         let first = client.get(&url).unwrap().send().await.unwrap();
@@ -381,7 +381,7 @@ macro_rules! cache_contract {
                 fn etag_revalidation_304_reuses_cached_body() {
                     $runtime::block_on(async {
                         let origin = CacheOrigin::spawn_etag_revalidation_resource();
-                        let client = Client::builder().cache(HttpCache::new()).build().unwrap();
+                        let client = Client::builder().with_default_cache().build().unwrap();
                         let url = origin.url("/revalidate");
 
                         let first = client.get(&url).unwrap().send().await.unwrap();
@@ -403,7 +403,7 @@ macro_rules! cache_contract {
                 fn vary_header_segregates_cached_entries() {
                     $runtime::block_on(async {
                         let origin = CacheOrigin::spawn_vary_accept_language_resource();
-                        let client = Client::builder().cache(HttpCache::new()).build().unwrap();
+                        let client = Client::builder().with_default_cache().build().unwrap();
                         let url = origin.url("/localized");
 
                         let en_first = client
@@ -451,7 +451,7 @@ macro_rules! cache_contract {
                 fn unsafe_post_invalidates_cached_get() {
                     $runtime::block_on(async {
                         let origin = CacheOrigin::spawn_invalidation_resource();
-                        let client = Client::builder().cache(HttpCache::new()).build().unwrap();
+                        let client = Client::builder().with_default_cache().build().unwrap();
                         let url = origin.url("/item");
 
                         let first_get = client.get(&url).unwrap().send().await.unwrap();
@@ -481,7 +481,7 @@ macro_rules! cache_contract {
                 fn stale_if_error_serves_cached_response_on_5xx() {
                     $runtime::block_on(async {
                         let origin = CacheOrigin::spawn_stale_if_error_5xx_resource();
-                        let client = Client::builder().cache(HttpCache::new()).build().unwrap();
+                        let client = Client::builder().with_default_cache().build().unwrap();
                         let url = origin.url("/stale-5xx");
 
                         let first = client.get(&url).unwrap().send().await.unwrap();
@@ -502,7 +502,7 @@ macro_rules! cache_contract {
                         let origin = CacheOrigin::spawn_stale_if_error_ok_resource();
                         let url = origin.url("/stale-net");
                         let client = Client::builder()
-                            .cache(HttpCache::new())
+                            .with_default_cache()
                             .no_connection_reuse()
                             .timeout(Duration::from_millis(500))
                             .build()
@@ -526,7 +526,7 @@ macro_rules! cache_contract {
                     $runtime::block_on(async {
                         let origin = CacheOrigin::spawn_retry_revalidation_resource();
                         let client = Client::builder()
-                            .cache(HttpCache::new())
+                            .with_default_cache()
                             .retry(
                                 RetryConfig::default()
                                     .max_retries(1)

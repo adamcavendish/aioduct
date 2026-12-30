@@ -126,7 +126,8 @@ pub fn wrap_bandwidth_body(
     limiter: crate::bandwidth::BandwidthLimiter,
 ) -> crate::body::StreamingBody {
     StreamingBody::new(crate::bandwidth::BandwidthBody::<_, TokioRuntime>::new(
-        body, limiter,
+        body,
+        limiter.into_attached(),
     ))
 }
 

@@ -248,7 +248,7 @@ async fn tokio_stale_if_error_does_not_hide_load_balancing_rejection() {
             .unwrap())
     })
     .await;
-    let cache = crate::HttpCache::new();
+    let cache = crate::HttpCache::for_runtime();
     let client = crate::TokioClient::builder()
         .resolver(|_: crate::ResolveRequest| async { panic!("ordinary DNS must not run") })
         .client_side_load_balancing(Default::default())

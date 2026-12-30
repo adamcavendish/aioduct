@@ -1,3 +1,4 @@
+use std::marker::PhantomData;
 use std::sync::Arc;
 #[cfg(target_arch = "wasm32")]
 use std::sync::Mutex;
@@ -7,36 +8,69 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::clock::RuntimeClockTracker;
-use crate::clock::duration_from_nanos_u128;
+use crate::clock::AttachedClock;
+#[cfg(any(test, feature = "__fuzz"))]
+use crate::clock::MonoClock;
+use crate::clock::{OnceMonoClock, SystemClock, duration_from_nanos_u128};
+use crate::core::time::MonoTime;
+use crate::error::AioductError;
 
-/// A token-bucket rate limiter for throttling outgoing requests.
+fn validate_rate_limit(max_tokens: u64, per: Duration) -> Result<Duration, AioductError> {
+    if max_tokens == 0 {
+        return Err(AioductError::ZeroLimit {
+            field: "max_tokens",
+        });
+    }
+    if per.is_zero() {
+        return Err(AioductError::ZeroLimit { field: "per" });
+    }
+    let interval_ns = per.as_nanos() / u128::from(max_tokens);
+    if interval_ns == 0 {
+        return Err(AioductError::InvalidConfig {
+            field: "rate_limiter",
+            message: "refill interval (per / max_tokens) must be at least 1 nanosecond".to_owned(),
+        });
+    }
+    Ok(duration_from_nanos_u128(interval_ns))
+}
+
+/// Token-bucket rate limiter for throttling outgoing HTTP requests.
 ///
-/// Tokens replenish at a fixed rate. Each request consumes one token.
-/// When no tokens are available, the request waits until one is refilled.
+/// Cheap to clone — clones share the same bucket state and monotonic clock.
 ///
-/// # Clock Semantics and Shared Limiters
+/// # Clock ownership
 ///
-/// Cloning a `RateLimiter` shares the same token bucket. Clients on
-/// multi-thread Tokio (`RuntimeFlavor::MultiThread`), `BlockingTokioClient`,
-/// `smol`, `compio`, and standalone [`try_acquire`](Self::try_acquire) /
-/// [`wait_duration`](Self::wait_duration) calls share one continuous OS
-/// monotonic clock directly. Calls driven on a `current_thread` Tokio runtime
-/// (whether paused or unpaused) are scoped to that runtime instance: standalone
-/// calls made inside that same runtime stay on its clock, whereas interleaving
-/// with another runtime or external-thread standalone calls re-anchors without
-/// crediting inter-call elapsed time and can starve refills. Use multi-thread
-/// Tokio, `BlockingTokioClient`, `smol`, or `compio` when concurrently sharing
-/// a `RateLimiter` across runtimes or with external threads, and do **not** use
-/// `tokio::time::pause()` when sharing a `RateLimiter` across multiple clients
-/// or runtimes; paused Tokio clocks are only supported for single-client,
-/// single-runtime tests.
-#[derive(Clone)]
-pub struct RateLimiter {
+/// - [`RateLimiter::new`] binds to the process-global OS monotonic clock
+///   ([`SystemClock`]) and can be shared safely across multiple clients and
+///   runtimes via `HttpEngineBuilder::system_rate_limiter`. When a client
+///   awaits refill on a system-bound limiter, it uses an OS-monotonic timer
+///   matching that clock.
+/// - `RateLimiter::for_runtime` (on native targets) binds to runtime `R`'s
+///   monotonic clock (including `tokio::time::pause()` and custom
+///   `RuntimeCompletion` simulators) and attaches to matching clients via
+///   `HttpEngineBuilder::rate_limiter`.
+/// - Builder shortcuts such as `HttpEngineBuilder::max_requests_per_sec`
+///   automatically construct a runtime-bound limiter for the client's runtime.
+///
+/// Do **not** share a runtime-bound `RateLimiter<TokioRuntime>` across
+/// multiple clients or runtimes under `tokio::time::pause()`; paused Tokio
+/// clocks are only supported for single-runtime tests.
+pub struct RateLimiter<D = SystemClock> {
     inner: Arc<RateLimiterInner>,
+    _clock: PhantomData<fn(D) -> D>,
+}
+
+impl<D> Clone for RateLimiter<D> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            _clock: PhantomData,
+        }
+    }
 }
 
 struct RateLimiterInner {
+    clock: OnceMonoClock,
     max_tokens: u64,
     refill_interval: Duration,
     state: Mutex<RateLimiterState>,
@@ -44,42 +78,59 @@ struct RateLimiterInner {
 
 struct RateLimiterState {
     tokens: u64,
-    last_refill_ns: u64,
-    #[cfg(not(target_arch = "wasm32"))]
-    clock: RuntimeClockTracker,
+    last_refill: Option<MonoTime>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+enum AcquireDecision {
+    Granted,
+    WaitUntil(MonoTime),
 }
 
 impl RateLimiterState {
-    fn refill_at(&mut self, max_tokens: u64, refill_interval: Duration, now_ns: u64) {
+    fn refill_at(&mut self, max_tokens: u64, refill_interval: Duration, now: MonoTime) {
+        let Some(last) = self.last_refill else {
+            self.last_refill = Some(now);
+            return;
+        };
         // While the bucket is at full capacity, idle time cannot bank
         // fractional refill credit beyond `max_tokens`.
         if self.tokens >= max_tokens {
-            self.last_refill_ns = self.last_refill_ns.max(now_ns);
+            if now > last {
+                self.last_refill = Some(now);
+            }
             return;
         }
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed < refill_interval {
+            return;
+        }
+        // `refill_interval >= 1ns` is enforced at construction.
         let refill_ns = refill_interval.as_nanos();
-        if refill_ns == 0 {
-            return;
-        }
-        let elapsed_ns = u128::from(now_ns.saturating_sub(self.last_refill_ns));
-        let new_tokens_u128 = elapsed_ns / refill_ns;
+        let new_tokens_u128 = elapsed.as_nanos() / refill_ns;
         if new_tokens_u128 == 0 {
             return;
         }
-        let new_tokens = u64::try_from(new_tokens_u128).unwrap_or(u64::MAX);
-        if self.tokens.saturating_add(new_tokens) >= max_tokens {
+        let deficit = max_tokens - self.tokens;
+        if new_tokens_u128 >= u128::from(deficit) {
             self.tokens = max_tokens;
-            self.last_refill_ns = now_ns;
+            self.last_refill = Some(now);
         } else {
-            // `new_tokens_u128 * refill_ns <= elapsed_ns <= u64::MAX`.
-            let consumed_ns = (new_tokens_u128 * refill_ns) as u64;
-            self.tokens += new_tokens;
-            self.last_refill_ns = self.last_refill_ns.saturating_add(consumed_ns);
+            // `new_tokens_u128 < deficit <= u64::MAX`, and
+            // `new_tokens_u128 * refill_ns <= elapsed.as_nanos() <= Duration::MAX.as_nanos()`.
+            let consumed = duration_from_nanos_u128(new_tokens_u128 * refill_ns);
+            self.tokens += new_tokens_u128 as u64;
+            self.last_refill = Some(last.saturating_add(consumed));
         }
     }
 
-    fn try_acquire_at(&mut self, max_tokens: u64, refill_interval: Duration, now_ns: u64) -> bool {
-        self.refill_at(max_tokens, refill_interval, now_ns);
+    fn try_acquire_at(
+        &mut self,
+        max_tokens: u64,
+        refill_interval: Duration,
+        now: MonoTime,
+    ) -> bool {
+        self.refill_at(max_tokens, refill_interval, now);
         if self.tokens > 0 {
             self.tokens -= 1;
             true
@@ -92,52 +143,104 @@ impl RateLimiterState {
         &mut self,
         max_tokens: u64,
         refill_interval: Duration,
-        now_ns: u64,
+        now: MonoTime,
     ) -> Duration {
-        self.refill_at(max_tokens, refill_interval, now_ns);
+        self.refill_at(max_tokens, refill_interval, now);
         if self.tokens > 0 {
             return Duration::ZERO;
         }
-        if max_tokens == 0 || refill_interval.is_zero() {
-            return refill_interval;
+        let last = self.last_refill.unwrap_or(now);
+        let elapsed = now.saturating_duration_since(last);
+        refill_interval.saturating_sub(elapsed)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn acquire_or_deadline_at(
+        &mut self,
+        max_tokens: u64,
+        refill_interval: Duration,
+        now: MonoTime,
+    ) -> AcquireDecision {
+        if self.try_acquire_at(max_tokens, refill_interval, now) {
+            return AcquireDecision::Granted;
         }
-        let elapsed_ns = u128::from(now_ns.saturating_sub(self.last_refill_ns));
-        let remaining_ns = refill_interval.as_nanos().saturating_sub(elapsed_ns);
-        duration_from_nanos_u128(remaining_ns)
+        let last = self.last_refill.unwrap_or(now);
+        AcquireDecision::WaitUntil(last.saturating_add(refill_interval))
     }
 }
 
-impl RateLimiter {
-    /// Create a rate limiter that allows `max_tokens` requests per `per` duration.
+impl RateLimiter<SystemClock> {
+    /// Create a rate limiter on the process-global OS monotonic clock that
+    /// allows `max_tokens` requests per `per` duration.
     ///
-    /// For example, `RateLimiter::new(10, Duration::from_secs(1))` allows 10 requests
-    /// per second, refilling one token every 100ms.
-    pub fn new(max_tokens: u64, per: Duration) -> Self {
-        let refill_interval = if max_tokens > 0 {
-            duration_from_nanos_u128(per.as_nanos() / u128::from(max_tokens))
-        } else {
-            per
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let state = {
-            let (clock, now_ns) = RuntimeClockTracker::new();
-            RateLimiterState {
-                tokens: max_tokens,
-                last_refill_ns: now_ns,
-                clock,
-            }
-        };
-        #[cfg(target_arch = "wasm32")]
-        let state = RateLimiterState {
-            tokens: max_tokens,
-            last_refill_ns: crate::clock::monotonic_nanos(),
-        };
-        Self {
+    /// For example, `RateLimiter::new(10, Duration::from_secs(1))` allows 10
+    /// requests per second, refilling one token every 100ms.
+    ///
+    /// # Errors
+    ///
+    /// - [`AioductError::ZeroLimit`] (`field: "max_tokens"`) if `max_tokens` is `0`.
+    /// - [`AioductError::ZeroLimit`] (`field: "per"`) if `per` is [`Duration::ZERO`].
+    /// - [`AioductError::InvalidConfig`] (`field: "rate_limiter"`) if
+    ///   `per / max_tokens` is less than 1 nanosecond.
+    pub fn new(max_tokens: u64, per: Duration) -> Result<Self, AioductError> {
+        Self::from_once_clock(max_tokens, per, OnceMonoClock::system())
+    }
+
+    /// Create a rate limiter bound to runtime `R`'s monotonic clock.
+    ///
+    /// Anchors lazily on first timed operation so builders and tests can
+    /// construct the limiter outside an entered runtime context.
+    ///
+    /// # Errors
+    ///
+    /// - [`AioductError::ZeroLimit`] (`field: "max_tokens"`) if `max_tokens` is `0`.
+    /// - [`AioductError::ZeroLimit`] (`field: "per"`) if `per` is [`Duration::ZERO`].
+    /// - [`AioductError::InvalidConfig`] (`field: "rate_limiter"`) if
+    ///   `per / max_tokens` is less than 1 nanosecond.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn for_runtime<R: crate::runtime::RuntimeCompletion>(
+        max_tokens: u64,
+        per: Duration,
+    ) -> Result<RateLimiter<R>, AioductError> {
+        RateLimiter::<R>::from_once_clock(max_tokens, per, OnceMonoClock::for_runtime::<R>())
+    }
+
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(crate) fn with_clock(
+        max_tokens: u64,
+        per: Duration,
+        clock: MonoClock,
+    ) -> Result<Self, AioductError> {
+        Self::from_once_clock(max_tokens, per, OnceMonoClock::fixed(clock))
+    }
+}
+
+impl<D> RateLimiter<D> {
+    fn from_once_clock(
+        max_tokens: u64,
+        per: Duration,
+        clock: OnceMonoClock,
+    ) -> Result<Self, AioductError> {
+        let refill_interval = validate_rate_limit(max_tokens, per)?;
+        Ok(Self {
             inner: Arc::new(RateLimiterInner {
+                clock,
                 max_tokens,
                 refill_interval,
-                state: Mutex::new(state),
+                state: Mutex::new(RateLimiterState {
+                    tokens: max_tokens,
+                    last_refill: None,
+                }),
             }),
+            _clock: PhantomData,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn into_attached(self) -> RateLimiter<AttachedClock> {
+        RateLimiter {
+            inner: self.inner,
+            _clock: PhantomData,
         }
     }
 
@@ -155,37 +258,22 @@ impl RateLimiter {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    fn try_acquire_or_wait_on<R: crate::runtime::RuntimeCompletion>(&self) -> Option<Duration> {
-        let mut state = self.lock_state();
-        let floor = state.last_refill_ns;
-        let now_ns = state.clock.now_ns::<R>(floor);
-        if state.try_acquire_at(self.inner.max_tokens, self.inner.refill_interval, now_ns) {
-            None
-        } else {
-            Some(state.wait_duration_at(self.inner.max_tokens, self.inner.refill_interval, now_ns))
-        }
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) async fn acquire<R: crate::runtime::RuntimeCompletion>(&self) {
+        self.inner.clock.assert_limiter_runtime::<R>();
         loop {
-            let Some(wait) = self.try_acquire_or_wait_on::<R>() else {
-                return;
-            };
-            if wait.is_zero() {
-                // Retry once in case a concurrent refill just made a token
-                // available. Otherwise yield cooperatively even if
-                // `R::sleep(Duration::ZERO)` completes immediately so outer
-                // timeouts and other tasks are never starved.
-                if self.try_acquire_or_wait_on::<R>().is_none() {
-                    return;
+            let deadline = {
+                let mut state = self.lock_state();
+                let now = self.inner.clock.now();
+                match state.acquire_or_deadline_at(
+                    self.inner.max_tokens,
+                    self.inner.refill_interval,
+                    now,
+                ) {
+                    AcquireDecision::Granted => return,
+                    AcquireDecision::WaitUntil(end) => end,
                 }
-                R::sleep(Duration::ZERO).await;
-                crate::runtime::executor::yield_once().await;
-                continue;
-            }
-            let end = R::now().checked_add(wait);
-            crate::runtime::time::DeadlineSleep::<R>::new(end, wait).await;
+            };
+            self.inner.clock.sleep_for_limiter::<R>(deadline).await;
         }
     }
 
@@ -193,36 +281,25 @@ impl RateLimiter {
     /// Returns `true` if a token was available.
     pub fn try_acquire(&self) -> bool {
         let mut state = self.lock_state();
-        let now_ns = Self::standalone_now_ns(&mut state);
-        state.try_acquire_at(self.inner.max_tokens, self.inner.refill_interval, now_ns)
+        let now = self.inner.clock.now();
+        state.try_acquire_at(self.inner.max_tokens, self.inner.refill_interval, now)
     }
 
     /// Returns the duration to wait before a token becomes available,
     /// or `Duration::ZERO` if one is available now.
     pub fn wait_duration(&self) -> Duration {
         let mut state = self.lock_state();
-        let now_ns = Self::standalone_now_ns(&mut state);
-        state.wait_duration_at(self.inner.max_tokens, self.inner.refill_interval, now_ns)
+        let now = self.inner.clock.now();
+        state.wait_duration_at(self.inner.max_tokens, self.inner.refill_interval, now)
     }
 
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn is_on_system_monotonic_clock(&self) -> bool {
-        self.lock_state().clock.is_system_monotonic()
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn standalone_now_ns(state: &mut RateLimiterState) -> u64 {
-        let floor = state.last_refill_ns;
-        state.clock.system_now_ns(floor)
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn standalone_now_ns(_state: &mut RateLimiterState) -> u64 {
-        crate::clock::monotonic_nanos()
+    #[cfg(test)]
+    pub(crate) fn is_system_clock(&self) -> bool {
+        self.inner.clock.is_system()
     }
 }
 
-impl std::fmt::Debug for RateLimiter {
+impl<D> std::fmt::Debug for RateLimiter<D> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let available = self.lock_state().tokens;
         f.debug_struct("RateLimiter")
@@ -236,7 +313,11 @@ impl std::fmt::Debug for RateLimiter {
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
 pub(crate) mod fuzz_harness {
+    use std::cell::Cell;
     use std::time::Duration;
+
+    use crate::clock::MonoClock;
+    use crate::core::time::MonoTime;
 
     use super::RateLimiter;
 
@@ -248,41 +329,42 @@ pub(crate) mod fuzz_harness {
     }
 
     pub fn run_rate_limiter_sequence(max_tokens: u64, per_ns: u64, ops: &[FuzzThrottleOp]) {
+        thread_local! {
+            static NOW: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
+        }
+        fn read_now() -> MonoTime {
+            NOW.with(Cell::get)
+        }
+
         let per = Duration::from_nanos(per_ns);
-        let limiter = RateLimiter::new(max_tokens, per);
-        let start_ns = limiter.lock_state().last_refill_ns;
-        let mut now_ns = start_ns;
+        let Ok(limiter) =
+            RateLimiter::with_clock(max_tokens, per, MonoClock::from_mono_fn(read_now))
+        else {
+            assert!(
+                max_tokens == 0 || per.is_zero() || per.as_nanos() < u128::from(max_tokens),
+                "unexpected validation rejection for max_tokens={max_tokens}, per={per:?}"
+            );
+            return;
+        };
+
+        let start = MonoTime::ZERO;
+        NOW.with(|c| c.set(start));
+        let mut now = start;
         let mut total_granted: u128 = 0;
 
         for &op in ops.iter().take(64) {
             match op {
                 FuzzThrottleOp::TryAcquire => {
-                    let acquired = limiter.lock_state().try_acquire_at(
-                        limiter.inner.max_tokens,
-                        limiter.inner.refill_interval,
-                        now_ns,
-                    );
+                    let acquired = limiter.try_acquire();
                     if acquired {
                         total_granted = total_granted.saturating_add(1);
                     }
-                    if max_tokens == 0 {
-                        assert!(
-                            !acquired,
-                            "zero-capacity RateLimiter must never grant tokens"
-                        );
-                    }
                 }
                 FuzzThrottleOp::WaitDuration => {
-                    let wait = limiter.lock_state().wait_duration_at(
-                        limiter.inner.max_tokens,
-                        limiter.inner.refill_interval,
-                        now_ns,
-                    );
+                    let wait = limiter.wait_duration();
                     let state = limiter.lock_state();
                     if state.tokens > 0 {
                         assert_eq!(wait, Duration::ZERO);
-                    } else if max_tokens == 0 || limiter.inner.refill_interval.is_zero() {
-                        assert_eq!(wait, limiter.inner.refill_interval);
                     } else {
                         assert!(
                             wait > Duration::ZERO && wait <= limiter.inner.refill_interval,
@@ -292,7 +374,8 @@ pub(crate) mod fuzz_harness {
                     }
                 }
                 FuzzThrottleOp::AdvanceNanos(delta) => {
-                    now_ns = now_ns.saturating_add(delta);
+                    now = now.saturating_add(Duration::from_nanos(delta));
+                    NOW.with(|c| c.set(now));
                 }
             }
             let state = limiter.lock_state();
@@ -301,15 +384,15 @@ pub(crate) mod fuzz_harness {
                 "RateLimiter tokens ({}) exceeded max_tokens ({max_tokens})",
                 state.tokens
             );
-            assert!(
-                state.last_refill_ns <= now_ns,
-                "RateLimiter last_refill_ns ({}) exceeded synthetic clock ({now_ns})",
-                state.last_refill_ns
-            );
+            if let Some(last) = state.last_refill {
+                assert!(
+                    last <= now,
+                    "RateLimiter last_refill ({last:?}) exceeded synthetic clock ({now:?})"
+                );
+            }
             let refill_ns = limiter.inner.refill_interval.as_nanos();
-            let refilled = u128::from(now_ns.saturating_sub(start_ns))
-                .checked_div(refill_ns)
-                .unwrap_or(0);
+            let elapsed_ns = now.saturating_duration_since(start).as_nanos();
+            let refilled = elapsed_ns / refill_ns;
             let max_allowed = u128::from(max_tokens).saturating_add(refilled);
             assert!(
                 total_granted <= max_allowed,
@@ -321,28 +404,30 @@ pub(crate) mod fuzz_harness {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
-    fn with_virtual_clock(f: impl FnOnce(&dyn Fn(Duration))) {
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::runtime::fake::FakeRuntime::enter(|rt| {
-            let advance = |dur: Duration| {
-                let _ = rt.advance(dur);
-            };
-            f(&advance);
-        });
+    thread_local! {
+        static TEST_NOW: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
+    }
 
-        #[cfg(target_arch = "wasm32")]
-        crate::clock::with_virtual_clock(|clock| {
-            let advance = |dur: Duration| clock.advance(dur);
-            f(&advance);
-        });
+    fn read_test_now() -> MonoTime {
+        TEST_NOW.with(Cell::get)
+    }
+
+    fn with_virtual_clock(f: impl FnOnce(MonoClock, &dyn Fn(Duration))) {
+        TEST_NOW.with(|c| c.set(MonoTime::ZERO));
+        let advance = |dur: Duration| {
+            TEST_NOW.with(|c| c.set(c.get().saturating_add(dur)));
+        };
+        f(MonoClock::from_mono_fn(read_test_now), &advance);
     }
 
     #[test]
     fn new_starts_with_full_tokens() {
-        with_virtual_clock(|_| {
-            let limiter = RateLimiter::new(5, Duration::from_secs(1));
+        with_virtual_clock(|clock, _| {
+            let limiter = RateLimiter::with_clock(5, Duration::from_secs(1), clock).unwrap();
             for _ in 0..5 {
                 assert!(limiter.try_acquire());
             }
@@ -352,8 +437,8 @@ mod tests {
 
     #[test]
     fn try_acquire_returns_false_when_exhausted() {
-        with_virtual_clock(|_| {
-            let limiter = RateLimiter::new(2, Duration::from_secs(1));
+        with_virtual_clock(|clock, _| {
+            let limiter = RateLimiter::with_clock(2, Duration::from_secs(1), clock).unwrap();
             assert!(limiter.try_acquire());
             assert!(limiter.try_acquire());
             assert!(!limiter.try_acquire());
@@ -362,23 +447,89 @@ mod tests {
     }
 
     #[test]
-    fn zero_tokens_always_denies() {
-        let limiter = RateLimiter::new(0, Duration::from_secs(1));
-        assert!(!limiter.try_acquire());
+    fn invalid_zero_or_sub_nanosecond_limits_return_structured_errors() {
+        let zero_tokens = RateLimiter::new(0, Duration::from_secs(1)).unwrap_err();
+        let zero_per = RateLimiter::new(1, Duration::ZERO).unwrap_err();
+        assert_eq!(
+            zero_tokens,
+            AioductError::ZeroLimit {
+                field: "max_tokens"
+            }
+        );
+        assert_eq!(zero_per, AioductError::ZeroLimit { field: "per" });
+        assert_ne!(zero_tokens, zero_per);
+        assert_eq!(zero_tokens.clone(), zero_tokens);
+        assert!(zero_tokens.to_string().contains("max_tokens"));
+        assert!(zero_per.to_string().contains("per"));
+
+        // Exact 1 req/ns boundary succeeds; 1_000_000_001 per 1s fails.
+        assert!(RateLimiter::new(1_000_000_000, Duration::from_secs(1)).is_ok());
+        let sub_ns = RateLimiter::new(1_000_000_001, Duration::from_secs(1)).unwrap_err();
+        assert!(matches!(
+            sub_ns,
+            AioductError::InvalidConfig {
+                field: "rate_limiter",
+                ..
+            }
+        ));
+        assert_eq!(sub_ns.clone(), sub_ns);
+        assert!(sub_ns.to_string().contains("rate_limiter"));
+        assert!(matches!(
+            RateLimiter::new(2, Duration::from_nanos(1)).unwrap_err(),
+            AioductError::InvalidConfig {
+                field: "rate_limiter",
+                ..
+            }
+        ));
+        // `u32::MAX + 1` per 1s truncates to < 1ns per token; rejected cleanly.
+        assert!(matches!(
+            RateLimiter::new(u64::from(u32::MAX) + 1, Duration::from_secs(1)).unwrap_err(),
+            AioductError::InvalidConfig {
+                field: "rate_limiter",
+                ..
+            }
+        ));
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use crate::runtime::fake::FakeRuntime;
+
+            assert_eq!(
+                RateLimiter::for_runtime::<FakeRuntime>(0, Duration::from_secs(1)).unwrap_err(),
+                AioductError::ZeroLimit {
+                    field: "max_tokens"
+                }
+            );
+            assert_eq!(
+                RateLimiter::for_runtime::<FakeRuntime>(1, Duration::ZERO).unwrap_err(),
+                AioductError::ZeroLimit { field: "per" }
+            );
+            assert!(
+                RateLimiter::for_runtime::<FakeRuntime>(1_000_000_000, Duration::from_secs(1))
+                    .is_ok()
+            );
+            assert!(matches!(
+                RateLimiter::for_runtime::<FakeRuntime>(1_000_000_001, Duration::from_secs(1))
+                    .unwrap_err(),
+                AioductError::InvalidConfig {
+                    field: "rate_limiter",
+                    ..
+                }
+            ));
+        }
     }
 
     #[test]
     fn wait_duration_zero_when_tokens_available() {
-        let limiter = RateLimiter::new(5, Duration::from_secs(1));
-        #[cfg(not(target_arch = "wasm32"))]
-        assert!(limiter.is_on_system_monotonic_clock());
+        let limiter = RateLimiter::new(5, Duration::from_secs(1)).unwrap();
+        assert!(limiter.is_system_clock());
         assert_eq!(limiter.wait_duration(), Duration::ZERO);
     }
 
     #[test]
     fn wait_duration_reports_exact_remaining_time_without_oversleep() {
-        with_virtual_clock(|advance| {
-            let limiter = RateLimiter::new(10, Duration::from_secs(1));
+        with_virtual_clock(|clock, advance| {
+            let limiter = RateLimiter::with_clock(10, Duration::from_secs(1), clock).unwrap();
             for _ in 0..10 {
                 assert!(limiter.try_acquire());
             }
@@ -393,8 +544,8 @@ mod tests {
 
     #[test]
     fn full_bucket_idle_time_does_not_bank_extra_fractional_credit() {
-        with_virtual_clock(|advance| {
-            let limiter = RateLimiter::new(2, Duration::from_secs(2));
+        with_virtual_clock(|clock, advance| {
+            let limiter = RateLimiter::with_clock(2, Duration::from_secs(2), clock).unwrap();
             // Sit idle while already full for 0.99s, then drain the 2-token burst.
             advance(Duration::from_millis(990));
             assert!(limiter.try_acquire());
@@ -422,12 +573,35 @@ mod tests {
     }
 
     #[test]
+    fn backward_clock_step_never_mints_phantom_tokens() {
+        with_virtual_clock(|clock, advance| {
+            let limiter = RateLimiter::with_clock(1, Duration::from_secs(1), clock).unwrap();
+            advance(Duration::from_secs(10));
+            assert!(limiter.try_acquire());
+            assert!(!limiter.try_acquire());
+
+            // Step clock backward by 5s, then back to +10s: zero phantom refill.
+            TEST_NOW.with(|c| c.set(MonoTime::ZERO.plus(Duration::from_secs(5))));
+            assert!(!limiter.try_acquire());
+            assert_eq!(limiter.wait_duration(), Duration::from_secs(1));
+
+            TEST_NOW.with(|c| c.set(MonoTime::ZERO.plus(Duration::from_secs(10))));
+            assert!(!limiter.try_acquire());
+            assert_eq!(limiter.wait_duration(), Duration::from_secs(1));
+
+            // Only strictly forward progress beyond t=10s counts.
+            advance(Duration::from_secs(1));
+            assert!(limiter.try_acquire());
+        });
+    }
+
+    #[test]
     fn huge_period_above_u64_nanos_does_not_truncate() {
-        with_virtual_clock(|advance| {
+        with_virtual_clock(|clock, advance| {
             // `u64::MAX + 1` nanoseconds (~584.5 years): an unchecked `as u64`
             // cast would wrap this to 0 ns and break rate limiting completely.
             let huge = Duration::new(18_446_744_073, 709_551_616);
-            let limiter = RateLimiter::new(1, huge);
+            let limiter = RateLimiter::with_clock(1, huge, clock).unwrap();
             assert_eq!(limiter.inner.refill_interval, huge);
             assert!(limiter.try_acquire());
             assert!(!limiter.try_acquire());
@@ -440,8 +614,8 @@ mod tests {
 
     #[test]
     fn refill_replenishes_after_interval() {
-        with_virtual_clock(|advance| {
-            let limiter = RateLimiter::new(1, Duration::from_millis(50));
+        with_virtual_clock(|clock, advance| {
+            let limiter = RateLimiter::with_clock(1, Duration::from_millis(50), clock).unwrap();
             assert!(limiter.try_acquire());
             assert!(!limiter.try_acquire());
             advance(Duration::from_millis(49));
@@ -453,8 +627,8 @@ mod tests {
 
     #[test]
     fn clone_shares_state() {
-        with_virtual_clock(|_| {
-            let a = RateLimiter::new(2, Duration::from_secs(10));
+        with_virtual_clock(|clock, _| {
+            let a = RateLimiter::with_clock(2, Duration::from_secs(10), clock).unwrap();
             let b = a.clone();
             assert!(a.try_acquire());
             assert!(b.try_acquire());
@@ -465,7 +639,7 @@ mod tests {
 
     #[test]
     fn debug_format() {
-        let limiter = RateLimiter::new(5, Duration::from_secs(1));
+        let limiter = RateLimiter::new(5, Duration::from_secs(1)).unwrap();
         let dbg = format!("{limiter:?}");
         assert!(dbg.contains("RateLimiter"));
         assert!(dbg.contains("max_tokens"));
@@ -473,10 +647,32 @@ mod tests {
     }
 
     #[test]
-    fn large_max_tokens_no_truncation() {
-        let large = u32::MAX as u64 + 1;
-        let limiter = RateLimiter::new(large, Duration::from_secs(1));
+    fn large_max_tokens_with_matching_period_no_truncation() {
+        let large = u64::from(u32::MAX) + 1;
+        let limiter = RateLimiter::new(large, Duration::from_secs(5)).unwrap();
         assert!(limiter.try_acquire());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn for_runtime_constructs_outside_fake_runtime_and_anchors_lazily() {
+        use crate::runtime::fake::FakeRuntime;
+
+        let limiter = RateLimiter::for_runtime::<FakeRuntime>(1, Duration::from_secs(10)).unwrap();
+        let clone = limiter.clone();
+        assert!(!limiter.is_system_clock());
+
+        FakeRuntime::enter(|rt| {
+            rt.advance(Duration::from_secs(5));
+            assert!(limiter.try_acquire());
+            assert!(!clone.try_acquire());
+
+            rt.advance(Duration::from_secs(9));
+            assert_eq!(clone.wait_duration(), Duration::from_secs(1));
+
+            rt.block_on(limiter.acquire::<FakeRuntime>());
+            assert_eq!(clone.wait_duration(), Duration::from_secs(10));
+        });
     }
 
     #[cfg(all(not(target_arch = "wasm32"), not(miri), feature = "tokio"))]
@@ -484,7 +680,7 @@ mod tests {
     async fn acquire_tracks_paused_tokio_clock_without_spinning_or_oversleeping() {
         use crate::runtime::{RuntimeCompletion, TokioRuntime};
 
-        let limiter = RateLimiter::new(1, Duration::from_secs(10));
+        let limiter = RateLimiter::for_runtime::<TokioRuntime>(1, Duration::from_secs(10)).unwrap();
         let start = TokioRuntime::now();
 
         limiter.acquire::<TokioRuntime>().await;
@@ -501,19 +697,15 @@ mod tests {
 
     #[cfg(all(not(target_arch = "wasm32"), not(miri), feature = "tokio"))]
     #[tokio::test(start_paused = true)]
-    async fn standalone_wait_and_try_acquire_stay_coherent_inside_owning_current_thread_tokio_runtime()
-     {
+    async fn standalone_wait_and_try_acquire_stay_coherent_with_runtime_bound_limiter() {
         use crate::runtime::{RuntimeCompletion, TokioRuntime};
 
-        let limiter = RateLimiter::new(1, Duration::from_secs(1));
+        let limiter = RateLimiter::for_runtime::<TokioRuntime>(1, Duration::from_secs(1)).unwrap();
         let start = TokioRuntime::now();
 
-        // First acquire claims the bucket on this `current_thread` Tokio runtime.
         limiter.acquire::<TokioRuntime>().await;
         assert_eq!(TokioRuntime::now(), start);
 
-        // Repeated standalone `wait_duration()` / `try_acquire()` polls inside
-        // the same runtime must neither discard elapsed time nor starve `acquire`.
         for elapsed_ms in [200u64, 400, 600, 900] {
             let target = start + Duration::from_millis(elapsed_ms);
             let step = target.saturating_duration_since(TokioRuntime::now());
@@ -525,123 +717,101 @@ mod tests {
             );
         }
 
-        // Next `acquire` must complete at exact t=1000ms (100ms remaining), not
-        // oversleep another full 1000ms.
         limiter.acquire::<TokioRuntime>().await;
         assert_eq!(TokioRuntime::now(), start + Duration::from_secs(1));
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn acquire_with_zero_refill_interval_yields_cooperatively_and_is_cancellable() {
+    #[cfg(all(not(target_arch = "wasm32"), not(miri), feature = "tokio"))]
+    #[tokio::test(start_paused = true)]
+    async fn system_rate_limiter_under_paused_tokio_does_not_spin_or_refill_on_virtual_advance() {
         use std::future::Future;
         use std::pin::pin;
-        use std::task::{Context, Poll, Waker};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
 
-        use crate::runtime::RuntimeCompletion;
-        use crate::runtime::fake::FakeRuntime;
-        use crate::runtime::time::RaceDeadline;
+        use crate::runtime::{RuntimeCompletion as _, TokioRuntime};
 
-        for (max_tokens, per) in [(1, Duration::ZERO), (2, Duration::from_nanos(1))] {
-            FakeRuntime::enter(|rt| {
-                let limiter = RateLimiter::new(max_tokens, per);
-                for _ in 0..max_tokens {
-                    rt.block_on(limiter.acquire::<FakeRuntime>());
-                }
-                let deadline = FakeRuntime::now() + Duration::from_millis(50);
-                let mut raced = pin!(RaceDeadline::<FakeRuntime, _>::new(
-                    deadline,
-                    limiter.acquire::<FakeRuntime>(),
-                ));
-                let mut cx = Context::from_waker(Waker::noop());
-                // Must yield `Pending` instead of spinning synchronously forever.
-                assert!(raced.as_mut().poll(&mut cx).is_pending());
-                rt.advance(Duration::from_millis(50));
-                assert_eq!(raced.as_mut().poll(&mut cx), Poll::Ready(None));
-            });
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
         }
+
+        let limiter = RateLimiter::new(1, Duration::from_secs(60)).unwrap();
+        assert!(limiter.try_acquire());
+
+        let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut cx = Context::from_waker(&waker);
+        let mut fut = pin!(limiter.acquire::<TokioRuntime>());
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(
+            wakes.0.load(Ordering::SeqCst),
+            0,
+            "SystemClock limiter must not self-wake/spin when pending"
+        );
+
+        // Advancing Tokio's virtual clock by 120s must NOT wake or refill the
+        // OS-clock bucket.
+        tokio::time::advance(Duration::from_secs(120)).await;
+        assert_eq!(
+            wakes.0.load(Ordering::SeqCst),
+            0,
+            "Tokio virtual advance must not wake a SystemClock limiter"
+        );
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+        assert!(!limiter.try_acquire());
+
+        // A short real-time SystemClock limiter completes on OS monotonic time
+        // while Tokio's virtual clock stays paused.
+        let tokio_before = TokioRuntime::now();
+        let fast = RateLimiter::new(1, Duration::from_millis(25)).unwrap();
+        assert!(fast.try_acquire());
+        fast.acquire::<TokioRuntime>().await;
+        assert_eq!(
+            TokioRuntime::now(),
+            tokio_before,
+            "SystemClock limiter completion must not advance paused Tokio time"
+        );
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(miri),
+        feature = "tokio",
+        feature = "smol",
+        feature = "compio"
+    ))]
     #[test]
-    fn standalone_methods_do_not_panic_or_freeze_after_fake_runtime_use() {
-        use std::sync::atomic::{AtomicU64, Ordering};
+    fn system_rate_limiter_shares_budget_across_production_runtimes() {
+        use crate::runtime::{CompioRuntime, RuntimeCompletion as _, SmolRuntime, TokioRuntime};
 
-        use crate::runtime::fake::FakeRuntime;
-
-        let limiter = RateLimiter::new(1, Duration::from_secs(60));
-        let clone = limiter.clone();
-        FakeRuntime::enter(|rt| {
-            // Advance virtual clock far ahead of wall time, then drain.
-            rt.advance(Duration::from_secs(600));
-            rt.block_on(limiter.acquire::<FakeRuntime>());
-        });
-
-        // Standalone inspection after `FakeRuntime::enter` exits must neither
-        // panic nor freeze behind the +600s virtual clock offset.
-        let synthetic = Arc::new(AtomicU64::new(1_000));
-        let reader = Arc::clone(&synthetic);
-        let _hook =
-            crate::clock::install_test_clock(Arc::new(move || reader.load(Ordering::Acquire)));
-
-        assert!(!clone.try_acquire());
-        assert_eq!(clone.wait_duration(), Duration::from_secs(60));
-        synthetic.fetch_add(60_000_000_000, Ordering::AcqRel);
-        assert!(clone.try_acquire());
-    }
-
-    #[cfg(all(not(target_arch = "wasm32"), not(miri), feature = "tokio"))]
-    #[test]
-    fn shared_rate_limiter_works_across_runtimes_and_separate_paused_tokio_runtimes() {
-        use crate::runtime::fake::FakeRuntime;
-        use crate::runtime::{RuntimeCompletion, TokioRuntime};
-
-        // 1. Used first on `FakeRuntime`, then on a paused `TokioRuntime`.
-        let shared = RateLimiter::new(1, Duration::from_secs(2));
-        FakeRuntime::enter(|rt| {
-            rt.block_on(shared.acquire::<FakeRuntime>());
-        });
-
-        let rt1 = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .unwrap();
-        rt1.block_on(async {
-            // Advance virtual clock far ahead (+60s) on the first paused Tokio runtime.
-            tokio::time::advance(Duration::from_secs(60)).await;
-            let t0 = TokioRuntime::now();
+        let shared = RateLimiter::new(2, Duration::from_millis(200)).unwrap();
+        // Capture before the first acquire: consuming 3 tokens from a 2-token
+        // burst at 100 ms/token must span at least 100 ms regardless of runtime
+        // startup latency between Tokio, smol, and compio.
+        let burst_start = std::time::Instant::now();
+        TokioRuntime::block_on(async {
             shared.acquire::<TokioRuntime>().await;
-            assert_eq!(TokioRuntime::now(), t0 + Duration::from_secs(2));
-            let t1 = TokioRuntime::now();
-            shared.acquire::<TokioRuntime>().await;
-            assert_eq!(TokioRuntime::now(), t1 + Duration::from_secs(2));
-        });
-
-        // 2. Reused on a second paused Tokio runtime starting EARLIER than `rt1`.
-        let rt2 = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .unwrap();
-        rt2.block_on(async {
-            let start = TokioRuntime::now();
-            shared.acquire::<TokioRuntime>().await;
-            assert_eq!(TokioRuntime::now(), start + Duration::from_secs(2));
-        });
-
-        // 3. Reused on a third paused Tokio runtime advanced AHEAD of `rt2`:
-        //    distinct `tokio::runtime::Id` must not grant phantom cross-runtime credit.
-        let rt3 = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .start_paused(true)
-            .build()
-            .unwrap();
-        rt3.block_on(async {
-            tokio::time::advance(Duration::from_secs(300)).await;
-            let start = TokioRuntime::now();
-            shared.acquire::<TokioRuntime>().await;
-            assert_eq!(TokioRuntime::now(), start + Duration::from_secs(2));
-        });
+        })
+        .unwrap();
+        SmolRuntime::block_on(async {
+            shared.acquire::<SmolRuntime>().await;
+        })
+        .unwrap();
+        CompioRuntime::block_on(async {
+            shared.acquire::<CompioRuntime>().await;
+        })
+        .unwrap();
+        assert!(
+            burst_start.elapsed() >= Duration::from_millis(100),
+            "3 acquires on a 2/200ms shared OS-monotonic limiter must span >= 100ms, got {:?}",
+            burst_start.elapsed()
+        );
     }
 }

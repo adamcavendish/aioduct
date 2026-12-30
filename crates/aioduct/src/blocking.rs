@@ -10,52 +10,10 @@ use crate::error::AioductError;
 use crate::runtime::BlockingRuntime;
 use crate::traits::{HttpClient, RequestBuilderExt, ResponseExt, SseResponseExt, SseStreamExt};
 
-#[cfg(feature = "tokio")]
-thread_local! {
-    static TOKIO_BLOCKING_SESSION_RUNTIME_ID: std::cell::Cell<Option<tokio::runtime::Id>> =
-        const { std::cell::Cell::new(None) };
-}
-
-#[cfg(feature = "tokio")]
-struct TokioBlockingSessionGuard {
-    previous: Option<tokio::runtime::Id>,
-}
-
-#[cfg(feature = "tokio")]
-impl TokioBlockingSessionGuard {
-    fn enter(runtime_id: tokio::runtime::Id) -> Self {
-        let previous = TOKIO_BLOCKING_SESSION_RUNTIME_ID
-            .try_with(|slot| slot.replace(Some(runtime_id)))
-            .unwrap_or(None);
-        Self { previous }
-    }
-}
-
-#[cfg(feature = "tokio")]
-impl Drop for TokioBlockingSessionGuard {
-    fn drop(&mut self) {
-        let _ = TOKIO_BLOCKING_SESSION_RUNTIME_ID.try_with(|slot| slot.set(self.previous));
-    }
-}
-
-/// Returns `true` when `runtime_id` is the private, never-paused Tokio runtime
-/// actively executing a `BlockingTokioClient` operation (`send`, body read, or
-/// SSE stream poll) on the current thread.
-#[cfg(feature = "tokio")]
-pub(crate) fn in_tokio_blocking_session(runtime_id: tokio::runtime::Id) -> bool {
-    TOKIO_BLOCKING_SESSION_RUNTIME_ID
-        .try_with(|slot| slot.get() == Some(runtime_id))
-        .unwrap_or(false)
-}
-
 fn block_on_client_session<R: BlockingRuntime, F: Future>(
     session: &R::Session,
     future: F,
 ) -> Result<F::Output, AioductError> {
-    #[cfg(feature = "tokio")]
-    let _tokio_blocking_session = (session as &dyn std::any::Any)
-        .downcast_ref::<crate::runtime::tokio_rt::TokioBlockingSession>()
-        .map(|session| TokioBlockingSessionGuard::enter(session.runtime_id()));
     R::block_on_session(session, future)
 }
 
@@ -1191,10 +1149,9 @@ mod tests {
         use std::sync::{Arc, Barrier};
 
         // 1. Two independent `BlockingTokioClient` instances sharing one
-        //    `TokioClient` (and therefore one `BandwidthLimiter` + `RateLimiter`
-        //    + `HstsStore`) must stay on `SystemMonotonic` across `send()` and
-        //    `bytes()`, making steady progress across refills without switching
-        //    `TokioInstance` clocks or starving.
+        //    `TokioClient` configured with `SystemClock` stores (`BandwidthLimiter`,
+        //    `RateLimiter`, `HstsStore`) share OS-monotonic state cleanly across
+        //    `send()` and `bytes()` without starvation or timeline conflation.
         let payload_drain = Bytes::from(vec![b'd'; 4_000]);
         let payload_part = Bytes::from(vec![b'p'; 1_200]);
         let drain_resp = payload_drain.clone();
@@ -1212,21 +1169,18 @@ mod tests {
             }
         });
 
-        // 1a. BandwidthLimiter: drain the 4 KiB burst, then run two barrier-
-        //     synchronized concurrent `BlockingTokioClient` downloads bounded
-        //     by `read_timeout` so any clock-switch livelock fails promptly.
+        // 1a. System-clock BandwidthLimiter + HstsStore: drain the 4 KiB burst,
+        //     then run two barrier-synchronized concurrent `BlockingTokioClient`
+        //     downloads bounded by `read_timeout`.
         let hsts = crate::HstsStore::new();
+        let bw_limiter = crate::BandwidthLimiter::new(4_000).unwrap();
         let bw_engine = crate::TokioClient::builder()
-            .max_download_speed(4_000)
-            .hsts(hsts.clone())
+            .system_bandwidth_limiter(bw_limiter.clone())
+            .system_hsts(hsts.clone())
             .build()
             .unwrap();
-        let bw_limiter = bw_engine
-            .core
-            .bandwidth_limiter
-            .as_ref()
-            .expect("bandwidth limiter configured")
-            .clone();
+        assert!(bw_engine.bandwidth_limiter().unwrap().is_system_clock());
+        assert!(bw_engine.hsts().unwrap().is_system_clock());
 
         let bw_client1 = crate::BlockingTokioClient::new(bw_engine.clone()).unwrap();
         let bw_client2 = crate::BlockingTokioClient::new(bw_engine).unwrap();
@@ -1241,7 +1195,6 @@ mod tests {
             .bytes()
             .unwrap();
         assert_eq!(drained, payload_drain);
-        assert!(bw_limiter.is_on_system_monotonic_clock());
 
         let part_url = Arc::new(format!("http://{addr}/part"));
         let bw_barrier = Arc::new(Barrier::new(2));
@@ -1278,20 +1231,17 @@ mod tests {
         });
         assert_eq!(r1, payload_part);
         assert_eq!(r2, payload_part);
-        assert!(
-            bw_limiter.is_on_system_monotonic_clock(),
-            "shared BandwidthLimiter must remain on SystemMonotonic across BlockingTokioClient body reads"
-        );
+        assert!(bw_limiter.is_system_clock());
 
-        // 1b. RateLimiter: exhaust the 1-token burst, then run 4 concurrent
-        //     requests (2 per client) behind a barrier across two distinct
-        //     `BlockingTokioClient` sessions, forcing 4 refills on
-        //     `SystemMonotonic`.
-        let rate_limiter = crate::RateLimiter::new(1, Duration::from_millis(40));
+        // 1b. System-clock RateLimiter: exhaust the 1-token burst, then run 4
+        //     concurrent requests (2 per client) behind a barrier across two
+        //     distinct `BlockingTokioClient` sessions.
+        let rate_limiter = crate::RateLimiter::new(1, Duration::from_millis(40)).unwrap();
         let rl_engine = crate::TokioClient::builder()
-            .rate_limiter(rate_limiter.clone())
+            .system_rate_limiter(rate_limiter.clone())
             .build()
             .unwrap();
+        assert!(rl_engine.rate_limiter().unwrap().is_system_clock());
         let rl_client1 = crate::BlockingTokioClient::new(rl_engine.clone()).unwrap();
         let rl_client2 = crate::BlockingTokioClient::new(rl_engine).unwrap();
 
@@ -1308,7 +1258,6 @@ mod tests {
                 .unwrap(),
             Bytes::from_static(b"ok")
         );
-        assert!(rate_limiter.is_on_system_monotonic_clock());
 
         let rl_barrier = Arc::new(Barrier::new(2));
         let rl_start = std::time::Instant::now();
@@ -1332,49 +1281,121 @@ mod tests {
                 });
             }
         });
-        // 4 requests after an empty 1-token / 40 ms bucket require 4 refill
-        // intervals (~160 ms); verify pacing wasn't bypassed and clock stayed
-        // on `SystemMonotonic`.
+        // 4 requests after consuming the initial burst on a 1-token / 40 ms
+        // bucket require at least 3 refill intervals (>= 120 ms, or 4 / ~160 ms
+        // when the warm-up completes within 40 ms); verify pacing wasn't bypassed.
         assert!(
             rl_start.elapsed() >= Duration::from_millis(120),
             "expected >= 120ms for 4 rate-limited refills across two BlockingTokioClients, got {:?}",
             rl_start.elapsed()
         );
-        assert!(
-            rate_limiter.is_on_system_monotonic_clock(),
-            "shared RateLimiter must remain on SystemMonotonic across BlockingTokioClient sessions"
-        );
+        assert!(rate_limiter.is_system_clock());
 
-        // 2. Entry written inside a `BlockingTokioClient` session captures
-        //    `SystemMonotonic` (not `TokioInstance`), so dropping that blocking
-        //    client leaves HSTS expiration live rather than stuck fail-closed.
-        let writer = crate::BlockingTokioClient::new(crate::TokioClient::new()).unwrap();
-        let captured = writer.drive_for_test(async {
-            crate::clock::capture_runtime_clock::<crate::runtime::TokioRuntime>()
-        });
-        drop(writer);
+        // 2. System-clock HstsStore shared across BlockingTokioClients keeps
+        //    entries live on the OS monotonic clock after the writing client is
+        //    dropped.
+        let writer = crate::BlockingTokioClient::new(
+            crate::TokioClient::builder()
+                .system_hsts(hsts.clone())
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
         let mut sts_headers = HeaderMap::new();
         sts_headers.insert(
             "strict-transport-security",
-            http::HeaderValue::from_static("max-age=1"),
+            http::HeaderValue::from_static("max-age=60"),
         );
-        // Backdate `received` by 2s on the captured `EntryClock`: a live
-        // `SystemMonotonic` clock observes expiration immediately, whereas a
-        // dropped `TokioInstance` would fail closed and return `true`.
-        let past = captured.0.checked_sub(Duration::from_secs(2));
-        if let Some(past) = past {
-            hsts.store_from_response_with_clock(
-                "blocking-expired.example",
-                &sts_headers,
-                (past, captured.1),
-            );
-            assert!(
-                !hsts.should_upgrade("blocking-expired.example"),
-                "entry written by dropped BlockingTokioClient must still expire on SystemMonotonic"
-            );
-        } else {
-            // Even on fresh boot uptime < 2s, `try_now()` must remain `Some`.
-            assert!(captured.1.try_now().is_some());
-        }
+        writer
+            .inner()
+            .hsts()
+            .unwrap()
+            .store_from_response("blocking-shared.example", &sts_headers);
+        drop(writer);
+        assert!(hsts.should_upgrade("blocking-shared.example"));
+    }
+
+    #[cfg(all(feature = "tokio", not(miri)))]
+    #[test]
+    fn blocking_tokio_clients_share_runtime_bound_shortcuts_after_session_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let addr = aioduct_test_server::h1::spawn_h1_server_with(move |_req| {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            async move {
+                Ok(hyper::Response::builder()
+                    .header("cache-control", "max-age=60")
+                    .body(http_body_util::Full::new(Bytes::from_static(
+                        b"cached-blocking-body",
+                    )))
+                    .unwrap())
+            }
+        });
+
+        let engine = crate::TokioClient::builder()
+            .with_default_cache()
+            .with_hsts()
+            .max_requests_per_sec(100)
+            .max_download_speed(64 * 1024)
+            .build()
+            .unwrap();
+        assert!(!engine.cache().unwrap().is_system_clock());
+        assert!(!engine.hsts().unwrap().is_system_clock());
+        assert!(!engine.rate_limiter().unwrap().is_system_clock());
+        assert!(!engine.bandwidth_limiter().unwrap().is_system_clock());
+
+        let client1 = crate::BlockingTokioClient::new(engine.clone()).unwrap();
+        let client2 = crate::BlockingTokioClient::new(engine).unwrap();
+
+        let url = format!("http://{addr}/item");
+        let first = client1
+            .get(&url)
+            .unwrap()
+            .timeout(Duration::from_secs(5))
+            .send()
+            .unwrap()
+            .bytes()
+            .unwrap();
+        assert_eq!(first.as_ref(), b"cached-blocking-body");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let mut sts_headers = HeaderMap::new();
+        sts_headers.insert(
+            "strict-transport-security",
+            http::HeaderValue::from_static("max-age=60"),
+        );
+        client1
+            .inner()
+            .hsts()
+            .unwrap()
+            .store_from_response("rt-blocking.example", &sts_headers);
+
+        // Dropping the first blocking session's Tokio runtime must not break
+        // shared runtime-bound stores on the surviving client2 session.
+        drop(client1);
+
+        let second = client2
+            .get(&url)
+            .unwrap()
+            .timeout(Duration::from_secs(5))
+            .send()
+            .unwrap();
+        assert!(second.headers().contains_key("age"));
+        assert_eq!(second.bytes().unwrap().as_ref(), b"cached-blocking-body");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "client2 must get a fresh hit from the shared runtime-bound cache after client1 drops"
+        );
+        assert!(
+            client2
+                .inner()
+                .hsts()
+                .unwrap()
+                .should_upgrade("rt-blocking.example")
+        );
     }
 }

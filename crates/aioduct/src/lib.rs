@@ -211,8 +211,11 @@ pub(crate) mod quic;
 pub use address_family::AddressFamily;
 pub use bandwidth::BandwidthLimiter;
 pub use body::RequestBody;
-pub use cache::{CacheConfig, CacheEntry, CacheStore, HttpCache, InMemoryCacheStore};
+pub use cache::{
+    CacheConfig, CacheEntry, CacheStore, HttpCache, HttpCacheBuilder, InMemoryCacheStore,
+};
 pub use client_side_load_balancing::ClientSideLoadBalancingConfig;
+pub use clock::{AttachedClock, SystemClock};
 pub use content_range::ContentRange;
 pub use cookie::{Cookie, CookieJar, SameSite};
 pub use digest_fields::{

@@ -55,12 +55,6 @@ pub(crate) use service_binding::fuzz_harness as service_binding_fuzz_harness;
 #[derive(Clone, Copy, Debug)]
 pub(in crate::client) struct RetryAfterReceivedAt(pub(in crate::client) std::time::Instant);
 
-/// Internal marker stamped right before wire transmission on the winning
-/// connection when caching is active for the hop, then stripped inside
-/// [`execute_machine::ExecuteMachine`] to anchor RFC 9111 §4.2.3 `request_time`.
-#[derive(Clone, Copy, Debug)]
-pub(in crate::client) struct CacheRequestTime(pub(in crate::client) std::time::Instant);
-
 /// Controls whether `HttpEngine::finish_response_with_receipt` stamps
 /// [`RetryAfterReceivedAt`] before awaiting H1 keep-alive completion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -107,7 +101,7 @@ pub(crate) struct ResponseProcessing {
     pub(crate) method: http::Method,
     pub(crate) uri: http::Uri,
     pub(crate) request_headers: http::HeaderMap,
-    pub(crate) request_time: std::time::Instant,
+    pub(crate) cache_receipt: Option<crate::cache::CacheReceipt>,
     pub(crate) read_timeout: Option<std::time::Duration>,
     pub(crate) no_decompression: bool,
     pub(crate) bypass_cache: bool,
@@ -181,6 +175,7 @@ pub(crate) use replay::{
 pub(crate) use replay::{FinalizedCacheState, FinalizedRequestSnapshot};
 
 use crate::cache::HttpCache;
+use crate::clock::AttachedClock;
 use crate::cookie::CookieJar;
 use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeCache;
@@ -205,7 +200,6 @@ const DEFAULT_USER_AGENT: &str = concat!("aioduct/", env!("CARGO_PKG_VERSION"));
 pub(crate) struct HttpEngineCore<B> {
     pub(crate) pool: ConnectionPool<B>,
     pub(crate) wall_now: fn() -> std::time::SystemTime,
-    pub(crate) capture_clock: fn() -> (std::time::Instant, crate::clock::EntryClock),
     pub(crate) fill_random: fn(&mut [u8]) -> Result<(), AioductError>,
     pub(crate) base_url: Option<Arc<url::Url>>,
     pub(crate) address_family: crate::address_family::AddressFamily,
@@ -241,13 +235,13 @@ pub(crate) struct HttpEngineCore<B> {
     pub(crate) auto_tune: Option<crate::auto_tune::AutoTuneConfig>,
     pub(crate) http2: Option<Http2Config>,
     pub(crate) netrc: Option<crate::netrc::Netrc>,
-    pub(crate) rate_limiter: Option<crate::throttle::RateLimiter>,
-    pub(crate) bandwidth_limiter: Option<crate::bandwidth::BandwidthLimiter>,
+    pub(crate) rate_limiter: Option<crate::throttle::RateLimiter<AttachedClock>>,
+    pub(crate) bandwidth_limiter: Option<crate::bandwidth::BandwidthLimiter<AttachedClock>>,
     pub(crate) digest_auth: Option<crate::digest_auth::DigestAuth>,
     pub(crate) message_signature: Option<crate::message_signatures::AutomaticMessageSignature>,
     pub(crate) automatic_content_digest: bool,
-    pub(crate) cache: Option<HttpCache>,
-    pub(crate) hsts: Option<crate::hsts::HstsStore>,
+    pub(crate) cache: Option<HttpCache<AttachedClock>>,
+    pub(crate) hsts: Option<crate::hsts::HstsStore<AttachedClock>>,
     pub(crate) adaptive_h2c: bool,
     pub(crate) h2c_probe_cache: H2cProbeCache,
     pub(crate) connection_coalescing: bool,
@@ -267,7 +261,6 @@ impl<B: 'static> Clone for HttpEngineCore<B> {
         Self {
             pool: self.pool.clone(),
             wall_now: self.wall_now,
-            capture_clock: self.capture_clock,
             fill_random: self.fill_random,
             base_url: self.base_url.clone(),
             address_family: self.address_family,
@@ -476,8 +469,23 @@ impl<R, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         self.core.pool_stats()
     }
 
-    /// Returns the bandwidth limiter if one was configured.
-    pub fn bandwidth_limiter(&self) -> Option<&crate::bandwidth::BandwidthLimiter> {
+    /// Returns the attached HTTP cache, if one was configured.
+    pub fn cache(&self) -> Option<&HttpCache<AttachedClock>> {
+        self.core.cache.as_ref()
+    }
+
+    /// Returns the attached HSTS store, if one was configured.
+    pub fn hsts(&self) -> Option<&crate::hsts::HstsStore<AttachedClock>> {
+        self.core.hsts.as_ref()
+    }
+
+    /// Returns the attached rate limiter, if one was configured.
+    pub fn rate_limiter(&self) -> Option<&crate::throttle::RateLimiter<AttachedClock>> {
+        self.core.rate_limiter.as_ref()
+    }
+
+    /// Returns the attached bandwidth limiter, if one was configured.
+    pub fn bandwidth_limiter(&self) -> Option<&crate::bandwidth::BandwidthLimiter<AttachedClock>> {
         self.core.bandwidth_limiter.as_ref()
     }
 

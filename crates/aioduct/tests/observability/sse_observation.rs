@@ -143,7 +143,7 @@ async fn sse_statistics_are_independent_of_cache_and_request_finish() {
             Interest::SSE_STATISTICS | Interest::RESPONSE_BODY_BYTES,
         ));
         if cache {
-            builder = builder.cache(aioduct::HttpCache::new());
+            builder = builder.with_default_cache();
         }
         let client = builder.build().unwrap();
         for _ in 0..2 {
@@ -204,7 +204,7 @@ async fn sse_protocol_statistics_do_not_replace_encoded_http_data_counts() {
             Interest::SSE_STATISTICS | Interest::RESPONSE_BODY_BYTES,
         ));
         if cache {
-            builder = builder.cache(aioduct::HttpCache::new());
+            builder = builder.with_default_cache();
         }
         let client = builder.build().unwrap();
         let stream = client
@@ -240,7 +240,7 @@ async fn sse_drop_keeps_completed_http_and_reports_only_delivered_messages() {
             records.clone(),
             Interest::SSE_STATISTICS | Interest::REQUEST_FINISH,
         ))
-        .cache(aioduct::HttpCache::new())
+        .with_default_cache()
         .build()
         .unwrap();
     let response = client.get(&url).unwrap().send().await.unwrap();
@@ -270,7 +270,7 @@ async fn recoverable_sse_error_keeps_http_result_and_continues_statistics() {
             records.clone(),
             Interest::SSE_STATISTICS | Interest::REQUEST_FINISH,
         ))
-        .cache(aioduct::HttpCache::new())
+        .with_default_cache()
         .build()
         .unwrap();
     let mut stream = client

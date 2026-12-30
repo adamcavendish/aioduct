@@ -19,11 +19,10 @@ use http_body_util::{BodyExt, Full};
 use hyper::rt::{Read, ReadBufCursor, Write};
 
 use crate::body::{BoxBodyLocal, BoxBodySend, RequestBody, StreamingBody, box_send_body};
-use crate::cache::HttpCache;
+use crate::cache::{CacheReceipt, HttpCache};
 use crate::client::replay::FinalizedRequestState;
 use crate::client::{
-    BodyReplayability, CacheRequestTime, ExecuteInput, HttpEngine, HttpEngineBuilder,
-    RetryAfterReceivedAt,
+    BodyReplayability, ExecuteInput, HttpEngine, HttpEngineBuilder, RetryAfterReceivedAt,
 };
 use crate::error::AioductError;
 use crate::message_signatures::{
@@ -1280,7 +1279,7 @@ fn execute_recovers_stale_if_error_and_emits_failure_in_send_and_local_modes() {
     {
         let (connector, dials) = FailingConnector::new();
         let engine =
-            build_test_engine(HttpEngineBuilder::<R, _, _, M>::new(connector).cache(cache));
+            build_test_engine(HttpEngineBuilder::<R, _, _, M>::new(connector).system_cache(cache));
         let (handle, events) = make_observation();
         let counter = handle.attempt_counter().unwrap();
         let observer = handle.attempt_observer().unwrap();
@@ -1402,10 +1401,11 @@ fn execute_cache_clock_controls_stale_if_error_expiry_and_age_in_send_and_local_
             + EngineMode<R, DelayedFailingConnector<R>, NoopObserver>,
     {
         // Diverge virtual clock far ahead before building engine and writing
-        // the virtual-clock entry: the pre-populated SystemMonotonic entry
-        // must NOT implicitly migrate onto `R`.
+        // the virtual-clock entry: the system-clock cache stays unaffected
+        // while the runtime-bound cache advances strictly on `R`.
         advance(Duration::from_secs(600));
 
+        let rt_cache = HttpCache::for_runtime::<R>();
         let uri: Uri = uri_str.parse().unwrap();
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1413,27 +1413,37 @@ fn execute_cache_clock_controls_stale_if_error_expiry_and_age_in_send_and_local_
             "max-age=10, stale-if-error=30".parse().unwrap(),
         );
         headers.insert(ETAG, "\"sie-clock-v1\"".parse().unwrap());
-        wall_cache.store_for_runtime::<R>(
+        let rt_t0 = rt_cache.now();
+        rt_cache.store_at(
             &Method::GET,
             &uri,
             StatusCode::OK,
             &headers,
             &Bytes::from_static(b"cached-v1"),
             &HeaderMap::new(),
-            R::now(),
-            rt_unix_time,
+            CacheReceipt {
+                request_at: rt_t0,
+                received_at: rt_t0,
+                received_wall: rt_unix_time,
+            },
         );
 
         let connector = DelayedFailingConnector::<R>::new(Duration::ZERO);
         let engine = build_test_engine(
-            HttpEngineBuilder::<R, _, _, M>::new(connector.clone()).cache(wall_cache),
+            HttpEngineBuilder::<R, _, _, M>::new(connector.clone()).cache(rt_cache),
+        );
+        let wall_engine = build_test_engine(
+            HttpEngineBuilder::<R, _, _, M>::new(connector.clone()).system_cache(wall_cache),
         );
 
-        // 1. Both the SystemMonotonic entry (still on wall clock, not migrated)
-        //    and the virtual-clock entry serve fresh hits.
+        // 1. Both the SystemClock cache (unaffected by FakeRuntime) and the
+        //    runtime-bound cache serve fresh hits.
         let mut wall_input = base_execute_input(wall_uri_str, Some(forced));
         wall_input.timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
-        let wall_fresh = engine.execute(wall_input, None, None, None).await.unwrap();
+        let wall_fresh = wall_engine
+            .execute(wall_input, None, None, None)
+            .await
+            .unwrap();
         assert_eq!(wall_fresh.source, ResponseSource::CacheHit);
 
         let mut input = base_execute_input(uri_str, Some(forced));
@@ -1444,12 +1454,11 @@ fn execute_cache_clock_controls_stale_if_error_expiry_and_age_in_send_and_local_
 
         // 2. Advance 15s (5s stale on R's clock). A 20s delayed dial failure
         //    stays within the 30s stale-if-error window (5 + 20 = 25s <= 30s)
-        //    and reports Age=35; meanwhile the SystemMonotonic entry stays fresh
-        //    because it did not migrate onto R.
+        //    and reports Age=35; meanwhile the SystemClock cache stays fresh.
         advance(Duration::from_secs(15));
         let mut wall_still_fresh_input = base_execute_input(wall_uri_str, Some(forced));
         wall_still_fresh_input.timeouts = AttemptTimeouts::for_runtime::<R>(None, None);
-        let wall_still_fresh = engine
+        let wall_still_fresh = wall_engine
             .execute(wall_still_fresh_input, None, None, None)
             .await
             .unwrap();
@@ -1975,7 +1984,7 @@ fn execute_single_rate_limits_before_first_byte_and_cancels_in_both_modes() {
 
         // 1. Rate limiter waits 100ms (> 75ms first_byte_timeout) before dispatch starts;
         //    first_byte_timeout must not expire during admission and request succeeds.
-        let limiter = RateLimiter::new(1, Duration::from_millis(100));
+        let limiter = RateLimiter::for_runtime::<R>(1, Duration::from_millis(100)).unwrap();
         assert!(limiter.try_acquire(), "drain initial token");
         let connector = ScriptedHttpConnector::new([vec![
             ReadStep::WaitForWritten(b"\r\n\r\n"),
@@ -2041,7 +2050,7 @@ fn execute_single_rate_limits_before_first_byte_and_cancels_in_both_modes() {
 
         // 2. Dropping a pending execute_single during rate-limit admission emits
         //    `RateLimitState::Cancelled`, leaves zero dials, and clears timers.
-        let limiter = RateLimiter::new(1, Duration::from_millis(100));
+        let limiter = RateLimiter::for_runtime::<R>(1, Duration::from_millis(100)).unwrap();
         assert!(limiter.try_acquire(), "drain initial token");
         let connector = ScriptedHttpConnector::new([]);
         let engine = build_test_engine(
@@ -3266,7 +3275,7 @@ fn cache_request_time_excludes_rate_limit_dial_and_stale_retry_waits_across_send
         }
 
         /// Release the staged wire response after a simulated server RTT so
-        /// pre-send `CacheRequestTime` differs from post-receipt `R::now()`.
+        /// pre-send `CacheReceipt::request_at` differs from post-receipt `received_at`.
         fn release_reply(&self) {
             let waker = {
                 let mut state = self.0.lock().unwrap();
@@ -3433,10 +3442,10 @@ fn cache_request_time_excludes_rate_limit_dial_and_stale_retry_waits_across_send
 
         let uri = Uri::from_static("http://cache-delay.test/item");
         let forced: SocketAddr = "192.0.2.91:80".parse().unwrap();
-        let cache = HttpCache::new();
+        let cache = HttpCache::for_runtime::<R>();
         // Rate limiter with 1 token per 8s: burn the initial token so each
         // cached request must wait 8s in rate-limit admission before dispatch.
-        let limiter = RateLimiter::new(1, Duration::from_secs(8));
+        let limiter = RateLimiter::for_runtime::<R>(1, Duration::from_secs(8)).unwrap();
         rt.block_on(limiter.acquire::<R>());
 
         // Conn 1: serves 200 keep-alive after a simulated 2s wire RTT, then
@@ -3484,7 +3493,7 @@ fn cache_request_time_excludes_rate_limit_dial_and_stale_retry_waits_across_send
         };
 
         // 1. 200 OK after 8s rate-limit wait + 12s slow dial + 2s wire RTT.
-        let t_start = R::now();
+        let t_start = cache.now();
         let pending1 = {
             let mut fut1 = pin!(engine.execute(make_input(), None, None, None));
             assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
@@ -3493,7 +3502,7 @@ fn cache_request_time_excludes_rate_limit_dial_and_stale_retry_waits_across_send
             rt.advance_and_drive(Duration::from_secs(12)); // dial completes & wire send runs
             assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
             // Advance 2s while waiting for server response so pre-send capture
-            // is strictly distinguishable from post-receipt `R::now()`.
+            // is strictly distinguishable from post-receipt `received_at`.
             rt.advance_and_drive(Duration::from_secs(2));
             stream1.release_reply();
             let Poll::Ready(Ok(pending1)) = rt.poll_until_stalled(fut1.as_mut()) else {
@@ -3501,21 +3510,32 @@ fn cache_request_time_excludes_rate_limit_dial_and_stale_retry_waits_across_send
             };
             pending1
         };
-        let t_wire1 = t_start + Duration::from_secs(20);
-        assert_eq!(R::now(), t_wire1 + Duration::from_secs(2));
+        let t_wire1 = t_start.plus(Duration::from_secs(20));
+        assert_eq!(cache.now(), t_wire1.plus(Duration::from_secs(2)));
         assert!(
             pending1
                 .response
                 .extensions()
-                .get::<CacheRequestTime>()
+                .get::<CacheReceipt>()
                 .is_none(),
-            "CacheRequestTime must never leak onto PendingResponse"
+            "CacheReceipt must never leak onto PendingResponse"
         );
         let processing1 = pending1.processing.expect("cache enabled");
+        let receipt1 = processing1.cache_receipt.expect("cache receipt present");
         assert_eq!(
-            processing1.request_time, t_wire1,
-            "200 request_time must anchor at winning wire send (excluding 8s rate-limit + 12s dial and before 2s wire RTT)"
+            receipt1.request_at, t_wire1,
+            "200 request_at must anchor at winning wire send (excluding 8s rate-limit + 12s dial and before 2s wire RTT)"
         );
+        assert_eq!(
+            receipt1.received_at,
+            t_wire1.plus(Duration::from_secs(2)),
+            "200 received_at must anchor at response header receipt"
+        );
+        // Simulate 5s elapsed while reading/collecting the response body before
+        // `finalize_response` stores the entry: `Age` on an immediate cache hit
+        // must equal response_delay(2s) + resident_time(5s) = 7s, with the
+        // stored receipt still anchored at header receipt (`t_wire1 + 2s`).
+        rt.advance_and_drive(Duration::from_secs(5));
         let (final_resp, _) = rt
             .block_on(
                 engine
@@ -3526,12 +3546,23 @@ fn cache_request_time_excludes_rate_limit_dial_and_stale_retry_waits_across_send
         assert_eq!(rt.block_on(final_resp.bytes()).unwrap().as_ref(), b"body");
         // Drive H1 keep-alive return to pool.
         rt.run_until_stalled();
+        let crate::cache::CacheLookup::Fresh(stored_hit) =
+            cache.lookup(&Method::GET, &uri, &HeaderMap::new())
+        else {
+            panic!("expected immediate fresh hit after finalize_response");
+        };
+        assert_eq!(
+            stored_hit.into_http_response_at_capture::<M>().headers()[http::header::AGE],
+            "7",
+            "stored cache entry must report response_delay(2s) + resident_time(5s) = 7s"
+        );
 
-        // 2. Expire cache entry (+65s), then revalidate via 304 after 8s
-        //    rate-limit wait + stale pooled EOF on conn 1 + 12s retry dial on
-        //    conn 2 + 2s wire RTT -> revalidated Age must be 2, NOT 0 or 22!
-        rt.advance_and_drive(Duration::from_secs(65));
-        // Burn the token that refilled during the 65s sleep so request 2 also waits 8s.
+        // 2. Expire cache entry (+60s -> total 67s > max-age=60), then revalidate
+        //    via 304 after 8s rate-limit wait + stale pooled EOF on conn 1 +
+        //    12s retry dial on conn 2 + 2s wire RTT -> revalidated Age must be
+        //    2, NOT 0 or 22!
+        rt.advance_and_drive(Duration::from_secs(60));
+        // Burn the token that refilled during the 60s sleep so request 2 also waits 8s.
         rt.block_on(engine.core.rate_limiter.as_ref().unwrap().acquire::<R>());
 
         let pending2 = {

@@ -89,7 +89,7 @@ async fn test_rate_limiter_throttles() {
     let (addr, _counter) = h1_server().await;
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .rate_limiter(aioduct::RateLimiter::new(100, Duration::from_secs(1)))
+        .rate_limiter(aioduct::RateLimiter::for_runtime(100, Duration::from_secs(1)).unwrap())
         .build()
         .unwrap();
 
@@ -113,7 +113,7 @@ async fn test_rate_limiter_sleep_path() {
     let (addr, _counter) = h1_server().await;
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .rate_limiter(aioduct::RateLimiter::new(1, Duration::from_millis(200)))
+        .rate_limiter(aioduct::RateLimiter::for_runtime(1, Duration::from_millis(200)).unwrap())
         .build()
         .unwrap();
 

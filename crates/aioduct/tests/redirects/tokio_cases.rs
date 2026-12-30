@@ -753,7 +753,7 @@ async fn redirect_target_is_hsts_upgraded() {
     .await;
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .hsts(hsts_store)
+        .system_hsts(hsts_store)
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();

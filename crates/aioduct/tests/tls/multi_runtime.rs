@@ -993,7 +993,7 @@ macro_rules! tls_contract {
                     let origin = TlsOriginFixture::spawn_hsts();
 
                     $runtime::block_on(async {
-                        let hsts = HstsStore::new();
+                        let hsts = HstsStore::for_runtime();
                         let client = Client::builder()
                             .add_root_certificates(&[origin.ca_certificate()])
                             .hsts(hsts.clone())

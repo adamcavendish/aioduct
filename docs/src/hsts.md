@@ -4,16 +4,32 @@ aioduct supports automatic HTTP-to-HTTPS upgrade via the `Strict-Transport-Secur
 
 ## Enabling HSTS
 
-Create an `HstsStore` and pass it to the client builder:
+Enable a client-owned HSTS store bound to the client's runtime clock with
+`.with_hsts()`:
 
 ```rust,no_run
-use aioduct::{TokioClient, HstsStore};
+use aioduct::TokioClient;
+
+let client = TokioClient::builder()
+    .tls(aioduct::tls::RustlsConnector::with_webpki_roots())
+    .with_hsts()
+    .build()?;
+# Ok::<(), aioduct::AioductError>(())
+```
+
+Or pass an explicit `HstsStore<R>` (shared within one runtime via
+`HstsStore::for_runtime()` + `.hsts(...)`) or a cross-runtime
+`HstsStore<SystemClock>` (via `HstsStore::new()` + `.system_hsts(...)`):
+
+```rust,no_run
+use aioduct::{HstsStore, TokioClient};
 
 let hsts = HstsStore::new();
 let client = TokioClient::builder()
     .tls(aioduct::tls::RustlsConnector::with_webpki_roots())
-    .hsts(hsts)
+    .system_hsts(hsts)
     .build()?;
+# Ok::<(), aioduct::AioductError>(())
 ```
 
 ## How It Works
@@ -50,33 +66,35 @@ Without `includeSubDomains`, only the exact domain is upgraded.
 
 Host matching is case-insensitive. `HstsStore` also canonicalizes host inputs with a single port suffix, so storing `Example.Com:443` matches later checks for `example.com`, `example.com:80`, and subdomains when `includeSubDomains` is present.
 
-## Shared State
+## Shared State & Clock Domains
 
-`HstsStore` uses `Arc<Mutex<...>>` internally, so cloning a store shares state between clients:
+`HstsStore<D>` uses a single internal `Arc`, so cloning shares both entries and
+its monotonic timeline:
 
 ```rust
 # use aioduct::HstsStore;
 let store = HstsStore::new();
-let store2 = store.clone(); // shares the same data
+let store2 = store.clone(); // shares the same data and SystemClock timeline
 ```
 
-Each stored entry records the monotonic clock instance that wrote it and ages on
-that clock without mutating the store when attached to another client:
+The type parameter `D` makes clock ownership explicit at compile time:
 
-- Clients on multi-thread Tokio (`RuntimeFlavor::MultiThread`),
-  `BlockingTokioClient`, `smol` (`SmolClient` / `BlockingSmolClient`), `compio`
-  (`CompioClient` / `BlockingCompioClient`), and standalone
-  `store_from_response` calls share the process-global OS monotonic clock.
-- Entries written on a `current_thread` Tokio runtime (which may pause time via
-  `tokio::time::pause()`) are scoped to that runtime instance. If an entry's
-  writing clock instance is destroyed or inaccessible from another context,
-  `should_upgrade` fails closed per RFC 6797 by continuing to upgrade to HTTPS
-  until overwritten by a newer policy, removed with `max-age=0`, cleared via
-  `clear()`, or evicted under the 1024-entry capacity limit (where entries with
-  inaccessible clocks are evicted before active live-clock entries).
-- Do **not** use `tokio::time::pause()` when sharing an `HstsStore` across
-  multiple clients or runtimes; paused Tokio clocks are only supported for
-  single-client, single-runtime tests.
+- **`HstsStore` (`D = SystemClock`)**: Created with `HstsStore::new()`. Uses the
+  process-global OS monotonic clock and can be shared across Tokio,
+  `BlockingTokioClient`, `smol`, `compio`, and standalone callers via
+  `HttpEngineBuilder::system_hsts(...)`.
+- **`HstsStore<R>`**: Created with `HstsStore::for_runtime()` (or via
+  `HttpEngineBuilder::with_hsts()`). Lazily anchors to runtime `R`'s monotonic
+  clock so HSTS expiration advances under paused/virtual clocks such as
+  `tokio::time::pause()`. Attach to matching clients with
+  `HttpEngineBuilder::hsts(...)`.
+- **`HstsStore<AttachedClock>`**: Returned by `HttpEngine::hsts()` for
+  inspecting, clearing, or recording HSTS entries on an engine's store without
+  permitting re-attachment (even via `.clone()`) to another builder.
+
+Do **not** use `tokio::time::pause()` when sharing a runtime-bound `HstsStore`
+across multiple Tokio runtimes; paused Tokio clocks are only supported for
+single-runtime tests.
 
 ## Clearing the Store
 

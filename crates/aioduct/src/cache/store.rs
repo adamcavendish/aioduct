@@ -18,6 +18,11 @@ pub(crate) struct CacheKey {
 ///
 /// All methods receive `&self` and must be safe to call from multiple threads.
 /// Implementations should handle their own synchronization.
+///
+/// Each [`CacheEntry`] carries monotonic timestamps scoped to the owning
+/// [`super::HttpCache`]'s clock timeline; do not share one `CacheStore`
+/// instance across independent `HttpCache` instances backed by different
+/// clocks. To share a cache, clone the same `HttpCache` handle.
 pub trait CacheStore: Send + Sync + 'static {
     /// Retrieve all cached variants for the given method and URI.
     fn get(&self, method: &Method, uri: &Uri) -> Vec<CacheEntry>;

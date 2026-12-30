@@ -299,7 +299,7 @@ impl<B> HttpEngineCore<B> {
         if let Some(ref cache) = self.cache {
             match cache.lookup(method, uri, headers) {
                 crate::cache::CacheLookup::Fresh(cached) => {
-                    let http_resp = cached.into_http_response::<M>();
+                    let http_resp = cached.into_http_response_at_capture::<M>();
                     (
                         CacheLookupOutcome::Fresh(Box::new(Response::from_boxed(
                             http_resp,
@@ -415,11 +415,7 @@ impl<B> HttpEngineCore<B> {
                 .headers()
                 .contains_key(http::header::STRICT_TRANSPORT_SECURITY)
         {
-            hsts.store_from_response_with_clock(
-                authority.host(),
-                resp.headers(),
-                (self.capture_clock)(),
-            );
+            hsts.store_from_response(authority.host(), resp.headers());
         }
 
         if !resp.status().is_redirection()
@@ -615,20 +611,26 @@ impl<B> HttpEngineCore<B> {
             method,
             uri,
             request_headers,
-            request_time,
+            cache_receipt,
             ..
         } = processing;
         if let Some(ref cache) = self.cache {
-            cache.store_with_clock(
+            let receipt = cache_receipt.unwrap_or_else(|| {
+                let now = cache.now();
+                crate::cache::CacheReceipt {
+                    request_at: now,
+                    received_at: now,
+                    received_wall: self.wall_now_unix(),
+                }
+            });
+            cache.store_at(
                 &method,
                 &uri,
                 status,
                 headers,
                 &body_bytes,
                 &request_headers,
-                request_time,
-                self.wall_now_unix(),
-                (self.capture_clock)(),
+                receipt,
             );
         }
         let cached_resp = boxed_response_from_bytes::<M>(status, headers, body_bytes);

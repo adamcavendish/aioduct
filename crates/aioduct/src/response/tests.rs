@@ -769,7 +769,9 @@ fn apply_bandwidth_limit_wraps_body() {
     ));
     let inner = http::Response::builder().body(body).unwrap();
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
-    let limiter = crate::bandwidth::BandwidthLimiter::new(1024);
+    let limiter = crate::bandwidth::BandwidthLimiter::new(1024)
+        .unwrap()
+        .into_attached();
     let resp = resp.apply_bandwidth_limit::<TokioRuntime>(limiter);
     assert_eq!(resp.status(), StatusCode::OK);
 }
@@ -1018,7 +1020,9 @@ mod local_tests {
         let inner = http::Response::builder().status(200).body(body).unwrap();
         let response = Response::new(inner, "http://example.com/".parse().unwrap())
             .apply_bandwidth_limit::<crate::runtime::compio_rt::CompioRuntime>(
-            crate::bandwidth::BandwidthLimiter::new(1024),
+            crate::bandwidth::BandwidthLimiter::new(1024)
+                .unwrap()
+                .into_attached(),
         );
         assert_eq!(response.status(), StatusCode::OK);
 

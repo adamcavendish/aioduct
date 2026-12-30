@@ -548,7 +548,9 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             observe_connection_acquired(&pooled, source, attempt_observer);
             recovery.guard_h3_opening(&mut request);
             budget.sending(&pooled, retry_peers);
-            let sent_at = capture_cache_request_time.then(R::now);
+            let sent_at = capture_cache_request_time
+                .then(|| self.core.cache.as_ref().map(crate::cache::HttpCache::now))
+                .flatten();
             let result = self
                 .try_send_on_pooled_connection_with_first_byte_timeout(
                     &mut pooled,
@@ -561,6 +563,15 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
 
             let (error, original) = match result {
                 Ok(mut resp) => {
+                    let cache_receipt = sent_at.map(|request_at| crate::cache::CacheReceipt {
+                        request_at,
+                        received_at: self
+                            .core
+                            .cache
+                            .as_ref()
+                            .map_or(request_at, crate::cache::HttpCache::now),
+                        received_wall: self.core.wall_now_unix(),
+                    });
                     self.core.alt_svc_cache.observe_h3_response(
                         alt_svc_match_key.unwrap_or(&pool_key),
                         used_alt_svc,
@@ -578,9 +589,8 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                             RetryAfterReceipt::from_bool(capture_retry_after_receipt),
                         )
                         .await;
-                    if let Some(sent_at) = sent_at {
-                        resp.extensions_mut()
-                            .insert(super::super::CacheRequestTime(sent_at));
+                    if let Some(receipt) = cache_receipt {
+                        resp.extensions_mut().insert(receipt);
                     }
                     return Ok(DispatchOutcome::Response(resp));
                 }

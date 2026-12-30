@@ -168,8 +168,8 @@ macro_rules! chunk_download_contract {
                 use aioduct::$client as Client;
                 use aioduct::{
                     AioductError, ChunkDownload, ChunkDownloadError, ChunkEngineProvider,
-                    ExecutionMode, HttpCache, HttpEngine, NoopObserver, Probe, RetryBudget,
-                    RetryConfig, Validator, ValidatorHeader, ValidatorMismatchKind,
+                    ExecutionMode, HttpEngine, NoopObserver, Probe, RetryBudget, RetryConfig,
+                    Validator, ValidatorHeader, ValidatorMismatchKind,
                 };
                 use aioduct_test_server::h1::{H1Server, hello};
                 use bytes::Bytes;
@@ -1695,7 +1695,7 @@ macro_rules! chunk_download_contract {
                     let addr = peer.addr;
 
                     <$runtime as RuntimeCompletion>::block_on(async {
-                        let client = Client::builder().cache(HttpCache::new()).build().unwrap();
+                        let client = Client::builder().with_default_cache().build().unwrap();
 
                         let mut buf = b"KEEP:".to_vec();
                         let err = client

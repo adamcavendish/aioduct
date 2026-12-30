@@ -44,7 +44,7 @@ fn bench_body_transform_layers(c: &mut Criterion) {
         b.to_async(&*RT).iter(|| async {
             let body = aioduct::__bench::make_full_body(BODY_SIZE);
             let body = aioduct::__bench::wrap_read_timeout_body(body, Duration::from_secs(10));
-            let limiter = aioduct::BandwidthLimiter::new(u64::MAX);
+            let limiter = aioduct::BandwidthLimiter::new(u64::MAX).expect("valid limiter");
             let body = aioduct::__bench::wrap_bandwidth_body(body, limiter);
             let mut pinned = Box::pin(body);
             let mut cx = Context::from_waker(std::task::Waker::noop());

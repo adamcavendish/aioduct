@@ -1,5 +1,6 @@
+use std::marker::PhantomData;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{
@@ -8,12 +9,14 @@ use http::header::{
 };
 use http::{HeaderMap, Method, StatusCode, Uri};
 
-use crate::clock::EntryClock;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-use crate::clock::capture_runtime_clock;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::clock::AttachedClock;
 #[cfg(any(test, feature = "__fuzz"))]
-use crate::clock::capture_system_clock;
-use crate::core::time::UnixTime;
+use crate::clock::MonoClock;
+use crate::clock::{OnceMonoClock, SystemClock};
+use crate::core::time::{MonoTime, UnixTime};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::runtime::RuntimeCompletion;
 
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
@@ -22,6 +25,7 @@ pub(crate) mod headers;
 mod policy;
 mod store;
 
+pub(crate) use policy::is_cacheable_method;
 #[cfg(test)]
 pub(crate) use policy::is_response_cacheable;
 #[cfg(not(target_arch = "wasm32"))]
@@ -41,7 +45,7 @@ use headers::{
     sanitize_stored_headers, validators_match_for_freshen,
 };
 use policy::{
-    has_conditional_headers, is_cacheable_method, is_cacheable_status, is_unsafe_method,
+    has_conditional_headers, is_cacheable_status, is_unsafe_method,
     resolve_same_origin_invalidation_uri, vary_matches,
 };
 
@@ -54,14 +58,23 @@ pub(crate) fn can_store_request(method: &Method, headers: &HeaderMap) -> bool {
         && !parse_cache_control(headers).no_store
 }
 
+/// Monotonic and wall-clock receipt timestamps sampled on an [`HttpCache`]'s
+/// own monotonic timeline when a request is sent and when response headers are
+/// received.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CacheReceipt {
+    pub(crate) request_at: MonoTime,
+    pub(crate) received_at: MonoTime,
+    pub(crate) received_wall: UnixTime,
+}
+
 /// A cached HTTP response entry stored by a [`CacheStore`].
 #[derive(Clone)]
 pub struct CacheEntry {
     pub(crate) status: StatusCode,
     pub(crate) headers: HeaderMap,
     pub(crate) body: Bytes,
-    pub(crate) stored_at: Instant,
-    pub(crate) clock: EntryClock,
+    pub(crate) received_at: MonoTime,
     pub(crate) response_date: UnixTime,
     pub(crate) max_age: Option<Duration>,
     pub(crate) etag: Option<String>,
@@ -90,7 +103,7 @@ impl CacheEntry {
     }
 }
 
-/// Configuration for the HTTP cache.
+/// Configuration for the built-in in-memory HTTP cache.
 #[derive(Clone, Debug)]
 pub struct CacheConfig {
     /// Maximum number of response variants. Zero disables storage.
@@ -103,80 +116,298 @@ impl Default for CacheConfig {
     }
 }
 
-/// HTTP response cache with pluggable storage.
-///
-/// Owns cache *policy* (freshness, revalidation, Cache-Control parsing).
-/// The *storage* is delegated to a [`CacheStore`] implementation.
-///
-/// Use [`HttpCache::new`] or [`HttpCache::with_config`] for the default
-/// in-memory store, or [`HttpCache::with_store`] for a custom backend.
-///
-/// # Clock ownership
-///
-/// Each cached entry records the monotonic clock instance that wrote it and
-/// ages strictly on that clock without implicitly migrating on read. Clients on
-/// multi-thread Tokio, `BlockingTokioClient`, `smol`, and `compio` share the
-/// process-global OS monotonic clock and reuse entries across clients and
-/// runtimes. Entries written on a `current_thread` Tokio runtime are scoped to
-/// that runtime instance so separate paused runtimes never conflate clocks;
-/// when a writing clock instance is destroyed or inaccessible, `stale-if-error`
-/// fails closed and lookups revalidate if conditional validators exist or miss
-/// otherwise.
-///
-/// Do **not** use `tokio::time::pause()` when sharing an `HttpCache` across
-/// multiple clients or runtimes; paused Tokio clocks are only supported for
-/// single-client, single-runtime tests.
-pub struct HttpCache {
-    store: Arc<dyn CacheStore>,
+enum CacheBackend {
+    InMemory(InMemoryCacheStore),
+    Custom(Box<dyn CacheStore>),
 }
 
-impl Clone for HttpCache {
-    fn clone(&self) -> Self {
-        Self {
-            store: self.store.clone(),
+impl CacheBackend {
+    fn get(&self, method: &Method, uri: &Uri) -> Vec<CacheEntry> {
+        match self {
+            Self::InMemory(store) => store.get(method, uri),
+            Self::Custom(store) => store.get(method, uri),
+        }
+    }
+
+    fn put(&self, method: &Method, uri: &Uri, entry: CacheEntry) {
+        match self {
+            Self::InMemory(store) => store.put(method, uri, entry),
+            Self::Custom(store) => store.put(method, uri, entry),
+        }
+    }
+
+    fn remove(&self, method: &Method, uri: &Uri) {
+        match self {
+            Self::InMemory(store) => store.remove(method, uri),
+            Self::Custom(store) => store.remove(method, uri),
+        }
+    }
+
+    fn clear(&self) {
+        match self {
+            Self::InMemory(store) => store.clear(),
+            Self::Custom(store) => store.clear(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::InMemory(store) => store.len(),
+            Self::Custom(store) => store.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::InMemory(store) => store.is_empty(),
+            Self::Custom(store) => store.is_empty(),
         }
     }
 }
 
-impl std::fmt::Debug for HttpCache {
+enum BuilderBackend {
+    InMemory(CacheConfig),
+    Custom(Box<dyn CacheStore>),
+}
+
+/// Builder for configuring an [`HttpCache`].
+///
+/// Defaults to an [`InMemoryCacheStore`] sized with [`CacheConfig::default`].
+/// Finish with [`build`](Self::build) for a portable [`SystemClock`] cache or
+/// `build_for_runtime` (on native targets) for a runtime-clock cache.
+#[must_use = "an HttpCacheBuilder does nothing unless you call `.build()` or `.build_for_runtime()`"]
+pub struct HttpCacheBuilder {
+    backend: BuilderBackend,
+}
+
+impl Default for HttpCacheBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for HttpCacheBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.backend {
+            BuilderBackend::InMemory(config) => f
+                .debug_struct("HttpCacheBuilder")
+                .field("in_memory_config", config)
+                .finish(),
+            BuilderBackend::Custom(_) => f
+                .debug_struct("HttpCacheBuilder")
+                .field("store", &"<custom>")
+                .finish(),
+        }
+    }
+}
+
+impl HttpCacheBuilder {
+    /// Start configuring an [`HttpCache`] with [`CacheConfig::default`].
+    pub fn new() -> Self {
+        Self {
+            backend: BuilderBackend::InMemory(CacheConfig::default()),
+        }
+    }
+
+    /// Select the built-in [`InMemoryCacheStore`] with custom [`CacheConfig`].
+    ///
+    /// Replaces any previously selected storage backend (including a custom
+    /// [`CacheStore`] set with [`store`](Self::store)).
+    pub fn in_memory_config(mut self, config: CacheConfig) -> Self {
+        self.backend = BuilderBackend::InMemory(config);
+        self
+    }
+
+    /// Select a custom [`CacheStore`] backend.
+    ///
+    /// Replaces any previously selected storage backend (including an
+    /// in-memory [`CacheConfig`] set with
+    /// [`in_memory_config`](Self::in_memory_config)).
+    pub fn store(mut self, store: impl CacheStore) -> Self {
+        self.backend = BuilderBackend::Custom(Box::new(store));
+        self
+    }
+
+    fn into_backend(self) -> CacheBackend {
+        match self.backend {
+            BuilderBackend::InMemory(config) => {
+                CacheBackend::InMemory(InMemoryCacheStore::new(config.max_entries))
+            }
+            BuilderBackend::Custom(store) => CacheBackend::Custom(store),
+        }
+    }
+
+    /// Build an [`HttpCache`] backed by the process-global OS monotonic clock.
+    pub fn build(self) -> HttpCache<SystemClock> {
+        HttpCache::from_parts(self.into_backend(), OnceMonoClock::system())
+    }
+
+    /// Build an [`HttpCache`] lazily bound to runtime `R`'s monotonic clock.
+    ///
+    /// Clock anchoring is lazy: `R::now()` is not called until the cache first
+    /// samples time, so building succeeds outside an entered runtime context.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn build_for_runtime<R: RuntimeCompletion>(self) -> HttpCache<R> {
+        HttpCache::from_parts(self.into_backend(), OnceMonoClock::for_runtime::<R>())
+    }
+}
+
+struct HttpCacheInner {
+    backend: CacheBackend,
+    clock: OnceMonoClock,
+}
+
+/// HTTP response cache with pluggable storage.
+///
+/// Owns cache *policy* (freshness, revalidation, Cache-Control parsing) and a
+/// single monotonic timeline. The *storage* is delegated to a [`CacheStore`]
+/// implementation.
+///
+/// Use [`HttpCache::new`] or [`HttpCache::builder`] for a portable
+/// [`SystemClock`] cache, or `HttpCache::for_runtime` /
+/// `HttpCacheBuilder::build_for_runtime` (on native targets) for a
+/// runtime-bound cache.
+///
+/// # Clock Domain
+///
+/// The type parameter `D` marks which monotonic clock domain owns this cache's
+/// timeline:
+///
+/// - `HttpCache` (default `D = SystemClock`), created with [`HttpCache::new`]
+///   or [`HttpCacheBuilder::build`], uses the process-global OS monotonic
+///   clock. It can be shared across any combination of clients and runtimes and
+///   attached via `HttpEngineBuilder::system_cache`.
+/// - `HttpCache<R>`, created with `HttpCache::for_runtime` or
+///   `HttpCacheBuilder::build_for_runtime`, lazily anchors to runtime `R`'s
+///   monotonic clock so freshness, `Age`, `stale-while-revalidate`, and
+///   `stale-if-error` advance under paused/virtual clocks (such as
+///   `tokio::time::pause()` or `FakeRuntime`). Attach it to a matching client
+///   with `HttpEngineBuilder::cache`, or use
+///   `HttpEngineBuilder::with_default_cache` /
+///   `HttpEngineBuilder::with_cache_config` /
+///   `HttpEngineBuilder::with_cache_store`.
+/// - `HttpCache<AttachedClock>` is returned by `HttpEngine::cache` for
+///   inspecting or clearing an engine's attached cache without allowing it (or
+///   clones of it) to be re-attached to another builder.
+///
+/// Do **not** share one [`CacheStore`] backend between independent `HttpCache`
+/// instances backed by different clocks, and do **not** use
+/// `tokio::time::pause()` when sharing a runtime-bound `HttpCache` across
+/// multiple Tokio runtimes. Share a cache by cloning the same `HttpCache`
+/// handle.
+pub struct HttpCache<D = SystemClock> {
+    inner: Arc<HttpCacheInner>,
+    _clock: PhantomData<fn(D) -> D>,
+}
+
+impl<D> Clone for HttpCache<D> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            _clock: PhantomData,
+        }
+    }
+}
+
+impl<D> std::fmt::Debug for HttpCache<D> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HttpCache").finish()
     }
 }
 
-impl HttpCache {
-    /// Create a new cache with default settings (256 max entries, in-memory store).
+impl Default for HttpCache<SystemClock> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpCache<SystemClock> {
+    /// Create a new cache with default settings (256 max entries, in-memory
+    /// store) backed by the process-global OS monotonic clock.
     pub fn new() -> Self {
-        Self::with_config(CacheConfig::default())
+        Self::builder().build()
     }
 
-    /// Create a cache with custom configuration using the default in-memory store.
-    pub fn with_config(config: CacheConfig) -> Self {
+    /// Start configuring an [`HttpCache`] with custom capacity, a custom
+    /// [`CacheStore`], or runtime clock binding.
+    pub fn builder() -> HttpCacheBuilder {
+        HttpCacheBuilder::new()
+    }
+
+    /// Create a new cache with default settings lazily bound to runtime `R`'s
+    /// monotonic clock.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn for_runtime<R: RuntimeCompletion>() -> HttpCache<R> {
+        Self::builder().build_for_runtime::<R>()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn from_boxed_store_for_runtime<R: RuntimeCompletion>(
+        store: Box<dyn CacheStore>,
+    ) -> HttpCache<R> {
+        HttpCache::from_parts(
+            CacheBackend::Custom(store),
+            OnceMonoClock::for_runtime::<R>(),
+        )
+    }
+
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(crate) fn with_clock(config: CacheConfig, clock: MonoClock) -> Self {
+        Self::from_parts(
+            CacheBackend::InMemory(InMemoryCacheStore::new(config.max_entries)),
+            OnceMonoClock::fixed(clock),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_store_and_clock(store: impl CacheStore, clock: MonoClock) -> Self {
+        Self::from_parts(
+            CacheBackend::Custom(Box::new(store)),
+            OnceMonoClock::fixed(clock),
+        )
+    }
+}
+
+impl<D> HttpCache<D> {
+    fn from_parts(backend: CacheBackend, clock: OnceMonoClock) -> Self {
         Self {
-            store: Arc::new(InMemoryCacheStore::new(config.max_entries)),
+            inner: Arc::new(HttpCacheInner { backend, clock }),
+            _clock: PhantomData,
         }
     }
 
-    /// Create a cache with a custom [`CacheStore`] backend.
-    pub fn with_store(store: impl CacheStore) -> Self {
-        Self {
-            store: Arc::new(store),
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn into_attached(self) -> HttpCache<AttachedClock> {
+        HttpCache {
+            inner: self.inner,
+            _clock: PhantomData,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_system_clock(&self) -> bool {
+        self.inner.clock.is_system()
+    }
+
+    /// Sample the current monotonic point on this cache's single timeline.
+    #[inline]
+    pub(crate) fn now(&self) -> MonoTime {
+        self.inner.clock.now()
     }
 
     /// Clear all cached entries.
     pub fn clear(&self) {
-        self.store.clear();
+        self.inner.backend.clear();
     }
 
     /// Number of cached entries.
     pub fn len(&self) -> usize {
-        self.store.len()
+        self.inner.backend.len()
     }
 
     /// Whether the cache is empty.
     pub fn is_empty(&self) -> bool {
-        self.store.is_empty()
+        self.inner.backend.is_empty()
     }
 
     pub(crate) fn lookup(
@@ -209,10 +440,12 @@ impl HttpCache {
             return CacheLookup::Miss;
         }
 
-        let entries = self.store.get(method, uri);
+        let entries = self.inner.backend.get(method, uri);
         if entries.is_empty() {
             return CacheLookup::Miss;
         }
+
+        let now = self.now();
 
         //= references/rfc/rfc9111.txt#section-4
         //# When more than one suitable response is stored, a cache MUST use the
@@ -227,55 +460,17 @@ impl HttpCache {
             .into_iter()
             .enumerate()
             .filter(|(_, e)| vary_matches(e, request_headers))
-            .map(|(idx, entry)| {
-                let measured = entry.clock.try_now().map(|now| {
-                    let resident_time = now.saturating_duration_since(entry.stored_at);
-                    (now, resident_time)
-                });
-                (idx, entry, measured)
-            })
-            .max_by(|(idx_a, a, meas_a), (idx_b, b, meas_b)| {
+            .max_by(|(idx_a, a), (idx_b, b)| {
                 let has_vary_a = a.headers.contains_key(VARY);
                 let has_vary_b = b.headers.contains_key(VARY);
                 has_vary_a
                     .cmp(&has_vary_b)
                     .then_with(|| a.response_date.cmp(&b.response_date))
-                    .then_with(|| match (meas_a, meas_b) {
-                        (Some((_, res_a)), Some((_, res_b))) => res_b.cmp(res_a),
-                        (Some(_), None) => std::cmp::Ordering::Greater,
-                        (None, Some(_)) => std::cmp::Ordering::Less,
-                        (None, None) => std::cmp::Ordering::Equal,
-                    })
+                    .then_with(|| a.received_at.cmp(&b.received_at))
                     .then_with(|| idx_a.cmp(idx_b))
             });
-        let Some((_, entry, measured)) = selected else {
+        let Some((_, entry)) = selected else {
             return CacheLookup::Miss;
-        };
-
-        let Some((captured_at, resident_time)) = measured else {
-            // The entry's writing clock instance is destroyed or inaccessible,
-            // so freshness and stale-* windows cannot be verified. Revalidate
-            // if conditional validators exist, otherwise treat as a miss.
-            if !entry.has_validators() {
-                return CacheLookup::Miss;
-            }
-            return CacheLookup::Stale {
-                validators: Validators {
-                    etag: entry.etag,
-                    last_modified: entry.last_modified,
-                },
-                cached: CachedResponse {
-                    age: entry.initial_age,
-                    captured_at: entry.stored_at,
-                    clock: entry.clock,
-                    response_date: entry.response_date,
-                    staleness: Duration::MAX,
-                    status: entry.status,
-                    headers: entry.headers,
-                    body: entry.body,
-                },
-                stale_if_error: None,
-            };
         };
 
         //= references/rfc/rfc9111.txt#section-1.2.2
@@ -288,6 +483,7 @@ impl HttpCache {
         //= references/rfc/rfc9111.txt#section-4.2.3
         //# resident_time = now - response_time;
         //# current_age = corrected_initial_age + resident_time;
+        let resident_time = now.saturating_duration_since(entry.received_at);
         let age = entry.initial_age.saturating_add(resident_time);
         let staleness = entry.staleness(age);
         //= references/rfc/rfc5861.txt#section-3
@@ -322,9 +518,7 @@ impl HttpCache {
         }
         let cached = CachedResponse {
             age,
-            captured_at,
-            clock: entry.clock,
-            response_date: entry.response_date,
+            captured_at: now,
             staleness: staleness.unwrap_or_default(),
             status: entry.status,
             headers: entry.headers,
@@ -353,23 +547,24 @@ impl HttpCache {
         body: &Bytes,
         request_headers: &HeaderMap,
     ) {
-        let write_clock = capture_system_clock();
-        self.store_with_clock(
+        let now = self.now();
+        self.store_at(
             method,
             uri,
             status,
             headers,
             body,
             request_headers,
-            write_clock.0,
-            UnixTime::from_system_time_saturating(std::time::SystemTime::now()),
-            write_clock,
+            CacheReceipt {
+                request_at: now,
+                received_at: now,
+                received_wall: UnixTime::from_system_time_saturating(std::time::SystemTime::now()),
+            },
         );
     }
 
-    #[cfg(all(test, not(target_arch = "wasm32")))]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn store_for_runtime<R: crate::runtime::RuntimeCompletion>(
+    pub(crate) fn store_at(
         &self,
         method: &Method,
         uri: &Uri,
@@ -377,66 +572,15 @@ impl HttpCache {
         headers: &HeaderMap,
         body: &Bytes,
         request_headers: &HeaderMap,
-        request_time: Instant,
-        received_wall: UnixTime,
-    ) {
-        self.store_with_clock(
-            method,
-            uri,
-            status,
-            headers,
-            body,
-            request_headers,
-            request_time,
-            received_wall,
-            capture_runtime_clock::<R>(),
-        );
-    }
-
-    #[cfg(any(test, feature = "__fuzz"))]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn store_with_request_time(
-        &self,
-        method: &Method,
-        uri: &Uri,
-        status: StatusCode,
-        headers: &HeaderMap,
-        body: &Bytes,
-        request_headers: &HeaderMap,
-        request_time: Instant,
-        received_wall: UnixTime,
-    ) {
-        self.store_with_clock(
-            method,
-            uri,
-            status,
-            headers,
-            body,
-            request_headers,
-            request_time,
-            received_wall,
-            capture_system_clock(),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn store_with_clock(
-        &self,
-        method: &Method,
-        uri: &Uri,
-        status: StatusCode,
-        headers: &HeaderMap,
-        body: &Bytes,
-        request_headers: &HeaderMap,
-        request_time: Instant,
-        received_wall: UnixTime,
-        (stored_at, entry_clock): (Instant, EntryClock),
+        receipt: CacheReceipt,
     ) {
         if !can_store_request(method, request_headers) || !is_cacheable_status(status) {
             return;
         }
 
-        let response_delay = stored_at.saturating_duration_since(request_time);
+        let response_delay = receipt
+            .received_at
+            .saturating_duration_since(receipt.request_at);
         let sanitized_headers = sanitize_stored_headers(headers);
         let Some(entry) = build_cache_entry(
             status,
@@ -444,15 +588,14 @@ impl HttpCache {
             headers,
             body.clone(),
             request_headers,
-            stored_at,
-            entry_clock,
-            received_wall,
+            receipt.received_at,
+            receipt.received_wall,
             response_delay,
         ) else {
             return;
         };
 
-        self.store.put(method, uri, entry);
+        self.inner.backend.put(method, uri, entry);
     }
 
     #[cfg(test)]
@@ -464,40 +607,18 @@ impl HttpCache {
         not_modified_headers: &HeaderMap,
         request_headers: &HeaderMap,
     ) -> CachedResponse {
-        let write_clock = capture_system_clock();
-        self.revalidate_with_clock(
+        let now = self.now();
+        self.revalidate_at(
             method,
             uri,
             cached,
             not_modified_headers,
             request_headers,
-            write_clock.0,
-            UnixTime::from_system_time_saturating(std::time::SystemTime::now()),
-            write_clock,
-        )
-    }
-
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn revalidate_for_runtime<R: crate::runtime::RuntimeCompletion>(
-        &self,
-        method: &Method,
-        uri: &Uri,
-        cached: CachedResponse,
-        not_modified_headers: &HeaderMap,
-        request_headers: &HeaderMap,
-        request_time: Instant,
-        received_wall: UnixTime,
-    ) -> CachedResponse {
-        self.revalidate_with_clock(
-            method,
-            uri,
-            cached,
-            not_modified_headers,
-            request_headers,
-            request_time,
-            received_wall,
-            capture_runtime_clock::<R>(),
+            CacheReceipt {
+                request_at: now,
+                received_at: now,
+                received_wall: UnixTime::from_system_time_saturating(std::time::SystemTime::now()),
+            },
         )
     }
 
@@ -505,53 +626,38 @@ impl HttpCache {
     //# For each stored response identified, the cache MUST update its header
     //# fields with the header fields provided in the 304 (Not Modified)
     //# response, as per Section 3.2.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn revalidate_with_clock(
+    pub(crate) fn revalidate_at(
         &self,
         method: &Method,
         uri: &Uri,
-        mut cached: CachedResponse,
+        cached: CachedResponse,
         not_modified_headers: &HeaderMap,
         request_headers: &HeaderMap,
-        request_time: Instant,
-        received_wall: UnixTime,
-        (captured_at, entry_clock): (Instant, EntryClock),
+        receipt: CacheReceipt,
     ) -> CachedResponse {
         if !validators_match_for_freshen(&cached.headers, not_modified_headers) {
-            if cached.clock.try_now().is_none() {
-                // The writing clock is unavailable so resident time cannot be
-                // measured; fall back to a conservative RFC 9111 §4.2.3
-                // apparent-age lower bound anchored on the reading clock
-                // without modifying the stored entry.
-                cached.age = received_wall
-                    .saturating_duration_since(cached.response_date)
-                    .max(cached.age);
-                cached.captured_at = captured_at;
-                cached.clock = entry_clock;
-            }
             return cached;
         }
 
         let merged_headers = merge_revalidation_headers(&cached.headers, not_modified_headers);
-        let response_delay = captured_at.saturating_duration_since(request_time);
+        let response_delay = receipt
+            .received_at
+            .saturating_duration_since(receipt.request_at);
         let directives = parse_cache_control(&merged_headers);
         let (initial_age, _max_age) = cache_timing_with_receipt(
             &merged_headers,
             not_modified_headers,
             directives.max_age,
-            received_wall,
+            receipt.received_wall,
             response_delay,
         );
-        let response_date = response_date_or(not_modified_headers, received_wall);
 
         let updated = CachedResponse {
             status: cached.status,
             headers: merged_headers.clone(),
             body: cached.body.clone(),
             age: initial_age,
-            captured_at,
-            clock: entry_clock.clone(),
-            response_date,
+            captured_at: receipt.received_at,
             staleness: Duration::ZERO,
         };
 
@@ -562,14 +668,13 @@ impl HttpCache {
                 not_modified_headers,
                 cached.body,
                 request_headers,
-                captured_at,
-                entry_clock,
-                received_wall,
+                receipt.received_at,
+                receipt.received_wall,
                 response_delay,
             ) {
-                self.store.put(method, uri, entry);
+                self.inner.backend.put(method, uri, entry);
             } else {
-                self.store.remove(method, uri);
+                self.inner.backend.remove(method, uri);
             }
         }
 
@@ -577,8 +682,8 @@ impl HttpCache {
     }
 
     fn remove_uri(&self, uri: &Uri) {
-        self.store.remove(&Method::GET, uri);
-        self.store.remove(&Method::HEAD, uri);
+        self.inner.backend.remove(&Method::GET, uri);
+        self.inner.backend.remove(&Method::HEAD, uri);
     }
 
     //= references/rfc/rfc9111.txt#section-4.4
@@ -616,12 +721,6 @@ impl HttpCache {
     }
 }
 
-impl Default for HttpCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 pub(crate) enum CacheLookup {
     Fresh(CachedResponse),
     Stale {
@@ -638,9 +737,7 @@ pub(crate) struct CachedResponse {
     pub headers: HeaderMap,
     pub body: Bytes,
     age: Duration,
-    captured_at: Instant,
-    clock: EntryClock,
-    response_date: UnixTime,
+    captured_at: MonoTime,
     staleness: Duration,
 }
 
@@ -675,14 +772,11 @@ impl Validators {
 }
 
 impl CachedResponse {
-    pub(crate) fn within_stale_window(&self, window: Duration) -> bool {
+    pub(crate) fn within_stale_window_at(&self, window: Duration, now: MonoTime) -> bool {
         //= references/rfc/rfc5861.txt#section-4
         //# Its value indicates the upper limit to staleness; when the cached
         //# response is more stale than the indicated amount, the cached response
         //# SHOULD NOT be used to satisfy the request, absent other information.
-        let Some(now) = self.clock.try_now() else {
-            return false;
-        };
         let elapsed = now.saturating_duration_since(self.captured_at);
         self.staleness.saturating_add(elapsed) <= window
     }
@@ -692,13 +786,12 @@ impl CachedResponse {
     //# validation, a cache MUST generate an Age header field (Section 5.1),
     //# replacing any present in the response with a value equal to the
     //# stored response's current_age; see Section 4.2.3.
-    pub(crate) fn into_http_response_with<B>(
+    pub(crate) fn into_http_response_with_at<B>(
         self,
+        now: MonoTime,
         make_body: impl FnOnce(Bytes) -> B,
     ) -> http::Response<B> {
-        let elapsed = self.clock.try_now().map_or(Duration::ZERO, |now| {
-            now.saturating_duration_since(self.captured_at)
-        });
+        let elapsed = now.saturating_duration_since(self.captured_at);
         let age = self.age.saturating_add(elapsed);
         let mut response = http::Response::new(make_body(self.body));
         *response.status_mut() = self.status;
@@ -708,10 +801,19 @@ impl CachedResponse {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn into_http_response<M: crate::mode::ExecutionMode>(
+    pub(crate) fn into_http_response_at<M: crate::mode::ExecutionMode>(
+        self,
+        now: MonoTime,
+    ) -> http::Response<M::BoxBody> {
+        self.into_http_response_with_at(now, M::full_body)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn into_http_response_at_capture<M: crate::mode::ExecutionMode>(
         self,
     ) -> http::Response<M::BoxBody> {
-        self.into_http_response_with(M::full_body)
+        let captured_at = self.captured_at;
+        self.into_http_response_at::<M>(captured_at)
     }
 }
 
@@ -731,8 +833,7 @@ fn build_cache_entry(
     receipt_headers: &HeaderMap,
     body: Bytes,
     request_headers: &HeaderMap,
-    stored_at: Instant,
-    clock: EntryClock,
+    received_at: MonoTime,
     now: UnixTime,
     response_delay: Duration,
 ) -> Option<CacheEntry> {
@@ -817,8 +918,7 @@ fn build_cache_entry(
         status,
         headers: stored_headers,
         body,
-        stored_at,
-        clock,
+        received_at,
         response_date,
         max_age,
         etag,

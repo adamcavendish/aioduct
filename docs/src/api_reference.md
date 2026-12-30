@@ -107,8 +107,16 @@ All methods return `Result<RequestBuilder<'_, R, C, O, M>>` — the URL is parse
 | `message_signature_async(config, signer)` | None | Async automatic RFC 9421 request signing (`MessageSignatureAsyncSigner` on `SendMode`, `MessageSignatureLocalAsyncSigner` on `LocalMode`) |
 | `retry(RetryConfig)`    | None        | Default retry policy for all requests |
 | `cookie_jar(CookieJar)` | None       | Enable automatic cookie management   |
-| `rate_limiter(RateLimiter)` | None   | Token-bucket rate limiter for outgoing requests |
-| `cache(HttpCache)`      | None        | Enable in-memory HTTP response caching |
+| `rate_limiter(RateLimiter<R>)` / `system_rate_limiter(RateLimiter)` / `max_requests_per_sec(u64)` | None | Token-bucket rate limiter for outgoing requests (runtime-bound or cross-runtime `SystemClock`; `0` fails `build()` with `ZeroLimit`, `> 1_000_000_000` fails with `InvalidConfig`) |
+| `bandwidth_limiter(BandwidthLimiter<R>)` / `system_bandwidth_limiter(BandwidthLimiter)` / `max_download_speed(u64)` | None | Token-bucket download bandwidth limiter (runtime-bound or cross-runtime `SystemClock`; zero fails `build()` with `ZeroLimit`) |
+| `with_default_cache()` / `with_cache_config(CacheConfig)` / `with_cache_store(impl CacheStore)` / `cache(HttpCache<R>)` / `system_cache(HttpCache)` | None | Enable HTTP response caching (client-owned/shared runtime-bound or cross-runtime `SystemClock`) |
+| `with_hsts()` / `hsts(HstsStore<R>)` / `system_hsts(HstsStore)` | None | Enable HSTS HTTP-to-HTTPS upgrade (client-owned/shared runtime-bound or cross-runtime `SystemClock`) |
+
+Built engines expose borrowed access to configured stores via
+`HttpEngine::{cache, hsts, rate_limiter, bandwidth_limiter}` returning
+`Option<&Store<AttachedClock>>` (preventing re-attachment to another builder),
+alongside crate-root clock-domain markers `SystemClock` and `AttachedClock`,
+and `HttpCacheBuilder`.
 
 `auto_tune(AutoTuneConfig)` is opt-in and deterministic. A request with an
 exact body size at or above `large_body_threshold` (16 MiB by default) uses
@@ -1043,8 +1051,8 @@ use aioduct::AioductError;
 // AioductError::BodyDecode { kind, message } — failed to decode UTF-8, JSON, or compressed body (`BodyDecodeKind`)
 // AioductError::BodyStream { message } — user-supplied or forwarded request body stream failed
 // AioductError::Unsupported(_)  — runtime or transport does not support an option
-// AioductError::ZeroLimit { field } — a builder option requiring a positive value was set to zero
-// AioductError::InvalidConfig { field, message } — an RFC or protocol configuration parameter was out of range
+// AioductError::ZeroLimit { field } — a builder option or constructor parameter requiring a positive value was set to zero
+// AioductError::InvalidConfig { field, message } — a configuration field or constructor parameter was out of range
 // AioductError::PoolLimit { kind, limit } — a configured pool limit was reached
 // AioductError::PoolWaitTimeout — the pool wait deadline elapsed
 // AioductError::Blocking*       — blocking client misuse variants

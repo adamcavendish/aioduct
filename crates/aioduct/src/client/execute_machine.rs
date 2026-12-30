@@ -28,11 +28,12 @@ use super::replay::{
 };
 use super::request_flow::{CacheLookupOutcome, PostExecuteAction, RedirectReplayBody};
 use super::{
-    AttemptTimeouts, BodyReplayability, CacheRequestTime, DispatchDeadline, FinalizedRequestState,
-    HttpEngineCore, PendingResponse, ResponseProcessing, RetryAfterReceivedAt,
+    AttemptTimeouts, BodyReplayability, DispatchDeadline, FinalizedRequestState, HttpEngineCore,
+    PendingResponse, ResponseProcessing, RetryAfterReceivedAt,
 };
 use crate::body::{RequestBody, StreamingBody};
-use crate::cache::{CachedResponse, allows_stale_on_error};
+use crate::cache::{CacheReceipt, CachedResponse, allows_stale_on_error};
+use crate::core::time::MonoTime;
 use crate::digest_auth::PreparedDigestChallenge;
 use crate::digest_fields::ContentDigestBody;
 use crate::error::AioductError;
@@ -189,7 +190,7 @@ struct CacheHopState {
     entry: Option<CachedResponse>,
     stale_if_error: Option<Duration>,
     request_headers: HeaderMap,
-    request_time: Instant,
+    request_at: MonoTime,
 }
 
 struct HopState {
@@ -406,7 +407,9 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             .as_ref()
             .map(|snapshot| snapshot.method().clone())
             .unwrap_or(method);
-        let needs_cache_headers = !bypass_cache && core.cache.is_some();
+        let needs_cache_headers = !bypass_cache
+            && core.cache.is_some()
+            && crate::cache::is_cacheable_method(&current_method);
         // When replaying from a snapshot, `prepare_hop` populates
         // `current_headers` directly from `snapshot.headers()`. On a plain
         // fresh hop with empty caller headers, defer populating
@@ -497,8 +500,16 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
     }
 
     #[inline]
-    fn cache_now(&self) -> Instant {
-        self.timeouts.now()
+    fn cache_storage_enabled(&self) -> bool {
+        self.cache_enabled() && crate::cache::is_cacheable_method(&self.current_method)
+    }
+
+    #[inline]
+    fn cache_now(&self) -> MonoTime {
+        self.core
+            .cache
+            .as_ref()
+            .map_or(MonoTime::ZERO, crate::cache::HttpCache::now)
     }
 
     #[cold]
@@ -650,7 +661,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
     #[cold]
     #[inline(never)]
     fn build_stale_if_error(&self, cached: CachedResponse) -> PendingResponse<M> {
-        let http_resp = cached.into_http_response::<M>();
+        let http_resp = cached.into_http_response_at::<M>(self.cache_now());
         let mut response = Response::from_boxed(http_resp, self.current_uri.clone());
         response.set_fragment(self.original_fragment.clone());
         let received_at = self.capture_retry_after_received_at(&mut response, false);
@@ -723,7 +734,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         let finalized_cache_state = snapshot.cache_state();
         let cache_entry = finalized_cache_state.cache_entry();
         let stale_if_error = finalized_cache_state.stale_if_error();
-        let needs_cache_headers = self.cache_enabled();
+        let needs_cache_headers = self.cache_storage_enabled();
         let cache = (needs_cache_headers || cache_entry.is_some() || stale_if_error.is_some())
             .then(|| {
                 let request_headers = if needs_cache_headers {
@@ -740,7 +751,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     entry: cache_entry,
                     stale_if_error,
                     request_headers,
-                    request_time: self.cache_now(),
+                    request_at: self.cache_now(),
                 })
             });
         let mut request = snapshot.to_request(req_body);
@@ -819,7 +830,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             *request.version_mut() = version;
         }
 
-        let needs_cache_headers = self.cache_enabled();
+        let needs_cache_headers = self.cache_storage_enabled();
         let skip_framing_strip = if self.defaults_deferred {
             let defaults = self.core.default_headers_for(self.no_decompression);
             if !defaults.is_empty() {
@@ -894,7 +905,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 entry: cache_entry,
                 stale_if_error,
                 request_headers: request.headers().clone(),
-                request_time: self.cache_now(),
+                request_at: self.cache_now(),
             })
         });
         let finalized_cache_state =
@@ -992,7 +1003,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         }
 
         if let Some(cache) = hop.cache.as_deref_mut() {
-            cache.request_time = self.cache_now();
+            cache.request_at = self.cache_now();
         }
         let dispatch = PreparedDispatch {
             request,
@@ -1027,9 +1038,9 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 if let Some(ref mut cache) = hop.cache
                     && crate::cache::is_stale_if_error_status(resp.status())
                     && let Some(sie_duration) = cache.stale_if_error
-                    && let Some(cached) = cache
-                        .entry
-                        .take_if(|cached| cached.within_stale_window(sie_duration))
+                    && let Some(cached) = cache.entry.take_if(|cached| {
+                        cached.within_stale_window_at(sie_duration, self.cache_now())
+                    })
                 {
                     self.phase = Phase::DrainingStaleIfError(Box::new(cached));
                     return ExecuteAction::DiscardBody(Box::new(DiscardBodyAction {
@@ -1052,7 +1063,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     && let Some(sie_duration) = cache.stale_if_error
                     && allows_stale_on_error(&error)
                     && let Some(cached) = cache.entry
-                    && cached.within_stale_window(sie_duration)
+                    && cached.within_stale_window_at(sie_duration, self.cache_now())
                 {
                     return ExecuteAction::Finish {
                         result: Ok(self.build_stale_if_error(cached)),
@@ -1232,7 +1243,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             permit.commit();
         }
         if let Some(cache) = hop.cache.as_deref_mut() {
-            cache.request_time = self.cache_now();
+            cache.request_at = self.cache_now();
         }
 
         self.phase = Phase::WaitingDigestDispatch { hop };
@@ -1270,12 +1281,9 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         mut resp: Response<ResponseBody<M>>,
         mut hop: HopState,
     ) -> ExecuteAction<M> {
-        let sent_at = resp
-            .extensions_mut()
-            .remove::<CacheRequestTime>()
-            .map(|stamp| stamp.0);
-        if let (Some(sent_at), Some(cache)) = (sent_at, hop.cache.as_deref_mut()) {
-            cache.request_time = sent_at;
+        let stamped_receipt = resp.extensions_mut().remove::<CacheReceipt>();
+        if let (Some(receipt), Some(cache)) = (stamped_receipt, hop.cache.as_deref_mut()) {
+            cache.request_at = receipt.request_at;
         }
         let has_cached_retry_after = resp.status() == StatusCode::NOT_MODIFIED
             && hop
@@ -1284,16 +1292,18 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 .and_then(|cache_hop| cache_hop.entry.as_ref())
                 .is_some_and(|cached| cached.headers.contains_key(RETRY_AFTER));
         let received_at = self.capture_retry_after_received_at(&mut resp, has_cached_retry_after);
-        let cache_enabled = self.cache_enabled();
-        if cache_enabled && let Some(value) = self.current_headers.get(AUTHORIZATION).cloned() {
-            let request_time = sent_at.unwrap_or_else(|| self.cache_now());
+        let cache_storage_enabled = self.cache_storage_enabled();
+        if cache_storage_enabled
+            && let Some(value) = self.current_headers.get(AUTHORIZATION).cloned()
+        {
+            let request_at = stamped_receipt.map_or_else(|| self.cache_now(), |r| r.request_at);
             hop.cache
                 .get_or_insert_with(|| {
                     Box::new(CacheHopState {
                         entry: None,
                         stale_if_error: None,
                         request_headers: HeaderMap::new(),
-                        request_time,
+                        request_at,
                     })
                 })
                 .request_headers
@@ -1335,20 +1345,23 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     && let Some(cached) = cache_hop.entry.take()
                 {
                     let cached = if let Some(cache) = &self.core.cache {
-                        cache.revalidate_with_clock(
+                        let receipt = stamped_receipt.unwrap_or_else(|| CacheReceipt {
+                            request_at: cache_hop.request_at,
+                            received_at: cache.now(),
+                            received_wall: self.core.wall_now_unix(),
+                        });
+                        cache.revalidate_at(
                             &self.current_method,
                             &self.current_uri,
                             cached,
                             resp.headers(),
                             &cache_hop.request_headers,
-                            cache_hop.request_time,
-                            self.core.wall_now_unix(),
-                            (self.core.capture_clock)(),
+                            receipt,
                         )
                     } else {
                         cached
                     };
-                    let http_resp = cached.into_http_response::<M>();
+                    let http_resp = cached.into_http_response_at::<M>(self.cache_now());
                     let mut final_resp = Response::from_boxed(http_resp, self.current_uri.clone());
                     final_resp.set_fragment(self.original_fragment.take());
                     let mut pending =
@@ -1373,22 +1386,27 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 let processing = (needs_decompress
                     || self.read_timeout.is_some()
                     || self.core.bandwidth_limiter.is_some()
-                    || cache_enabled)
+                    || cache_storage_enabled)
                     .then(|| {
-                        let (request_headers, request_time) = hop.cache.map_or_else(
-                            || {
-                                (
-                                    HeaderMap::new(),
-                                    sent_at.unwrap_or_else(|| self.cache_now()),
-                                )
-                            },
-                            |cache| (cache.request_headers, cache.request_time),
-                        );
+                        let (request_headers, cache_receipt) = if cache_storage_enabled {
+                            let (request_headers, request_at) = hop.cache.map_or_else(
+                                || (HeaderMap::new(), self.cache_now()),
+                                |cache| (cache.request_headers, cache.request_at),
+                            );
+                            let receipt = stamped_receipt.unwrap_or_else(|| CacheReceipt {
+                                request_at,
+                                received_at: self.cache_now(),
+                                received_wall: self.core.wall_now_unix(),
+                            });
+                            (request_headers, Some(receipt))
+                        } else {
+                            (HeaderMap::new(), None)
+                        };
                         Box::new(ResponseProcessing {
                             method: std::mem::replace(&mut self.current_method, Method::GET),
                             uri: std::mem::take(&mut self.current_uri),
                             request_headers,
-                            request_time,
+                            cache_receipt,
                             read_timeout: self.read_timeout,
                             no_decompression: self.no_decompression,
                             bypass_cache: self.bypass_cache,
@@ -1546,41 +1564,47 @@ pub(crate) mod fuzz_harness {
 
         FUZZ_RNG.with(|cell| cell.set(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)));
         let fuzz_wall = crate::core::time::UnixTime::from_secs(FUZZ_WALL_SECS);
+        let fuzz_clock = MonoClock::from_mono_fn(|| MonoTime::ZERO);
+        let fuzz_receipt = crate::cache::CacheReceipt {
+            request_at: MonoTime::ZERO,
+            received_at: MonoTime::ZERO,
+            received_wall: fuzz_wall,
+        };
         let cache = match cfg.cache_seed {
             FuzzCacheSeed::None => None,
             FuzzCacheSeed::Fresh => {
-                let c = HttpCache::new();
+                let c = HttpCache::with_clock(crate::cache::CacheConfig::default(), fuzz_clock)
+                    .into_attached();
                 let mut hdrs = HeaderMap::new();
                 hdrs.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=60"));
-                c.store_with_request_time(
+                c.store_at(
                     &Method::GET,
                     seed_uri,
                     StatusCode::OK,
                     &hdrs,
                     &Bytes::from_static(b"fresh-cached"),
                     &HeaderMap::new(),
-                    Instant::now(),
-                    fuzz_wall,
+                    fuzz_receipt,
                 );
                 Some(c)
             }
             FuzzCacheSeed::StaleWithEtagAndStaleIfError => {
-                let c = HttpCache::new();
+                let c = HttpCache::with_clock(crate::cache::CacheConfig::default(), fuzz_clock)
+                    .into_attached();
                 let mut hdrs = HeaderMap::new();
                 hdrs.insert(
                     CACHE_CONTROL,
                     HeaderValue::from_static("max-age=0, stale-if-error=60"),
                 );
                 hdrs.insert(ETAG, HeaderValue::from_static("\"v1\""));
-                c.store_with_request_time(
+                c.store_at(
                     &Method::GET,
                     seed_uri,
                     StatusCode::OK,
                     &hdrs,
                     &Bytes::from_static(b"stale-cached"),
                     &HeaderMap::new(),
-                    Instant::now(),
-                    fuzz_wall,
+                    fuzz_receipt,
                 );
                 Some(c)
             }
@@ -1603,7 +1627,8 @@ pub(crate) mod fuzz_harness {
         });
 
         let hsts = cfg.enable_hsts.then(|| {
-            let store = HstsStore::new();
+            let store =
+                HstsStore::<crate::clock::SystemClock>::with_clock(fuzz_clock).into_attached();
             let mut hsts_headers = HeaderMap::new();
             hsts_headers.insert(
                 http::header::STRICT_TRANSPORT_SECURITY,
@@ -1619,12 +1644,11 @@ pub(crate) mod fuzz_harness {
         };
 
         HttpEngineCore {
-            pool: ConnectionPool::new_with_clock(MonoClock::from_mono_fn(|| MonoTime::ZERO)),
+            pool: ConnectionPool::new_with_clock(fuzz_clock),
             wall_now: || {
                 std::time::SystemTime::UNIX_EPOCH
                     + std::time::Duration::from_secs(FUZZ_WALL_SECS as u64)
             },
-            capture_clock: crate::clock::capture_system_clock,
             fill_random: fuzz_deterministic_random,
             base_url: None,
             address_family: AddressFamily::default(),

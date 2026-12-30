@@ -464,7 +464,7 @@ async fn selected_body_failures_bypass_retry_with_and_without_cache_or_observati
                 .retry(retry_body_errors(&errors, &statuses))
                 .timeout(Duration::from_secs(5));
             if cache {
-                builder = builder.cache(aioduct::HttpCache::new());
+                builder = builder.with_default_cache();
             }
             if matches!(failure, SelectedBodyFailure::ReadTimeout) {
                 builder = builder.read_timeout(Duration::from_millis(40));
@@ -534,7 +534,7 @@ async fn local_selected_body_failures_bypass_retry_with_and_without_cache_or_obs
                         .retry(retry)
                         .timeout(Duration::from_secs(5));
                     if cache {
-                        builder = builder.cache(aioduct::HttpCache::new());
+                        builder = builder.with_default_cache();
                     }
                     if matches!(failure, SelectedBodyFailure::ReadTimeout) {
                         builder = builder.read_timeout(Duration::from_millis(40));
@@ -887,7 +887,7 @@ async fn configured_retry_reports_each_execution_failure_once() {
 async fn rate_limit_admission_is_one_operation_separate_from_pool_acquisition() {
     for cancelled in [false, true] {
         let records = Arc::new(Records::default());
-        let limiter = aioduct::RateLimiter::new(1, Duration::from_secs(60));
+        let limiter = aioduct::RateLimiter::for_runtime(1, Duration::from_secs(60)).unwrap();
         if cancelled {
             assert!(limiter.try_acquire());
         }
@@ -936,7 +936,7 @@ async fn local_rate_limit_cancellation_does_not_invent_pool_work() {
     let local_records = records.clone();
     tokio::task::spawn_blocking(move || {
         compio_runtime::Runtime::new().unwrap().block_on(async {
-            let limiter = aioduct::RateLimiter::new(1, Duration::from_secs(60));
+            let limiter = aioduct::RateLimiter::for_runtime(1, Duration::from_secs(60)).unwrap();
             assert!(limiter.try_acquire());
             let client = aioduct::CompioClient::builder()
                 .rate_limiter(limiter)
@@ -1141,7 +1141,7 @@ async fn cache_preread_ends_before_replay_drop_and_fresh_hit_has_zero_attempts()
             records: records.clone(),
             interest: interests(),
         })
-        .cache(aioduct::HttpCache::new())
+        .with_default_cache()
         .build()
         .unwrap();
     let response = client.get(&url).unwrap().send().await.unwrap();
@@ -1457,7 +1457,7 @@ async fn cache_revalidation_and_stale_fallback_keep_selected_identity_and_attemp
                 records: records.clone(),
                 interest: interests(),
             })
-            .cache(aioduct::HttpCache::new())
+            .with_default_cache()
             .build()
             .unwrap();
         let url = format!("http://{addr}/#retained");
@@ -1627,7 +1627,7 @@ async fn cache_preread_decode_failure_keeps_headers_and_is_not_ended() {
             records: records.clone(),
             interest: interests(),
         })
-        .cache(aioduct::HttpCache::new())
+        .with_default_cache()
         .build()
         .unwrap();
     assert!(
@@ -1671,7 +1671,7 @@ async fn request_timeout_still_covers_internal_cache_preread() {
             records: records.clone(),
             interest: interests(),
         })
-        .cache(aioduct::HttpCache::new())
+        .with_default_cache()
         .build()
         .unwrap();
     let error = client

@@ -167,16 +167,18 @@ pub enum AioductError {
     /// The requested operation is not supported by this runtime or transport.
     Unsupported(String),
 
-    /// A builder option that requires a positive value was set to zero.
+    /// A builder option or constructor parameter requiring a positive value was
+    /// set to zero.
     ZeroLimit {
-        /// Name of the builder method that set the limit.
+        /// Name of the builder option or constructor parameter that was zero.
         field: &'static str,
     },
 
-    /// A configuration field failed validation (for example an out-of-range
-    /// RFC protocol setting).
+    /// A configuration field or constructor parameter failed validation (for
+    /// example an out-of-range RFC protocol setting or sub-nanosecond rate
+    /// limit).
     InvalidConfig {
-        /// Name of the configuration field that failed validation.
+        /// Name of the configuration field or parameter that failed validation.
         field: &'static str,
         /// Diagnostic explaining the valid range or constraint.
         message: String,

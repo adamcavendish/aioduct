@@ -1,13 +1,13 @@
-//! Internal monotonic clock primitives for observation, entry provenance, and
-//! shared rate/bandwidth limiters.
+//! Monotonic clock primitives for observation, connection pools, and shared
+//! stores.
 //!
 //! Two monotonic precisions coexist in `aioduct` rather than being toggled by a
 //! compile-time feature flag:
 //!
-//! - **Precise monotonic timing** (`std::time::Instant` / `RuntimeCompletion::now`):
-//!   always used for protocol deadlines, timers, caches, HSTS, pools, DNS,
-//!   HTTP/2, HTTP/3, and standalone token-bucket limiters, as well as observers
-//!   opting into
+//! - **Precise monotonic timing** ([`MonoClock`] / [`OnceMonoClock`] /
+//!   [`LazyMonoClock`]): always used for protocol deadlines, timers, caches,
+//!   HSTS, pools, DNS, HTTP/2, HTTP/3, and token-bucket limiters, as well as
+//!   observers opting into
 //!   [`TimingPrecision::Precise`](crate::observer::TimingPrecision::Precise).
 //! - **Coarse monotonic timing** ([`CoarseInstant`]): low-overhead OS coarse
 //!   monotonic timestamps (`CLOCK_MONOTONIC_COARSE` on Linux/Android,
@@ -18,29 +18,55 @@
 //!   by default for [`Observer`](crate::observer::Observer) timestamps.
 
 mod coarse;
-mod entry;
+mod mono;
 #[cfg(test)]
 mod test_hook;
 #[cfg(test)]
 mod tests;
-#[cfg(not(target_arch = "wasm32"))]
-mod tracker;
 
+#[cfg(any(
+    test,
+    miri,
+    not(any(
+        windows,
+        all(target_arch = "wasm32", target_os = "wasi", feature = "wasi-p2")
+    ))
+))]
 use std::sync::OnceLock;
 use std::time::Duration;
 
 pub(crate) use coarse::CoarseInstant;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use entry::capture_runtime_clock;
-pub(crate) use entry::{EntryClock, capture_system_clock};
+pub(crate) use mono::LazyMonoClock;
+#[cfg(any(not(target_arch = "wasm32"), test, feature = "__fuzz"))]
+pub(crate) use mono::MonoClock;
+pub(crate) use mono::OnceMonoClock;
 #[cfg(test)]
 pub(crate) use test_hook::install_test_clock;
-#[cfg(all(test, target_arch = "wasm32"))]
-pub(crate) use test_hook::with_virtual_clock;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use test_hook::{TestClockGuard, install_test_clock_with_instant};
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use tracker::RuntimeClockTracker;
+
+/// Marker type identifying shared stores bound to the process-global OS
+/// monotonic clock.
+///
+/// Stores constructed with `::new()` (defaulting to `Store<SystemClock>`) read
+/// process-global monotonic time and can be shared safely across multiple
+/// clients and runtimes via explicit `.system_*` builder setters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SystemClock(());
+
+/// Marker type identifying a shared store handle borrowed from a built
+/// `HttpEngine`.
+///
+/// Handles typed as `Store<AttachedClock>` support inspection and standalone
+/// operations (`len`, `clear`, `should_upgrade`, `store_from_response`,
+/// `try_acquire`, `try_consume`, `wait_duration`). Cloning a borrowed handle
+/// keeps the `AttachedClock` domain so it can never be re-attached to another
+/// builder with a potentially mismatched clock contract. Kept portable so
+/// cross-target code naming `Store<AttachedClock>` compiles cleanly on
+/// `wasm32`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct AttachedClock(());
 
 /// Convert a `u128` nanosecond count into a [`Duration`], saturating cleanly at
 /// [`Duration::MAX`] without `u128 as u64` truncation.
@@ -56,10 +82,9 @@ pub(crate) const fn duration_from_nanos_u128(nanos: u128) -> Duration {
 
 /// Returns a precise monotonic nanosecond count anchored to an internal process
 /// epoch, saturating at `u64::MAX` (~584.5 years).
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(test)]
 #[inline]
 pub(crate) fn monotonic_nanos() -> u64 {
-    #[cfg(test)]
     if let Some(nanos) = test_hook::current_nanos() {
         return nanos;
     }
@@ -77,6 +102,14 @@ pub(crate) fn precise_now() -> std::time::Instant {
     std::time::Instant::now()
 }
 
+#[cfg(any(
+    test,
+    miri,
+    not(any(
+        windows,
+        all(target_arch = "wasm32", target_os = "wasi", feature = "wasi-p2")
+    ))
+))]
 #[inline]
 pub(super) fn fallback_instant_nanos() -> u64 {
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();

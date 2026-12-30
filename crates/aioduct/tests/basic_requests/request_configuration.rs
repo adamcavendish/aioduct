@@ -315,10 +315,7 @@ async fn no_decompression_preserves_encoded_cache_hits_revalidation_and_fallback
             }
         })
         .await;
-        let client = TokioClient::builder()
-            .cache(aioduct::HttpCache::new())
-            .build()
-            .unwrap();
+        let client = TokioClient::builder().with_default_cache().build().unwrap();
         for _ in 0..2 {
             let response = client
                 .get(&format!("http://{addr}/"))

@@ -1,11 +1,21 @@
-use std::time::{Duration, Instant, SystemTime};
+use std::cell::Cell;
+use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode, Uri};
 
-use crate::core::time::UnixTime;
+use crate::clock::MonoClock;
+use crate::core::time::{MonoTime, UnixTime};
 
 const FUZZ_WALL_TIME: UnixTime = UnixTime::from_secs(1_700_000_000);
+
+thread_local! {
+    static FUZZ_MONO_NOW: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
+}
+
+fn fuzz_mono_now() -> MonoTime {
+    FUZZ_MONO_NOW.with(Cell::get)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheDirectives {
@@ -117,6 +127,21 @@ impl FuzzCachedResponse {
     pub fn body(&self) -> &Bytes {
         &self.inner.body
     }
+
+    pub fn within_stale_window(&self, window: Duration) -> bool {
+        self.inner.within_stale_window_at(window, fuzz_mono_now())
+    }
+
+    pub fn age_secs(&self) -> Option<u64> {
+        let resp = self
+            .inner
+            .clone()
+            .into_http_response_with_at(fuzz_mono_now(), |body| body);
+        resp.headers()
+            .get(http::header::AGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse().ok())
+    }
 }
 
 pub struct FuzzValidators {
@@ -153,9 +178,17 @@ pub struct FuzzHttpCache {
 
 impl FuzzHttpCache {
     pub fn with_capacity(max_entries: usize) -> Self {
+        FUZZ_MONO_NOW.with(|cell| cell.set(MonoTime::ZERO));
         Self {
-            inner: super::HttpCache::with_config(super::CacheConfig { max_entries }),
+            inner: super::HttpCache::with_clock(
+                super::CacheConfig { max_entries },
+                MonoClock::from_mono_fn(fuzz_mono_now),
+            ),
         }
+    }
+
+    pub fn advance(&self, delta: Duration) {
+        FUZZ_MONO_NOW.with(|cell| cell.set(cell.get().saturating_add(delta)));
     }
 
     pub fn len(&self) -> usize {
@@ -198,21 +231,19 @@ impl FuzzHttpCache {
         body: &Bytes,
         request_headers: &HeaderMap,
     ) {
-        let write_clock = super::capture_system_clock();
-        self.inner.store_with_clock(
+        self.store_with_delay(
             method,
             uri,
             status,
             headers,
             body,
             request_headers,
-            write_clock.0,
-            FUZZ_WALL_TIME,
-            write_clock,
+            Duration::ZERO,
         );
     }
 
-    pub fn store_with_unavailable_clock(
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_with_delay(
         &self,
         method: &Method,
         uri: &Uri,
@@ -220,18 +251,25 @@ impl FuzzHttpCache {
         headers: &HeaderMap,
         body: &Bytes,
         request_headers: &HeaderMap,
+        response_delay: Duration,
     ) {
-        let now = Instant::now();
-        self.inner.store_with_clock(
+        let request_at = self.inner.now();
+        if !response_delay.is_zero() {
+            self.advance(response_delay);
+        }
+        let received_at = self.inner.now();
+        self.inner.store_at(
             method,
             uri,
             status,
             headers,
             body,
             request_headers,
-            now,
-            FUZZ_WALL_TIME,
-            (now, super::EntryClock::unavailable()),
+            super::CacheReceipt {
+                request_at,
+                received_at,
+                received_wall: FUZZ_WALL_TIME,
+            },
         );
     }
 
@@ -243,17 +281,40 @@ impl FuzzHttpCache {
         not_modified_headers: &HeaderMap,
         request_headers: &HeaderMap,
     ) -> FuzzCachedResponse {
-        let write_clock = super::capture_system_clock();
+        self.revalidate_with_delay(
+            method,
+            uri,
+            cached,
+            not_modified_headers,
+            request_headers,
+            Duration::ZERO,
+        )
+    }
+
+    pub fn revalidate_with_delay(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        cached: FuzzCachedResponse,
+        not_modified_headers: &HeaderMap,
+        request_headers: &HeaderMap,
+        response_delay: Duration,
+    ) -> FuzzCachedResponse {
+        let request_at = self.inner.now();
+        self.advance(response_delay);
+        let received_at = self.inner.now();
         FuzzCachedResponse {
-            inner: self.inner.revalidate_with_clock(
+            inner: self.inner.revalidate_at(
                 method,
                 uri,
                 cached.inner,
                 not_modified_headers,
                 request_headers,
-                write_clock.0,
-                FUZZ_WALL_TIME,
-                write_clock,
+                super::CacheReceipt {
+                    request_at,
+                    received_at,
+                    received_wall: FUZZ_WALL_TIME,
+                },
             ),
         }
     }

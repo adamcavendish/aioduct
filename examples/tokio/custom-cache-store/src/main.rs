@@ -58,7 +58,7 @@ impl CacheStore for LoggingCacheStore {
 #[tokio::main]
 async fn main() -> Result<(), aioduct::AioductError> {
     let store = LoggingCacheStore::new();
-    let cache = HttpCache::with_store(store);
+    let cache = HttpCache::builder().store(store).build_for_runtime();
     let client = TokioClient::builder().cache(cache).build().unwrap();
 
     // First request — hits the server, stores in the custom cache

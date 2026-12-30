@@ -15,11 +15,14 @@ use std::time::Duration;
 use http::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 
 use crate::auto_tune::AutoTuneConfig;
-use crate::cache::HttpCache;
+use crate::bandwidth::BandwidthLimiter;
+use crate::cache::{CacheConfig, CacheStore, HttpCache};
 use crate::client_side_load_balancing::ClientSideLoadBalancingConfig;
+use crate::clock::SystemClock;
 use crate::cookie::CookieJar;
 use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeCache;
+use crate::hsts::HstsStore;
 use crate::http2::Http2Config;
 use crate::mode::{EngineMode, ExecutionMode, LocalMode, SendMode};
 use crate::observer::Observer;
@@ -33,6 +36,7 @@ use crate::runtime::{
     EndpointAnswers, EndpointPlan, LocalEndpointAnswers, Resolve, RuntimeCompletion, RuntimeLocal,
     RuntimePoll, StaticResolver,
 };
+use crate::throttle::RateLimiter;
 #[cfg(feature = "rustls")]
 use crate::tls::TlsVersion;
 
@@ -177,6 +181,32 @@ impl<R: RuntimeLocal> BuildEngineMode<R> for LocalMode {
     }
 }
 
+pub(super) enum CacheOption<R> {
+    Default,
+    Config(CacheConfig),
+    Store(Box<dyn CacheStore>),
+    Runtime(HttpCache<R>),
+    System(HttpCache<SystemClock>),
+}
+
+pub(super) enum HstsOption<R> {
+    Default,
+    Runtime(HstsStore<R>),
+    System(HstsStore<SystemClock>),
+}
+
+pub(super) enum RateLimitOption<R> {
+    PerSec(u64),
+    Runtime(RateLimiter<R>),
+    System(RateLimiter<SystemClock>),
+}
+
+pub(super) enum BandwidthOption<R> {
+    BytesPerSec(u64),
+    Runtime(BandwidthLimiter<R>),
+    System(BandwidthLimiter<SystemClock>),
+}
+
 /// Builder for configuring an [`HttpEngine`](super::HttpEngine).
 #[must_use = "a HttpEngineBuilder does nothing unless you call `.build()`"]
 pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: ExecutionMode = SendMode> {
@@ -221,13 +251,13 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: Executi
     auto_tune: Option<AutoTuneConfig>,
     http2: Option<Http2Config>,
     netrc: Option<crate::netrc::Netrc>,
-    rate_limiter: Option<crate::throttle::RateLimiter>,
-    bandwidth_limiter: Option<crate::bandwidth::BandwidthLimiter>,
+    rate_limiter: Option<RateLimitOption<R>>,
+    bandwidth_limiter: Option<BandwidthOption<R>>,
     digest_auth: Option<crate::digest_auth::DigestAuth>,
     message_signature: Option<crate::message_signatures::AutomaticMessageSignature>,
     automatic_content_digest: bool,
-    cache: Option<HttpCache>,
-    hsts: Option<crate::hsts::HstsStore>,
+    cache: Option<CacheOption<R>>,
+    hsts: Option<HstsOption<R>>,
     adaptive_h2c: bool,
     h2c_probe_ttl: Option<Duration>,
     connection_coalescing: bool,
@@ -648,6 +678,65 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             self.unix_socket = M::resolve_unix_socket(self.unix_socket.take());
         }
 
+        let rate_limiter = match self.rate_limiter.take() {
+            None => None,
+            Some(RateLimitOption::PerSec(n)) => {
+                if n == 0 {
+                    return Err(AioductError::ZeroLimit {
+                        field: "max_requests_per_sec",
+                    });
+                }
+                let one_sec = Duration::from_secs(1);
+                if one_sec.as_nanos() < u128::from(n) {
+                    return Err(AioductError::InvalidConfig {
+                        field: "max_requests_per_sec",
+                        message: "must be at most 1_000_000_000 (1 request per nanosecond)"
+                            .to_owned(),
+                    });
+                }
+                Some(RateLimiter::for_runtime::<R>(n, one_sec)?.into_attached())
+            }
+            Some(RateLimitOption::Runtime(limiter)) => Some(limiter.into_attached()),
+            Some(RateLimitOption::System(limiter)) => Some(limiter.into_attached()),
+        };
+
+        let bandwidth_limiter = match self.bandwidth_limiter.take() {
+            None => None,
+            Some(BandwidthOption::BytesPerSec(bps)) => {
+                if bps == 0 {
+                    return Err(AioductError::ZeroLimit {
+                        field: "max_download_speed",
+                    });
+                }
+                Some(BandwidthLimiter::for_runtime::<R>(bps)?.into_attached())
+            }
+            Some(BandwidthOption::Runtime(limiter)) => Some(limiter.into_attached()),
+            Some(BandwidthOption::System(limiter)) => Some(limiter.into_attached()),
+        };
+
+        let cache = match self.cache.take() {
+            None => None,
+            Some(CacheOption::Default) => Some(HttpCache::for_runtime::<R>().into_attached()),
+            Some(CacheOption::Config(config)) => Some(
+                HttpCache::builder()
+                    .in_memory_config(config)
+                    .build_for_runtime::<R>()
+                    .into_attached(),
+            ),
+            Some(CacheOption::Store(store)) => {
+                Some(HttpCache::from_boxed_store_for_runtime::<R>(store).into_attached())
+            }
+            Some(CacheOption::Runtime(cache)) => Some(cache.into_attached()),
+            Some(CacheOption::System(cache)) => Some(cache.into_attached()),
+        };
+
+        let hsts = match self.hsts.take() {
+            None => None,
+            Some(HstsOption::Default) => Some(HstsStore::for_runtime::<R>().into_attached()),
+            Some(HstsOption::Runtime(store)) => Some(store.into_attached()),
+            Some(HstsOption::System(store)) => Some(store.into_attached()),
+        };
+
         let resolver = self.build_resolver()?;
         let pool = self.build_pool(M::start_reaper())?;
 
@@ -681,7 +770,6 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             core: HttpEngineCore {
                 pool,
                 wall_now: R::system_time,
-                capture_clock: crate::clock::capture_runtime_clock::<R>,
                 fill_random: crate::entropy::fill_os_random,
                 base_url: self.base_url,
                 address_family: self.address_family,
@@ -717,13 +805,13 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
                 auto_tune: self.auto_tune,
                 http2: self.http2,
                 netrc: self.netrc,
-                rate_limiter: self.rate_limiter,
-                bandwidth_limiter: self.bandwidth_limiter,
+                rate_limiter,
+                bandwidth_limiter,
                 digest_auth: self.digest_auth,
                 message_signature: self.message_signature,
                 automatic_content_digest: self.automatic_content_digest,
-                cache: self.cache,
-                hsts: self.hsts,
+                cache,
+                hsts,
                 adaptive_h2c: self.adaptive_h2c,
                 h2c_probe_cache: self
                     .h2c_probe_ttl

@@ -58,7 +58,7 @@ impl CacheStore for LoggingCacheStore {
 fn main() -> Result<(), aioduct::AioductError> {
     compio_runtime::Runtime::new().unwrap().block_on(async {
         let store = LoggingCacheStore::new();
-        let cache = HttpCache::with_store(store);
+        let cache = HttpCache::builder().store(store).build_for_runtime();
         let client = CompioClient::builder().cache(cache).build().unwrap();
 
         // First request — hits the server, stores in the custom cache
