@@ -615,10 +615,22 @@ pub(crate) mod fuzz_harness {
             return;
         }
         if uri.authority().is_some_and(|a| a.as_str().contains('@')) {
-            assert!(
-                matches!(result, Err(AioductError::InvalidUrl(_))),
-                "authority userinfo must be rejected as InvalidUrl, got {result:?}"
-            );
+            let mut hosts = headers.get_all(http::header::HOST).iter();
+            let host_invalid = match hosts.next() {
+                Some(host) => host.is_empty() || hosts.next().is_some(),
+                None => false,
+            };
+            if host_invalid {
+                assert!(
+                    matches!(result, Err(AioductError::InvalidHeader(_))),
+                    "authority userinfo with invalid Host must be rejected as InvalidHeader, got {result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(AioductError::InvalidUrl(_))),
+                    "authority userinfo must be rejected as InvalidUrl, got {result:?}"
+                );
+            }
             return;
         }
         if let Ok(Some(expected_cl)) = result

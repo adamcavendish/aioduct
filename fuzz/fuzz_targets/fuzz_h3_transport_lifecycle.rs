@@ -1,10 +1,11 @@
 #![no_main]
 
 use aioduct::__fuzz::h3_transport_lifecycle::{
-    FuzzConnError, FuzzDriverExit, FuzzDriverOp, FuzzLifecycleOp, FuzzOwnershipOp,
-    FuzzProtocolCause, FuzzRegistryOp, FuzzResponseFrame, FuzzResponseOp,
-    check_lifecycle_error_handshake_and_request, check_response_head_validation,
-    run_driver_sequence, run_lifecycle_sequence, run_ownership_sequence, run_response_sequence,
+    FuzzConnError, FuzzDriverExit, FuzzDriverOp, FuzzInMemConnOp, FuzzLifecycleOp,
+    FuzzOpeningBodyOp, FuzzOwnershipOp, FuzzProtocolCause, FuzzRegistryOp, FuzzResponseFrame,
+    FuzzResponseOp, check_lifecycle_error_handshake_and_request, check_response_head_validation,
+    run_driver_sequence, run_in_memory_h3_connection_sequence, run_lifecycle_sequence,
+    run_opening_body_sequence, run_ownership_sequence, run_response_sequence,
     run_stream_registry_sequence,
 };
 use arbitrary::Unstructured;
@@ -13,9 +14,9 @@ use http::header::{CONNECTION, CONTENT_LENGTH, HeaderName, HeaderValue, TE, TRAN
 use libfuzzer_sys::fuzz_target;
 
 const H3_CODES: &[u64] = &[
-    0x00, 0x01, 0x02, 0x21, 0x33, 0x100, 0x101, 0x102, 0x108, 0x10b, 0x10c, 0x10e, 0x110, 0x111,
-    0x12a, 0x12b, 0x12c, 0x12d, 0x12e, 0x130, 0x131, 0x133, 0x171, 0x200, 0x201, 0x202, 0x203,
-    0xdead,
+    0x00, 0x01, 0x02, 0x21, 0x33, 0x100, 0x101, 0x102, 0x103, 0x104, 0x105, 0x106, 0x107, 0x108,
+    0x109, 0x10a, 0x10b, 0x10c, 0x10d, 0x10e, 0x10f, 0x110, 0x111, 0x12a, 0x12b, 0x12c, 0x12d,
+    0x12e, 0x130, 0x131, 0x133, 0x171, 0x200, 0x201, 0x202, 0x203, 0xdead,
 ];
 
 const REASONS: &[&str] = &[
@@ -287,7 +288,7 @@ fn next_lifecycle_op(u: &mut Unstructured<'_>) -> FuzzLifecycleOp {
 }
 
 fn next_registry_op(u: &mut Unstructured<'_>) -> FuzzRegistryOp {
-    match u.int_in_range(0..=3).unwrap_or(0) {
+    match u.int_in_range(0..=4).unwrap_or(0) {
         0 => FuzzRegistryOp::RecordWrite {
             amount: u.int_in_range(0..=4096).unwrap_or(16),
             advance_ns: u.int_in_range(0..=1_000_000).unwrap_or(100),
@@ -295,11 +296,82 @@ fn next_registry_op(u: &mut Unstructured<'_>) -> FuzzRegistryOp {
         1 => FuzzRegistryOp::RecordFirstHeaders {
             advance_ns: u.int_in_range(0..=1_000_000).unwrap_or(100),
         },
-        2 => FuzzRegistryOp::DriveAdmission {
+        2 => FuzzRegistryOp::RecordGoaway {
+            id: u.arbitrary().unwrap_or(4),
+        },
+        3 => FuzzRegistryOp::DriveAdmission {
             goaway: u.arbitrary().unwrap_or(false),
             terminal: u.arbitrary().unwrap_or(false),
         },
         _ => FuzzRegistryOp::PollGate,
+    }
+}
+
+fn next_opening_body_op(u: &mut Unstructured<'_>) -> FuzzOpeningBodyOp {
+    match u.int_in_range(0..=4).unwrap_or(0) {
+        0 => FuzzOpeningBodyOp::Prepare {
+            method_idx: u.arbitrary().unwrap_or(0),
+            header_name: "x-test".to_owned(),
+            header_value: pick_reason(u),
+            with_return_channel: u.arbitrary().unwrap_or(true),
+        },
+        1 => FuzzOpeningBodyOp::InspectHead,
+        2 => FuzzOpeningBodyOp::Discard,
+        3 => FuzzOpeningBodyOp::IntoBody,
+        _ => FuzzOpeningBodyOp::Drop,
+    }
+}
+
+fn next_small_bytes(u: &mut Unstructured<'_>, max_len: usize) -> Vec<u8> {
+    let len = u.int_in_range(0..=max_len).unwrap_or(0);
+    u.bytes(len).map(|b| b.to_vec()).unwrap_or_default()
+}
+
+fn next_in_mem_conn_op(u: &mut Unstructured<'_>) -> FuzzInMemConnOp {
+    match u.int_in_range(0..=11).unwrap_or(0) {
+        0 => FuzzInMemConnOp::AcceptUni {
+            bytes: next_small_bytes(u, 32),
+        },
+        1 => FuzzInMemConnOp::FeedPendingUni {
+            index: u.arbitrary().unwrap_or(0),
+            chunk: next_small_bytes(u, 24),
+        },
+        2 => FuzzInMemConnOp::AbortPendingUni {
+            index: u.arbitrary().unwrap_or(0),
+        },
+        3 => FuzzInMemConnOp::FeedControl {
+            chunk: next_small_bytes(u, 64),
+        },
+        4 => FuzzInMemConnOp::FeedQpackEncoder {
+            chunk: next_small_bytes(u, 24),
+        },
+        5 => FuzzInMemConnOp::FeedQpackDecoder {
+            chunk: next_small_bytes(u, 24),
+        },
+        6 => FuzzInMemConnOp::OpenRequest {
+            method_idx: u.arbitrary().unwrap_or(0),
+            peer_max_hdr: u
+                .arbitrary::<bool>()
+                .unwrap_or(false)
+                .then(|| u.int_in_range(0..=4096).unwrap_or(1024)),
+            first_byte_written: u.arbitrary().unwrap_or(false),
+        },
+        7 => FuzzInMemConnOp::FeedResponse {
+            index: u.arbitrary().unwrap_or(0),
+            chunk: next_small_bytes(u, 64),
+        },
+        8 => FuzzInMemConnOp::FinishResponse {
+            index: u.arbitrary().unwrap_or(0),
+        },
+        9 => FuzzInMemConnOp::FailStream {
+            index: u.arbitrary().unwrap_or(0),
+            cause: next_protocol_cause(u),
+        },
+        10 => FuzzInMemConnOp::CloseConnection {
+            local: u.arbitrary().unwrap_or(false),
+            cause: next_protocol_cause(u),
+        },
+        _ => FuzzInMemConnOp::DrivePoll,
     }
 }
 
@@ -349,15 +421,15 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    let mut u = Unstructured::new(data);
-    let mode = u.int_in_range(0..=6).unwrap_or(0);
+    let mode = data[0] % 8;
+    let mut u = Unstructured::new(&data[1..]);
 
-    if mode == 0 || mode == 6 {
+    if mode == 0 || mode == 7 {
         let count = u.int_in_range(1..=48).unwrap_or(8);
         let ops: Vec<_> = (0..count).map(|_| next_ownership_op(&mut u)).collect();
         run_ownership_sequence(&ops);
     }
-    if mode == 1 || mode == 6 {
+    if mode == 1 || mode == 7 {
         let count = u.int_in_range(1..=40).unwrap_or(8);
         let ops: Vec<_> = (0..count).map(|_| next_response_op(&mut u)).collect();
         run_response_sequence(&ops);
@@ -367,17 +439,17 @@ fuzz_target!(|data: &[u8]| {
         let headers = build_headers(&mut u);
         check_response_head_validation(method_idx, status, &headers);
     }
-    if mode == 2 || mode == 6 {
+    if mode == 2 || mode == 7 {
         let count = u.int_in_range(1..=48).unwrap_or(8);
         let ops: Vec<_> = (0..count).map(|_| next_driver_op(&mut u)).collect();
         run_driver_sequence(&ops);
     }
-    if mode == 3 || mode == 6 {
+    if mode == 3 || mode == 7 {
         let count = u.int_in_range(1..=36).unwrap_or(8);
         let ops: Vec<_> = (0..count).map(|_| next_lifecycle_op(&mut u)).collect();
         run_lifecycle_sequence(&ops);
     }
-    if mode == 4 || mode == 6 {
+    if mode == 4 || mode == 7 {
         let cause = next_protocol_cause(&mut u);
         let conn_err = next_conn_error(&mut u);
         let exit = next_driver_exit(&mut u, 0);
@@ -390,9 +462,17 @@ fuzz_target!(|data: &[u8]| {
             &cause, &conn_err, &exit, op, retired, actual_hdr, max_hdr, &reason,
         );
     }
-    if mode == 5 || mode == 6 {
+    if mode == 5 || mode == 7 {
         let count = u.int_in_range(1..=48).unwrap_or(8);
         let ops: Vec<_> = (0..count).map(|_| next_registry_op(&mut u)).collect();
         run_stream_registry_sequence(&ops);
+        let body_count = u.int_in_range(1..=24).unwrap_or(6);
+        let body_ops: Vec<_> = (0..body_count).map(|_| next_opening_body_op(&mut u)).collect();
+        run_opening_body_sequence(&body_ops);
+    }
+    if mode == 6 || mode == 7 {
+        let count = u.int_in_range(1..=40).unwrap_or(10);
+        let ops: Vec<_> = (0..count).map(|_| next_in_mem_conn_op(&mut u)).collect();
+        run_in_memory_h3_connection_sequence(&ops);
     }
 });

@@ -602,7 +602,7 @@ where
     })
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
 pub(super) fn can_promote_to_goaway(protocol: &HttpProtocolError) -> bool {
     is_graceful_goaway_companion(protocol)
         || matches!(
@@ -611,6 +611,50 @@ pub(super) fn can_promote_to_goaway(protocol: &HttpProtocolError) -> bool {
                 if *code != HttpProtocolError::H3_REQUEST_REJECTED
                     && *code != HttpProtocolError::H3_VERSION_FALLBACK
         )
+}
+
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
+pub(super) fn downgrade_error_after_interim(error: AioductError) -> AioductError {
+    match error {
+        AioductError::HttpProtocol(HttpProtocolError::Http3StreamReset {
+            code: HttpProtocolError::H3_REQUEST_REJECTED,
+            message,
+        }) => AioductError::HttpProtocol(HttpProtocolError::Http3AmbiguousRejection {
+            code: HttpProtocolError::H3_REQUEST_REJECTED,
+            message,
+        }),
+        AioductError::HttpProtocol(HttpProtocolError::Http3GoAway { message, .. }) => {
+            AioductError::HttpProtocol(HttpProtocolError::Http3Connection {
+                origin: PeerOrigin::Remote,
+                code: Some(HttpProtocolError::H3_NO_ERROR),
+                message,
+            })
+        }
+        other => other,
+    }
+}
+
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
+pub(super) fn can_recover_opening_request(
+    stream_id: Option<u64>,
+    protocol: &HttpProtocolError,
+) -> bool {
+    if stream_id.is_none() {
+        protocol.is_h3_eligible_opening_error()
+    } else {
+        //= references/rfc/rfc9114.txt#section-5.4
+        //# If a connection terminates without a GOAWAY frame, clients MUST
+        //# assume that any request that was sent, whether in whole or in part,
+        //# might have been processed.
+        matches!(
+            protocol,
+            HttpProtocolError::Http3GoAway { .. }
+                | HttpProtocolError::Http3StreamReset {
+                    code: HttpProtocolError::H3_REQUEST_REJECTED,
+                    ..
+                }
+        )
+    }
 }
 
 /// Shared RFC 9114 §5.2 `GOAWAY` synchronization and precedence decision used
@@ -736,46 +780,14 @@ impl<'a> ExchangeFailureContext<'a> {
         saw_interim: bool,
     ) -> H3SendOutcome {
         if saw_interim {
-            let error = match error {
-                AioductError::HttpProtocol(HttpProtocolError::Http3StreamReset {
-                    code: HttpProtocolError::H3_REQUEST_REJECTED,
-                    message,
-                }) => AioductError::HttpProtocol(HttpProtocolError::Http3AmbiguousRejection {
-                    code: HttpProtocolError::H3_REQUEST_REJECTED,
-                    message,
-                }),
-                AioductError::HttpProtocol(HttpProtocolError::Http3GoAway { message, .. }) => {
-                    AioductError::HttpProtocol(HttpProtocolError::Http3Connection {
-                        origin: PeerOrigin::Remote,
-                        code: Some(HttpProtocolError::H3_NO_ERROR),
-                        message,
-                    })
-                }
-                other => other,
-            };
-            return H3SendOutcome::Failed(error);
+            return H3SendOutcome::Failed(downgrade_error_after_interim(error));
         }
 
         H3SendOutcome::Failed(self.promote_error(operation, error).await)
     }
 
     fn can_recover_opening_request(&self, protocol: &HttpProtocolError) -> bool {
-        if self.stream_id.is_none() {
-            protocol.is_h3_eligible_opening_error()
-        } else {
-            //= references/rfc/rfc9114.txt#section-5.4
-            //# If a connection terminates without a GOAWAY frame, clients MUST
-            //# assume that any request that was sent, whether in whole or in part,
-            //# might have been processed.
-            matches!(
-                protocol,
-                HttpProtocolError::Http3GoAway { .. }
-                    | HttpProtocolError::Http3StreamReset {
-                        code: HttpProtocolError::H3_REQUEST_REJECTED,
-                        ..
-                    }
-            )
-        }
+        can_recover_opening_request(self.stream_id, protocol)
     }
 
     // A driver can publish a more precise cause or a peer GOAWAY after the opening
