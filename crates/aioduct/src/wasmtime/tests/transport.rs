@@ -22,7 +22,7 @@ async fn native_forward_deadline_timeout_notifies_rejection() {
     let observed = reasons.clone();
     let policy = ExactOriginPolicy::new(&format!("http://{addr}"))
         .expect("policy should build")
-        .deadline(Instant::now() + Duration::from_millis(10))
+        .lifetime(Duration::from_millis(10))
         .on_rejection(move |reason| {
             observed.lock().expect("observer lock").push(reason);
         });
@@ -60,20 +60,20 @@ async fn paused_tokio_forward_deadline_timeout_emits_deadline_rejection() {
     // Advance virtual time well past wall clock so wall-clock `Instant::now()`
     // remains far behind the deadline even after virtual forwarding times out.
     tokio::time::advance(Duration::from_secs(30)).await;
-    let deadline = TokioRuntime::now() + Duration::from_secs(5);
+    let virtual_deadline = TokioRuntime::now() + Duration::from_secs(5);
     assert!(
-        Instant::now() < deadline,
+        Instant::now() < virtual_deadline,
         "wall clock must remain behind the paused virtual deadline"
     );
 
     let (policy, reasons) = record_rejections(
         ExactOriginPolicy::new(&format!("http://{addr}"))
             .expect("policy should build")
-            .deadline(deadline),
+            .lifetime(Duration::from_secs(5)),
     );
     let host = WasiHttpHost::builder()
         .transport(crate::TokioClient::builder().build().expect("tokio client"))
-        .policy(policy.clone())
+        .policy(policy)
         .build()
         .expect("host should build");
 
@@ -85,13 +85,187 @@ async fn paused_tokio_forward_deadline_timeout_emits_deadline_rejection() {
         err,
         ErrorCode::HttpResponseTimeout | ErrorCode::ConnectionReadTimeout
     ));
-    assert!(policy.deadline_expired(TokioRuntime::now()));
+    assert!(TokioRuntime::now() >= virtual_deadline);
     assert!(
-        Instant::now() < deadline,
+        Instant::now() < virtual_deadline,
         "wall clock must still be behind the virtual deadline after timeout"
     );
     let captured = reasons.lock().expect("observer lock");
     assert_eq!(captured.as_slice(), &[RejectionReason::Deadline]);
+}
+
+#[tokio::test]
+async fn lifetime_zero_unset_and_duration_max_host_lifetime_semantics() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. `lifetime(Duration::ZERO)` expires immediately at `build()`, rejecting
+    //    the first request before touching the transport.
+    let (zero_policy, zero_reasons) = record_rejections(
+        ExactOriginPolicy::new("http://example.local")
+            .expect("policy should build")
+            .lifetime(Duration::ZERO),
+    );
+    let zero_host = WasiHttpHost::builder()
+        .transport(PanickingTransport)
+        .policy(zero_policy)
+        .build()
+        .expect("host should build");
+    let err = zero_host
+        .send_inner(request("http://example.local/zero".to_owned()), config())
+        .await
+        .expect_err("zero lifetime must expire immediately");
+    assert!(matches!(err, ErrorCode::HttpResponseTimeout), "got {err:?}");
+    assert_eq!(
+        zero_reasons.lock().expect("observer lock").as_slice(),
+        &[RejectionReason::Deadline]
+    );
+
+    // 2. Unset `lifetime` never calls `transport.clock()` during `build()` or `send_inner()`.
+    struct CountingClockTransport {
+        clock_calls: Arc<AtomicUsize>,
+    }
+    impl sealed::Sealed for CountingClockTransport {
+        fn forward_wasi_http(
+            &self,
+            _request: http::Request<crate::body::BoxBodySend>,
+            options: HostForwardOptions,
+        ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
+            assert_eq!(options.deadline, None);
+            assert_eq!(options.timeout, None);
+            Box::pin(async {
+                Ok(HostResponse::new(
+                    http::Response::builder()
+                        .status(http::StatusCode::OK)
+                        .body(crate::body::box_send_body(
+                            Empty::<Bytes>::new().map_err(|never| match never {}),
+                        ))
+                        .expect("response should build"),
+                ))
+            })
+        }
+
+        fn clock(&self) -> MonoClock {
+            self.clock_calls.fetch_add(1, Ordering::Relaxed);
+            test_transport_clock()
+        }
+
+        fn apply_response_deadline(
+            &self,
+            body: HyperIncomingBody,
+            deadline: MonoTime,
+            rejection_observer: Option<RejectionObserver>,
+        ) -> HyperIncomingBody {
+            test_transport_apply_response_deadline(body, deadline, rejection_observer)
+        }
+    }
+    impl WasiHostTransport for CountingClockTransport {}
+
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let unset_host = WasiHttpHost::builder()
+        .transport(CountingClockTransport {
+            clock_calls: Arc::clone(&clock_calls),
+        })
+        .policy(ExactOriginPolicy::new("http://example.local").expect("policy should build"))
+        .build()
+        .expect("host should build");
+    assert_eq!(
+        clock_calls.load(Ordering::Relaxed),
+        0,
+        "unset lifetime must not sample clock during build()"
+    );
+    let unset_resp = unset_host
+        .send_inner(request("http://example.local/unset".to_owned()), config())
+        .await
+        .expect("unset lifetime request should succeed");
+    assert_eq!(unset_resp.resp.status(), http::StatusCode::OK);
+    assert_eq!(
+        clock_calls.load(Ordering::Relaxed),
+        0,
+        "unset lifetime must not sample clock during send_inner()"
+    );
+
+    // 3. `lifetime(Duration::MAX)` saturates cleanly without dropping or rejecting.
+    let max_host = WasiHttpHost::builder()
+        .transport(CollectingTransport)
+        .policy(
+            ExactOriginPolicy::new("http://example.local")
+                .expect("policy should build")
+                .lifetime(Duration::MAX),
+        )
+        .build()
+        .expect("host should build");
+    let max_resp = max_host
+        .send_inner(request("http://example.local/max".to_owned()), config())
+        .await
+        .expect("Duration::MAX lifetime must not overflow or fail");
+    assert_eq!(max_resp.resp.status(), http::StatusCode::OK);
+    assert!(
+        max_resp
+            .resp
+            .into_body()
+            .collect()
+            .await
+            .expect("empty response body should collect")
+            .to_bytes()
+            .is_empty()
+    );
+
+    // 4. `CompioHostTransport` also rejects `lifetime(Duration::ZERO)` before forwarding.
+    #[cfg(feature = "compio")]
+    {
+        let compio_transport =
+            CompioHostTransport::new().expect("compio host transport should start");
+        let (compio_policy, compio_reasons) = record_rejections(
+            ExactOriginPolicy::new("http://example.local")
+                .expect("policy should build")
+                .lifetime(Duration::ZERO),
+        );
+        let compio_host = WasiHttpHost::builder()
+            .transport(compio_transport)
+            .policy(compio_policy)
+            .build()
+            .expect("compio host should build");
+        let err = compio_host
+            .send_inner(
+                request("http://example.local/compio-zero".to_owned()),
+                config(),
+            )
+            .await
+            .expect_err("compio zero lifetime must expire immediately");
+        assert!(matches!(err, ErrorCode::HttpResponseTimeout), "got {err:?}");
+        assert_eq!(
+            compio_reasons.lock().expect("observer lock").as_slice(),
+            &[RejectionReason::Deadline]
+        );
+    }
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test(start_paused = true)]
+async fn pre_request_guest_time_expires_host_lifetime_before_transport() {
+    // Host-wide lifetime starts at `build()`, so guest CPU time elapsed
+    // before the first request consumes the budget and rejects before
+    // reaching the transport.
+    let (policy, reasons) = record_rejections(
+        ExactOriginPolicy::new("http://example.local")
+            .expect("policy should build")
+            .lifetime(Duration::from_secs(5)),
+    );
+    let host = WasiHttpHost::builder()
+        .transport(crate::TokioClient::builder().build().expect("tokio client"))
+        .policy(policy)
+        .build()
+        .expect("host should build");
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let err = host
+        .send_inner(request("http://example.local/late".to_owned()), config())
+        .await
+        .expect_err("pre-request guest time must count against host lifetime");
+    assert!(matches!(err, ErrorCode::HttpResponseTimeout), "got {err:?}");
+    assert_eq!(
+        reasons.lock().expect("observer lock").as_slice(),
+        &[RejectionReason::Deadline]
+    );
 }
 
 #[tokio::test]
@@ -113,7 +287,7 @@ async fn deadline_upload_timeout_notifies_rejection() {
     let observed = reasons.clone();
     let policy = ExactOriginPolicy::new(&format!("http://{addr}"))
         .expect("policy should build")
-        .deadline(Instant::now() + Duration::from_millis(10))
+        .lifetime(Duration::from_millis(10))
         .on_rejection(move |reason| {
             observed.lock().expect("observer lock").push(reason);
         });
@@ -289,8 +463,14 @@ async fn tokio_host_transport_clock_and_response_deadline() {
         .expect("tokio transport should build");
 
     tokio::time::advance(Duration::from_secs(30)).await;
-    let now = transport.clock_now();
-    assert_eq!(now, TokioRuntime::now());
+    let clock = transport.clock();
+    let now = clock.now();
+    assert_eq!(
+        now,
+        MonoTime::ZERO,
+        "transport clock must anchor lazily on first access rather than during build()"
+    );
+    assert_eq!(clock.to_instant_clamped(now), TokioRuntime::now());
 
     let reasons = Arc::new(Mutex::new(Vec::new()));
     let observed = reasons.clone();
@@ -304,7 +484,7 @@ async fn tokio_host_transport_clock_and_response_deadline() {
     let collected = transport
         .apply_response_deadline(
             ok_body,
-            now + Duration::from_secs(5),
+            now.plus(Duration::from_secs(5)),
             Some(observer.clone()),
         )
         .collect()
@@ -315,7 +495,7 @@ async fn tokio_host_transport_clock_and_response_deadline() {
 
     let mut stalled = std::pin::pin!(transport.apply_response_deadline(
         pending_incoming_body(),
-        now + Duration::from_secs(5),
+        now.plus(Duration::from_secs(5)),
         Some(observer),
     ));
     let mut cx = Context::from_waker(std::task::Waker::noop());
@@ -343,8 +523,10 @@ async fn compio_host_transport_clock_and_response_deadline() {
 
     let transport = CompioHostTransport::new().expect("compio host transport should start");
     let before = CompioRuntime::now();
-    let now = transport.clock_now();
-    assert!(now >= before);
+    let clock = transport.clock();
+    clock.assert_runtime::<CompioRuntime>();
+    let now = clock.now();
+    assert!(clock.to_instant_clamped(now) >= before);
 
     let reasons = Arc::new(Mutex::new(Vec::new()));
     let observed = reasons.clone();
@@ -358,7 +540,7 @@ async fn compio_host_transport_clock_and_response_deadline() {
     let collected = transport
         .apply_response_deadline(
             ok_body,
-            now + Duration::from_secs(5),
+            now.plus(Duration::from_secs(5)),
             Some(observer.clone()),
         )
         .collect()
@@ -373,7 +555,7 @@ async fn compio_host_transport_clock_and_response_deadline() {
     let err = transport
         .apply_response_deadline(
             expired_body,
-            now - Duration::from_millis(1),
+            now.minus(Duration::from_millis(1)),
             Some(observer.clone()),
         )
         .collect()
@@ -389,7 +571,7 @@ async fn compio_host_transport_clock_and_response_deadline() {
     let err = transport
         .apply_response_deadline(
             pending_incoming_body(),
-            transport.clock_now() + Duration::from_millis(10),
+            transport.clock().now().plus(Duration::from_millis(10)),
             Some(observer),
         )
         .collect()
@@ -404,21 +586,25 @@ async fn compio_host_transport_clock_and_response_deadline() {
 
 #[tokio::test]
 async fn post_receipt_deadline_expiry_rejects_empty_response_and_drops_worker() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ADVANCE_NOW_NS: AtomicU64 = AtomicU64::new(0);
+    fn advance_clock_now() -> MonoTime {
+        MonoTime::ZERO.plus(Duration::from_nanos(ADVANCE_NOW_NS.load(Ordering::Acquire)))
+    }
+    ADVANCE_NOW_NS.store(0, Ordering::Release);
+
     struct AdvanceOnForwardTransport {
-        now: Arc<Mutex<Instant>>,
         advance_by: Duration,
         worker_dropped: Arc<Mutex<Option<futures_channel::oneshot::Sender<()>>>>,
     }
 
-    impl sealed::Sealed for AdvanceOnForwardTransport {}
-
-    impl WasiHostTransport for AdvanceOnForwardTransport {
+    impl sealed::Sealed for AdvanceOnForwardTransport {
         fn forward_wasi_http(
             &self,
             _request: http::Request<crate::body::BoxBodySend>,
             _options: HostForwardOptions,
         ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
-            let now = Arc::clone(&self.now);
             let advance_by = self.advance_by;
             let worker_dropped = Arc::clone(&self.worker_dropped);
             Box::pin(async move {
@@ -435,7 +621,7 @@ async fn post_receipt_deadline_expiry_rejects_empty_response_and_drops_worker() 
                     let _keep_flag = flag;
                     std::future::pending::<()>().await;
                 });
-                *now.lock().expect("clock lock") += advance_by;
+                ADVANCE_NOW_NS.fetch_add(advance_by.as_nanos() as u64, Ordering::AcqRel);
                 let mut resp = HostResponse::new(
                     http::Response::builder()
                         .status(http::StatusCode::OK)
@@ -449,32 +635,30 @@ async fn post_receipt_deadline_expiry_rejects_empty_response_and_drops_worker() 
             })
         }
 
-        fn clock_now(&self) -> Instant {
-            *self.now.lock().expect("clock lock")
+        fn clock(&self) -> MonoClock {
+            MonoClock::from_mono_fn(advance_clock_now)
         }
 
         fn apply_response_deadline(
             &self,
             body: HyperIncomingBody,
-            deadline: Instant,
+            deadline: MonoTime,
             rejection_observer: Option<RejectionObserver>,
         ) -> HyperIncomingBody {
             test_transport_apply_response_deadline(body, deadline, rejection_observer)
         }
     }
 
-    let base = Instant::now();
-    let clock = Arc::new(Mutex::new(base));
+    impl WasiHostTransport for AdvanceOnForwardTransport {}
+
     let (dropped_tx, dropped_rx) = futures_channel::oneshot::channel();
-    let deadline = base + Duration::from_secs(5);
     let (policy, reasons) = record_rejections(
         ExactOriginPolicy::new("http://example.local")
             .expect("policy should build")
-            .deadline(deadline),
+            .lifetime(Duration::from_secs(5)),
     );
     let host = WasiHttpHost::builder()
         .transport(AdvanceOnForwardTransport {
-            now: clock,
             advance_by: Duration::from_secs(5),
             worker_dropped: Arc::new(Mutex::new(Some(dropped_tx))),
         })
@@ -540,7 +724,7 @@ async fn deferred_forward_enforces_absolute_deadline() {
     //    + `RaceDeadline` must expire at `t0 + 5s` (1s remaining), NOT `t0 + 9s`!
     let client = crate::TokioClient::builder().build().expect("tokio client");
     let t0 = TokioRuntime::now();
-    let deadline = t0 + Duration::from_secs(5);
+    let deadline = client.clock().now().plus(Duration::from_secs(5));
     let options = HostForwardOptions {
         upstream,
         deadline: Some(deadline),
@@ -559,7 +743,7 @@ async fn deferred_forward_enforces_absolute_deadline() {
     assert!(err.is_timeout(), "expected timeout error, got {err:?}");
     assert_eq!(
         TokioRuntime::now(),
-        deadline,
+        t0 + Duration::from_secs(5),
         "forward_wasi_http must expire at exact absolute deadline, not deadline + deferral"
     );
 
@@ -580,7 +764,7 @@ async fn deferred_forward_enforces_absolute_deadline() {
         }
     });
     let t1 = TokioRuntime::now();
-    let deadline_expired = t1 + Duration::from_secs(5);
+    let deadline_expired = client.clock().now().plus(Duration::from_secs(5));
     let expired_options = HostForwardOptions {
         upstream: format!("http://{expired_addr}")
             .parse()
@@ -602,7 +786,7 @@ async fn deferred_forward_enforces_absolute_deadline() {
         .err()
         .expect("already-expired deferred forward_wasi_http must fail immediately");
     assert!(matches!(err, crate::AioductError::Timeout), "got {err:?}");
-    assert_eq!(TokioRuntime::now(), deadline_expired);
+    assert_eq!(TokioRuntime::now(), t1 + Duration::from_secs(5));
     tokio::task::yield_now().await;
     assert_eq!(
         expired_accepts.load(Ordering::SeqCst),
@@ -614,8 +798,6 @@ async fn deferred_forward_enforces_absolute_deadline() {
 #[cfg(feature = "tokio")]
 #[tokio::test]
 async fn shorter_guest_first_byte_timeout_before_host_deadline_omits_deadline_rejection() {
-    use crate::runtime::{RuntimeCompletion, TokioRuntime};
-
     // Real wall-clock test: loopback TCP connect completes in sub-millisecond
     // time, well before `connect_timeout` (5s) and host `deadline` (5s), so
     // the shorter guest `first_byte_timeout` (30 ms) deterministically fires
@@ -633,11 +815,10 @@ async fn shorter_guest_first_byte_timeout_before_host_deadline_omits_deadline_re
         tokio::time::sleep(Duration::from_secs(2)).await;
     });
 
-    let deadline = TokioRuntime::now() + Duration::from_secs(5);
     let (policy, reasons) = record_rejections(
         ExactOriginPolicy::new(&format!("http://{addr}"))
             .expect("policy should build")
-            .deadline(deadline),
+            .lifetime(Duration::from_secs(5)),
     );
     let host = WasiHttpHost::builder()
         .transport(crate::TokioClient::builder().build().expect("tokio client"))
@@ -663,8 +844,6 @@ async fn shorter_guest_first_byte_timeout_before_host_deadline_omits_deadline_re
 #[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_full_duplex_upload_aborts_at_absolute_deadline_without_clean_eof() {
-    use crate::runtime::{RuntimeCompletion, TokioRuntime};
-
     // Full-duplex trickling POST on Tokio hitting `options.deadline` after
     // `200 OK` headers arrive aborts the upload via `RequestDeadlineBody`
     // even though chunks trickle faster than `write_timeout` (no `0\r\n\r\n`
@@ -726,7 +905,7 @@ async fn tokio_full_duplex_upload_aborts_at_absolute_deadline_without_clean_eof(
         .header(http::header::HOST, duplex_addr.to_string())
         .body(crate::body::box_send_body(StreamBody::new(trickle)))
         .expect("duplex request should build");
-    let duplex_deadline = TokioRuntime::now() + Duration::from_millis(500);
+    let duplex_deadline = client.clock().now().plus(Duration::from_millis(500));
     let duplex_options = HostForwardOptions {
         upstream: format!("http://{duplex_addr}")
             .parse()
@@ -788,7 +967,7 @@ async fn tokio_full_duplex_upload_aborts_at_absolute_deadline_without_clean_eof(
             eof_req,
             HostForwardOptions {
                 upstream: format!("http://{eof_addr}").parse().expect("uri"),
-                deadline: Some(TokioRuntime::now() + Duration::from_secs(5)),
+                deadline: Some(client.clock().now().plus(Duration::from_secs(5))),
                 timeout: Some(Duration::from_secs(5)),
                 connect_timeout: Duration::from_secs(5),
                 first_byte_timeout: Duration::from_secs(5),
@@ -812,10 +991,10 @@ async fn tokio_full_duplex_upload_aborts_at_absolute_deadline_without_clean_eof(
 
 #[test]
 fn deadline_body_notifies_deadline_rejection_when_inner_times_out_at_deadline() {
-    use crate::runtime::RuntimeCompletion;
     use crate::runtime::fake::FakeRuntime;
 
     FakeRuntime::enter(|rt| {
+        let clock = MonoClock::for_runtime::<FakeRuntime>();
         struct AdvanceAndErrBody {
             clock: crate::runtime::fake::FakeClock,
             advance_by: Duration,
@@ -845,13 +1024,14 @@ fn deadline_body_notifies_deadline_rejection_when_inner_times_out_at_deadline() 
         let observer: RejectionObserver = Arc::new(move |reason| {
             observed.lock().expect("observer lock").push(reason);
         });
-        let deadline = FakeRuntime::now() + Duration::from_secs(5);
+        let deadline = clock.now().plus(Duration::from_secs(5));
         let mut body = std::pin::pin!(DeadlineBody::<_, FakeRuntime>::new(
             AdvanceAndErrBody {
                 clock: rt.clock(),
                 advance_by: Duration::from_secs(5),
                 err: Some(ErrorCode::ConnectionReadTimeout),
             },
+            clock,
             deadline,
             Some(observer.clone()),
         ));
@@ -870,13 +1050,14 @@ fn deadline_body_notifies_deadline_rejection_when_inner_times_out_at_deadline() 
         //     deadline -> also emits RejectionReason::Deadline and normalizes
         //     to HttpResponseTimeout.
         reasons.lock().expect("observer lock").clear();
-        let deadline_w = FakeRuntime::now() + Duration::from_secs(5);
+        let deadline_w = clock.now().plus(Duration::from_secs(5));
         let mut body_w = std::pin::pin!(DeadlineBody::<_, FakeRuntime>::new(
             AdvanceAndErrBody {
                 clock: rt.clock(),
                 advance_by: Duration::from_secs(5),
                 err: Some(ErrorCode::ConnectionWriteTimeout),
             },
+            clock,
             deadline_w,
             Some(observer.clone()),
         ));
@@ -892,13 +1073,14 @@ fn deadline_body_notifies_deadline_rejection_when_inner_times_out_at_deadline() 
         // 2. Inner returns a non-timeout error (BodyLimit) as clock crosses
         //    deadline -> preserved untouched with zero Deadline rejection.
         reasons.lock().expect("observer lock").clear();
-        let deadline2 = FakeRuntime::now() + Duration::from_secs(5);
+        let deadline2 = clock.now().plus(Duration::from_secs(5));
         let mut body2 = std::pin::pin!(DeadlineBody::<_, FakeRuntime>::new(
             AdvanceAndErrBody {
                 clock: rt.clock(),
                 advance_by: Duration::from_secs(5),
                 err: Some(ErrorCode::HttpResponseBodySize(Some(16))),
             },
+            clock,
             deadline2,
             Some(observer),
         ));
@@ -952,7 +1134,7 @@ async fn compio_host_transport_enforces_absolute_deadline_during_forward() {
     let started = Instant::now();
     let options = HostForwardOptions {
         upstream,
-        deadline: Some(transport.clock_now() + Duration::from_millis(30)),
+        deadline: Some(transport.clock().now().plus(Duration::from_millis(30))),
         timeout: Some(Duration::from_secs(5)),
         connect_timeout: Duration::from_secs(5),
         first_byte_timeout: Duration::from_secs(5),
@@ -990,7 +1172,7 @@ async fn compio_host_transport_enforces_absolute_deadline_during_forward() {
         upstream: format!("http://{expired_addr}")
             .parse()
             .expect("expired upstream uri should parse"),
-        deadline: Some(transport.clock_now() - Duration::from_millis(1)),
+        deadline: Some(transport.clock().now().minus(Duration::from_millis(1))),
         timeout: Some(Duration::from_secs(5)),
         connect_timeout: Duration::from_secs(5),
         first_byte_timeout: Duration::from_secs(5),
@@ -1181,7 +1363,7 @@ async fn compio_host_transport_enforces_absolute_deadline_during_forward() {
         upstream: format!("http://{duplex_addr}")
             .parse()
             .expect("duplex upstream uri should parse"),
-        deadline: Some(transport.clock_now() + Duration::from_millis(500)),
+        deadline: Some(transport.clock().now().plus(Duration::from_millis(500))),
         timeout: Some(Duration::from_secs(5)),
         connect_timeout: Duration::from_secs(5),
         first_byte_timeout: Duration::from_secs(5),
@@ -1289,7 +1471,7 @@ async fn compio_host_transport_enforces_absolute_deadline_during_forward() {
     let (trunc_policy, trunc_reasons) = record_rejections(
         ExactOriginPolicy::new(&format!("http://{trunc_addr}"))
             .expect("policy should build")
-            .deadline(transport.clock_now() + Duration::from_millis(500)),
+            .lifetime(Duration::from_millis(500)),
     );
     let trunc_host = WasiHttpHost::builder()
         .transport(transport)
@@ -1519,7 +1701,7 @@ async fn compio_host_transport_enforces_absolute_deadline_during_forward() {
         ExactOriginPolicy::new(&format!("http://{err_addr}"))
             .expect("err policy should build")
             .body_limit(4)
-            .deadline(err_transport.clock_now() + Duration::from_secs(5)),
+            .lifetime(Duration::from_secs(5)),
     );
     let err_host = WasiHttpHost::builder()
         .transport(err_transport)

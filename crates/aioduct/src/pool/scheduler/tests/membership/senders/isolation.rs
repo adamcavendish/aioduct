@@ -59,8 +59,7 @@ async fn tokio_handshake_failover_distinguishes_exhaustion_from_a_cooling_replac
         failover.error = Some(Box::new(
             AioductError::Io(io::ErrorKind::UnexpectedEof.into()).with_remote_addr(a.address),
         ));
-        let mut deadline =
-            AttemptTimeouts::for_runtime::<TokioRuntime>(None, None).start_connection();
+        let mut deadline = AttemptTimeouts::with_clock(pool.clock(), None, None).start_connection();
         let result = pool
             .acquire_tcp::<TokioRuntime>(
                 &key,
@@ -180,7 +179,7 @@ async fn tokio_isolation_h1_followers_join_without_a_physical_limit_and_keep_the
     make_due(&pool, &key, a).await;
     let leader = next(&pool, &key).await;
     let mut budget =
-        AttemptTimeouts::for_runtime::<TokioRuntime>(None, Some(Duration::from_millis(20)))
+        AttemptTimeouts::with_clock(pool.clock(), None, Some(Duration::from_millis(20)))
             .start_connection();
     let mut short = Box::pin(pool.acquire_tcp::<TokioRuntime>(
         &key,
@@ -266,7 +265,7 @@ async fn tokio_recovery_racing_a_new_backup_releases_both_negotiations() {
     let result = dials
         .race::<TokioRuntime, _, _>(
             &mut active,
-            AttemptTimeouts::for_runtime::<TokioRuntime>(None, None).start_connection(),
+            AttemptTimeouts::with_clock(pool.clock(), None, None).start_connection(),
             None::<&ConnectionObservationOwner>,
             |observation| {
                 spawn(observation.run());
@@ -338,7 +337,7 @@ async fn tokio_recovery_ignores_expired_handshakes_from_retired_physical_connect
     };
     let (candidate, _ticket, _observe) = dials.start::<TokioRuntime>().await.unwrap();
     let deadline =
-        AttemptTimeouts::for_runtime::<TokioRuntime>(Some(Duration::from_millis(100)), None)
+        AttemptTimeouts::with_clock(pool.clock(), Some(Duration::from_millis(100)), None)
             .start_connection()
             .acquisition_deadline();
     let mut old = Box::pin(dials.while_current::<TokioRuntime, _>(

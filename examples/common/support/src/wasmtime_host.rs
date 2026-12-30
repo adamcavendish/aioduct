@@ -65,7 +65,7 @@ pub fn policy_for_origin(origin: &str) -> Result<ExactOriginPolicy, Box<dyn std:
         .inject_header(AUTHORIZATION, HeaderValue::from_static(SECRET_HEADER))
         .header_limit(16 * 1024)
         .body_limit(1024 * 1024)
-        .deadline(Instant::now() + Duration::from_secs(10)))
+        .lifetime(Duration::from_secs(10)))
 }
 
 pub async fn run_with_host(

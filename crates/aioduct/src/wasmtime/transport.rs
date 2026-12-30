@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "compio")]
 use std::sync::mpsc as std_mpsc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ::wasmtime_wasi_http::p2::body::HyperIncomingBody;
 use bytes::Bytes;
@@ -25,6 +25,11 @@ use pin_project_lite::pin_project;
 #[cfg(feature = "compio")]
 use super::WasiHostError;
 use super::{DeadlineBody, RejectionReason, sealed};
+#[cfg(feature = "compio")]
+use crate::clock::LazyMonoClock;
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
+use crate::runtime::time::{RaceDeadline, SleepUntilMono};
 
 /// Tokio transport builder accepted by
 /// [`crate::wasmtime::WasiHttpHostBuilder::transport_builder`].
@@ -56,12 +61,10 @@ pub type CompioTransportBuilder<O = crate::observer::NoopObserver> =
     >;
 
 /// Boxed future returned by host transports.
-#[doc(hidden)]
-pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
+pub(super) type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 /// Native response returned by host transports.
-#[doc(hidden)]
-pub struct HostResponse {
+pub(super) struct HostResponse {
     pub(crate) response: http::Response<crate::body::BoxBodySend>,
     pub(crate) worker: Option<::wasmtime_wasi::runtime::AbortOnDropJoinHandle<()>>,
 }
@@ -85,11 +88,10 @@ impl HostResponse {
 }
 
 /// Forwarding options passed from the Wasmtime host hook to the native transport.
-#[doc(hidden)]
 #[derive(Clone)]
-pub struct HostForwardOptions {
+pub(super) struct HostForwardOptions {
     pub(crate) upstream: Uri,
-    pub(crate) deadline: Option<Instant>,
+    pub(crate) deadline: Option<MonoTime>,
     pub(crate) timeout: Option<Duration>,
     pub(crate) connect_timeout: Duration,
     pub(crate) first_byte_timeout: Duration,
@@ -99,15 +101,13 @@ pub struct HostForwardOptions {
 
 fn cap_options_for_deadline(
     mut options: HostForwardOptions,
-    now: Instant,
+    now: MonoTime,
 ) -> Result<HostForwardOptions, crate::AioductError> {
     if let Some(deadline) = options.deadline {
-        let Some(remaining) = deadline.checked_duration_since(now) else {
-            return Err(crate::AioductError::Timeout);
-        };
-        if remaining.is_zero() {
+        if now >= deadline {
             return Err(crate::AioductError::Timeout);
         }
+        let remaining = deadline.saturating_duration_since(now);
         options.timeout = Some(options.timeout.map_or(remaining, |t| t.min(remaining)));
         options.connect_timeout = options.connect_timeout.min(remaining);
         options.first_byte_timeout = options.first_byte_timeout.min(remaining);
@@ -128,29 +128,7 @@ fn cap_options_for_deadline(
 /// bridge. Built-in implementations cover `HttpEngine<R, C, O, SendMode>` for
 /// `RuntimePoll` runtimes such as Tokio and smol, plus `CompioHostTransport`
 /// when the `compio` feature is enabled.
-pub trait WasiHostTransport: sealed::Sealed + Send + Sync + 'static {
-    /// Forward a validated WASI HTTP request through native aioduct.
-    #[doc(hidden)]
-    fn forward_wasi_http(
-        &self,
-        request: http::Request<crate::body::BoxBodySend>,
-        options: HostForwardOptions,
-    ) -> BoxFuture<Result<HostResponse, crate::AioductError>>;
-
-    /// Return the current monotonic instant on this transport's runtime clock.
-    #[doc(hidden)]
-    fn clock_now(&self) -> Instant;
-
-    /// Enforce an absolute host deadline on a response body using this
-    /// transport's runtime clock and timer.
-    #[doc(hidden)]
-    fn apply_response_deadline(
-        &self,
-        body: HyperIncomingBody,
-        deadline: Instant,
-        rejection_observer: Option<Arc<dyn Fn(RejectionReason) + Send + Sync>>,
-    ) -> HyperIncomingBody;
-}
+pub trait WasiHostTransport: sealed::Sealed + Send + Sync + 'static {}
 
 fn is_request_body_isolation_error(error: &crate::AioductError) -> bool {
     match error {
@@ -178,7 +156,8 @@ fn normalize_request_deadline_error(
     }
 }
 
-impl<R, C, O> WasiHostTransport for crate::HttpEngine<R, C, O, crate::SendMode>
+#[allow(private_interfaces)]
+impl<R, C, O> sealed::Sealed for crate::HttpEngine<R, C, O, crate::SendMode>
 where
     R: crate::RuntimePoll,
     C: crate::ConnectorSend,
@@ -191,15 +170,20 @@ where
     ) -> BoxFuture<Result<HostResponse, crate::AioductError>> {
         let transport = self.clone();
         Box::pin(async move {
-            let options = cap_options_for_deadline(options, R::now())?;
-            let deadline = options.deadline;
+            let deadline_clock = options
+                .deadline
+                .map(|end| (transport.core.clock.clock_for_runtime::<R>(), end));
+            let options = match deadline_clock {
+                Some((clock, _)) => cap_options_for_deadline(options, clock.now())?,
+                None => options,
+            };
             let deadline_tripped = Arc::new(AtomicBool::new(false));
-            let request = match deadline {
-                Some(deadline) if !request.body().is_end_stream() => {
+            let request = match deadline_clock {
+                Some((clock, deadline)) if !request.body().is_end_stream() => {
                     let tripped = Arc::clone(&deadline_tripped);
                     request.map(|body| {
                         crate::body::box_send_body(RequestDeadlineBody::<R>::new(
-                            body, deadline, tripped,
+                            body, clock, deadline, tripped,
                         ))
                     })
                 }
@@ -220,9 +204,9 @@ where
                 forward = forward.write_timeout(write_timeout);
             }
 
-            let response = match deadline {
-                Some(deadline) => {
-                    crate::runtime::time::RaceDeadline::<R, _>::new(deadline, forward.send())
+            let response = match deadline_clock {
+                Some((clock, deadline)) => {
+                    RaceDeadline::<R, _>::new(clock, deadline, forward.send())
                         .await
                         .ok_or(crate::AioductError::Timeout)?
                         .map_err(|err| normalize_request_deadline_error(err, &deadline_tripped))?
@@ -230,7 +214,7 @@ where
                 None => forward.send().await?,
             };
             let (parts, body) = response.into_http_response().into_parts();
-            let body: crate::body::BoxBodySend = if deadline.is_some() {
+            let body: crate::body::BoxBodySend = if deadline_clock.is_some() {
                 let tripped = Arc::clone(&deadline_tripped);
                 Box::pin(body.map_err(move |err| normalize_request_deadline_error(err, &tripped)))
             } else {
@@ -240,18 +224,27 @@ where
         })
     }
 
-    fn clock_now(&self) -> Instant {
-        R::now()
+    fn clock(&self) -> MonoClock {
+        self.core.clock.clock_for_runtime::<R>()
     }
 
     fn apply_response_deadline(
         &self,
         body: HyperIncomingBody,
-        deadline: Instant,
+        deadline: MonoTime,
         rejection_observer: Option<Arc<dyn Fn(RejectionReason) + Send + Sync>>,
     ) -> HyperIncomingBody {
-        DeadlineBody::<_, R>::new(body, deadline, rejection_observer).boxed_unsync()
+        let clock = self.core.clock.clock_for_runtime::<R>();
+        DeadlineBody::<_, R>::new(body, clock, deadline, rejection_observer).boxed_unsync()
     }
+}
+
+impl<R, C, O> WasiHostTransport for crate::HttpEngine<R, C, O, crate::SendMode>
+where
+    R: crate::RuntimePoll,
+    C: crate::ConnectorSend,
+    O: crate::observer::Observer,
+{
 }
 
 #[cfg(feature = "compio")]
@@ -279,6 +272,7 @@ type BodyFrameReceiver = mpsc::Receiver<BodyChannelItem>;
 #[cfg(feature = "compio")]
 pub struct CompioHostTransport {
     requests: std::sync::Mutex<mpsc::Sender<LocalForwardRequest>>,
+    clock: LazyMonoClock,
 }
 
 #[cfg(feature = "compio")]
@@ -300,9 +294,11 @@ impl CompioHostTransport {
         O: crate::observer::Observer,
     {
         let (sender, receiver) = mpsc::channel(LOCAL_WORKER_QUEUE);
-        spawn_compio_worker(transport, receiver)?;
+        let clock = LazyMonoClock::for_runtime::<crate::runtime::compio_rt::CompioRuntime>();
+        spawn_compio_worker(transport, receiver, clock.clone())?;
         Ok(Self {
             requests: std::sync::Mutex::new(sender),
+            clock,
         })
     }
 
@@ -313,7 +309,8 @@ impl CompioHostTransport {
 }
 
 #[cfg(feature = "compio")]
-impl WasiHostTransport for CompioHostTransport {
+#[allow(private_interfaces)]
+impl sealed::Sealed for CompioHostTransport {
     fn forward_wasi_http(
         &self,
         request: http::Request<crate::body::BoxBodySend>,
@@ -325,13 +322,19 @@ impl WasiHostTransport for CompioHostTransport {
                 return Box::pin(async { Err(local_worker_closed_error()) });
             }
         };
+        let lazy_clock = self.clock.clone();
 
         Box::pin(async move {
-            let deadline = options.deadline;
-            let options = cap_options_for_deadline(
-                options,
-                <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeCompletion>::now(),
-            )?;
+            let deadline_clock = options.deadline.map(|end| {
+                (
+                    lazy_clock.clock_for_runtime::<crate::runtime::compio_rt::CompioRuntime>(),
+                    end,
+                )
+            });
+            let options = match deadline_clock {
+                Some((clock, _)) => cap_options_for_deadline(options, clock.now())?,
+                None => options,
+            };
             let (parts, body) = request.into_parts();
             let body_is_end_stream = body.is_end_stream();
             let (body_sender, body_receiver) = mpsc::channel(BODY_CHANNEL_CAPACITY);
@@ -343,23 +346,28 @@ impl WasiHostTransport for CompioHostTransport {
                 (Some(tx), Some(rx))
             };
             let deadline_tripped = Arc::new(AtomicBool::new(false));
-            let body_pump =
-                spawn_send_body_pump(body, body_sender, deadline, req_cancel_rx, upload_done_tx);
+            let body_pump = spawn_send_body_pump(
+                body,
+                body_sender,
+                deadline_clock,
+                req_cancel_rx,
+                upload_done_tx,
+            );
             let request = http::Request::from_parts(
                 parts,
                 ChannelBody::new(
                     body_receiver,
                     body_is_end_stream,
-                    deadline,
+                    deadline_clock,
                     Some(req_cancel_tx),
-                    deadline.map(|_| Arc::clone(&deadline_tripped)),
+                    deadline_clock.map(|_| Arc::clone(&deadline_tripped)),
                     None,
                 ),
             );
             let (response_sender, response_receiver) = oneshot::channel();
 
             let mut request_sender = request_sender;
-            let req_tripped_for_worker = deadline
+            let req_tripped_for_worker = deadline_clock
                 .filter(|_| !body_is_end_stream)
                 .map(|_| Arc::clone(&deadline_tripped));
             let exchange = async move {
@@ -377,11 +385,11 @@ impl WasiHostTransport for CompioHostTransport {
                     .await
                     .map_err(|_| local_worker_closed_error())?
             };
-            let response = match deadline {
-                Some(deadline) => crate::runtime::time::RaceDeadline::<
+            let response = match deadline_clock {
+                Some((clock, deadline)) => RaceDeadline::<
                     crate::runtime::compio_rt::CompioRuntime,
                     _,
-                >::new(deadline, exchange)
+                >::new(clock, deadline, exchange)
                 .await
                 .ok_or(crate::AioductError::Timeout)?,
                 None => exchange.await,
@@ -400,24 +408,32 @@ impl WasiHostTransport for CompioHostTransport {
         })
     }
 
-    fn clock_now(&self) -> Instant {
-        <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeCompletion>::now()
+    fn clock(&self) -> MonoClock {
+        self.clock
+            .clock_for_runtime::<crate::runtime::compio_rt::CompioRuntime>()
     }
 
     fn apply_response_deadline(
         &self,
         body: HyperIncomingBody,
-        deadline: Instant,
+        deadline: MonoTime,
         rejection_observer: Option<Arc<dyn Fn(RejectionReason) + Send + Sync>>,
     ) -> HyperIncomingBody {
+        let clock = self
+            .clock
+            .clock_for_runtime::<crate::runtime::compio_rt::CompioRuntime>();
         DeadlineBody::<_, crate::runtime::compio_rt::CompioRuntime>::new(
             body,
+            clock,
             deadline,
             rejection_observer,
         )
         .boxed_unsync()
     }
 }
+
+#[cfg(feature = "compio")]
+impl WasiHostTransport for CompioHostTransport {}
 
 #[cfg(feature = "compio")]
 struct LocalForwardRequest {
@@ -432,6 +448,7 @@ struct LocalForwardRequest {
 fn spawn_compio_worker<O>(
     transport: impl FnOnce() -> CompioTransportBuilder<O> + Send + 'static,
     mut receiver: mpsc::Receiver<LocalForwardRequest>,
+    lazy_clock: LazyMonoClock,
 ) -> Result<(), crate::AioductError>
 where
     O: crate::observer::Observer,
@@ -452,11 +469,12 @@ where
                 };
                 let _ = ready_sender_for_task.send(Ok(()));
                 let (drain_tx, mut drain_rx) = mpsc::unbounded::<()>();
-                let flush_deadline: Rc<Cell<Option<Instant>>> = Rc::new(Cell::new(None));
+                let flush_deadline: Rc<Cell<Option<MonoTime>>> = Rc::new(Cell::new(None));
                 while let Some(request) = receiver.next().await {
                     let transport = transport.clone();
                     let active = drain_tx.clone();
                     let flush_deadline = Rc::clone(&flush_deadline);
+                    let lazy_clock = lazy_clock.clone();
                     <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeLocal>::spawn_local(
                         async move {
                             let LocalForwardRequest {
@@ -469,36 +487,40 @@ where
                             if response_sender.is_canceled() {
                                 return;
                             }
+                            let deadline_clock = options.deadline.map(|end| {
+                                (
+                                    lazy_clock.clock_for_runtime::<crate::runtime::compio_rt::CompioRuntime>(),
+                                    end,
+                                )
+                            });
                             if let Some(upload_done_rx) = upload_done_rx {
                                 let upload_active = active.clone();
-                                let upload_deadline = options.deadline;
+                                let upload_clock = lazy_clock.clone();
                                 <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeLocal>::spawn_local(
                                     async move {
-                                        let completed_cleanly = match upload_deadline {
-                                            Some(deadline) => crate::runtime::time::RaceDeadline::<
+                                        let completed_cleanly = match deadline_clock {
+                                            Some((clock, deadline)) => RaceDeadline::<
                                                 crate::runtime::compio_rt::CompioRuntime,
                                                 _,
-                                            >::new(deadline, upload_done_rx)
+                                            >::new(clock, deadline, upload_done_rx)
                                             .await
                                             .is_some_and(|res| res == Ok(true)),
                                             None => upload_done_rx.await == Ok(true),
                                         };
                                         if completed_cleanly {
-                                            let now = <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeCompletion>::now();
-                                            let cap = now.checked_add(Duration::from_secs(5));
-                                            let request_flush_end = match (upload_deadline, cap) {
-                                                (Some(deadline), Some(cap)) => Some(deadline.min(cap)),
-                                                (Some(deadline), None) => Some(deadline),
-                                                (None, Some(cap)) => Some(cap),
-                                                (None, None) => None,
+                                            let clock = match deadline_clock {
+                                                Some((clock, _)) => clock,
+                                                None => upload_clock.clock_for_runtime::<crate::runtime::compio_rt::CompioRuntime>(),
                                             };
-                                            if let Some(end) = request_flush_end {
-                                                flush_deadline.set(Some(
-                                                    flush_deadline.get().map_or(end, |existing| {
-                                                        existing.max(end)
-                                                    }),
-                                                ));
-                                            }
+                                            let cap =
+                                                clock.now().saturating_add(Duration::from_secs(5));
+                                            let end = deadline_clock
+                                                .map_or(cap, |(_, deadline)| deadline.min(cap));
+                                            flush_deadline.set(Some(
+                                                flush_deadline
+                                                    .get()
+                                                    .map_or(end, |existing| existing.max(end)),
+                                            ));
                                         }
                                         drop(upload_active);
                                     },
@@ -509,6 +531,7 @@ where
                                     transport,
                                     request,
                                     options,
+                                    deadline_clock,
                                     active.clone(),
                                     request_deadline_tripped,
                                 ),
@@ -534,10 +557,9 @@ where
                 // `0\r\n\r\n` / `END_STREAM` onto the socket before exiting,
                 // bounded by each upload's `min(deadline, now + 5s)`.
                 if let Some(flush_deadline) = flush_deadline.get() {
-                    while pool.snapshot().in_flight_requests > 0
-                        && <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeCompletion>::now()
-                            < flush_deadline
-                    {
+                    let clock = lazy_clock
+                        .clock_for_runtime::<crate::runtime::compio_rt::CompioRuntime>();
+                    while pool.snapshot().in_flight_requests > 0 && clock.now() < flush_deadline {
                         <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeCompletion>::sleep(
                             Duration::from_millis(5),
                         )
@@ -567,17 +589,17 @@ async fn forward_compio_request<O>(
     transport: crate::CompioClient<O>,
     request: http::Request<ChannelBody>,
     options: HostForwardOptions,
+    deadline_clock: Option<(MonoClock, MonoTime)>,
     active: mpsc::UnboundedSender<()>,
     request_deadline_tripped: Option<Arc<AtomicBool>>,
 ) -> Result<HostResponse, crate::AioductError>
 where
     O: crate::observer::Observer,
 {
-    let options = cap_options_for_deadline(
-        options,
-        <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeCompletion>::now(),
-    )?;
-    let deadline = options.deadline;
+    let options = match deadline_clock {
+        Some((clock, _)) => cap_options_for_deadline(options, clock.now())?,
+        None => options,
+    };
     let mut forward = transport
         .forward(request)
         .upstream(options.upstream)
@@ -593,27 +615,30 @@ where
         forward = forward.write_timeout(write_timeout);
     }
 
-    let response = match deadline {
-        Some(deadline) => crate::runtime::time::RaceDeadline::<
-            crate::runtime::compio_rt::CompioRuntime,
-            _,
-        >::new(deadline, forward.send())
-        .await
-        .ok_or(crate::AioductError::Timeout)??,
+    let response = match deadline_clock {
+        Some((clock, deadline)) => {
+            RaceDeadline::<crate::runtime::compio_rt::CompioRuntime, _>::new(
+                clock,
+                deadline,
+                forward.send(),
+            )
+            .await
+            .ok_or(crate::AioductError::Timeout)??
+        }
         None => forward.send().await?,
     };
     let (parts, body) = response.into_http_response().into_parts();
     let (body_sender, body_receiver) = mpsc::channel(BODY_CHANNEL_CAPACITY);
     let (cancel_tx, cancel_rx) = oneshot::channel();
     <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeLocal>::spawn_local(
-        pump_local_response_body(body, body_sender, deadline, cancel_rx, active),
+        pump_local_response_body(body, body_sender, deadline_clock, cancel_rx, active),
     );
     Ok(HostResponse::new(http::Response::from_parts(
         parts,
         Box::pin(ChannelBody::new(
             body_receiver,
             false,
-            deadline,
+            deadline_clock,
             Some(cancel_tx),
             None,
             request_deadline_tripped,
@@ -640,12 +665,12 @@ where
 fn spawn_send_body_pump(
     body: crate::body::BoxBodySend,
     sender: BodyFrameSender,
-    deadline: Option<Instant>,
+    deadline_clock: Option<(MonoClock, MonoTime)>,
     cancel_rx: oneshot::Receiver<()>,
     upload_done_tx: Option<oneshot::Sender<bool>>,
 ) -> ::wasmtime_wasi::runtime::AbortOnDropJoinHandle<()> {
     ::wasmtime_wasi::runtime::spawn(async move {
-        pump_send_body(body, sender, deadline, cancel_rx, upload_done_tx).await;
+        pump_send_body(body, sender, deadline_clock, cancel_rx, upload_done_tx).await;
     })
 }
 
@@ -653,7 +678,7 @@ fn spawn_send_body_pump(
 async fn pump_send_body(
     mut body: crate::body::BoxBodySend,
     mut sender: BodyFrameSender,
-    deadline: Option<Instant>,
+    deadline_clock: Option<(MonoClock, MonoTime)>,
     cancel_rx: oneshot::Receiver<()>,
     upload_done_tx: Option<oneshot::Sender<bool>>,
 ) {
@@ -680,14 +705,15 @@ async fn pump_send_body(
         }
     };
     let cancelable = race_cancel_first(cancel_rx, pump);
-    let completed_cleanly = match deadline {
-        Some(deadline) => crate::runtime::time::RaceDeadline::<
-            crate::runtime::compio_rt::CompioRuntime,
-            _,
-        >::new(deadline, cancelable)
-        .await
-        .flatten()
-        .unwrap_or(false),
+    let completed_cleanly = match deadline_clock {
+        Some((clock, deadline)) => {
+            RaceDeadline::<crate::runtime::compio_rt::CompioRuntime, _>::new(
+                clock, deadline, cancelable,
+            )
+            .await
+            .flatten()
+            .unwrap_or(false)
+        }
         None => cancelable.await.unwrap_or(false),
     };
     if completed_cleanly && let Some(tx) = upload_done_tx {
@@ -699,7 +725,7 @@ async fn pump_send_body(
 async fn pump_local_response_body(
     mut body: crate::response::ResponseBody<crate::mode::LocalMode>,
     mut sender: BodyFrameSender,
-    deadline: Option<Instant>,
+    deadline_clock: Option<(MonoClock, MonoTime)>,
     cancel_rx: oneshot::Receiver<()>,
     _active: mpsc::UnboundedSender<()>,
 ) {
@@ -724,9 +750,9 @@ async fn pump_local_response_body(
             }
         };
         let cancelable = race_cancel_first(cancel_rx, pump);
-        if let Some(deadline) = deadline {
-            crate::runtime::time::RaceDeadline::<crate::runtime::compio_rt::CompioRuntime, _>::new(
-                deadline, cancelable,
+        if let Some((clock, deadline)) = deadline_clock {
+            RaceDeadline::<crate::runtime::compio_rt::CompioRuntime, _>::new(
+                clock, deadline, cancelable,
             )
             .await
             .is_none()
@@ -749,10 +775,11 @@ pin_project! {
     struct RequestDeadlineBody<R: crate::RuntimeCompletion> {
         #[pin]
         inner: crate::body::BoxBodySend,
-        deadline: Instant,
+        clock: MonoClock,
+        deadline: MonoTime,
         deadline_tripped: Arc<AtomicBool>,
         #[pin]
-        timer: Option<crate::runtime::time::SleepUntil<R>>,
+        timer: Option<SleepUntilMono<R>>,
         finished: bool,
     }
 }
@@ -760,11 +787,14 @@ pin_project! {
 impl<R: crate::RuntimeCompletion> RequestDeadlineBody<R> {
     fn new(
         inner: crate::body::BoxBodySend,
-        deadline: Instant,
+        clock: MonoClock,
+        deadline: MonoTime,
         deadline_tripped: Arc<AtomicBool>,
     ) -> Self {
+        clock.assert_runtime::<R>();
         Self {
             inner,
+            clock,
             deadline,
             deadline_tripped,
             timer: None,
@@ -785,7 +815,7 @@ impl<R: crate::RuntimeCompletion> Body for RequestDeadlineBody<R> {
         if *this.finished {
             return Poll::Ready(None);
         }
-        if R::now() >= *this.deadline {
+        if this.clock.now() >= *this.deadline {
             this.deadline_tripped.store(true, Ordering::Release);
             *this.finished = true;
             this.timer.set(None);
@@ -793,7 +823,8 @@ impl<R: crate::RuntimeCompletion> Body for RequestDeadlineBody<R> {
         }
         match this.inner.as_mut().poll_frame(cx) {
             Poll::Ready(result) => {
-                if result.is_none() || matches!(result, Some(Err(_))) {
+                if result.is_none() || matches!(result, Some(Err(_))) || this.inner.is_end_stream()
+                {
                     *this.finished = true;
                     this.timer.set(None);
                 }
@@ -802,7 +833,7 @@ impl<R: crate::RuntimeCompletion> Body for RequestDeadlineBody<R> {
             Poll::Pending => {
                 if this.timer.as_ref().get_ref().is_none() {
                     this.timer
-                        .set(Some(crate::runtime::time::SleepUntil::new(*this.deadline)));
+                        .set(Some(this.clock.sleep_until::<R>(*this.deadline)));
                 }
                 if let Some(timer) = this.timer.as_mut().as_pin_mut()
                     && timer.poll(cx).is_ready()
@@ -818,7 +849,7 @@ impl<R: crate::RuntimeCompletion> Body for RequestDeadlineBody<R> {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.finished || self.inner.is_end_stream()
+        self.finished
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
@@ -832,9 +863,7 @@ pin_project! {
         #[pin]
         receiver: BodyFrameReceiver,
         #[pin]
-        deadline: Option<
-            crate::runtime::time::SleepUntil<crate::runtime::compio_rt::CompioRuntime>,
-        >,
+        deadline: Option<SleepUntilMono<crate::runtime::compio_rt::CompioRuntime>>,
         mark_deadline_tripped: Option<Arc<AtomicBool>>,
         normalize_deadline_tripped: Option<Arc<AtomicBool>>,
         _cancel_on_drop: Option<oneshot::Sender<()>>,
@@ -847,14 +876,16 @@ impl ChannelBody {
     fn new(
         receiver: BodyFrameReceiver,
         end_stream: bool,
-        deadline: Option<Instant>,
+        deadline: Option<(MonoClock, MonoTime)>,
         cancel_on_drop: Option<oneshot::Sender<()>>,
         mark_deadline_tripped: Option<Arc<AtomicBool>>,
         normalize_deadline_tripped: Option<Arc<AtomicBool>>,
     ) -> Self {
         Self {
             receiver,
-            deadline: deadline.map(crate::runtime::time::SleepUntil::new),
+            deadline: deadline.map(|(clock, end)| {
+                clock.sleep_until::<crate::runtime::compio_rt::CompioRuntime>(end)
+            }),
             mark_deadline_tripped,
             normalize_deadline_tripped,
             _cancel_on_drop: cancel_on_drop,
@@ -864,9 +895,7 @@ impl ChannelBody {
 
     fn finish_on_deadline(
         mut receiver: Pin<&mut BodyFrameReceiver>,
-        mut deadline: Pin<
-            &mut Option<crate::runtime::time::SleepUntil<crate::runtime::compio_rt::CompioRuntime>>,
-        >,
+        mut deadline: Pin<&mut Option<SleepUntilMono<crate::runtime::compio_rt::CompioRuntime>>>,
         mark_deadline_tripped: Option<&AtomicBool>,
         normalize_deadline_tripped: Option<&AtomicBool>,
         cancel_on_drop: &mut Option<oneshot::Sender<()>>,
@@ -915,8 +944,7 @@ impl Body for ChannelBody {
             return Poll::Ready(None);
         }
         if let Some(deadline) = this.deadline.as_ref().as_pin_ref()
-            && <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeCompletion>::now()
-                >= deadline.deadline()
+            && deadline.is_elapsed()
         {
             return Self::finish_on_deadline(
                 this.receiver,
@@ -938,10 +966,11 @@ impl Body for ChannelBody {
             Poll::Ready(None) => {
                 // Sender dropped without sending `BodyChannelItem::Eof`. Never
                 // report a clean EOF on an aborted or disconnected pump.
-                let expired = this.deadline.as_ref().as_pin_ref().is_some_and(|deadline| {
-                    <crate::runtime::compio_rt::CompioRuntime as crate::RuntimeCompletion>::now()
-                        >= deadline.deadline()
-                });
+                let expired = this
+                    .deadline
+                    .as_ref()
+                    .as_pin_ref()
+                    .is_some_and(|deadline| deadline.is_elapsed());
                 *this.end_stream = true;
                 *this._cancel_on_drop = None;
                 this.deadline.set(None);
@@ -1075,10 +1104,10 @@ mod deadline_error_tests {
 
     #[test]
     fn cap_options_for_deadline_handles_none_timeouts_and_zero_remaining() {
-        let now = Instant::now();
+        let now = MonoTime::ZERO;
         let base = HostForwardOptions {
             upstream: "http://example.test".parse().expect("uri"),
-            deadline: Some(now + Duration::from_secs(3)),
+            deadline: Some(now.plus(Duration::from_secs(3))),
             timeout: None,
             connect_timeout: Duration::from_secs(10),
             first_byte_timeout: Duration::from_secs(10),
@@ -1095,17 +1124,25 @@ mod deadline_error_tests {
         // Exact zero remaining fails immediately with Timeout.
         let at_deadline = HostForwardOptions {
             deadline: Some(now),
-            ..base
+            ..base.clone()
         };
         assert!(matches!(
             cap_options_for_deadline(at_deadline, now),
             Err(crate::AioductError::Timeout)
         ));
+
+        // Far-future `MonoTime::MAX` saturates cleanly instead of failing closed.
+        let far_future = HostForwardOptions {
+            deadline: Some(MonoTime::MAX),
+            ..base
+        };
+        let capped_far = cap_options_for_deadline(far_future, now).expect("far future deadline");
+        assert_eq!(capped_far.timeout, Some(Duration::MAX));
+        assert_eq!(capped_far.connect_timeout, Duration::from_secs(10));
     }
 
     #[test]
     fn request_deadline_body_tracks_fake_runtime_eof_errors_and_pending_timeout() {
-        use crate::runtime::RuntimeCompletion;
         use crate::runtime::fake::FakeRuntime;
 
         type PollFrameItem = Poll<Option<Result<Frame<Bytes>, crate::AioductError>>>;
@@ -1140,6 +1177,7 @@ mod deadline_error_tests {
         }
 
         FakeRuntime::enter(|rt| {
+            let clock = MonoClock::for_runtime::<FakeRuntime>();
             let mut cx = Context::from_waker(std::task::Waker::noop());
 
             // 1. Clean data frame + EOF preserves size_hint, disarms timer,
@@ -1154,7 +1192,8 @@ mod deadline_error_tests {
             };
             let mut body1 = std::pin::pin!(RequestDeadlineBody::<FakeRuntime>::new(
                 crate::body::box_send_body(inner1),
-                FakeRuntime::now() + Duration::from_secs(5),
+                clock,
+                clock.now().plus(Duration::from_secs(5)),
                 Arc::clone(&tripped1),
             ));
             assert_eq!(body1.size_hint().exact(), Some(2));
@@ -1187,7 +1226,8 @@ mod deadline_error_tests {
             };
             let mut body2 = std::pin::pin!(RequestDeadlineBody::<FakeRuntime>::new(
                 crate::body::box_send_body(inner2),
-                FakeRuntime::now() + Duration::from_secs(5),
+                clock,
+                clock.now().plus(Duration::from_secs(5)),
                 Arc::clone(&tripped2),
             ));
             assert!(matches!(
@@ -1205,9 +1245,10 @@ mod deadline_error_tests {
                 items: std::collections::VecDeque::from([Poll::Pending, Poll::Pending]),
                 exact_len: None,
             };
-            let deadline3 = FakeRuntime::now() + Duration::from_secs(3);
+            let deadline3 = clock.now().plus(Duration::from_secs(3));
             let mut body3 = std::pin::pin!(RequestDeadlineBody::<FakeRuntime>::new(
                 crate::body::box_send_body(inner3),
+                clock,
                 deadline3,
                 Arc::clone(&tripped3),
             ));
@@ -1230,7 +1271,8 @@ mod deadline_error_tests {
             };
             let mut body4 = std::pin::pin!(RequestDeadlineBody::<FakeRuntime>::new(
                 crate::body::box_send_body(inner4),
-                FakeRuntime::now(),
+                clock,
+                clock.now(),
                 Arc::clone(&tripped4),
             ));
             assert!(matches!(
@@ -1238,6 +1280,105 @@ mod deadline_error_tests {
                 Poll::Ready(Some(Err(crate::AioductError::Timeout)))
             ));
             assert!(tripped4.load(Ordering::Acquire));
+            assert_eq!(rt.pending_timers(), 0);
+
+            // 5. Final `Some(Ok(frame))` that flips `inner.is_end_stream()` to true
+            //    disarms the armed timer immediately and prevents spurious post-deadline
+            //    timeouts on subsequent re-poll.
+            let tripped5 = Arc::new(AtomicBool::new(false));
+            let inner5 = ScriptedBody {
+                items: std::collections::VecDeque::from([
+                    Poll::Pending,
+                    Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"done"))))),
+                ]),
+                exact_len: Some(4),
+            };
+            let deadline5 = clock.now().plus(Duration::from_secs(5));
+            let mut body5 = std::pin::pin!(RequestDeadlineBody::<FakeRuntime>::new(
+                crate::body::box_send_body(inner5),
+                clock,
+                deadline5,
+                Arc::clone(&tripped5),
+            ));
+            assert!(body5.as_mut().poll_frame(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+            assert!(matches!(
+                body5.as_mut().poll_frame(&mut cx),
+                Poll::Ready(Some(Ok(_)))
+            ));
+            assert!(body5.is_end_stream());
+            assert_eq!(rt.pending_timers(), 0);
+            rt.advance(Duration::from_secs(10));
+            assert!(matches!(
+                body5.as_mut().poll_frame(&mut cx),
+                Poll::Ready(None)
+            ));
+            assert!(!tripped5.load(Ordering::Acquire));
+
+            // 6. `is_end_stream()` must stay `false` until `finished` is latched,
+            //    even if `inner.is_end_stream()` is initially true or flips true
+            //    asynchronously past the deadline while a timer is armed.
+            struct AsyncEndStreamBody {
+                ended: Arc<AtomicBool>,
+            }
+            impl Body for AsyncEndStreamBody {
+                type Data = Bytes;
+                type Error = crate::AioductError;
+
+                fn poll_frame(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                    if self.ended.load(Ordering::Acquire) {
+                        Poll::Ready(None)
+                    } else {
+                        Poll::Pending
+                    }
+                }
+
+                fn is_end_stream(&self) -> bool {
+                    self.ended.load(Ordering::Acquire)
+                }
+            }
+
+            let tripped6a = Arc::new(AtomicBool::new(false));
+            let mut body6a = std::pin::pin!(RequestDeadlineBody::<FakeRuntime>::new(
+                crate::body::box_send_body(AsyncEndStreamBody {
+                    ended: Arc::new(AtomicBool::new(true)),
+                }),
+                clock,
+                clock.now(),
+                Arc::clone(&tripped6a),
+            ));
+            assert!(!body6a.is_end_stream());
+            assert!(matches!(
+                body6a.as_mut().poll_frame(&mut cx),
+                Poll::Ready(Some(Err(crate::AioductError::Timeout)))
+            ));
+            assert!(tripped6a.load(Ordering::Acquire));
+            assert!(body6a.is_end_stream());
+
+            let async_ended = Arc::new(AtomicBool::new(false));
+            let tripped6b = Arc::new(AtomicBool::new(false));
+            let mut body6b = std::pin::pin!(RequestDeadlineBody::<FakeRuntime>::new(
+                crate::body::box_send_body(AsyncEndStreamBody {
+                    ended: Arc::clone(&async_ended),
+                }),
+                clock,
+                clock.now().plus(Duration::from_secs(5)),
+                Arc::clone(&tripped6b),
+            ));
+            assert!(body6b.as_mut().poll_frame(&mut cx).is_pending());
+            assert_eq!(rt.pending_timers(), 1);
+            rt.advance(Duration::from_secs(5));
+            async_ended.store(true, Ordering::Release);
+            assert!(!body6b.is_end_stream());
+            assert!(matches!(
+                body6b.as_mut().poll_frame(&mut cx),
+                Poll::Ready(Some(Err(crate::AioductError::Timeout)))
+            ));
+            assert!(tripped6b.load(Ordering::Acquire));
+            assert!(body6b.is_end_stream());
             assert_eq!(rt.pending_timers(), 0);
         });
     }
@@ -1249,6 +1390,7 @@ mod channel_body_tests {
 
     #[test]
     fn channel_body_requires_explicit_eof_and_fails_closed_on_abrupt_sender_drop() {
+        let clock = MonoClock::for_runtime::<crate::runtime::compio_rt::CompioRuntime>();
         let mut cx = Context::from_waker(std::task::Waker::noop());
 
         // 1. Abrupt sender drop before deadline returns `WorkerClosed`, never clean EOF.
@@ -1261,7 +1403,7 @@ mod channel_body_tests {
         let mut body = std::pin::pin!(ChannelBody::new(
             rx,
             false,
-            Some(Instant::now() + Duration::from_secs(60)),
+            Some((clock, clock.now().plus(Duration::from_secs(60)))),
             None,
             None,
             None,
@@ -1285,7 +1427,7 @@ mod channel_body_tests {
         let mut body2 = std::pin::pin!(ChannelBody::new(
             rx2,
             false,
-            Some(Instant::now()),
+            Some((clock, clock.now())),
             None,
             Some(Arc::clone(&tripped2)),
             None,
@@ -1332,7 +1474,7 @@ mod channel_body_tests {
         let mut body4 = std::pin::pin!(ChannelBody::new(
             rx4,
             false,
-            Some(Instant::now()),
+            Some((clock, clock.now())),
             None,
             Some(Arc::clone(&tripped4)),
             None,
@@ -1362,7 +1504,7 @@ mod channel_body_tests {
         let mut body5 = std::pin::pin!(ChannelBody::new(
             rx5,
             false,
-            Some(Instant::now()),
+            Some((clock, clock.now())),
             None,
             Some(Arc::clone(&tripped5)),
             None,
@@ -1388,7 +1530,7 @@ mod channel_body_tests {
         let mut body6 = std::pin::pin!(ChannelBody::new(
             rx6,
             false,
-            Some(Instant::now()),
+            Some((clock, clock.now())),
             None,
             None,
             Some(req_tripped),
@@ -1414,7 +1556,7 @@ mod channel_body_tests {
         let mut body7 = std::pin::pin!(ChannelBody::new(
             rx7,
             false,
-            Some(Instant::now() + Duration::from_secs(60)),
+            Some((clock, clock.now().plus(Duration::from_secs(60)))),
             None,
             None,
             None,
@@ -1437,7 +1579,7 @@ mod channel_body_tests {
         let mut body8 = std::pin::pin!(ChannelBody::new(
             rx8,
             false,
-            Some(Instant::now() + Duration::from_secs(60)),
+            Some((clock, clock.now().plus(Duration::from_secs(60)))),
             None,
             None,
             Some(Arc::new(AtomicBool::new(true))),
@@ -1451,12 +1593,13 @@ mod channel_body_tests {
 
     #[tokio::test]
     async fn channel_body_pending_deadline_timer_fires_and_marks_tripped() {
+        let clock = MonoClock::for_runtime::<crate::runtime::compio_rt::CompioRuntime>();
         let (_tx, rx) = mpsc::channel(4);
         let tripped = Arc::new(AtomicBool::new(false));
         let mut body = std::pin::pin!(ChannelBody::new(
             rx,
             false,
-            Some(Instant::now() + Duration::from_millis(20)),
+            Some((clock, clock.now().plus(Duration::from_millis(20)))),
             None,
             Some(Arc::clone(&tripped)),
             None,

@@ -16,9 +16,8 @@ use crate::pool::{ActiveReservation, BalancedDial, DialCandidates, TcpFailover};
 use crate::runtime::transport::connect_send;
 use crate::runtime::{ConnectorSend, SocketConfig};
 
-fn deadline() -> ConnectionDeadline {
-    AttemptTimeouts::for_runtime::<TokioRuntime>(Some(Duration::from_secs(5)), None)
-        .start_connection()
+fn deadline(pool: &Pool) -> ConnectionDeadline {
+    AttemptTimeouts::with_clock(pool.clock(), Some(Duration::from_secs(5)), None).start_connection()
 }
 
 fn observe(observation: DialObservation<Connection>) {
@@ -49,7 +48,13 @@ fn tokio_balanced_dial_future_is_send() {
     let client = crate::TokioClient::new();
     let (mut dials, mut active) = client.core.pool.reserve_tcp(&key()).unwrap();
     let uri = "https://service.test/".parse().unwrap();
-    assert_send(client.dial_balanced(&mut dials, &mut active, deadline(), &uri, None));
+    assert_send(client.dial_balanced(
+        &mut dials,
+        &mut active,
+        deadline(&client.core.pool),
+        &uri,
+        None,
+    ));
 }
 
 /// In-memory stream holding `TransportLifetime` until dropped so `Controlled`
@@ -176,7 +181,7 @@ async fn tokio_withdrawal_or_a_tcp_winner_releases_only_the_losing_negotiation()
         let physical = pool.inner.lock().unwrap().physical.clone();
         let race = dials.race::<TokioRuntime, _, _>(
             &mut active,
-            deadline(),
+            deadline(&pool),
             None::<&ConnectionObservationOwner>,
             observe,
             |addr, ticket| connect_send::<TokioRuntime, _>(&connector, addr, None, ticket),
@@ -228,6 +233,7 @@ async fn tokio_withdrawal_or_a_tcp_winner_releases_only_the_losing_negotiation()
 }
 
 async fn warm_fallback(
+    pool: &Pool,
     dials: &mut DialCandidates<Connection>,
     active: &mut ActiveReservation<BoxBodySend>,
     a: Member,
@@ -241,7 +247,7 @@ async fn warm_fallback(
     let result = dials
         .race::<TokioRuntime, _, _>(
             active,
-            deadline(),
+            deadline(pool),
             None::<&ConnectionObservationOwner>,
             observe,
             |addr, ticket| {
@@ -284,7 +290,7 @@ async fn tokio_warm_fallback_claims_a_sender_only_on_fast_failure_or_stalled_tcp
         pool.publish_members(&key.origin, &[a, c]);
         let warm = establish(&pool, &key, a, make_h2_conn().await).await;
         let (mut dials, mut active) = cold(&pool, &key).await;
-        let sender = warm_fallback(&mut dials, &mut active, a, c, fail).await;
+        let sender = warm_fallback(&pool, &mut dials, &mut active, a, c, fail).await;
         assert_eq!(sender.physical_id, warm.physical_id);
         assert_eq!(pool.snapshot().in_flight_requests, 2);
         drop(sender);
@@ -317,13 +323,13 @@ async fn tokio_version_fallback_recovers_the_same_auto_h1_after_a_cold_failure_o
             auto_h1: Some(&auto),
         };
         let TcpAdmission::Dial(mut dials, mut active) = pool
-            .acquire_tcp::<TokioRuntime>(&h1, lookup, &mut deadline(), None)
+            .acquire_tcp::<TokioRuntime>(&h1, lookup, &mut deadline(&pool), None)
             .await
             .unwrap()
         else {
             panic!("expected preferred cold member");
         };
-        let sender = warm_fallback(&mut dials, &mut active, a, c, fail).await;
+        let sender = warm_fallback(&pool, &mut dials, &mut active, a, c, fail).await;
         assert_eq!(sender.physical_id, id);
         assert_eq!(sender.key.as_ref(), Some(&auto));
         assert_eq!(sender.member, Some((&a).into()));
@@ -343,7 +349,7 @@ async fn tokio_middleware_before_and_after_tcp_cannot_consume_the_syn_interval()
     let result = dials
         .race::<TokioRuntime, _, _>(
             &mut active,
-            deadline(),
+            deadline(&pool),
             None::<&ConnectionObservationOwner>,
             observe,
             |addr, ticket| {
@@ -374,7 +380,7 @@ async fn tokio_withdrawal_at_supervisor_start_releases_capacity_before_rerouting
     let result = dials
         .race::<TokioRuntime, (), _>(
             &mut active,
-            deadline(),
+            deadline(&pool),
             None::<&ConnectionObservationOwner>,
             |observation| {
                 observe(observation);
@@ -406,7 +412,7 @@ async fn tokio_stale_pre_invocation_ticket_skips_to_the_next_generation_safe_can
     connector.proceed.notify_one();
     let mut race = Box::pin(dials.race::<TokioRuntime, _, _>(
         &mut active,
-        deadline(),
+        deadline(&pool),
         None::<&ConnectionObservationOwner>,
         observe,
         |addr, ticket| {
@@ -447,7 +453,7 @@ async fn tokio_full_or_negotiating_members_cannot_be_dialed_as_alternates() {
     let result = dials
         .race::<TokioRuntime, (), _>(
             &mut active,
-            deadline(),
+            deadline(&pool),
             None::<&ConnectionObservationOwner>,
             observe,
             |addr, _| {
@@ -499,7 +505,7 @@ async fn tokio_only_transport_failures_can_switch_addresses() {
         let result = dials
             .race::<TokioRuntime, (), _>(
                 &mut active,
-                deadline(),
+                deadline(&pool),
                 None::<&ConnectionObservationOwner>,
                 observe,
                 |addr, _| {
@@ -526,9 +532,9 @@ async fn tokio_only_a_connect_timeout_charges_a_pending_syn_before_warm_fallback
         let (mut dials, mut active) = cold(&pool, &key).await;
         let short = Duration::from_millis(50);
         let budget = if request_first {
-            AttemptTimeouts::for_runtime::<TokioRuntime>(Some(Duration::from_secs(2)), Some(short))
+            AttemptTimeouts::with_clock(pool.clock(), Some(Duration::from_secs(2)), Some(short))
         } else {
-            AttemptTimeouts::for_runtime::<TokioRuntime>(Some(short), None)
+            AttemptTimeouts::with_clock(pool.clock(), Some(short), None)
         }
         .start_connection();
         let failures = Mutex::new(Vec::new());
@@ -580,7 +586,7 @@ async fn tokio_a_fast_failure_waits_for_disposal_before_reusing_the_only_physica
     let retained = Mutex::new(None);
     let mut race = Box::pin(dials.race::<TokioRuntime, _, _>(
         &mut active,
-        deadline(),
+        deadline(&pool),
         None::<&ConnectionObservationOwner>,
         observe,
         |addr, ticket| {
@@ -634,7 +640,7 @@ async fn tokio_fast_failure_can_claim_idle_h1_but_fresh_requests_never_do() {
         let result = dials
             .race::<TokioRuntime, (), _>(
                 &mut active,
-                deadline(),
+                deadline(&pool),
                 None::<&ConnectionObservationOwner>,
                 observe,
                 |addr, _| {
@@ -680,7 +686,7 @@ async fn tokio_returning_a_sender_wakes_an_alternate_at_the_physical_cap() {
         let (connector, mut rx) = Controlled::new(b.address);
         let mut race = Box::pin(dials.race::<TokioRuntime, _, _>(
             &mut active,
-            deadline(),
+            deadline(&pool),
             None::<&ConnectionObservationOwner>,
             observe,
             |addr, ticket| connect_send::<TokioRuntime, _>(&connector, addr, None, ticket),
@@ -738,7 +744,7 @@ async fn tokio_fast_failure_reselects_if_the_warm_sender_was_taken() {
     let fail = Notify::new();
     let mut race = Box::pin(dials.race::<TokioRuntime, _, _>(
         &mut active,
-        deadline(),
+        deadline(&pool),
         None::<&ConnectionObservationOwner>,
         observe,
         |addr, _| {
@@ -787,7 +793,7 @@ async fn tokio_handshake_failover_releases_a_refused_h1_follower_before_reselect
     let result = dials
         .race::<TokioRuntime, (), _>(
             &mut active,
-            deadline(),
+            deadline(&pool),
             None::<&ConnectionObservationOwner>,
             observe,
             |addr, _| {
@@ -801,7 +807,7 @@ async fn tokio_handshake_failover_releases_a_refused_h1_follower_before_reselect
     drop(active);
     assert!(
         dials
-            .wait_for_failover::<TokioRuntime>(deadline())
+            .wait_for_failover::<TokioRuntime>(deadline(&pool))
             .await
             .unwrap()
     );
@@ -829,7 +835,7 @@ async fn tokio_h1_redial_keeps_the_original_negotiation_until_established() {
         let result = dials
             .race::<TokioRuntime, _, _>(
                 &mut active,
-                deadline(),
+                deadline(&pool),
                 None::<&ConnectionObservationOwner>,
                 observe,
                 |addr, _| ready(Ok(addr)),
@@ -856,7 +862,7 @@ async fn tokio_withdrawal_rechecks_warm_capacity_before_another_cold_dial() {
     pool.publish_members(&key.origin, &[a, c, d]);
     let mut race = Box::pin(dials.race::<TokioRuntime, (), _>(
         &mut active,
-        deadline(),
+        deadline(&pool),
         None::<&ConnectionObservationOwner>,
         observe,
         |addr, _| {
@@ -878,9 +884,8 @@ async fn tokio_request_deadline_wakes_a_dial_waiting_on_middleware() {
     let key = key();
     pool.publish_members(&key.origin, &[member(1, 1)]);
     let (mut dials, mut active) = cold(&pool, &key).await;
-    let budget =
-        AttemptTimeouts::for_runtime::<TokioRuntime>(None, Some(Duration::from_millis(50)))
-            .start_connection();
+    let budget = AttemptTimeouts::with_clock(pool.clock(), None, Some(Duration::from_millis(50)))
+        .start_connection();
     let race = dials.race::<TokioRuntime, (), _>(
         &mut active,
         budget,
@@ -913,7 +918,7 @@ async fn tokio_handshake_failover_skips_a_refused_peer_that_becomes_warm_mid_rac
     let result = dials
         .race::<TokioRuntime, (), _>(
             &mut active,
-            deadline(),
+            deadline(&pool),
             None::<&ConnectionObservationOwner>,
             observe,
             |addr, _| {
@@ -970,7 +975,7 @@ async fn tokio_handshake_failover_rejects_terminal_errors_with_transport_causes(
         observation.run().await;
         assert!(
             !dials
-                .wait_for_failover::<TokioRuntime>(deadline())
+                .wait_for_failover::<TokioRuntime>(deadline(&pool))
                 .await
                 .unwrap()
         );
@@ -1006,8 +1011,7 @@ async fn tokio_handshake_failover_requires_its_own_receipt_and_original_deadline
             Disposal::RequestTimeout => (None, Some(limit)),
             _ => (Some(limit), None),
         };
-        let budget =
-            AttemptTimeouts::for_runtime::<TokioRuntime>(connect, request).start_connection();
+        let budget = AttemptTimeouts::with_clock(pool.clock(), connect, request).start_connection();
         advance(Duration::from_millis(900)).await;
         dials.tcp_setup_failed(
             candidate.physical_id(),
@@ -1065,7 +1069,7 @@ async fn tokio_handshake_failover_keeps_tried_generations_out_of_fifo_and_warm_r
     let second = establish(&pool, &key, b, make_h2_conn().await).await;
     let mut failover = TcpFailover::default();
     failover.tried.record((&a).into(), DialOutcome::Failed);
-    let mut budget = deadline();
+    let mut budget = deadline(&pool);
     let mut next = pin!(pool.acquire_tcp::<TokioRuntime>(
         &key,
         TcpReuse::Balanced {
@@ -1101,7 +1105,7 @@ async fn tokio_handshake_failover_accepts_a_new_generation_but_preserves_dial_sp
     let mut failover = TcpFailover::default();
     failover.tried.setup_failed((&a).into(), pool.now());
     let mut budget =
-        AttemptTimeouts::for_runtime::<TokioRuntime>(Some(Duration::from_millis(5)), None)
+        AttemptTimeouts::with_clock(pool.clock(), Some(Duration::from_millis(5)), None)
             .start_connection();
     pool.publish_members(&key.origin, &[a]);
     pool.publish_members(&key.origin, &[]);
@@ -1152,7 +1156,7 @@ async fn reselect(
             reuse: true,
             auto_h1: None,
         },
-        &mut deadline(),
+        &mut deadline(pool),
         None,
     )
     .await
@@ -1176,7 +1180,7 @@ async fn tokio_handshake_failover_exhausts_a_redial_dropped_by_another_candidate
     let outcome = dials
         .race::<TokioRuntime, _, _>(
             &mut active,
-            deadline(),
+            deadline(&pool),
             None::<&ConnectionObservationOwner>,
             observe,
             |addr, ticket| {
@@ -1218,7 +1222,7 @@ async fn tokio_handshake_failover_consumes_the_last_dial_even_on_withdrawal() {
         let outcome = dials
             .race::<TokioRuntime, (), _>(
                 &mut active,
-                deadline(),
+                deadline(&pool),
                 None::<&ConnectionObservationOwner>,
                 observe,
                 |_, ticket| {

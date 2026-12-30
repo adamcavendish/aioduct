@@ -1,10 +1,14 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use http::uri::{Authority, Scheme};
 
+use crate::clock::LazyMonoClock;
+#[cfg(test)]
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
 use crate::pool::ProxyRoute;
 
 const DEFAULT_PROBE_TTL: Duration = Duration::from_secs(300);
@@ -54,7 +58,7 @@ struct H2cEndpointState {
     generation: u64,
     active_generation: u64,
     capability: Option<H2cCapability>,
-    observed_at: Instant,
+    observed_at: MonoTime,
     active_probes: usize,
     active_fallbacks: usize,
 }
@@ -239,38 +243,38 @@ pub(crate) enum H2cProbeAction {
 pub(crate) struct H2cProbeCache {
     inner: Arc<Mutex<H2cProbeCacheState>>,
     ttl: Duration,
-    now: fn() -> Instant,
+    clock: LazyMonoClock,
 }
 
 impl H2cProbeCache {
-    #[cfg(any(test, feature = "__fuzz"))]
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
-        Self::new_with_clock(Instant::now)
+        Self::new_with_clock(MonoClock::system())
     }
 
-    pub(crate) fn new_with_clock(now: fn() -> Instant) -> Self {
-        Self::with_ttl_and_clock(DEFAULT_PROBE_TTL, now)
+    pub(crate) fn new_with_clock(clock: impl Into<LazyMonoClock>) -> Self {
+        Self::with_ttl_and_clock(DEFAULT_PROBE_TTL, clock)
     }
 
     #[cfg(test)]
     pub(crate) fn with_ttl(ttl: Duration) -> Self {
-        Self::with_ttl_and_clock(ttl, Instant::now)
+        Self::with_ttl_and_clock(ttl, MonoClock::system())
     }
 
-    pub(crate) fn with_ttl_and_clock(ttl: Duration, now: fn() -> Instant) -> Self {
+    pub(crate) fn with_ttl_and_clock(ttl: Duration, clock: impl Into<LazyMonoClock>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(H2cProbeCacheState {
                 endpoints: HashMap::new(),
                 next_generation: 1,
             })),
             ttl,
-            now,
+            clock: clock.into(),
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn with_clock(mut self, now: fn() -> Instant) -> Self {
-        self.now = now;
+    pub(crate) fn with_clock(mut self, clock: impl Into<LazyMonoClock>) -> Self {
+        self.clock = clock.into();
         self
     }
 
@@ -284,7 +288,12 @@ impl H2cProbeCache {
             return None;
         };
         let entry = state.endpoints.get(key)?;
-        if (self.now)().saturating_duration_since(entry.observed_at) >= self.ttl {
+        if self
+            .clock
+            .now()
+            .saturating_duration_since(entry.observed_at)
+            >= self.ttl
+        {
             return None;
         }
         entry
@@ -302,16 +311,19 @@ impl H2cProbeCache {
         let Ok(state) = self.inner.lock() else {
             return false;
         };
-        let now = (self.now)();
-        state.endpoints.get(endpoint).is_some_and(|entry| {
-            now.saturating_duration_since(entry.observed_at) < self.ttl
-                && entry.generation == entry.active_generation
-                && match entry.capability {
-                    Some(H2cCapability::SupportsH2c) => false,
-                    Some(H2cCapability::H1Only) => true,
-                    None => entry.active_fallbacks > 0,
-                }
-        })
+        let Some(entry) = state.endpoints.get(endpoint) else {
+            return false;
+        };
+        self.clock
+            .now()
+            .saturating_duration_since(entry.observed_at)
+            < self.ttl
+            && entry.generation == entry.active_generation
+            && match entry.capability {
+                Some(H2cCapability::SupportsH2c) => false,
+                Some(H2cCapability::H1Only) => true,
+                None => entry.active_fallbacks > 0,
+            }
     }
 
     //= references/rfc/rfc9113.txt#section-3
@@ -335,7 +347,7 @@ impl H2cProbeCache {
         let Ok(mut state) = self.inner.lock() else {
             return H2cProbeAction::Probe(Box::new(H2cProbeToken::detached(key)));
         };
-        let now = (self.now)();
+        let now = self.clock.now();
         if state.endpoints.get(&key).is_some_and(|entry| {
             entry.active_probes == 0
                 && now.saturating_duration_since(entry.observed_at) < self.ttl
@@ -396,7 +408,7 @@ impl H2cProbeCache {
             token.phase = ProbePhase::FallingBack;
             entry.active_fallbacks += 1;
         }
-        Self::publish_observation(&mut state, token, None, self.ttl, (self.now)());
+        Self::publish_observation(&mut state, token, None, self.ttl, self.clock.now());
     }
 
     pub(crate) fn confirm_h1_endpoint(&self, token: H2cProbeToken) {
@@ -408,7 +420,7 @@ impl H2cProbeCache {
             return;
         }
         if let Ok(mut state) = self.inner.lock() {
-            Self::publish_observation(&mut state, &token, capability, self.ttl, (self.now)());
+            Self::publish_observation(&mut state, &token, capability, self.ttl, self.clock.now());
             Self::finish_probe(&mut state, &token);
         }
         token.phase = ProbePhase::Finished;
@@ -419,7 +431,7 @@ impl H2cProbeCache {
         token: &H2cProbeToken,
         capability: Option<H2cCapability>,
         ttl: Duration,
-        now: Instant,
+        now: MonoTime,
     ) {
         let Some(entry) = state.endpoints.get_mut(&token.key) else {
             return;
@@ -460,7 +472,7 @@ impl H2cProbeCache {
         state: &mut H2cProbeCacheState,
         key: &H2cEndpointKey,
         ttl: Duration,
-        now: Instant,
+        now: MonoTime,
     ) {
         if state.endpoints.len() > EXPIRED_EVICTION_THRESHOLD {
             state.endpoints.retain(|_, entry| {
@@ -483,7 +495,7 @@ impl H2cProbeCache {
             }
             return;
         }
-        let mut inactive: Vec<(Instant, H2cEndpointKey)> = state
+        let mut inactive: Vec<(MonoTime, H2cEndpointKey)> = state
             .endpoints
             .iter()
             .filter(|(_, entry)| entry.active_probes == 0)
@@ -501,7 +513,7 @@ impl H2cProbeCache {
 pub(crate) mod fuzz_harness {
     use std::cell::Cell;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use http::uri::{Authority, Scheme};
 
@@ -509,30 +521,25 @@ pub(crate) mod fuzz_harness {
         H2cEndpointKey, H2cProbeAction, H2cProbeCache, H2cProbeKey, H2cProbeToken,
         MAX_CACHE_ENTRIES,
     };
+    use crate::clock::MonoClock;
+    use crate::core::time::MonoTime;
     use crate::pool::ProxyRoute;
 
     thread_local! {
-        static H2C_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
+        static H2C_CLOCK: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
     }
 
-    fn fuzz_now() -> Instant {
-        H2C_CLOCK.with(|cell| {
-            let current = cell.get().unwrap_or_else(Instant::now);
-            cell.set(Some(current));
-            current
-        })
+    fn fuzz_now() -> MonoTime {
+        H2C_CLOCK.with(Cell::get)
     }
 
     fn reset_clock() {
-        H2C_CLOCK.with(|cell| cell.set(Some(Instant::now())));
+        H2C_CLOCK.with(|cell| cell.set(MonoTime::ZERO));
     }
 
     fn advance_clock(delta: Duration) {
         H2C_CLOCK.with(|cell| {
-            let base = cell.get().unwrap_or_else(Instant::now);
-            if let Some(next) = base.checked_add(delta) {
-                cell.set(Some(next));
-            }
+            cell.set(cell.get().saturating_add(delta));
         });
     }
 
@@ -633,7 +640,7 @@ pub(crate) mod fuzz_harness {
     pub fn run_h2c_probe_sequence(ttl_ms: u64, ops: &[FuzzH2cOp]) {
         reset_clock();
         let ttl = Duration::from_millis(ttl_ms.clamp(1, 60_000));
-        let cache = H2cProbeCache::with_ttl_and_clock(ttl, fuzz_now);
+        let cache = H2cProbeCache::with_ttl_and_clock(ttl, MonoClock::from_mono_fn(fuzz_now));
         let mut tokens: Vec<H2cProbeToken> = Vec::new();
 
         for &op in ops.iter().take(64) {
@@ -722,7 +729,6 @@ pub(crate) mod fuzz_harness {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::RuntimeCompletion;
     use crate::runtime::fake::FakeRuntime;
 
     fn authority(s: &str) -> Authority {
@@ -810,8 +816,8 @@ mod tests {
     #[test]
     fn expired_entry_returns_none() {
         FakeRuntime::enter(|rt| {
-            let cache =
-                H2cProbeCache::with_ttl(Duration::from_millis(50)).with_clock(FakeRuntime::now);
+            let cache = H2cProbeCache::with_ttl(Duration::from_millis(50))
+                .with_clock(MonoClock::for_runtime::<FakeRuntime>());
             let key = direct_endpoint("expired.example.com:80", "127.0.0.1:80");
             record_h2c(&cache, key.clone());
             assert_eq!(cache.lookup_endpoint(&key), Some(true));
@@ -825,8 +831,8 @@ mod tests {
     #[test]
     fn expired_h1_only_returns_none() {
         FakeRuntime::enter(|rt| {
-            let cache =
-                H2cProbeCache::with_ttl(Duration::from_millis(50)).with_clock(FakeRuntime::now);
+            let cache = H2cProbeCache::with_ttl(Duration::from_millis(50))
+                .with_clock(MonoClock::for_runtime::<FakeRuntime>());
             let key = direct_endpoint("expired.example.com:80", "127.0.0.1:80");
             record_h1(&cache, key.clone());
             assert!(cache.can_follow_h1(&key));
@@ -847,8 +853,8 @@ mod tests {
     #[test]
     fn expired_h1_can_be_reprobed_as_h2c() {
         FakeRuntime::enter(|rt| {
-            let cache =
-                H2cProbeCache::with_ttl(Duration::from_millis(50)).with_clock(FakeRuntime::now);
+            let cache = H2cProbeCache::with_ttl(Duration::from_millis(50))
+                .with_clock(MonoClock::for_runtime::<FakeRuntime>());
             let key = direct_endpoint("host.com:80", "127.0.0.1:80");
             record_h1(&cache, key.clone());
             assert_eq!(cache.lookup_endpoint(&key), Some(false));
@@ -941,6 +947,7 @@ mod tests {
     #[test]
     fn evicts_expired_when_over_capacity() {
         let cache = H2cProbeCache::with_ttl(Duration::from_millis(1));
+        let past = cache.clock.now().minus(Duration::from_millis(10));
         {
             let mut state = cache.inner.lock().unwrap();
             for i in 0..66 {
@@ -950,7 +957,7 @@ mod tests {
                         generation: i + 1,
                         active_generation: 0,
                         capability: Some(H2cCapability::SupportsH2c),
-                        observed_at: Instant::now() - Duration::from_millis(10),
+                        observed_at: past,
                         active_probes: 0,
                         active_fallbacks: 0,
                     },
@@ -1168,8 +1175,8 @@ mod tests {
     #[test]
     fn overlapping_h1_can_replace_expired_h2_confirmation() {
         FakeRuntime::enter(|rt| {
-            let cache =
-                H2cProbeCache::with_ttl(Duration::from_millis(50)).with_clock(FakeRuntime::now);
+            let cache = H2cProbeCache::with_ttl(Duration::from_millis(50))
+                .with_clock(MonoClock::for_runtime::<FakeRuntime>());
             let key = direct_endpoint("expired-race.example:80", "127.0.0.1:80");
 
             let h2 = begin_probe(&cache, key.clone());
@@ -1402,7 +1409,7 @@ mod tests {
         let active_key = direct_endpoint("active.example:80", "127.0.0.1:80");
         let active_token = begin_probe(&cache, active_key.clone());
 
-        let now = Instant::now();
+        let now = cache.clock.now();
         let oldest_inactive = direct_endpoint("inactive-0.example:80", "127.0.0.2:80");
         let newest_inactive = direct_endpoint(
             &format!("inactive-{}.example:80", MAX_CACHE_ENTRIES - 2),
@@ -1413,7 +1420,7 @@ mod tests {
             // Backdate the active entry so it has the oldest timestamp of all;
             // capacity eviction must still keep it alive while active_probes > 0.
             state.endpoints.get_mut(&active_key).unwrap().observed_at =
-                now - Duration::from_secs(100);
+                now.minus(Duration::from_secs(100));
             for i in 0..(MAX_CACHE_ENTRIES - 1) {
                 let key = direct_endpoint(&format!("inactive-{i}.example:80"), "127.0.0.2:80");
                 state.endpoints.insert(
@@ -1422,7 +1429,8 @@ mod tests {
                         generation: (i + 2) as u64,
                         active_generation: (i + 2) as u64,
                         capability: Some(H2cCapability::SupportsH2c),
-                        observed_at: now - Duration::from_millis((MAX_CACHE_ENTRIES - i) as u64),
+                        observed_at: now
+                            .minus(Duration::from_millis((MAX_CACHE_ENTRIES - i) as u64)),
                         active_probes: 0,
                         active_fallbacks: 0,
                     },
@@ -1446,5 +1454,23 @@ mod tests {
 
         cache.confirm_h2c_endpoint(active_token);
         assert_eq!(cache.lookup_endpoint(&active_key), Some(true));
+    }
+
+    #[test]
+    fn can_follow_h1_miss_performs_zero_clock_reads() {
+        use crate::runtime::fake::FakeRuntime;
+
+        FakeRuntime::enter(|rt| {
+            let clock = crate::clock::LazyMonoClock::for_runtime::<FakeRuntime>();
+            let cache = H2cProbeCache::new_with_clock(clock);
+            let missing = direct_endpoint("miss.example:80", "127.0.0.1:80");
+            let reads_before = rt.mono_reads();
+            assert!(!cache.can_follow_h1(&missing));
+            assert_eq!(
+                rt.mono_reads(),
+                reads_before,
+                "can_follow_h1 miss must not read or anchor the monotonic clock"
+            );
+        });
     }
 }

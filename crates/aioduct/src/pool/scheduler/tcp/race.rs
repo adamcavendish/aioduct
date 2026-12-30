@@ -50,8 +50,8 @@ async fn within_budget<R: RuntimeCompletion, F: Future>(
     future: F,
 ) -> Result<F::Output, AioductError> {
     let guarded = budget.before_dispatch(future);
-    match budget.end {
-        Some(end) => RaceDeadline::<R, _>::new(end, guarded)
+    match budget.clock_and_end() {
+        Some((clock, end)) => RaceDeadline::<R, _>::new(clock, end, guarded)
             .await
             .unwrap_or_else(|| Err(budget.timeout_error())),
         None => guarded.await,
@@ -87,12 +87,15 @@ struct PendingSetup<'a, B> {
     dials: &'a DialCandidates<PooledConnection<B>>,
     id: PhysicalId,
     quic: Option<&'a TransportControl>,
-    end: Option<MonoTime>,
+    connect_deadline: Option<(MonoClock, MonoTime)>,
 }
 
 impl<B> Drop for PendingSetup<'_, B> {
     fn drop(&mut self) {
-        if self.end.is_some_and(|end| self.dials.pool.now() >= end) {
+        if self
+            .connect_deadline
+            .is_some_and(|(clock, end)| clock.now() >= end)
+        {
             if self.quic.is_some_and(TransportControl::in_local_setup) {
                 return;
             }
@@ -203,14 +206,15 @@ impl<B> DialCandidates<PooledConnection<B>> {
         deadline: ConnectionDeadline,
     ) -> Result<bool, AioductError> {
         self.pool.assert_runtime::<R>();
+        #[cfg(debug_assertions)]
+        self.pool
+            .clock_for_runtime::<R>()
+            .assert_same_timeline(deadline.clock());
         let Some(&id) = self.failed_setup.get() else {
             return Ok(false);
         };
-        within_budget::<R, _>(
-            deadline.acquisition_deadline(),
-            self.wait_for_release(id, Release::Disposed),
-        )
-        .await
+        let budget = deadline.acquisition_deadline();
+        within_budget::<R, _>(budget, self.wait_for_release(id, Release::Disposed)).await
     }
 
     /// Setup belongs to the selected generation. A stalled QUIC, TLS or h2c
@@ -240,18 +244,17 @@ impl<B> DialCandidates<PooledConnection<B>> {
         // If both wake together, stop before polling a withdrawn transport.
         // Once setup reports an error, preserve it (including TLS failures).
         // A success is still subject to the atomic first claim in attach().
-        let clock = self.pool.clock_for_runtime::<R>();
         let mut pending = PendingSetup {
             dials: self,
             id,
             quic,
-            end: deadline.connect_end().map(|end| clock.at(end)),
+            connect_deadline: deadline.connect_clock_and_end(),
         };
         let result = match select(pin!(self.withdrawn::<R>(member)), pin!(setup)).await {
             Either::Left(_) => None,
             Either::Right((result, _)) => Some(result),
         };
-        pending.end = None;
+        pending.connect_deadline = None;
         result
     }
 }
@@ -707,6 +710,10 @@ impl<B> DialCandidates<PooledConnection<B>> {
         #[cfg(test)] report: impl Fn(SocketAddr, u64, io::ErrorKind),
     ) -> Result<BalancedDial<B, S>, AioductError> {
         self.pool.assert_runtime::<R>();
+        #[cfg(debug_assertions)]
+        self.pool
+            .clock_for_runtime::<R>()
+            .assert_same_timeline(deadline.clock());
         let Some(first) = self.member else {
             return Ok(BalancedDial::Reroute);
         };
@@ -742,7 +749,7 @@ impl<B> DialCandidates<PooledConnection<B>> {
                 |_| true,
             )
         };
-        let connect_end = budget.connect_end().map(|end| clock.at(end));
+        let connect_end = budget.connect_end();
         let track = fallback || order.len() > 1 || connect_end.is_some();
         // An H1 redial leaves the original h2c negotiation on the active
         // request until establishment succeeds or the request drops.

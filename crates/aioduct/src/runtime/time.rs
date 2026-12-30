@@ -280,6 +280,7 @@ impl<R: RuntimeCompletion> SleepUntil<R> {
     }
 
     /// Return the absolute monotonic deadline of this timer.
+    #[cfg(test)]
     pub(crate) const fn deadline(&self) -> Instant {
         self.end
     }
@@ -329,6 +330,20 @@ impl<R: RuntimeCompletion> SleepUntilMono<R> {
     /// Create a timer resolving once `duration` has elapsed since `R::now()`.
     pub(crate) fn after(duration: Duration) -> Self {
         Self::after_from(R::now(), duration)
+    }
+
+    /// Return `true` if `R::now()` mapped onto this timer's timeline has
+    /// already reached or passed `self.end`.
+    #[inline]
+    pub(crate) fn is_elapsed(&self) -> bool {
+        self.timeline.at(R::now()) >= self.end
+    }
+
+    /// Return the target [`MonoTime`] deadline of this timer.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) const fn deadline(&self) -> MonoTime {
+        self.end
     }
 }
 
@@ -425,24 +440,30 @@ impl<R: RuntimeCompletion> Future for DeadlineSleep<R> {
 }
 
 pin_project! {
-    /// Race a future `F` against an absolute monotonic `deadline` on runtime
-    /// `R`, returning `None` if `deadline` has already elapsed or elapses
-    /// before `F` completes.
+    /// Race a future `F` against a [`MonoTime`] deadline anchored to a
+    /// [`MonoClock`] on runtime `R`, returning `None` if `end` has already
+    /// elapsed or elapses before `F` completes.
     #[must_use = "futures do nothing unless you `.await` or poll them"]
     pub(crate) struct RaceDeadline<R: RuntimeCompletion, F> {
         #[pin]
         fut: F,
         #[pin]
-        timer: SleepUntil<R>,
+        timer: SleepUntilMono<R>,
     }
 }
 
 impl<R: RuntimeCompletion, F: Future> RaceDeadline<R, F> {
-    /// Create a race between `fut` and `deadline` on runtime `R`.
-    pub(crate) const fn new(deadline: Instant, fut: F) -> Self {
+    /// Create a race between `fut` and `end` anchored to `clock` on runtime `R`.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if `clock` was not created for runtime `R`, and
+    /// panics in all builds if called on a pure virtual clock created via
+    /// [`MonoClock::from_mono_fn`].
+    pub(crate) fn new(clock: MonoClock, end: MonoTime, fut: F) -> Self {
         Self {
             fut,
-            timer: SleepUntil::new(deadline),
+            timer: clock.sleep_until::<R>(end),
         }
     }
 }
@@ -452,7 +473,7 @@ impl<R: RuntimeCompletion, F: Future> Future for RaceDeadline<R, F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        if R::now() >= this.timer.deadline() {
+        if this.timer.is_elapsed() {
             return Poll::Ready(None);
         }
         if let Poll::Ready(output) = this.fut.poll(cx) {
@@ -537,29 +558,36 @@ mod tests {
     #[test]
     fn race_deadline_handles_expired_ready_and_timeout_outcomes() {
         FakeRuntime::enter(|rt| {
-            let start = FakeRuntime::now();
+            let clock = MonoClock::for_runtime::<FakeRuntime>();
+            let start = clock.now();
 
             // Already-expired deadline returns None without polling the future.
             let polled = Rc::new(Cell::new(false));
             let polled_inner = Rc::clone(&polled);
-            let expired = rt.block_on(RaceDeadline::<FakeRuntime, _>::new(start, async move {
-                polled_inner.set(true);
-                42
-            }));
+            let expired = rt.block_on(RaceDeadline::<FakeRuntime, _>::new(
+                clock,
+                start,
+                async move {
+                    polled_inner.set(true);
+                    42
+                },
+            ));
             assert_eq!(expired, None);
             assert!(!polled.get());
 
             // Ready future wins before deadline.
             let won = rt.block_on(RaceDeadline::<FakeRuntime, _>::new(
-                FakeRuntime::now() + Duration::from_secs(10),
+                clock,
+                clock.now().plus(Duration::from_secs(10)),
                 async { 99 },
             ));
             assert_eq!(won, Some(99));
             assert_eq!(rt.pending_timers(), 0);
 
             // Pending future loses when virtual time reaches deadline.
-            let end = FakeRuntime::now() + Duration::from_secs(3);
+            let end = clock.now().plus(Duration::from_secs(3));
             let mut race = pin!(RaceDeadline::<FakeRuntime, _>::new(
+                clock,
                 end,
                 std::future::pending::<u32>(),
             ));
@@ -572,6 +600,20 @@ mod tests {
 
             rt.advance(Duration::from_secs(1));
             assert_eq!(race.as_mut().poll(&mut cx), Poll::Ready(None));
+            assert_eq!(rt.pending_timers(), 0);
+
+            // Far-future `MonoTime::MAX` parks cleanly across segments without
+            // panicking or completing early.
+            {
+                let mut far_race = pin!(RaceDeadline::<FakeRuntime, _>::new(
+                    clock,
+                    MonoTime::MAX,
+                    std::future::pending::<u32>(),
+                ));
+                assert!(far_race.as_mut().poll(&mut cx).is_pending());
+                rt.advance(super::MAX_SLEEP_SEGMENT);
+                assert!(far_race.as_mut().poll(&mut cx).is_pending());
+            }
             assert_eq!(rt.pending_timers(), 0);
         });
     }
@@ -725,8 +767,10 @@ mod tests {
         // the same poll and returns `None`.
         FakeRuntime::enter(|rt| {
             let clock = rt.clock();
-            let deadline = FakeRuntime::now() + Duration::from_secs(2);
+            let mono_clock = MonoClock::for_runtime::<FakeRuntime>();
+            let deadline = mono_clock.now().plus(Duration::from_secs(2));
             let mut race = pin!(RaceDeadline::<FakeRuntime, _>::new(
+                mono_clock,
                 deadline,
                 std::future::poll_fn(move |_| {
                     clock.advance(Duration::from_secs(2));
@@ -906,11 +950,17 @@ mod tests {
         assert_eq!(TokioRuntime::now(), end);
         assert!(polls.load(Ordering::SeqCst) <= 2);
 
-        let race_end = TokioRuntime::now() + Duration::from_secs(30);
-        let outcome =
-            RaceDeadline::<TokioRuntime, _>::new(race_end, std::future::pending::<()>()).await;
+        let mono_clock = MonoClock::for_runtime::<TokioRuntime>();
+        let race_start = TokioRuntime::now();
+        let race_end = mono_clock.now().plus(Duration::from_secs(30));
+        let outcome = RaceDeadline::<TokioRuntime, _>::new(
+            mono_clock,
+            race_end,
+            std::future::pending::<()>(),
+        )
+        .await;
         assert_eq!(outcome, None);
-        assert_eq!(TokioRuntime::now(), race_end);
+        assert_eq!(TokioRuntime::now(), race_start + Duration::from_secs(30));
 
         // `DeadlineSleep::after(Duration::MAX)` must NOT complete early after
         // Tokio's internal 30-year `safe_delay` cap (advance 31 years).
@@ -933,13 +983,69 @@ mod tests {
 
         let target = MonoTime::ZERO.plus(Duration::from_millis(25));
         let mut sleep = pin!(clock.sleep_until::<R>(target));
+        assert_eq!(sleep.deadline(), target);
+        assert!(!sleep.is_elapsed());
         let mut cx = Context::from_waker(Waker::noop());
         assert!(sleep.as_mut().poll(&mut cx).is_pending());
         rt.advance(Duration::from_millis(24));
+        assert!(!sleep.is_elapsed());
         assert!(sleep.as_mut().poll(&mut cx).is_pending());
         rt.advance(Duration::from_millis(1));
+        assert!(sleep.is_elapsed());
         assert!(sleep.as_mut().poll(&mut cx).is_ready());
         assert_eq!(clock.now(), target);
+
+        // `to_instant_clamped` round-trips exact points and clamps monotonically on overflow.
+        assert_eq!(clock.to_instant_clamped(target), R::now());
+        assert!(clock.to_instant_clamped(MonoTime::MAX) >= R::now());
+        clock.assert_same_timeline(clock);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MonoClock instances must share one monotonic Timeline")]
+    fn mono_clock_detects_different_timeline_origins_in_debug_builds() {
+        FakeRuntime::enter(|rt| {
+            let a = MonoClock::for_runtime::<FakeRuntime>();
+            rt.advance(Duration::from_millis(1));
+            let b = MonoClock::for_runtime::<FakeRuntime>();
+            a.assert_same_timeline(b);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MonoClock instances must belong to the same RuntimeCompletion")]
+    fn mono_clock_detects_different_runtimes_in_same_timeline_check() {
+        FakeRuntime::enter(|_| {
+            let a = MonoClock::for_runtime::<FakeRuntime>();
+            let b = MonoClock::for_runtime::<FakeLocalRuntime>();
+            a.assert_same_timeline(b);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MonoClock instances must share one monotonic Timeline")]
+    fn mono_clock_detects_system_vs_runtime_in_same_timeline_check() {
+        FakeRuntime::enter(|_| {
+            let a = MonoClock::system();
+            let b = MonoClock::for_runtime::<FakeRuntime>();
+            a.assert_same_timeline(b);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "virtual MonoClock instances must share one virtual clock function")]
+    fn mono_clock_detects_distinct_virtual_clock_fns_in_same_timeline_check() {
+        fn clock_a() -> MonoTime {
+            MonoTime::ZERO
+        }
+        fn clock_b() -> MonoTime {
+            MonoTime::ZERO.plus(Duration::from_secs(1))
+        }
+        MonoClock::from_mono_fn(clock_a).assert_same_timeline(MonoClock::from_mono_fn(clock_b));
     }
 
     #[test]

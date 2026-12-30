@@ -31,8 +31,10 @@ fn addr(value: &str) -> SocketAddr {
 }
 
 fn empty_core() -> HttpEngineCore<()> {
+    let clock = crate::clock::LazyMonoClock::fixed(crate::clock::MonoClock::system());
     HttpEngineCore {
-        pool: ConnectionPool::new(),
+        clock: clock.clone(),
+        pool: ConnectionPool::from_lazy_clock(clock.clone()),
         wall_now: std::time::SystemTime::now,
         fill_random: crate::entropy::fill_os_random,
         base_url: None,
@@ -77,7 +79,7 @@ fn empty_core() -> HttpEngineCore<()> {
         cache: None,
         hsts: None,
         adaptive_h2c: false,
-        h2c_probe_cache: H2cProbeCache::new(),
+        h2c_probe_cache: H2cProbeCache::new_with_clock(clock),
         connection_coalescing: false,
         sensitive_headers: HashSet::new(),
         #[cfg(feature = "rustls")]

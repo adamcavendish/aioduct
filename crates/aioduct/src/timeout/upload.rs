@@ -5,22 +5,23 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body::{Body, Frame, SizeHint};
 use parking_lot::Mutex;
 use pin_project_lite::pin_project;
 
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
 use crate::error::AioductError;
 use crate::runtime::RuntimeCompletion;
-use crate::runtime::time::DeadlineSleep;
 
 use super::TimeoutBodyMode;
 
 #[derive(Clone, Copy)]
 enum Progress {
-    Uploading(Instant),
+    Uploading(MonoTime),
     // The source timer runs inside request body observation. Let it report
     // the failure before Hyper turns it into a body error or stream reset.
     Producing,
@@ -29,7 +30,7 @@ enum Progress {
 }
 
 pub(crate) struct UploadProgress {
-    now: fn() -> Instant,
+    clock: MonoClock,
     duration: Duration,
     state: Mutex<Progress>,
     changed: event_listener::Event,
@@ -37,15 +38,17 @@ pub(crate) struct UploadProgress {
 
 impl UploadProgress {
     #[inline]
-    pub(crate) fn prepare_for_mode<R: RuntimeCompletion, M: TimeoutBodyMode>(
+    pub(crate) fn prepare_for_mode<M: TimeoutBodyMode>(
+        clock: MonoClock,
         request: http::Request<M::BoxBody>,
         version: http::Version,
         timeout: Option<Duration>,
     ) -> (http::Request<M::BoxBody>, Option<Arc<Self>>) {
-        Self::prepare::<R, _>(request, version, timeout, M::box_tracked_upload)
+        Self::prepare(clock, request, version, timeout, M::box_tracked_upload)
     }
 
-    fn prepare<R: RuntimeCompletion, B: Body>(
+    fn prepare<B: Body>(
+        clock: MonoClock,
         mut request: http::Request<B>,
         version: http::Version,
         timeout: Option<Duration>,
@@ -59,25 +62,26 @@ impl UploadProgress {
         }
         // An intact request returned before submission already owns the
         // wrapper. Exclude time spent acquiring its replacement connection.
-        if let Some(clock) = request.extensions().get::<Arc<Self>>().cloned() {
-            *clock.state.lock() = Progress::Uploading((clock.now)());
-            return (request, Some(clock));
+        if let Some(progress) = request.extensions().get::<Arc<Self>>().cloned() {
+            progress.clock.assert_same_timeline(clock);
+            *progress.state.lock() = Progress::Uploading(progress.clock.now());
+            return (request, Some(progress));
         }
-        let clock = Arc::new(Self {
-            now: R::now,
+        let progress = Arc::new(Self {
+            clock,
             duration,
-            state: Mutex::new(Progress::Uploading(R::now())),
+            state: Mutex::new(Progress::Uploading(clock.now())),
             changed: Default::default(),
         });
-        request.extensions_mut().insert(clock.clone());
+        request.extensions_mut().insert(progress.clone());
         let request = request.map(|inner| {
             wrap(TrackedUpload {
                 inner,
                 remaining: Bytes::new(),
-                clock: clock.clone(),
+                clock: progress.clone(),
             })
         });
-        (request, Some(clock))
+        (request, Some(progress))
     }
 
     fn record(&self, next: Progress) {
@@ -94,14 +98,16 @@ impl UploadProgress {
     }
 
     async fn expired<R: RuntimeCompletion>(&self) {
+        self.clock.assert_runtime::<R>();
         loop {
             let progress = *self.state.lock();
             match progress {
                 Progress::Uploading(at) => {
-                    let Some(sleep) = DeadlineSleep::<R>::for_elapsed(at, self.duration) else {
+                    let end = at.saturating_add(self.duration);
+                    if self.clock.now() >= end {
                         return;
-                    };
-                    sleep.await;
+                    }
+                    self.clock.sleep_until::<R>(end).await;
                 }
                 Progress::Producing => {
                     let changed = self.changed.listen();
@@ -193,7 +199,8 @@ impl<B: Body<Data = Bytes, Error = AioductError>> Body for TrackedUpload<B> {
         if this.remaining.is_empty() && this.inner.is_end_stream() {
             this.clock.record(Progress::Finished);
         } else if !data.is_empty() {
-            this.clock.record(Progress::Uploading((this.clock.now)()));
+            this.clock
+                .record(Progress::Uploading(this.clock.clock.now()));
         }
         Poll::Ready(Some(Ok(Frame::data(data))))
     }
@@ -226,6 +233,7 @@ mod tests {
     use http_body::{Body, Frame};
 
     use super::{TrackedUpload, UploadProgress};
+    use crate::clock::MonoClock;
     use crate::error::AioductError;
     use crate::runtime::RuntimeCompletion;
     use crate::runtime::fake::FakeRuntime;
@@ -248,6 +256,7 @@ mod tests {
     #[test]
     fn upload_progress_tracks_virtual_clock_resets_on_progress_and_times_out_on_stall() {
         FakeRuntime::enter(|rt| {
+            let mono_clock = MonoClock::for_runtime::<FakeRuntime>();
             let start = FakeRuntime::now();
             let body = QueueBody {
                 frames: VecDeque::from([
@@ -257,7 +266,8 @@ mod tests {
             };
             let req = http::Request::new(body);
             let mut tracked_slot: Option<TrackedUpload<QueueBody>> = None;
-            let (mut req, clock) = UploadProgress::prepare::<FakeRuntime, _>(
+            let (mut req, clock) = UploadProgress::prepare(
+                mono_clock,
                 req,
                 http::Version::HTTP_11,
                 Some(Duration::from_secs(5)),
@@ -303,7 +313,8 @@ mod tests {
             // same virtual clock without re-wrapping.
             rt.advance(Duration::from_secs(2)); // t = 10s
             let reset_at = FakeRuntime::now();
-            let (reprepared, clock) = UploadProgress::prepare::<FakeRuntime, _>(
+            let (reprepared, clock) = UploadProgress::prepare(
+                mono_clock,
                 std::mem::replace(
                     &mut req,
                     http::Request::new(QueueBody {
@@ -342,7 +353,9 @@ mod tests {
             };
             let req = http::Request::new(body);
             let mut tracked_slot: Option<TrackedUpload<QueueBody>> = None;
-            let (_req, clock) = UploadProgress::prepare::<FakeRuntime, _>(
+            let mono_clock = MonoClock::for_runtime::<FakeRuntime>();
+            let (_req, clock) = UploadProgress::prepare(
+                mono_clock,
                 req,
                 http::Version::HTTP_11,
                 Some(Duration::from_secs(5)),
@@ -396,7 +409,9 @@ mod tests {
             };
             let req = http::Request::new(body);
             let mut tracked_slot: Option<TrackedUpload<QueueBody>> = None;
-            let (_req, clock) = UploadProgress::prepare::<FakeRuntime, _>(
+            let mono_clock = MonoClock::for_runtime::<FakeRuntime>();
+            let (_req, clock) = UploadProgress::prepare(
+                mono_clock,
                 req,
                 http::Version::HTTP_11,
                 Some(Duration::ZERO),

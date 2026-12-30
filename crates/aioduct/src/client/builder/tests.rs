@@ -1186,7 +1186,8 @@ fn build_inner_wires_mode_pool_reaper_on_contention_in_both_modes() {
             assert!(!engine.core.pool.is_reaper_spawned());
 
             // Hold the single physical slot.
-            let mut deadline1 = AttemptTimeouts::for_runtime::<R>(None, None).start_connection();
+            let mut deadline1 = AttemptTimeouts::with_clock(engine.core.pool.clock(), None, None)
+                .start_connection();
             let mut first = pin!(engine.core.pool.acquire_fresh_dial::<R>(
                 &key,
                 &mut deadline1,
@@ -1199,7 +1200,8 @@ fn build_inner_wires_mode_pool_reaper_on_contention_in_both_modes() {
             assert!(!engine.core.pool.is_reaper_spawned());
 
             // Second waiter contends on the finite slot and triggers M::start_reaper().
-            let mut deadline2 = AttemptTimeouts::for_runtime::<R>(None, None).start_connection();
+            let mut deadline2 = AttemptTimeouts::with_clock(engine.core.pool.clock(), None, None)
+                .start_connection();
             let mut waiter = pin!(engine.core.pool.acquire_fresh_dial::<R>(
                 &key,
                 &mut deadline2,
@@ -1352,10 +1354,7 @@ fn build_inner_wires_endpoint_discovery_and_static_resolver_in_both_modes() {
         .build()
         .expect("send discovery engine");
     FakeRuntime::enter(|rt| {
-        let mut fut = pin!(send_engine.discover(
-            &uri,
-            AttemptTimeouts::for_runtime::<FakeRuntime>(None, None).request_deadline(),
-        ));
+        let mut fut = pin!(send_engine.discover(&uri, crate::client::DispatchDeadline::none()));
         let Poll::Ready(Ok(Some(activity))) = rt.poll_until_stalled(fut.as_mut()) else {
             panic!("expected Some(Activity) from send discovery");
         };
@@ -1373,10 +1372,7 @@ fn build_inner_wires_endpoint_discovery_and_static_resolver_in_both_modes() {
         .build()
         .expect("local discovery engine");
     FakeLocalRuntime::enter(|rt| {
-        let mut fut = pin!(local_engine.discover(
-            &uri,
-            AttemptTimeouts::for_runtime::<FakeLocalRuntime>(None, None).request_deadline(),
-        ));
+        let mut fut = pin!(local_engine.discover(&uri, crate::client::DispatchDeadline::none()));
         let Poll::Ready(Ok(Some(activity))) = rt.poll_until_stalled(fut.as_mut()) else {
             panic!("expected Some(Activity) from local discovery");
         };
@@ -2538,4 +2534,74 @@ fn shared_store_builder_shortcuts_system_setters_and_limiter_validation_in_send_
 
     check::<FakeRuntime, SendMode>();
     check::<FakeLocalRuntime, LocalMode>();
+}
+
+#[test]
+fn build_skips_eager_clock_reads_and_shares_one_timeline_across_core_pool_and_h2c_probe() {
+    type EnterFake = fn(Box<dyn FnOnce(&FakeHandle)>);
+
+    fn check<R, C, M>(connector: C, enter: EnterFake)
+    where
+        R: RuntimeCompletion<Mode = M>,
+        C: 'static,
+        M: BuildEngineMode<R> + EngineMode<R, C, NoopObserver>,
+    {
+        enter(Box::new(move |rt| {
+            let reads_before = rt.mono_reads();
+            let engine = HttpEngineBuilder::<R, C, NoopObserver, M>::new(connector)
+                .build()
+                .expect("engine should build without reading the clock");
+            assert_eq!(
+                rt.mono_reads(),
+                reads_before,
+                "HttpEngineBuilder::build() must not eagerly call R::now()"
+            );
+
+            // Advancing time before first clock access must anchor all three
+            // components to the same post-advance origin on first resolution.
+            rt.advance(Duration::from_secs(3));
+            let core_clock = engine.core.clock.clock_for_runtime::<R>();
+            assert_eq!(rt.mono_reads(), reads_before + 1);
+            let pool_clock = engine.core.pool.clock();
+            assert_eq!(
+                rt.mono_reads(),
+                reads_before + 1,
+                "pool must reuse the already-anchored LazyMonoClock without re-reading R::now()"
+            );
+            core_clock.assert_same_timeline(pool_clock);
+
+            // Verify H2cProbeCache shares the exact same timeline (zero extra anchor read).
+            let key = crate::h2c_probe::H2cProbeKey::new(
+                http::uri::Scheme::HTTP,
+                "shared-clock.example:80".parse().unwrap(),
+                crate::pool::ProxyRoute::DIRECT,
+                None,
+            )
+            .endpoint("127.0.0.1:80".parse().unwrap());
+            let reads_before_miss = rt.mono_reads();
+            assert!(!engine.core.h2c_probe_cache.can_follow_h1(&key));
+            assert_eq!(rt.mono_reads(), reads_before_miss);
+            let token = match engine
+                .core
+                .h2c_probe_cache
+                .begin_endpoint_probe(key.clone())
+            {
+                crate::h2c_probe::H2cProbeAction::Probe(t) => *t,
+                crate::h2c_probe::H2cProbeAction::UseH1 => panic!("expected Probe"),
+            };
+            engine.core.h2c_probe_cache.confirm_h2c_endpoint(token);
+            assert_eq!(
+                engine.core.h2c_probe_cache.lookup_endpoint(&key),
+                Some(true)
+            );
+            // Advancing past the 5m TTL expires the entry on the shared timeline.
+            rt.advance(Duration::from_secs(301));
+            assert_eq!(engine.core.h2c_probe_cache.lookup_endpoint(&key), None);
+        }));
+    }
+
+    check::<FakeRuntime, _, SendMode>(NoopSendConnector, |f| FakeRuntime::enter(f));
+    check::<FakeLocalRuntime, _, LocalMode>(LocalNoopConnector::default(), |f| {
+        FakeLocalRuntime::enter(f)
+    });
 }

@@ -34,7 +34,7 @@ pub use transport::SmolTransportBuilder;
 #[cfg(all(feature = "wasmtime", feature = "tokio"))]
 pub use transport::TokioTransportBuilder;
 #[cfg(feature = "wasmtime")]
-pub use transport::{BoxFuture, HostForwardOptions, HostResponse, WasiHostTransport};
+pub use transport::WasiHostTransport;
 #[cfg(all(feature = "wasmtime", feature = "compio"))]
 pub use transport::{CompioHostTransport, CompioTransportBuilder};
 
@@ -50,19 +50,38 @@ pub(crate) use policy::RejectionObserver;
 
 #[cfg(feature = "wasmtime")]
 mod sealed {
-    /// Marker trait sealing [`WasiHostTransport`](crate::wasmtime::WasiHostTransport).
-    pub trait Sealed {}
+    use std::sync::Arc;
 
-    impl<R, C, O> Sealed for crate::HttpEngine<R, C, O, crate::SendMode>
-    where
-        R: crate::RuntimePoll,
-        C: crate::ConnectorSend,
-        O: crate::observer::Observer,
-    {
+    use ::wasmtime_wasi_http::p2::body::HyperIncomingBody;
+
+    use super::RejectionReason;
+    use super::transport::{BoxFuture, HostForwardOptions, HostResponse};
+    use crate::clock::MonoClock;
+    use crate::core::time::MonoTime;
+
+    /// Internal sealed transport contract backing
+    /// [`WasiHostTransport`](crate::wasmtime::WasiHostTransport).
+    #[allow(private_interfaces)]
+    pub trait Sealed: Send + Sync + 'static {
+        /// Forward a validated WASI HTTP request through native aioduct.
+        fn forward_wasi_http(
+            &self,
+            request: http::Request<crate::body::BoxBodySend>,
+            options: HostForwardOptions,
+        ) -> BoxFuture<Result<HostResponse, crate::AioductError>>;
+
+        /// Return this transport's monotonic clock handle.
+        fn clock(&self) -> MonoClock;
+
+        /// Enforce an absolute host deadline on a response body using this
+        /// transport's runtime clock and timer.
+        fn apply_response_deadline(
+            &self,
+            body: HyperIncomingBody,
+            deadline: MonoTime,
+            rejection_observer: Option<Arc<dyn Fn(RejectionReason) + Send + Sync>>,
+        ) -> HyperIncomingBody;
     }
-
-    #[cfg(feature = "compio")]
-    impl Sealed for super::CompioHostTransport {}
 }
 
 #[cfg(all(feature = "wasmtime", test))]

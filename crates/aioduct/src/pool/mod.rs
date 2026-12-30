@@ -1083,6 +1083,7 @@ impl<B: 'static> ConnectionPool<B> {
     /// Create a pool bound to runtime `R`'s monotonic clock, anchoring its
     /// [`Timeline`](crate::core::time::Timeline) lazily on first time access
     /// so pool and engine builders can run outside an entered runtime context.
+    #[cfg(any(test, feature = "__fuzz", feature = "__bench"))]
     pub(crate) fn for_runtime<R: RuntimeCompletion>() -> Self {
         Self::from_lazy_clock(LazyMonoClock::for_runtime::<R>())
     }
@@ -1094,7 +1095,7 @@ impl<B: 'static> ConnectionPool<B> {
         Self::from_lazy_clock(LazyMonoClock::fixed(clock))
     }
 
-    fn from_lazy_clock(clock: LazyMonoClock) -> Self {
+    pub(crate) fn from_lazy_clock(clock: LazyMonoClock) -> Self {
         let counters = Arc::new(PoolCounters::new());
         Self {
             clock: clock.clone(),

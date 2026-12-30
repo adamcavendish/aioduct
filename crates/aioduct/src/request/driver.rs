@@ -2,7 +2,6 @@ use std::future::Future;
 use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
 
 use http_body::Body;
 
@@ -10,6 +9,8 @@ use crate::client::{
     AttemptTimeouts, ExecuteDriverMode, ExecuteInput, HttpEngineCore, PendingResponse,
     ResponseProcessing,
 };
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
 use crate::error::AioductError;
 use crate::mode::{BoxRuntimeBody, ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
@@ -19,7 +20,7 @@ use crate::observer::{
 use crate::pool::RetryPeers;
 use crate::response::{Response, ResponseBody};
 use crate::retry::RetryConfig;
-use crate::runtime::time::DeadlineSleep;
+use crate::runtime::time::SleepUntilMono;
 use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::timeout::Timeout;
 
@@ -168,7 +169,6 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
                             pending.response,
                             *processing,
                             pending.processing_deadline,
-                            pending.processing_timeout,
                             max_download_bytes,
                         ))
                         .await
@@ -206,8 +206,9 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
     where
         M: ExecuteDriverMode<R, C, O>,
     {
+        let clock = self.client.core.clock.clock_for_runtime::<R>();
         let options = self.effective_options();
-        let timeouts = AttemptTimeouts::for_runtime::<R>(options.connect_timeout, options.timeout);
+        let timeouts = AttemptTimeouts::with_clock(clock, options.connect_timeout, options.timeout);
         let execute_fut = self.client.execute(
             ExecuteInput {
                 method: self.method,
@@ -231,12 +232,9 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
             attempt_observer.as_ref(),
         );
 
-        let result = with_optional_timeout::<R, _>(
-            execute_fut,
-            timeouts.request_deadline().end,
-            options.timeout,
-        )
-        .await;
+        let result =
+            with_optional_timeout::<R, _>(execute_fut, clock, timeouts.request_deadline().end())
+                .await;
         if let (Err(error), Some(observer)) = (&result, &attempt_observer) {
             observer.failed(
                 counter.as_ref().map_or(0, RequestAttemptCounter::current),
@@ -256,11 +254,12 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
     where
         M: ExecuteDriverMode<R, C, O>,
     {
+        let clock = self.client.core.clock.clock_for_runtime::<R>();
         let options = self.effective_options();
         let first_attempt = part_attempt.as_deref().copied().unwrap_or(0);
         let mut peers = RetryPeers::default();
         let mut machine = RetryMachine::<M>::with_clocks(
-            R::now,
+            clock,
             R::system_time,
             &self.method,
             self.body,
@@ -271,12 +270,8 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
         );
 
         loop {
-            sleep_backoff::<R>(machine.next_backoff(), attempt_observer.as_ref()).await?;
-            let RetryAttempt {
-                body,
-                attempt_timeout,
-                active,
-            } = machine.begin_attempt()?;
+            sleep_backoff::<R>(clock, machine.next_backoff(), attempt_observer.as_ref()).await?;
+            let RetryAttempt { body, active } = machine.begin_attempt()?;
 
             let execute_fut = self.client.execute(
                 ExecuteInput {
@@ -302,8 +297,8 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
             );
             let result = with_optional_timeout::<R, _>(
                 execute_fut,
-                active.timeouts().request_deadline().end,
-                attempt_timeout,
+                clock,
+                active.timeouts().request_deadline().end(),
             )
             .await;
             let outcome = machine.on_attempt_result(active, result, part_attempt.as_deref_mut());
@@ -320,19 +315,20 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
 
 fn with_optional_timeout<R: RuntimeCompletion, F>(
     future: F,
-    deadline: Option<Instant>,
-    timeout: Option<Duration>,
-) -> Timeout<F, DeadlineSleep<R>> {
-    match timeout {
-        Some(duration) => Timeout::WithTimeout {
+    clock: MonoClock,
+    deadline: Option<MonoTime>,
+) -> Timeout<F, SleepUntilMono<R>> {
+    match deadline {
+        Some(end) => Timeout::WithTimeout {
             future,
-            sleep: DeadlineSleep::<R>::new(deadline, duration),
+            sleep: clock.sleep_until::<R>(end),
         },
         None => Timeout::NoTimeout { future },
     }
 }
 
 async fn sleep_backoff<R: RuntimeCompletion>(
+    clock: MonoClock,
     backoff: RetryBackoff,
     attempt_observer: Option<&AttemptObserver>,
 ) -> Result<(), AioductError> {
@@ -341,7 +337,7 @@ async fn sleep_backoff<R: RuntimeCompletion>(
         RetryBackoff::Sleep { delay, end } => {
             let guard = attempt_observer.and_then(|observer| observer.backoff(delay));
             if !delay.is_zero() {
-                DeadlineSleep::<R>::new(end, delay).await;
+                clock.sleep_until::<R>(end).await;
             }
             if let Some(guard) = guard {
                 guard.complete();
@@ -355,7 +351,7 @@ async fn sleep_backoff<R: RuntimeCompletion>(
         } => {
             let _guard = attempt_observer.and_then(|observer| observer.backoff(delay));
             if !remaining.is_zero() {
-                DeadlineSleep::<R>::new(end, remaining).await;
+                clock.sleep_until::<R>(end).await;
             }
             Err(AioductError::Timeout)
         }
@@ -427,14 +423,14 @@ fn finalize_pending_response<'a, R: RuntimeCompletion, M: BoxRuntimeBody<R>>(
     core: &'a HttpEngineCore<M::BoxBody>,
     response: Response<ResponseBody<M>>,
     processing: ResponseProcessing,
-    processing_deadline: Option<Instant>,
-    processing_timeout: Option<Duration>,
+    processing_deadline: Option<MonoTime>,
     max_download_bytes: Option<u64>,
 ) -> impl Future<Output = Result<(Response<ResponseBody<M>>, bool), AioductError>> + 'a {
+    let clock = core.clock.clock_for_runtime::<R>();
     with_optional_timeout::<R, _>(
         core.finalize_response::<R, M>(response, processing, max_download_bytes),
+        clock,
         processing_deadline,
-        processing_timeout,
     )
 }
 

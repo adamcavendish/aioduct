@@ -940,8 +940,10 @@ pub(crate) mod fuzz_harness {
 
     fn empty_core() -> HttpEngineCore<()> {
         FUZZ_RNG.with(|cell| cell.set(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)));
+        let clock = crate::clock::LazyMonoClock::fixed(MonoClock::from_mono_fn(|| MonoTime::ZERO));
         HttpEngineCore {
-            pool: ConnectionPool::new_with_clock(MonoClock::from_mono_fn(|| MonoTime::ZERO)),
+            clock: clock.clone(),
+            pool: ConnectionPool::from_lazy_clock(clock.clone()),
             wall_now: || {
                 std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)
             },
@@ -988,7 +990,7 @@ pub(crate) mod fuzz_harness {
             cache: None,
             hsts: None,
             adaptive_h2c: false,
-            h2c_probe_cache: H2cProbeCache::new(),
+            h2c_probe_cache: H2cProbeCache::new_with_clock(clock),
             connection_coalescing: false,
             sensitive_headers: HashSet::new(),
             #[cfg(feature = "rustls")]

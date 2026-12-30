@@ -21,13 +21,13 @@ use crate::{ServiceBindingAnswer, ServiceBindingQuery};
 
 #[cfg(feature = "rustls")]
 use super::ConnectionDeadline;
-use super::HttpEngineCore;
 #[cfg(feature = "rustls")]
 use super::service_binding::{
     ServiceBindingLookupDisposition, ServiceBindingTransport,
     classify_service_binding_lookup_error, is_dns_not_found_error, is_dns_nxdomain,
     should_propagate_candidate_error_with_protection,
 };
+use super::{DispatchDeadline, HttpEngineCore};
 
 /// Upper bound on the opportunistic opposite-family probe issued by
 /// single-family clients (`Ipv4Only`/`Ipv6Only`) when checking RFC 9460 §7.3
@@ -65,6 +65,16 @@ pub(super) enum ServiceBindingLookupOutcome {
     /// `timeout` still has remaining budget. Opportunistic `Alt-Svc` callers
     /// may reset `connect_timeout` and fall back to the origin (RFC 7838 §2.4).
     ConnectTimeoutFallbackEligible,
+}
+
+/// Temporary bridge converting a bounded [`DispatchDeadline`] back to a
+/// platform [`Instant`] for public resolver APIs (`ResolveRequest`,
+/// `ResolvePlan`, `ServiceBindingQuery`) that still take `Option<Instant>`.
+#[inline]
+fn dispatch_deadline_to_instant(deadline: DispatchDeadline) -> Option<Instant> {
+    deadline
+        .clock_and_end()
+        .map(|(clock, end)| clock.to_instant_clamped(end))
 }
 
 impl<B> HttpEngineCore<B> {
@@ -116,21 +126,25 @@ impl<B> HttpEngineCore<B> {
         host: &str,
         port: u16,
     ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
-        self.resolve_all_authority_on::<R>(host, port, None).await
+        self.resolve_all_authority_on::<R>(host, port, DispatchDeadline::none())
+            .await
     }
 
     pub(super) async fn resolve_all_authority_on<R: RuntimeCompletion>(
         &self,
         host: &str,
         port: u16,
-        deadline: Option<Instant>,
+        deadline: DispatchDeadline,
     ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
         if let Some(ip) = parse_ip_literal(host) {
             return Ok(vec![std::net::SocketAddr::new(ip, port)]);
         }
-        self.resolve_with_family::<R>(host, port, deadline, |addrs| {
-            self.address_family.apply(addrs)
-        })
+        self.resolve_with_family::<R>(
+            host,
+            port,
+            dispatch_deadline_to_instant(deadline),
+            |addrs| self.address_family.apply(addrs),
+        )
         .await
     }
 
@@ -139,18 +153,23 @@ impl<B> HttpEngineCore<B> {
         &self,
         host: &str,
         port: u16,
-        deadline: Option<Instant>,
+        deadline: DispatchDeadline,
     ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
         if let Some(ip) = parse_ip_literal(host) {
             // Certificate verification still uses the original IP literal.
             return Ok(vec![std::net::SocketAddr::new(ip.to_canonical(), port)]);
         }
-        self.resolve_with_family::<R>(host, port, deadline, |mut addrs| {
-            for addr in &mut addrs {
-                *addr = crate::h3_transport::transport_addr(*addr);
-            }
-            self.address_family.apply(addrs)
-        })
+        self.resolve_with_family::<R>(
+            host,
+            port,
+            dispatch_deadline_to_instant(deadline),
+            |mut addrs| {
+                for addr in &mut addrs {
+                    *addr = crate::h3_transport::transport_addr(*addr);
+                }
+                self.address_family.apply(addrs)
+            },
+        )
         .await
     }
 
@@ -196,7 +215,9 @@ impl<B> HttpEngineCore<B> {
         // unrelated opposite-family error.
         let request = ResolveRequest::new(host, port)
             .with_address_family(self.address_family)
-            .with_deadline(connection_deadline.acquisition_deadline().end);
+            .with_deadline(dispatch_deadline_to_instant(
+                connection_deadline.acquisition_deadline(),
+            ));
         let mut fut = pin!(resolver.resolve(request).drive::<R>());
         let raw = connection_deadline.run::<R, _, _>(fut.as_mut()).await;
         let cryptographically_protected = fut.as_ref().was_cryptographically_protected();
@@ -265,11 +286,13 @@ impl<B> HttpEngineCore<B> {
             )
             && connection_deadline.check().is_ok()
         {
-            let cap_end = R::now().checked_add(OPPOSITE_FAMILY_PROBE_CAP);
-            let probe_end = match (connection_deadline.acquisition_deadline().end, cap_end) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
+            let clock = connection_deadline.clock();
+            let cap_end = clock.now().saturating_add(OPPOSITE_FAMILY_PROBE_CAP);
+            let probe_mono_end = match connection_deadline.acquisition_deadline().end() {
+                Some(acq_end) => acq_end.min(cap_end),
+                None => cap_end,
             };
+            let probe_end = Some(clock.to_instant_clamped(probe_mono_end));
             let probe_req = ResolveRequest::new(host, port)
                 .with_address_family(probe_family)
                 .with_deadline(probe_end);
@@ -336,8 +359,9 @@ impl<B> HttpEngineCore<B> {
         if !resolver.__supports_service_binding(RESOLVE_INTERNAL_TOKEN) {
             return Ok(ServiceBindingLookupOutcome::None);
         }
-        let query = ServiceBindingQuery::https(host, port)
-            .with_deadline(deadline.acquisition_deadline().end);
+        let query = ServiceBindingQuery::https(host, port).with_deadline(
+            dispatch_deadline_to_instant(deadline.acquisition_deadline()),
+        );
         let plan = resolver.resolve_service_binding(query);
         if plan.is_noop_for_client() {
             return Ok(ServiceBindingLookupOutcome::None);

@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use std::time::Instant;
 
 use hyper::rt::{Read, Write};
 
@@ -23,7 +22,7 @@ use crate::tls::TlsStream;
 
 use super::super::connect_handshake::do_connect_handshake;
 use super::super::connect_protocol::ConnectProtocolMode;
-use super::super::connection_deadline::{ConnectionDeadline, ProxyStepResult};
+use super::super::connection_deadline::{ConnectionDeadline, DispatchDeadline, ProxyStepResult};
 use super::super::h2_peer_settings::H2PeerSettingsRequirement;
 use super::super::proxy_stream::{ProxyStreamLocal, ProxyStreamSend};
 #[cfg(feature = "rustls")]
@@ -80,7 +79,7 @@ async fn resolve_proxy_candidates<R: RuntimeCompletion, B: 'static>(
     core: &HttpEngineCore<B>,
     plan: &ProxyEstablishmentPlan,
     force_addr: Option<SocketAddr>,
-    deadline: Option<Instant>,
+    deadline: DispatchDeadline,
 ) -> Result<ProxyConnectCandidates, AioductError> {
     let resolution_plan = plan_candidate_resolution(plan, force_addr)?;
     let first_proxy = plan.first().endpoint();
@@ -103,7 +102,7 @@ async fn resolve_proxy_candidates<R: RuntimeCompletion, B: 'static>(
 async fn resolve_target<R: RuntimeCompletion, B: 'static>(
     core: &HttpEngineCore<B>,
     hop: HopTargetResolutionPlan<'_>,
-    deadline: Option<Instant>,
+    deadline: DispatchDeadline,
 ) -> Result<Vec<Option<SocketAddr>>, AioductError> {
     match hop.resolution {
         ProxyTargetResolution::Ready(addr) => Ok(vec![addr]),
@@ -375,7 +374,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
                     let mut dns_acquisition = attempt_observer.and_then(|observer| {
                         observer.acquisition_scope(ConnectionAcquisitionPhase::Dns)
                     });
-                    let resolve_deadline = deadline.acquisition_deadline().end;
+                    let resolve_deadline = deadline.acquisition_deadline();
                     let resolved = deadline
                         .run::<R, _, _>(resolve_proxy_candidates::<R, _>(
                             &self.core,
@@ -791,7 +790,9 @@ mod tests {
                 let remote_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
                 let pool = ConnectionPool::<BoxBodySend>::for_runtime::<FakeRuntime>();
                 let key = PoolKey::new(Scheme::HTTP, "origin.example".parse().unwrap());
-                let cache = H2cProbeCache::new_with_clock(FakeRuntime::now);
+                let cache = H2cProbeCache::new_with_clock(crate::clock::MonoClock::for_runtime::<
+                    FakeRuntime,
+                >());
                 let probe_key = H2cProbeKey::new(
                     Scheme::HTTP,
                     "origin.example:80".parse().unwrap(),
@@ -926,9 +927,10 @@ mod tests {
                 let origin_v4: SocketAddr = "192.0.2.10:443".parse().unwrap();
                 let origin_v6: SocketAddr = "[2001:db8::10]:443".parse().unwrap();
                 let forced_v6: SocketAddr = "[2001:db8::99]:443".parse().unwrap();
-                let deadline = Some(FakeRuntime::now() + Duration::from_secs(5));
 
-                let queries = Arc::new(Mutex::new(Vec::<(String, u16, Option<Instant>)>::new()));
+                let queries = Arc::new(Mutex::new(
+                    Vec::<(String, u16, Option<std::time::Instant>)>::new(),
+                ));
                 let queries_ref = Arc::clone(&queries);
                 let resolver = move |request: ResolveRequest| {
                     let queries = Arc::clone(&queries_ref);
@@ -961,6 +963,14 @@ mod tests {
                     builder.tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
                 };
                 let core = builder.build().unwrap().core;
+                let clock = core.clock.clock_for_runtime::<FakeRuntime>();
+                let deadline = crate::client::AttemptTimeouts::with_clock(
+                    clock,
+                    None,
+                    Some(Duration::from_secs(5)),
+                )
+                .request_deadline();
+                let expected_deadline = Some(clock.to_instant_clamped(deadline.end().unwrap()));
 
                 // 1-hop SOCKS4 without force_addr: resolves proxy1 + origin with deadline,
                 // filters IPv6 out, and fills second_target_addrs with [None].
@@ -977,8 +987,8 @@ mod tests {
                 assert_eq!(
                     *queries.lock().unwrap(),
                     vec![
-                        ("proxy1.example".to_owned(), 1080, deadline),
-                        ("origin.example".to_owned(), 443, deadline),
+                        ("proxy1.example".to_owned(), 1080, expected_deadline),
+                        ("origin.example".to_owned(), 443, expected_deadline),
                     ]
                 );
 
@@ -1000,7 +1010,7 @@ mod tests {
                 assert_eq!(candidates.second_target_addrs, vec![None]);
                 assert_eq!(
                     *queries.lock().unwrap(),
-                    vec![("proxy1.example".to_owned(), 1080, deadline)]
+                    vec![("proxy1.example".to_owned(), 1080, expected_deadline)]
                 );
 
                 // 2-hop SOCKS4 -> SOCKS5 without force_addr: resolves proxy1, proxy2 (IPv4
@@ -1024,9 +1034,9 @@ mod tests {
                 assert_eq!(
                     *queries.lock().unwrap(),
                     vec![
-                        ("proxy1.example".to_owned(), 1080, deadline),
-                        ("proxy2.example".to_owned(), 1081, deadline),
-                        ("origin.example".to_owned(), 443, deadline),
+                        ("proxy1.example".to_owned(), 1080, expected_deadline),
+                        ("proxy2.example".to_owned(), 1081, expected_deadline),
+                        ("origin.example".to_owned(), 443, expected_deadline),
                     ]
                 );
 
@@ -1047,8 +1057,8 @@ mod tests {
                 assert_eq!(
                     *queries.lock().unwrap(),
                     vec![
-                        ("proxy1.example".to_owned(), 1080, deadline),
-                        ("proxy2.example".to_owned(), 1081, deadline),
+                        ("proxy1.example".to_owned(), 1080, expected_deadline),
+                        ("proxy2.example".to_owned(), 1081, expected_deadline),
                     ]
                 );
 
@@ -1100,8 +1110,8 @@ mod tests {
                 assert_eq!(
                     *queries.lock().unwrap(),
                     vec![
-                        ("proxy1.example".to_owned(), 1080, deadline),
-                        ("proxy2-v6-only.example".to_owned(), 1081, deadline),
+                        ("proxy1.example".to_owned(), 1080, expected_deadline),
+                        ("proxy2-v6-only.example".to_owned(), 1081, expected_deadline),
                     ]
                 );
 
@@ -1127,7 +1137,7 @@ mod tests {
                 ));
                 assert_eq!(
                     *queries.lock().unwrap(),
-                    vec![("missing-proxy.example".to_owned(), 1080, deadline)]
+                    vec![("missing-proxy.example".to_owned(), 1080, expected_deadline)]
                 );
             });
         });

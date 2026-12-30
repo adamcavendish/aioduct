@@ -49,8 +49,8 @@ async fn acquire<R: RuntimeCompletion, B: 'static>(
     key: &PoolKey,
     selected: Member,
 ) -> Result<TcpAdmission<B>, AioductError> {
-    let mut budget =
-        AttemptTimeouts::for_runtime::<R>(Some(Duration::from_secs(30)), None).start_connection();
+    let mut budget = AttemptTimeouts::with_clock(pool.clock(), Some(Duration::from_secs(30)), None)
+        .start_connection();
     pool.acquire_tcp::<R>(
         key,
         TcpReuse::Member {
@@ -79,8 +79,8 @@ async fn balanced_with_peers<R: RuntimeCompletion, B: 'static>(
     reuse: bool,
     recovery_peers: RecoveryPeers,
 ) -> Result<TcpAdmission<B>, AioductError> {
-    let mut budget =
-        AttemptTimeouts::for_runtime::<R>(Some(Duration::from_secs(30)), None).start_connection();
+    let mut budget = AttemptTimeouts::with_clock(pool.clock(), Some(Duration::from_secs(30)), None)
+        .start_connection();
     pool.acquire_tcp::<R>(
         key,
         TcpReuse::Balanced {
@@ -281,7 +281,7 @@ async fn expires_while_queued<R: RuntimeCompletion, B: 'static>(pool: &Connectio
     let (a, b) = (member(1, 1), member(2, 2));
     pool.publish_members(&key.origin, &[a, b]);
     let _held = acquire::<R, _>(pool, &key, a).await.unwrap();
-    let mut budget = AttemptTimeouts::for_runtime::<R>(None, None).start_connection();
+    let mut budget = AttemptTimeouts::with_clock(pool.clock(), None, None).start_connection();
     let mut waiting = Box::pin(pool.acquire_tcp::<R>(
         &key,
         TcpReuse::Member {
@@ -475,7 +475,8 @@ mod contract {
                                 panic!("expected cold admission")
                             };
                             pool.publish_members(&key.origin, &[b]);
-                            let budget = AttemptTimeouts::for_runtime::<$runtime>(
+                            let budget = AttemptTimeouts::with_clock(
+                                pool.clock(),
                                 Some(Duration::from_secs(5)),
                                 None,
                             )

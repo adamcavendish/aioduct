@@ -154,6 +154,89 @@ impl MonoClock {
         }
     }
 
+    /// Map a [`MonoTime`] back to a platform [`Instant`] on this clock's
+    /// timeline, clamping monotonically to the host's nearest representable
+    /// bound if `point` lies outside the platform [`Instant`] range.
+    ///
+    /// Temporary bridge for public boundary APIs that still accept raw
+    /// [`Instant`] values (such as DNS `ResolveRequest::with_deadline`); never
+    /// use this to arm timers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called on a pure virtual clock created via
+    /// [`Self::from_mono_fn`].
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn to_instant_clamped(self, point: MonoTime) -> Instant {
+        match self.inner {
+            MonoClockInner::System { timeline } | MonoClockInner::Runtime { timeline, .. } => {
+                timeline.to_instant_clamped(point)
+            }
+            #[cfg(any(test, feature = "__fuzz"))]
+            MonoClockInner::Virtual { .. } => {
+                unreachable!("MonoClock::from_mono_fn cannot convert MonoTime to raw Instant")
+            }
+        }
+    }
+
+    /// Assert in debug builds that two [`MonoClock`] values share the same
+    /// clock source and [`Timeline`] origin, so [`MonoTime`] values from one
+    /// can be compared meaningfully against samples from the other.
+    ///
+    /// # Panics
+    ///
+    /// Panics in debug builds if the two clocks belong to different runtimes,
+    /// mix system and runtime clocks, or were anchored at different [`Timeline`]
+    /// origins.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(crate) fn assert_same_timeline(self, other: Self) {
+        #[cfg(debug_assertions)]
+        match (self.inner, other.inner) {
+            (MonoClockInner::System { timeline: a }, MonoClockInner::System { timeline: b }) => {
+                debug_assert_eq!(
+                    a, b,
+                    "MonoClock instances must share one monotonic Timeline"
+                )
+            }
+            (
+                MonoClockInner::Runtime {
+                    timeline: a,
+                    runtime_type: rt_a,
+                    ..
+                },
+                MonoClockInner::Runtime {
+                    timeline: b,
+                    runtime_type: rt_b,
+                    ..
+                },
+            ) => {
+                debug_assert_eq!(
+                    rt_a, rt_b,
+                    "MonoClock instances must belong to the same RuntimeCompletion"
+                );
+                debug_assert_eq!(
+                    a, b,
+                    "MonoClock instances must share one monotonic Timeline"
+                );
+            }
+            #[cfg(any(test, feature = "__fuzz"))]
+            (MonoClockInner::Virtual { now: a }, MonoClockInner::Virtual { now: b }) => {
+                debug_assert!(
+                    std::ptr::fn_addr_eq(a, b),
+                    "virtual MonoClock instances must share one virtual clock function"
+                );
+            }
+            _ => debug_assert!(
+                false,
+                "MonoClock instances must share one monotonic Timeline"
+            ),
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = other;
+    }
+
     /// Assert in debug builds that this clock was anchored for runtime `R`.
     ///
     /// # Panics

@@ -73,7 +73,7 @@ demo.
 ## Shape
 
 ```rust,no_run
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use aioduct::wasmtime::{ExactOriginPolicy, WasiHttpHost};
 use http::header::{AUTHORIZATION, FORWARDED};
@@ -81,7 +81,6 @@ use http::HeaderValue;
 
 # fn build() -> Result<WasiHttpHost, Box<dyn std::error::Error>> {
 let secret = HeaderValue::from_static("Bearer host-owned-token");
-let deadline = Instant::now() + Duration::from_secs(5);
 
 let hooks = WasiHttpHost::builder()
     .transport(
@@ -97,7 +96,7 @@ let hooks = WasiHttpHost::builder()
             .inject_header(AUTHORIZATION, secret)
             .header_limit(16 * 1024)
             .body_limit(1024 * 1024)
-            .deadline(deadline),
+            .lifetime(Duration::from_secs(5)),
     )
     .build()?;
 # Ok(hooks)
@@ -222,8 +221,10 @@ transport sees it:
 - request and response header section sizes can be capped
 - known and streaming request body sizes can be capped
 - response body size can be capped
-- an absolute host deadline can cap connect, first-byte, request-body write,
-  response-body read, and total exchange time
+- a host-wide lifetime budget anchored once in `WasiHttpHostBuilder::build()`
+  can cap connect, first-byte, request-body write, response-body read, and
+  total exchange time (under virtual-clock runtimes such as
+  `tokio::time::pause()`, call `.build()` inside the paused runtime)
 
 Failures are mapped to WASI `wasi:http` `ErrorCode` values. Rejection observers
 receive low-cardinality `RejectionReason` values suitable for metrics and logs

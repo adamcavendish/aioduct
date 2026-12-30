@@ -258,7 +258,7 @@ where
         let recovery = request
             .extensions_mut()
             .remove::<crate::client::DispatchDeadline>()
-            .unwrap_or_else(crate::client::DispatchDeadline::none_for_runtime::<R>);
+            .unwrap_or_else(crate::client::DispatchDeadline::none);
         let lifecycle = connection.lifecycle.clone();
         let admission = connection.admission.clone();
         let control_sync = connection.control_sync.clone();

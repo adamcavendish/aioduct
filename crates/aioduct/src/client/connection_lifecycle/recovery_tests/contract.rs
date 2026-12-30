@@ -40,7 +40,7 @@ async fn cache_sender<R: RuntimeCompletion, B: 'static>(
                 reuse: true,
                 auto_h1: None,
             },
-            &mut AttemptTimeouts::default().start_connection(),
+            &mut AttemptTimeouts::with_clock(pool.clock(), None, None).start_connection(),
             None,
         )
         .await
@@ -85,7 +85,11 @@ macro_rules! recovery {
                         let url = "http://jobs.test/upload";
                         let uri: Uri = url.parse().unwrap();
                         let key = PoolKey::new(Scheme::HTTP, uri.authority().unwrap().clone());
-                        let timeouts = AttemptTimeouts::default();
+                        let timeouts = AttemptTimeouts::with_clock(
+                            engine.core.clock.clock_for_runtime::<$runtime>(),
+                            None,
+                            None,
+                        );
                         let _activity = engine
                             .discover(&uri, timeouts.request_deadline())
                             .await

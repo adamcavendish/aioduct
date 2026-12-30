@@ -53,7 +53,9 @@ pub(crate) use service_binding::fuzz_harness as service_binding_fuzz_harness;
 /// `Retry-After` (or `304 Not Modified`), then stripped inside
 /// [`execute_machine::ExecuteMachine`].
 #[derive(Clone, Copy, Debug)]
-pub(in crate::client) struct RetryAfterReceivedAt(pub(in crate::client) std::time::Instant);
+pub(in crate::client) struct RetryAfterReceivedAt(
+    pub(in crate::client) crate::core::time::MonoTime,
+);
 
 /// Controls whether `HttpEngine::finish_response_with_receipt` stamps
 /// [`RetryAfterReceivedAt`] before awaiting H1 keep-alive completion.
@@ -86,13 +88,12 @@ pub(crate) struct PendingResponse<M: ExecutionMode = SendMode> {
     pub(crate) response: crate::response::Response<crate::response::ResponseBody<M>>,
     pub(crate) source: crate::observer::ResponseSource,
     pub(crate) processing: Option<Box<ResponseProcessing>>,
-    pub(crate) processing_timeout: Option<std::time::Duration>,
-    pub(crate) processing_deadline: Option<std::time::Instant>,
+    pub(crate) processing_deadline: Option<crate::core::time::MonoTime>,
     /// Monotonic receipt timestamp captured on retry-eligible responses
     /// (`Transport`, `CacheRevalidated`, `CacheStaleIfError`) carrying
     /// `Retry-After` so server `delay-seconds` anchors at response receipt
     /// rather than after post-receipt H1 return, cache updates, or cleanup.
-    pub(crate) received_at: Option<std::time::Instant>,
+    pub(crate) received_at: Option<crate::core::time::MonoTime>,
     pub(crate) awaiting_handoff: bool,
 }
 
@@ -116,7 +117,6 @@ impl<M: ExecutionMode> PendingResponse<M> {
             response,
             source,
             processing: None,
-            processing_timeout: None,
             processing_deadline: None,
             received_at: None,
             awaiting_handoff: false,
@@ -124,7 +124,7 @@ impl<M: ExecutionMode> PendingResponse<M> {
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn with_received_at(mut self, received_at: std::time::Instant) -> Self {
+    pub(crate) fn with_received_at(mut self, received_at: crate::core::time::MonoTime) -> Self {
         self.received_at = Some(received_at);
         self
     }
@@ -146,8 +146,7 @@ impl<M: ExecutionMode> PendingResponse<M> {
     }
 
     pub(crate) fn with_remaining_timeout(mut self, timeouts: AttemptTimeouts) -> Self {
-        self.processing_timeout = timeouts.request_remaining();
-        self.processing_deadline = timeouts.request_deadline().end;
+        self.processing_deadline = timeouts.request_deadline().end();
         self
     }
 }
@@ -175,7 +174,7 @@ pub(crate) use replay::{
 pub(crate) use replay::{FinalizedCacheState, FinalizedRequestSnapshot};
 
 use crate::cache::HttpCache;
-use crate::clock::AttachedClock;
+use crate::clock::{AttachedClock, LazyMonoClock};
 use crate::cookie::CookieJar;
 use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeCache;
@@ -198,6 +197,7 @@ const DEFAULT_USER_AGENT: &str = concat!("aioduct/", env!("CARGO_PKG_VERSION"));
 /// - `SendMode` uses `B = BoxBodySend` (inner body is `Send`)
 /// - `LocalMode` uses `B = BoxBodyLocal` (inner body may be `!Send`)
 pub(crate) struct HttpEngineCore<B> {
+    pub(crate) clock: LazyMonoClock,
     pub(crate) pool: ConnectionPool<B>,
     pub(crate) wall_now: fn() -> std::time::SystemTime,
     pub(crate) fill_random: fn(&mut [u8]) -> Result<(), AioductError>,
@@ -259,6 +259,7 @@ pub(crate) struct HttpEngineCore<B> {
 impl<B: 'static> Clone for HttpEngineCore<B> {
     fn clone(&self) -> Self {
         Self {
+            clock: self.clock.clone(),
             pool: self.pool.clone(),
             wall_now: self.wall_now,
             fill_random: self.fill_random,

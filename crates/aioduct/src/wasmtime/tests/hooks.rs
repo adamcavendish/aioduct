@@ -5,9 +5,7 @@ struct RecordingTransport {
     worker: Mutex<Option<::wasmtime_wasi::runtime::AbortOnDropJoinHandle<()>>>,
 }
 
-impl sealed::Sealed for RecordingTransport {}
-
-impl WasiHostTransport for RecordingTransport {
+impl sealed::Sealed for RecordingTransport {
     fn forward_wasi_http(
         &self,
         _request: http::Request<crate::body::BoxBodySend>,
@@ -25,19 +23,21 @@ impl WasiHostTransport for RecordingTransport {
         })
     }
 
-    fn clock_now(&self) -> Instant {
-        test_transport_clock_now()
+    fn clock(&self) -> MonoClock {
+        test_transport_clock()
     }
 
     fn apply_response_deadline(
         &self,
         body: HyperIncomingBody,
-        deadline: Instant,
+        deadline: MonoTime,
         rejection_observer: Option<RejectionObserver>,
     ) -> HyperIncomingBody {
         test_transport_apply_response_deadline(body, deadline, rejection_observer)
     }
 }
+
+impl WasiHostTransport for RecordingTransport {}
 
 #[tokio::test]
 async fn hook_retains_default_and_explicit_guest_timeouts() {

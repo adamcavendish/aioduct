@@ -25,7 +25,6 @@ use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::pool::{ConnectionPool, MemberPublisher, PoolKey, PoolOrigin, ProtocolHint};
 use crate::proxy::{ProxyChain, ProxyDispatchRoute, ProxySettings};
 use crate::runtime::executor::Session;
-use crate::runtime::time::SleepUntil;
 use crate::runtime::{
     EndpointAnswer, EndpointPlan, Resolve, RuntimeCompletion, RuntimeLocal, RuntimePoll,
 };
@@ -276,6 +275,13 @@ impl<B: 'static> HttpEngineCore<B> {
         deadline: DispatchDeadline,
         spawn: impl FnOnce(Driver<B, S>),
     ) -> Result<Option<Activity<B, S>>, AioductError> {
+        self.clock.assert_runtime::<R>();
+        #[cfg(debug_assertions)]
+        if let Some((clock, _)) = deadline.clock_and_end() {
+            self.clock
+                .clock_for_runtime::<R>()
+                .assert_same_timeline(clock);
+        }
         deadline.check()?;
         let Some(discovery) = discovery else {
             return Ok(None);
@@ -313,10 +319,10 @@ impl<B: 'static> HttpEngineCore<B> {
                     // Charging the FIFO can run user wakers. Only deferred publication
                     // may enter the pool while holding the membership lock.
                     let charge = follower
-                        .then(|| self.pool.wait_for_discovery(key.clone(), deadline.end))
+                        .then(|| self.pool.wait_for_discovery(key.clone(), deadline.end()))
                         .transpose()?;
-                    let result = if let Some(end) = deadline.end {
-                        race_deadline(receive, SleepUntil::<R>::new(end))
+                    let result = if let Some((clock, end)) = deadline.clock_and_end() {
+                        race_deadline(receive, clock.sleep_until::<R>(end))
                             .await
                             .ok_or_else(|| deadline.timeout_error())?
                     } else {
@@ -405,8 +411,8 @@ mod mode_tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::rc::Rc;
 
+    use crate::client::HttpEngineBuilder;
     use crate::client::builder::BuildEngineMode;
-    use crate::client::{AttemptTimeouts, HttpEngineBuilder};
     use crate::observer::{NoopObserver, Observer};
     use crate::runtime::fake::{FakeHandle, FakeLocalRuntime, FakeRuntime};
 
@@ -439,7 +445,7 @@ mod mode_tests {
         {
             let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77)), 80);
             let uri = Uri::from_static("http://discover-dual.test/");
-            let deadline = AttemptTimeouts::for_runtime::<R>(None, None).request_deadline();
+            let deadline = DispatchDeadline::none();
 
             let disabled = HttpEngineBuilder::<R, C, NoopObserver, M>::new(connector.clone())
                 .resolve("discover-dual.test", addr)
@@ -477,6 +483,44 @@ mod mode_tests {
         FakeRuntime::enter(|rt| verify::<FakeRuntime, (), SendMode>(rt, ()));
         FakeLocalRuntime::enter(|rt| {
             verify::<FakeLocalRuntime, Rc<()>, LocalMode>(rt, Rc::new(()))
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MonoClock instances must share one monotonic Timeline")]
+    fn discover_rejects_mismatched_deadline_timeline_at_entry() {
+        FakeRuntime::enter(|rt| {
+            let engine = HttpEngineBuilder::<FakeRuntime, (), NoopObserver, SendMode>::new(())
+                .build_inner()
+                .unwrap();
+            let _ = engine.core.clock.clock_for_runtime::<FakeRuntime>();
+            rt.advance(std::time::Duration::from_millis(1));
+            let detached = crate::client::AttemptTimeouts::for_runtime::<FakeRuntime>(
+                None,
+                Some(std::time::Duration::from_secs(1)),
+            )
+            .request_deadline();
+            let uri = Uri::from_static("http://mismatch.test/");
+            let _ = rt.block_on(engine.discover(&uri, detached));
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MonoClock must match the driving RuntimeCompletion")]
+    fn discover_rejects_mismatched_runtime_at_entry() {
+        FakeLocalRuntime::enter(|rt| {
+            let engine = HttpEngineBuilder::<FakeRuntime, (), NoopObserver, SendMode>::new(())
+                .build_inner()
+                .unwrap();
+            let uri = Uri::from_static("http://runtime-mismatch.test/");
+            let _ = rt.block_on(engine.core.discover::<FakeLocalRuntime, _>(
+                engine.discovery.as_deref(),
+                &uri,
+                DispatchDeadline::none(),
+                |_| {},
+            ));
         });
     }
 }

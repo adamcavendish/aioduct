@@ -297,7 +297,7 @@ impl UnixTime {
 /// A state machine keeps one fixed [`Timeline`] from start to finish; callers
 /// must only pass [`Instant`] values sampled from the same runtime clock that
 /// produced `origin`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Timeline {
     origin: Instant,
 }

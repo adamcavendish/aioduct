@@ -49,9 +49,10 @@ use crate::runtime::fake::{FakeHandle, FakeLocalRuntime, FakeRuntime};
 
 type EnterFakeContext = fn(Box<dyn FnOnce(&FakeHandle)>);
 
-fn empty_core() -> HttpEngineCore<()> {
+fn empty_core_with_clock(clock: crate::clock::LazyMonoClock) -> HttpEngineCore<()> {
     HttpEngineCore {
-        pool: ConnectionPool::new(),
+        clock: clock.clone(),
+        pool: ConnectionPool::from_lazy_clock(clock.clone()),
         wall_now: std::time::SystemTime::now,
         fill_random: crate::entropy::fill_os_random,
         base_url: None,
@@ -96,7 +97,7 @@ fn empty_core() -> HttpEngineCore<()> {
         cache: None,
         hsts: None,
         adaptive_h2c: false,
-        h2c_probe_cache: H2cProbeCache::new(),
+        h2c_probe_cache: H2cProbeCache::new_with_clock(clock),
         connection_coalescing: false,
         sensitive_headers: HashSet::new(),
         #[cfg(feature = "rustls")]
@@ -108,6 +109,20 @@ fn empty_core() -> HttpEngineCore<()> {
         #[cfg(all(feature = "http3", feature = "rustls"))]
         alt_svc_cache: crate::alt_svc::AltSvcCache::new(),
     }
+}
+
+fn empty_core() -> HttpEngineCore<()> {
+    empty_core_with_clock(crate::clock::LazyMonoClock::fixed(
+        crate::clock::MonoClock::system(),
+    ))
+}
+
+fn empty_core_for<R: RuntimeCompletion>() -> HttpEngineCore<()> {
+    empty_core_with_clock(crate::clock::LazyMonoClock::for_runtime::<R>())
+}
+
+fn core_timeouts<R: RuntimeCompletion>(core: &HttpEngineCore<()>) -> AttemptTimeouts {
+    AttemptTimeouts::with_clock(core.clock.clock_for_runtime::<R>(), None, None)
 }
 
 fn base_input<'a>(method: Method, uri: &str) -> ExecuteInput<'a> {
@@ -2944,14 +2959,14 @@ fn execute_machine_cache_request_time_and_revalidation_follow_bound_runtime_cloc
     FakeRuntime::enter(|rt| {
         let cache = HttpCache::for_runtime::<FakeRuntime>();
 
-        let mut core = empty_core();
+        let mut core = empty_core_for::<FakeRuntime>();
         core.cache = Some(cache.clone().into_attached());
         let uri = "http://origin.example/virtual-cache";
 
         // 1. Fresh hop captures virtual request_at; storing after virtual delay
         //    accounts for response_delay in the cached entry's initial Age.
         let mut input = base_input(Method::GET, uri);
-        input.timeouts = AttemptTimeouts::for_runtime::<FakeRuntime>(None, None);
+        input.timeouts = core_timeouts::<FakeRuntime>(&core);
         let mut machine = ExecuteMachine::new(&core, input, ExecuteMode::Send);
         assert!(matches!(
             machine.step(ExecuteEvent::Start),
@@ -2994,7 +3009,7 @@ fn execute_machine_cache_request_time_and_revalidation_follow_bound_runtime_cloc
         //    also uses ExecuteMachine's virtual request_time for response_delay.
         rt.advance(Duration::from_secs(14));
         let mut reval_input = base_input(Method::GET, uri);
-        reval_input.timeouts = AttemptTimeouts::for_runtime::<FakeRuntime>(None, None);
+        reval_input.timeouts = core_timeouts::<FakeRuntime>(&core);
         let mut machine = ExecuteMachine::new(&core, reval_input, ExecuteMode::Send);
         let dispatched = match machine.step(ExecuteEvent::Start) {
             ExecuteAction::Dispatch(dispatched) => dispatched,
@@ -3058,7 +3073,7 @@ fn execute_machine_304_revalidation_uses_runtime_wall_clock_in_send_and_local_mo
             rt.advance(Duration::from_secs(10));
             rt.advance_system_time(Duration::from_secs(3600));
 
-            let mut core = empty_core();
+            let mut core = empty_core_for::<R>();
             core.wall_now = R::system_time;
             core.cache = Some(cache.into_attached());
 
@@ -3068,7 +3083,7 @@ fn execute_machine_304_revalidation_uses_runtime_wall_clock_in_send_and_local_mo
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: core_timeouts::<R>(&core),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3142,7 +3157,7 @@ fn execute_machine_digest_uses_engine_entropy_and_fails_closed_on_challenge_and_
                 u64::from_le_bytes(expected_rng.next_array::<8>())
             );
 
-            let mut core = empty_core();
+            let mut core = empty_core_for::<R>();
             core.wall_now = R::system_time;
             core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
 
@@ -3162,7 +3177,7 @@ fn execute_machine_digest_uses_engine_entropy_and_fails_closed_on_challenge_and_
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: core_timeouts::<R>(&core),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3234,7 +3249,7 @@ fn execute_machine_digest_uses_engine_entropy_and_fails_closed_on_challenge_and_
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: core_timeouts::<R>(&core),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3292,7 +3307,7 @@ fn execute_machine_digest_uses_engine_entropy_and_fails_closed_on_challenge_and_
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: core_timeouts::<R>(&core),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3345,7 +3360,7 @@ fn execute_machine_digest_uses_engine_entropy_and_fails_closed_on_challenge_and_
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: core_timeouts::<R>(&core),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3411,7 +3426,7 @@ fn execute_machine_digest_uses_engine_entropy_and_fails_closed_on_challenge_and_
 
             // 5. `https_only` rejection runs before `refresh_digest_authorization`
             // so policy rejection does not sample CSPRNG or overwrite Entropy.
-            let mut https_core = empty_core();
+            let mut https_core = empty_core_for::<R>();
             https_core.wall_now = R::system_time;
             https_core.https_only = true;
             https_core.digest_auth = core.digest_auth.clone();
@@ -3429,7 +3444,7 @@ fn execute_machine_digest_uses_engine_entropy_and_fails_closed_on_challenge_and_
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: core_timeouts::<R>(&core),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3494,7 +3509,7 @@ fn execute_machine_digest_uses_engine_entropy_and_fails_closed_on_challenge_and_
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: core_timeouts::<R>(&https_core),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3533,7 +3548,8 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
         M: ExecutionMode,
     {
         enter(Box::new(move |rt| {
-            let core = empty_core();
+            let core = empty_core_for::<R>();
+            let clock = core.clock.clock_for_runtime::<R>();
             let uri = Uri::from_static("http://example.com/retry-after");
             let finalized = Mutex::new(FinalizedRequestState::new(
                 Method::GET,
@@ -3550,7 +3566,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: AttemptTimeouts::with_clock(clock, None, None),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3574,7 +3590,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 .unwrap();
             resp_with_ra
                 .extensions_mut()
-                .insert(RetryAfterReceivedAt(rt.now()));
+                .insert(RetryAfterReceivedAt(clock.at(rt.now())));
             let ExecuteAction::Finish {
                 result: Ok(pending),
                 ..
@@ -3602,7 +3618,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: AttemptTimeouts::with_clock(clock, None, None),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3643,7 +3659,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: AttemptTimeouts::with_clock(clock, None, None),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3660,7 +3676,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 ExecuteAction::Dispatch(_)
             ));
             rt.advance(Duration::from_secs(7));
-            let expected_receipt = rt.now();
+            let expected_receipt = clock.at(rt.now());
             let reads_before = rt.mono_reads();
             let resp_with_ra = http::Response::builder()
                 .status(StatusCode::TOO_MANY_REQUESTS)
@@ -3688,7 +3704,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: AttemptTimeouts::with_clock(clock, None, None),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3704,7 +3720,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 pre_stamp_machine.step(ExecuteEvent::Start),
                 ExecuteAction::Dispatch(_)
             ));
-            let earlier_stamp = rt.now();
+            let earlier_stamp = clock.at(rt.now());
             rt.advance(Duration::from_secs(2));
             let reads_before = rt.mono_reads();
             let mut pre_stamped = http::Response::builder()
@@ -3737,7 +3753,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
 
             // 5. WaitingDigestDispatch: 401 challenge Retry-After is discarded and the
             //    authenticated response captures the post-replay receipt instant.
-            let mut digest_core = empty_core();
+            let mut digest_core = empty_core_with_clock(core.clock.clone());
             digest_core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
             let digest_finalized = Mutex::new(FinalizedRequestState::new(
                 Method::GET,
@@ -3751,7 +3767,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: AttemptTimeouts::with_clock(clock, None, None),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3788,7 +3804,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 ExecuteAction::Dispatch(_)
             ));
             rt.advance(Duration::from_secs(4));
-            let digest_receipt = rt.now();
+            let digest_receipt = clock.at(rt.now());
             let auth_503 = http::Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
                 .header(RETRY_AFTER, "8")
@@ -3820,7 +3836,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: AttemptTimeouts::with_clock(clock, None, None),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3854,7 +3870,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 ExecuteAction::Dispatch(_)
             ));
             rt.advance(Duration::from_secs(3));
-            let hop1_receipt = rt.now();
+            let hop1_receipt = clock.at(rt.now());
             let hop1_503 = http::Response::builder()
                 .status(StatusCode::SERVICE_UNAVAILABLE)
                 .header(RETRY_AFTER, "6")
@@ -3876,7 +3892,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
             //    304 carries Retry-After and when the stored entry carries Retry-After, and
             //    `CacheStaleIfError` captures received_at when the stale entry carries Retry-After.
             let cache = HttpCache::for_runtime::<R>();
-            let mut cache_core = empty_core();
+            let mut cache_core = empty_core_with_clock(core.clock.clone());
             cache_core.wall_now = R::system_time;
             cache_core.cache = Some(cache.clone().into_attached());
             let mut stale_headers = HeaderMap::new();
@@ -3919,7 +3935,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: AttemptTimeouts::with_clock(clock, None, None),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3935,7 +3951,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 reval_machine.step(ExecuteEvent::Start),
                 ExecuteAction::Dispatch(_)
             ));
-            let reval_pre_stamp = rt.now();
+            let reval_pre_stamp = clock.at(rt.now());
             rt.advance(Duration::from_secs(1));
             let mut resp_304 = http::Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
@@ -3973,7 +3989,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: AttemptTimeouts::with_clock(clock, None, None),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -3990,7 +4006,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 reval_unstamped_machine.step(ExecuteEvent::Start),
                 ExecuteAction::Dispatch(_)
             ));
-            let reval_receipt = rt.now();
+            let reval_receipt = clock.at(rt.now());
             let resp_304_unstamped = http::Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
                 .header(ETAG, "\"v1\"")
@@ -4018,7 +4034,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: AttemptTimeouts::with_clock(clock, None, None),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -4035,7 +4051,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 reval_stamp_machine.step(ExecuteEvent::Start),
                 ExecuteAction::Dispatch(_)
             ));
-            let stamped_304_at = rt.now();
+            let stamped_304_at = clock.at(rt.now());
             rt.advance(Duration::from_secs(1));
             let mut resp_304_with_ra = http::Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
@@ -4073,7 +4089,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: AttemptTimeouts::with_clock(clock, None, None),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -4089,7 +4105,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 sie_machine.step(ExecuteEvent::Start),
                 ExecuteAction::Dispatch(_)
             ));
-            let sie_receipt = rt.now();
+            let sie_receipt = clock.at(rt.now());
             let ExecuteAction::Finish {
                 result: Ok(pending),
                 ..
@@ -4131,7 +4147,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                     headers: HeaderMap::new(),
                     body: None,
                     version: None,
-                    timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                    timeouts: AttemptTimeouts::with_clock(clock, None, None),
                     read_timeout: None,
                     no_decompression: false,
                     bypass_cache: false,
@@ -4156,7 +4172,8 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                         .header(RETRY_AFTER, "9");
                 }
                 let mut resp = builder.body(M::empty_body()).unwrap();
-                resp.extensions_mut().insert(RetryAfterReceivedAt(rt.now()));
+                resp.extensions_mut()
+                    .insert(RetryAfterReceivedAt(clock.at(rt.now())));
                 let ExecuteAction::Finish {
                     result: Ok(pending),
                     observation: Some(FinishObservation::CacheRevalidated { superseded }),
@@ -4186,7 +4203,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: AttemptTimeouts::with_clock(clock, None, None),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -4208,7 +4225,7 @@ fn execute_machine_captures_received_at_across_transport_digest_redirect_and_cac
                 .unwrap();
             raw_304
                 .extensions_mut()
-                .insert(RetryAfterReceivedAt(rt.now()));
+                .insert(RetryAfterReceivedAt(clock.at(rt.now())));
             let ExecuteAction::Finish {
                 result: Ok(pending),
                 ..
@@ -4282,21 +4299,21 @@ fn execute_machine_runtime_and_system_cache_clock_domains_are_isolated() {
                 },
             );
 
-            let mut sys_core = empty_core();
+            let mut sys_core = empty_core_for::<R>();
             sys_core.wall_now = R::system_time;
             sys_core.cache = Some(system_cache.clone().into_attached());
 
-            let mut rt_core = empty_core();
+            let mut rt_core = empty_core_for::<R>();
             rt_core.wall_now = R::system_time;
             rt_core.cache = Some(rt_cache.clone().into_attached());
 
-            let make_input = |uri: &Uri| ExecuteInput::<M> {
+            let make_input = |core: &HttpEngineCore<()>, uri: &Uri| ExecuteInput::<M> {
                 method: Method::GET,
                 original_uri: uri.clone(),
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: core_timeouts::<R>(core),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -4313,7 +4330,7 @@ fn execute_machine_runtime_and_system_cache_clock_domains_are_isolated() {
             rt.advance(Duration::from_secs(35));
 
             let mut sys_machine =
-                ExecuteMachine::<_, M>::new(&sys_core, make_input(&sys_uri), mode);
+                ExecuteMachine::<_, M>::new(&sys_core, make_input(&sys_core, &sys_uri), mode);
             let ExecuteAction::Finish {
                 result: Ok(sys_hit),
                 ..
@@ -4324,7 +4341,7 @@ fn execute_machine_runtime_and_system_cache_clock_domains_are_isolated() {
             assert_eq!(sys_hit.source, ResponseSource::CacheHit);
 
             let mut expired_machine =
-                ExecuteMachine::<_, M>::new(&rt_core, make_input(&rt_uri), mode);
+                ExecuteMachine::<_, M>::new(&rt_core, make_input(&rt_core, &rt_uri), mode);
             let ExecuteAction::Dispatch(dispatched) = expired_machine.step(ExecuteEvent::Start)
             else {
                 panic!("expired runtime cache with ETag must dispatch conditional request");
@@ -4340,7 +4357,7 @@ fn execute_machine_runtime_and_system_cache_clock_domains_are_isolated() {
 
             // 304 Not Modified refreshes the runtime cache cleanly.
             let mut reval_machine =
-                ExecuteMachine::<_, M>::new(&rt_core, make_input(&rt_uri), mode);
+                ExecuteMachine::<_, M>::new(&rt_core, make_input(&rt_core, &rt_uri), mode);
             assert!(matches!(
                 reval_machine.step(ExecuteEvent::Start),
                 ExecuteAction::Dispatch(_)
@@ -4366,7 +4383,8 @@ fn execute_machine_runtime_and_system_cache_clock_domains_are_isolated() {
             assert_eq!(pending.headers()[AGE], "2");
 
             rt.advance(Duration::from_secs(5));
-            let mut hit_machine = ExecuteMachine::<_, M>::new(&rt_core, make_input(&rt_uri), mode);
+            let mut hit_machine =
+                ExecuteMachine::<_, M>::new(&rt_core, make_input(&rt_core, &rt_uri), mode);
             let ExecuteAction::Finish {
                 result: Ok(hit), ..
             } = hit_machine.step(ExecuteEvent::Start)
@@ -4403,7 +4421,7 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
             //    to post-signing MonoTime `t_after_sign` when `ExecuteAction::Dispatch`
             //    is emitted (even without a driver `CacheReceipt` stamp).
             let cache = HttpCache::for_runtime::<R>();
-            let mut sign_core = empty_core();
+            let mut sign_core = empty_core_for::<R>();
             sign_core.wall_now = R::system_time;
             sign_core.cache = Some(cache.clone().into_attached());
             let sig_cfg = MessageSignatureConfig::new("sig1")
@@ -4420,7 +4438,7 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: core_timeouts::<R>(&sign_core),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -4475,7 +4493,7 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
             //    and a stamped `CacheReceipt` overrides it and is stripped
             //    from `Response::extensions()`.
             let digest_cache = HttpCache::for_runtime::<R>();
-            let mut digest_core = empty_core();
+            let mut digest_core = empty_core_for::<R>();
             digest_core.wall_now = R::system_time;
             digest_core.cache = Some(digest_cache.clone().into_attached());
             digest_core.digest_auth = Some(DigestAuth::new("alice".to_owned(), random_password()));
@@ -4487,7 +4505,7 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: core_timeouts::<R>(&digest_core),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -4587,7 +4605,7 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: core_timeouts::<R>(&digest_core),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -4665,7 +4683,7 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
             // 3. 304 Not Modified revalidation uses stamped `CacheReceipt`
             //    for RFC 9111 `response_delay` and strips it from `superseded`.
             let reval_cache = HttpCache::for_runtime::<R>();
-            let mut reval_core = empty_core();
+            let mut reval_core = empty_core_for::<R>();
             reval_core.wall_now = R::system_time;
             reval_core.cache = Some(reval_cache.clone().into_attached());
             let mut stored_headers = HeaderMap::new();
@@ -4695,7 +4713,7 @@ fn cache_request_time_refreshes_after_async_sign_digest_retry_and_stamped_wire_s
                 headers: HeaderMap::new(),
                 body: None,
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: core_timeouts::<R>(&reval_core),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,
@@ -4783,7 +4801,7 @@ fn execute_machine_post_303_get_with_deferred_defaults_skips_post_cache_and_enab
             );
             assert_eq!(cache.len(), 1);
 
-            let mut core = empty_core();
+            let mut core = empty_core_for::<R>();
             core.wall_now = R::system_time;
             core.cache = Some(cache.clone().into_attached());
             core.redirect_policy = RedirectPolicy::Limited(3);
@@ -4803,7 +4821,7 @@ fn execute_machine_post_303_get_with_deferred_defaults_skips_post_cache_and_enab
                 headers: HeaderMap::new(),
                 body: Some(RequestBody::Buffered(Bytes::from_static(b"create"))),
                 version: None,
-                timeouts: AttemptTimeouts::for_runtime::<R>(None, None),
+                timeouts: core_timeouts::<R>(&core),
                 read_timeout: None,
                 no_decompression: false,
                 bypass_cache: false,

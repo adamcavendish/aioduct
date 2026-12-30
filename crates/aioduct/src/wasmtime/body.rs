@@ -2,7 +2,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 use ::wasmtime_wasi_http::Error as ErrorCode;
 use bytes::Bytes;
@@ -13,6 +12,9 @@ use super::policy::{
     ExactOriginPolicy, RejectionObserver, RejectionReason, RequestTrailerPolicy, WasiHostError,
     header_section_size, limit_to_u32, notify_rejection_once,
 };
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
+use crate::runtime::time::SleepUntilMono;
 
 /// Per-request side-channel slot carrying the exact `wasmtime_wasi_http::Error`
 /// raised by a guest outgoing request body or host body/trailer policy check.
@@ -671,25 +673,31 @@ pin_project! {
     pub(crate) struct DeadlineBody<B, R: crate::RuntimeCompletion> {
         #[pin]
         inner: B,
-        deadline: Instant,
+        clock: MonoClock,
+        deadline: MonoTime,
         rejection_observer: Option<RejectionObserver>,
         rejected: bool,
+        finished: bool,
         #[pin]
-        timer: Option<crate::runtime::time::SleepUntil<R>>,
+        timer: Option<SleepUntilMono<R>>,
     }
 }
 
 impl<B, R: crate::RuntimeCompletion> DeadlineBody<B, R> {
     pub(crate) fn new(
         inner: B,
-        deadline: Instant,
+        clock: MonoClock,
+        deadline: MonoTime,
         rejection_observer: Option<RejectionObserver>,
     ) -> Self {
+        clock.assert_runtime::<R>();
         Self {
             inner,
+            clock,
             deadline,
             rejection_observer,
             rejected: false,
+            finished: false,
             timer: None,
         }
     }
@@ -708,7 +716,11 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let mut this = self.project();
-        if R::now() >= *this.deadline {
+        if *this.finished {
+            return Poll::Ready(None);
+        }
+        if this.clock.now() >= *this.deadline {
+            *this.finished = true;
             this.timer.set(None);
             notify_rejection_once(
                 this.rejection_observer,
@@ -720,7 +732,9 @@ where
 
         match this.inner.as_mut().poll_frame(cx) {
             Poll::Ready(result) => {
-                if result.is_none() || matches!(result, Some(Err(_))) {
+                if result.is_none() || matches!(result, Some(Err(_))) || this.inner.is_end_stream()
+                {
+                    *this.finished = true;
                     this.timer.set(None);
                 }
                 if matches!(
@@ -729,7 +743,7 @@ where
                         | ErrorCode::ConnectionReadTimeout
                         | ErrorCode::ConnectionWriteTimeout
                         | ErrorCode::ConnectionTimeout))
-                ) && R::now() >= *this.deadline
+                ) && this.clock.now() >= *this.deadline
                 {
                     notify_rejection_once(
                         this.rejection_observer,
@@ -743,11 +757,12 @@ where
             Poll::Pending => {
                 if this.timer.as_ref().get_ref().is_none() {
                     this.timer
-                        .set(Some(crate::runtime::time::SleepUntil::new(*this.deadline)));
+                        .set(Some(this.clock.sleep_until::<R>(*this.deadline)));
                 }
                 if let Some(timer) = this.timer.as_mut().as_pin_mut()
                     && timer.poll(cx).is_ready()
                 {
+                    *this.finished = true;
                     this.timer.set(None);
                     notify_rejection_once(
                         this.rejection_observer,
@@ -762,7 +777,7 @@ where
     }
 
     fn is_end_stream(&self) -> bool {
-        self.inner.is_end_stream()
+        self.finished
     }
 
     fn size_hint(&self) -> http_body::SizeHint {

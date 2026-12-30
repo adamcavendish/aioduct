@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ::wasmtime_wasi_http::DEFAULT_FORBIDDEN_HEADERS;
 use ::wasmtime_wasi_http::Error as ErrorCode;
@@ -13,6 +13,7 @@ pub(crate) use super::policy_core::{
     DeniedHeaderPolicy, Origin, OriginRejection, header_section_size, is_sensitive_header_name,
     known_body_exceeds_limit, limit_to_u32,
 };
+use crate::core::time::MonoTime;
 
 pub(crate) type RejectionObserver = Arc<dyn Fn(RejectionReason) + Send + Sync>;
 
@@ -37,7 +38,7 @@ pub struct ExactOriginPolicy {
     pub(crate) injected_headers: HeaderMap,
     pub(crate) header_limit: Option<usize>,
     pub(crate) body_limit: Option<u64>,
-    pub(crate) deadline: Option<Instant>,
+    pub(crate) lifetime: Option<Duration>,
     pub(crate) rejection_observer: Option<RejectionObserver>,
 }
 
@@ -49,7 +50,7 @@ impl std::fmt::Debug for ExactOriginPolicy {
             .field("injected_header_count", &self.injected_headers.len())
             .field("header_limit", &self.header_limit)
             .field("body_limit", &self.body_limit)
-            .field("has_deadline", &self.deadline.is_some())
+            .field("lifetime", &self.lifetime)
             .finish_non_exhaustive()
     }
 }
@@ -67,7 +68,7 @@ impl ExactOriginPolicy {
             injected_headers: HeaderMap::new(),
             header_limit: None,
             body_limit: None,
-            deadline: None,
+            lifetime: None,
             rejection_observer: None,
         })
     }
@@ -130,9 +131,22 @@ impl ExactOriginPolicy {
         self
     }
 
-    /// Set an absolute host-side deadline for the whole HTTP exchange.
-    pub fn deadline(mut self, deadline: Instant) -> Self {
-        self.deadline = Some(deadline);
+    /// Set a host-wide lifetime budget anchored once in
+    /// [`WasiHttpHostBuilder::build`](crate::wasmtime::WasiHttpHostBuilder::build)
+    /// covering all HTTP exchanges serviced by that host (including guest CPU
+    /// time elapsed before the first request).
+    ///
+    /// A [`Duration::ZERO`] lifetime is immediately expired once the host is
+    /// built, rejecting the first request with [`RejectionReason::Deadline`].
+    ///
+    /// When testing with a virtual-clock runtime (such as
+    /// `tokio::time::pause()`), call
+    /// [`WasiHttpHostBuilder::build`](crate::wasmtime::WasiHttpHostBuilder::build)
+    /// inside the entered paused runtime so the lifetime anchors on that
+    /// runtime's clock. Leaving `lifetime` unset does not sample the clock at
+    /// build time.
+    pub fn lifetime(mut self, lifetime: Duration) -> Self {
+        self.lifetime = Some(lifetime);
         self
     }
 
@@ -243,33 +257,27 @@ impl ExactOriginPolicy {
         }
     }
 
-    pub(crate) fn deadline_remaining(&self, now: Instant) -> Result<Option<Duration>, ErrorCode> {
-        let Some(deadline) = self.deadline else {
-            return Ok(None);
-        };
-        if deadline <= now {
+    pub(crate) fn deadline_remaining(
+        &self,
+        deadline: MonoTime,
+        now: MonoTime,
+    ) -> Result<Duration, ErrorCode> {
+        if now >= deadline {
             self.notify_rejection(RejectionReason::Deadline);
             return Err(ErrorCode::HttpResponseTimeout);
         }
-        Ok(Some(deadline.duration_since(now)))
+        Ok(deadline.saturating_duration_since(now))
     }
 
     pub(crate) fn map_forward_error(
         &self,
         error: crate::AioductError,
         body_error_slot: &RequestBodyErrorSlot,
-        now: Instant,
+        deadline_expired: bool,
     ) -> ErrorCode {
-        map_forward_error_with_slot(error, body_error_slot, self.deadline_expired(now), || {
+        map_forward_error_with_slot(error, body_error_slot, deadline_expired, || {
             self.notify_rejection(RejectionReason::Deadline);
         })
-    }
-
-    pub(crate) fn deadline_expired(&self, now: Instant) -> bool {
-        match self.deadline {
-            Some(deadline) => now >= deadline,
-            None => false,
-        }
     }
 }
 

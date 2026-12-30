@@ -66,8 +66,12 @@ fn addresses<B, S: AnswerStream>(activity: &Activity<B, S>) -> Vec<SocketAddr> {
     activity.with_members(|members| members.map(|m| m.address).collect())
 }
 
-fn until(duration: Duration) -> DispatchDeadline {
-    AttemptTimeouts::new(None, Some(duration)).request_deadline()
+fn until<R: RuntimeCompletion, B>(
+    core: &HttpEngineCore<B>,
+    duration: Duration,
+) -> DispatchDeadline {
+    AttemptTimeouts::with_clock(core.clock.clock_for_runtime::<R>(), None, Some(duration))
+        .request_deadline()
 }
 
 async fn dial<R: RuntimeCompletion, B: 'static>(
@@ -79,7 +83,12 @@ async fn dial<R: RuntimeCompletion, B: 'static>(
         uri.scheme().unwrap().clone(),
         uri.authority().unwrap().clone(),
     );
-    let mut deadline = AttemptTimeouts::new(Some(Duration::from_secs(5)), None).start_connection();
+    let mut deadline = AttemptTimeouts::with_clock(
+        core.clock.clock_for_runtime::<R>(),
+        Some(Duration::from_secs(5)),
+        None,
+    )
+    .start_connection();
     core.pool
         .acquire_tcp::<R>(
             &key,
@@ -346,7 +355,7 @@ mod contract {
                                 Err(AioductError::PoolLimit { kind: PoolLimitKind::MaxWaiters, limit: Some(2) })));
                             drop(cancelled);
                             assert_eq!(client.pool_stats().waiters, 1);
-                            assert!(matches!(client.discover(&uri, until(Duration::from_millis(10))).await, Err(AioductError::Timeout)));
+                            assert!(matches!(client.discover(&uri, until::<$runtime, _>(&client.core, Duration::from_millis(10))).await, Err(AioductError::Timeout)));
                             assert_eq!(client.pool_stats().waiters, 1);
                             let replacement = pending();
                             lookup.answers.try_send(Ok(positive(1))).unwrap();
@@ -495,7 +504,7 @@ mod contract {
                                 Default::default(),
                                 |d| *driver.lock() = Some(d),
                             ));
-                            let mut parked = Box::pin(client.discover(&uri, until(Duration::from_secs(2))));
+                            let mut parked = Box::pin(client.discover(&uri, until::<$runtime, _>(&client.core, Duration::from_secs(2))));
                             assert!(first.as_mut().now_or_never().is_none());
                             assert!(parked.as_mut().now_or_never().is_none());
                             let driver = driver.lock().take().unwrap();
@@ -643,7 +652,7 @@ mod contract {
                         lookup.answers.try_send(Ok(positive(2))).unwrap();
                         drop(lookup);
                         let activity = second.drive_for_test(second.inner().discover(
-                            &uri, until(Duration::from_secs(2)),
+                            &uri, until::<$runtime, _>(&second.inner().core, Duration::from_secs(2)),
                         )).unwrap().unwrap();
                         assert_eq!(addresses(&activity), [address(2)]);
                         assert!(calls.is_empty());
@@ -675,7 +684,7 @@ mod contract {
                         }
                         // Nothing else on this session can advance the executor.
                         let activity = client.drive_for_test(client.inner().discover(
-                            &uri, until(Duration::from_secs(2)),
+                            &uri, until::<$runtime, _>(&client.inner().core, Duration::from_secs(2)),
                         )).unwrap().unwrap();
                         assert_eq!(addresses(&activity), [address(2)]);
                     }
@@ -744,10 +753,7 @@ async fn tokio_logical_timeout_drops_a_resolver_that_ignores_its_deadline() {
         .build()
         .unwrap();
     let uri = uri();
-    let mut first = Box::pin(client.discover(
-        &uri,
-        DispatchDeadline::none_for_runtime::<crate::runtime::TokioRuntime>(),
-    ));
+    let mut first = Box::pin(client.discover(&uri, DispatchDeadline::none()));
     assert!(first.as_mut().now_or_never().is_none());
     let lookup = calls.recv().await.unwrap();
     tokio::time::advance(Duration::from_secs(6)).await;
@@ -801,10 +807,7 @@ async fn tokio_pinned_empty_survives_an_idle_refresh_failure() {
         .build()
         .unwrap();
     let uri = uri();
-    let mut first = Box::pin(client.discover(
-        &uri,
-        DispatchDeadline::none_for_runtime::<crate::runtime::TokioRuntime>(),
-    ));
+    let mut first = Box::pin(client.discover(&uri, DispatchDeadline::none()));
     assert!(first.as_mut().now_or_never().is_none());
     let lookup = calls.recv().await.unwrap();
     let mut empty = positive(1);

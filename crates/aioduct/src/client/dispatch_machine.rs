@@ -876,7 +876,7 @@ pub(crate) mod fuzz_harness {
     use std::pin::Pin;
     use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use bytes::Bytes;
     use http::uri::{Authority, Scheme};
@@ -994,8 +994,10 @@ pub(crate) mod fuzz_harness {
                 .map(ProxySettings::all)
                 .ok()
         });
+        let clock = crate::clock::LazyMonoClock::fixed(MonoClock::from_mono_fn(|| MonoTime::ZERO));
         HttpEngineCore {
-            pool: ConnectionPool::new_with_clock(MonoClock::from_mono_fn(|| MonoTime::ZERO)),
+            clock: clock.clone(),
+            pool: ConnectionPool::from_lazy_clock(clock.clone()),
             wall_now: || std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
             fill_random: fuzz_deterministic_random,
             base_url: None,
@@ -1040,7 +1042,7 @@ pub(crate) mod fuzz_harness {
             cache: None,
             hsts: None,
             adaptive_h2c: false,
-            h2c_probe_cache: H2cProbeCache::new(),
+            h2c_probe_cache: H2cProbeCache::new_with_clock(clock),
             connection_coalescing: false,
             sensitive_headers: HashSet::new(),
             #[cfg(feature = "rustls")]
@@ -1083,9 +1085,9 @@ pub(crate) mod fuzz_harness {
             let _ = budget.claim(policy, ReplayReason::ProvenUnprocessed);
         }
         let timeouts = if expired_timeout {
-            AttemptTimeouts::with_clock(Instant::now, None, Some(Duration::ZERO))
+            AttemptTimeouts::with_clock(core.clock.resolve(), None, Some(Duration::ZERO))
         } else {
-            AttemptTimeouts::with_clock(Instant::now, None, None)
+            AttemptTimeouts::with_clock(core.clock.resolve(), None, None)
         };
 
         let result = DispatchRoutePlan::resolve(
@@ -1351,7 +1353,7 @@ pub(crate) mod fuzz_harness {
             coalesced,
             allow_h3_version_fallback: false,
             replay_policy: policy,
-            timeouts: AttemptTimeouts::with_clock(Instant::now, None, None),
+            timeouts: AttemptTimeouts::with_clock(core.clock.resolve(), None, None),
             first_byte_timeout: None,
         };
 

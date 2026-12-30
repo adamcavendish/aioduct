@@ -359,7 +359,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             let _ = key;
             let mut dns = attempt_observer
                 .and_then(|o| o.acquisition_scope(observer::ConnectionAcquisitionPhase::Dns));
-            let resolve_deadline = deadline.acquisition_deadline().end;
+            let resolve_deadline = deadline.acquisition_deadline();
             let resolved = deadline
                 .run::<R, _, _>(async {
                     #[cfg(feature = "http3")]
@@ -759,7 +759,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                     let lookup = self.core.resolve_h3_authority::<R>(
                         connect_host,
                         h3_port,
-                        connection_deadline.acquisition_deadline().end,
+                        connection_deadline.acquisition_deadline(),
                     );
                     let resolved = connection_deadline.run::<R, _, _>(lookup).await;
                     if let Some(acquisition) = &mut dns_acquisition {

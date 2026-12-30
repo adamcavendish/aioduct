@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http::header::{
@@ -1261,7 +1261,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         &self,
         resp: &mut Response<RB>,
         has_cached_retry_after: bool,
-    ) -> Option<Instant> {
+    ) -> Option<MonoTime> {
         let pre_captured = resp
             .extensions_mut()
             .remove::<RetryAfterReceivedAt>()
@@ -1417,7 +1417,6 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 Self::finish(Ok(PendingResponse {
                     response: final_resp,
                     source: ResponseSource::Transport,
-                    processing_timeout: None,
                     processing_deadline: None,
                     received_at: transport_received_at,
                     awaiting_handoff,
@@ -1462,7 +1461,6 @@ pub(crate) mod fuzz_harness {
     use std::collections::HashSet;
     use std::io;
     use std::sync::{Arc, Mutex};
-    use std::time::Instant;
 
     use bytes::Bytes;
     use http::header::{
@@ -1643,8 +1641,10 @@ pub(crate) mod fuzz_harness {
             Some(limit) => RedirectPolicy::limited(limit.min(5)),
         };
 
+        let lazy_clock = crate::clock::LazyMonoClock::fixed(fuzz_clock);
         HttpEngineCore {
-            pool: ConnectionPool::new_with_clock(fuzz_clock),
+            clock: lazy_clock.clone(),
+            pool: ConnectionPool::from_lazy_clock(lazy_clock.clone()),
             wall_now: || {
                 std::time::SystemTime::UNIX_EPOCH
                     + std::time::Duration::from_secs(FUZZ_WALL_SECS as u64)
@@ -1694,7 +1694,7 @@ pub(crate) mod fuzz_harness {
             cache,
             hsts,
             adaptive_h2c: false,
-            h2c_probe_cache: H2cProbeCache::new(),
+            h2c_probe_cache: H2cProbeCache::new_with_clock(lazy_clock),
             connection_coalescing: false,
             sensitive_headers,
             #[cfg(feature = "rustls")]
@@ -1754,7 +1754,7 @@ pub(crate) mod fuzz_harness {
             headers,
             body,
             version: None,
-            timeouts: AttemptTimeouts::with_clock(Instant::now, None, None),
+            timeouts: AttemptTimeouts::with_clock(core.clock.resolve(), None, None),
             read_timeout: None,
             no_decompression: false,
             bypass_cache: cfg.bypass_cache,

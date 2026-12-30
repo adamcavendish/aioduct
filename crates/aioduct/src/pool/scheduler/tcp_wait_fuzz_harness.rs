@@ -435,8 +435,13 @@ fn member_addrs() -> [SocketAddr; 4] {
     ]
 }
 
-fn deadline_from(connect_ms: Option<u64>, total_ms: Option<u64>) -> ConnectionDeadline {
-    AttemptTimeouts::for_runtime::<FuzzRuntime>(
+fn deadline_from(
+    clock: crate::clock::MonoClock,
+    connect_ms: Option<u64>,
+    total_ms: Option<u64>,
+) -> ConnectionDeadline {
+    AttemptTimeouts::with_clock(
+        clock,
         connect_ms.map(|ms| Duration::from_millis(ms.min(10_000))),
         total_ms.map(|ms| Duration::from_millis(ms.min(10_000))),
     )
@@ -671,8 +676,9 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
             }
             FuzzTcpWaitOp::WaitForDiscovery { deadline_ms } => {
                 let key = key_for(0);
-                let deadline = deadline_ms.and_then(|ms| {
-                    FuzzRuntime::now().checked_add(Duration::from_millis(ms.min(5_000)))
+                let deadline = deadline_ms.map(|ms| {
+                    pool.now()
+                        .saturating_add(Duration::from_millis(ms.min(5_000)))
                 });
                 match pool.wait_for_discovery(key, deadline) {
                     Ok(guard) if discovery_guards.len() < 8 => {
@@ -716,20 +722,20 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
                 let family = family_for(family_idx);
                 let fut: AcquireFut = match reuse_mode % 6 {
                     0 => Box::pin(async move {
-                        let mut dl = deadline_from(connect_ms, total_ms);
+                        let mut dl = deadline_from(pool_ref.clock(), connect_ms, total_ms);
                         let (d, a) = pool_ref
                             .acquire_fresh_dial::<FuzzRuntime>(&key, &mut dl, None)
                             .await?;
                         Ok(TcpAdmission::Dial(d, Box::new(a)))
                     }),
                     1 => Box::pin(async move {
-                        let mut dl = deadline_from(connect_ms, total_ms);
+                        let mut dl = deadline_from(pool_ref.clock(), connect_ms, total_ms);
                         pool_ref
                             .acquire_tcp::<FuzzRuntime>(&key, TcpReuse::Exact, &mut dl, None)
                             .await
                     }),
                     2 => Box::pin(async move {
-                        let mut dl = deadline_from(connect_ms, total_ms);
+                        let mut dl = deadline_from(pool_ref.clock(), connect_ms, total_ms);
                         pool_ref
                             .acquire_tcp::<FuzzRuntime>(
                                 &key,
@@ -740,7 +746,7 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
                             .await
                     }),
                     3 => Box::pin(async move {
-                        let mut dl = deadline_from(connect_ms, total_ms);
+                        let mut dl = deadline_from(pool_ref.clock(), connect_ms, total_ms);
                         let mut failover = TcpFailover {
                             tried: Default::default(),
                             error: with_prior_error.then(|| Box::new(error_for(0, true))),
@@ -765,7 +771,7 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
                             continue;
                         };
                         Box::pin(async move {
-                            let mut dl = deadline_from(connect_ms, total_ms);
+                            let mut dl = deadline_from(pool_ref.clock(), connect_ms, total_ms);
                             pool_ref
                                 .acquire_tcp::<FuzzRuntime>(
                                     &key,
@@ -784,7 +790,7 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
                             continue;
                         };
                         Box::pin(async move {
-                            let mut dl = deadline_from(connect_ms, total_ms);
+                            let mut dl = deadline_from(pool_ref.clock(), connect_ms, total_ms);
                             pool_ref
                                 .acquire_tcp::<FuzzRuntime>(
                                     &key,
@@ -864,7 +870,7 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
                 if h1_only {
                     pending.dials.prepare_direct_h1_redial();
                 }
-                let dl = deadline_from(connect_ms, total_ms);
+                let dl = deadline_from(pool.clock(), connect_ms, total_ms);
                 let obs = with_observer.then(|| Arc::clone(&observer));
                 let sink = Rc::clone(&obs_sink);
                 let out_sink = Rc::clone(&race_outcomes);
@@ -1022,7 +1028,8 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
                     dials.push(pending);
                     continue;
                 };
-                let dl = deadline_from(deadline_ms, deadline_ms).acquisition_deadline();
+                let dl =
+                    deadline_from(pool.clock(), deadline_ms, deadline_ms).acquisition_deadline();
                 let mut fut: Pin<Box<dyn Future<Output = ()>>> = Box::pin(async move {
                     let _ = pending
                         .dials
@@ -1081,7 +1088,7 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
                 if !dials.is_empty() && failover_waits.len() < 4 {
                     let i = usize::from(dial_idx) % dials.len();
                     let pending = dials.swap_remove(i);
-                    let dl = deadline_from(deadline_ms, deadline_ms);
+                    let dl = deadline_from(pool.clock(), deadline_ms, deadline_ms);
                     let mut fut: Pin<Box<dyn Future<Output = ()>>> = Box::pin(async move {
                         let _ = pending.dials.wait_for_failover::<FuzzRuntime>(dl).await;
                         drop(pending.active);

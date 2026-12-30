@@ -295,7 +295,8 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
             }
         }
 
-        let first_byte = first_byte_timeout.map(FirstByte::for_runtime::<R>);
+        let first_byte =
+            first_byte_timeout.map(|duration| FirstByte::with_clock(timeouts.clock(), duration));
         let mut timer = pin!(async {
             if let Some(clock) = &first_byte {
                 clock.expired::<R>().await;

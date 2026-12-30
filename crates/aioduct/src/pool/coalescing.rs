@@ -1376,8 +1376,7 @@ mod tests {
             })))
         };
         let mut older_deadline =
-            crate::client::AttemptTimeouts::for_runtime::<TokioRuntime>(None, None)
-                .start_connection();
+            crate::client::AttemptTimeouts::with_clock(pool.clock(), None, None).start_connection();
         let mut younger_deadline = older_deadline;
         let mut older = Box::pin(pool.acquire_routed::<TokioRuntime>(
             &invalid,
@@ -1423,8 +1422,7 @@ mod tests {
             assert_eq!(inner.active[&valid], 1);
         }
         let mut next_deadline =
-            crate::client::AttemptTimeouts::for_runtime::<TokioRuntime>(None, None)
-                .start_connection();
+            crate::client::AttemptTimeouts::with_clock(pool.clock(), None, None).start_connection();
         let mut next = Box::pin(pool.acquire_routed::<TokioRuntime>(
             &valid,
             true,
