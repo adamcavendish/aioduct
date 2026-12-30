@@ -437,16 +437,21 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   preservation, zero dirty checkins, exact observer event sequences, and zero
   leaked pool slots, tasks, or timers.
 - `fuzz_h3_transport_lifecycle`: fuzzes internal zero-TLS `aioduct::h3_transport`
-  state machines (`ownership`, `response`, `driver`, `lifecycle`, `error`,
-  `handshake`, `request`, and `connection`'s `WriteProgress` / `Admission`) with
-  deterministic virtual clocks and in-memory doubles verifying revocation and
-  late-registration drop invariants, reentrant `Drop`/`Wake` safety, response
-  snapshot preservation and RFC 9114 head validation, driver terminal precedence
-  and `EndpointLost` propagation, `prefer_driver_cause` and pool-retirement
-  normalization, `H3_NO_ERROR` vs. `H3_INTERNAL_ERROR` close-code selection,
-  identity-failure and handshake fallback classification, replay evidence,
-  operation-prefix idempotence, and zero leaked registrations or admission
-  listeners.
+  state machines across eight explicitly dispatched tracks (`data[0] % 8`):
+  `ownership`, `response` (including RFC 9114 response head validation),
+  `driver` (via `quic::driver_state`), `lifecycle` (including
+  `prefer_driver_cause` and pool-retirement normalization),
+  `error`/`handshake`/`request` (including `can_promote_to_goaway`,
+  `should_replace_with_driver_cause`, `can_recover_opening_request`,
+  `downgrade_error_after_interim`, `prefer_local_close_cause`, and
+  `OpenRejection`), `admission` + `connection` (`WriteProgress`,
+  `record_goaway_min`) + `request_open` (`OpeningBody`), and a deterministic
+  in-memory QUIC stream/connection double wired directly to `h3_proto`
+  (`PeerUniStreams`, `ControlStreamState`, QPACK encoder/decoder validators,
+  `ResponseStream`, and `encode_request_headers`) with virtual clocks and zero
+  TLS, sockets, or sleeps verifying revocation, reentrant `Drop`/`Wake` safety,
+  `GOAWAY` precedence, replay evidence, and zero leaked registrations or
+  admission listeners.
 - `fuzz_upgrade_and_websocket`: fuzzes internal `aioduct::upgrade`
   (`local_handoff`, `managed`, `driver`, `observation`, and `mod.rs`) across
   both `SendMode` and `LocalMode` using deterministic in-memory fault-injecting
@@ -486,15 +491,20 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   `last_stream_id` replayability invariants, and clean teardown on
   `ClientConnection`.
 - `fuzz_h3_proto_qpack`: fuzzes the in-house pure Sans-IO HTTP/3 protocol engine
-  (`aioduct::h3_proto::{varint, frame, settings, qpack, headers, control,
-  stream}`) with zero QUIC sockets, TLS, or sleeps across arbitrary chunk
-  boundaries: QUIC variable-length integer round-trips and chunk invariance
-  (RFC 9000 §16), zero-allocation unknown/GREASE frame skipping and truncated
-  frame `H3_FRAME_ERROR` detection, control stream `SETTINGS`/`GOAWAY`
-  validation and peer unidirectional stream classification (RFC 9114), QPACK
-  static-table field-section decoding with incremental `max_field_section_size`
-  bounds, `NeverIndexed` round-trip preservation, and peer QPACK encoder/decoder
-  stream validation (RFC 9204).
+  (`aioduct::h3_proto::{varint, frame, settings, control, qpack, headers, stream,
+  error}`) with zero QUIC sockets, TLS, or sleeps across eight explicitly
+  dispatched tracks (`data[0] % 8`): RFC 9000 §16 varint roundtrips, non-minimal
+  encodings, and chunk invariance; frame encoding/decoding, GREASE/`0x41`/`0x54`
+  skipping, reserved HTTP/2 frame checks, and truncated-FIN `H3_FRAME_ERROR`;
+  `SETTINGS` validation (reserved H2 IDs, duplicates, booleans, GREASE, preface
+  roundtrip); control-stream and peer uni-stream state machines (`GOAWAY`
+  monotonicity/floods, `CANCEL_PUSH`, duplicate/Push/aborted uni streams);
+  RFC 9204 QPACK static-table lookup, Huffman/literal roundtrips, `NeverIndexed`,
+  dynamic-table rejection, integer overflow, and encoder/decoder stream
+  validators; RFC 9114 request/response/trailer header validation; and
+  `ResponseStream` phase transitions (`1xx`, `DATA`, 0-length `DATA` floods,
+  trailers, `PUSH_PROMISE`, `Content-Length`, bodyless `HEAD`/`204`/`304`, and
+  `error.rs` conversions).
 - `fuzz_h2_transport_lifecycle`: fuzzes internal in-house HTTP/2 transport
   modules (`aioduct::h2_transport::{mod,state,driver,body,upgrade,error}`) across
   both `SendMode` and `!Send` `LocalMode` using deterministic in-memory
@@ -566,9 +576,10 @@ cargo +nightly fuzz list --fuzz-dir fuzz
   stale/missing workflow path entries). `.github/workflows/fuzz.yml` never
   hardcodes target names.
 - **Dictionaries (`fuzz/dicts/<target>.dict`)**: LibFuzzer keyword
-  dictionaries are provided for every target (63/63), syntax-checked and
-  orphan-checked by `cargo xtask fuzz list`, and automatically passed via
-  `-dict=` during `fuzz check`, `fuzz explore`, and `run-shard`.
+  dictionaries are provided for 64/65 targets (`fuzz_dnssec_validator` has no
+  dictionary yet), syntax-checked and orphan-checked by `cargo xtask fuzz list`,
+  and automatically passed via `-dict=` during `fuzz check`, `fuzz explore`,
+  and `run-shard`.
 - **Sharded persistent corpus & automatic crash minimization**: Scheduled and
   manual runs execute across 6 shards assigned by stable FNV-1a hash (up to 4
   targets in parallel per runner), restore per-shard minimized corpora from

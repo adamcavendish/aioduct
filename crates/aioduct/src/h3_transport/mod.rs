@@ -59,7 +59,7 @@ pub(crate) use handshake::{HandshakeFailure, classify as handshake_failure, iden
 mod lifecycle;
 mod ownership;
 mod request;
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
 mod request_open;
 mod response;
 #[cfg(all(

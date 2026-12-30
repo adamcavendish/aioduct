@@ -260,19 +260,23 @@ pub mod h3_admission {
 
 pub mod h3_proto {
     pub use crate::h3_proto::fuzz_harness::{
-        fuzz_control_and_uni_streams, fuzz_qpack_and_response_stream,
-        fuzz_request_encode_roundtrip, fuzz_varint_and_framing,
+        FuzzFrameSpec, FuzzSettingSpec, FuzzStreamStep, fuzz_control_and_uni_streams,
+        fuzz_control_structured_sequence, fuzz_frame_invariants, fuzz_headers_invariants,
+        fuzz_qpack_and_response_stream, fuzz_qpack_invariants, fuzz_request_encode_roundtrip,
+        fuzz_settings_invariants, fuzz_stream_and_error_invariants, fuzz_varint_and_framing,
+        fuzz_varint_invariants,
     };
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod h3_transport_lifecycle {
     pub use crate::h3_transport::fuzz_harness::{
-        FuzzConnError, FuzzDriverExit, FuzzDriverOp, FuzzLifecycleOp, FuzzOwnershipOp,
-        FuzzProtocolCause, FuzzRegistryOp, FuzzResponseFrame, FuzzResponseOp,
-        check_lifecycle_error_handshake_and_request, check_response_head_validation,
-        run_driver_sequence, run_lifecycle_sequence, run_ownership_sequence, run_response_sequence,
-        run_stream_registry_sequence,
+        FuzzConnError, FuzzDriverExit, FuzzDriverOp, FuzzInMemConnOp, FuzzLifecycleOp,
+        FuzzOpeningBodyOp, FuzzOwnershipOp, FuzzProtocolCause, FuzzRegistryOp, FuzzResponseFrame,
+        FuzzResponseOp, check_lifecycle_error_handshake_and_request,
+        check_response_head_validation, run_driver_sequence, run_in_memory_h3_connection_sequence,
+        run_lifecycle_sequence, run_opening_body_sequence, run_ownership_sequence,
+        run_response_sequence, run_stream_registry_sequence,
     };
 }
 

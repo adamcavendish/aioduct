@@ -50,10 +50,87 @@ impl Default for WriteProgress {
     }
 }
 
+/// Sentinel stored when no peer `GOAWAY` has been received yet (`u64::MAX` is
+/// outside the 62-bit QUIC varint range).
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
+pub(super) const NO_GOAWAY_ID: u64 = u64::MAX;
+
+/// Atomically lower `slot` to `last_stream_id` if it is strictly smaller.
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
+pub(super) fn record_goaway_min(slot: &AtomicU64, last_stream_id: u64) {
+    let mut current = slot.load(Ordering::Acquire);
+    while last_stream_id < current {
+        match slot.compare_exchange_weak(
+            current,
+            last_stream_id,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// Prefer a persisted local HTTP/3 close cause over a fallback QUIC close
+/// error without masking a remote fatal HTTP/3 connection error.
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
+pub(super) fn prefer_local_close_cause(
+    local: Option<&crate::HttpProtocolError>,
+    fallback: crate::HttpProtocolError,
+) -> crate::HttpProtocolError {
+    if let Some(local) = local {
+        let fallback_is_local_close = matches!(
+            fallback,
+            crate::HttpProtocolError::QuicClosed {
+                kind: crate::QuicCloseKind::LocallyClosed,
+                ..
+            }
+        );
+        let fallback_is_remote_fatal = matches!(
+            fallback,
+            crate::HttpProtocolError::Http3Connection {
+                origin: crate::PeerOrigin::Remote,
+                ..
+            } if !fallback.is_h3_no_error_equivalent()
+        );
+        if fallback_is_local_close
+            || (!local.is_h3_no_error_equivalent() && !fallback_is_remote_fatal)
+        {
+            return local.clone();
+        }
+    }
+    fallback
+}
+
+/// Control-flow rejection returned when opening an HTTP/3 request stream.
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
+#[derive(Debug)]
+pub(in crate::h3_transport) enum OpenRejection {
+    /// Guaranteed zero wire bytes were accepted by QUIC; the caller may
+    /// recover the original `Request<BoxBodySend>` intact when the error is
+    /// eligible.
+    Unsent(crate::HttpProtocolError),
+    /// At least one byte may have reached QUIC (or the peer reset the stream).
+    Failed(crate::HttpProtocolError),
+    /// Writing the outgoing `HEADERS` frame stalled beyond `write_timeout`.
+    WriteTimeout,
+}
+
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
+impl OpenRejection {
+    pub(in crate::h3_transport) fn into_error(self) -> crate::AioductError {
+        match self {
+            Self::Unsent(error) | Self::Failed(error) => crate::AioductError::HttpProtocol(error),
+            Self::WriteTimeout => crate::AioductError::WriteTimeout,
+        }
+    }
+}
+
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) use native::{
-    H3ClientDriver, H3ClientSender, H3RequestRecvStream, H3RequestSendStream, OpenRejection,
-    OpenedRequest, StoppedWatcher, StreamWriteRejection,
+    H3ClientDriver, H3ClientSender, H3RequestRecvStream, H3RequestSendStream, OpenedRequest,
+    StoppedWatcher, StreamWriteRejection,
 };
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -95,14 +172,14 @@ mod native {
     use crate::runtime::RuntimePoll;
     use crate::{HttpProtocolError, PeerOrigin};
 
-    use super::WriteProgress;
+    use super::{
+        NO_GOAWAY_ID, OpenRejection, WriteProgress, prefer_local_close_cause, record_goaway_min,
+    };
 
     type NotifyFuture = Pin<Box<dyn Future<Output = ()> + Send + Sync + 'static>>;
 
     /// Sentinel stored in `SharedState::goaway_id` when no peer `GOAWAY` has
     /// been received yet (`u64::MAX` is outside the 62-bit QUIC varint range).
-    const NO_GOAWAY_ID: u64 = u64::MAX;
-
     /// Maximum peer uni-stream accepts / chunk reads performed in one live
     /// `H3ClientDriver::poll_drive` call before self-waking and yielding
     /// `Admission`'s mutex and executor turn (RFC 9114 §10.5).
@@ -190,18 +267,7 @@ mod native {
         }
 
         fn record_goaway(&self, last_stream_id: u64) {
-            let mut current = self.goaway_id.load(Ordering::Acquire);
-            while last_stream_id < current {
-                match self.goaway_id.compare_exchange_weak(
-                    current,
-                    last_stream_id,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => current = actual,
-                }
-            }
+            record_goaway_min(&self.goaway_id, last_stream_id);
         }
 
         fn goaway_id(&self) -> Option<u64> {
@@ -232,28 +298,7 @@ mod native {
         }
 
         fn prefer_local_close(&self, fallback: HttpProtocolError) -> HttpProtocolError {
-            if let Some(local) = self.local_close.get() {
-                let fallback_is_local_close = matches!(
-                    fallback,
-                    HttpProtocolError::QuicClosed {
-                        kind: crate::QuicCloseKind::LocallyClosed,
-                        ..
-                    }
-                );
-                let fallback_is_remote_fatal = matches!(
-                    fallback,
-                    HttpProtocolError::Http3Connection {
-                        origin: PeerOrigin::Remote,
-                        ..
-                    } if !fallback.is_h3_no_error_equivalent()
-                );
-                if fallback_is_local_close
-                    || (!local.is_h3_no_error_equivalent() && !fallback_is_remote_fatal)
-                {
-                    return local.clone();
-                }
-            }
-            fallback
+            prefer_local_close_cause(self.local_close.get(), fallback)
         }
 
         fn resolve_connection_error(&self, err: ConnectionError) -> HttpProtocolError {
@@ -315,28 +360,6 @@ mod native {
             {
                 Some(promoted) => promoted,
                 None => mapped,
-            }
-        }
-    }
-
-    /// Control-flow rejection returned when opening an HTTP/3 request stream.
-    #[derive(Debug)]
-    pub(in crate::h3_transport) enum OpenRejection {
-        /// Guaranteed zero wire bytes were accepted by QUIC; the caller may
-        /// recover the original `Request<BoxBodySend>` intact when the error is
-        /// eligible.
-        Unsent(HttpProtocolError),
-        /// At least one byte may have reached QUIC (or the peer reset the stream).
-        Failed(HttpProtocolError),
-        /// Writing the outgoing `HEADERS` frame stalled beyond `write_timeout`.
-        WriteTimeout,
-    }
-
-    impl OpenRejection {
-        pub(in crate::h3_transport) fn into_error(self) -> AioductError {
-            match self {
-                Self::Unsent(error) | Self::Failed(error) => AioductError::HttpProtocol(error),
-                Self::WriteTimeout => AioductError::WriteTimeout,
             }
         }
     }
