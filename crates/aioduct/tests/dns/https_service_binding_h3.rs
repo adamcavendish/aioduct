@@ -22,17 +22,17 @@ use aioduct::{
     NoopConnectionObservation, Observer, PoolLookupResult, RequestInfo, RequestObservation,
     RetryConfig, ServiceEndpoint,
 };
+use aioduct_test_server::h3::quic::{
+    Endpoint, EndpointConfig, QuicServerConfig, ServerConfig, TokioServerRuntime, TransportConfig,
+};
+use aioduct_test_server::h3::{Code as H3ErrorCode, ServerConnection as H3ServerConnection};
 use aioduct_test_server::tls::{crypto_provider, generate_self_signed, install_crypto_provider};
 use aioduct_test_server::{ConnectionCounter, TokioExec, TokioIo, peer_runtime as peers};
 use bytes::{Buf as _, Bytes};
-use h3::error::Code as H3ErrorCode;
-use h3::server::Connection as H3ServerConnection;
 use http::header::{ALT_SVC, CONNECTION, HeaderValue, UPGRADE};
 use http::{Request, Response, StatusCode, Version};
 use http_body_util::Full;
 use hyper::service::service_fn;
-use quinn::crypto::rustls::QuicServerConfig;
-use quinn::{Endpoint, EndpointConfig, ServerConfig, TransportConfig};
 use rustls::pki_types::CertificateDer;
 use socket2::Socket;
 use tokio::net::TcpListener;
@@ -160,7 +160,7 @@ fn bind_h3_endpoint(
         EndpointConfig::default(),
         Some(server_cfg),
         socket,
-        Arc::new(quinn::TokioRuntime),
+        Arc::new(TokioServerRuntime),
     )
     .unwrap();
     let addr = endpoint.local_addr().unwrap();
@@ -183,9 +183,7 @@ async fn custom_domain_h3_server_with_socket(
             let counter_conn = counter_accept.clone();
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
-                let Ok(mut h3_conn) =
-                    H3ServerConnection::<_, Bytes>::new(h3_quinn::Connection::new(conn)).await
-                else {
+                let Ok(mut h3_conn) = H3ServerConnection::new(conn).await else {
                     return;
                 };
                 while let Ok(Some(resolver)) = h3_conn.accept().await {
@@ -240,9 +238,7 @@ async fn custom_domain_h3_version_fallback_server(
             let counter_conn = counter_accept.clone();
             tokio::spawn(async move {
                 let Ok(conn) = incoming.await else { return };
-                let Ok(mut h3_conn) =
-                    H3ServerConnection::<_, Bytes>::new(h3_quinn::Connection::new(conn)).await
-                else {
+                let Ok(mut h3_conn) = H3ServerConnection::new(conn).await else {
                     return;
                 };
                 while let Ok(Some(resolver)) = h3_conn.accept().await {

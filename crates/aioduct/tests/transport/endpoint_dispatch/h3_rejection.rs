@@ -5,9 +5,8 @@ use std::time::Duration;
 use aioduct::runtime::{ConnectorSend, RuntimePoll};
 use aioduct::tls::RustlsConnector;
 use aioduct::{AddressFamily, Certificate, Http3Config, HttpEngine, TransportKind};
-use aioduct_test_server::h3::{h3_server_on_socket, h3_server_streaming_on_socket};
+use aioduct_test_server::h3::{Code, h3_server_on_socket, h3_server_streaming_on_socket};
 use bytes::Bytes;
-use h3::error::Code;
 use http::{Response, StatusCode};
 
 use super::observation::Trace;

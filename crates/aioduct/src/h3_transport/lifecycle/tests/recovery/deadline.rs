@@ -90,11 +90,7 @@ async fn expired_first_byte_budget_stops_refusal_recovery_before_and_during_open
 }
 
 async fn expired_refusal(during_open: bool, phase: Budget, can_pause: bool) {
-    let server = endpoint(
-        Arc::new(quinn::TokioRuntime),
-        16,
-        if during_open { 2 } else { 4 },
-    );
+    let server = endpoint::<TokioRuntime>(16, if during_open { 2 } else { 4 });
     let origin = format!("https://{}", server.local_addr().unwrap());
     let client = TokioClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
@@ -135,7 +131,7 @@ async fn expired_refusal(during_open: bool, phase: Budget, can_pause: bool) {
         // in the target window until the retry is waiting for stream 8.
         peer.set_max_concurrent_bi_streams(1u32.into());
     }
-    let rejected = quinn::VarInt::from_u32(0x10b); // H3_REQUEST_REJECTED
+    let rejected = quinn_proto::VarInt::from_u32(0x10b); // H3_REQUEST_REJECTED
     recv.stop(rejected).unwrap();
     send.reset(rejected).unwrap();
 
@@ -186,8 +182,8 @@ async fn expired_refusal(during_open: bool, phase: Budget, can_pause: bool) {
                     stream.finish().await.unwrap();
                     break (id, resets);
                 }
-                Err(h3::error::StreamError::RemoteTerminate { code, .. })
-                    if code == h3::error::Code::H3_REQUEST_CANCELLED =>
+                Err(H3StreamError::RemoteTerminate { code })
+                    if code == H3Code::H3_REQUEST_CANCELLED =>
                 {
                     resets += 1
                 }
@@ -273,7 +269,7 @@ async fn goaway_deadline<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
     phase: Budget,
     can_pause: bool,
 ) {
-    let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
+    let server = endpoint::<TokioRuntime>(16, 1);
     let addr = server.local_addr().unwrap();
     let lookups = Arc::new(AtomicUsize::new(0));
     let calls = lookups.clone();
@@ -364,7 +360,7 @@ async fn replacement_dial_does_not_start_a_second_address_after_deadline() {
 }
 
 async fn parked_replacement_dial(connect_first: bool) {
-    let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
+    let server = endpoint::<TokioRuntime>(16, 1);
     let addr = server.local_addr().unwrap();
     let second = UdpSocket::bind("127.0.0.1:0").unwrap();
     let origin = format!("https://localhost:{}", addr.port());
@@ -440,7 +436,7 @@ async fn deadline_covers_reconstructed_requests_and_their_async_signer() {
 
 async fn refused_buffered_post(pooled: bool, during_signing: bool) {
     use crate::{MessageSignatureBase, MessageSignatureComponent, MessageSignatureConfig};
-    let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 4);
+    let server = endpoint::<TokioRuntime>(16, 4);
     let addr = server.local_addr().unwrap();
     let origin = format!("https://{addr}");
     let calls = Arc::new(AtomicUsize::new(0));
@@ -523,7 +519,7 @@ async fn refused_buffered_post(pooled: bool, during_signing: bool) {
         }
         assert_eq!(body, b"already read");
         assert_eq!(stream.id().into_inner(), if pooled { 4 } else { 0 });
-        stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
+        stream.stop_stream(H3Code::H3_REQUEST_REJECTED);
         (conn, h3)
     };
     let (peer, _h3) = tokio::select! {
@@ -582,7 +578,7 @@ async fn refused_buffered_post(pooled: bool, during_signing: bool) {
 #[tokio::test]
 async fn expired_request_still_receives_an_already_complete_h3_response() {
     let work = async {
-        let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 2);
+        let server = endpoint::<TokioRuntime>(16, 2);
         let client = TokioClient::builder()
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
             .http3(true)

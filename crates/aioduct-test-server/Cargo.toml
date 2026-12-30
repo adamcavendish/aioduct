@@ -7,7 +7,13 @@ publish = false
 [features]
 default = []
 rustls = ["dep:rustls", "dep:rcgen", "dep:tokio-rustls", "rustls/ring"]
-http3 = ["rustls", "dep:h3", "dep:h3-quinn", "dep:quinn"]
+http3 = [
+    "rustls",
+    "dep:atomic-waker",
+    "dep:parking_lot",
+    "dep:quinn-proto",
+    "dep:quinn-udp",
+]
 
 [dependencies]
 bytes.workspace = true
@@ -24,7 +30,14 @@ rcgen = { workspace = true, optional = true }
 rustls = { workspace = true, features = ["std", "tls12"], optional = true }
 tokio-rustls = { workspace = true, optional = true }
 
-# H3 (optional)
-h3 = { workspace = true, optional = true }
-h3-quinn = { workspace = true, optional = true }
-quinn = { workspace = true, optional = true, features = ["runtime-tokio", "rustls-ring"] }
+# H3 (optional, driven directly over quinn-proto + quinn-udp)
+atomic-waker = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
+quinn-proto = { workspace = true, optional = true, features = ["rustls-ring"] }
+quinn-udp = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }

@@ -19,8 +19,8 @@ fn client(write_timeout: Duration) -> HttpEngine<TokioRuntime, TcpConnector> {
         .unwrap()
 }
 
-fn constrained_transport(stream_window: u32) -> Arc<quinn::TransportConfig> {
-    let mut transport = quinn::TransportConfig::default();
+fn constrained_transport(stream_window: u32) -> Arc<aioduct_test_server::h3::TransportConfig> {
+    let mut transport = aioduct_test_server::h3::TransportConfig::default();
     transport.initial_rtt(Duration::from_millis(10));
     transport.stream_receive_window(stream_window.into());
     transport.receive_window((8_u32 * 1024 * 1024).into());

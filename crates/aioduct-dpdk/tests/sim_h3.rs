@@ -127,7 +127,7 @@ impl H3UdpSocketFactory for SimUdpFactory {
     }
 }
 
-fn make_self_signed_tls() -> (quinn::ServerConfig, rustls::ClientConfig) {
+fn make_self_signed_tls() -> (aioduct_test_server::h3::ServerConfig, rustls::ClientConfig) {
     aioduct_test_server::tls::install_crypto_provider();
     let provider = aioduct_test_server::tls::crypto_provider();
     let cert =
@@ -143,11 +143,11 @@ fn make_self_signed_tls() -> (quinn::ServerConfig, rustls::ClientConfig) {
         .with_single_cert(vec![cert_der.clone()], key_der)
         .unwrap();
     server_tls.alpn_protocols = vec![b"h3".to_vec()];
-    let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
-    let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
-    let mut transport = quinn::TransportConfig::default();
-    transport.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
-    transport.receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
+    let quic_server = aioduct_test_server::h3::QuicServerConfig::try_from(server_tls).unwrap();
+    let mut server_cfg = aioduct_test_server::h3::ServerConfig::with_crypto(Arc::new(quic_server));
+    let mut transport = aioduct_test_server::h3::TransportConfig::default();
+    transport.stream_receive_window(aioduct_test_server::h3::VarInt::from_u32(8 * 1024 * 1024));
+    transport.receive_window(aioduct_test_server::h3::VarInt::from_u32(16 * 1024 * 1024));
     transport.send_window(16 * 1024 * 1024);
     transport.initial_rtt(Duration::from_millis(1));
     server_cfg.transport_config(Arc::new(transport));
@@ -166,7 +166,7 @@ fn make_self_signed_tls() -> (quinn::ServerConfig, rustls::ClientConfig) {
 
 async fn spawn_sim_h3_server(
     socket: DpdkUdpSocket,
-    server_cfg: quinn::ServerConfig,
+    server_cfg: aioduct_test_server::h3::ServerConfig,
 ) -> tokio::task::JoinHandle<()> {
     let endpoint = DpdkH3ServerEndpoint::new(socket, server_cfg)
         .unwrap()
@@ -178,9 +178,7 @@ async fn spawn_sim_h3_server(
                 let Ok(conn) = incoming.await else {
                     return;
                 };
-                let Ok(mut h3_conn) = h3::server::builder()
-                    .build(h3_quinn::Connection::new(conn))
-                    .await
+                let Ok(mut h3_conn) = aioduct_test_server::h3::ServerConnection::new(conn).await
                 else {
                     return;
                 };

@@ -367,17 +367,6 @@ impl DpdkUdpSocket {
     pub fn bound_addr(&self) -> SocketAddrV4 {
         self.shared.local_addr
     }
-
-    /// Create a standalone writability poller for server-side `quinn::AsyncUdpSocket`
-    /// test/probe harnesses backed by this socket.
-    #[cfg(feature = "__server-test")]
-    #[doc(hidden)]
-    #[must_use]
-    pub fn create_writable_poller(self: Arc<Self>) -> DpdkUdpPoller {
-        DpdkUdpPoller {
-            slot: WriterSlotGuard::new(Arc::clone(&self.shared)),
-        }
-    }
 }
 
 impl Drop for DpdkUdpSocket {
@@ -404,38 +393,6 @@ impl Drop for WriterSlotGuard {
     fn drop(&mut self) {
         let removed = self.shared.tx_ring.queue.lock().writers.remove(&self.id);
         drop(removed);
-    }
-}
-
-/// Writability poller for [`DpdkUdpSocket`] used solely by internal
-/// `quinn::AsyncUdpSocket` test/probe server harnesses.
-#[cfg(feature = "__server-test")]
-#[doc(hidden)]
-pub struct DpdkUdpPoller {
-    slot: WriterSlotGuard,
-}
-
-#[cfg(feature = "__server-test")]
-impl fmt::Debug for DpdkUdpPoller {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DpdkUdpPoller")
-            .field("local_addr", &self.slot.shared.local_addr)
-            .finish()
-    }
-}
-
-#[cfg(feature = "__server-test")]
-impl DpdkUdpPoller {
-    /// Poll until this socket's TX ring has space for a transmit batch.
-    pub fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let ready = self.slot.shared.tx_ring.poll_writer(
-            cx,
-            self.slot.shared.max_transmit_segments,
-            self.slot.id,
-        );
-        // A close racing registration either wakes this poller or is observed here.
-        self.slot.shared.check_open()?;
-        ready.map(Ok)
     }
 }
 

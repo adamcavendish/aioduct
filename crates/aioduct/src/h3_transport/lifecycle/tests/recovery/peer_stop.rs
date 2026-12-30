@@ -13,13 +13,8 @@ enum PeerResponse {
     Pending(H3ReplayEvidence),
 }
 
-async fn stop_after_handoff<R: RuntimePoll>(
-    runtime: Arc<dyn quinn::Runtime>,
-    code: u32,
-    blocked_write: bool,
-    reply: PeerResponse,
-) {
-    let (_endpoint, connection, peer) = pair(runtime, 16).await;
+async fn stop_after_handoff<R: RuntimePoll>(code: u32, blocked_write: bool, reply: PeerResponse) {
+    let (_endpoint, connection, peer) = pair::<R>(16).await;
     let mut pooled = connect_h3::<R>(connection, None).await.unwrap();
     // A delivered upload would leave a second slot available. A stopped
     // upload retires the connection after the live response is released.
@@ -82,7 +77,7 @@ async fn stop_after_handoff<R: RuntimePoll>(
         recv.read_exact(&mut prefix).await.unwrap();
         assert_eq!(&prefix[1000..], &[0xab; 24]);
     }
-    recv.stop(quinn::VarInt::from_u32(code)).unwrap();
+    recv.stop(quinn_proto::VarInt::from_u32(code)).unwrap();
     tail.cancellation().await;
     assert_eq!(tail_polls.load(Ordering::SeqCst), 0);
 
@@ -113,8 +108,8 @@ async fn stop_after_handoff<R: RuntimePoll>(
             } else {
                 None
             };
-            let reset = h3::error::Code::H3_REQUEST_INCOMPLETE;
-            send.reset(quinn::VarInt::from_u64(reset.value()).unwrap())
+            let reset = H3Code::H3_REQUEST_INCOMPLETE;
+            send.reset(quinn_proto::VarInt::from_u64(reset.value()).unwrap())
                 .unwrap();
             let error = match response {
                 Some(response) => response.bytes().await.unwrap_err(),
@@ -160,7 +155,7 @@ async fn stop_after_handoff<R: RuntimePoll>(
     assert!(group.retired_by_pool());
 }
 
-async fn cases<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
+async fn cases<R: RuntimePoll>() {
     for blocked_write in [false, true] {
         for (code, reply) in [
             (0x100, PeerResponse::Complete),
@@ -187,42 +182,34 @@ async fn cases<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
                 PeerResponse::Pending(H3ReplayEvidence::VersionFallback),
             ),
         ] {
-            within::<R, _>(stop_after_handoff::<R>(
-                runtime.clone(),
-                code,
-                blocked_write,
-                reply,
-            ))
-            .await;
+            within::<R, _>(stop_after_handoff::<R>(code, blocked_write, reply)).await;
         }
     }
 }
 
 #[tokio::test]
 async fn tokio_peer_stop_after_upload_handoff() {
-    cases::<TokioRuntime>(Arc::new(quinn::TokioRuntime)).await;
+    cases::<TokioRuntime>().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multiworker_peer_stop_after_upload_handoff() {
-    cases::<TokioRuntime>(Arc::new(quinn::TokioRuntime)).await;
+    cases::<TokioRuntime>().await;
 }
 
 #[cfg(feature = "smol")]
 #[test]
 fn smol_peer_stop_after_upload_handoff() {
-    smol::block_on(cases::<crate::runtime::SmolRuntime>(Arc::new(
-        quinn::SmolRuntime,
-    )));
+    smol::block_on(cases::<crate::runtime::SmolRuntime>());
 }
 
-async fn check_interim_1xx_rejection<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
+async fn check_interim_1xx_rejection<R: RuntimePoll>() {
     // Both response-side RESET_STREAM(H3_REQUEST_REJECTED) and request-side
     // STOP_SENDING(H3_REQUEST_REJECTED) after a 100 Continue interim response
     // must surface `Http3AmbiguousRejection` (preserving wire code 0x10b) and
     // downgrade replay evidence from ProvenUnprocessed to Ambiguous.
     for via_stop_sending in [false, true] {
-        let (_endpoint, connection, peer) = pair(runtime.clone(), 16).await;
+        let (_endpoint, connection, peer) = pair::<R>(16).await;
         let mut pooled = connect_h3::<R>(connection, None).await.unwrap();
         let HttpConnection::H3(sender) = &mut pooled.conn else {
             unreachable!()
@@ -260,12 +247,12 @@ async fn check_interim_1xx_rejection<R: RuntimePoll>(runtime: Arc<dyn quinn::Run
             // can discard unacknowledged STREAM data before delivery.
             R::sleep(Duration::from_millis(50)).await;
             if via_stop_sending {
-                recv.stop(quinn::VarInt::from_u32(
+                recv.stop(quinn_proto::VarInt::from_u32(
                     crate::HttpProtocolError::H3_REQUEST_REJECTED as u32,
                 ))
                 .unwrap();
             } else {
-                send.reset(quinn::VarInt::from_u32(
+                send.reset(quinn_proto::VarInt::from_u32(
                     crate::HttpProtocolError::H3_REQUEST_REJECTED as u32,
                 ))
                 .unwrap();
@@ -315,24 +302,20 @@ async fn check_interim_1xx_rejection<R: RuntimePoll>(runtime: Arc<dyn quinn::Run
 
 #[tokio::test]
 async fn interim_1xx_followed_by_h3_request_rejected_is_never_proven_unprocessed() {
-    within::<TokioRuntime, _>(check_interim_1xx_rejection::<TokioRuntime>(Arc::new(
-        quinn::TokioRuntime,
-    )))
-    .await;
+    within::<TokioRuntime, _>(check_interim_1xx_rejection::<TokioRuntime>()).await;
 }
 
 #[cfg(feature = "smol")]
 #[test]
 fn smol_interim_1xx_followed_by_h3_request_rejected_is_never_proven_unprocessed() {
     smol::block_on(within::<crate::runtime::SmolRuntime, _>(
-        check_interim_1xx_rejection::<crate::runtime::SmolRuntime>(Arc::new(quinn::SmolRuntime)),
+        check_interim_1xx_rejection::<crate::runtime::SmolRuntime>(),
     ));
 }
 
 #[tokio::test]
 async fn contradictory_stop_sending_rejected_and_response_cancelled_is_not_proven_unprocessed() {
-    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
-    let (_endpoint, connection, peer) = pair(runtime, 16).await;
+    let (_endpoint, connection, peer) = pair::<TokioRuntime>(16).await;
     let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
@@ -377,7 +360,7 @@ async fn contradictory_stop_sending_rejected_and_response_cancelled_is_not_prove
     })
     .await;
 
-    recv.stop(quinn::VarInt::from_u32(
+    recv.stop(quinn_proto::VarInt::from_u32(
         crate::HttpProtocolError::H3_REQUEST_REJECTED as u32,
     ))
     .unwrap();
@@ -386,8 +369,8 @@ async fn contradictory_stop_sending_rejected_and_response_cancelled_is_not_prove
     // `Err(UploadFailure)` to `result_receiver`.
     tail.cancellation().await;
 
-    let cancelled_code = h3::error::Code::H3_REQUEST_CANCELLED.value();
-    send.reset(quinn::VarInt::from_u64(cancelled_code).unwrap())
+    let cancelled_code = H3Code::H3_REQUEST_CANCELLED.value();
+    send.reset(quinn_proto::VarInt::from_u64(cancelled_code).unwrap())
         .unwrap();
     // Let Quinn deliver RESET_STREAM(H3_REQUEST_CANCELLED) to the client side
     // while `sending` is paused, then resume `sending` (which polls
@@ -419,8 +402,7 @@ async fn contradictory_stop_sending_rejected_and_response_cancelled_is_not_prove
 
 #[tokio::test]
 async fn client_does_not_auto_replay_post_after_interim_1xx_and_h3_request_rejected() {
-    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
-    let server = endpoint(runtime, 16, 16);
+    let server = endpoint::<TokioRuntime>(16, 16);
     let addr = server.local_addr().unwrap();
     let streams_accepted = Arc::new(AtomicUsize::new(0));
     let server_count = Arc::clone(&streams_accepted);
@@ -442,7 +424,7 @@ async fn client_does_not_auto_replay_post_after_interim_1xx_and_h3_request_rejec
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    let _ = send.reset(quinn::VarInt::from_u32(
+                    let _ = send.reset(quinn_proto::VarInt::from_u32(
                         crate::HttpProtocolError::H3_REQUEST_REJECTED as u32,
                     ));
                 }
@@ -496,7 +478,7 @@ async fn stop_sending_before_finish_classifies_as_peer_stopped_and_delivers_resp
     // must classify `FinishRejection::Stopped(code)` as
     // `StreamWriteRejection::PeerStopped` so the complete HTTP response is
     // delivered cleanly rather than failing with an unstructured stream error.
-    let (_endpoint, connection, peer) = pair(Arc::new(quinn::TokioRuntime), 16).await;
+    let (_endpoint, connection, peer) = pair::<TokioRuntime>(16).await;
     let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
@@ -521,7 +503,7 @@ async fn stop_sending_before_finish_classifies_as_peer_stopped_and_delivers_resp
     let server_task = async move {
         let (mut send, mut recv) = peer.accept_bi().await.unwrap();
         let _ = recv.read_chunk(4096, true).await.unwrap();
-        recv.stop(quinn::VarInt::from_u32(0)).unwrap();
+        recv.stop(quinn_proto::VarInt::from_u32(0)).unwrap();
         // Give the client QUIC driver time to receive STOP_SENDING before body ends.
         tokio::time::sleep(Duration::from_millis(30)).await;
         let _ = ready_tx.send(());

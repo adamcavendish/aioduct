@@ -332,14 +332,9 @@ enum ResponseMode {
     CompleteHeaders,
 }
 
-async fn exchange_failure<R: RuntimePoll>(
-    server_runtime: Arc<dyn quinn::Runtime>,
-    failure: Failure,
-    mode: ResponseMode,
-) {
+async fn exchange_failure<R: RuntimePoll>(failure: Failure, mode: ResponseMode) {
     let runtime = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
-    let (endpoint, connection, peer) =
-        pair_with_client_runtime(server_runtime, runtime.clone(), 16).await;
+    let (endpoint, connection, peer) = pair_with_client_runtime::<R>(runtime.clone(), 16).await;
     let (sibling, sibling_peer) = connect_pair(&endpoint).await;
     let retained = connection.clone();
     let receipt = connection.driver().clone();
@@ -450,14 +445,9 @@ enum OpeningMode {
     HeaderWrite,
 }
 
-async fn parked_opening<R: RuntimePoll>(
-    server_runtime: Arc<dyn quinn::Runtime>,
-    failure: Failure,
-    mode: OpeningMode,
-) {
+async fn parked_opening<R: RuntimePoll>(failure: Failure, mode: OpeningMode) {
     let runtime = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
-    let endpoint = endpoint_with_client_runtime(
-        server_runtime,
+    let endpoint = endpoint_with_client_runtime::<R>(
         runtime.clone(),
         UdpSocket::bind("127.0.0.1:0").unwrap(),
         16,
@@ -562,25 +552,25 @@ async fn parked_opening<R: RuntimePoll>(
     drop(accepted);
 }
 
-async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
+async fn scenarios<R: RuntimePoll>() {
     for failure in FAILURES {
         for mode in [
             ResponseMode::PendingSse,
             ResponseMode::CompleteBody,
             ResponseMode::CompleteHeaders,
         ] {
-            exchange_failure::<R>(runtime.clone(), failure, mode).await;
+            exchange_failure::<R>(failure, mode).await;
         }
         for mode in [
             OpeningMode::Unpolled,
             OpeningMode::StreamCredit,
             OpeningMode::HeaderWrite,
         ] {
-            parked_opening::<R>(runtime.clone(), failure, mode).await;
+            parked_opening::<R>(failure, mode).await;
         }
         let controlled = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
         let (_endpoint, connection, _peer) =
-            pair_with_client_runtime(runtime.clone(), controlled.clone(), 0).await;
+            pair_with_client_runtime::<R>(controlled.clone(), 0).await;
         let retained = connection.clone();
         let mut setup = Box::pin(connect_h3::<R>(connection, None));
         assert!(
@@ -600,8 +590,7 @@ async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
         // No bidirectional stream credit: failure must wake the request opener
         // even though the peer never grants credit and no receive owner exists.
         let controlled = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
-        let endpoint = endpoint_with_client_runtime(
-            runtime.clone(),
+        let endpoint = endpoint_with_client_runtime::<R>(
             controlled.clone(),
             UdpSocket::bind("127.0.0.1:0").unwrap(),
             16,
@@ -641,7 +630,7 @@ async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
     {
         let controlled = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
         let (_endpoint, connection, _peer) =
-            pair_with_client_runtime(runtime.clone(), controlled.clone(), 16).await;
+            pair_with_client_runtime::<R>(controlled.clone(), 16).await;
         let retained = connection.clone();
         let pooled = connect_h3::<R>(connection, None).await.unwrap();
         let HttpConnection::H3(sender) = &pooled.conn else {
@@ -683,8 +672,7 @@ async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
     // caller obtains Connecting/Endpoint. The persisted cause must still win.
     for discard in [0, 1] {
         let controlled = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), discard);
-        let endpoint = endpoint_with_client_runtime(
-            runtime.clone(),
+        let endpoint = endpoint_with_client_runtime::<R>(
             controlled,
             UdpSocket::bind("127.0.0.1:0").unwrap(),
             16,
@@ -704,8 +692,7 @@ async fn scenarios<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
     // Outgoing QUIC setup has not received any handshake packets when its
     // driver is lost. This must not wait for a transport idle timeout.
     let controlled = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
-    let endpoint = endpoint_with_client_runtime(
-        runtime,
+    let endpoint = endpoint_with_client_runtime::<R>(
         controlled.clone(),
         UdpSocket::bind("127.0.0.1:0").unwrap(),
         16,
@@ -803,7 +790,7 @@ async fn active_read_keeps_io_cause_before_h3_driver_observes_failure() {
     let runtime =
         ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
     let (_endpoint, connection, peer) =
-        pair_with_client_runtime(Arc::new(quinn::TokioRuntime), runtime.clone(), 16).await;
+        pair_with_client_runtime::<TokioRuntime>(runtime.clone(), 16).await;
     let retained = connection.clone();
     let (release, released) = oneshot::channel();
     let server = tokio::spawn(async move {
@@ -846,7 +833,7 @@ async fn active_read_keeps_io_cause_before_h3_driver_observes_failure() {
 
 #[tokio::test]
 async fn tokio_transport_failure_cleans_h3_and_preserves_results() {
-    scenarios::<TokioRuntime>(Arc::new(quinn::TokioRuntime)).await;
+    scenarios::<TokioRuntime>().await;
 }
 
 #[tokio::test]
@@ -855,7 +842,7 @@ async fn endpoint_loss_wins_even_after_connection_driver_observes_closed_endpoin
         let runtime =
             ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
         let (_endpoint, connection, _peer) =
-            pair_with_client_runtime(Arc::new(quinn::TokioRuntime), runtime.clone(), 16).await;
+            pair_with_client_runtime::<TokioRuntime>(runtime.clone(), 16).await;
         let conn_handle = connection.clone();
         let driver = connection.driver().clone();
         failure.trigger(&runtime, &conn_handle);
@@ -875,12 +862,9 @@ async fn endpoint_loss_wins_even_after_connection_driver_observes_closed_endpoin
     }
 }
 
-async fn dropping_pool_senders_closes_normally<R: RuntimePoll>(
-    server_runtime: Arc<dyn quinn::Runtime>,
-) {
+async fn dropping_pool_senders_closes_normally<R: RuntimePoll>() {
     let runtime = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
-    let (_endpoint, connection, peer) =
-        pair_with_client_runtime(server_runtime, runtime.clone(), 16).await;
+    let (_endpoint, connection, peer) = pair_with_client_runtime::<R>(runtime.clone(), 16).await;
     let receipt = connection.driver().clone();
     let poller = runtime.writes.lock().unwrap()[0].clone();
     let pooled = connect_h3::<R>(connection, None).await.unwrap();
@@ -897,7 +881,7 @@ async fn dropping_pool_senders_closes_normally<R: RuntimePoll>(
     drop(retained_sender);
     assert_eq!(lifecycle.requests.active(), 0);
     assert!(matches!(within::<R, _>(peer.closed()).await,
-        quinn::ConnectionError::ApplicationClosed(close) if close.error_code.into_inner() == 0x100));
+        ServerConnectionError::ApplicationClosed(close) if close.error_code.into_inner() == 0x100));
     within::<R, _>(lifecycle.tasks.drained()).await;
     within::<R, _>(receipt.disposed()).await;
     assert!(matches!(
@@ -909,7 +893,7 @@ async fn dropping_pool_senders_closes_normally<R: RuntimePoll>(
 
 #[tokio::test]
 async fn tokio_pool_sender_registry_does_not_keep_a_connection_alive() {
-    dropping_pool_senders_closes_normally::<TokioRuntime>(Arc::new(quinn::TokioRuntime)).await;
+    dropping_pool_senders_closes_normally::<TokioRuntime>().await;
 }
 
 #[tokio::test]
@@ -988,10 +972,7 @@ async fn exclusive_socket_disposal_preserves_abnormal_driver_outcome() {
     }
 }
 
-async fn candidate_handle_disposal<R: RuntimePoll>(
-    runtime: Arc<dyn quinn::Runtime>,
-    exclusive: bool,
-) {
+async fn candidate_handle_disposal<R: RuntimePoll>(exclusive: bool) {
     use crate::h3_proto::headers::encode_request_headers;
     use crate::h3_transport::{
         Endpoints, ExclusiveConfig, connection::H3ClientDriver, endpoint::SharedEndpoints,
@@ -999,7 +980,7 @@ async fn candidate_handle_disposal<R: RuntimePoll>(
     };
     use crate::runtime::transport::DialTicket;
 
-    let peer = endpoint(runtime, 16, 16);
+    let peer = endpoint::<R>(16, 16);
     let remote = peer.local_addr().unwrap();
     let tls = crate::tls::RustlsConnector::danger_accept_invalid_certs();
     let config = quic_client_config(tls.config().clone()).unwrap();
@@ -1088,11 +1069,7 @@ async fn candidate_handle_disposal<R: RuntimePoll>(
 #[tokio::test]
 async fn candidate_joins_its_stream_handles_on_tokio() {
     for exclusive in [false, true] {
-        within::<TokioRuntime, _>(candidate_handle_disposal::<TokioRuntime>(
-            Arc::new(quinn::TokioRuntime),
-            exclusive,
-        ))
-        .await;
+        within::<TokioRuntime, _>(candidate_handle_disposal::<TokioRuntime>(exclusive)).await;
     }
 }
 
@@ -1103,10 +1080,7 @@ fn candidate_joins_its_stream_handles_on_smol() {
     for exclusive in [false, true] {
         smol::block_on(within::<SmolRuntime, _>(candidate_handle_disposal::<
             SmolRuntime,
-        >(
-            Arc::new(quinn::SmolRuntime),
-            exclusive,
-        )));
+        >(exclusive)));
     }
 }
 
@@ -1115,18 +1089,16 @@ fn candidate_joins_its_stream_handles_on_smol() {
 fn smol_pool_sender_registry_does_not_keep_a_connection_alive() {
     smol::block_on(dropping_pool_senders_closes_normally::<
         crate::runtime::SmolRuntime,
-    >(Arc::new(quinn::SmolRuntime)));
+    >());
 }
 
 #[cfg(feature = "smol")]
 #[test]
 fn smol_transport_failure_cleans_h3_and_preserves_results() {
-    smol::block_on(scenarios::<crate::runtime::SmolRuntime>(Arc::new(
-        quinn::SmolRuntime,
-    )));
+    smol::block_on(scenarios::<crate::runtime::SmolRuntime>());
 }
 
-async fn retirement_with_buffered_upload<R: RuntimePoll>(runtime: Arc<dyn quinn::Runtime>) {
+async fn retirement_with_buffered_upload<R: RuntimePoll>() {
     use crate::pool::{ActiveStreamPermit, ConnectionPool, PoolKey};
     use bytes::Buf as _;
     use futures_util::StreamExt as _;
@@ -1134,7 +1106,7 @@ async fn retirement_with_buffered_upload<R: RuntimePoll>(runtime: Arc<dyn quinn:
     for abandon_response in [false, true] {
         let controlled = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
         let (_endpoint, connection, peer) =
-            pair_with_client_runtime(runtime.clone(), controlled.clone(), 16).await;
+            pair_with_client_runtime::<R>(controlled.clone(), 16).await;
         let mut pooled = connect_h3::<R>(connection, None).await.unwrap();
         let pool = ConnectionPool::for_runtime::<R>()
             .with_max_active_streams_per_connection(Some(std::num::NonZeroUsize::MIN));
@@ -1158,11 +1130,7 @@ async fn retirement_with_buffered_upload<R: RuntimePoll>(runtime: Arc<dyn quinn:
         let (response, (_server, mut receive)) = futures_util::future::join(
             send_on_h3::<R>(sender, request, uri, None, Some(lease)),
             async {
-                let mut server = h3::server::Connection::<_, Bytes>::new(
-                    h3_quinn::Connection::new(peer.clone()),
-                )
-                .await
-                .unwrap();
+                let mut server = H3ServerConnection::new(peer.clone()).await.unwrap();
                 let request = server.accept().await.unwrap().unwrap();
                 let (_, mut stream) = request.resolve_request().await.unwrap();
                 stream.send_response(http::Response::new(())).await.unwrap();
@@ -1210,8 +1178,8 @@ async fn retirement_with_buffered_upload<R: RuntimePoll>(runtime: Arc<dyn quinn:
         assert!(lifecycle.cause().unwrap().is_h3_no_error_equivalent());
         let closed = peer.closed().await;
         assert!(
-            matches!(closed, quinn::ConnectionError::ApplicationClosed(ref reason)
-            if reason.error_code.into_inner() == h3::error::Code::H3_NO_ERROR.value()),
+            matches!(closed, ServerConnectionError::ApplicationClosed(ref reason)
+            if reason.error_code.into_inner() == H3Code::H3_NO_ERROR.value()),
             "{closed:?}"
         );
     }
@@ -1219,10 +1187,7 @@ async fn retirement_with_buffered_upload<R: RuntimePoll>(runtime: Arc<dyn quinn:
 
 #[tokio::test]
 async fn tokio_h3_retirement_protects_buffered_upload_and_allows_cancellation() {
-    within::<TokioRuntime, _>(retirement_with_buffered_upload::<TokioRuntime>(Arc::new(
-        quinn::TokioRuntime,
-    )))
-    .await;
+    within::<TokioRuntime, _>(retirement_with_buffered_upload::<TokioRuntime>()).await;
 }
 
 #[cfg(feature = "smol")]
@@ -1231,17 +1196,13 @@ fn smol_h3_retirement_protects_buffered_upload_and_allows_cancellation() {
     use crate::runtime::SmolRuntime;
     smol::block_on(within::<SmolRuntime, _>(retirement_with_buffered_upload::<
         SmolRuntime,
-    >(Arc::new(
-        quinn::SmolRuntime,
-    ))));
+    >()));
 }
 
 // One bidirectional QUIC stream, with no HTTP/3 control streams. Every
 // MAX_STREAM_DATA sent by the client therefore belongs to this exchange.
-async fn finished_stream_has_buffered_credit<R: RuntimePoll>(
-    server_runtime: Arc<dyn quinn::Runtime>,
-) {
-    let peer_endpoint = endpoint(server_runtime, 0, 1);
+async fn finished_stream_has_buffered_credit<R: RuntimePoll>() {
+    let peer_endpoint = endpoint::<R>(0, 1);
     let controlled = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
     let sock: Arc<dyn H3UdpSocket> = Arc::from(
         controlled
@@ -1322,10 +1283,7 @@ async fn finished_stream_has_buffered_credit<R: RuntimePoll>(
 
 #[tokio::test]
 async fn tokio_finished_quic_stream_can_still_have_buffered_credit() {
-    within::<TokioRuntime, _>(finished_stream_has_buffered_credit::<TokioRuntime>(
-        Arc::new(quinn::TokioRuntime),
-    ))
-    .await;
+    within::<TokioRuntime, _>(finished_stream_has_buffered_credit::<TokioRuntime>()).await;
 }
 
 #[cfg(feature = "smol")]
@@ -1333,6 +1291,6 @@ async fn tokio_finished_quic_stream_can_still_have_buffered_credit() {
 fn smol_finished_quic_stream_can_still_have_buffered_credit() {
     use crate::runtime::SmolRuntime;
     smol::block_on(within::<SmolRuntime, _>(
-        finished_stream_has_buffered_credit::<SmolRuntime>(Arc::new(quinn::SmolRuntime)),
+        finished_stream_has_buffered_credit::<SmolRuntime>(),
     ));
 }

@@ -3,9 +3,10 @@
 
 use std::net::UdpSocket;
 
-use aioduct_test_server::h3::server_endpoint;
+use aioduct_test_server::h3::{
+    Connection as ServerQuicConnection, Endpoint, TransportConfig, server_endpoint,
+};
 use futures_util::future::join;
-use quinn::{Endpoint, TransportConfig};
 
 use super::*;
 use crate::h3_transport::{DialTarget, H3Acquisition, connect_h3_addrs};
@@ -103,7 +104,11 @@ impl<R: RuntimePoll, C: ConnectorSend + Default> Pair<R, C> {
         Ok(result)
     }
 
-    async fn open(&self, selected: Member, endpoint: &Endpoint) -> (Connection, quinn::Connection) {
+    async fn open(
+        &self,
+        selected: Member,
+        endpoint: &Endpoint,
+    ) -> (Connection, ServerQuicConnection) {
         let pool = &self.client.core.pool;
         let admission = acquire::<R, _>(pool, &self.key, selected).await.unwrap();
         let (result, peer) = join(self.connect(admission, &[selected.address]), async {

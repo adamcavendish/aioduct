@@ -18,8 +18,8 @@ fn client() -> HttpEngine<TokioRuntime, TcpConnector> {
         .unwrap()
 }
 
-fn constrained_transport() -> Arc<quinn::TransportConfig> {
-    let mut transport = quinn::TransportConfig::default();
+fn constrained_transport() -> Arc<aioduct_test_server::h3::TransportConfig> {
+    let mut transport = aioduct_test_server::h3::TransportConfig::default();
     transport.stream_receive_window((16_u32 * 1024).into());
     Arc::new(transport)
 }
@@ -62,8 +62,8 @@ async fn fresh_h3_request_rejected_retries_replayable_post_once() {
             let received = server_received.clone();
             async move {
                 if !rejected.swap(true, Ordering::SeqCst) {
-                    stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
-                    stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
+                    stream.stop_sending(aioduct_test_server::h3::Code::H3_REQUEST_REJECTED);
+                    stream.stop_stream(aioduct_test_server::h3::Code::H3_REQUEST_REJECTED);
                     return;
                 }
 
@@ -115,8 +115,8 @@ async fn pooled_h3_request_rejected_retries_replayable_post_once() {
                     return send_sibling(&mut stream).await;
                 }
                 if request.uri().path() == "/upload" && !rejected.swap(true, Ordering::SeqCst) {
-                    stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
-                    stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
+                    stream.stop_sending(aioduct_test_server::h3::Code::H3_REQUEST_REJECTED);
+                    stream.stop_stream(aioduct_test_server::h3::Code::H3_REQUEST_REJECTED);
                     return;
                 }
                 let body = read_request_body(&mut stream).await;
@@ -160,8 +160,8 @@ async fn repeated_pooled_h3_rejections_share_one_replay_budget() {
     let (addr, _, counter) =
         aioduct_test_server::h3::h3_server_streaming(|request, mut stream| async move {
             if request.uri().path() == "/upload" {
-                stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
-                stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
+                stream.stop_sending(aioduct_test_server::h3::Code::H3_REQUEST_REJECTED);
+                stream.stop_stream(aioduct_test_server::h3::Code::H3_REQUEST_REJECTED);
             } else {
                 send_sibling(&mut stream).await;
             }
@@ -194,8 +194,8 @@ async fn repeated_pooled_h3_rejections_share_one_replay_budget() {
 async fn h3_request_rejected_does_not_replay_a_one_shot_body() {
     let (addr, _, counter) =
         aioduct_test_server::h3::h3_server_streaming(|_request, mut stream| async move {
-            stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED);
-            stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
+            stream.stop_sending(aioduct_test_server::h3::Code::H3_REQUEST_REJECTED);
+            stream.stop_stream(aioduct_test_server::h3::Code::H3_REQUEST_REJECTED);
         })
         .await;
     let frames = futures_util::stream::once(async {
@@ -227,7 +227,7 @@ async fn h3_processed_reset_is_not_replayed() {
                 if request.uri().path() == "/reset" {
                     assert_eq!(body, b"processed once");
                     receipts.fetch_add(1, Ordering::SeqCst);
-                    stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                    stream.stop_stream(aioduct_test_server::h3::Code::H3_REQUEST_CANCELLED);
                     return;
                 }
                 respond_ok(&mut stream).await;
@@ -256,7 +256,7 @@ async fn h3_connection_loss_after_processed_post_is_not_replayed() {
     let receipts = Arc::new(AtomicUsize::new(0));
     let server_receipts = receipts.clone();
     let (addr, _, counter) = aioduct_test_server::h3::h3_server_streaming_with_transport(
-        Arc::new(quinn::TransportConfig::default()),
+        Arc::new(aioduct_test_server::h3::TransportConfig::default()),
         move |request, mut stream, connection| {
             let receipts = server_receipts.clone();
             async move {
@@ -265,7 +265,9 @@ async fn h3_connection_loss_after_processed_post_is_not_replayed() {
                     assert_eq!(body, b"processed before connection loss");
                     receipts.fetch_add(1, Ordering::SeqCst);
                     connection.close(
-                        quinn::VarInt::from_u32(h3::error::Code::H3_INTERNAL_ERROR.value() as u32),
+                        aioduct_test_server::h3::VarInt::from_u32(
+                            aioduct_test_server::h3::Code::H3_INTERNAL_ERROR.value() as u32,
+                        ),
                         b"test connection loss",
                     );
                     return;

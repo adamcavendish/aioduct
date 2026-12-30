@@ -12,7 +12,7 @@ mod common;
 use common::h3_server::DpdkH3ServerEndpoint;
 
 fn make_dpdk_server_tls() -> (
-    quinn::ServerConfig,
+    aioduct_test_server::h3::ServerConfig,
     rustls::pki_types::CertificateDer<'static>,
 ) {
     aioduct_test_server::tls::install_crypto_provider();
@@ -30,9 +30,9 @@ fn make_dpdk_server_tls() -> (
             .with_single_cert(vec![cert_der.clone()], key_der)
             .unwrap();
     server_tls.alpn_protocols = vec![b"h3".to_vec()];
-    let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
-    let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
-    let mut transport = quinn::TransportConfig::default();
+    let quic_server = aioduct_test_server::h3::QuicServerConfig::try_from(server_tls).unwrap();
+    let mut cfg = aioduct_test_server::h3::ServerConfig::with_crypto(Arc::new(quic_server));
+    let mut transport = aioduct_test_server::h3::TransportConfig::default();
     transport.initial_rtt(Duration::from_millis(1));
     cfg.transport_config(Arc::new(transport));
     (cfg, cert_der)
@@ -46,9 +46,7 @@ async fn spawn_dpdk_echo_server(endpoint: DpdkH3ServerEndpoint) -> tokio::task::
                 let Ok(conn) = incoming.await else {
                     return;
                 };
-                let Ok(mut h3_conn) = h3::server::builder()
-                    .build(h3_quinn::Connection::new(conn))
-                    .await
+                let Ok(mut h3_conn) = aioduct_test_server::h3::ServerConnection::new(conn).await
                 else {
                     return;
                 };

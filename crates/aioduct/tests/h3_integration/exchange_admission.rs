@@ -11,7 +11,7 @@ struct HeldQuicRequest {
     client: TokioClient,
     server: std::net::SocketAddr,
     count: aioduct_test_server::ConnectionCounter,
-    peer: quinn::Connection,
+    peer: aioduct_test_server::h3::Connection,
     release: Arc<Notify>,
     held: aioduct::Response,
 }
@@ -22,7 +22,7 @@ async fn hold_only_quic_stream(max_waiters: usize) -> HeldQuicRequest {
     let finish = Arc::new(Notify::new());
     let release = finish.clone();
     let (peer_tx, mut peer_rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = aioduct_test_server::h3::TransportConfig::default();
     transport.initial_rtt(Duration::from_millis(10));
     transport.max_concurrent_bidi_streams(1u32.into());
     let (server, _, count) = h3_server_streaming_with_transport(
@@ -512,7 +512,7 @@ async fn finite_h3_budget_reuses_remaining_slots_then_retires_without_a_waiter()
 
     let (send_peer, mut peers) = tokio::sync::mpsc::unbounded_channel();
     let (server, _, count) = h3_server_streaming_with_transport(
-        Arc::new(quinn::TransportConfig::default()),
+        Arc::new(aioduct_test_server::h3::TransportConfig::default()),
         move |_, mut stream, peer| {
             send_peer.send(peer).unwrap();
             async move {

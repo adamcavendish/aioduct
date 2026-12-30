@@ -414,7 +414,7 @@ mod tests {
     async fn run_alpn_handshake(
         server_alpn: Vec<Vec<u8>>,
         client_alpn: Option<Vec<Vec<u8>>>,
-    ) -> (AioductError, Option<quinn::ConnectionError>) {
+    ) -> (AioductError, Option<quinn_proto::ConnectionError>) {
         aioduct_test_server::tls::install_crypto_provider();
         let cert = aioduct_test_server::tls::generate_self_signed(&["localhost"]);
         let mut roots = rustls::RootCertStore::empty();
@@ -428,16 +428,16 @@ mod tests {
             .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
             .unwrap();
         server_tls.alpn_protocols = server_alpn;
-        let server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
+        let server_cfg = aioduct_test_server::h3::ServerConfig::with_crypto(Arc::new(
+            aioduct_test_server::h3::QuicServerConfig::try_from(server_tls).unwrap(),
         ));
         let server_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let server_addr = server_sock.local_addr().unwrap();
-        let server = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
+        let server = aioduct_test_server::h3::Endpoint::new(
+            aioduct_test_server::h3::EndpointConfig::default(),
             Some(server_cfg),
             server_sock,
-            Arc::new(quinn::TokioRuntime),
+            Arc::new(aioduct_test_server::h3::TokioServerRuntime),
         )
         .unwrap();
 
@@ -552,7 +552,7 @@ mod tests {
         aioduct_test_server::tls::install_crypto_provider();
         let tls = crate::tls::RustlsConnector::with_webpki_roots();
         let config = super::super::quic_client_config(tls.config().clone()).unwrap();
-        let server = super::super::test_peer::endpoint(Arc::new(quinn::TokioRuntime), 16, 16);
+        let server = super::super::test_peer::endpoint::<crate::runtime::TokioRuntime>(16, 16);
         let remote = server.local_addr().unwrap();
         let runtime: Arc<dyn crate::quic::QuicRuntime> =
             Arc::new(crate::quic::RuntimePollQuic::<crate::runtime::TokioRuntime>::new());
@@ -572,7 +572,7 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            matches!(peer_error, quinn::ConnectionError::ConnectionClosed(c) if (0x100..0x200).contains(&u64::from(c.error_code)))
+            matches!(peer_error, quinn_proto::ConnectionError::ConnectionClosed(c) if (0x100..0x200).contains(&u64::from(c.error_code)))
         );
         assert!(connecting.driver().outcome().is_none());
         client

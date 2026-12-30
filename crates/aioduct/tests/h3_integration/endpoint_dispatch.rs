@@ -13,6 +13,7 @@ use aioduct::{
     AddressFamily, AioductError, Certificate, NoEndpointsReason, RetryConfig, TokioClient,
 };
 use aioduct_test_server::ConnectionCounter;
+use aioduct_test_server::h3::{Code, TransportConfig};
 use aioduct_test_server::h3::{
     bind_tcp_and_udp, h3_server, h3_server_on_socket, h3_server_streaming,
     h3_server_streaming_on_socket, h3_server_streaming_on_socket_with_transport, h3_server_with,
@@ -21,12 +22,10 @@ use aioduct_test_server::tls::tls_server_on_listener;
 use bytes::Bytes;
 use futures_util::future::join_all;
 use futures_util::{poll, stream};
-use h3::error::Code;
 use http::header::{ALT_SVC, HOST, LOCATION};
 use http::{Request, Response, StatusCode, Version};
 use http_body::Frame;
 use http_body_util::{BodyExt, Full, StreamBody};
-use quinn::TransportConfig;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::Notify;
 use tokio::task::yield_now;

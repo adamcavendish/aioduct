@@ -33,7 +33,7 @@ async fn smol_parked_forwarder_times_out_from_upload_eof() {
 async fn parked_after_upload<R: RuntimePoll, C: crate::runtime::ConnectorSend + Default>(
     respond: bool,
 ) {
-    let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
+    let server = endpoint::<TokioRuntime>(16, 1);
     let origin = format!("https://{}", server.local_addr().unwrap());
     let client = crate::HttpEngine::<R, C>::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
@@ -134,7 +134,7 @@ fn empty_upload() -> http::Request<http_body_util::Empty<Bytes>> {
 }
 
 async fn check_deadline() {
-    let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
+    let server = endpoint::<TokioRuntime>(16, 1);
     let origin = format!("https://{}", server.local_addr().unwrap());
     let client = capped_client::<TokioRuntime, crate::runtime::tokio_rt::TcpConnector>(
         Duration::from_secs(20),
@@ -323,7 +323,7 @@ async fn parked_recovery<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
         (Duration::from_millis(250), Duration::from_millis(550))
     };
 
-    let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
+    let server = endpoint::<TokioRuntime>(16, 1);
     let origin = format!("https://{}", server.local_addr().unwrap());
     let client = capped_client::<R, C>(first.budget(FirstExpiry::Pool, early, late));
     let (response, (old, mut h3, mut sse)) = join(

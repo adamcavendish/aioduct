@@ -5,7 +5,7 @@ use bytes::{Buf, Bytes};
 use futures_util::{FutureExt, future::join};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-type Peer = h3::server::Connection<h3_quinn::Connection, Bytes>;
+type Peer = aioduct_test_server::h3::ServerConnection;
 
 fn post<'a>(
     client: &'a TokioClient,
@@ -108,7 +108,7 @@ fn client(physical: usize, streams: usize, lifetime: Option<Duration>) -> TokioC
 }
 
 async fn exercise(action: BeforeClaim) {
-    let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
+    let server = endpoint::<TokioRuntime>(16, 1);
     let origin = format!("https://{}", server.local_addr().unwrap());
     let client = client(
         1,
@@ -382,9 +382,7 @@ async fn exercise(action: BeforeClaim) {
                 .physical
                 .contains_key(&replacement_id)
         );
-        let mut peer = Peer::new(h3_quinn::Connection::new(conn.clone()))
-            .await
-            .unwrap();
+        let mut peer = Peer::new(conn.clone()).await.unwrap();
         echo(&mut peer, path, 0).await;
         (conn, peer)
     };
@@ -475,7 +473,7 @@ async fn lifetime_preserves_the_assigned_waiters_ticket_and_deadline() {
 #[tokio::test]
 async fn claimed_at_lifetime_opens_after_quic_credit_returns() {
     let work = async {
-        let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
+        let server = endpoint::<TokioRuntime>(16, 1);
         let origin = format!("https://{}", server.local_addr().unwrap());
         let client = client(2, 3, Some(Duration::from_secs(10)));
         let url = format!("{origin}/events");
@@ -592,7 +590,7 @@ async fn invalidated_assignment_expires_while_the_sse_is_live() {
 
 #[tokio::test]
 async fn goaway_after_response_eof_retires_an_idle_connection_with_spare_capacity() {
-    let server = endpoint(Arc::new(quinn::TokioRuntime), 16, 1);
+    let server = endpoint::<TokioRuntime>(16, 1);
     let client = client(1, 2, None);
     let url = format!("https://{}/events", server.local_addr().unwrap());
     let (response, (old, mut h3, mut stream)) =

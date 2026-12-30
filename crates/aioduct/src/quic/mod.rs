@@ -24,7 +24,7 @@ pub(crate) use connection::{
 };
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) use endpoint::QuicEndpoint;
-#[cfg(all(test, feature = "http3", feature = "rustls"))]
+#[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
 pub(crate) use runtime::BoxUnitFuture;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) use runtime::{QuicRuntime, RuntimePollQuic, spawn_blocking_bind};

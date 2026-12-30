@@ -704,12 +704,13 @@ async fn start_h3_closed_after_warm_multipart_upstream(
     server_tls_config.alpn_protocols = vec![b"h3".to_vec()];
     server_tls_config.max_early_data_size = 0;
 
-    let server_config = h3_quinn::quinn::ServerConfig::with_crypto(Arc::new(
-        h3_quinn::quinn::crypto::rustls::QuicServerConfig::try_from(server_tls_config).unwrap(),
+    let server_config = aioduct_test_server::h3::ServerConfig::with_crypto(Arc::new(
+        aioduct_test_server::h3::QuicServerConfig::try_from(server_tls_config).unwrap(),
     ));
 
     let endpoint =
-        h3_quinn::quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap()).unwrap();
+        aioduct_test_server::h3::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
+            .unwrap();
     let addr = endpoint.local_addr().unwrap();
     let observations = PhysicalConnectionObservations::default();
     let server_observations = observations.clone();
@@ -738,8 +739,8 @@ async fn start_h3_closed_after_warm_multipart_upstream(
                     Err(_) => return,
                 };
                 let close_conn = quinn_conn.clone();
-                let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> =
-                    match h3::server::Connection::new(h3_quinn::Connection::new(quinn_conn)).await {
+                let mut h3_conn =
+                    match aioduct_test_server::h3::ServerConnection::new(quinn_conn).await {
                         Ok(conn) => conn,
                         Err(_) => return,
                     };
@@ -772,7 +773,10 @@ async fn start_h3_closed_after_warm_multipart_upstream(
                         .unwrap()
                         .await
                         .expect("test should request closure after receiving the warm response");
-                    close_conn.close(h3_quinn::quinn::VarInt::from_u32(0), b"warm complete");
+                    close_conn.close(
+                        aioduct_test_server::h3::VarInt::from_u32(0),
+                        b"warm complete",
+                    );
                     drop(h3_conn);
                     drop(close_conn);
                     first_unusable.unwrap().send(()).unwrap();

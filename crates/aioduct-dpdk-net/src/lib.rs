@@ -41,9 +41,6 @@ pub use tcp::{
     DpdkTcpListener, DpdkTcpStream, EcnAckFeedback, EcnMode, SeqNum, Swift, SwiftConfig, TcpConfig,
     TcpConnStats, TcpPortEvent, TcpState, TcpTable, TcpTuple, TcpWorkerStats,
 };
-#[cfg(feature = "__server-test")]
-#[doc(hidden)]
-pub use udp::DpdkUdpPoller;
 pub use udp::{
     BoundedRing, DpdkUdpSocket, UdpPortEvent, UdpPortTable, UdpPortTableConfig, UdpRxDatagram,
     UdpTxDatagram,

@@ -1139,7 +1139,13 @@ fn ecn_codepoint_bit_roundtrip_matches_rfc3168() {
 }
 
 #[cfg(any(feature = "tokio", feature = "smol"))]
-async fn marked_stream(peer: quinn::Connection) -> (u8, quinn::Connection, quinn::SendStream) {
+async fn marked_stream(
+    peer: aioduct_test_server::h3::Connection,
+) -> (
+    u8,
+    aioduct_test_server::h3::Connection,
+    aioduct_test_server::h3::SendStream,
+) {
     let (send, mut recv) = peer.accept_bi().await.unwrap();
     let mut mark = [0];
     recv.read_exact(&mut mark).await.unwrap();
@@ -1147,9 +1153,9 @@ async fn marked_stream(peer: quinn::Connection) -> (u8, quinn::Connection, quinn
 }
 
 #[cfg(any(feature = "tokio", feature = "smol"))]
-async fn concurrent_dials<R: RuntimePoll>(server_runtime: Arc<dyn quinn::Runtime>) {
+async fn concurrent_dials<R: RuntimePoll>() {
     let test = async {
-        let peer_ep = crate::h3_transport::test_peer::endpoint(server_runtime, 16, 16);
+        let peer_ep = crate::h3_transport::test_peer::endpoint::<R>(16, 16);
         let remote = peer_ep.local_addr().unwrap();
         let gate = Barrier::new(2);
         #[cfg(feature = "tokio")]
@@ -1207,15 +1213,13 @@ async fn concurrent_dials<R: RuntimePoll>(server_runtime: Arc<dyn quinn::Runtime
 #[cfg(feature = "tokio")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tokio_concurrent_same_address_dials_have_independent_drivers() {
-    concurrent_dials::<crate::runtime::TokioRuntime>(Arc::new(quinn::TokioRuntime)).await;
+    concurrent_dials::<crate::runtime::TokioRuntime>().await;
 }
 
 #[cfg(feature = "smol")]
 #[test]
 fn smol_concurrent_same_address_dials_have_independent_drivers() {
-    smol::block_on(concurrent_dials::<crate::runtime::SmolRuntime>(Arc::new(
-        quinn::SmolRuntime,
-    )));
+    smol::block_on(concurrent_dials::<crate::runtime::SmolRuntime>());
 }
 
 #[cfg(any(feature = "tokio", feature = "smol"))]
@@ -1540,4 +1544,165 @@ fn closing_to_draining_discards_cached_close_packet() {
         client_sock.tx.lock().is_empty(),
         "endpoint transmitted cached CONNECTION_CLOSE after entering Draining state"
     );
+}
+
+#[test]
+fn endpoint_and_connection_drivers_drop_socket_before_marking_disposed() {
+    use std::sync::Weak;
+
+    struct StrongCountWaker {
+        socket: Weak<VirtualUdpSocket>,
+        observed_count: AtomicUsize,
+        woken: AtomicBool,
+    }
+
+    impl StrongCountWaker {
+        fn new(socket: &Arc<VirtualUdpSocket>) -> Arc<Self> {
+            Arc::new(Self {
+                socket: Arc::downgrade(socket),
+                observed_count: AtomicUsize::new(usize::MAX),
+                woken: AtomicBool::new(false),
+            })
+        }
+
+        fn record(&self) {
+            self.observed_count
+                .store(self.socket.strong_count(), Ordering::Release);
+            self.woken.store(true, Ordering::Release);
+        }
+    }
+
+    impl Wake for StrongCountWaker {
+        fn wake(self: Arc<Self>) {
+            self.record();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.record();
+        }
+    }
+
+    // 1. Normal endpoint exit (`EndpointExit::Finished`): `EndpointDriver` must
+    // release its `Arc<EndpointShared>` (and thus `Arc<dyn H3UdpSocket>`) BEFORE
+    // `mark_disposed()` wakes any observer — not when `EndpointDriver::poll`
+    // unwinds its stack frame afterwards.
+    {
+        let rt_inner = ManualQuicRuntime::new();
+        let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+        let sock = VirtualUdpSocket::new((IpAddr::V4(Ipv4Addr::LOCALHOST), 42051).into());
+        let ep = QuicEndpoint::new_with_rng_seed(
+            EndpointConfig::default(),
+            Arc::clone(&sock) as Arc<dyn H3UdpSocket>,
+            rt,
+            Some([51u8; 32]),
+        );
+        let ep_driver = ep.driver().clone();
+        let observer = StrongCountWaker::new(&sock);
+        let observer_waker = Waker::from(Arc::clone(&observer));
+        let mut observer_cx = Context::from_waker(&observer_waker);
+        let mut disposed = std::pin::pin!(ep_driver.disposed());
+        assert!(disposed.as_mut().poll(&mut observer_cx).is_pending());
+
+        drop(ep);
+        rt_inner.poll_all();
+
+        assert!(observer.woken.load(Ordering::Acquire));
+        assert_eq!(
+            observer.observed_count.load(Ordering::Acquire),
+            1,
+            "EndpointDriver still held a socket reference when mark_disposed() woke observers"
+        );
+        assert!(disposed.as_mut().poll(&mut observer_cx).is_ready());
+    }
+
+    // 2. Fatal receive error exit (`EndpointExit::Io`): same invariant holds on
+    // the I/O-error teardown path inside `EndpointDriver::poll`.
+    {
+        let rt_inner = ManualQuicRuntime::new();
+        let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+        let sock = VirtualUdpSocket::new((IpAddr::V4(Ipv4Addr::LOCALHOST), 42052).into());
+        let ep = QuicEndpoint::new_with_rng_seed(
+            EndpointConfig::default(),
+            Arc::clone(&sock) as Arc<dyn H3UdpSocket>,
+            rt,
+            Some([53u8; 32]),
+        );
+        let ep_driver = ep.driver().clone();
+        let observer = StrongCountWaker::new(&sock);
+        let observer_waker = Waker::from(Arc::clone(&observer));
+        let mut observer_cx = Context::from_waker(&observer_waker);
+        let mut disposed = std::pin::pin!(ep_driver.disposed());
+        assert!(disposed.as_mut().poll(&mut observer_cx).is_pending());
+
+        *sock.fail_recv.lock() = Some(io::ErrorKind::BrokenPipe);
+        drop(ep);
+        rt_inner.poll_all();
+
+        assert!(matches!(
+            ep_driver.outcome().as_deref(),
+            Some(DriverTermination::Io(err)) if err.kind() == io::ErrorKind::BrokenPipe
+        ));
+        assert!(observer.woken.load(Ordering::Acquire));
+        assert_eq!(
+            observer.observed_count.load(Ordering::Acquire),
+            1,
+            "EndpointDriver still held a socket reference on fatal recv error when mark_disposed() woke observers"
+        );
+        assert!(disposed.as_mut().poll(&mut observer_cx).is_ready());
+    }
+
+    // 3. Connection driver + endpoint driver disposal together: `ConnectionDriver`
+    // drops both `sender` and `socket` before `conn_driver.mark_disposed()`, and
+    // `EndpointDriver` drops the last driver reference before `ep_driver.mark_disposed()`.
+    {
+        let (client_cfg, _server_cfg) = make_tls_pair();
+        let rt_inner = ManualQuicRuntime::new();
+        let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+        let sock = VirtualUdpSocket::new((IpAddr::V4(Ipv4Addr::LOCALHOST), 42053).into());
+        let mut ep = QuicEndpoint::new_with_rng_seed(
+            EndpointConfig::default(),
+            Arc::clone(&sock) as Arc<dyn H3UdpSocket>,
+            rt,
+            Some([59u8; 32]),
+        );
+        ep.set_default_client_config(client_cfg);
+        let ep_driver = ep.driver().clone();
+        let connecting = ep
+            .connect((IpAddr::V4(Ipv4Addr::LOCALHOST), 42099).into(), "localhost")
+            .unwrap();
+        let conn_driver = connecting.driver().clone();
+
+        let conn_observer = StrongCountWaker::new(&sock);
+        let conn_waker = Waker::from(Arc::clone(&conn_observer));
+        let mut conn_cx = Context::from_waker(&conn_waker);
+        let mut conn_disposed = std::pin::pin!(conn_driver.disposed());
+        assert!(conn_disposed.as_mut().poll(&mut conn_cx).is_pending());
+
+        let ep_observer = StrongCountWaker::new(&sock);
+        let ep_waker = Waker::from(Arc::clone(&ep_observer));
+        let mut ep_cx = Context::from_waker(&ep_waker);
+        let mut ep_disposed = std::pin::pin!(ep_driver.disposed());
+        assert!(ep_disposed.as_mut().poll(&mut ep_cx).is_pending());
+
+        // Trigger a fatal send error on the connection and retire the endpoint.
+        *sock.fail_send.lock() = Some(io::ErrorKind::BrokenPipe);
+        drop(ep);
+        rt_inner.poll_all();
+
+        assert!(conn_observer.woken.load(Ordering::Acquire));
+        assert!(
+            conn_observer.observed_count.load(Ordering::Acquire) <= 2,
+            "ConnectionDriver still held socket/sender references when mark_disposed() woke observers"
+        );
+        assert!(ep_observer.woken.load(Ordering::Acquire));
+        assert_eq!(
+            ep_observer.observed_count.load(Ordering::Acquire),
+            1,
+            "EndpointDriver still held a socket reference after connection teardown when mark_disposed() woke observers"
+        );
+        drop(connecting);
+        assert!(conn_disposed.as_mut().poll(&mut conn_cx).is_ready());
+        assert!(ep_disposed.as_mut().poll(&mut ep_cx).is_ready());
+        assert_eq!(Arc::strong_count(&sock), 1);
+    }
 }

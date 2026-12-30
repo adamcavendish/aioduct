@@ -8,11 +8,6 @@ repository.workspace = true
 publish = false
 description = "Pure safe Rust L2/L3/TCP/UDP user-space packet engine and deterministic simulator for aioduct DPDK"
 
-[features]
-# Internal: exposes `DpdkUdpPoller` solely for `quinn` test/probe H3 servers
-# until those harnesses migrate to `quinn-proto`.
-__server-test = []
-
 [dependencies]
 aioduct = { workspace = true, features = ["__internal-no-runtime"] }
 atomic-waker.workspace = true

@@ -320,7 +320,7 @@ fn make_self_signed_tls(alpn: Vec<Vec<u8>>) -> (tokio_rustls::TlsAcceptor, Certi
     (acceptor, client_cert)
 }
 
-fn make_dpdk_h3_server_tls() -> quinn::ServerConfig {
+fn make_dpdk_h3_server_tls() -> aioduct_test_server::h3::ServerConfig {
     aioduct_test_server::tls::install_crypto_provider();
     let cert =
         rcgen::generate_simple_self_signed(vec!["localhost".to_owned(), SERVER_IP.to_string()])
@@ -336,9 +336,9 @@ fn make_dpdk_h3_server_tls() -> quinn::ServerConfig {
             .with_single_cert(vec![cert_der], key_der)
             .unwrap();
     server_tls.alpn_protocols = vec![b"h3".to_vec()];
-    let quic_server = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
-    let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_server));
-    let mut transport = quinn::TransportConfig::default();
+    let quic_server = aioduct_test_server::h3::QuicServerConfig::try_from(server_tls).unwrap();
+    let mut cfg = aioduct_test_server::h3::ServerConfig::with_crypto(Arc::new(quic_server));
+    let mut transport = aioduct_test_server::h3::TransportConfig::default();
     transport.initial_rtt(Duration::from_millis(1));
     cfg.transport_config(Arc::new(transport));
     cfg
@@ -375,9 +375,7 @@ fn spawn_dpdk_h3_echo_server(endpoint: DpdkH3ServerEndpoint) -> tokio::task::Joi
                 let Ok(conn) = incoming.await else {
                     return;
                 };
-                let Ok(mut h3_conn) = h3::server::builder()
-                    .build(h3_quinn::Connection::new(conn))
-                    .await
+                let Ok(mut h3_conn) = aioduct_test_server::h3::ServerConnection::new(conn).await
                 else {
                     return;
                 };
