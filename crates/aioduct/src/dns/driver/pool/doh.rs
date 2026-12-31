@@ -30,7 +30,7 @@ use std::task::Poll;
     feature = "__fuzz"
 ))]
 use std::task::Waker;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 #[cfg(any(
@@ -68,6 +68,7 @@ use super::H2ConnAction;
 ))]
 use super::sync::{ShutdownSignal, ShutdownSubscription, next_pool_id};
 use super::{ConnReuse, RetryDisposition};
+use crate::core::time::{MonoTime, Timeline};
 use crate::dns::DnsError;
 use crate::dns::config::ValidatedDohEndpoint;
 use crate::dns::doh_response::DohExchangeReply;
@@ -110,9 +111,17 @@ use crate::dns::driver::doh_http::{DnsTransportH2Clock, doh_h2_pool_local_settin
     test,
     feature = "__fuzz"
 ))]
-use crate::dns::driver::engine::SleepUntil;
+use crate::dns::driver::engine::{MonoDeadline, SleepUntilMono};
 use crate::dns::driver::transport::DnsTransport;
-use crate::error::{AioductError, Http2ErrorScope, HttpProtocolError, PeerOrigin};
+#[cfg(any(
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
+use crate::error::Http2ErrorScope;
+use crate::error::{AioductError, HttpProtocolError, PeerOrigin};
 #[cfg(any(
     feature = "tokio",
     feature = "smol",
@@ -226,7 +235,8 @@ impl<T> DohSendOutcome<T> {
 ))]
 struct H2ActivityState {
     active_streams: usize,
-    last_activity: Instant,
+    timeline: Timeline,
+    last_activity: MonoTime,
     driver_waker: Option<Waker>,
 }
 
@@ -289,7 +299,7 @@ impl PooledH2Handle {
                 return None;
             }
             st.active_streams = st.active_streams.saturating_add(1);
-            st.last_activity = T::now();
+            st.last_activity = st.timeline.at(T::now());
             st.driver_waker.take()
         };
         Some((
@@ -336,7 +346,7 @@ impl<T: DnsTransport> ActiveStreamGuard<T> {
         let waker = {
             let mut st = activity.lock();
             st.active_streams = st.active_streams.saturating_add(1);
-            st.last_activity = T::now();
+            st.last_activity = st.timeline.at(T::now());
             st.driver_waker.take()
         };
         if let Some(waker) = waker {
@@ -361,7 +371,7 @@ impl<T: DnsTransport> Drop for ActiveStreamGuard<T> {
         let waker = {
             let mut st = self.activity.lock();
             st.active_streams = st.active_streams.saturating_sub(1);
-            st.last_activity = T::now();
+            st.last_activity = st.timeline.at(T::now());
             st.driver_waker.take()
         };
         if let Some(waker) = waker {
@@ -434,11 +444,16 @@ where
     //= references/rfc/rfc8484.txt#section-5.2
     //# HTTP/2 [RFC7540] is the minimum RECOMMENDED version of HTTP for use
     //# with DoH.
-    let (sender, mut conn) =
-        crate::h2_transport::handshake_with_clock::<DnsTransportH2Clock<T>, S, Full<Bytes>>(
-            tls_stream,
-            doh_h2_pool_local_settings(DOH_HTTP2_POOL_CONN_WINDOW_BYTES, idle_timeout),
-        );
+    let timeline = Timeline::new(T::now());
+    let (sender, mut conn) = crate::h2_transport::handshake_with_clock_instance::<
+        DnsTransportH2Clock<T>,
+        S,
+        Full<Bytes>,
+    >(
+        DnsTransportH2Clock::with_timeline(timeline),
+        tls_stream,
+        doh_h2_pool_local_settings(DOH_HTTP2_POOL_CONN_WINDOW_BYTES, idle_timeout),
+    );
     conn.flush_initial_preface()
         .await
         .map_err(map_h2_aioduct_error)?;
@@ -446,7 +461,8 @@ where
     let id = next_pool_id();
     let activity = Arc::new(Mutex::new(H2ActivityState {
         active_streams: 0,
-        last_activity: T::now(),
+        timeline,
+        last_activity: timeline.at(T::now()),
         driver_waker: None,
     }));
     // Hold only `Arc<H2Control>` (not a cloned `H2Connection`) so dropping all
@@ -463,6 +479,7 @@ where
         conn,
         control,
         activity,
+        timeline,
         id,
         idle_timeout,
         shutdown,
@@ -478,10 +495,12 @@ where
     test,
     feature = "__fuzz"
 ))]
+#[allow(clippy::too_many_arguments)]
 fn run_h2_driver<S, T, Evict>(
     conn: H2Driver<DnsTransportH2Clock<T>, S, Full<Bytes>>,
     control: Arc<H2Control>,
     activity: Arc<Mutex<H2ActivityState>>,
+    timeline: Timeline,
     id: u64,
     idle_timeout: Duration,
     shutdown: Arc<ShutdownSignal>,
@@ -504,8 +523,8 @@ where
 
     async move {
         let mut conn = Some(conn);
-        let mut idle_sleep: Option<(Instant, Pin<Box<SleepUntil<T>>>)> = None;
-        let mut drain_sleep: Option<Pin<Box<SleepUntil<T>>>> = None;
+        let mut idle_sleep: Option<(MonoTime, Pin<Box<SleepUntilMono<T>>>)> = None;
+        let mut drain_sleep: Option<Pin<Box<SleepUntilMono<T>>>> = None;
         let mut evicted_for_idle = false;
 
         poll_fn(|cx| {
@@ -545,10 +564,10 @@ where
                     drain_sleep = None;
                     return Poll::Ready(());
                 }
-                if drain_sleep.is_none()
-                    && let Some(deadline) = T::now().checked_add(DOH_H2_DRAIN_GRACE)
-                {
-                    drain_sleep = Some(Box::pin(SleepUntil::<T>::new(deadline)));
+                if drain_sleep.is_none() {
+                    let deadline = timeline.at(T::now()).saturating_add(DOH_H2_DRAIN_GRACE);
+                    drain_sleep =
+                        Some(Box::pin(MonoDeadline::new(timeline, deadline).sleep::<T>()));
                 }
                 if let Some(sleep) = drain_sleep.as_mut()
                     && sleep.as_mut().poll(cx).is_ready()
@@ -584,38 +603,35 @@ where
             };
 
             if active_streams == 0 {
-                if let Some(target_deadline) = last_activity.checked_add(idle_timeout) {
-                    let needs_reset = idle_sleep
-                        .as_ref()
-                        .is_none_or(|(deadline, _)| *deadline != target_deadline);
-                    if needs_reset {
-                        idle_sleep = Some((
-                            target_deadline,
-                            Box::pin(SleepUntil::<T>::new(target_deadline)),
-                        ));
-                    }
-                    if let Some((_, sleep)) = idle_sleep.as_mut()
-                        && sleep.as_mut().poll(cx).is_ready()
-                    {
-                        // Evict from the pool before tearing down so no further
-                        // callers can check out this handle, then re-check
-                        // `active_streams` in case a concurrent caller raced in
-                        // between releasing `activity` and eviction.
-                        evict_guard.evict_now();
-                        let raced_active = {
-                            let mut st = activity.lock();
-                            st.driver_waker = Some(cx.waker().clone());
-                            st.active_streams
-                        };
-                        if raced_active == 0 {
-                            conn = None;
-                            idle_sleep = None;
-                            return Poll::Ready(());
-                        }
-                        evicted_for_idle = true;
+                let target_deadline = last_activity.saturating_add(idle_timeout);
+                let needs_reset = idle_sleep
+                    .as_ref()
+                    .is_none_or(|(deadline, _)| *deadline != target_deadline);
+                if needs_reset {
+                    idle_sleep = Some((
+                        target_deadline,
+                        Box::pin(MonoDeadline::new(timeline, target_deadline).sleep::<T>()),
+                    ));
+                }
+                if let Some((_, sleep)) = idle_sleep.as_mut()
+                    && sleep.as_mut().poll(cx).is_ready()
+                {
+                    // Evict from the pool before tearing down so no further
+                    // callers can check out this handle, then re-check
+                    // `active_streams` in case a concurrent caller raced in
+                    // between releasing `activity` and eviction.
+                    evict_guard.evict_now();
+                    let raced_active = {
+                        let mut st = activity.lock();
+                        st.driver_waker = Some(cx.waker().clone());
+                        st.active_streams
+                    };
+                    if raced_active == 0 {
+                        conn = None;
                         idle_sleep = None;
+                        return Poll::Ready(());
                     }
-                } else {
+                    evicted_for_idle = true;
                     idle_sleep = None;
                 }
             } else {
@@ -958,7 +974,8 @@ where
 {
     sender: hyper::client::conn::http1::SendRequest<Full<Bytes>>,
     conn: Pin<Box<hyper::client::conn::http1::Connection<S, Full<Bytes>>>>,
-    last_used: Instant,
+    timeline: Timeline,
+    last_used: MonoTime,
 }
 
 #[cfg(any(
@@ -972,18 +989,19 @@ impl<S> IdleH1Conn<S>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
-    pub(super) fn is_expired(&self, now: Instant, idle_timeout: Duration) -> bool {
+    pub(super) fn is_expired(&self, now: MonoTime, idle_timeout: Duration) -> bool {
         now.saturating_duration_since(self.last_used) >= idle_timeout
     }
 }
 
 /// Complete an HTTP/1.1 handshake over `tls_stream` for DoH keep-alive reuse.
-pub(super) async fn handshake_h1_conn<S>(
+pub(super) async fn handshake_h1_conn<S, T>(
     tls_stream: S,
-    now: Instant,
+    timeline: Timeline,
 ) -> Result<IdleH1Conn<S>, DnsError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    T: DnsTransport,
 {
     let (sender, conn) = hyper::client::conn::http1::Builder::new()
         .max_header_size(DOH_HTTP1_MAX_HEADER_BYTES)
@@ -994,7 +1012,8 @@ where
     Ok(IdleH1Conn {
         sender,
         conn: Box::pin(conn),
-        last_used: now,
+        timeline,
+        last_used: timeline.at(T::now()),
     })
 }
 
@@ -1103,7 +1122,7 @@ where
     }
 
     let keep = if !conn_state.done && h1.sender.is_ready() {
-        h1.last_used = T::now();
+        h1.last_used = h1.timeline.at(T::now());
         Some(h1)
     } else {
         None
@@ -1125,14 +1144,15 @@ where
 {
     sender: H2Connection<Full<Bytes>>,
     driver: H2Driver<FnNowH2Clock, S, Full<Bytes>>,
-    last_used: Instant,
+    timeline: Timeline,
+    last_used: MonoTime,
 }
 
 impl<S> IdleInlineH2Conn<S>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
-    pub(super) fn is_usable(&self, now: Instant, idle_timeout: Duration) -> bool {
+    pub(super) fn is_usable(&self, now: MonoTime, idle_timeout: Duration) -> bool {
         !self.sender.is_closed() && now.saturating_duration_since(self.last_used) < idle_timeout
     }
 }
@@ -1140,6 +1160,7 @@ where
 /// Complete an inline-driven HTTP/2 handshake for `AsyncIoTransport<R>`.
 pub(super) async fn handshake_inline_h2<S, T>(
     tls_stream: S,
+    timeline: Timeline,
 ) -> Result<IdleInlineH2Conn<S>, DnsError>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
@@ -1147,7 +1168,7 @@ where
 {
     let (sender, mut driver) =
         crate::h2_transport::handshake_with_clock_instance::<FnNowH2Clock, S, Full<Bytes>>(
-            FnNowH2Clock::new(T::now),
+            FnNowH2Clock::with_timeline(timeline, T::now),
             tls_stream,
             doh_h2_local_settings(DOH_HTTP2_WINDOW_BYTES),
         );
@@ -1158,7 +1179,8 @@ where
     Ok(IdleInlineH2Conn {
         sender,
         driver,
-        last_used: T::now(),
+        timeline,
+        last_used: timeline.at(T::now()),
     })
 }
 
@@ -1248,7 +1270,7 @@ where
         };
 
     let keep = if !conn_state.done && !h2.sender.is_closed() {
-        h2.last_used = T::now();
+        h2.last_used = h2.timeline.at(T::now());
         Some(h2)
     } else {
         None
@@ -1302,6 +1324,7 @@ pub(crate) mod fuzz_harness {
         execute_doh_h1_reusable, execute_doh_inline_h2_reusable, handshake_h1_conn,
         handshake_inline_h2, handshake_pooled_h2, send_doh_h2_request,
     };
+    use crate::core::time::Timeline;
     use crate::dns::DnsError;
     use crate::dns::config::{ValidatedDohEndpoint, parse_doh_endpoint_url};
     use crate::dns::doh_response::MAX_DOH_RESPONSE_BYTES;
@@ -1884,7 +1907,10 @@ pub(crate) mod fuzz_harness {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
 
-        let mut hs_fut = Box::pin(handshake_h1_conn(duplex, fuzz_now()));
+        let timeline = Timeline::new(fuzz_now());
+        let mut hs_fut = Box::pin(handshake_h1_conn::<FuzzDuplex, FuzzDnsTransport>(
+            duplex, timeline,
+        ));
         let mut conn = match hs_fut.as_mut().poll(&mut cx) {
             Poll::Ready(Ok(c)) => Some(c),
             _ => {
@@ -1896,7 +1922,7 @@ pub(crate) mod fuzz_harness {
         };
         drop(hs_fut);
         if let Some(c) = conn.as_ref() {
-            assert!(!c.is_expired(fuzz_now(), Duration::from_secs(30)));
+            assert!(!c.is_expired(timeline.at(fuzz_now()), Duration::from_secs(30)));
         }
 
         for (idx, reply_kind) in replies.iter().take(6).enumerate() {
@@ -2053,7 +2079,10 @@ pub(crate) mod fuzz_harness {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
 
-        let mut hs_fut = Box::pin(handshake_inline_h2::<FuzzDuplex, FuzzDnsTransport>(duplex));
+        let timeline = Timeline::new(fuzz_now());
+        let mut hs_fut = Box::pin(handshake_inline_h2::<FuzzDuplex, FuzzDnsTransport>(
+            duplex, timeline,
+        ));
         let mut h2_opt = None;
         for _ in 0..32 {
             server.process_incoming(&server_view);
@@ -2135,7 +2164,7 @@ pub(crate) mod fuzz_harness {
                     // chunked pipe after DATA(END_STREAM) completed, then verify
                     // the idle handle refuses further reuse immediately.
                     for _ in 0..MAX_POLL_STEPS {
-                        if !next_conn.is_usable(fuzz_now(), Duration::from_secs(30)) {
+                        if !next_conn.is_usable(timeline.at(fuzz_now()), Duration::from_secs(30)) {
                             break;
                         }
                         if Pin::new(&mut next_conn.driver).poll(&mut cx).is_ready() {
@@ -2143,7 +2172,7 @@ pub(crate) mod fuzz_harness {
                         }
                     }
                     assert!(
-                        !next_conn.is_usable(fuzz_now(), Duration::from_secs(30)),
+                        !next_conn.is_usable(timeline.at(fuzz_now()), Duration::from_secs(30)),
                         "inline H2 remained usable after receiving and processing GOAWAY"
                     );
                     drop(next_conn);
@@ -2627,8 +2656,9 @@ mod unit_tests {
         use bytes::BytesMut;
 
         use super::{DohSendOutcome, execute_doh_inline_h2_reusable, handshake_inline_h2};
+        use crate::core::time::Timeline;
         use crate::dns::config::parse_doh_endpoint_url;
-        use crate::dns::driver::transport::TestAsyncIoTransport;
+        use crate::dns::driver::transport::{DnsTransport, TestAsyncIoTransport};
         use crate::h2_proto::frame::{self, Reason};
 
         struct CannedStream {
@@ -2682,10 +2712,14 @@ mod unit_tests {
         frame::encode_settings(&[], &mut goaway_wire);
         frame::encode_goaway(0, Reason::NoError, &mut goaway_wire);
         let res1 = smol::block_on(async {
-            let h2 = handshake_inline_h2::<_, TestAsyncIoTransport>(CannedStream {
-                incoming: goaway_wire.iter().copied().collect(),
-                eof: true,
-            })
+            let timeline = Timeline::new(TestAsyncIoTransport::now());
+            let h2 = handshake_inline_h2::<_, TestAsyncIoTransport>(
+                CannedStream {
+                    incoming: goaway_wire.iter().copied().collect(),
+                    eof: true,
+                },
+                timeline,
+            )
             .await
             .unwrap();
             execute_doh_inline_h2_reusable::<_, TestAsyncIoTransport>(
@@ -2709,10 +2743,14 @@ mod unit_tests {
         frame::encode_settings(&[], &mut rst_wire);
         frame::encode_rst_stream(1, Reason::InternalError, &mut rst_wire);
         let res2 = smol::block_on(async {
-            let h2 = handshake_inline_h2::<_, TestAsyncIoTransport>(CannedStream {
-                incoming: rst_wire.iter().copied().collect(),
-                eof: false,
-            })
+            let timeline = Timeline::new(TestAsyncIoTransport::now());
+            let h2 = handshake_inline_h2::<_, TestAsyncIoTransport>(
+                CannedStream {
+                    incoming: rst_wire.iter().copied().collect(),
+                    eof: false,
+                },
+                timeline,
+            )
             .await
             .unwrap();
             execute_doh_inline_h2_reusable::<_, TestAsyncIoTransport>(
@@ -2735,10 +2773,14 @@ mod unit_tests {
         let mut eof_wire = BytesMut::new();
         frame::encode_settings(&[], &mut eof_wire);
         let res3 = smol::block_on(async {
-            let h2 = handshake_inline_h2::<_, TestAsyncIoTransport>(CannedStream {
-                incoming: eof_wire.iter().copied().collect(),
-                eof: true,
-            })
+            let timeline = Timeline::new(TestAsyncIoTransport::now());
+            let h2 = handshake_inline_h2::<_, TestAsyncIoTransport>(
+                CannedStream {
+                    incoming: eof_wire.iter().copied().collect(),
+                    eof: true,
+                },
+                timeline,
+            )
             .await
             .unwrap();
             execute_doh_inline_h2_reusable::<_, TestAsyncIoTransport>(

@@ -199,7 +199,7 @@ fn sync_h1_conn() -> (PooledConnection<BoxBodySend>, Box<dyn Any>) {
 fn sync_h2_conn() -> (PooledConnection<BoxBodySend>, Box<dyn Any>) {
     let (sender, driver) =
         crate::h2_transport::handshake_with_clock_instance::<_, _, H2Body<BoxBodySend>>(
-            crate::h2_transport::FixedH2Clock(std::time::Instant::now()),
+            crate::h2_transport::FixedH2Clock(crate::core::time::MonoTime::ZERO),
             NullIo,
             crate::h2_proto::settings::LocalSettings::default(),
         );
@@ -1579,7 +1579,7 @@ fn classify_pooled_send_result_covers_responses_coalesced_421_recovered_and_stal
                 last_stream_id: 1,
                 error_code: 0,
             },
-            std::time::Instant::now(),
+            crate::core::time::MonoTime::ZERO,
         );
     }
     let (mut h2_goaway_conn, _notify_post) = core.share_multiplex(&post_key, h2_goaway_conn, true);
@@ -1690,7 +1690,7 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
                 last_stream_id: 1,
                 error_code: 0,
             },
-            std::time::Instant::now(),
+            crate::core::time::MonoTime::ZERO,
         );
     }
     let (mut h2_goaway, _notify) = core.share_multiplex(&key, h2_goaway, true);

@@ -22,15 +22,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
-#[cfg(any(
-    feature = "doh",
-    feature = "tokio",
-    feature = "smol",
-    feature = "compio",
-    test,
-    feature = "__fuzz"
-))]
-use std::time::Instant;
 
 use event_listener::{Event, EventListener};
 #[cfg(not(any(feature = "tokio", feature = "smol", feature = "compio")))]
@@ -65,15 +56,6 @@ use crate::dns::resolver::DnsResolverState;
 use crate::dns::system_conf::mdns_if::enumerate_mdns_interfaces;
 use crate::endpoint_discovery::service_binding::{ServiceBindingAnswer, ServiceBindingQuery};
 use crate::endpoint_discovery::types::{EndpointAnswer, EndpointQuery, ResolveRequest};
-#[cfg(any(
-    feature = "doh",
-    feature = "tokio",
-    feature = "smol",
-    feature = "compio",
-    test,
-    feature = "__fuzz"
-))]
-use crate::runtime::time::poll_until_deadline;
 use crate::runtime::time::poll_until_mono_deadline;
 
 /// Maximum number of consecutive immediate UDP continuation / retry cycles
@@ -516,66 +498,16 @@ where
 
 // ── Deadline timers parameterized over `DnsTransport` ────────────────────────
 
-#[cfg(any(
-    feature = "doh",
-    feature = "tokio",
-    feature = "smol",
-    feature = "compio",
-    test,
-    feature = "__fuzz"
-))]
-pin_project! {
-    /// Sleep until an absolute monotonic `end` on transport `T`, re-arming if
-    /// `T::sleep_until` wakes early.
-    #[must_use = "futures do nothing unless you `.await` or poll them"]
-    pub(super) struct SleepUntil<T: DnsTransport> {
-        end: Instant,
-        #[pin]
-        sleep: Option<T::Sleep>,
-    }
-}
-
-#[cfg(any(
-    feature = "doh",
-    feature = "tokio",
-    feature = "smol",
-    feature = "compio",
-    test,
-    feature = "__fuzz"
-))]
-impl<T: DnsTransport> SleepUntil<T> {
-    pub(super) const fn new(end: Instant) -> Self {
-        Self { end, sleep: None }
-    }
-}
-
-#[cfg(any(
-    feature = "doh",
-    feature = "tokio",
-    feature = "smol",
-    feature = "compio",
-    test,
-    feature = "__fuzz"
-))]
-impl<T: DnsTransport> Future for SleepUntil<T> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-        poll_until_deadline(T::now, T::sleep_until, *this.end, this.sleep, cx)
-    }
-}
-
 /// Anchored [`MonoTime`] deadline carried through driver exchange and route
 /// probe steps so `timeline` and `end` stay paired without argument bloat.
 #[derive(Clone, Copy, Debug)]
-struct MonoDeadline {
+pub(super) struct MonoDeadline {
     timeline: Timeline,
     end: MonoTime,
 }
 
 impl MonoDeadline {
-    const fn new(timeline: Timeline, end: MonoTime) -> Self {
+    pub(super) const fn new(timeline: Timeline, end: MonoTime) -> Self {
         Self { timeline, end }
     }
 
@@ -583,7 +515,7 @@ impl MonoDeadline {
         self.timeline.at(T::now()) >= self.end
     }
 
-    const fn sleep<T: DnsTransport>(self) -> SleepUntilMono<T> {
+    pub(super) const fn sleep<T: DnsTransport>(self) -> SleepUntilMono<T> {
         SleepUntilMono::new(self)
     }
 
@@ -601,7 +533,7 @@ pin_project! {
     /// parking cleanly if unreachable on host `Instant`, and re-arming on early
     /// wakes.
     #[must_use = "futures do nothing unless you `.await` or poll them"]
-    struct SleepUntilMono<T: DnsTransport> {
+    pub(super) struct SleepUntilMono<T: DnsTransport> {
         deadline: MonoDeadline,
         #[pin]
         sleep: Option<T::Sleep>,
@@ -2224,7 +2156,7 @@ mod tests {
     use std::pin::pin;
     use std::sync::atomic::AtomicUsize;
     use std::task::{Wake, Waker};
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use futures_util::StreamExt;
 
@@ -2763,10 +2695,11 @@ mod tests {
                 },
                 || {
                     let mut cx = Context::from_waker(Waker::noop());
+                    let timeline = Timeline::new(FakeRuntime::now());
                     // Already-elapsed deadline finishes immediately.
-                    let past = FakeRuntime::now() - Duration::from_millis(5);
+                    let past = MonoTime::ZERO.minus(Duration::from_millis(5));
                     assert!(
-                        pin!(SleepUntil::<ScriptedTransport>::new(past))
+                        pin!(MonoDeadline::new(timeline, past).sleep::<ScriptedTransport>())
                             .poll(&mut cx)
                             .is_ready()
                     );
@@ -2774,7 +2707,9 @@ mod tests {
                     // Early-waking underlying timer re-arms and cooperatively yields
                     // until virtual clock passes `end` (zero busy-spin).
                     let end = FakeRuntime::now() + Duration::from_millis(10);
-                    let mut sleep = pin!(SleepUntil::<ScriptedTransport>::new(end));
+                    let mut sleep = pin!(
+                        MonoDeadline::new(timeline, timeline.at(end)).sleep::<ScriptedTransport>()
+                    );
                     assert!(sleep.as_mut().poll(&mut cx).is_pending());
                     rt.advance(Duration::from_millis(10));
                     assert!(sleep.as_mut().poll(&mut cx).is_ready());
@@ -4375,24 +4310,7 @@ mod tests {
     async fn tokio_paused_time_advances_dns_driver_without_busy_spin() {
         use crate::dns::driver::transport::TokioTransport;
 
-        // 1. SleepUntil<TokioTransport> and SleepUntilMono<TokioTransport>
-        //    advance cleanly with zero busy-spin.
-        let polls = Arc::new(AtomicUsize::new(0));
-        let polls_check = Arc::clone(&polls);
-        let end = TokioTransport::now() + Duration::from_secs(30);
-        let mut timer = pin!(SleepUntil::<TokioTransport>::new(end));
-        poll_fn(|cx| {
-            polls_check.fetch_add(1, Ordering::SeqCst);
-            timer.as_mut().poll(cx)
-        })
-        .await;
-        assert_eq!(TokioTransport::now(), end);
-        assert!(
-            polls.load(Ordering::SeqCst) <= 2,
-            "SleepUntil<TokioTransport> must not busy-spin under paused Tokio time (polled {} times)",
-            polls.load(Ordering::SeqCst)
-        );
-
+        // 1. SleepUntilMono<TokioTransport> advances cleanly with zero busy-spin.
         let timeline = Timeline::new(TokioTransport::now());
         let mono_polls = Arc::new(AtomicUsize::new(0));
         let mono_polls_check = Arc::clone(&mono_polls);
@@ -4931,8 +4849,12 @@ mod tests {
             //    relative `ttl` still reports exact 45s / 75s without overflowing
             //    host `Instant`; at `host_max`, a hanging query parks cleanly with
             //    zero timers and zero self-wakes.
-            let anchored = state.anchored_timeline().unwrap();
-            let host_max = anchored.to_instant_clamped(MonoTime::MAX);
+            assert!(state.anchored_timeline().is_some());
+            let host_max = {
+                let probe = crate::runtime::fake::FakeClock::new();
+                probe.advance(Duration::MAX);
+                probe.now()
+            };
             let near_max = host_max - Duration::from_secs(5);
             rt.advance(near_max.saturating_duration_since(FakeRuntime::now()));
             assert_eq!(FakeRuntime::now(), near_max);

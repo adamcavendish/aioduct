@@ -25,6 +25,8 @@ use http_body::{Body, Frame, SizeHint};
 use hyper::rt::{Read, ReadBuf, ReadBufCursor, Write};
 use parking_lot::Mutex as FastMutex;
 
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
 use crate::error::{AioductError, HttpProtocolError, HttpProtocolVersion};
 use crate::h2_proto::client::{ConnectionFault, PrefaceState, StreamFault};
 use crate::h2_proto::frame::{
@@ -49,7 +51,7 @@ use crate::pool::fuzz_h2_permit;
 use crate::runtime::RuntimeCompletion;
 
 use super::body::H2RecvBody;
-use super::driver::H2Clock;
+use super::driver::RuntimeH2Clock;
 use super::error::{
     H2ReplayEvidence, IntoH2BodyError, aioduct_error_to_io, connection_closed_error,
     isolate_upload_error, map_connection_fault, map_io_error, map_stream_fault,
@@ -229,20 +231,7 @@ impl Drop for VirtualSleep {
     }
 }
 
-#[derive(Default)]
-struct FuzzH2Clock;
-
-impl H2Clock for FuzzH2Clock {
-    type Sleep = VirtualSleep;
-
-    fn now(&self) -> Instant {
-        active_clock().map_or_else(fixed_origin, |c| c.now())
-    }
-
-    fn sleep_until(&self, deadline: Instant) -> Self::Sleep {
-        VirtualSleep::new(deadline)
-    }
-}
+type FuzzH2Clock = RuntimeH2Clock<FuzzRuntime>;
 
 struct FuzzRuntime;
 
@@ -260,7 +249,7 @@ impl RuntimeCompletion for FuzzRuntime {
     }
 
     fn now() -> Instant {
-        FuzzH2Clock.now()
+        active_clock().map_or_else(fixed_origin, |c| c.now())
     }
 
     fn system_time() -> std::time::SystemTime {
@@ -1325,11 +1314,12 @@ pub enum FuzzControlOp {
 /// admission monotonicity, metrics-once delivery, and zero leaked timers/wakers.
 pub fn run_control_lifecycle_sequence(ops: Vec<FuzzControlOp>) {
     with_virtual_clock(|clock| {
-        let control = Arc::new(H2Control::new(1024, 16_384));
+        let mono_clock = MonoClock::for_runtime::<FuzzRuntime>();
+        let control = Arc::new(H2Control::with_clock(1024, 16_384, mono_clock));
         let obs = RecordingConnObserver::default();
         let mut metrics_emitted_closed = 0usize;
         let mut driver_finished = false;
-        type WaitPrefaceFut = Pin<Box<dyn Future<Output = Result<Instant, AioductError>>>>;
+        type WaitPrefaceFut = Pin<Box<dyn Future<Output = Result<MonoTime, AioductError>>>>;
         type WaitReuseFut = Pin<Box<dyn Future<Output = Result<(), AioductError>>>>;
         let mut wait_preface: Option<WaitPrefaceFut> = None;
         let mut wait_reuse: Option<WaitReuseFut> = None;
@@ -1342,7 +1332,7 @@ pub fn run_control_lifecycle_sequence(ops: Vec<FuzzControlOp>) {
         for op in ops.into_iter().take(MAX_OPS) {
             match op {
                 FuzzControlOp::SetPreface { kind, reason } => {
-                    let now = clock.now();
+                    let now = mono_clock.now();
                     let state = match kind % 3 {
                         0 => PrefaceState::Pending,
                         1 => PrefaceState::Valid { observed_at: now },
@@ -1372,21 +1362,21 @@ pub fn run_control_lifecycle_sequence(ops: Vec<FuzzControlOp>) {
                             last_stream_id,
                             error_code: reason_from_byte(reason).code(),
                         },
-                        clock.now(),
+                        mono_clock.now(),
                     );
                 }
                 FuzzControlOp::MarkTransportClosing { with_error, kind } => {
                     let err = with_error.then(|| {
                         map_io_error(&io::Error::new(io_error_kind_from_byte(kind), "io"))
                     });
-                    control.mark_transport_closing(err, clock.now());
+                    control.mark_transport_closing(err, mono_clock.now());
                 }
                 FuzzControlOp::TerminateAdmission {
                     with_error,
                     invalid_preface,
                     invalid_connect_protocol,
                 } => {
-                    let now = clock.now();
+                    let now = mono_clock.now();
                     let err = if with_error {
                         TerminalErrorUpdate::Set(connection_closed_error())
                     } else {
@@ -1427,7 +1417,7 @@ pub fn run_control_lifecycle_sequence(ops: Vec<FuzzControlOp>) {
                         DriverExit::Cancelled
                     };
                     let err = with_error.then(connection_closed_error);
-                    let (metrics, final_err) = control.finish_driver(err, clock.now(), exit);
+                    let (metrics, final_err) = control.finish_driver(err, mono_clock.now(), exit);
                     driver_finished = true;
                     assert_eq!(control.admission_phase(), AdmissionPhase::DriverFinished);
                     assert_eq!(control.pending_command_count(), 0);
@@ -1497,7 +1487,7 @@ pub fn run_control_lifecycle_sequence(ops: Vec<FuzzControlOp>) {
         drop(wait_reuse);
         drop(wait_connect);
         drop(wait_closed);
-        let _ = control.finish_driver(None, clock.now(), DriverExit::Cancelled);
+        let _ = control.finish_driver(None, mono_clock.now(), DriverExit::Cancelled);
         assert_eq!(control.pending_command_count(), 0);
         assert!(!control.has_driver_waker());
         assert!(!control.has_metrics());

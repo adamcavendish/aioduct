@@ -99,6 +99,7 @@ use super::tls::{DohHttpVersion, verify_doh_alpn};
 use super::transport::{
     AsyncIoTcpStream, DnsTransport, FramedDnsQuery, framed_dns_exchange, map_connect_error,
 };
+use crate::core::time::{MonoTime, Timeline};
 use crate::dns::DnsError;
 #[cfg(feature = "doh")]
 use crate::dns::config::ValidatedDohEndpoint;
@@ -282,6 +283,8 @@ where
     framed: HashMap<FramedServerKey, FramedEntry>,
     #[cfg(feature = "doh")]
     doh: HashMap<DohServerKey, DohEntry<S>>,
+    #[cfg(feature = "doh")]
+    timeline: Option<Timeline>,
     touch_seq: u64,
     #[cfg(not(feature = "doh"))]
     _stream: std::marker::PhantomData<fn() -> S>,
@@ -297,10 +300,22 @@ where
             framed: HashMap::new(),
             #[cfg(feature = "doh")]
             doh: HashMap::new(),
+            #[cfg(feature = "doh")]
+            timeline: None,
             touch_seq: 0,
             #[cfg(not(feature = "doh"))]
             _stream: std::marker::PhantomData,
         }
+    }
+
+    #[cfg(feature = "doh")]
+    fn timeline(&mut self, instant: Instant) -> Timeline {
+        *self.timeline.get_or_insert_with(|| Timeline::new(instant))
+    }
+
+    #[cfg(feature = "doh")]
+    fn at_instant(&mut self, instant: Instant) -> MonoTime {
+        self.timeline(instant).at(instant)
     }
 
     fn next_touch(&mut self) -> u64 {
@@ -413,7 +428,7 @@ where
 // ── Inline keep-alive bucket for custom RuntimeCompletion runtimes ───────────
 
 struct IdleQueue<C> {
-    conns: VecDeque<(C, Instant)>,
+    conns: VecDeque<(C, MonoTime)>,
     last_touched: u64,
 }
 
@@ -437,6 +452,7 @@ where
     doh_h1_idle: HashMap<DohServerKey, IdleQueue<IdleH1Conn<TlsStream<S>>>>,
     #[cfg(feature = "doh")]
     doh_h2_idle: HashMap<DohServerKey, IdleQueue<IdleInlineH2Conn<TlsStream<S>>>>,
+    timeline: Option<Timeline>,
     touch_seq: u64,
 }
 
@@ -453,8 +469,17 @@ where
             doh_h1_idle: HashMap::new(),
             #[cfg(feature = "doh")]
             doh_h2_idle: HashMap::new(),
+            timeline: None,
             touch_seq: 0,
         }
+    }
+
+    fn timeline(&mut self, instant: Instant) -> Timeline {
+        *self.timeline.get_or_insert_with(|| Timeline::new(instant))
+    }
+
+    fn at_instant(&mut self, instant: Instant) -> MonoTime {
+        self.timeline(instant).at(instant)
     }
 
     fn next_touch(&mut self) -> u64 {
@@ -466,7 +491,7 @@ where
 fn pop_fresh_idle<K, C>(
     map: &mut HashMap<K, IdleQueue<C>>,
     key: &K,
-    now: Instant,
+    now: MonoTime,
     idle_timeout: Duration,
     expired_out: &mut Vec<C>,
 ) -> Option<C>
@@ -489,7 +514,7 @@ fn push_idle<K, C>(
     map: &mut HashMap<K, IdleQueue<C>>,
     key: K,
     conn: C,
-    now: Instant,
+    now: MonoTime,
     touch: u64,
     max_idle_per_key: usize,
     max_buckets: usize,
@@ -985,7 +1010,6 @@ where
 fn acquire_doh_from_bucket<S, T, B>(
     bucket: &B,
     key: &DohServerKey,
-    now: Instant,
     config: DnsPoolConfig,
     dial_wait: DialWaitPolicy,
     idle_h1: IdleH1Policy,
@@ -999,7 +1023,9 @@ where
     let mut evicted_entry = None;
     let mut evicted_h2 = None;
     let mut driver_waker = None;
+    let now_instant = T::now();
     let decision = bucket.with_bucket(|b| {
+        let now = b.at_instant(now_instant);
         let touch = b.next_touch();
         evicted_entry = b.ensure_doh_capacity(key, config.max_server_buckets);
         let entry = b.doh.entry(key.clone()).or_default();
@@ -1196,8 +1222,7 @@ where
         } else {
             IdleH1Policy::AllowIdle
         };
-        match acquire_doh_from_bucket::<_, T, _>(bucket, &key, T::now(), config, dial_wait, idle_h1)
-        {
+        match acquire_doh_from_bucket::<_, T, _>(bucket, &key, config, dial_wait, idle_h1) {
             DohAcquire::UseH2(h2, active_guard) => {
                 match send_doh_h2_request_with_guard::<T>(
                     &h2,
@@ -1331,7 +1356,9 @@ where
                     }
                     DohHttpVersion::Http1 => {
                         guard.complete(DialOutcome::NegotiatedHttp1);
-                        let h1 = handshake_h1_conn(tls_stream, T::now()).await?;
+                        let now_instant = T::now();
+                        let timeline = bucket.with_bucket(|b| b.timeline(now_instant));
+                        let h1 = handshake_h1_conn::<_, T>(tls_stream, timeline).await?;
                         let (reply, keep) = match execute_doh_h1_reusable::<_, T>(
                             h1,
                             endpoint,
@@ -1935,12 +1962,14 @@ pub(super) async fn async_io_tcp_exchange<R: crate::runtime::RuntimeCompletion>(
             None
         } else {
             let mut expired = Vec::new();
+            let now_instant = R::now();
             let popped = {
                 let mut b = bucket.lock();
+                let now = b.at_instant(now_instant);
                 pop_fresh_idle(
                     &mut b.tcp_idle,
                     &server,
-                    R::now(),
+                    now,
                     pool.config.tcp_idle_timeout,
                     &mut expired,
                 )
@@ -1963,14 +1992,16 @@ pub(super) async fn async_io_tcp_exchange<R: crate::runtime::RuntimeCompletion>(
             Ok(reply) => {
                 if reply_matches_query_txid(&query, &reply) {
                     let mut evicted = Vec::new();
+                    let now_instant = R::now();
                     {
                         let mut b = bucket.lock();
+                        let now = b.at_instant(now_instant);
                         let touch = b.next_touch();
                         push_idle(
                             &mut b.tcp_idle,
                             server,
                             stream,
-                            R::now(),
+                            now,
                             touch,
                             pool.config.max_idle_per_key,
                             pool.config.max_server_buckets,
@@ -2017,12 +2048,14 @@ pub(super) async fn async_io_dot_exchange<R: crate::runtime::RuntimeCompletion>(
             None
         } else {
             let mut expired = Vec::new();
+            let now_instant = R::now();
             let popped = {
                 let mut b = bucket.lock();
+                let now = b.at_instant(now_instant);
                 pop_fresh_idle(
                     &mut b.dot_idle,
                     &key,
-                    R::now(),
+                    now,
                     pool.config.encrypted_idle_timeout,
                     &mut expired,
                 )
@@ -2049,14 +2082,16 @@ pub(super) async fn async_io_dot_exchange<R: crate::runtime::RuntimeCompletion>(
             Ok(reply) => {
                 if reply_matches_query_txid(&query, &reply) {
                     let mut evicted = Vec::new();
+                    let now_instant = R::now();
                     {
                         let mut b = bucket.lock();
+                        let now = b.at_instant(now_instant);
                         let touch = b.next_touch();
                         push_idle(
                             &mut b.dot_idle,
                             key,
                             stream,
-                            R::now(),
+                            now,
                             touch,
                             pool.config.max_idle_per_key,
                             pool.config.max_server_buckets,
@@ -2100,9 +2135,10 @@ pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
             // 1. Prefer a reusable inline H2 connection if one is idle.
             let reused_h2 = {
                 let mut expired = Vec::new();
-                let now = R::now();
+                let now_instant = R::now();
                 let popped = {
                     let mut b = bucket.lock();
+                    let now = b.at_instant(now_instant);
                     if let Some(queue) = b.doh_h2_idle.get_mut(&key) {
                         let mut found = None;
                         while let Some((conn, _)) = queue.conns.pop_back() {
@@ -2136,14 +2172,16 @@ pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
                     DohSendOutcome::Reply((reply, keep)) => {
                         if let Some(idle) = keep {
                             let mut evicted = Vec::new();
+                            let now_instant = R::now();
                             {
                                 let mut b = bucket.lock();
+                                let now = b.at_instant(now_instant);
                                 let touch = b.next_touch();
                                 push_idle(
                                     &mut b.doh_h2_idle,
                                     key,
                                     idle,
-                                    R::now(),
+                                    now,
                                     touch,
                                     pool.config.max_idle_per_key,
                                     pool.config.max_server_buckets,
@@ -2167,12 +2205,14 @@ pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
             // 2. Otherwise try an idle H1 keep-alive connection.
             let reused_h1 = {
                 let mut expired = Vec::new();
+                let now_instant = R::now();
                 let popped = {
                     let mut b = bucket.lock();
+                    let now = b.at_instant(now_instant);
                     pop_fresh_idle(
                         &mut b.doh_h1_idle,
                         &key,
-                        R::now(),
+                        now,
                         pool.config.encrypted_idle_timeout,
                         &mut expired,
                     )
@@ -2193,14 +2233,16 @@ pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
                     DohSendOutcome::Reply((reply, keep)) => {
                         if let Some(idle) = keep {
                             let mut evicted = Vec::new();
+                            let now_instant = R::now();
                             {
                                 let mut b = bucket.lock();
+                                let now = b.at_instant(now_instant);
                                 let touch = b.next_touch();
                                 push_idle(
                                     &mut b.doh_h1_idle,
                                     key,
                                     idle,
-                                    R::now(),
+                                    now,
                                     touch,
                                     pool.config.max_idle_per_key,
                                     pool.config.max_server_buckets,
@@ -2230,11 +2272,16 @@ pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
         )
         .await?;
         let version = verify_doh_alpn(tls_stream.tls_connection().alpn_protocol())?;
+        let timeline = {
+            let now_instant = R::now();
+            bucket.lock().timeline(now_instant)
+        };
         match version {
             DohHttpVersion::Http2 => {
-                let h2 =
-                    handshake_inline_h2::<_, super::transport::AsyncIoTransport<R>>(tls_stream)
-                        .await?;
+                let h2 = handshake_inline_h2::<_, super::transport::AsyncIoTransport<R>>(
+                    tls_stream, timeline,
+                )
+                .await?;
                 let (reply, keep) = match execute_doh_inline_h2_reusable::<
                     _,
                     super::transport::AsyncIoTransport<R>,
@@ -2252,14 +2299,16 @@ pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
                 };
                 if let Some(idle) = keep {
                     let mut evicted = Vec::new();
+                    let now_instant = R::now();
                     {
                         let mut b = bucket.lock();
+                        let now = b.at_instant(now_instant);
                         let touch = b.next_touch();
                         push_idle(
                             &mut b.doh_h2_idle,
                             key,
                             idle,
-                            R::now(),
+                            now,
                             touch,
                             pool.config.max_idle_per_key,
                             pool.config.max_server_buckets,
@@ -2271,7 +2320,10 @@ pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
                 return Ok(reply);
             }
             DohHttpVersion::Http1 => {
-                let h1 = handshake_h1_conn(tls_stream, R::now()).await?;
+                let h1 = handshake_h1_conn::<_, super::transport::AsyncIoTransport<R>>(
+                    tls_stream, timeline,
+                )
+                .await?;
                 let (reply, keep) = match execute_doh_h1_reusable::<
                     _,
                     super::transport::AsyncIoTransport<R>,
@@ -2289,14 +2341,16 @@ pub(super) async fn async_io_doh_exchange<R: crate::runtime::RuntimeCompletion>(
                 };
                 if let Some(idle) = keep {
                     let mut evicted = Vec::new();
+                    let now_instant = R::now();
                     {
                         let mut b = bucket.lock();
+                        let now = b.at_instant(now_instant);
                         let touch = b.next_touch();
                         push_idle(
                             &mut b.doh_h1_idle,
                             key,
                             idle,
-                            R::now(),
+                            now,
                             touch,
                             pool.config.max_idle_per_key,
                             pool.config.max_server_buckets,
@@ -2334,6 +2388,7 @@ pub(crate) mod fuzz_harness {
     use super::{
         ConnReuse, IdleQueue, RetryDisposition, pop_fresh_idle, push_idle, reply_matches_query_txid,
     };
+    use crate::core::time::Timeline;
     use crate::dns::DnsError;
     use crate::dns::driver::transport::{DnsTransport, FramedDnsQuery};
 
@@ -2867,6 +2922,7 @@ pub(crate) mod fuzz_harness {
         drop(sub);
 
         // 2. IdleQueue LRU + expiry invariants.
+        let timeline = Timeline::new(fuzz_now());
         let max_idle = max_idle_per_key.min(6);
         let max_b = max_buckets.clamp(1, 6);
         let timeout = Duration::from_millis(idle_timeout_ms.clamp(1, 60_000));
@@ -2882,7 +2938,7 @@ pub(crate) mod fuzz_harness {
                         &mut map,
                         key % 8,
                         conn,
-                        fuzz_now(),
+                        timeline.at(fuzz_now()),
                         touch,
                         max_idle,
                         max_b,
@@ -2891,7 +2947,13 @@ pub(crate) mod fuzz_harness {
                 }
                 FuzzIdleOp::Pop { key } => {
                     let mut expired = Vec::new();
-                    let _ = pop_fresh_idle(&mut map, &(key % 8), fuzz_now(), timeout, &mut expired);
+                    let _ = pop_fresh_idle(
+                        &mut map,
+                        &(key % 8),
+                        timeline.at(fuzz_now()),
+                        timeout,
+                        &mut expired,
+                    );
                 }
                 FuzzIdleOp::Advance { ms } => {
                     advance_clock(Duration::from_millis(ms.min(120_000)));

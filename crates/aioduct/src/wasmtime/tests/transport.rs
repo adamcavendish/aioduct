@@ -470,7 +470,7 @@ async fn tokio_host_transport_clock_and_response_deadline() {
         MonoTime::ZERO,
         "transport clock must anchor lazily on first access rather than during build()"
     );
-    assert_eq!(clock.to_instant_clamped(now), TokioRuntime::now());
+    assert_eq!(clock.at(TokioRuntime::now()), now);
 
     let reasons = Arc::new(Mutex::new(Vec::new()));
     let observed = reasons.clone();
@@ -526,7 +526,7 @@ async fn compio_host_transport_clock_and_response_deadline() {
     let clock = transport.clock();
     clock.assert_runtime::<CompioRuntime>();
     let now = clock.now();
-    assert!(clock.to_instant_clamped(now) >= before);
+    assert!(now >= clock.at(before));
 
     let reasons = Arc::new(Mutex::new(Vec::new()));
     let observed = reasons.clone();

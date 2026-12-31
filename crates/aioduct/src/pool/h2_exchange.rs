@@ -810,7 +810,6 @@ pub(crate) mod fuzz_harness {
     use crate::core::time::MonoTime;
     use crate::mode::SendMode;
     use crate::pool::connection::ActiveStreamPermit;
-    use crate::pool::fuzz_mock::fuzz_h2_instant;
     use crate::pool::scheduler::MemberLoad;
     use crate::response::ResponseBody;
     use crate::runtime::task_group::TaskGroup;
@@ -1118,7 +1117,6 @@ pub(crate) mod fuzz_harness {
         });
         let handoff_seq = config.handoff_only.then(|| Arc::new(AtomicU64::new(1)));
         let group = TaskGroup::default();
-        let h2_now = || fuzz_h2_instant(fuzz_now());
         let h2_control = (!config.is_h3 && config.register_h2_driver)
             .then(|| Arc::new(crate::h2_transport::H2Control::new(1024 * 1024, 256 * 1024)));
 
@@ -1481,7 +1479,7 @@ pub(crate) mod fuzz_harness {
                 }
                 FuzzExchangeOp::StopH2DriverAdmission => {
                     if let Some(control) = &budget.h2_control {
-                        control.mark_transport_closing(None, h2_now());
+                        control.mark_transport_closing(None, fuzz_now());
                         stopped_h2_driver = true;
                         assert!(
                             !budget.accepting(),
@@ -1539,7 +1537,7 @@ pub(crate) mod fuzz_harness {
         if let Some(control) = &h2_control {
             control.finish_driver(
                 None,
-                h2_now(),
+                fuzz_now(),
                 crate::h2_transport::state::DriverExit::Natural,
             );
         }

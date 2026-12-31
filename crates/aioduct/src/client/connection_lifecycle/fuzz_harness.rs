@@ -100,10 +100,6 @@ impl ClockGuard {
         Self { previous }
     }
 
-    fn now(&self) -> Instant {
-        fuzz_now()
-    }
-
     fn advance(&self, delta_ns: u64) {
         let wakers = FUZZ_CLOCK.with(|slot| {
             let mut wakers = Vec::new();
@@ -2888,7 +2884,7 @@ pub fn run_lifecycle_helpers_sequence(interest_bits: u8, ops: &[FuzzLifecycleOp]
                                         last_stream_id: 1,
                                         error_code: 0,
                                     },
-                                    clock.now(),
+                                    MonoTime::ZERO,
                                 );
                             }
                             assert_eq!(sender.control().remote_goaway().is_some(), is_goaway);

@@ -154,28 +154,6 @@ impl MonoClock {
         }
     }
 
-    /// Map a [`MonoTime`] back to a platform [`Instant`] on this clock's
-    /// timeline, clamping monotonically to the host's nearest representable
-    /// bound if `point` lies outside the platform [`Instant`] range.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called on a pure virtual clock created via
-    /// [`Self::from_mono_fn`].
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    #[inline]
-    pub(crate) fn to_instant_clamped(self, point: MonoTime) -> Instant {
-        match self.inner {
-            MonoClockInner::System { timeline } | MonoClockInner::Runtime { timeline, .. } => {
-                timeline.to_instant_clamped(point)
-            }
-            #[cfg(any(test, feature = "__fuzz"))]
-            MonoClockInner::Virtual { .. } => {
-                unreachable!("MonoClock::from_mono_fn cannot convert MonoTime to raw Instant")
-            }
-        }
-    }
-
     /// Assert in debug builds that two [`MonoClock`] values share the same
     /// clock source and [`Timeline`] origin, so [`MonoTime`] values from one
     /// can be compared meaningfully against samples from the other.

@@ -399,19 +399,6 @@ impl<R: RuntimeCompletion> DeadlineSleep<R> {
             }
         }
     }
-
-    /// Arm an absolute deadline timer when `end` is present, or a segmented
-    /// [`SleepUntilMono`] sleep of `fallback` when `checked_add` overflowed.
-    pub(crate) fn new(end: Option<Instant>, fallback: Duration) -> Self {
-        match end {
-            Some(end) => Self::Until {
-                sleep: SleepUntil::new(end),
-            },
-            None => Self::Mono {
-                sleep: SleepUntilMono::after(fallback),
-            },
-        }
-    }
 }
 
 impl<R: RuntimeCompletion> Future for DeadlineSleep<R> {
@@ -692,27 +679,6 @@ mod tests {
     }
 
     #[test]
-    fn deadline_sleep_covers_absolute_and_relative_fallback_paths() {
-        FakeRuntime::enter(|rt| {
-            let t0 = FakeRuntime::now();
-            let end = t0 + Duration::from_secs(4);
-            rt.block_on(DeadlineSleep::<FakeRuntime>::new(
-                Some(end),
-                Duration::from_secs(99),
-            ));
-            assert_eq!(FakeRuntime::now(), end);
-
-            let t1 = FakeRuntime::now();
-            rt.block_on(DeadlineSleep::<FakeRuntime>::new(
-                None,
-                Duration::from_secs(6),
-            ));
-            assert_eq!(FakeRuntime::now(), t1 + Duration::from_secs(6));
-            assert_eq!(rt.pending_timers(), 0);
-        });
-    }
-
-    #[test]
     fn poll_until_deadline_and_race_deadline_handle_clock_advance_during_poll() {
         // When the underlying sleep advances the clock to `end` during `poll`,
         // `poll_until_deadline` completes immediately without re-arming.
@@ -969,10 +935,7 @@ mod tests {
         assert!(sleep.is_elapsed());
         assert!(sleep.as_mut().poll(&mut cx).is_ready());
         assert_eq!(clock.now(), target);
-
-        // `to_instant_clamped` round-trips exact points and clamps monotonically on overflow.
-        assert_eq!(clock.to_instant_clamped(target), R::now());
-        assert!(clock.to_instant_clamped(MonoTime::MAX) >= R::now());
+        assert_eq!(clock.at(R::now()), target);
         clock.assert_same_timeline(clock);
     }
 

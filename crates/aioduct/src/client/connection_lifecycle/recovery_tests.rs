@@ -356,7 +356,7 @@ async fn pooled_h2_rejection_recovers_exact_unsent_request() {
             last_stream_id: 1,
             error_code: 0,
         },
-        std::time::Instant::now(),
+        crate::core::time::MonoTime::ZERO,
     );
     let mut goaway_pooled = PooledConnection::new_h2(goaway_sender);
     let goaway_uri: http::Uri = "https://example.com/goaway-pre-submit".parse().unwrap();

@@ -27,6 +27,7 @@ use bytes::Buf;
 use http_body::Body;
 use hyper::rt::{Read, Write};
 
+use crate::clock::MonoClock;
 use crate::error::AioductError;
 use crate::h2_proto::frame::Reason;
 use crate::h2_proto::settings::{LocalSettings, PeerConnectProtocolState};
@@ -325,6 +326,7 @@ impl<B> Drop for PendingH2Response<B> {
 
 /// Construct an HTTP/2 client handle + single-task driver using any
 /// [`RuntimeCompletion`] runtime clock.
+#[cfg(test)]
 pub(crate) fn handshake<R, S, B>(
     io: S,
     config: Option<&Http2Config>,
@@ -336,12 +338,34 @@ where
     B::Data: Buf,
     B::Error: IntoH2BodyError,
 {
-    handshake_with_clock::<RuntimeH2Clock<R>, S, B>(io, LocalSettings::from_config(config))
+    handshake_with_runtime_clock::<R, S, B>(MonoClock::for_runtime::<R>(), io, config)
+}
+
+/// Construct an HTTP/2 client handle + single-task driver sharing an existing
+/// [`MonoClock`] anchored to runtime `R`.
+pub(crate) fn handshake_with_runtime_clock<R, S, B>(
+    clock: MonoClock,
+    io: S,
+    config: Option<&Http2Config>,
+) -> (H2Connection<B>, H2Driver<RuntimeH2Clock<R>, S, B>)
+where
+    R: RuntimeCompletion,
+    S: Read + Write + Unpin,
+    B: Body + Unpin,
+    B::Data: Buf,
+    B::Error: IntoH2BodyError,
+{
+    handshake_with_clock_instance(
+        RuntimeH2Clock::<R>::new(clock),
+        io,
+        LocalSettings::from_config(config),
+    )
 }
 
 /// Construct an HTTP/2 client handle + single-task driver with an explicit
 /// default-constructible [`H2Clock`] and [`LocalSettings`] (used by DoH and
 /// deterministic tests).
+#[cfg(any(feature = "doh", feature = "__fuzz"))]
 pub(crate) fn handshake_with_clock<C, S, B>(
     io: S,
     local: LocalSettings,
@@ -374,7 +398,11 @@ where
         local.initial_stream_window_size,
         local.initial_connection_window_size,
     );
-    let control = Arc::new(H2Control::new(local.max_send_buf_size, recv_release_batch));
+    let control = Arc::new(H2Control::with_clock_opt(
+        local.max_send_buf_size,
+        recv_release_batch,
+        clock.control_clock(),
+    ));
     let submit_queue = Arc::new(H2SubmitQueue::new());
     let driver = H2Driver::new_with_clock(
         clock,
