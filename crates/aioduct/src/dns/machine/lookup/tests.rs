@@ -5,26 +5,27 @@ use std::time::Duration;
 
 use super::*;
 use crate::EndpointDiscoveryErrorKind;
-use crate::core::time::MonoTime;
-use crate::dns::DnsError;
+use crate::core::time::{MonoTime, UnixTime};
 use crate::dns::addr_select::{AddressSelectionPolicy, SourceAddressInfo, SourceMobility};
 use crate::dns::cache::{
     CacheEntry, CacheEntryMeta, CacheKey, CacheScope, DnsCache, DnsCacheConfig, NegativeEntryInput,
     NegativeKind, PositiveEntryInput,
 };
 use crate::dns::config::{
-    CurrentSystemConfig, DnsConfig, DomainRoute, LookupSource, MdnsPolicy, NameServer,
-    NameServerProtocol, SystemConfigSnapshot, parse_doh_endpoint_url,
+    CurrentSystemConfig, DnsConfig, DnssecPolicy, DnssecTrustAnchor, DomainRoute, LookupSource,
+    MdnsPolicy, NameServer, NameServerProtocol, SystemConfigSnapshot, parse_doh_endpoint_url,
 };
+use crate::dns::dnssec::MockDnssecCrypto;
 use crate::dns::hosts::HostsTable;
 use crate::dns::machine::exchange::{QueryTransport, QueryTransportKind, SeededDnsRng};
 use crate::dns::mdns::MDNS_IPV4_ADDR;
 use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{
-    DnsClass, Header, Message, Name, NsecRecord, Opcode, Rcode, Rdata, Record, RecordType,
-    SoaRecord, WireMode, decode_message, encode_message,
+    DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE, DNSKEY_PROTOCOL_DNSSEC, DnsClass, DnskeyRecord, DsRecord,
+    Header, Message, Name, NsecRecord, Opcode, Rcode, Rdata, Record, RecordType, RrsigRecord,
+    SoaRecord, WireMode, decode_message, encode_message, encode_rrsig_signed_data,
 };
-#[cfg(not(target_arch = "wasm32"))]
+use crate::dns::{DnsError, DnssecValidationKind};
 use crate::endpoint_discovery::membership::{Membership, Publication};
 use crate::endpoint_discovery::types::{
     EndpointFamilies, EndpointOutcome, EndpointQuery, EndpointScope, EndpointSelection,
@@ -94,6 +95,7 @@ struct TestEnv {
     tracker: ServerTracker,
     rng: SeededDnsRng,
     now: MonoTime,
+    wall_now: UnixTime,
     snapshot: SystemConfigSnapshot,
     view: EndpointView,
     generation: u64,
@@ -115,6 +117,7 @@ impl TestEnv {
             tracker: ServerTracker::new(),
             rng: SeededDnsRng::new(0x5eed_cafe_1234_5678),
             now: MonoTime::ZERO,
+            wall_now: UnixTime::from_secs(1_700_000_000),
             snapshot,
             view: EndpointView::new(),
             generation: 0,
@@ -124,6 +127,7 @@ impl TestEnv {
 
     fn advance(&mut self, delta: Duration) {
         self.now = self.now.plus(delta);
+        self.wall_now = self.wall_now.checked_add(delta).unwrap_or(UnixTime::MAX);
     }
 
     fn with_search(mut self, search: &[&str]) -> Self {
@@ -215,6 +219,7 @@ impl TestEnv {
             &mut self.cache,
             &mut self.tracker,
             &mut self.rng,
+            self.wall_now,
         );
         drain_actions(machine)
     }
@@ -248,7 +253,13 @@ impl TestEnv {
             self.current(),
             self.machine_config.clone(),
         );
-        machine.start(&mut self.cache, &mut self.tracker, &mut self.rng, self.now);
+        machine.start(
+            &mut self.cache,
+            &mut self.tracker,
+            &mut self.rng,
+            self.now,
+            self.wall_now,
+        );
         let actions = drain_actions(&mut machine);
         (machine, actions)
     }
@@ -268,7 +279,13 @@ impl TestEnv {
             self.current(),
             self.machine_config.clone(),
         );
-        machine.start(&mut self.cache, &mut self.tracker, &mut self.rng, self.now);
+        machine.start(
+            &mut self.cache,
+            &mut self.tracker,
+            &mut self.rng,
+            self.now,
+            self.wall_now,
+        );
         let actions = drain_actions(&mut machine);
         (machine, actions)
     }
@@ -325,6 +342,7 @@ impl TestEnv {
             &mut self.cache,
             &mut self.tracker,
             &mut self.rng,
+            self.wall_now,
         );
         drain_actions(machine)
     }
@@ -335,6 +353,7 @@ impl TestEnv {
             &mut self.cache,
             &mut self.tracker,
             &mut self.rng,
+            self.wall_now,
         );
         drain_actions(machine)
     }
@@ -345,6 +364,7 @@ impl TestEnv {
             &mut self.cache,
             &mut self.tracker,
             &mut self.rng,
+            self.wall_now,
         );
         drain_actions(machine)
     }
@@ -2426,10 +2446,22 @@ fn post_completion_spoofed_and_stale_exchange_events_are_safe_noops() {
     // Event before `start` is a safe no-op.
     assert!(env.timeout(&mut machine, ExchangeId(999)).is_empty());
 
-    machine.start(&mut env.cache, &mut env.tracker, &mut env.rng, env.now);
+    machine.start(
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+        env.now,
+        env.wall_now,
+    );
     let udp_query = take_single_query(drain_actions(&mut machine));
     // Double `start` is a safe no-op.
-    machine.start(&mut env.cache, &mut env.tracker, &mut env.rng, env.now);
+    machine.start(
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+        env.now,
+        env.wall_now,
+    );
     assert!(drain_actions(&mut machine).is_empty());
 
     // DeadlineExpired with `deadline == None` is ignored.
@@ -2495,6 +2527,7 @@ fn post_completion_spoofed_and_stale_exchange_events_are_safe_noops() {
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
+        env.wall_now,
     );
     assert!(drain_actions(&mut machine).is_empty());
 }
@@ -2768,7 +2801,6 @@ fn failover_config_builders_and_empty_source_edge_cases() {
     // Exercise LookupMachineConfig builders, Debug, IdentityAddressSorter, and ExchangeId::as_u64.
     let cfg = LookupMachineConfig::default()
         .with_exchange(ExchangeConfig::default())
-        .with_dnssec_policy(DnssecPolicy::Unchecked)
         .with_address_sorter(Arc::new(IdentityAddressSorter));
     assert!(format!("{cfg:?}").contains("LookupMachineConfig"));
 
@@ -2890,6 +2922,7 @@ fn doh_age_header_reduces_positive_and_negative_cache_lifetimes() {
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
+        env.wall_now,
     );
     let ans1 = expect_single_answer_and_finish(drain_actions(&mut m1));
     let expected_expiry = env.now.plus(Duration::from_secs(20));
@@ -2929,6 +2962,7 @@ fn doh_age_header_reduces_positive_and_negative_cache_lifetimes() {
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
+        env.wall_now,
     );
     let ans2 = expect_single_answer_and_finish(drain_actions(&mut m2));
     assert_eq!(ans2.valid_until, Some(env.now));
@@ -2958,6 +2992,7 @@ fn doh_age_header_reduces_positive_and_negative_cache_lifetimes() {
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
+        env.wall_now,
     );
     let ans3 = expect_single_answer_and_finish(drain_actions(&mut m3));
     assert!(matches!(ans3.outcome, EndpointOutcome::NxDomain));
@@ -3037,7 +3072,13 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
         env.current(),
         env.machine_config.clone(),
     );
-    m.start(&mut env.cache, &mut env.tracker, &mut rng, env.now);
+    m.start(
+        &mut env.cache,
+        &mut env.tracker,
+        &mut rng,
+        env.now,
+        env.wall_now,
+    );
     let actions = drain_actions(&mut m);
     assert!(
         actions.len() == 1
@@ -3099,6 +3140,7 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
         &mut env_ep.tracker,
         &mut fail_rng,
         env_ep.now,
+        env_ep.wall_now,
     );
     let ep_actions = drain_actions(&mut m_ep);
     assert_eq!(
@@ -3131,6 +3173,7 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
         &mut env_step2.tracker,
         &mut step2_rng,
         env_step2.now,
+        env_step2.wall_now,
     );
     let (a_q, aaaa_q) = take_dual_queries(drain_actions(&mut m_step2), "step2-fatal.test.");
     let v6_pkt = encode_reply(
@@ -3154,6 +3197,7 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
         &mut env_step2.cache,
         &mut env_step2.tracker,
         &mut step2_rng,
+        env_step2.wall_now,
     );
     let step1_actions = drain_actions(&mut m_step2);
     let LookupAction::ProbeRoutes {
@@ -3183,6 +3227,7 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
         &mut env_step2.cache,
         &mut env_step2.tracker,
         &mut step2_rng,
+        env_step2.wall_now,
     );
     let step2_actions = drain_actions(&mut m_step2);
     assert!(m_step2.is_complete());
@@ -3780,7 +3825,13 @@ fn route_probe_edge_cases_hosts_fallback_concurrent_probes_and_malformed_sources
             .is_empty()
     );
 
-    idle_m.start(&mut env.cache, &mut env.tracker, &mut env.rng, env.now);
+    idle_m.start(
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+        env.now,
+        env.wall_now,
+    );
     let probe_acts = drain_actions(&mut idle_m);
     let LookupAction::ProbeRoutes { id: local_id, .. } = probe_acts[0] else {
         panic!("expected ProbeRoutes for localhost");
@@ -4006,6 +4057,7 @@ fn mdns_policy_routing_domain_route_precedence_and_search_list_security() {
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
+        env.wall_now,
     );
     let q_retry = take_for(drain_actions(&mut m_mdns), "printer.local.", RecordType::A);
     assert_eq!(q_retry.transport, QueryTransport::Mdns);
@@ -4018,6 +4070,7 @@ fn mdns_policy_routing_domain_route_precedence_and_search_list_security() {
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
+        env.wall_now,
     );
     let err = expect_finish_addresses(drain_actions(&mut m_mdns)).unwrap_err();
     assert_eq!(err.dns(), Some(&DnsError::TimedOut));
@@ -4157,6 +4210,7 @@ fn mdns_cache_scope_cname_boundary_ipv6_scope_id_and_protection_isolation() {
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
+        env.wall_now,
     );
     let addrs = expect_finish_addresses(drain_actions(&mut m)).unwrap();
     let expected_sa = SocketAddr::V6(SocketAddrV6::new("fe80::1234".parse().unwrap(), 8080, 0, 7));
@@ -4243,6 +4297,7 @@ fn mdns_cache_scope_cname_boundary_ipv6_scope_id_and_protection_isolation() {
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
+        env.wall_now,
     );
     let follow_up = take_for(
         drain_actions(&mut m_cname),
@@ -4337,6 +4392,7 @@ fn mdns_cache_scope_cname_boundary_ipv6_scope_id_and_protection_isolation() {
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
+        env.wall_now,
     );
     let ep_ans = expect_single_answer_and_finish(drain_actions(&mut m_ep));
     assert!(
@@ -4399,6 +4455,7 @@ fn mdns_cache_scope_cname_boundary_ipv6_scope_id_and_protection_isolation() {
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
+        env.wall_now,
     );
     let expected_v4s = SocketAddr::V6(SocketAddrV6::new("fe80::5555".parse().unwrap(), 8080, 0, 6));
     assert_eq!(
@@ -4471,8 +4528,3267 @@ fn mdns_cache_scope_cname_boundary_ipv6_scope_id_and_protection_isolation() {
             &mut disabled_env.cache,
             &mut disabled_env.tracker,
             &mut disabled_env.rng,
+            disabled_env.wall_now,
         );
         let ans = expect_single_answer_and_finish(drain_actions(&mut m));
         assert_eq!(ans.valid_until, Some(disabled_env.now.plus(expected_delta)));
+    }
+}
+
+// ── Pure Sans-IO DNSSEC integration tests (Miri-safe via MockDnssecCrypto) ───
+
+pub(super) struct MockSignedHierarchy {
+    pub(super) root_key: DnskeyRecord,
+    pub(super) com_key: DnskeyRecord,
+    pub(super) example_key: DnskeyRecord,
+    pub(super) wall_now_secs: u32,
+    pub(super) inception: u32,
+    pub(super) expiration: u32,
+}
+
+impl MockSignedHierarchy {
+    pub(super) fn new() -> Self {
+        let make_key = |seed: u8| DnskeyRecord {
+            flags: DNSKEY_FLAG_ZONE | DNSKEY_FLAG_SEP,
+            protocol: DNSKEY_PROTOCOL_DNSSEC,
+            algorithm: 15, // ED25519
+            public_key: vec![seed; 32],
+        };
+        Self {
+            root_key: make_key(0x11),
+            com_key: make_key(0x22),
+            example_key: make_key(0x33),
+            wall_now_secs: 1_700_000_000,
+            inception: 1_699_999_000,
+            expiration: 1_700_003_600,
+        }
+    }
+
+    pub(super) fn root_trust_anchor(&self) -> DnssecTrustAnchor {
+        let digest = crate::sha256::compute(&self.root_key.ds_digest_input(&Name::root())).to_vec();
+        DnssecTrustAnchor::from_ds(
+            ".",
+            self.root_key.key_tag(),
+            self.root_key.algorithm,
+            2,
+            digest,
+        )
+        .unwrap()
+    }
+
+    pub(super) fn ds_for(&self, child_zone: &Name, child_key: &DnskeyRecord, ttl: u32) -> Record {
+        let digest = crate::sha256::compute(&child_key.ds_digest_input(child_zone)).to_vec();
+        Record::new(
+            child_zone.clone(),
+            DnsClass::In,
+            ttl,
+            Rdata::Ds(DsRecord {
+                key_tag: child_key.key_tag(),
+                algorithm: child_key.algorithm,
+                digest_type: 2,
+                digest,
+            }),
+        )
+    }
+
+    pub(super) fn sign_rrset(
+        &self,
+        zone: &Name,
+        key: &DnskeyRecord,
+        rrset: &[Record],
+        expiration: u32,
+    ) -> Record {
+        self.sign_rrset_with_labels(
+            zone,
+            key,
+            rrset,
+            rrset[0].name.label_count() as u8,
+            expiration,
+        )
+    }
+
+    pub(super) fn sign_rrset_with_labels(
+        &self,
+        zone: &Name,
+        key: &DnskeyRecord,
+        rrset: &[Record],
+        labels: u8,
+        expiration: u32,
+    ) -> Record {
+        let owner = &rrset[0].name;
+        let ttl = rrset[0].raw_ttl;
+        let mut rrsig = RrsigRecord {
+            type_covered: rrset[0].rtype(),
+            algorithm: key.algorithm,
+            labels,
+            orig_ttl: ttl,
+            expiration,
+            inception: self.inception,
+            key_tag: key.key_tag(),
+            signer_name: zone.to_lowercase(),
+            signature: Vec::new(),
+        };
+        let refs: Vec<&Record> = rrset.iter().collect();
+        let signed = encode_rrsig_signed_data(owner, DnsClass::In, &rrsig, &refs).unwrap();
+        rrsig.signature = MockDnssecCrypto::sign(key.algorithm, &key.public_key, &signed);
+        Record::new(owner.clone(), DnsClass::In, ttl, Rdata::Rrsig(rrsig))
+    }
+
+    /// Answer any `DNSKEY` or `DS` validation sub-query for the 3-level hierarchy
+    /// `"." -> "com." -> "example.com."` plus unsigned child `"unsigned.example.com."`.
+    pub(super) fn answer_chain_subquery(
+        &self,
+        query: &Message,
+    ) -> Option<(Rcode, Vec<Record>, Vec<Record>)> {
+        let q = &query.questions[0];
+        let qname_lc = q.qname.to_lowercase();
+        match (qname_lc.to_fqdn().as_str(), q.qtype) {
+            (".", RecordType::Dnskey) => {
+                let rr = Record::new(
+                    Name::root(),
+                    DnsClass::In,
+                    300,
+                    Rdata::Dnskey(self.root_key.clone()),
+                );
+                let sig = self.sign_rrset(
+                    &Name::root(),
+                    &self.root_key,
+                    std::slice::from_ref(&rr),
+                    self.expiration,
+                );
+                Some((Rcode::NoError, vec![rr, sig], Vec::new()))
+            }
+            ("com.", RecordType::Ds) => {
+                let rr = self.ds_for(&name("com."), &self.com_key, 300);
+                let sig = self.sign_rrset(
+                    &Name::root(),
+                    &self.root_key,
+                    std::slice::from_ref(&rr),
+                    self.expiration,
+                );
+                Some((Rcode::NoError, vec![rr, sig], Vec::new()))
+            }
+            ("com.", RecordType::Dnskey) => {
+                let rr = Record::new(
+                    name("com."),
+                    DnsClass::In,
+                    300,
+                    Rdata::Dnskey(self.com_key.clone()),
+                );
+                let sig = self.sign_rrset(
+                    &name("com."),
+                    &self.com_key,
+                    std::slice::from_ref(&rr),
+                    self.expiration,
+                );
+                Some((Rcode::NoError, vec![rr, sig], Vec::new()))
+            }
+            ("example.com.", RecordType::Ds) => {
+                let rr = self.ds_for(&name("example.com."), &self.example_key, 300);
+                let sig = self.sign_rrset(
+                    &name("com."),
+                    &self.com_key,
+                    std::slice::from_ref(&rr),
+                    self.expiration,
+                );
+                Some((Rcode::NoError, vec![rr, sig], Vec::new()))
+            }
+            ("example.com.", RecordType::Dnskey) => {
+                let rr = Record::new(
+                    name("example.com."),
+                    DnsClass::In,
+                    300,
+                    Rdata::Dnskey(self.example_key.clone()),
+                );
+                let sig = self.sign_rrset(
+                    &name("example.com."),
+                    &self.example_key,
+                    std::slice::from_ref(&rr),
+                    self.expiration,
+                );
+                Some((Rcode::NoError, vec![rr, sig], Vec::new()))
+            }
+            ("unsigned.example.com.", RecordType::Ds) => {
+                // Signed NSEC at `unsigned.example.com.` with NS (and NO DS / CNAME)
+                // proves an insecure delegation per RFC 4035 §5.2.
+                let nsec = Record::new(
+                    name("unsigned.example.com."),
+                    DnsClass::In,
+                    120,
+                    Rdata::Nsec(NsecRecord::from_types(
+                        name("www.example.com."),
+                        &[RecordType::Ns, RecordType::Nsec, RecordType::Rrsig],
+                    )),
+                );
+                let nsec_sig = self.sign_rrset(
+                    &name("example.com."),
+                    &self.example_key,
+                    std::slice::from_ref(&nsec),
+                    self.expiration,
+                );
+                let soa = soa_rr("example.com.", 120, 120);
+                let soa_sig = self.sign_rrset(
+                    &name("example.com."),
+                    &self.example_key,
+                    std::slice::from_ref(&soa),
+                    self.expiration,
+                );
+                Some((
+                    Rcode::NoError,
+                    Vec::new(),
+                    vec![soa, soa_sig, nsec, nsec_sig],
+                ))
+            }
+            (fqdn, RecordType::Ds) if fqdn.ends_with(".example.com.") => {
+                // Signed NSEC at an in-zone leaf (NO NS, NO DS) proves the name
+                // is NOT a delegated child zone (RFC 4035 §5.2 InZone).
+                let next_name = name("zzzz.example.com.");
+                let nsec = Record::new(
+                    qname_lc.clone(),
+                    DnsClass::In,
+                    120,
+                    Rdata::Nsec(NsecRecord::from_types(
+                        next_name,
+                        &[
+                            RecordType::A,
+                            RecordType::Aaaa,
+                            RecordType::Https,
+                            RecordType::Nsec,
+                            RecordType::Rrsig,
+                        ],
+                    )),
+                );
+                let nsec_sig = self.sign_rrset(
+                    &name("example.com."),
+                    &self.example_key,
+                    std::slice::from_ref(&nsec),
+                    self.expiration,
+                );
+                let soa = soa_rr("example.com.", 120, 120);
+                let soa_sig = self.sign_rrset(
+                    &name("example.com."),
+                    &self.example_key,
+                    std::slice::from_ref(&soa),
+                    self.expiration,
+                );
+                Some((
+                    Rcode::NoError,
+                    Vec::new(),
+                    vec![soa, soa_sig, nsec, nsec_sig],
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn dnssec_full_chain_warm_zone_trust_ttl_clamping_and_insecure_delegation() {
+    let hierarchy = MockSignedHierarchy::new();
+    let mut env =
+        TestEnv::new(true).with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env.snapshot.config = env
+        .snapshot
+        .config
+        .clone()
+        .with_trust_ad(false)
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env.machine_config = env
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    // 1. Cold `Endpoints` lookup for `www.example.com.` walks full 3-level chain
+    //    `"." -> "com." -> "example.com."`, forces DO=1 + CD=1 + AD=0 on every
+    //    query, clamps valid_until to RRSIG remaining lifetime (45s < 300s TTL),
+    //    and populates `DnsCache` zone trust with 3 zones.
+    let mut eq = endpoint_query("www.example.com.");
+    eq.address_family = AddressFamily::Ipv4Only;
+    let (mut m, mut actions) = env.start_endpoints(eq);
+    let mut subquery_count = 0usize;
+    let ans = loop {
+        if actions.len() == 2
+            && matches!(actions[0], LookupAction::EmitAnswer(_))
+            && matches!(actions[1], LookupAction::Finish(_))
+        {
+            break expect_single_answer_and_finish(actions);
+        }
+        let sent = take_single_query(actions);
+        assert!(sent.message.header.cd, "DNSSEC query must set CD=1");
+        assert!(!sent.message.header.ad, "DNSSEC query must clear AD=0");
+        assert!(
+            sent.message.edns.as_ref().is_some_and(|opt| opt.dnssec_ok),
+            "DNSSEC query must set EDNS0 DO=1"
+        );
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            subquery_count += 1;
+            actions = env.respond(&mut m, &sent, rcode, answers, authorities);
+        } else {
+            assert_eq!(sent.qname().to_lowercase(), name("www.example.com."));
+            assert_eq!(sent.qtype(), RecordType::A);
+            let a = a_rr("www.example.com.", 300, "192.0.2.42");
+            // RRSIG expires 45 seconds after `wall_now` (RFC 4035 §5.3.3 clamp).
+            let sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&a),
+                hierarchy.wall_now_secs + 45,
+            );
+            actions = env.respond(&mut m, &sent, Rcode::NoError, vec![a, sig], Vec::new());
+        }
+    };
+    assert_eq!(
+        subquery_count, 5,
+        "cold 3-level walk requires 5 DS/DNSKEY queries"
+    );
+    assert_eq!(
+        ans.valid_until,
+        Some(env.now.plus(Duration::from_secs(45))),
+        "RRSIG remaining lifetime must clamp Answer valid_until"
+    );
+    assert!(matches!(
+        ans.outcome,
+        EndpointOutcome::Addresses(ref addrs) if addrs == &["192.0.2.42:8443".parse().unwrap()]
+    ));
+    assert_eq!(env.cache.zone_trust_len(), 3);
+    match env.cache.lookup(
+        &CacheKey::global(name("www.example.com."), RecordType::A),
+        env.now,
+    ) {
+        Some(CacheEntry::Positive(pos)) => {
+            assert!(
+                pos.authenticated_data,
+                "local DNSSEC Secure must set authenticated_data=true even with trust_ad=false"
+            );
+        }
+        other => panic!("expected cached positive A entry, got {other:?}"),
+    }
+
+    // 2. Sibling lookup `api.example.com.` reuses warm `DnsCache` zone trust
+    //    with ZERO DS/DNSKEY sub-queries!
+    let (mut m_warm, actions_warm) = env.start_resolve(
+        ResolveRequest::new("api.example.com.", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let q_warm = take_single_query(actions_warm);
+    assert_eq!(q_warm.qname().to_lowercase(), name("api.example.com."));
+    let a_api = a_rr("api.example.com.", 120, "192.0.2.43");
+    let sig_api = hierarchy.sign_rrset(
+        &name("example.com."),
+        &hierarchy.example_key,
+        std::slice::from_ref(&a_api),
+        hierarchy.expiration,
+    );
+    let done_warm = env.respond(
+        &mut m_warm,
+        &q_warm,
+        Rcode::NoError,
+        vec![a_api, sig_api],
+        Vec::new(),
+    );
+    assert_eq!(
+        expect_finish_addresses(done_warm).unwrap(),
+        vec!["192.0.2.43:443".parse().unwrap()],
+        "warm zone trust must complete in 1 RTT with zero DS/DNSKEY sub-queries"
+    );
+
+    // 3. Provably Insecure unsigned delegation succeeds and forces
+    //    `authenticated_data = false` even if `trust_ad = true` and upstream
+    //    sets AD=1!
+    env.snapshot.config.options.trust_ad = true;
+    let (mut m_ins, mut actions_ins) = env.start_resolve(
+        ResolveRequest::new("host.unsigned.example.com.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let mut saw_unsigned_ds = false;
+    let ins_addrs = loop {
+        if actions_ins.len() == 1 && matches!(actions_ins[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(actions_ins).unwrap();
+        }
+        let sent = take_single_query(actions_ins);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            if sent.qname().to_lowercase() == name("unsigned.example.com.")
+                && sent.qtype() == RecordType::Ds
+            {
+                saw_unsigned_ds = true;
+            }
+            actions_ins = env.respond(&mut m_ins, &sent, rcode, answers, authorities);
+        } else {
+            assert_eq!(
+                sent.qname().to_lowercase(),
+                name("host.unsigned.example.com.")
+            );
+            // Upstream lies with AD=1 on an unsigned delegation.
+            let mut hdr = Header::new_query(sent.message.header.id);
+            hdr.qr = true;
+            hdr.rd = true;
+            hdr.ra = true;
+            hdr.ad = true;
+            let reply = encode_message(
+                &Message {
+                    header: hdr,
+                    questions: sent.message.questions.clone(),
+                    answers: vec![a_rr("host.unsigned.example.com.", 60, "192.0.2.44")],
+                    authorities: Vec::new(),
+                    additionals: Vec::new(),
+                    edns: None,
+                },
+                WireMode::Unicast,
+            )
+            .unwrap();
+            actions_ins = env.deliver_raw(
+                &mut m_ins,
+                sent.id,
+                sent.server.addr,
+                sent.transport.kind(),
+                &reply,
+            );
+        }
+    };
+    assert!(saw_unsigned_ds);
+    assert_eq!(ins_addrs, vec!["192.0.2.44:443".parse().unwrap()]);
+    match env.cache.lookup(
+        &CacheKey::global(name("host.unsigned.example.com."), RecordType::A),
+        env.now,
+    ) {
+        Some(CacheEntry::Positive(pos)) => {
+            assert!(
+                !pos.authenticated_data,
+                "local Insecure verdict must override upstream AD=1"
+            );
+        }
+        other => panic!("expected cached Insecure positive entry, got {other:?}"),
+    }
+}
+
+#[test]
+fn dnssec_bogus_fail_closed_multi_server_failover_clock_guard_and_bypasses() {
+    let hierarchy = MockSignedHierarchy::new();
+    let s1 = NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap();
+    let s2 = NameServer::udp("198.51.100.53:53".parse().unwrap()).unwrap();
+
+    // 1. Single server returning tampered RRSIG fails closed, does NOT pollute
+    //    DnsCache, and does NOT trigger RFC 8767 serve-stale.
+    let mut env = TestEnv::new(true)
+        .with_servers(vec![s1.clone()])
+        .with_cache_config(
+            DnsCacheConfig::default()
+                .with_max_entries(64)
+                .with_stale_grace(Duration::from_secs(300)),
+        );
+    env.snapshot.config = env
+        .snapshot
+        .config
+        .clone()
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env.machine_config = env
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    // Seed a stale A record inside grace window to prove DNSSEC Bogus never serves stale.
+    env.cache.insert_positive(
+        CacheKey::global(name("tampered.example.com."), RecordType::A),
+        PositiveEntryInput {
+            records: vec![a_rr("tampered.example.com.", 10, "192.0.2.99")],
+            chain_min_ttl: None,
+            meta: CacheEntryMeta {
+                responder: s1.addr,
+                trust_negative_responses: true,
+                authenticated_data: true,
+            },
+        },
+        env.now,
+    );
+    env.advance(Duration::from_secs(20));
+
+    let (mut m_bogus, mut acts_bogus) = env.start_resolve(
+        ResolveRequest::new("tampered.example.com.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let err = loop {
+        if acts_bogus.len() == 1 && matches!(acts_bogus[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_bogus).unwrap_err();
+        }
+        let sent = take_single_query(acts_bogus);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_bogus = env.respond(&mut m_bogus, &sent, rcode, answers, authorities);
+        } else {
+            let a = a_rr("tampered.example.com.", 60, "192.0.2.77");
+            let mut bad_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&a),
+                hierarchy.expiration,
+            );
+            if let Rdata::Rrsig(ref mut sig) = bad_sig.rdata {
+                sig.signature[0] ^= 0xFF;
+            }
+            acts_bogus = env.respond(
+                &mut m_bogus,
+                &sent,
+                Rcode::NoError,
+                vec![a, bad_sig],
+                Vec::new(),
+            );
+        }
+    };
+    assert_eq!(
+        err.dns().and_then(DnsError::dnssec_validation_kind),
+        Some(DnssecValidationKind::SignatureVerificationFailed)
+    );
+    assert_eq!(
+        EndpointDiscoveryErrorKind::classify(&err),
+        EndpointDiscoveryErrorKind::Permanent
+    );
+    assert!(
+        env.cache
+            .lookup(
+                &CacheKey::global(name("tampered.example.com."), RecordType::A),
+                env.now
+            )
+            .is_none(),
+        "Bogus response must never be inserted into fresh DnsCache"
+    );
+    assert_eq!(
+        env.cache.zone_trust_len(),
+        3,
+        "valid learned zones from chain walk must still be retained"
+    );
+
+    // 2. Multi-server failover: s1 returns Bogus -> fails over to s2 -> s2
+    //    returns valid signed answer -> succeeds Secure!
+    let mut env_fo = TestEnv::new(true)
+        .with_servers(vec![s1.clone(), s2.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env_fo.snapshot.config = env_fo
+        .snapshot
+        .config
+        .clone()
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_fo.machine_config = env_fo
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    let (mut m_fo, mut acts_fo) = env_fo.start_resolve(
+        ResolveRequest::new("failover.example.com.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let mut saw_s1_a = false;
+    let mut saw_s2_a = false;
+    let fo_addrs = loop {
+        if acts_fo.len() == 1 && matches!(acts_fo[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_fo).unwrap();
+        }
+        let sent = take_single_query(acts_fo);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_fo = env_fo.respond(&mut m_fo, &sent, rcode, answers, authorities);
+        } else if sent.server.addr == s1.addr {
+            saw_s1_a = true;
+            // s1 strips RRSIG -> Bogus(MissingSignature).
+            acts_fo = env_fo.respond(
+                &mut m_fo,
+                &sent,
+                Rcode::NoError,
+                vec![a_rr("failover.example.com.", 60, "203.0.113.1")],
+                Vec::new(),
+            );
+        } else {
+            assert_eq!(sent.server.addr, s2.addr);
+            saw_s2_a = true;
+            let a = a_rr("failover.example.com.", 60, "192.0.2.88");
+            let sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&a),
+                hierarchy.expiration,
+            );
+            acts_fo = env_fo.respond(&mut m_fo, &sent, Rcode::NoError, vec![a, sig], Vec::new());
+        }
+    };
+    assert!(saw_s1_a && saw_s2_a);
+    assert_eq!(fo_addrs, vec!["192.0.2.88:443".parse().unwrap()]);
+
+    // 3. Multi-server failover when s1 is Bogus and s2 times out preserves
+    //    s1's `DnsError::DnssecValidation` rather than downgrading to `TimedOut`.
+    let mut env_fo_fail = TestEnv::new(true)
+        .with_servers(vec![s1.clone(), s2.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env_fo_fail.snapshot.config = env_fo_fail
+        .snapshot
+        .config
+        .clone()
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_fo_fail.machine_config = env_fo_fail
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+    let (mut m_fof, mut acts_fof) = env_fo_fail.start_resolve(
+        ResolveRequest::new("both-fail.example.com.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let err_fof = loop {
+        if acts_fof.len() == 1 && matches!(acts_fof[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_fof).unwrap_err();
+        }
+        let sent = take_single_query(acts_fof);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_fof = env_fo_fail.respond(&mut m_fof, &sent, rcode, answers, authorities);
+        } else if sent.server.addr == s1.addr {
+            acts_fof = env_fo_fail.respond(
+                &mut m_fof,
+                &sent,
+                Rcode::NoError,
+                vec![a_rr("both-fail.example.com.", 60, "203.0.113.2")],
+                Vec::new(),
+            );
+        } else {
+            assert_eq!(sent.server.addr, s2.addr);
+            env_fo_fail.advance(Duration::from_secs(6));
+            acts_fof = env_fo_fail.timeout(&mut m_fof, sent.id);
+        }
+    };
+    assert_eq!(
+        err_fof.dns().and_then(DnsError::dnssec_validation_kind),
+        Some(DnssecValidationKind::MissingRrsig)
+    );
+
+    // 4. `ClockBeforeUnixEpoch` fails closed immediately without failing over to s2.
+    let mut env_clk = TestEnv::new(true).with_servers(vec![s1.clone(), s2.clone()]);
+    env_clk.wall_now = UnixTime::from_secs(-10);
+    env_clk.snapshot.config = env_clk
+        .snapshot
+        .config
+        .clone()
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_clk.machine_config = env_clk
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+    let (mut m_clk, acts_clk) = env_clk.start_resolve(
+        ResolveRequest::new("clock.example.com.", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let q_clk = take_single_query(acts_clk);
+    assert_eq!(q_clk.server.addr, s1.addr);
+    let a_clk = a_rr("clock.example.com.", 60, "192.0.2.55");
+    let sig_clk = hierarchy.sign_rrset(
+        &name("example.com."),
+        &hierarchy.example_key,
+        std::slice::from_ref(&a_clk),
+        hierarchy.expiration,
+    );
+    let clk_done = env_clk.respond(
+        &mut m_clk,
+        &q_clk,
+        Rcode::NoError,
+        vec![a_clk, sig_clk],
+        Vec::new(),
+    );
+    let clk_err = expect_finish_addresses(clk_done).unwrap_err();
+    assert_eq!(
+        clk_err.dns().and_then(DnsError::dnssec_validation_kind),
+        Some(DnssecValidationKind::ClockBeforeUnixEpoch)
+    );
+
+    // 5. Bypass invariants under `DnssecPolicy::Validate`: `/etc/hosts`, IP
+    //    literals, `.localhost.`, `.onion.`, and mDNS (`.local.`) all bypass DNSSEC.
+    let mut env_bypass = TestEnv::new(true).with_hosts("192.0.2.100 hosts.example.com\n");
+    env_bypass.snapshot.config = env_bypass
+        .snapshot
+        .config
+        .clone()
+        .with_mdns(MdnsPolicy::Rfc6762)
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_bypass.machine_config = env_bypass
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    let (_, acts_hosts) = env_bypass.start_resolve(
+        ResolveRequest::new("hosts.example.com", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    assert_eq!(
+        expect_finish_addresses(acts_hosts).unwrap(),
+        vec!["192.0.2.100:443".parse().unwrap()]
+    );
+    let (_, acts_ip) = env_bypass.start_resolve(ResolveRequest::new("192.0.2.1", 443));
+    assert_eq!(
+        expect_finish_addresses(acts_ip).unwrap(),
+        vec!["192.0.2.1:443".parse().unwrap()]
+    );
+    let (_, acts_local) = env_bypass.start_resolve(
+        ResolveRequest::new("localhost", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    assert_eq!(
+        expect_finish_addresses(acts_local).unwrap(),
+        vec!["127.0.0.1:443".parse().unwrap()]
+    );
+    let (_, acts_onion) = env_bypass.start_resolve(ResolveRequest::new("hidden.onion", 443));
+    assert!(expect_finish_addresses(acts_onion).is_err());
+
+    // mDNS `.local.` sends unsigned mDNS query (no DO/CD) and accepts unsigned reply.
+    let (mut m_mdns, acts_mdns) = env_bypass.start_resolve(
+        ResolveRequest::new("printer.local.", 80).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let q_mdns = take_single_query(acts_mdns);
+    assert_eq!(q_mdns.transport, QueryTransport::Mdns);
+    assert!(!q_mdns.message.header.cd);
+    assert!(q_mdns.message.edns.is_none());
+    let mdns_reply = encode_message(
+        &Message {
+            header: Header {
+                id: q_mdns.message.header.id,
+                qr: true,
+                opcode: Opcode::Query,
+                aa: true,
+                tc: false,
+                rd: false,
+                ra: false,
+                z: false,
+                ad: false,
+                cd: false,
+                rcode: Rcode::NoError,
+                qdcount: 1,
+                ancount: 1,
+                nscount: 0,
+                arcount: 0,
+            },
+            questions: q_mdns.message.questions,
+            answers: vec![a_rr("printer.local.", 120, "192.168.1.44")],
+            authorities: Vec::new(),
+            additionals: Vec::new(),
+            edns: None,
+        },
+        WireMode::Multicast,
+    )
+    .unwrap();
+    m_mdns.handle_event(
+        LookupEvent::ExchangeMdnsResponse {
+            id: q_mdns.id,
+            from: "192.168.1.44:5353".parse().unwrap(),
+            scope_id: 0,
+            packet: &mdns_reply,
+            now: env_bypass.now,
+        },
+        &mut env_bypass.cache,
+        &mut env_bypass.tracker,
+        &mut env_bypass.rng,
+        env_bypass.wall_now,
+    );
+    assert_eq!(
+        expect_finish_addresses(drain_actions(&mut m_mdns)).unwrap(),
+        vec!["192.168.1.44:80".parse().unwrap()]
+    );
+}
+
+#[test]
+fn dnssec_cname_boundaries_subquery_pinning_and_tracker_health() {
+    let hierarchy = MockSignedHierarchy::new();
+    let s1 = NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap();
+    let s2 = NameServer::udp("198.51.100.53:53".parse().unwrap()).unwrap();
+    let corp_srv = NameServer::udp("203.0.113.53:53".parse().unwrap()).unwrap();
+
+    // 1. CNAME crossing `.onion.`, `.localhost.`, and split-DNS `DomainRoute`
+    //    must NEVER leak restricted names on the public wire or falsely fail
+    //    `Bogus` on public `NXDOMAIN`!
+    let mut env = TestEnv::new(true).with_servers(vec![s1.clone()]);
+    env.snapshot.config = env
+        .snapshot
+        .config
+        .clone()
+        .with_domain_route(DomainRoute::new("corp.internal", [corp_srv.clone()]).unwrap())
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env.machine_config = env
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    // 1a. `to-onion.example.com.` -> signed CNAME `secret.onion.` with public NXDOMAIN.
+    let (mut m_onion, mut acts_onion) = env.start_resolve(
+        ResolveRequest::new("to-onion.example.com.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let onion_err = loop {
+        if acts_onion.len() == 1 && matches!(acts_onion[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_onion).unwrap_err();
+        }
+        let sent = take_single_query(acts_onion);
+        let qn = sent.qname().to_lowercase();
+        assert!(
+            !qn.to_fqdn().ends_with(".onion."),
+            "DNSSEC validator must never send .onion. queries on wire: {qn}"
+        );
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_onion = env.respond(&mut m_onion, &sent, rcode, answers, authorities);
+        } else {
+            let cname = cname_rr("to-onion.example.com.", 60, "secret.onion.");
+            let sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&cname),
+                hierarchy.expiration,
+            );
+            // Public server also attaches unsigned NXDOMAIN SOA for `.onion.`.
+            acts_onion = env.respond(
+                &mut m_onion,
+                &sent,
+                Rcode::NxDomain,
+                vec![cname, sig],
+                vec![soa_rr(".", 60, 60)],
+            );
+        }
+    };
+    assert!(
+        onion_err
+            .dns()
+            .and_then(DnsError::dnssec_validation_kind)
+            .is_none(),
+        "signed CNAME to .onion. must fail with .onion. prohibition, not Bogus: {onion_err:?}"
+    );
+    assert!(format!("{onion_err}").contains("onion"));
+
+    // 1b. `to-local.example.com.` -> signed CNAME `app.localhost.` resolves to 127.0.0.1.
+    let (mut m_loc, mut acts_loc) = env.start_resolve(
+        ResolveRequest::new("to-local.example.com.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let loc_addrs = loop {
+        if acts_loc.len() == 1 && matches!(acts_loc[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_loc).unwrap();
+        }
+        let sent = take_single_query(acts_loc);
+        let qn = sent.qname().to_lowercase();
+        assert!(
+            !qn.to_fqdn().ends_with(".localhost."),
+            "DNSSEC validator must never query .localhost. on wire: {qn}"
+        );
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_loc = env.respond(&mut m_loc, &sent, rcode, answers, authorities);
+        } else {
+            let cname = cname_rr("to-local.example.com.", 60, "app.localhost.");
+            let sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&cname),
+                hierarchy.expiration,
+            );
+            acts_loc = env.respond(
+                &mut m_loc,
+                &sent,
+                Rcode::NoError,
+                vec![cname, sig],
+                Vec::new(),
+            );
+        }
+    };
+    assert_eq!(loc_addrs, vec!["127.0.0.1:443".parse().unwrap()]);
+
+    // 1c. `to-corp.example.com.` -> signed CNAME `db.corp.internal.` with public
+    //     NXDOMAIN + unsigned public guess `db.corp.internal. A 1.1.1.1` MUST NOT
+    //     leak `corp.internal.` to `s1` and MUST chase `corp_srv` cleanly!
+    let (mut m_corp, mut acts_corp) = env.start_resolve(
+        ResolveRequest::new("to-corp.example.com.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let mut queried_corp = false;
+    let corp_addrs = loop {
+        if acts_corp.len() == 1 && matches!(acts_corp[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_corp).unwrap();
+        }
+        let sent = take_single_query(acts_corp);
+        let qn = sent.qname().to_lowercase();
+        if sent.server.addr == s1.addr {
+            assert!(
+                !qn.to_fqdn().ends_with(".corp.internal.") && qn.to_fqdn() != "corp.internal.",
+                "public server s1 must never receive corp.internal. sub-queries: {qn}"
+            );
+            if let Some((rcode, answers, authorities)) =
+                hierarchy.answer_chain_subquery(&sent.message)
+            {
+                acts_corp = env.respond(&mut m_corp, &sent, rcode, answers, authorities);
+            } else {
+                let cname = cname_rr("to-corp.example.com.", 60, "db.corp.internal.");
+                let sig = hierarchy.sign_rrset(
+                    &name("example.com."),
+                    &hierarchy.example_key,
+                    std::slice::from_ref(&cname),
+                    hierarchy.expiration,
+                );
+                acts_corp = env.respond(
+                    &mut m_corp,
+                    &sent,
+                    Rcode::NxDomain,
+                    vec![cname, sig, a_rr("db.corp.internal.", 60, "1.1.1.1")],
+                    vec![soa_rr(".", 60, 60)],
+                );
+            }
+        } else {
+            assert_eq!(sent.server.addr, corp_srv.addr);
+            queried_corp = true;
+            if qn == name(".") && sent.qtype() == RecordType::Dnskey {
+                let (rcode, answers, authorities) =
+                    hierarchy.answer_chain_subquery(&sent.message).unwrap();
+                acts_corp = env.respond(&mut m_corp, &sent, rcode, answers, authorities);
+            } else if qn == name("internal.") && sent.qtype() == RecordType::Ds {
+                // Provably unsigned delegation at `internal.` under root anchor.
+                let nsec = Record::new(
+                    name("internal."),
+                    DnsClass::In,
+                    120,
+                    Rdata::Nsec(NsecRecord::from_types(
+                        name("zzz."),
+                        &[RecordType::Ns, RecordType::Nsec, RecordType::Rrsig],
+                    )),
+                );
+                let nsec_sig = hierarchy.sign_rrset(
+                    &name("."),
+                    &hierarchy.root_key,
+                    std::slice::from_ref(&nsec),
+                    hierarchy.expiration,
+                );
+                let soa = soa_rr(".", 120, 120);
+                let soa_sig = hierarchy.sign_rrset(
+                    &name("."),
+                    &hierarchy.root_key,
+                    std::slice::from_ref(&soa),
+                    hierarchy.expiration,
+                );
+                acts_corp = env.respond(
+                    &mut m_corp,
+                    &sent,
+                    Rcode::NoError,
+                    Vec::new(),
+                    vec![soa, soa_sig, nsec, nsec_sig],
+                );
+            } else {
+                assert_eq!(qn, name("db.corp.internal."));
+                acts_corp = env.respond(
+                    &mut m_corp,
+                    &sent,
+                    Rcode::NoError,
+                    vec![a_rr("db.corp.internal.", 60, "10.0.0.9")],
+                    Vec::new(),
+                );
+            }
+        }
+    };
+    assert!(queried_corp);
+    assert_eq!(corp_addrs, vec!["10.0.0.9:443".parse().unwrap()]);
+
+    // 2. Subquery pinning under `rotate = true` + slow `s1` SRTT: all DS/DNSKEY
+    //    sub-queries for `s1`'s answer MUST stay pinned to `s1` (never routed to `s2`).
+    let mut env_pin = TestEnv::new(true).with_servers(vec![s1.clone(), s2.clone()]);
+    env_pin.snapshot.config = env_pin
+        .snapshot
+        .config
+        .clone()
+        .with_rotate(true)
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_pin.machine_config = env_pin
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+    // Give `s1` a high SRTT (200ms) and `s2` a fast SRTT (5ms).
+    env_pin
+        .tracker
+        .record_success(&s1, Duration::from_millis(200), env_pin.now);
+    env_pin
+        .tracker
+        .record_success(&s2, Duration::from_millis(5), env_pin.now);
+
+    let (mut m_pin, mut acts_pin) = env_pin.start_resolve(
+        ResolveRequest::new("pinned.example.com.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let first_q = take_single_query(acts_pin);
+    let initial_responder = first_q.server.addr;
+    let a_pin = a_rr("pinned.example.com.", 60, "192.0.2.50");
+    let sig_pin = hierarchy.sign_rrset(
+        &name("example.com."),
+        &hierarchy.example_key,
+        std::slice::from_ref(&a_pin),
+        hierarchy.expiration,
+    );
+    acts_pin = env_pin.respond(
+        &mut m_pin,
+        &first_q,
+        Rcode::NoError,
+        vec![a_pin, sig_pin],
+        Vec::new(),
+    );
+    let mut sub_count = 0usize;
+    let pin_addrs = loop {
+        if acts_pin.len() == 1 && matches!(acts_pin[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_pin).unwrap();
+        }
+        let sent = take_single_query(acts_pin);
+        assert_eq!(
+            sent.server.addr, initial_responder,
+            "every DS/DNSKEY subquery must stay pinned to initial responder"
+        );
+        sub_count += 1;
+        let (rcode, answers, authorities) = hierarchy.answer_chain_subquery(&sent.message).unwrap();
+        acts_pin = env_pin.respond(&mut m_pin, &sent, rcode, answers, authorities);
+    };
+    assert_eq!(sub_count, 5);
+    assert_eq!(pin_addrs, vec!["192.0.2.50:443".parse().unwrap()]);
+
+    // 3. `ClockBeforeUnixEpoch` does NOT penalize `s1` in `ServerTracker`, while
+    //    persistent `Bogus` DOES escalate backoff (not reset by premature `record_success`).
+    let mut env_trk = TestEnv::new(true).with_servers(vec![s1.clone()]);
+    env_trk.wall_now = UnixTime::from_secs(-5);
+    env_trk.snapshot.config = env_trk
+        .snapshot
+        .config
+        .clone()
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_trk.machine_config = env_trk
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+    let (mut m_c, acts_c) = env_trk.start_resolve(
+        ResolveRequest::new("clock-health.example.com.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let q_c = take_single_query(acts_c);
+    let done_c = env_trk.respond(
+        &mut m_c,
+        &q_c,
+        Rcode::NoError,
+        vec![a_rr("clock-health.example.com.", 60, "192.0.2.51")],
+        Vec::new(),
+    );
+    assert_eq!(
+        expect_finish_addresses(done_c)
+            .unwrap_err()
+            .dns()
+            .and_then(DnsError::dnssec_validation_kind),
+        Some(DnssecValidationKind::ClockBeforeUnixEpoch)
+    );
+    assert!(
+        !env_trk.tracker.is_backed_off(&s1, env_trk.now),
+        "ClockBeforeUnixEpoch must not mark a healthy server as backed off"
+    );
+
+    // Now set a valid wall clock and send two consecutive Bogus answers from `s1`:
+    // backoff must escalate (1s -> 2s), proving `ExchangeMachine` did not call
+    // `record_success` before DNSSEC validation passed.
+    env_trk.wall_now = UnixTime::from_secs(1_700_000_000);
+    for expected_backoff_secs in [1u64, 2u64] {
+        let (mut m_b, mut acts_b) = env_trk.start_resolve(
+            ResolveRequest::new("backoff.example.com.", 443)
+                .with_address_family(AddressFamily::Ipv4Only),
+        );
+        let err_b = loop {
+            if acts_b.len() == 1 && matches!(acts_b[0], LookupAction::Finish(_)) {
+                break expect_finish_addresses(acts_b).unwrap_err();
+            }
+            let sent = take_single_query(acts_b);
+            if let Some((rcode, answers, authorities)) =
+                hierarchy.answer_chain_subquery(&sent.message)
+            {
+                acts_b = env_trk.respond(&mut m_b, &sent, rcode, answers, authorities);
+            } else {
+                acts_b = env_trk.respond(
+                    &mut m_b,
+                    &sent,
+                    Rcode::NoError,
+                    vec![a_rr("backoff.example.com.", 60, "192.0.2.52")],
+                    Vec::new(),
+                );
+            }
+        };
+        assert_eq!(
+            err_b.dns().and_then(DnsError::dnssec_validation_kind),
+            Some(DnssecValidationKind::MissingRrsig)
+        );
+        assert!(
+            env_trk
+                .tracker
+                .is_backed_off(&s1, env_trk.now.plus(Duration::from_millis(500)))
+        );
+        if expected_backoff_secs == 2 {
+            assert!(
+                env_trk
+                    .tracker
+                    .is_backed_off(&s1, env_trk.now.plus(Duration::from_millis(1500))),
+                "second consecutive Bogus must escalate backoff past 1s to 2s"
+            );
+        }
+        env_trk.advance(Duration::from_secs(expected_backoff_secs + 1));
+    }
+}
+
+#[test]
+fn dnssec_fail_closed_search_list_hosts_sibling_family_and_subquery_deadline() {
+    let hierarchy = MockSignedHierarchy::new();
+    let s1 = NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap();
+
+    // 1. Multi-candidate search list + `[Dns, Files]` with matching `/etc/hosts`:
+    //    `Bogus` on candidate 0 (`app.example.com.`) MUST fail closed immediately
+    //    without querying candidate 1 (`app.fallback.test.`) or falling back to `/etc/hosts`.
+    let mut env = TestEnv::new(true)
+        .with_servers(vec![s1.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64))
+        .with_hosts("192.0.2.200 app\n");
+    env.snapshot.config = env
+        .snapshot
+        .config
+        .clone()
+        .with_lookup_order([LookupSource::Dns, LookupSource::Files])
+        .with_search(["example.com", "fallback.test"])
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env.machine_config = env
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    let (mut m_search, mut acts_search) = env.start_resolve(
+        ResolveRequest::new("app", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let err_search = loop {
+        if acts_search.len() == 1 && matches!(acts_search[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_search).unwrap_err();
+        }
+        let sent = take_single_query(acts_search);
+        assert!(
+            !sent
+                .qname()
+                .to_lowercase()
+                .to_fqdn()
+                .ends_with("fallback.test."),
+            "Bogus on candidate 0 must never advance to search[1]"
+        );
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_search = env.respond(&mut m_search, &sent, rcode, answers, authorities);
+        } else {
+            acts_search = env.respond(
+                &mut m_search,
+                &sent,
+                Rcode::NoError,
+                vec![a_rr("app.example.com.", 60, "203.0.113.9")],
+                Vec::new(),
+            );
+        }
+    };
+    assert_eq!(
+        err_search.dns().and_then(DnsError::dnssec_validation_kind),
+        Some(DnssecValidationKind::MissingRrsig)
+    );
+
+    // 2. Partial-family `Bogus` in `Resolve::resolve` (AddressFamily::Any):
+    //    `A` succeeds Secure first, then `AAAA` returns Bogus -> MUST fail closed
+    //    with `DnssecValidation` instead of returning `A`'s addresses!
+    let (mut m_dual, acts_dual) = env.start_resolve(
+        ResolveRequest::new("dual.example.com.", 443).with_address_family(AddressFamily::Any),
+    );
+    let queries = decode_sent_queries(acts_dual);
+    assert_eq!(queries.len(), 2);
+    let q_aaaa = queries
+        .iter()
+        .find(|q| q.qtype() == RecordType::Aaaa)
+        .unwrap();
+    let q_a = queries.iter().find(|q| q.qtype() == RecordType::A).unwrap();
+    // Deliver valid signed A first (zone trust already warm from test 1!).
+    let a_ok = a_rr("dual.example.com.", 60, "192.0.2.60");
+    let a_sig = hierarchy.sign_rrset(
+        &name("example.com."),
+        &hierarchy.example_key,
+        std::slice::from_ref(&a_ok),
+        hierarchy.expiration,
+    );
+    let acts_after_a = env.respond(
+        &mut m_dual,
+        q_a,
+        Rcode::NoError,
+        vec![a_ok, a_sig],
+        Vec::new(),
+    );
+    assert!(acts_after_a.is_empty(), "A settled; waiting for AAAA");
+    // Now deliver unsigned (Bogus) AAAA and answer the validator's in-zone DS
+    // proof -> must fail closed immediately with `DnssecValidation` instead of
+    // returning `A`'s addresses!
+    let mut acts_after_aaaa = env.respond(
+        &mut m_dual,
+        q_aaaa,
+        Rcode::NoError,
+        vec![aaaa_rr("dual.example.com.", 60, "2001:db8::60")],
+        Vec::new(),
+    );
+    let dual_err = loop {
+        if acts_after_aaaa.len() == 1 && matches!(acts_after_aaaa[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_after_aaaa).unwrap_err();
+        }
+        let sent = take_single_query(acts_after_aaaa);
+        let (rcode, answers, authorities) = hierarchy.answer_chain_subquery(&sent.message).unwrap();
+        acts_after_aaaa = env.respond(&mut m_dual, &sent, rcode, answers, authorities);
+    };
+    assert_eq!(
+        dual_err.dns().and_then(DnsError::dnssec_validation_kind),
+        Some(DnssecValidationKind::MissingRrsig)
+    );
+
+    // 3. Partial-family `Bogus` arriving BEFORE sibling `A` cancels `A` immediately
+    //    and fails closed (cannot be overwritten by a sibling timeout).
+    let (mut m_dual2, acts_dual2) = env.start_resolve(
+        ResolveRequest::new("dual2.example.com.", 443).with_address_family(AddressFamily::Any),
+    );
+    let queries2 = decode_sent_queries(acts_dual2);
+    let q2_aaaa = queries2
+        .iter()
+        .find(|q| q.qtype() == RecordType::Aaaa)
+        .unwrap();
+    let q2_a = queries2
+        .iter()
+        .find(|q| q.qtype() == RecordType::A)
+        .unwrap();
+    let mut acts_abort = env.respond(
+        &mut m_dual2,
+        q2_aaaa,
+        Rcode::NoError,
+        vec![aaaa_rr("dual2.example.com.", 60, "2001:db8::61")],
+        Vec::new(),
+    );
+    let acts_abort = loop {
+        if acts_abort
+            .iter()
+            .any(|act| matches!(act, LookupAction::Finish(_)))
+        {
+            break acts_abort;
+        }
+        let sent = take_single_query(acts_abort);
+        let (rcode, answers, authorities) = hierarchy.answer_chain_subquery(&sent.message).unwrap();
+        acts_abort = env.respond(&mut m_dual2, &sent, rcode, answers, authorities);
+    };
+    assert!(
+        acts_abort
+            .iter()
+            .any(|act| matches!(act, LookupAction::CancelExchange { id } if *id == q2_a.id)),
+        "Bogus on AAAA must immediately cancel in-flight sibling A exchange: {acts_abort:?}"
+    );
+    let finish_err = acts_abort
+        .into_iter()
+        .find_map(|act| match act {
+            LookupAction::Finish(LookupResult::Addresses(Err(err))) => Some(err),
+            _ => None,
+        })
+        .expect("expected immediate Finish(Err) on sibling Bogus");
+    assert_eq!(
+        finish_err.dns().and_then(DnsError::dnssec_validation_kind),
+        Some(DnssecValidationKind::MissingRrsig)
+    );
+
+    // 4. Overall deadline expiry during a `DS`/`DNSKEY` sub-query yields
+    //    `AioductError::Timeout`, NOT `DnsError::DnssecValidation`.
+    let mut env_dl = TestEnv::new(true).with_servers(vec![s1]);
+    env_dl.snapshot.config = env_dl
+        .snapshot
+        .config
+        .clone()
+        .with_timeout(Duration::from_secs(10))
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_dl.machine_config = env_dl
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+    let req_dl = ResolveRequest::new("deadline.example.com.", 443)
+        .with_address_family(AddressFamily::Ipv4Only);
+    let overall_dl = env_dl.now.plus(Duration::from_secs(2));
+    let (mut m_dl, acts_dl) = env_dl.start_resolve_with_deadline(req_dl, Some(overall_dl));
+    let q_init = take_single_query(acts_dl);
+    let a_dl = a_rr("deadline.example.com.", 60, "192.0.2.70");
+    let sig_dl = hierarchy.sign_rrset(
+        &name("example.com."),
+        &hierarchy.example_key,
+        std::slice::from_ref(&a_dl),
+        hierarchy.expiration,
+    );
+    let acts_sub = env_dl.respond(
+        &mut m_dl,
+        &q_init,
+        Rcode::NoError,
+        vec![a_dl, sig_dl],
+        Vec::new(),
+    );
+    let q_sub = take_single_query(acts_sub);
+    assert_eq!(q_sub.qtype(), RecordType::Dnskey);
+    env_dl.advance(Duration::from_secs(2));
+    let acts_timeout = env_dl.timeout(&mut m_dl, q_sub.id);
+    assert_eq!(acts_timeout.len(), 2, "got {acts_timeout:?}");
+    assert!(matches!(
+        acts_timeout[0],
+        LookupAction::CancelExchange { id } if id == q_sub.id
+    ));
+    assert!(matches!(
+        &acts_timeout[1],
+        LookupAction::Finish(LookupResult::Addresses(Err(AioductError::Timeout)))
+    ));
+}
+
+#[test]
+fn dnssec_secure_negative_trust_doh_age_soa_signed_cname_to_insecure_and_dname_only() {
+    let hierarchy = MockSignedHierarchy::new();
+    let s1_untrusted = NameServer::udp("192.0.2.53:53".parse().unwrap())
+        .unwrap()
+        .with_trust_negative_responses(false);
+    let s2_servfail = NameServer::udp("198.51.100.53:53".parse().unwrap()).unwrap();
+
+    // 1. Cryptographically `Secure` NXDOMAIN from `s1` (`trust_negative_responses=false`)
+    //    when `s2` returns `SERVFAIL` MUST survive failover, verify `Secure`, and be
+    //    cached as a trusted, authenticated negative entry!
+    let mut env = TestEnv::new(true)
+        .with_servers(vec![s1_untrusted.clone(), s2_servfail.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env.snapshot.config = env
+        .snapshot
+        .config
+        .clone()
+        .with_attempts(1)
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env.machine_config = env
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    let mut eq = endpoint_query("missing.example.com.");
+    eq.address_family = AddressFamily::Ipv4Only;
+    let (mut m_neg, mut acts_neg) = env.start_endpoints(eq);
+    let neg_ans = loop {
+        if acts_neg.len() == 2
+            && matches!(acts_neg[0], LookupAction::EmitAnswer(_))
+            && matches!(acts_neg[1], LookupAction::Finish(_))
+        {
+            break expect_single_answer_and_finish(acts_neg);
+        }
+        let sent = take_single_query(acts_neg);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_neg = env.respond(&mut m_neg, &sent, rcode, answers, authorities);
+        } else if sent.server.addr == s1_untrusted.addr {
+            // Signed NXDOMAIN proof for `missing.example.com.`.
+            let soa = soa_rr("example.com.", 120, 120);
+            let soa_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&soa),
+                hierarchy.expiration,
+            );
+            let nsec_owner = Record::new(
+                name("example.com."),
+                DnsClass::In,
+                120,
+                Rdata::Nsec(NsecRecord::from_types(
+                    name("zzzz.example.com."),
+                    &[
+                        RecordType::Soa,
+                        RecordType::Ns,
+                        RecordType::Nsec,
+                        RecordType::Rrsig,
+                    ],
+                )),
+            );
+            let nsec_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&nsec_owner),
+                hierarchy.expiration,
+            );
+            acts_neg = env.respond(
+                &mut m_neg,
+                &sent,
+                Rcode::NxDomain,
+                Vec::new(),
+                vec![soa, soa_sig, nsec_owner, nsec_sig],
+            );
+        } else {
+            assert_eq!(sent.server.addr, s2_servfail.addr);
+            acts_neg = env.respond(&mut m_neg, &sent, Rcode::ServFail, Vec::new(), Vec::new());
+        }
+    };
+    assert!(matches!(neg_ans.outcome, EndpointOutcome::NxDomain));
+    match env.cache.lookup(
+        &CacheKey::global(name("missing.example.com."), RecordType::A),
+        env.now,
+    ) {
+        Some(CacheEntry::Negative(neg)) => {
+            assert_eq!(neg.kind, NegativeKind::NxDomain);
+            assert!(neg.trust_negative_responses);
+            assert!(neg.authenticated_data);
+        }
+        other => panic!("expected cached Secure negative entry, got {other:?}"),
+    }
+
+    // 2. DoH `Age: 20` header on a signed `NXDOMAIN` MUST keep SOA RDATA intact
+    //    during DNSSEC signature verification AND subtract `age_secs=20` from
+    //    SOA minimum after verification so cached negative TTL is `100s` (not `120s`)!
+    let doh_srv = NameServer::new(
+        "192.0.2.53:443".parse().unwrap(),
+        NameServerProtocol::DoH {
+            endpoint: Arc::new(parse_doh_endpoint_url("https://dns.example/dns-query").unwrap()),
+        },
+    );
+    let mut env_doh = TestEnv::new(true)
+        .with_servers(vec![doh_srv.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env_doh.snapshot.config = env_doh
+        .snapshot
+        .config
+        .clone()
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_doh.machine_config = env_doh
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    let mut eq_doh = endpoint_query("aged-nx.example.com.");
+    eq_doh.address_family = AddressFamily::Ipv4Only;
+    let (mut m_doh, mut acts_doh) = env_doh.start_endpoints(eq_doh);
+    let doh_ans = loop {
+        if acts_doh.len() == 2
+            && matches!(acts_doh[0], LookupAction::EmitAnswer(_))
+            && matches!(acts_doh[1], LookupAction::Finish(_))
+        {
+            break expect_single_answer_and_finish(acts_doh);
+        }
+        let sent = take_single_query(acts_doh);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            let pkt = encode_reply(&sent.message, rcode, false, answers, authorities);
+            m_doh.handle_event(
+                LookupEvent::ExchangeDohResponse {
+                    id: sent.id,
+                    from: doh_srv.addr,
+                    packet: &pkt,
+                    age_secs: 0,
+                    now: env_doh.now,
+                },
+                &mut env_doh.cache,
+                &mut env_doh.tracker,
+                &mut env_doh.rng,
+                env_doh.wall_now,
+            );
+            acts_doh = drain_actions(&mut m_doh);
+        } else {
+            let soa = soa_rr("example.com.", 300, 120);
+            let soa_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&soa),
+                hierarchy.expiration,
+            );
+            let nsec_owner = Record::new(
+                name("example.com."),
+                DnsClass::In,
+                300,
+                Rdata::Nsec(NsecRecord::from_types(
+                    name("zzzz.example.com."),
+                    &[
+                        RecordType::Soa,
+                        RecordType::Ns,
+                        RecordType::Nsec,
+                        RecordType::Rrsig,
+                    ],
+                )),
+            );
+            let nsec_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&nsec_owner),
+                hierarchy.expiration,
+            );
+            let pkt = encode_reply(
+                &sent.message,
+                Rcode::NxDomain,
+                false,
+                Vec::new(),
+                vec![soa, soa_sig, nsec_owner, nsec_sig],
+            );
+            m_doh.handle_event(
+                LookupEvent::ExchangeDohResponse {
+                    id: sent.id,
+                    from: doh_srv.addr,
+                    packet: &pkt,
+                    age_secs: 20,
+                    now: env_doh.now,
+                },
+                &mut env_doh.cache,
+                &mut env_doh.tracker,
+                &mut env_doh.rng,
+                env_doh.wall_now,
+            );
+            acts_doh = drain_actions(&mut m_doh);
+        }
+    };
+    assert!(matches!(doh_ans.outcome, EndpointOutcome::NxDomain));
+    assert_eq!(
+        doh_ans.valid_until,
+        Some(env_doh.now.plus(Duration::from_secs(100))),
+        "DoH Age=20 must subtract from SOA minimum=120 after DNSSEC validation"
+    );
+
+    // 3. Signed `CNAME` (RRSIG remaining = 15s) -> `Insecure` unsigned delegation
+    //    (`A` TTL = 300s) MUST clamp cached TTL to 15s per RFC 4035 §5.3.3!
+    let mut eq_ci = endpoint_query("alias-to-unsigned.example.com.");
+    eq_ci.address_family = AddressFamily::Ipv4Only;
+    let (mut m_ci, mut acts_ci) = env.start_endpoints(eq_ci);
+    let ci_ans = loop {
+        if acts_ci.len() == 2
+            && matches!(acts_ci[0], LookupAction::EmitAnswer(_))
+            && matches!(acts_ci[1], LookupAction::Finish(_))
+        {
+            break expect_single_answer_and_finish(acts_ci);
+        }
+        let sent = take_single_query(acts_ci);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_ci = env.respond(&mut m_ci, &sent, rcode, answers, authorities);
+        } else {
+            let cname = cname_rr(
+                "alias-to-unsigned.example.com.",
+                300,
+                "leaf.unsigned.example.com.",
+            );
+            let cname_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&cname),
+                env.wall_now.seconds() as u32 + 15,
+            );
+            let unsigned_a = a_rr("leaf.unsigned.example.com.", 300, "192.0.2.85");
+            acts_ci = env.respond(
+                &mut m_ci,
+                &sent,
+                Rcode::NoError,
+                vec![cname, cname_sig, unsigned_a],
+                Vec::new(),
+            );
+        }
+    };
+    assert_eq!(
+        ci_ans.valid_until,
+        Some(env.now.plus(Duration::from_secs(15))),
+        "signed CNAME -> Insecure answer must still clamp TTL to signed CNAME RRSIG lifetime"
+    );
+
+    // 4. RFC 6672 `DNAME`-only synthesis (no synthesized `CNAME` in packet) resolves
+    //    `host.old.example.com.` -> `host.new.example.com.` without caching a synthetic CNAME!
+    let (mut m_dn, mut acts_dn) = env.start_resolve(
+        ResolveRequest::new("host.old.example.com.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let dn_addrs = loop {
+        if acts_dn.len() == 1 && matches!(acts_dn[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_dn).unwrap();
+        }
+        let sent = take_single_query(acts_dn);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_dn = env.respond(&mut m_dn, &sent, rcode, answers, authorities);
+        } else {
+            let dname = Record::new(
+                name("old.example.com."),
+                DnsClass::In,
+                120,
+                Rdata::Dname(name("new.example.com.")),
+            );
+            let dname_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&dname),
+                hierarchy.expiration,
+            );
+            let target_a = a_rr("host.new.example.com.", 120, "192.0.2.91");
+            let target_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&target_a),
+                hierarchy.expiration,
+            );
+            acts_dn = env.respond(
+                &mut m_dn,
+                &sent,
+                Rcode::NoError,
+                vec![dname, dname_sig, target_a, target_sig],
+                Vec::new(),
+            );
+        }
+    };
+    assert_eq!(dn_addrs, vec!["192.0.2.91:443".parse().unwrap()]);
+    assert!(
+        env.cache
+            .lookup(
+                &CacheKey::global(name("host.old.example.com."), RecordType::Cname),
+                env.now
+            )
+            .is_none(),
+        "RFC 6672 DNAME-only synthesis must not insert a synthetic CNAME into DnsCache"
+    );
+}
+
+#[test]
+fn dnssec_untrusted_insecure_servfail_wildcard_split_dns_local_route_and_yxdomain_boundary() {
+    let hierarchy = MockSignedHierarchy::new();
+    let s1_untrusted = NameServer::udp("192.0.2.53:53".parse().unwrap())
+        .unwrap()
+        .with_trust_negative_responses(false);
+    let s2_trusted = NameServer::udp("198.51.100.53:53".parse().unwrap()).unwrap();
+    let vpn_srv = NameServer::udp("203.0.113.53:53".parse().unwrap()).unwrap();
+
+    // 1. `[S1(UDP, untrusted_neg, Insecure NXDOMAIN), S2(UDP, trusted, SERVFAIL)]`
+    //    under `DnssecPolicy::Validate` MUST fail closed with `S2`'s `SERVFAIL`
+    //    (RFC 9460 §3.1) rather than returning `Insecure` untrusted negative!
+    let mut env1 = TestEnv::new(true)
+        .with_servers(vec![s1_untrusted.clone(), s2_trusted.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env1.snapshot.config = env1
+        .snapshot
+        .config
+        .clone()
+        .with_attempts(1)
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env1.machine_config = env1
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    let (mut m1, mut acts1) = env1.start_resolve(
+        ResolveRequest::new("ghost.unsigned.example.com.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let err1 = loop {
+        if acts1.len() == 1 && matches!(acts1[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts1).unwrap_err();
+        }
+        let sent = take_single_query(acts1);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts1 = env1.respond(&mut m1, &sent, rcode, answers, authorities);
+        } else if sent.server.addr == s1_untrusted.addr {
+            acts1 = env1.respond(
+                &mut m1,
+                &sent,
+                Rcode::NxDomain,
+                Vec::new(),
+                vec![soa_rr("unsigned.example.com.", 60, 60)],
+            );
+        } else {
+            assert_eq!(sent.server.addr, s2_trusted.addr);
+            acts1 = env1.respond(&mut m1, &sent, Rcode::ServFail, Vec::new(), Vec::new());
+        }
+    };
+    assert!(
+        matches!(
+            err1.dns(),
+            Some(DnsError::AllServersFailed { last_server, last_failure })
+                if *last_server == s2_trusted.addr
+                    && matches!(**last_failure, DnsError::ServerRcode { rcode: 2 })
+        ),
+        "Insecure untrusted fallback must not mask sibling SERVFAIL: {err1:?}"
+    );
+
+    // 2. `MdnsPolicy::Rfc6762` + `DomainRoute("svc.cluster.local", [vpn_srv])`
+    //    + `DnssecPolicy::Validate`: walking ancestors `"." -> "local." -> ...` MUST NOT
+    //    be blocked by `is_mdns_routed("local.")`!
+    let mut env_k8s = TestEnv::new(true)
+        .with_servers(vec![s2_trusted.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env_k8s.snapshot.config = env_k8s
+        .snapshot
+        .config
+        .clone()
+        .with_mdns(MdnsPolicy::Rfc6762)
+        .with_domain_route(DomainRoute::new("svc.cluster.local", [vpn_srv.clone()]).unwrap())
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_k8s.machine_config = env_k8s
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    let (mut m_k8s, mut acts_k8s) = env_k8s.start_resolve(
+        ResolveRequest::new("api.svc.cluster.local.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let mut saw_local_ds = false;
+    let k8s_addrs = loop {
+        if acts_k8s.len() == 1 && matches!(acts_k8s[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_k8s).unwrap();
+        }
+        let sent = take_single_query(acts_k8s);
+        assert_eq!(sent.server.addr, vpn_srv.addr);
+        let qn = sent.qname().to_lowercase();
+        if qn == name(".") && sent.qtype() == RecordType::Dnskey {
+            let (rc, ans, auth) = hierarchy.answer_chain_subquery(&sent.message).unwrap();
+            acts_k8s = env_k8s.respond(&mut m_k8s, &sent, rc, ans, auth);
+        } else if qn == name("local.") && sent.qtype() == RecordType::Ds {
+            saw_local_ds = true;
+            // Signed root NSEC proving `local.` is an unsigned delegation.
+            let nsec = Record::new(
+                name("local."),
+                DnsClass::In,
+                120,
+                Rdata::Nsec(NsecRecord::from_types(
+                    name("zzz."),
+                    &[RecordType::Ns, RecordType::Nsec, RecordType::Rrsig],
+                )),
+            );
+            let nsec_sig = hierarchy.sign_rrset(
+                &name("."),
+                &hierarchy.root_key,
+                std::slice::from_ref(&nsec),
+                hierarchy.expiration,
+            );
+            let soa = soa_rr(".", 120, 120);
+            let soa_sig = hierarchy.sign_rrset(
+                &name("."),
+                &hierarchy.root_key,
+                std::slice::from_ref(&soa),
+                hierarchy.expiration,
+            );
+            acts_k8s = env_k8s.respond(
+                &mut m_k8s,
+                &sent,
+                Rcode::NoError,
+                Vec::new(),
+                vec![soa, soa_sig, nsec, nsec_sig],
+            );
+        } else {
+            acts_k8s = env_k8s.respond(
+                &mut m_k8s,
+                &sent,
+                Rcode::NoError,
+                vec![a_rr("api.svc.cluster.local.", 60, "10.96.0.1")],
+                Vec::new(),
+            );
+        }
+    };
+    assert!(saw_local_ds);
+    assert_eq!(k8s_addrs, vec!["10.96.0.1:443".parse().unwrap()]);
+
+    // 3. Enterprise wildcard `*.example.com. CNAME app.corp.example.com.`
+    //    crossing into child split-DNS `DomainRoute("corp.example.com", [vpn_srv])`
+    //    with BOTH wildcard denial NSEC AND public NXDOMAIN NSEC for `app.corp.example.com.`
+    //    MUST verify `Secure`, emit zero `corp.example.com.` sub-queries on `Global`,
+    //    and chase `vpn_srv` cleanly!
+    let mut env_wc = TestEnv::new(true)
+        .with_servers(vec![s2_trusted.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env_wc.snapshot.config = env_wc
+        .snapshot
+        .config
+        .clone()
+        .with_domain_route(DomainRoute::new("corp.example.com", [vpn_srv.clone()]).unwrap())
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_wc.machine_config = env_wc
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    let (mut m_wc, mut acts_wc) = env_wc.start_resolve(
+        ResolveRequest::new("foo.example.com.", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let wc_addrs = loop {
+        if acts_wc.len() == 1 && matches!(acts_wc[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_wc).unwrap();
+        }
+        let sent = take_single_query(acts_wc);
+        let qn = sent.qname().to_lowercase();
+        if sent.server.addr == s2_trusted.addr {
+            assert!(
+                !qn.to_fqdn().ends_with("corp.example.com."),
+                "Global server must never see corp.example.com. sub-queries: {qn}"
+            );
+            if let Some((rc, ans, auth)) = hierarchy.answer_chain_subquery(&sent.message) {
+                acts_wc = env_wc.respond(&mut m_wc, &sent, rc, ans, auth);
+            } else {
+                // Wildcard-expanded `*.example.com.` (labels=2) -> `app.corp.example.com.`.
+                let cname = cname_rr("foo.example.com.", 60, "app.corp.example.com.");
+                let cname_sig = hierarchy.sign_rrset_with_labels(
+                    &name("example.com."),
+                    &hierarchy.example_key,
+                    std::slice::from_ref(&cname),
+                    2,
+                    hierarchy.expiration,
+                );
+                // Wildcard denial NSEC covering `foo.example.com.`: `e.example.com. -> g.example.com.`.
+                let wc_nsec = Record::new(
+                    name("e.example.com."),
+                    DnsClass::In,
+                    120,
+                    Rdata::Nsec(NsecRecord::from_types(
+                        name("g.example.com."),
+                        &[RecordType::A, RecordType::Nsec, RecordType::Rrsig],
+                    )),
+                );
+                let wc_nsec_sig = hierarchy.sign_rrset(
+                    &name("example.com."),
+                    &hierarchy.example_key,
+                    std::slice::from_ref(&wc_nsec),
+                    hierarchy.expiration,
+                );
+                // Extra public NXDOMAIN NSEC covering `app.corp.example.com.` (also signed by `example.com.`).
+                let nx_nsec = Record::new(
+                    name("a.example.com."),
+                    DnsClass::In,
+                    120,
+                    Rdata::Nsec(NsecRecord::from_types(
+                        name("d.example.com."),
+                        &[RecordType::A, RecordType::Nsec, RecordType::Rrsig],
+                    )),
+                );
+                let nx_nsec_sig = hierarchy.sign_rrset(
+                    &name("example.com."),
+                    &hierarchy.example_key,
+                    std::slice::from_ref(&nx_nsec),
+                    hierarchy.expiration,
+                );
+                let soa = soa_rr("example.com.", 120, 120);
+                let soa_sig = hierarchy.sign_rrset(
+                    &name("example.com."),
+                    &hierarchy.example_key,
+                    std::slice::from_ref(&soa),
+                    hierarchy.expiration,
+                );
+                acts_wc = env_wc.respond(
+                    &mut m_wc,
+                    &sent,
+                    Rcode::NxDomain,
+                    vec![cname, cname_sig],
+                    vec![soa, soa_sig, wc_nsec, wc_nsec_sig, nx_nsec, nx_nsec_sig],
+                );
+            }
+        } else {
+            assert_eq!(sent.server.addr, vpn_srv.addr);
+            if qn == name("corp.example.com.") && sent.qtype() == RecordType::Ds {
+                // Unsigned child delegation at `corp.example.com.`.
+                let nsec = Record::new(
+                    name("corp.example.com."),
+                    DnsClass::In,
+                    120,
+                    Rdata::Nsec(NsecRecord::from_types(
+                        name("zzz.example.com."),
+                        &[RecordType::Ns, RecordType::Nsec, RecordType::Rrsig],
+                    )),
+                );
+                let nsec_sig = hierarchy.sign_rrset(
+                    &name("example.com."),
+                    &hierarchy.example_key,
+                    std::slice::from_ref(&nsec),
+                    hierarchy.expiration,
+                );
+                let soa = soa_rr("example.com.", 120, 120);
+                let soa_sig = hierarchy.sign_rrset(
+                    &name("example.com."),
+                    &hierarchy.example_key,
+                    std::slice::from_ref(&soa),
+                    hierarchy.expiration,
+                );
+                acts_wc = env_wc.respond(
+                    &mut m_wc,
+                    &sent,
+                    Rcode::NoError,
+                    Vec::new(),
+                    vec![soa, soa_sig, nsec, nsec_sig],
+                );
+            } else if let Some((rc, ans, auth)) = hierarchy.answer_chain_subquery(&sent.message) {
+                acts_wc = env_wc.respond(&mut m_wc, &sent, rc, ans, auth);
+            } else {
+                acts_wc = env_wc.respond(
+                    &mut m_wc,
+                    &sent,
+                    Rcode::NoError,
+                    vec![a_rr("app.corp.example.com.", 60, "10.20.30.40")],
+                    Vec::new(),
+                );
+            }
+        }
+    };
+    assert_eq!(wc_addrs, vec!["10.20.30.40:443".parse().unwrap()]);
+
+    // 4. `DNAME`-only positive answer from a single server with
+    //    `trust_negative_responses = false` is classified as positive by
+    //    `ExchangeMachine` (not treated as an untrusted negative!).
+    let mut env_dn = TestEnv::new(false)
+        .with_servers(vec![s1_untrusted])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    let (mut m_dn, acts_dn) = env_dn.start_resolve(
+        ResolveRequest::new("h.old.example.com.", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let q_dn = take_single_query(acts_dn);
+    let done_dn = env_dn.respond(
+        &mut m_dn,
+        &q_dn,
+        Rcode::NoError,
+        vec![
+            Record::new(
+                name("old.example.com."),
+                DnsClass::In,
+                120,
+                Rdata::Dname(name("new.example.com.")),
+            ),
+            a_rr("h.new.example.com.", 120, "192.0.2.99"),
+        ],
+        Vec::new(),
+    );
+    assert_eq!(
+        expect_finish_addresses(done_dn).unwrap(),
+        vec!["192.0.2.99:443".parse().unwrap()]
+    );
+
+    // 5. `abort_fatal` in `CandidateMode::Endpoints` strips any
+    //    queued unsent `LookupAction::EmitAnswer` from the same synchronous step!
+    struct AlwaysFailRng;
+    impl DnsRng for AlwaysFailRng {
+        fn next_u16(&mut self) -> Result<u16, DnsError> {
+            Err(DnsError::Entropy {
+                os_code: None,
+                message: "csprng unavailable".to_owned(),
+            })
+        }
+
+        fn next_u64(&mut self) -> Result<u64, DnsError> {
+            Err(DnsError::Entropy {
+                os_code: None,
+                message: "csprng unavailable".to_owned(),
+            })
+        }
+    }
+
+    let mut env_fatal =
+        TestEnv::new(true).with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env_fatal.cache.insert_positive(
+        CacheKey::global(name("cached-v6.example.com."), RecordType::Aaaa),
+        PositiveEntryInput {
+            records: vec![aaaa_rr("cached-v6.example.com.", 60, "2001:db8::99")],
+            chain_min_ttl: None,
+            meta: CacheEntryMeta {
+                responder: s2_trusted.addr,
+                trust_negative_responses: true,
+                authenticated_data: false,
+            },
+        },
+        env_fatal.now,
+    );
+    let mut failing_rng = AlwaysFailRng;
+    let mut m_fatal = LookupMachine::new(
+        endpoints_mode(endpoint_query("cached-v6.example.com.")),
+        None,
+        env_fatal.current(),
+        env_fatal.machine_config.clone(),
+    );
+    m_fatal.start(
+        &mut env_fatal.cache,
+        &mut env_fatal.tracker,
+        &mut failing_rng,
+        env_fatal.now,
+        env_fatal.wall_now,
+    );
+    let fatal_acts = drain_actions(&mut m_fatal);
+    assert!(
+        !fatal_acts
+            .iter()
+            .any(|act| matches!(act, LookupAction::EmitAnswer(_))),
+        "abort_fatal must strip queued unsent EmitAnswer actions: {fatal_acts:?}"
+    );
+    assert!(matches!(
+        fatal_acts.as_slice(),
+        [LookupAction::Finish(LookupResult::Endpoints(Err(_)))]
+    ));
+
+    // 6. Split-DNS `Route("corp.internal")` receiving `RCODE=YXDOMAIN`
+    //    with `app.corp.internal. CNAME long.public.example.com.` + out-of-scope
+    //    `public.example.com. DNAME <overflow>` MUST trim at the boundary, emit
+    //    ZERO `example.com.` sub-queries to `vpn_srv`, and chase `Global` cleanly!
+    let mut env_yx = TestEnv::new(true)
+        .with_servers(vec![s2_trusted.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env_yx.snapshot.config = env_yx
+        .snapshot
+        .config
+        .clone()
+        .with_domain_route(DomainRoute::new("corp.internal", [vpn_srv.clone()]).unwrap())
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_yx.machine_config = env_yx
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    let long_label = "a".repeat(60);
+    let target_global = format!("{long_label}.public.example.com.");
+    let overflow_dname_target = format!(
+        "{}.{}.{}.{}.overflow.example.com.",
+        "b".repeat(55),
+        "c".repeat(55),
+        "d".repeat(55),
+        "e".repeat(55)
+    );
+    let (mut m_yx, mut acts_yx) = env_yx.start_resolve(
+        ResolveRequest::new("app.corp.internal.", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let mut chased_global = false;
+    let yx_addrs = loop {
+        if acts_yx.len() == 1 && matches!(acts_yx[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_yx).unwrap();
+        }
+        let sent = take_single_query(acts_yx);
+        let qn = sent.qname().to_lowercase();
+        if sent.server.addr == vpn_srv.addr {
+            assert!(
+                !qn.to_fqdn().ends_with("example.com.") && qn.to_fqdn() != "com.",
+                "split-DNS server must never receive Global example.com./com. sub-queries: {qn}"
+            );
+            if qn == name(".") && sent.qtype() == RecordType::Dnskey {
+                let (rc, ans, auth) = hierarchy.answer_chain_subquery(&sent.message).unwrap();
+                acts_yx = env_yx.respond(&mut m_yx, &sent, rc, ans, auth);
+            } else if qn == name("internal.") && sent.qtype() == RecordType::Ds {
+                let nsec = Record::new(
+                    name("internal."),
+                    DnsClass::In,
+                    120,
+                    Rdata::Nsec(NsecRecord::from_types(
+                        name("zzz."),
+                        &[RecordType::Ns, RecordType::Nsec, RecordType::Rrsig],
+                    )),
+                );
+                let nsec_sig = hierarchy.sign_rrset(
+                    &name("."),
+                    &hierarchy.root_key,
+                    std::slice::from_ref(&nsec),
+                    hierarchy.expiration,
+                );
+                let soa = soa_rr(".", 120, 120);
+                let soa_sig = hierarchy.sign_rrset(
+                    &name("."),
+                    &hierarchy.root_key,
+                    std::slice::from_ref(&soa),
+                    hierarchy.expiration,
+                );
+                acts_yx = env_yx.respond(
+                    &mut m_yx,
+                    &sent,
+                    Rcode::NoError,
+                    Vec::new(),
+                    vec![soa, soa_sig, nsec, nsec_sig],
+                );
+            } else {
+                acts_yx = env_yx.respond(
+                    &mut m_yx,
+                    &sent,
+                    Rcode::YxDomain,
+                    vec![
+                        cname_rr("app.corp.internal.", 60, &target_global),
+                        Record::new(
+                            name("public.example.com."),
+                            DnsClass::In,
+                            60,
+                            Rdata::Dname(name(&overflow_dname_target)),
+                        ),
+                    ],
+                    Vec::new(),
+                );
+            }
+        } else {
+            assert_eq!(sent.server.addr, s2_trusted.addr);
+            chased_global = true;
+            if let Some((rc, ans, auth)) = hierarchy.answer_chain_subquery(&sent.message) {
+                acts_yx = env_yx.respond(&mut m_yx, &sent, rc, ans, auth);
+            } else {
+                let a = a_rr(&target_global, 60, "192.0.2.123");
+                let sig = hierarchy.sign_rrset(
+                    &name("example.com."),
+                    &hierarchy.example_key,
+                    std::slice::from_ref(&a),
+                    hierarchy.expiration,
+                );
+                acts_yx =
+                    env_yx.respond(&mut m_yx, &sent, Rcode::NoError, vec![a, sig], Vec::new());
+            }
+        }
+    };
+    assert!(chased_global);
+    assert_eq!(yx_addrs, vec!["192.0.2.123:443".parse().unwrap()]);
+}
+
+#[test]
+fn dnssec_dual_stack_endpoint_query_fails_closed_on_async_skew_and_cache_hit() {
+    let hierarchy = MockSignedHierarchy::new();
+    let mut env =
+        TestEnv::new(true).with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env.snapshot.config = env
+        .snapshot
+        .config
+        .clone()
+        .with_attempts(1)
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env.machine_config = env
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    // Warm zone trust so initial dual-stack answers validate directly without
+    // extra subquery choreography.
+    let (mut warm_m, mut warm_acts) = env.start_resolve(
+        ResolveRequest::new("warm.example.com.", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    loop {
+        if warm_acts.len() == 1 && matches!(warm_acts[0], LookupAction::Finish(_)) {
+            expect_finish_addresses(warm_acts).unwrap();
+            break;
+        }
+        let sent = take_single_query(warm_acts);
+        if let Some((rc, ans, auth)) = hierarchy.answer_chain_subquery(&sent.message) {
+            warm_acts = env.respond(&mut warm_m, &sent, rc, ans, auth);
+        } else {
+            let a = a_rr("warm.example.com.", 300, "192.0.2.10");
+            let sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&a),
+                hierarchy.expiration,
+            );
+            warm_acts = env.respond(&mut warm_m, &sent, Rcode::NoError, vec![a, sig], Vec::new());
+        }
+    }
+
+    // 1. Async arrival skew: `AAAA` arrives `Secure` at t+5ms while `A` is
+    //    still in flight; `AAAA` MUST be buffered (zero `EmitAnswer`), and when
+    //    `A` arrives `Bogus` at t+15ms the query MUST fail closed with zero
+    //    emitted answers and `DnsError::DnssecValidation(MissingRrsig)`.
+    let (mut m_skew, acts_skew) = env.start_endpoints(endpoint_query("skew.example.com."));
+    let (q_a, q_aaaa) = take_dual_queries(acts_skew, "skew.example.com.");
+
+    env.advance(Duration::from_millis(5));
+    let aaaa = aaaa_rr("skew.example.com.", 300, "2001:db8::5");
+    let aaaa_sig = hierarchy.sign_rrset(
+        &name("example.com."),
+        &hierarchy.example_key,
+        std::slice::from_ref(&aaaa),
+        hierarchy.expiration,
+    );
+    let acts_after_v6 = env.respond(
+        &mut m_skew,
+        &q_aaaa,
+        Rcode::NoError,
+        vec![aaaa, aaaa_sig],
+        Vec::new(),
+    );
+    assert!(
+        acts_after_v6.is_empty(),
+        "dual-stack DNSSEC EndpointQuery must buffer AAAA until sibling A settles: {acts_after_v6:?}"
+    );
+
+    env.advance(Duration::from_millis(10));
+    let bogus_a = a_rr("skew.example.com.", 300, "192.0.2.55");
+    let mut acts_after_v4 =
+        env.respond(&mut m_skew, &q_a, Rcode::NoError, vec![bogus_a], Vec::new());
+    let skew_err = loop {
+        assert!(
+            !acts_after_v4
+                .iter()
+                .any(|act| matches!(act, LookupAction::EmitAnswer(_))),
+            "dual-stack DNSSEC EndpointQuery must emit zero answers when sibling A validates Bogus: {acts_after_v4:?}"
+        );
+        if acts_after_v4.len() == 1 && matches!(acts_after_v4[0], LookupAction::Finish(_)) {
+            break match acts_after_v4.pop().unwrap() {
+                LookupAction::Finish(LookupResult::Endpoints(Err(err))) => err,
+                other => panic!("expected Endpoints(Err(MissingRrsig)), got {other:?}"),
+            };
+        }
+        let sent = take_single_query(acts_after_v4);
+        let (rc, ans, auth) = hierarchy.answer_chain_subquery(&sent.message).unwrap();
+        acts_after_v4 = env.respond(&mut m_skew, &sent, rc, ans, auth);
+    };
+    assert_eq!(
+        skew_err.dns().and_then(DnsError::dnssec_validation_kind),
+        Some(DnssecValidationKind::MissingRrsig)
+    );
+
+    // 2. Cache hit + wire miss: `AAAA` is already fresh in cache from step 1
+    //    while `A` misses cache and goes to wire; `start()` MUST hold the cached
+    //    `AAAA` until `A` settles, and a `Bogus` `A` response MUST fail closed
+    //    with zero emitted answers.
+    let (mut m_hit, acts_hit) = env.start_endpoints(endpoint_query("skew.example.com."));
+    assert!(
+        !acts_hit
+            .iter()
+            .any(|act| matches!(act, LookupAction::EmitAnswer(_))),
+        "cached AAAA must not emit before wire sibling A settles under DNSSEC: {acts_hit:?}"
+    );
+    let q_a_hit = take_single_query(acts_hit);
+    assert_eq!(q_a_hit.qtype(), RecordType::A);
+    let mut acts_hit_bogus = env.respond(
+        &mut m_hit,
+        &q_a_hit,
+        Rcode::NoError,
+        vec![a_rr("skew.example.com.", 300, "192.0.2.56")],
+        Vec::new(),
+    );
+    let hit_err = loop {
+        assert!(
+            !acts_hit_bogus
+                .iter()
+                .any(|act| matches!(act, LookupAction::EmitAnswer(_))),
+            "cache-hit AAAA must not leak when wire sibling A validates Bogus: {acts_hit_bogus:?}"
+        );
+        if acts_hit_bogus.len() == 1 && matches!(acts_hit_bogus[0], LookupAction::Finish(_)) {
+            break match acts_hit_bogus.pop().unwrap() {
+                LookupAction::Finish(LookupResult::Endpoints(Err(err))) => err,
+                other => panic!("expected Endpoints(Err(MissingRrsig)), got {other:?}"),
+            };
+        }
+        let sent = take_single_query(acts_hit_bogus);
+        let (rc, ans, auth) = hierarchy.answer_chain_subquery(&sent.message).unwrap();
+        acts_hit_bogus = env.respond(&mut m_hit, &sent, rc, ans, auth);
+    };
+    assert_eq!(
+        hit_err.dns().and_then(DnsError::dnssec_validation_kind),
+        Some(DnssecValidationKind::MissingRrsig)
+    );
+
+    // 3. Positive dual-stack: once both `AAAA` (cached) and `A` (wire `Secure`)
+    //    settle cleanly, BOTH buffered answers flush before `Finish(Ok(()))`.
+    let (mut m_ok, acts_ok) = env.start_endpoints(endpoint_query("skew.example.com."));
+    let q_a_ok = take_single_query(acts_ok);
+    let good_a = a_rr("skew.example.com.", 300, "192.0.2.57");
+    let good_a_sig = hierarchy.sign_rrset(
+        &name("example.com."),
+        &hierarchy.example_key,
+        std::slice::from_ref(&good_a),
+        hierarchy.expiration,
+    );
+    let acts_done = env.respond(
+        &mut m_ok,
+        &q_a_ok,
+        Rcode::NoError,
+        vec![good_a, good_a_sig],
+        Vec::new(),
+    );
+    assert_eq!(acts_done.len(), 3);
+    assert!(matches!(acts_done[0], LookupAction::EmitAnswer(_)));
+    assert!(matches!(acts_done[1], LookupAction::EmitAnswer(_)));
+    assert!(matches!(
+        acts_done[2],
+        LookupAction::Finish(LookupResult::Endpoints(Ok(())))
+    ));
+}
+
+#[test]
+fn dnssec_secure_soa_less_negative_dname_eviction_and_subquery_tracker_accounting() {
+    let hierarchy = MockSignedHierarchy::new();
+    let s1 = NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap();
+    let vpn_srv = NameServer::udp("203.0.113.53:53".parse().unwrap()).unwrap();
+
+    // 1. Cryptographically `Secure` SOA-less `NSEC` `NXDOMAIN` in `FamilyTask`
+    //    (`EndpointQuery`): MUST settle as verified uncached
+    //    `EndpointOutcome::NxDomain` (`valid_until: None`), NOT `Failed("missing SOA")`.
+    let mut env_nx = TestEnv::new(true)
+        .with_servers(vec![s1.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env_nx.snapshot.config = env_nx
+        .snapshot
+        .config
+        .clone()
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_nx.machine_config = env_nx
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    let mut eq_nx = endpoint_query("missing-no-soa.example.com.");
+    eq_nx.address_family = AddressFamily::Ipv4Only;
+    let (mut m_nx, mut acts_nx) = env_nx.start_endpoints(eq_nx);
+    let nx_ans = loop {
+        if acts_nx.len() == 2
+            && matches!(acts_nx[0], LookupAction::EmitAnswer(_))
+            && matches!(acts_nx[1], LookupAction::Finish(_))
+        {
+            break expect_single_answer_and_finish(acts_nx);
+        }
+        let sent = take_single_query(acts_nx);
+        if let Some((rc, ans, auth)) = hierarchy.answer_chain_subquery(&sent.message) {
+            acts_nx = env_nx.respond(&mut m_nx, &sent, rc, ans, auth);
+        } else {
+            // Signed apex NSEC wrapping `example.com. -> example.com.` proves
+            // NXDOMAIN for any subdomain without including an SOA record.
+            let nsec = Record::new(
+                name("example.com."),
+                DnsClass::In,
+                120,
+                Rdata::Nsec(NsecRecord::from_types(
+                    name("example.com."),
+                    &[
+                        RecordType::Soa,
+                        RecordType::Ns,
+                        RecordType::Nsec,
+                        RecordType::Rrsig,
+                    ],
+                )),
+            );
+            let nsec_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&nsec),
+                hierarchy.expiration,
+            );
+            acts_nx = env_nx.respond(
+                &mut m_nx,
+                &sent,
+                Rcode::NxDomain,
+                Vec::new(),
+                vec![nsec, nsec_sig],
+            );
+        }
+    };
+    assert!(
+        matches!(nx_ans.outcome, EndpointOutcome::NxDomain),
+        "expected NxDomain, got {:?}",
+        nx_ans.outcome
+    );
+    assert_eq!(
+        nx_ans.valid_until, None,
+        "SOA-less Secure NXDOMAIN must remain uncached per RFC 2308 §3"
+    );
+    assert!(
+        env_nx
+            .cache
+            .lookup(
+                &CacheKey::global(name("missing-no-soa.example.com."), RecordType::A),
+                env_nx.now
+            )
+            .is_none()
+    );
+
+    // 2. `StagedAliasHop::Dname` MUST evict any stale/fresh cached `CNAME` at
+    //    `owner` so an old CNAME cannot survive a DNAME-only hop (RFC 6672 §2.4).
+    env_nx.cache.insert_positive(
+        CacheKey::global(name("sub.old.example.com."), RecordType::Cname),
+        PositiveEntryInput {
+            records: vec![cname_rr("sub.old.example.com.", 300, "stale.example.com.")],
+            chain_min_ttl: None,
+            meta: CacheEntryMeta {
+                responder: s1.addr,
+                trust_negative_responses: true,
+                authenticated_data: true,
+            },
+        },
+        env_nx.now,
+    );
+    let (mut m_dn, mut acts_dn) = env_nx.start_resolve(
+        ResolveRequest::new("alias.example.com.", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let dn_addrs = loop {
+        if acts_dn.len() == 1 && matches!(acts_dn[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_dn).unwrap();
+        }
+        let sent = take_single_query(acts_dn);
+        if let Some((rc, ans, auth)) = hierarchy.answer_chain_subquery(&sent.message) {
+            acts_dn = env_nx.respond(&mut m_dn, &sent, rc, ans, auth);
+        } else {
+            let cname = cname_rr("alias.example.com.", 120, "sub.old.example.com.");
+            let cname_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&cname),
+                hierarchy.expiration,
+            );
+            let dname = Record::new(
+                name("old.example.com."),
+                DnsClass::In,
+                120,
+                Rdata::Dname(name("new.example.com.")),
+            );
+            let dname_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&dname),
+                hierarchy.expiration,
+            );
+            let target_a = a_rr("sub.new.example.com.", 120, "192.0.2.88");
+            let target_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&target_a),
+                hierarchy.expiration,
+            );
+            acts_dn = env_nx.respond(
+                &mut m_dn,
+                &sent,
+                Rcode::NoError,
+                vec![cname, cname_sig, dname, dname_sig, target_a, target_sig],
+                Vec::new(),
+            );
+        }
+    };
+    assert_eq!(dn_addrs, vec!["192.0.2.88:443".parse().unwrap()]);
+    assert!(
+        env_nx
+            .cache
+            .lookup(
+                &CacheKey::global(name("sub.old.example.com."), RecordType::Cname),
+                env_nx.now
+            )
+            .is_none(),
+        "DNAME hop must evict pre-existing cached CNAME at the redirected owner"
+    );
+
+    // 3. `BoundaryPrefix` wildcard `CNAME` crossing into a split-DNS route MUST
+    //    strip out-of-scope malformed `Rdata::Unknown { rtype: Nsec }` in
+    //    Authority so it does not falsely fail with `OpaqueKnownRdata`.
+    let mut env_wc = TestEnv::new(true)
+        .with_servers(vec![s1.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env_wc.snapshot.config = env_wc
+        .snapshot
+        .config
+        .clone()
+        .with_domain_route(DomainRoute::new("corp.internal", [vpn_srv.clone()]).unwrap())
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_wc.machine_config = env_wc
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    let (mut m_wc, mut acts_wc) = env_wc.start_resolve(
+        ResolveRequest::new("w1.example.com.", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let wc_addrs = loop {
+        if acts_wc.len() == 1 && matches!(acts_wc[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_wc).unwrap();
+        }
+        let sent = take_single_query(acts_wc);
+        if sent.server.addr == s1.addr {
+            if let Some((rc, ans, auth)) = hierarchy.answer_chain_subquery(&sent.message) {
+                acts_wc = env_wc.respond(&mut m_wc, &sent, rc, ans, auth);
+            } else {
+                // Wildcard CNAME `*.example.com.` -> `target.corp.internal.`
+                // (RRSIG labels = 2 for `example.com.`), valid in-scope NSEC
+                // proving `w1.example.com.` does not exist, PLUS a malformed
+                // out-of-scope `Rdata::Unknown { rtype: Nsec }` at `corp.internal.`.
+                let wc_cname = cname_rr("w1.example.com.", 120, "target.corp.internal.");
+                let wc_sig = hierarchy.sign_rrset_with_labels(
+                    &name("example.com."),
+                    &hierarchy.example_key,
+                    std::slice::from_ref(&wc_cname),
+                    2,
+                    hierarchy.expiration,
+                );
+                let in_scope_nsec = Record::new(
+                    name("example.com."),
+                    DnsClass::In,
+                    120,
+                    Rdata::Nsec(NsecRecord::from_types(
+                        name("example.com."),
+                        &[
+                            RecordType::Soa,
+                            RecordType::Ns,
+                            RecordType::Nsec,
+                            RecordType::Rrsig,
+                        ],
+                    )),
+                );
+                let in_scope_nsec_sig = hierarchy.sign_rrset(
+                    &name("example.com."),
+                    &hierarchy.example_key,
+                    std::slice::from_ref(&in_scope_nsec),
+                    hierarchy.expiration,
+                );
+                let out_of_scope_malformed_nsec = Record::new(
+                    name("corp.internal."),
+                    DnsClass::In,
+                    120,
+                    Rdata::Unknown {
+                        rtype: RecordType::Nsec,
+                        data: vec![0x00],
+                    },
+                );
+                acts_wc = env_wc.respond(
+                    &mut m_wc,
+                    &sent,
+                    Rcode::NoError,
+                    vec![wc_cname, wc_sig],
+                    vec![
+                        in_scope_nsec,
+                        in_scope_nsec_sig,
+                        out_of_scope_malformed_nsec,
+                    ],
+                );
+            }
+        } else {
+            assert_eq!(sent.server.addr, vpn_srv.addr);
+            if sent.qname().to_lowercase() == name(".") && sent.qtype() == RecordType::Dnskey {
+                let (rc, ans, auth) = hierarchy.answer_chain_subquery(&sent.message).unwrap();
+                acts_wc = env_wc.respond(&mut m_wc, &sent, rc, ans, auth);
+            } else if sent.qname().to_lowercase() == name("internal.")
+                && sent.qtype() == RecordType::Ds
+            {
+                let nsec = Record::new(
+                    name("internal."),
+                    DnsClass::In,
+                    120,
+                    Rdata::Nsec(NsecRecord::from_types(
+                        name("zzz."),
+                        &[RecordType::Ns, RecordType::Nsec, RecordType::Rrsig],
+                    )),
+                );
+                let nsec_sig = hierarchy.sign_rrset(
+                    &name("."),
+                    &hierarchy.root_key,
+                    std::slice::from_ref(&nsec),
+                    hierarchy.expiration,
+                );
+                acts_wc = env_wc.respond(
+                    &mut m_wc,
+                    &sent,
+                    Rcode::NoError,
+                    Vec::new(),
+                    vec![nsec, nsec_sig],
+                );
+            } else {
+                acts_wc = env_wc.respond(
+                    &mut m_wc,
+                    &sent,
+                    Rcode::NoError,
+                    vec![a_rr("target.corp.internal.", 60, "10.0.0.9")],
+                    Vec::new(),
+                );
+            }
+        }
+    };
+    assert_eq!(wc_addrs, vec!["10.0.0.9:443".parse().unwrap()]);
+
+    // 4. RFC 6672 §3.1 `DNAME` + synthesized `CNAME` interactions:
+    //    (a) `DNAME (TTL=300)` + synthesized `CNAME (TTL=0)` derives `valid_until`
+    //        from `DNAME` TTL (`now + 300s`) without caching the `TTL=0` CNAME;
+    //    (b) `DNAME (TTL=60)` + synthesized `CNAME (TTL=3600)` clamps cached
+    //        `CNAME` TTL to `60s`;
+    //    (c) contradictory `DNAME` + mismatched `CNAME` is rejected even under
+    //        `DnssecPolicy::Disabled`.
+    let mut env_dname = TestEnv::new(true)
+        .with_servers(vec![s1.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+
+    let mut eq_ttl0 = endpoint_query("zero.old.example.com.");
+    eq_ttl0.address_family = AddressFamily::Ipv4Only;
+    let (mut m_ttl0, acts_ttl0) = env_dname.start_endpoints(eq_ttl0);
+    let q_ttl0 = take_single_query(acts_ttl0);
+    let acts_ttl0 = env_dname.respond(
+        &mut m_ttl0,
+        &q_ttl0,
+        Rcode::NoError,
+        vec![
+            Record::new(
+                name("old.example.com."),
+                DnsClass::In,
+                300,
+                Rdata::Dname(name("new.example.com.")),
+            ),
+            cname_rr("zero.old.example.com.", 0, "zero.new.example.com."),
+            a_rr("zero.new.example.com.", 300, "192.0.2.71"),
+        ],
+        Vec::new(),
+    );
+    let ans_ttl0 = expect_single_answer_and_finish(acts_ttl0);
+    assert_eq!(
+        ans_ttl0.valid_until,
+        Some(env_dname.now.plus(Duration::from_secs(300))),
+        "TTL=0 synthesized CNAME must not collapse chain valid_until to 0s"
+    );
+    assert!(
+        env_dname
+            .cache
+            .lookup(
+                &CacheKey::global(name("zero.old.example.com."), RecordType::Cname),
+                env_dname.now
+            )
+            .is_none(),
+        "TTL=0 synthesized CNAME must be discarded uncached per RFC 6672 §3.1"
+    );
+
+    let mut eq_clamp = endpoint_query("clamp.old.example.com.");
+    eq_clamp.address_family = AddressFamily::Ipv4Only;
+    let (mut m_clamp, acts_clamp) = env_dname.start_endpoints(eq_clamp);
+    let q_clamp = take_single_query(acts_clamp);
+    let acts_clamp = env_dname.respond(
+        &mut m_clamp,
+        &q_clamp,
+        Rcode::NoError,
+        vec![
+            Record::new(
+                name("old.example.com."),
+                DnsClass::In,
+                60,
+                Rdata::Dname(name("new.example.com.")),
+            ),
+            cname_rr("clamp.old.example.com.", 3600, "clamp.new.example.com."),
+            a_rr("clamp.new.example.com.", 300, "192.0.2.72"),
+        ],
+        Vec::new(),
+    );
+    let ans_clamp = expect_single_answer_and_finish(acts_clamp);
+    assert_eq!(
+        ans_clamp.valid_until,
+        Some(env_dname.now.plus(Duration::from_secs(60))),
+        "synthesized CNAME TTL must be clamped to governing DNAME TTL"
+    );
+
+    let (mut m_bad_dn, acts_bad_dn) = env_dname.start_resolve(
+        ResolveRequest::new("bad.old.example.com.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let q_bad_dn = take_single_query(acts_bad_dn);
+    let acts_bad_dn = env_dname.respond(
+        &mut m_bad_dn,
+        &q_bad_dn,
+        Rcode::NoError,
+        vec![
+            Record::new(
+                name("old.example.com."),
+                DnsClass::In,
+                60,
+                Rdata::Dname(name("new.example.com.")),
+            ),
+            cname_rr("bad.old.example.com.", 60, "evil.other.example."),
+            a_rr("evil.other.example.", 60, "192.0.2.73"),
+        ],
+        Vec::new(),
+    );
+    assert!(
+        expect_finish_addresses(acts_bad_dn).is_err(),
+        "contradictory DNAME + CNAME must be rejected even under DnssecPolicy::Disabled"
+    );
+
+    // 5. Encrypted `S1(DoH, untrusted_neg)` `Insecure` negative survives
+    //    plaintext `S2(UDP)` `SERVFAIL` under `DnssecPolicy::Validate` (matching
+    //    `Disabled + trust_ad`), while sibling encrypted `S2(DoH)` `SERVFAIL`
+    //    still fails closed.
+    let doh_untrusted = NameServer::new(
+        "192.0.2.53:443".parse().unwrap(),
+        NameServerProtocol::DoH {
+            endpoint: Arc::new(parse_doh_endpoint_url("https://s1.example/dns-query").unwrap()),
+        },
+    )
+    .with_trust_negative_responses(false);
+    let doh_trusted = NameServer::new(
+        "198.51.100.53:443".parse().unwrap(),
+        NameServerProtocol::DoH {
+            endpoint: Arc::new(parse_doh_endpoint_url("https://s2.example/dns-query").unwrap()),
+        },
+    );
+    let udp_trusted = NameServer::udp("198.51.100.53:53".parse().unwrap()).unwrap();
+
+    for (sibling, expect_servfail) in [(udp_trusted, false), (doh_trusted, true)] {
+        let mut env_enc = TestEnv::new(true)
+            .with_servers(vec![doh_untrusted.clone(), sibling.clone()])
+            .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+        env_enc.snapshot.config = env_enc
+            .snapshot
+            .config
+            .clone()
+            .with_attempts(1)
+            .with_dnssec(DnssecPolicy::Validate)
+            .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+        env_enc.machine_config = env_enc
+            .machine_config
+            .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+        let (mut m_enc, mut acts_enc) = env_enc.start_resolve(
+            ResolveRequest::new("ghost.unsigned.example.com.", 443)
+                .with_address_family(AddressFamily::Ipv4Only),
+        );
+        let res_enc = loop {
+            if acts_enc.len() == 1 && matches!(acts_enc[0], LookupAction::Finish(_)) {
+                break expect_finish_addresses(acts_enc);
+            }
+            let sent = take_single_query(acts_enc);
+            let (rc, ans, auth) =
+                if let Some(chain) = hierarchy.answer_chain_subquery(&sent.message) {
+                    chain
+                } else if sent.server.addr == doh_untrusted.addr {
+                    (
+                        Rcode::NxDomain,
+                        Vec::new(),
+                        vec![soa_rr("unsigned.example.com.", 60, 60)],
+                    )
+                } else {
+                    (Rcode::ServFail, Vec::new(), Vec::new())
+                };
+            if sent.transport.kind() == QueryTransportKind::DoH {
+                let pkt = encode_reply(&sent.message, rc, false, ans, auth);
+                m_enc.handle_event(
+                    LookupEvent::ExchangeDohResponse {
+                        id: sent.id,
+                        from: sent.server.addr,
+                        packet: &pkt,
+                        age_secs: 0,
+                        now: env_enc.now,
+                    },
+                    &mut env_enc.cache,
+                    &mut env_enc.tracker,
+                    &mut env_enc.rng,
+                    env_enc.wall_now,
+                );
+                acts_enc = drain_actions(&mut m_enc);
+            } else {
+                acts_enc = env_enc.respond(&mut m_enc, &sent, rc, ans, auth);
+            }
+        };
+        let err = res_enc.unwrap_err();
+        if expect_servfail {
+            assert!(
+                matches!(
+                    err.dns(),
+                    Some(DnsError::AllServersFailed { last_failure, .. })
+                        if matches!(**last_failure, DnsError::ServerRcode { rcode: 2 })
+                ),
+                "sibling encrypted SERVFAIL must fail closed over Insecure untrusted negative: {err:?}"
+            );
+        } else {
+            assert!(
+                !matches!(
+                    err.dns(),
+                    Some(DnsError::AllServersFailed { last_failure, .. })
+                        if matches!(**last_failure, DnsError::ServerRcode { rcode: 2 })
+                ),
+                "plaintext UDP SERVFAIL must not override TLS-authenticated DoH Insecure negative: {err:?}"
+            );
+        }
+    }
+
+    // 6. `ServerTracker` MUST NOT double-count failures when a pinned
+    //    `DS`/`DNSKEY` sub-query fails with `SERVFAIL`.
+    let mut env_trk = TestEnv::new(true)
+        .with_servers(vec![s1.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env_trk.snapshot.config = env_trk
+        .snapshot
+        .config
+        .clone()
+        .with_attempts(1)
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_trk.machine_config = env_trk
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    let (mut m_trk, mut acts_trk) = env_trk.start_resolve(
+        ResolveRequest::new("app.example.com.", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let trk_err = loop {
+        if acts_trk.len() == 1 && matches!(acts_trk[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_trk).unwrap_err();
+        }
+        let sent = take_single_query(acts_trk);
+        if sent.qtype() == RecordType::A {
+            let a = a_rr("app.example.com.", 60, "192.0.2.91");
+            let sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&a),
+                hierarchy.expiration,
+            );
+            acts_trk = env_trk.respond(&mut m_trk, &sent, Rcode::NoError, vec![a, sig], Vec::new());
+        } else {
+            // Fail the root DNSKEY sub-query with SERVFAIL once.
+            acts_trk = env_trk.respond(&mut m_trk, &sent, Rcode::ServFail, Vec::new(), Vec::new());
+        }
+    };
+    assert_eq!(
+        trk_err.dns().and_then(DnsError::dnssec_validation_kind),
+        Some(DnssecValidationKind::DnskeyAuthenticationFailed)
+    );
+    assert_eq!(
+        env_trk.tracker.health(&s1).unwrap().consecutive_failures,
+        1,
+        "sub-query transport failure must be counted once, not double-penalized"
+    );
+}
+
+#[test]
+fn dnssec_split_cname_dname_referrals_parent_delegation_nsec_deadline_and_attempt_budget() {
+    let hierarchy = MockSignedHierarchy::new();
+    let s1 = NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap();
+    let s2 = NameServer::udp("198.51.100.53:53".parse().unwrap()).unwrap();
+    let vpn_srv = NameServer::udp("203.0.113.53:53".parse().unwrap()).unwrap();
+
+    // 1. Signed split `CNAME` referral (`NOERROR`, signed `CNAME` in Answer,
+    //    empty Authority -> `ValidatedAnswerKind::CnameReferral`) MUST keep
+    //    chasing `target` instead of falsely settling as `Secure` `NoData`!
+    //    Same for signed split `DNAME` referral.
+    let mut env_ref = TestEnv::new(true)
+        .with_servers(vec![s1.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env_ref.snapshot.config = env_ref
+        .snapshot
+        .config
+        .clone()
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_ref.machine_config = env_ref
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    let (mut m_cname_ref, mut acts_cr) = env_ref.start_resolve(
+        ResolveRequest::new("split-alias.example.com.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let mut saw_target_query = false;
+    let cr_addrs = loop {
+        if acts_cr.len() == 1 && matches!(acts_cr[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_cr).unwrap();
+        }
+        let sent = take_single_query(acts_cr);
+        if let Some((rc, ans, auth)) = hierarchy.answer_chain_subquery(&sent.message) {
+            acts_cr = env_ref.respond(&mut m_cname_ref, &sent, rc, ans, auth);
+        } else if sent.qname().to_lowercase() == name("split-alias.example.com.") {
+            // Bare signed CNAME referral (no target A, no SOA, empty Authority).
+            let cname = cname_rr("split-alias.example.com.", 120, "split-target.example.com.");
+            let sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&cname),
+                hierarchy.expiration,
+            );
+            acts_cr = env_ref.respond(
+                &mut m_cname_ref,
+                &sent,
+                Rcode::NoError,
+                vec![cname, sig],
+                Vec::new(),
+            );
+        } else {
+            assert_eq!(
+                sent.qname().to_lowercase(),
+                name("split-target.example.com.")
+            );
+            saw_target_query = true;
+            let a = a_rr("split-target.example.com.", 120, "192.0.2.141");
+            let sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&a),
+                hierarchy.expiration,
+            );
+            acts_cr = env_ref.respond(
+                &mut m_cname_ref,
+                &sent,
+                Rcode::NoError,
+                vec![a, sig],
+                Vec::new(),
+            );
+        }
+    };
+    assert!(
+        saw_target_query,
+        "signed split CNAME referral must chase target"
+    );
+    assert_eq!(cr_addrs, vec!["192.0.2.141:443".parse().unwrap()]);
+
+    // Signed split `DNAME`-only referral (no target A, empty Authority).
+    let (mut m_dname_ref, mut acts_dr) = env_ref.start_resolve(
+        ResolveRequest::new("app.split-old.example.com.", 443)
+            .with_address_family(AddressFamily::Ipv4Only),
+    );
+    let mut saw_dname_target = false;
+    let dr_addrs = loop {
+        if acts_dr.len() == 1 && matches!(acts_dr[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_dr).unwrap();
+        }
+        let sent = take_single_query(acts_dr);
+        if let Some((rc, ans, auth)) = hierarchy.answer_chain_subquery(&sent.message) {
+            acts_dr = env_ref.respond(&mut m_dname_ref, &sent, rc, ans, auth);
+        } else if sent.qname().to_lowercase() == name("app.split-old.example.com.") {
+            let dname = Record::new(
+                name("split-old.example.com."),
+                DnsClass::In,
+                120,
+                Rdata::Dname(name("split-new.example.com.")),
+            );
+            let sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&dname),
+                hierarchy.expiration,
+            );
+            acts_dr = env_ref.respond(
+                &mut m_dname_ref,
+                &sent,
+                Rcode::NoError,
+                vec![dname, sig],
+                Vec::new(),
+            );
+        } else {
+            assert_eq!(
+                sent.qname().to_lowercase(),
+                name("app.split-new.example.com.")
+            );
+            saw_dname_target = true;
+            let a = a_rr("app.split-new.example.com.", 120, "192.0.2.142");
+            let sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&a),
+                hierarchy.expiration,
+            );
+            acts_dr = env_ref.respond(
+                &mut m_dname_ref,
+                &sent,
+                Rcode::NoError,
+                vec![a, sig],
+                Vec::new(),
+            );
+        }
+    };
+    assert!(
+        saw_dname_target,
+        "signed split DNAME referral must chase synthesized target"
+    );
+    assert_eq!(dr_addrs, vec!["192.0.2.142:443".parse().unwrap()]);
+
+    // 2. `BoundaryPrefix` wildcard `CNAME` (`*.example.com. CNAME target.a.example.com.`)
+    //    with split-DNS `DomainRoute("a.example.com")` and parent-zone delegation
+    //    `NSEC` (`a.example.com. NSEC z.example.com. NS DS NSEC RRSIG`, signed by
+    //    `example.com.`) covering `b.example.com.`: MUST preserve the parent-zone
+    //    delegation `NSEC` and its `example.com.` `RRSIG` so wildcard validation
+    //    succeeds `Secure` and chases `vpn_srv` cleanly (RFC 4035 §§2.3, 5.3.2)!
+    let mut env_del = TestEnv::new(true)
+        .with_servers(vec![s1.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env_del.snapshot.config = env_del
+        .snapshot
+        .config
+        .clone()
+        .with_domain_route(DomainRoute::new("a.example.com", [vpn_srv.clone()]).unwrap())
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_del.machine_config = env_del
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    let (mut m_del, mut acts_del) = env_del.start_resolve(
+        ResolveRequest::new("b.example.com.", 443).with_address_family(AddressFamily::Ipv4Only),
+    );
+    let del_addrs = loop {
+        if acts_del.len() == 1 && matches!(acts_del[0], LookupAction::Finish(_)) {
+            break expect_finish_addresses(acts_del).unwrap();
+        }
+        let sent = take_single_query(acts_del);
+        if sent.server.addr == s1.addr {
+            if let Some((rc, ans, auth)) = hierarchy.answer_chain_subquery(&sent.message) {
+                acts_del = env_del.respond(&mut m_del, &sent, rc, ans, auth);
+            } else {
+                let wc_cname = cname_rr("b.example.com.", 120, "target.a.example.com.");
+                let wc_sig = hierarchy.sign_rrset_with_labels(
+                    &name("example.com."),
+                    &hierarchy.example_key,
+                    std::slice::from_ref(&wc_cname),
+                    2,
+                    hierarchy.expiration,
+                );
+                // Parent-zone delegation NSEC owned by `a.example.com.` (NO SOA bit!)
+                // signed by `example.com.` covering `b.example.com.`.
+                let parent_deleg_nsec = Record::new(
+                    name("a.example.com."),
+                    DnsClass::In,
+                    120,
+                    Rdata::Nsec(NsecRecord::from_types(
+                        name("z.example.com."),
+                        &[
+                            RecordType::Ns,
+                            RecordType::Ds,
+                            RecordType::Nsec,
+                            RecordType::Rrsig,
+                        ],
+                    )),
+                );
+                let parent_deleg_sig = hierarchy.sign_rrset(
+                    &name("example.com."),
+                    &hierarchy.example_key,
+                    std::slice::from_ref(&parent_deleg_nsec),
+                    hierarchy.expiration,
+                );
+                acts_del = env_del.respond(
+                    &mut m_del,
+                    &sent,
+                    Rcode::NoError,
+                    vec![wc_cname, wc_sig],
+                    vec![parent_deleg_nsec, parent_deleg_sig],
+                );
+            }
+        } else {
+            assert_eq!(sent.server.addr, vpn_srv.addr);
+            if sent.qname().to_lowercase() == name("a.example.com.")
+                && sent.qtype() == RecordType::Ds
+            {
+                let nsec = Record::new(
+                    name("a.example.com."),
+                    DnsClass::In,
+                    120,
+                    Rdata::Nsec(NsecRecord::from_types(
+                        name("z.example.com."),
+                        &[RecordType::Ns, RecordType::Nsec, RecordType::Rrsig],
+                    )),
+                );
+                let sig = hierarchy.sign_rrset(
+                    &name("example.com."),
+                    &hierarchy.example_key,
+                    std::slice::from_ref(&nsec),
+                    hierarchy.expiration,
+                );
+                acts_del = env_del.respond(
+                    &mut m_del,
+                    &sent,
+                    Rcode::NoError,
+                    Vec::new(),
+                    vec![nsec, sig],
+                );
+            } else if let Some((rc, ans, auth)) = hierarchy.answer_chain_subquery(&sent.message) {
+                acts_del = env_del.respond(&mut m_del, &sent, rc, ans, auth);
+            } else {
+                acts_del = env_del.respond(
+                    &mut m_del,
+                    &sent,
+                    Rcode::NoError,
+                    vec![a_rr("target.a.example.com.", 60, "10.1.2.3")],
+                    Vec::new(),
+                );
+            }
+        }
+    };
+    assert_eq!(del_addrs, vec!["10.1.2.3:443".parse().unwrap()]);
+
+    // 3. `EndpointEmissionMode::WaitAllFamilies` + `expire_deadline`:
+    //    (a) When `A` validated `Secure` (buffered) and sibling `AAAA` is
+    //        waiting on OS `ProbeRoutes` (not mid-DNSSEC-validation), deadline
+    //        expiry MUST flush buffered `A` and finish `Ok(())`.
+    //    (b) When `A` validated `Secure` (buffered) and sibling `AAAA` is
+    //        actively mid-DNSSEC-validation (`ExchangePhase::Validating`),
+    //        deadline expiry MUST fail closed (`Err(Timeout)`) with zero emit.
+    //    (c) Under `DnssecPolicy::Validate` + `MdnsPolicy::Rfc6762`, dual-stack
+    //        `.local.` uses `Streaming` and emits `A` immediately on arrival.
+    let deadline_a = env_ref.now.plus(Duration::from_secs(2));
+    let (mut m_probe_dl, acts_probe_dl) = env_ref
+        .start_endpoints_with_deadline(endpoint_query("probe-dl.example.com."), Some(deadline_a));
+    let (q_a_pd, q_aaaa_pd) = take_dual_queries(acts_probe_dl, "probe-dl.example.com.");
+    let a_pd = a_rr("probe-dl.example.com.", 120, "192.0.2.150");
+    let a_pd_sig = hierarchy.sign_rrset(
+        &name("example.com."),
+        &hierarchy.example_key,
+        std::slice::from_ref(&a_pd),
+        hierarchy.expiration,
+    );
+    assert!(
+        env_ref
+            .respond(
+                &mut m_probe_dl,
+                &q_a_pd,
+                Rcode::NoError,
+                vec![a_pd, a_pd_sig],
+                Vec::new(),
+            )
+            .is_empty()
+    );
+    let aaaa_pd1 = aaaa_rr("probe-dl.example.com.", 120, "2001:db8::150");
+    let aaaa_pd2 = aaaa_rr("probe-dl.example.com.", 120, "2001:db8::151");
+    let aaaa_pd_sig = hierarchy.sign_rrset(
+        &name("example.com."),
+        &hierarchy.example_key,
+        &[aaaa_pd1.clone(), aaaa_pd2.clone()],
+        hierarchy.expiration,
+    );
+    let acts_probe_start = env_ref.respond(
+        &mut m_probe_dl,
+        &q_aaaa_pd,
+        Rcode::NoError,
+        vec![aaaa_pd1, aaaa_pd2, aaaa_pd_sig],
+        Vec::new(),
+    );
+    assert!(
+        matches!(
+            acts_probe_start.as_slice(),
+            [LookupAction::ProbeRoutes { .. }]
+        ),
+        "expected pending ProbeRoutes, got {acts_probe_start:?}"
+    );
+    env_ref.advance(Duration::from_secs(2));
+    let acts_pd_exp = env_ref.expire_deadline(&mut m_probe_dl);
+    assert!(
+        acts_pd_exp
+            .iter()
+            .any(|a| matches!(a, LookupAction::CancelRouteProbe { .. }))
+            && acts_pd_exp
+                .iter()
+                .any(|a| matches!(a, LookupAction::EmitAnswer(_)))
+            && matches!(
+                acts_pd_exp.last(),
+                Some(LookupAction::Finish(LookupResult::Endpoints(Ok(()))))
+            ),
+        "deadline during ProbeRoutes must flush validated buffered A and finish Ok(()): {acts_pd_exp:?}"
+    );
+
+    // (b) Sibling actively mid-DNSSEC-validation (`ExchangePhase::Validating`):
+    //     fresh uncached `example.com.` -> `AAAA` awaits `DNSKEY` sub-query.
+    let mut env_midval = TestEnv::new(true)
+        .with_servers(vec![s1.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env_midval.snapshot.config = env_midval
+        .snapshot
+        .config
+        .clone()
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env_midval.machine_config = env_midval
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+    // Seed cached A (so A buffers immediately) while AAAA must validate on wire.
+    env_midval.cache.insert_positive(
+        CacheKey::global(name("midval.example.com."), RecordType::A),
+        PositiveEntryInput {
+            records: vec![a_rr("midval.example.com.", 300, "192.0.2.155")],
+            chain_min_ttl: None,
+            meta: CacheEntryMeta {
+                responder: s1.addr,
+                trust_negative_responses: true,
+                authenticated_data: true,
+            },
+        },
+        env_midval.now,
+    );
+    let dl_midval = env_midval.now.plus(Duration::from_secs(2));
+    let (mut m_midval, acts_mv) = env_midval
+        .start_endpoints_with_deadline(endpoint_query("midval.example.com."), Some(dl_midval));
+    let q_mv_v6 = take_single_query(acts_mv);
+    let aaaa_mv = aaaa_rr("midval.example.com.", 120, "2001:db8::155");
+    let aaaa_mv_sig = hierarchy.sign_rrset(
+        &name("example.com."),
+        &hierarchy.example_key,
+        std::slice::from_ref(&aaaa_mv),
+        hierarchy.expiration,
+    );
+    let acts_mv_sub = env_midval.respond(
+        &mut m_midval,
+        &q_mv_v6,
+        Rcode::NoError,
+        vec![aaaa_mv, aaaa_mv_sig],
+        Vec::new(),
+    );
+    let q_mv_dnskey = take_single_query(acts_mv_sub);
+    assert_eq!(q_mv_dnskey.qtype(), RecordType::Dnskey);
+    env_midval.advance(Duration::from_secs(2));
+    let acts_mv_exp = env_midval.expire_deadline(&mut m_midval);
+    assert!(
+        !acts_mv_exp
+            .iter()
+            .any(|a| matches!(a, LookupAction::EmitAnswer(_))),
+        "deadline while sibling is mid-DNSSEC-validation must NOT leak buffered A: {acts_mv_exp:?}"
+    );
+    assert!(matches!(
+        acts_mv_exp.last(),
+        Some(LookupAction::Finish(LookupResult::Endpoints(Err(
+            AioductError::Timeout
+        ))))
+    ));
+
+    // (c) Dual-stack `.local.` under `Validate` + `MdnsPolicy::Rfc6762` streams `A` immediately.
+    let mut env_mdns = TestEnv::new(true)
+        .with_servers(vec![s1.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+    env_mdns.snapshot.config = env_mdns
+        .snapshot
+        .config
+        .clone()
+        .with_mdns(MdnsPolicy::Rfc6762)
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    let (mut m_mdns, acts_mdns) = env_mdns.start_endpoints(endpoint_query("printer.local."));
+    let (q_mdns_a, _q_mdns_aaaa) = take_dual_queries(acts_mdns, "printer.local.");
+    let pkt_mdns_a = encode_reply(
+        &q_mdns_a.message,
+        Rcode::NoError,
+        false,
+        vec![a_rr("printer.local.", 120, "169.254.1.5")],
+        Vec::new(),
+    );
+    m_mdns.handle_event(
+        LookupEvent::ExchangeMdnsResponse {
+            id: q_mdns_a.id,
+            from: "169.254.1.5:5353".parse().unwrap(),
+            scope_id: 0,
+            packet: &pkt_mdns_a,
+            now: env_mdns.now,
+        },
+        &mut env_mdns.cache,
+        &mut env_mdns.tracker,
+        &mut env_mdns.rng,
+        env_mdns.wall_now,
+    );
+    let acts_mdns_after = drain_actions(&mut m_mdns);
+    assert!(
+        acts_mdns_after
+            .iter()
+            .any(|a| matches!(a, LookupAction::EmitAnswer(_))),
+        "mDNS dual-stack EndpointQuery must stream immediately even under DnssecPolicy::Validate"
+    );
+
+    // 4. `ValidatedExchange` attempt-budget accounting: `[S1(dead), S2(Bogus)]`
+    //    with `attempts = 1` MUST NOT re-query dead `S1` (1 total query to `S1`,
+    //    immediate `DnsError::DnssecValidation`), and with `attempts = 2` MUST
+    //    query `S1` at most 2 total times (never 3).
+    for (attempts, expected_s1_queries) in [(1u8, 1usize), (2u8, 2usize)] {
+        let mut env_b = TestEnv::new(true)
+            .with_servers(vec![s1.clone(), s2.clone()])
+            .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+        env_b.snapshot.config = env_b
+            .snapshot
+            .config
+            .clone()
+            .with_attempts(attempts)
+            .with_dnssec(DnssecPolicy::Validate)
+            .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+        env_b.machine_config = env_b
+            .machine_config
+            .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+        let (mut m_b, mut acts_b) = env_b.start_resolve(
+            ResolveRequest::new("budget.example.com.", 443)
+                .with_address_family(AddressFamily::Ipv4Only),
+        );
+        let mut s1_queries = 0usize;
+        let err_b = loop {
+            if acts_b.len() == 1 && matches!(acts_b[0], LookupAction::Finish(_)) {
+                break expect_finish_addresses(acts_b).unwrap_err();
+            }
+            let sent = take_single_query(acts_b);
+            if sent.server.addr == s1.addr {
+                s1_queries += 1;
+                env_b.advance(Duration::from_secs(5));
+                acts_b = env_b.timeout(&mut m_b, sent.id);
+            } else if let Some((rc, ans, auth)) = hierarchy.answer_chain_subquery(&sent.message) {
+                acts_b = env_b.respond(&mut m_b, &sent, rc, ans, auth);
+            } else {
+                // Unsigned response in signed zone -> Bogus(MissingRrsig).
+                acts_b = env_b.respond(
+                    &mut m_b,
+                    &sent,
+                    Rcode::NoError,
+                    vec![a_rr("budget.example.com.", 60, "192.0.2.199")],
+                    Vec::new(),
+                );
+            }
+        };
+        assert_eq!(
+            s1_queries, expected_s1_queries,
+            "dead S1 must not exceed configured attempts={attempts}"
+        );
+        assert_eq!(
+            err_b.dns().and_then(DnsError::dnssec_validation_kind),
+            Some(DnssecValidationKind::MissingRrsig)
+        );
     }
 }

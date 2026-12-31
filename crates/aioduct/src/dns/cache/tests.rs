@@ -1,11 +1,15 @@
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
-use crate::core::time::MonoTime;
+use crate::core::time::{MonoTime, UnixTime};
 use crate::dns::config::NameServer;
-use crate::dns::wire::{Rdata, SoaRecord, SvcbRecord};
+use crate::dns::dnssec::{InsecureReason, ValidatedZoneKeys, VerifiedZoneUpdate, ZoneTrust};
+use crate::dns::wire::{
+    DNSKEY_FLAG_ZONE, DNSKEY_PROTOCOL_DNSSEC, DnskeyRecord, Rdata, SoaRecord, SvcbRecord,
+};
 
 fn name(s: &str) -> Name {
     Name::from_ascii(s).unwrap()
@@ -3022,4 +3026,405 @@ fn mdns_cache_scope_isolation_scope_id_and_nsec_negative_caching() {
     );
     min_cache.lru.assert_invariants();
     cache.lru.assert_invariants();
+}
+
+#[test]
+fn zone_trust_cache_enforces_scope_isolation_ttl_decrement_eviction_and_generation_clear() {
+    let t0 = MonoTime::ZERO;
+    let w0 = UnixTime::from_secs(1_700_000_000);
+    let key = DnskeyRecord {
+        flags: DNSKEY_FLAG_ZONE,
+        protocol: DNSKEY_PROTOCOL_DNSSEC,
+        algorithm: 15,
+        public_key: vec![0x42; 32],
+    };
+
+    // 1. Disabled cache (`max_entries == 0`) disables zone-trust caching too.
+    let mut disabled = DnsCache::new(DnsCacheConfig::default().with_max_entries(0));
+    disabled.insert_zone_trust(
+        &CacheScope::Global,
+        &[VerifiedZoneUpdate {
+            zone: name("example.com."),
+            class: DnsClass::In,
+            trust: ZoneTrust::Secure(ValidatedZoneKeys {
+                keys: Arc::from([key.clone()]),
+                ttl: 300,
+                sig_remaining_secs: 600,
+            }),
+        }],
+        t0,
+        w0,
+    );
+    assert_eq!(disabled.zone_trust_len(), 0);
+    assert!(
+        disabled
+            .zone_trust_snapshot(
+                &CacheScope::Global,
+                &name("example.com."),
+                DnsClass::In,
+                t0,
+                w0,
+            )
+            .get(&name("example.com."), DnsClass::In)
+            .is_none()
+    );
+
+    // 2. Scope isolation (`Global` vs `Route` vs `Mdns` rejected), zero-TTL
+    //    suppression, and monotonic + wall-clock decrement without clamping
+    //    `sig_remaining_secs` down to RRset TTL (RFC 4035 §§5.3.1, 5.3.3).
+    let mut cache = DnsCache::with_generation(DnsCacheConfig::default().with_max_entries(64), 1);
+    let route_scope = CacheScope::route("corp.internal").unwrap();
+    let updates = vec![
+        VerifiedZoneUpdate {
+            zone: name("."),
+            class: DnsClass::In,
+            trust: ZoneTrust::Secure(ValidatedZoneKeys {
+                keys: Arc::from([key.clone()]),
+                ttl: 100,
+                sig_remaining_secs: 600,
+            }),
+        },
+        VerifiedZoneUpdate {
+            zone: name("unsigned.example."),
+            class: DnsClass::In,
+            trust: ZoneTrust::Insecure {
+                reason: InsecureReason::UnsignedDelegation,
+                ttl: 50,
+            },
+        },
+        // Zero TTL must not be cached.
+        VerifiedZoneUpdate {
+            zone: name("ephemeral.example."),
+            class: DnsClass::In,
+            trust: ZoneTrust::Insecure {
+                reason: InsecureReason::UnsignedDelegation,
+                ttl: 0,
+            },
+        },
+    ];
+    // mDNS scope must never cache zone trust.
+    cache.insert_zone_trust(&CacheScope::Mdns, &updates, t0, w0);
+    assert_eq!(cache.zone_trust_len(), 0);
+
+    cache.insert_zone_trust(&CacheScope::Global, &updates, t0, w0);
+    assert_eq!(cache.zone_trust_len(), 2);
+
+    // Route scope is completely isolated from Global scope.
+    assert!(
+        cache
+            .zone_trust_snapshot(&route_scope, &name("corp.internal."), DnsClass::In, t0, w0)
+            .get(&name("."), DnsClass::In)
+            .is_none()
+    );
+    cache.insert_zone_trust(
+        &route_scope,
+        &[VerifiedZoneUpdate {
+            zone: name("corp.internal."),
+            class: DnsClass::In,
+            trust: ZoneTrust::Insecure {
+                reason: InsecureReason::NoTrustAnchor,
+                ttl: 80,
+            },
+        }],
+        t0,
+        w0,
+    );
+    assert_eq!(cache.zone_trust_len(), 3);
+
+    // At t0 + 30s: root had ttl=100, sig_remaining=600 -> `ttl` decrements to
+    // 70 while `sig_remaining_secs` stays at its true 570 (NOT clamped to 70!).
+    let t30 = t0.plus(Duration::from_secs(30));
+    let w30 = w0.checked_add(Duration::from_secs(30)).unwrap();
+    let snap_30 = cache.zone_trust_snapshot(
+        &CacheScope::Global,
+        &name("www.unsigned.example."),
+        DnsClass::In,
+        t30,
+        w30,
+    );
+    match snap_30.get(&name("."), DnsClass::In) {
+        Some(ZoneTrust::Secure(keys)) => {
+            assert_eq!(keys.ttl, 70);
+            assert_eq!(keys.sig_remaining_secs, 570);
+        }
+        other => panic!("expected Secure root zone trust, got {other:?}"),
+    }
+    // Verify shorter `sig_remaining_secs` (80 < 120 ttl) clamps cached TTL to 80
+    // while keeping `sig_remaining_secs = 80` (both 50 at +30s).
+    cache.insert_zone_trust(
+        &CacheScope::Global,
+        &[VerifiedZoneUpdate {
+            zone: name("short-sig.example."),
+            class: DnsClass::In,
+            trust: ZoneTrust::Secure(ValidatedZoneKeys {
+                keys: Arc::from([key.clone()]),
+                ttl: 120,
+                sig_remaining_secs: 80,
+            }),
+        }],
+        t0,
+        w0,
+    );
+    match cache
+        .zone_trust_snapshot(
+            &CacheScope::Global,
+            &name("short-sig.example."),
+            DnsClass::In,
+            t30,
+            w30,
+        )
+        .get(&name("short-sig.example."), DnsClass::In)
+    {
+        Some(ZoneTrust::Secure(keys)) => {
+            assert_eq!(keys.ttl, 50);
+            assert_eq!(keys.sig_remaining_secs, 50);
+        }
+        other => panic!("expected clamped short-sig zone trust, got {other:?}"),
+    }
+    // Verify OS suspend / forward NTP wall-clock jump (monotonic frozen at t0,
+    // wall clock advances past TTL) immediately evicts stale zone trust!
+    let w_suspend = w0.checked_add(Duration::from_secs(200)).unwrap();
+    assert!(
+        cache
+            .zone_trust_snapshot(
+                &CacheScope::Global,
+                &name("short-sig.example."),
+                DnsClass::In,
+                t0,
+                w_suspend,
+            )
+            .get(&name("."), DnsClass::In)
+            .is_none(),
+        "forward wall-clock jump across suspend/NTP must evict stale zone trust"
+    );
+    // Re-seed and verify backward NTP wall-clock step also evicts cached zone trust.
+    cache.insert_zone_trust(&CacheScope::Global, &updates, t0, w0);
+    let w_back = UnixTime::from_secs(w0.seconds() - 5);
+    assert!(
+        cache
+            .zone_trust_snapshot(&CacheScope::Global, &name("."), DnsClass::In, t0, w_back)
+            .get(&name("."), DnsClass::In)
+            .is_none(),
+        "backward wall-clock step must evict cached zone trust"
+    );
+
+    // Re-seed for remaining assertions.
+    cache.insert_zone_trust(&CacheScope::Global, &updates, t0, w0);
+    cache.insert_zone_trust(
+        &route_scope,
+        &[VerifiedZoneUpdate {
+            zone: name("corp.internal."),
+            class: DnsClass::In,
+            trust: ZoneTrust::Insecure {
+                reason: InsecureReason::NoTrustAnchor,
+                ttl: 80,
+            },
+        }],
+        t0,
+        w0,
+    );
+    assert!(matches!(
+        snap_30.get(&name("unsigned.example."), DnsClass::In),
+        Some(ZoneTrust::Insecure {
+            reason: InsecureReason::UnsignedDelegation,
+            ttl: 20
+        })
+    ));
+    assert!(snap_30.get(&name("corp.internal."), DnsClass::In).is_none());
+
+    // At t0 + 50s: `unsigned.example.` is expired and omitted from snapshot;
+    // `purge_expired` evicts it while keeping live entries.
+    let t50 = t0.plus(Duration::from_secs(50));
+    let w50 = w0.checked_add(Duration::from_secs(50)).unwrap();
+    let snap_50 = cache.zone_trust_snapshot(
+        &CacheScope::Global,
+        &name("www.unsigned.example."),
+        DnsClass::In,
+        t50,
+        w50,
+    );
+    assert!(
+        snap_50
+            .get(&name("unsigned.example."), DnsClass::In)
+            .is_none()
+    );
+    assert!(snap_50.get(&name("."), DnsClass::In).is_some());
+    cache.purge_expired(t50);
+    assert_eq!(cache.zone_trust_len(), 2);
+
+    // 3. `sync_generation` and `clear` flush all cached zone trust entries.
+    assert!(!cache.sync_generation(1));
+    assert_eq!(cache.zone_trust_len(), 2);
+    assert!(cache.sync_generation(2));
+    assert_eq!(cache.zone_trust_len(), 0);
+
+    // 4. Bounded LRU cap (`DEFAULT_MAX_ZONE_TRUST_ENTRIES = 256`) + ancestor
+    //    MRU promotion keeps hot root `"."` and `"example."` cached while 300
+    //    cold leaf zones churn through the LRU.
+    cache.insert_zone_trust(
+        &CacheScope::Global,
+        &[
+            VerifiedZoneUpdate {
+                zone: name("."),
+                class: DnsClass::In,
+                trust: ZoneTrust::Secure(ValidatedZoneKeys {
+                    keys: Arc::from([key.clone()]),
+                    ttl: 600,
+                    sig_remaining_secs: 600,
+                }),
+            },
+            VerifiedZoneUpdate {
+                zone: name("example."),
+                class: DnsClass::In,
+                trust: ZoneTrust::Secure(ValidatedZoneKeys {
+                    keys: Arc::from([key]),
+                    ttl: 600,
+                    sig_remaining_secs: 600,
+                }),
+            },
+        ],
+        t0,
+        w0,
+    );
+    for idx in 0..300 {
+        let leaf = name(&format!("z{idx}.example."));
+        // Promote `leaf`'s ancestor chain (`example.` and `.`) to MRU right
+        // before the 256-entry LRU cap overflows so hot ancestors stay pinned
+        // without O(N^2) snapshot rebuilds per insertion under Miri.
+        if idx == 200 {
+            let _ = cache.zone_trust_snapshot(&CacheScope::Global, &leaf, DnsClass::In, t0, w0);
+        }
+        cache.insert_zone_trust(
+            &CacheScope::Global,
+            &[VerifiedZoneUpdate {
+                zone: leaf,
+                class: DnsClass::In,
+                trust: ZoneTrust::Insecure {
+                    reason: InsecureReason::UnsignedDelegation,
+                    ttl: 600,
+                },
+            }],
+            t0,
+            w0,
+        );
+    }
+    assert_eq!(cache.zone_trust_len(), 256);
+    let hot_snap = cache.zone_trust_snapshot(
+        &CacheScope::Global,
+        &name("new.example."),
+        DnsClass::In,
+        t0,
+        w0,
+    );
+    assert!(
+        hot_snap.get(&name("."), DnsClass::In).is_some(),
+        "root zone trust must remain pinned at MRU across leaf churn"
+    );
+    assert!(
+        hot_snap.get(&name("example."), DnsClass::In).is_some(),
+        "hot enclosing TLD must remain pinned at MRU across leaf churn"
+    );
+    cache.clear();
+    assert_eq!(cache.zone_trust_len(), 0);
+
+    // 5. RFC 4035 §5.3.3: `min_positive_ttl` MUST NOT extend a positive entry
+    //    past an explicit RRSIG `chain_min_ttl` ceiling (neither for `Secure`
+    //    nor for `Insecure` answers preceded by signed CNAME/DNAME hops).
+    let mut min_ttl_cache = DnsCache::new(
+        DnsCacheConfig::default()
+            .with_max_entries(16)
+            .with_min_positive_ttl(Duration::from_secs(60)),
+    );
+    let rrsig_key = CacheKey::global(name("signed-short.example."), RecordType::A);
+    assert_eq!(
+        min_ttl_cache.insert_positive(
+            rrsig_key.clone(),
+            positive_input(
+                vec![a_record(
+                    "signed-short.example.",
+                    300,
+                    Ipv4Addr::new(192, 0, 2, 42),
+                )],
+                Some(12),
+                meta("1.1.1.1:53", true, true),
+            ),
+            t0,
+        ),
+        CacheInsertOutcome::Cached {
+            valid_until: t0.plus(Duration::from_secs(12)),
+        }
+    );
+    let signed_to_insecure_key =
+        CacheKey::global(name("signed-cname-target.example."), RecordType::A);
+    assert_eq!(
+        min_ttl_cache.insert_positive(
+            signed_to_insecure_key,
+            positive_input(
+                vec![a_record(
+                    "signed-cname-target.example.",
+                    300,
+                    Ipv4Addr::new(192, 0, 2, 43),
+                )],
+                Some(15),
+                meta("1.1.1.1:53", true, false),
+            ),
+            t0,
+        ),
+        CacheInsertOutcome::Cached {
+            valid_until: t0.plus(Duration::from_secs(15)),
+        }
+    );
+    assert_eq!(
+        min_ttl_cache.insert_positive(
+            rrsig_key,
+            positive_input(
+                vec![a_record(
+                    "signed-short.example.",
+                    300,
+                    Ipv4Addr::new(192, 0, 2, 42),
+                )],
+                Some(0),
+                meta("1.1.1.1:53", true, true),
+            ),
+            t0,
+        ),
+        CacheInsertOutcome::NotCachedZeroTtl
+    );
+
+    // 6. RFC 2308 §5 / RFC 4035 §5.2: `ZoneTrust::Insecure` derives from
+    //    negative DS proofs and must be capped at `max_negative_ttl` (default
+    //    300s), never `max_positive_ttl` (24h).
+    let mut neg_cap_cache = DnsCache::new(
+        DnsCacheConfig::default()
+            .with_max_entries(16)
+            .with_max_negative_ttl(Duration::from_secs(300)),
+    );
+    neg_cap_cache.insert_zone_trust(
+        &CacheScope::Global,
+        &[VerifiedZoneUpdate {
+            zone: name("unsigned-long.example."),
+            class: DnsClass::In,
+            trust: ZoneTrust::Insecure {
+                reason: InsecureReason::UnsignedDelegation,
+                ttl: 3600,
+            },
+        }],
+        t0,
+        w0,
+    );
+    assert_eq!(
+        neg_cap_cache
+            .zone_trust_snapshot(
+                &CacheScope::Global,
+                &name("www.unsigned-long.example."),
+                DnsClass::In,
+                t0,
+                w0,
+            )
+            .get(&name("unsigned-long.example."), DnsClass::In),
+        Some(&ZoneTrust::Insecure {
+            reason: InsecureReason::UnsignedDelegation,
+            ttl: 300,
+        })
+    );
 }

@@ -461,6 +461,11 @@ fn dns_error_code(error: &crate::dns::DnsError) -> ErrorCode {
             // Error registry, NOT the numeric DNS RCODE.
             info_code: None,
         },
+        DnsError::DnssecValidation(_) => ErrorCode::DnsError {
+            rcode: Some("SERVFAIL".to_owned()),
+            // RFC 8914 §4.7 Extended DNS Error code 6: DNSSEC Bogus.
+            info_code: Some(6),
+        },
         DnsError::Wire(_)
         | DnsError::MalformedResponse(_)
         | DnsError::ResponseMismatch(_)

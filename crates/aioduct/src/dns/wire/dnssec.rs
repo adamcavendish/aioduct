@@ -58,7 +58,7 @@ pub(crate) enum TypeBitMapsPolicy {
 }
 
 /// DNS Public Key (`DNSKEY`, `TYPE48`, RFC 4034 §2) record payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DnskeyRecord {
     /// 16-bit Flags field (bit 7 = Zone Key `0x0100`, bit 8 = Revoke `0x0080`,
     /// bit 15 = SEP `0x0001`).
@@ -163,7 +163,7 @@ impl DnskeyRecord {
 }
 
 /// Delegation Signer (`DS`, `TYPE43`, RFC 4034 §5) record payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct DsRecord {
     /// Key Tag of the referenced child zone `DNSKEY` RR (RFC 4034 §5.1.1).
     pub(crate) key_tag: u16,

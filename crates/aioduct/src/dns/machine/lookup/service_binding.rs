@@ -11,19 +11,23 @@
 use std::collections::BTreeMap;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::time::Duration;
 
 use super::family::{
-    StepContext, cache_mdns_nsec_negative_and_valid_until, cache_positive_and_valid_until,
-    cname_loop_error, conflicting_cname_error, extract_cached_cname_target,
-    inconsistent_response_error, is_dnssec_record_type, lookup_fresh_or_stale, resolve_route,
-    route_scope_for,
+    AliasRedirection, CacheCommitCtx, DnameMode, StagedAliasHop, StepContext,
+    build_cache_entry_meta, cache_mdns_nsec_negative_and_valid_until,
+    cache_positive_and_valid_until, cname_loop_error, commit_staged_alias_hop,
+    conflicting_cname_error, crosses_resolution_boundary, extract_cached_cname_target,
+    inconsistent_response_error, is_dnssec_record_type, lookup_fresh_or_stale,
+    resolve_alias_redirection, resolve_route, route_scope_for,
 };
 use super::plan::{
     is_localhost, is_onion, lookup_hosts_raw_candidates, normalize_lookup_order,
     onion_forbidden_error, parse_ip_literal, plan_candidates,
 };
-use super::{DnssecPolicy, ExchangeId, LookupServiceBindingAnswer, MAX_CNAME_HOPS};
+use super::validated_exchange::{
+    ValidatedExchange, ValidatedExchangeAction, ValidatedExchangeResponse, ValidatedSecurity,
+};
+use super::{ExchangeId, LookupServiceBindingAnswer, MAX_CNAME_HOPS};
 use crate::AioductError;
 use crate::core::entropy::SplitMix64;
 use crate::core::time::MonoTime;
@@ -33,9 +37,7 @@ use crate::dns::cache::{
     NegativeEntryInput, NegativeKind, PositiveEntryInput, select_negative_soa,
 };
 use crate::dns::config::{DnsConfig, LookupSource, NameServer, SystemConfigSnapshot};
-use crate::dns::machine::exchange::{
-    DnsRng, ExchangeAction, ExchangeEvent, ExchangeMachine, ExchangeResponse, QueryTransport,
-};
+use crate::dns::machine::exchange::{DnsRng, ExchangeEvent, QueryTransport};
 use crate::dns::mdns::{
     is_ipv6_link_local, mdns_nsec_contradicts_answer, mdns_nsec_negative_proof_ttl,
 };
@@ -109,14 +111,6 @@ pub(super) enum ServiceBindingProgress {
     Fatal(AioductError),
 }
 
-#[derive(Debug)]
-struct ActiveServiceExchange {
-    id: ExchangeId,
-    machine: ExchangeMachine,
-    scope: CacheScope,
-    attempt_deadline: MonoTime,
-}
-
 #[derive(Clone, Debug, Default)]
 struct EphemeralTargetAddrs {
     v6: Vec<Ipv6Addr>,
@@ -125,6 +119,7 @@ struct EphemeralTargetAddrs {
 
 enum SvcbOwnerStep {
     Cname { target: Name, records: Vec<Record> },
+    Dname { target: Name, ttl_secs: u32 },
     Svcb { records: Vec<Record> },
     MalformedSvcb,
     None,
@@ -140,12 +135,6 @@ enum CnameAdvance {
     Advanced,
     ChainLimitFallback,
     Error(AioductError),
-}
-
-struct StagedCnameHop {
-    owner: Name,
-    next_owner: Name,
-    records: Vec<Record>,
 }
 
 /// Validate `(host, port, scheme)` and compute either an immediate local
@@ -336,7 +325,7 @@ pub(super) struct ServiceBindingTask {
     /// multi-hop SVCB steps stay strictly within `GetrandomDnsRng`'s prefill
     /// budget.
     local_prng: Option<SplitMix64>,
-    active: Option<ActiveServiceExchange>,
+    active: Option<ValidatedExchange>,
 }
 
 impl ServiceBindingTask {
@@ -360,15 +349,19 @@ impl ServiceBindingTask {
     }
 
     pub(super) fn active_id(&self) -> Option<ExchangeId> {
-        self.active.as_ref().map(|active| active.id)
+        self.active.as_ref().and_then(ValidatedExchange::active_id)
     }
 
     pub(super) fn active_deadline(&self) -> Option<MonoTime> {
-        self.active.as_ref().map(|active| active.attempt_deadline)
+        self.active
+            .as_ref()
+            .and_then(ValidatedExchange::active_deadline)
     }
 
     pub(super) fn cancel_active(&mut self) -> Option<ExchangeId> {
-        self.active.take().map(|active| active.id)
+        self.active
+            .take()
+            .and_then(|mut active| active.cancel_active())
     }
 
     /// Synchronously advances through special-use domain guards, `DnsCache`
@@ -401,7 +394,7 @@ impl ServiceBindingTask {
                 match entry {
                     CacheEntry::Positive(pos) => {
                         self.record_dns_hop_auth(
-                            ctx.dns_config.options.trust_ad && pos.authenticated_data,
+                            ctx.dns_config.trusts_authenticated_data() && pos.authenticated_data,
                         );
                         self.clamp_valid_until(pos.valid_until);
                         match self.handle_answer_svcb_rrset(&pos.records, None, &scope, ctx, now) {
@@ -416,7 +409,7 @@ impl ServiceBindingTask {
                     }
                     CacheEntry::Negative(neg) if neg.trust_negative_responses => {
                         self.record_dns_hop_auth(
-                            ctx.dns_config.options.trust_ad && neg.authenticated_data,
+                            ctx.dns_config.trusts_authenticated_data() && neg.authenticated_data,
                         );
                         self.clamp_valid_until(neg.valid_until);
                         let answer = if neg.kind == NegativeKind::NxDomain {
@@ -451,7 +444,7 @@ impl ServiceBindingTask {
                 match extract_cached_cname_target(&pos.records, &self.current_owner) {
                     Ok(Some(target)) => {
                         self.record_dns_hop_auth(
-                            ctx.dns_config.options.trust_ad && pos.authenticated_data,
+                            ctx.dns_config.trusts_authenticated_data() && pos.authenticated_data,
                         );
                         match self.advance_cname(target, pos.valid_until) {
                             CnameAdvance::Advanced => continue,
@@ -484,7 +477,7 @@ impl ServiceBindingTask {
             //    the entire remaining chain resolves cleanly to a ServiceMode
             //    RRset; partial/dangling or cross-origin entries leave `self`
             //    untouched and fall through to an authoritative wire query.
-            if self.alias_hops > 0 {
+            if self.alias_hops > 0 && !ctx.dns_config.dnssec_validates_scope(&scope) {
                 match self.try_staged_cached_additional_chain(ctx, now) {
                     Ok(Some(answer)) => {
                         return ServiceBindingProgress::Settled(
@@ -498,38 +491,29 @@ impl ServiceBindingTask {
                 }
             }
 
-            // 4. Cache miss: issue an ExchangeMachine query for
+            // 4. Cache miss: issue a `ValidatedExchange` query for
             //    `(current_owner, self.qtype, IN)` (RFC 9460 §§2.4.2, 6).
             //= references/rfc/rfc9460.txt#section-6
             //# When following an AliasMode record (Section 2.4.2) of RR type $T, the
             //# follow-up query to the TargetName MUST also be for type $T.
-            let mut exchange_cfg = ctx.machine_config.exchange.clone();
-            exchange_cfg.options = ctx.dns_config.options.clone();
-            if let Some(timeout) = route_timeout {
-                exchange_cfg.options.timeout = timeout;
-            }
-            let mut machine = ExchangeMachine::new(
+            let (active, action) = ValidatedExchange::start(
                 self.current_owner.clone(),
                 self.qtype,
-                DnsClass::In,
+                scope.clone(),
                 servers,
-                exchange_cfg,
-                ctx.deadline,
+                route_timeout,
+                ctx,
+                now,
             );
-            match machine.start(ctx.tracker, ctx.rng, now) {
-                ExchangeAction::SendQuery {
+            match action {
+                ValidatedExchangeAction::SendQuery {
+                    id,
                     server,
                     transport,
                     packet,
                     deadline,
                 } => {
-                    let id = ctx.alloc_exchange_id();
-                    self.active = Some(ActiveServiceExchange {
-                        id,
-                        machine,
-                        scope,
-                        attempt_deadline: deadline,
-                    });
+                    self.active = active;
                     return ServiceBindingProgress::SendQuery {
                         id,
                         server,
@@ -538,11 +522,18 @@ impl ServiceBindingTask {
                         deadline,
                     };
                 }
-                ExchangeAction::Complete(result) => {
-                    let err = match result {
-                        Err(err) => err,
-                        Ok(_) => DnsError::NoNameServers,
-                    };
+                ValidatedExchangeAction::Complete(Ok(response)) => {
+                    match self.process_exchange_response(response, scope, ctx, now) {
+                        SvcbStepOutcome::Continue => continue,
+                        SvcbStepOutcome::Settled(settlement) => {
+                            return ServiceBindingProgress::Settled(settlement);
+                        }
+                        SvcbStepOutcome::Fatal(err) => {
+                            return ServiceBindingProgress::Fatal(err);
+                        }
+                    }
+                }
+                ValidatedExchangeAction::Complete(Err(err)) => {
                     return self.handle_exchange_error(err, ctx, now);
                 }
             }
@@ -557,31 +548,27 @@ impl ServiceBindingTask {
         ctx: &mut StepContext<'_, R>,
     ) -> Option<ServiceBindingProgress> {
         let active = self.active.as_mut()?;
-        let action = active.machine.handle_event(event, ctx.tracker, ctx.rng)?;
+        let action = active.handle_event(event, now, ctx)?;
 
         match action {
-            ExchangeAction::SendQuery {
+            ValidatedExchangeAction::SendQuery {
+                id,
                 server,
                 transport,
                 packet,
                 deadline,
-            } => {
-                let new_id = ctx.alloc_exchange_id();
-                active.id = new_id;
-                active.attempt_deadline = deadline;
-                Some(ServiceBindingProgress::SendQuery {
-                    id: new_id,
-                    server,
-                    transport,
-                    packet,
-                    deadline,
-                })
-            }
-            ExchangeAction::Complete(result) => {
-                let finished = self.active.take()?;
+            } => Some(ServiceBindingProgress::SendQuery {
+                id,
+                server,
+                transport,
+                packet,
+                deadline,
+            }),
+            ValidatedExchangeAction::Complete(result) => {
+                let scope = self.active.take()?.into_scope();
                 match result {
                     Ok(response) => {
-                        match self.process_exchange_response(response, finished.scope, ctx, now) {
+                        match self.process_exchange_response(response, scope, ctx, now) {
                             SvcbStepOutcome::Continue => Some(self.start_or_continue(ctx, now)),
                             SvcbStepOutcome::Settled(settlement) => {
                                 Some(ServiceBindingProgress::Settled(settlement))
@@ -597,34 +584,32 @@ impl ServiceBindingTask {
 
     fn process_exchange_response<R: DnsRng + ?Sized>(
         &mut self,
-        response: ExchangeResponse,
+        validated: ValidatedExchangeResponse,
         response_scope: CacheScope,
         ctx: &mut StepContext<'_, R>,
         now: MonoTime,
     ) -> SvcbStepOutcome {
-        let DnssecPolicy::Unchecked = ctx.machine_config.dnssec_policy;
+        let ValidatedExchangeResponse { response, security } = validated;
+        let ttl_cap_secs = security.ttl_cap_secs();
+        let allow_additional_glue = !ctx.dns_config.dnssec_validates_scope(&response_scope);
 
-        let meta = CacheEntryMeta {
-            responder: response.responder_addr,
-            trust_negative_responses: response.server.trust_negative_responses,
-            authenticated_data: response_scope != CacheScope::Mdns
-                && ctx.dns_config.options.trust_ad
-                && response.message.header.ad,
-        };
+        let meta = build_cache_entry_meta(&response, security, &response_scope, ctx.dns_config);
         let rcode = response.message.rcode();
         let mut probe_owner = self.current_owner.clone();
-        let mut staged_hops: Vec<StagedCnameHop> = Vec::new();
+        let mut staged_hops: Vec<StagedAliasHop> = Vec::new();
         let mut terminal_svcb: Option<Vec<Record>> = None;
         let mut malformed_answer_svcb = false;
         let mut crossed_boundary = false;
 
-        // Validate all in-packet Answer CNAME hops and terminal SVCB/HTTPS
-        // RRset before mutating `ctx.cache` or `self`.
+        // Validate all in-packet Answer CNAME / DNAME hops and terminal
+        // SVCB/HTTPS RRset before mutating `ctx.cache` or `self`.
+        let dname_mode = DnameMode::for_scope(&response_scope);
         loop {
             let step = match extract_svcb_owner_step(
                 &response.message.answers,
                 &probe_owner,
                 self.qtype,
+                dname_mode,
             ) {
                 Ok(step) => step,
                 Err(err) => return SvcbStepOutcome::Settled(ServiceBindingSettlement::Failed(err)),
@@ -643,18 +628,47 @@ impl ServiceBindingTask {
                             inconsistent_response_error(),
                         ));
                     }
-                    match self.validate_staged_cname(&probe_owner, &staged_hops, &target) {
+                    match self.validate_staged_alias(&probe_owner, &staged_hops, &target) {
                         Ok(next_owner) => {
                             let owner = mem::replace(&mut probe_owner, next_owner.clone());
-                            staged_hops.push(StagedCnameHop {
+                            staged_hops.push(StagedAliasHop::Cname {
                                 owner,
                                 next_owner,
                                 records,
                             });
-                            if is_onion(&probe_owner)
-                                || is_localhost(&probe_owner)
-                                || route_scope_for(ctx.dns_config, &probe_owner) != response_scope
-                            {
+                            if crosses_resolution_boundary(
+                                ctx.dns_config,
+                                &response_scope,
+                                &probe_owner,
+                            ) {
+                                crossed_boundary = true;
+                                break;
+                            }
+                        }
+                        Err(CnameValidationRejection::ChainLimitFallback) => {
+                            return SvcbStepOutcome::Settled(ServiceBindingSettlement::Resolved(
+                                LookupServiceBindingAnswer::empty(),
+                            ));
+                        }
+                        Err(CnameValidationRejection::HardError(err)) => {
+                            return SvcbStepOutcome::Settled(ServiceBindingSettlement::Failed(err));
+                        }
+                    }
+                }
+                SvcbOwnerStep::Dname { target, ttl_secs } => {
+                    match self.validate_staged_alias(&probe_owner, &staged_hops, &target) {
+                        Ok(next_owner) => {
+                            let owner = mem::replace(&mut probe_owner, next_owner.clone());
+                            staged_hops.push(StagedAliasHop::Dname {
+                                owner,
+                                next_owner,
+                                ttl_secs,
+                            });
+                            if crosses_resolution_boundary(
+                                ctx.dns_config,
+                                &response_scope,
+                                &probe_owner,
+                            ) {
                                 crossed_boundary = true;
                                 break;
                             }
@@ -710,21 +724,18 @@ impl ServiceBindingTask {
             )));
         }
 
-        // Commit validated Answer CNAME hops to cache (Answer rank) and state.
+        let commit = CacheCommitCtx {
+            scope: &response_scope,
+            ttl_cap_secs,
+            meta,
+            now,
+        };
+
+        // Commit validated Answer CNAME / DNAME hops to cache (Answer rank) and state.
         let advanced_in_packet = !staged_hops.is_empty();
         for hop in staged_hops {
-            let link_valid_until = cache_positive_and_valid_until(
-                ctx.cache,
-                &hop.owner,
-                RecordType::Cname,
-                response_scope.clone(),
-                hop.records,
-                meta,
-                now,
-            );
-            ctx.cache
-                .invalidate_non_cname_for_owner(&hop.owner, &response_scope);
-            self.commit_cname_advance(hop.next_owner, link_valid_until);
+            let (next_owner, link_valid_until) = commit_staged_alias_hop(hop, ctx.cache, &commit);
+            self.commit_alias_advance(next_owner, link_valid_until);
         }
 
         if malformed_answer_svcb {
@@ -762,10 +773,8 @@ impl ServiceBindingTask {
                 ctx.cache,
                 &self.current_owner,
                 self.qtype,
-                response_scope.clone(),
                 records.clone(),
-                meta,
-                now,
+                &commit,
             );
             ctx.cache.invalidate(&CacheKey::new(
                 self.current_owner.clone(),
@@ -776,7 +785,7 @@ impl ServiceBindingTask {
 
             return self.handle_answer_svcb_rrset(
                 &records,
-                Some(&mut additional_ctx),
+                allow_additional_glue.then_some(&mut additional_ctx),
                 &response_scope,
                 ctx,
                 now,
@@ -801,11 +810,10 @@ impl ServiceBindingTask {
             }
             return SvcbStepOutcome::Settled(self.finalize_negative(
                 NegativeKind::NxDomain,
-                response_scope,
                 soa,
-                meta,
+                security,
+                &commit,
                 ctx,
-                now,
             ));
         }
 
@@ -816,15 +824,17 @@ impl ServiceBindingTask {
         };
 
         if advanced_in_packet
-            && mdns_nsec_ttl.is_none()
-            && (soa.is_none() || !meta.trust_negative_responses)
+            && (security.is_cname_referral()
+                || (!security.is_secure()
+                    && mdns_nsec_ttl.is_none()
+                    && (soa.is_none() || !meta.trust_negative_responses)))
         {
-            // Split CNAME reply without a trusted enclosing SOA (or mDNS NSEC)
-            // for the terminal target: chase the target explicitly so normal
-            // untrusted-negative failover runs on the target.
+            // Split CNAME/DNAME referral (including cryptographically
+            // authenticated referrals without a target RRset or denial proof)
+            // or untrusted negative: chase the target explicitly.
             return SvcbStepOutcome::Continue;
         }
-        if self.alias_hops > 0 {
+        if self.alias_hops > 0 && allow_additional_glue {
             // RFC 1034 §3.6.2: `current_owner` just returned NODATA,
             // proving it is not a CNAME — harvest direct A/AAAA glue
             // only (never follow a contradictory Additional CNAME at
@@ -869,11 +879,10 @@ impl ServiceBindingTask {
         }
         SvcbStepOutcome::Settled(self.finalize_negative(
             NegativeKind::NoData,
-            response_scope,
             soa,
-            meta,
+            security,
+            &commit,
             ctx,
-            now,
         ))
     }
 
@@ -983,7 +992,12 @@ impl ServiceBindingTask {
                         // when Additional carries neither an unvalidated CNAME
                         // nor a malformed SVCB/HTTPS record at `next_owner`.
                         if matches!(
-                            extract_svcb_owner_step(add_ctx.additionals, &next_owner, self.qtype),
+                            extract_svcb_owner_step(
+                                add_ctx.additionals,
+                                &next_owner,
+                                self.qtype,
+                                DnameMode::Disallow,
+                            ),
                             Ok(SvcbOwnerStep::None)
                         ) {
                             self.harvest_direct_additional_addresses_for_target(
@@ -1132,7 +1146,10 @@ impl ServiceBindingTask {
                 .cloned()
             {
                 let is_answer = matches!(pos.rank, CacheRank::Answer);
-                if !is_answer && ctx.cache.has_fresh_answer_rank_conflict(&target_key, now) {
+                if !is_answer
+                    && (ctx.dns_config.dnssec_validates_scope(&scope)
+                        || ctx.cache.has_fresh_answer_rank_conflict(&target_key, now))
+                {
                     return Ok(None);
                 }
                 let (alias_recs, service_recs) = partition_svcb_records(self.qtype, &pos.records);
@@ -1176,7 +1193,10 @@ impl ServiceBindingTask {
                 return Ok(None);
             };
             let is_answer = matches!(pos.rank, CacheRank::Answer);
-            if !is_answer && ctx.cache.has_fresh_answer_rank_conflict(&cname_key, now) {
+            if !is_answer
+                && (ctx.dns_config.dnssec_validates_scope(&scope)
+                    || ctx.cache.has_fresh_answer_rank_conflict(&cname_key, now))
+            {
                 return Ok(None);
             }
             let Ok(Some(target)) = extract_cached_cname_target(&pos.records, &cursor.owner) else {
@@ -1198,7 +1218,7 @@ impl ServiceBindingTask {
 
         for (key, valid_until, hop_ad) in staged_keys {
             let _ = ctx.cache.lookup_for_origin(&key, &origin, now);
-            self.record_dns_hop_auth(ctx.dns_config.options.trust_ad && hop_ad);
+            self.record_dns_hop_auth(ctx.dns_config.trusts_authenticated_data() && hop_ad);
             self.clamp_valid_until(valid_until);
         }
         cursor.commit_into(self);
@@ -1239,8 +1259,12 @@ impl ServiceBindingTask {
                 return Ok(None);
             }
 
-            let Ok(step) = extract_svcb_owner_step(add_ctx.additionals, &cursor.owner, self.qtype)
-            else {
+            let Ok(step) = extract_svcb_owner_step(
+                add_ctx.additionals,
+                &cursor.owner,
+                self.qtype,
+                DnameMode::Disallow,
+            ) else {
                 return Ok(None);
             };
 
@@ -1295,7 +1319,9 @@ impl ServiceBindingTask {
                         return Ok(None);
                     }
                 }
-                SvcbOwnerStep::MalformedSvcb | SvcbOwnerStep::None => return Ok(None),
+                SvcbOwnerStep::Dname { .. }
+                | SvcbOwnerStep::MalformedSvcb
+                | SvcbOwnerStep::None => return Ok(None),
             }
         };
 
@@ -1742,11 +1768,15 @@ impl ServiceBindingTask {
                 cache,
                 now,
             );
+            let allow_unvalidated_glue =
+                !dns_config.dnssec_validates_scope(&route_scope_for(dns_config, &target_name));
             let eph_owner = cached
                 .followed_answer_cname
                 .as_ref()
                 .unwrap_or(&target_name);
-            let ephemeral = self.get_ephemeral_target(eph_owner);
+            let ephemeral = allow_unvalidated_glue
+                .then(|| self.get_ephemeral_target(eph_owner))
+                .flatten();
 
             let mut merged = Vec::new();
             if !dns_config.options.no_aaaa {
@@ -1763,7 +1793,7 @@ impl ServiceBindingTask {
                             push_unique_ip(&mut merged, IpAddr::V6(v6));
                         }
                     }
-                } else if !cached.answer_neg_v6 {
+                } else if allow_unvalidated_glue && !cached.answer_neg_v6 {
                     if let Some(eph) = ephemeral
                         && !eph.v6.is_empty()
                     {
@@ -1786,7 +1816,7 @@ impl ServiceBindingTask {
                 for v4 in cached.v4 {
                     push_unique_ip(&mut merged, IpAddr::V4(v4));
                 }
-            } else if !cached.answer_neg_v4 {
+            } else if allow_unvalidated_glue && !cached.answer_neg_v4 {
                 if let Some(eph) = ephemeral
                     && !eph.v4.is_empty()
                 {
@@ -1818,15 +1848,14 @@ impl ServiceBindingTask {
     fn finalize_negative<R: DnsRng + ?Sized>(
         &mut self,
         kind: NegativeKind,
-        scope: CacheScope,
         soa: Option<&Record>,
-        meta: CacheEntryMeta,
+        security: ValidatedSecurity,
+        commit: &CacheCommitCtx<'_>,
         ctx: &mut StepContext<'_, R>,
-        now: MonoTime,
     ) -> ServiceBindingSettlement {
-        let key = CacheKey::new(self.current_owner.clone(), self.qtype, scope.clone());
+        let key = CacheKey::new(self.current_owner.clone(), self.qtype, commit.scope.clone());
 
-        if meta.trust_negative_responses {
+        if commit.meta.trust_negative_responses {
             if let Some(soa_record) = soa {
                 let outcome = ctx.cache.insert_negative(
                     key,
@@ -1834,20 +1863,20 @@ impl ServiceBindingTask {
                         kind,
                         target_name: &self.current_owner,
                         soa_record: Some(soa_record),
-                        chain_min_ttl: None,
-                        meta,
+                        chain_min_ttl: commit.ttl_cap_secs,
+                        meta: commit.meta,
                     },
-                    now,
+                    commit.now,
                 );
                 ctx.cache.invalidate(&CacheKey::new(
                     self.current_owner.clone(),
                     RecordType::Cname,
-                    scope,
+                    commit.scope.clone(),
                 ));
 
                 let neg_valid_until = match outcome {
                     CacheInsertOutcome::Cached { valid_until } => Some(valid_until),
-                    CacheInsertOutcome::NotCachedZeroTtl => Some(now),
+                    CacheInsertOutcome::NotCachedZeroTtl => Some(commit.now),
                     CacheInsertOutcome::Disabled
                     | CacheInsertOutcome::NotCachedClockOverflow
                     | CacheInsertOutcome::RejectedEmptyRrset
@@ -1855,9 +1884,12 @@ impl ServiceBindingTask {
                     | CacheInsertOutcome::NotCachedCapacityFull
                     | CacheInsertOutcome::NotCachedInvalidSoa => {
                         negative_ttl(soa_record, &self.current_owner).map(|ttl_secs| {
-                            let effective = Duration::from_secs(u64::from(ttl_secs))
-                                .min(ctx.cache.config().max_negative_ttl);
-                            now.saturating_add(effective)
+                            let effective = ctx.cache.config().effective_negative_ttl_capped(
+                                commit.scope,
+                                ttl_secs,
+                                commit.ttl_cap_secs,
+                            );
+                            commit.now.saturating_add(effective)
                         })
                     }
                 };
@@ -1865,18 +1897,21 @@ impl ServiceBindingTask {
                     self.clamp_valid_until(valid_until);
                 }
             } else {
-                // RFC 2308 §3 / RFC 4035 §3.2.3 / RFC 1034 §3.6.2 / RFC 8767 §7:
-                // negative response without an enclosing SOA must not be cached
-                // and cannot be attested as DNSSEC-authenticated, but a trusted
-                // negative still proves `current_owner` has no conflicting CNAME.
+                // RFC 2308 §3 / RFC 4035 §§3.2.3, 5.4 / RFC 1034 §3.6.2 / RFC 8767 §7:
+                // negative response without an enclosing SOA must not be cached,
+                // and cannot rely on an upstream AD bit, but a locally `Secure`
+                // NSEC/NSEC3 proof still cryptographically authenticates the
+                // negative response (preserving `all_hops_authenticated`).
                 ctx.cache.invalidate(&key);
                 ctx.cache.invalidate(&CacheKey::new(
                     self.current_owner.clone(),
                     RecordType::Cname,
-                    scope,
+                    commit.scope.clone(),
                 ));
                 self.chain_valid_until = None;
-                self.all_hops_authenticated = false;
+                if !security.is_secure_terminal() {
+                    self.all_hops_authenticated = false;
+                }
             }
         } else {
             // Untrusted negative responder: do not cache, fabricate expiry, or
@@ -1888,7 +1923,7 @@ impl ServiceBindingTask {
         let answer = if kind == NegativeKind::NxDomain {
             self.build_nxdomain_answer(ctx.dns_config)
         } else {
-            self.build_terminal_answer(Vec::new(), &[], ctx.dns_config, ctx.cache, now)
+            self.build_terminal_answer(Vec::new(), &[], ctx.dns_config, ctx.cache, commit.now)
         };
         if kind == NegativeKind::NxDomain && self.alias_hops == 0 {
             ServiceBindingSettlement::NxDomain(answer)
@@ -1924,13 +1959,12 @@ impl ServiceBindingTask {
         ctx: &mut StepContext<'_, R>,
         now: MonoTime,
     ) -> ServiceBindingProgress {
-        if err.is_entropy() {
+        if err.is_entropy() || err.dnssec_validation_kind().is_some() {
             return ServiceBindingProgress::Fatal(AioductError::Dns(err));
         }
 
         let overall_expired = ctx.deadline.is_some_and(|deadline| now >= deadline);
-        if ctx.allow_stale_fallback && !overall_expired && !ctx.cache.config().stale_grace.is_zero()
-        {
+        if ctx.can_serve_stale(&err, now) {
             match self.lookup_stale_service_binding(ctx, now) {
                 Ok(Some(answer)) => {
                     return ServiceBindingProgress::Settled(ServiceBindingSettlement::Resolved(
@@ -2106,9 +2140,9 @@ impl ServiceBindingTask {
     }
 
     fn advance_cname(&mut self, target: Name, link_valid_until: MonoTime) -> CnameAdvance {
-        match self.validate_staged_cname(&self.current_owner, &[], &target) {
+        match self.validate_staged_alias(&self.current_owner, &[], &target) {
             Ok(next_owner) => {
-                self.commit_cname_advance(next_owner, link_valid_until);
+                self.commit_alias_advance(next_owner, link_valid_until);
                 CnameAdvance::Advanced
             }
             Err(CnameValidationRejection::ChainLimitFallback) => CnameAdvance::ChainLimitFallback,
@@ -2116,10 +2150,10 @@ impl ServiceBindingTask {
         }
     }
 
-    fn validate_staged_cname(
+    fn validate_staged_alias(
         &self,
         probe_owner: &Name,
-        staged_hops: &[StagedCnameHop],
+        staged_hops: &[StagedAliasHop],
         target: &Name,
     ) -> Result<Name, CnameValidationRejection> {
         if self.total_hops + staged_hops.len() >= MAX_SVCB_CHAIN_HOPS {
@@ -2141,7 +2175,7 @@ impl ServiceBindingTask {
         }
         if next_owner == *probe_owner
             || self.visited_names.contains(&next_owner)
-            || staged_hops.iter().any(|hop| hop.owner == next_owner)
+            || staged_hops.iter().any(|hop| *hop.owner() == next_owner)
         {
             if self.alias_hops > 0 {
                 return Err(CnameValidationRejection::ChainLimitFallback);
@@ -2152,7 +2186,7 @@ impl ServiceBindingTask {
         Ok(next_owner)
     }
 
-    fn commit_cname_advance(&mut self, next_owner: Name, link_valid_until: MonoTime) {
+    fn commit_alias_advance(&mut self, next_owner: Name, link_valid_until: MonoTime) {
         self.clamp_valid_until(link_valid_until);
         let previous = mem::replace(&mut self.current_owner, next_owner);
         self.remove_ephemeral_target(&previous);
@@ -2174,7 +2208,9 @@ impl ServiceBindingTask {
     }
 
     const fn effective_authenticated_data(&self, dns_config: &DnsConfig) -> bool {
-        dns_config.options.trust_ad && self.saw_dns_response && self.all_hops_authenticated
+        dns_config.trusts_authenticated_data()
+            && self.saw_dns_response
+            && self.all_hops_authenticated
     }
 }
 
@@ -2348,6 +2384,7 @@ fn extract_svcb_owner_step(
     records: &[Record],
     owner: &Name,
     qtype: RecordType,
+    dname_mode: DnameMode,
 ) -> Result<SvcbOwnerStep, AioductError> {
     let mut cname_target: Option<Name> = None;
     let mut cname_records = Vec::new();
@@ -2382,27 +2419,36 @@ fn extract_svcb_owner_step(
         }
     }
 
-    if let Some(target) = cname_target {
-        if !svcb_records.is_empty() || has_malformed_svcb || has_other_non_dnssec {
+    if has_malformed_svcb {
+        if cname_target.is_some() {
             return Err(conflicting_cname_error());
         }
-        return Ok(SvcbOwnerStep::Cname {
-            target,
-            records: cname_records,
-        });
-    }
-
-    if has_malformed_svcb {
         return Ok(SvcbOwnerStep::MalformedSvcb);
     }
 
     if !svcb_records.is_empty() {
+        if cname_target.is_some() {
+            return Err(conflicting_cname_error());
+        }
         return Ok(SvcbOwnerStep::Svcb {
             records: svcb_records,
         });
     }
 
-    Ok(SvcbOwnerStep::None)
+    match resolve_alias_redirection(
+        records,
+        owner,
+        cname_target,
+        cname_records,
+        has_other_non_dnssec,
+        dname_mode,
+    )? {
+        AliasRedirection::Cname { target, records } => Ok(SvcbOwnerStep::Cname { target, records }),
+        AliasRedirection::Dname { target, ttl_secs } => {
+            Ok(SvcbOwnerStep::Dname { target, ttl_secs })
+        }
+        AliasRedirection::None => Ok(SvcbOwnerStep::None),
+    }
 }
 
 fn extract_additional_addr_step(
@@ -2685,12 +2731,18 @@ fn lookup_cached_target_family_addrs(
             continue;
         }
 
+        let allow_additional = !dns_config.dnssec_validates_scope(&scope);
         let mut saw_trusted_neg = false;
         if dns_config.options.no_aaaa {
             out.answer_neg_v6 = true;
         } else {
             let aaaa_key = CacheKey::new(owner.clone(), RecordType::Aaaa, scope.clone());
-            match cache.lookup_for_origin(&aaaa_key, origin, now) {
+            let entry = if allow_additional {
+                cache.lookup_for_origin(&aaaa_key, origin, now)
+            } else {
+                cache.lookup(&aaaa_key, now)
+            };
+            match entry {
                 Some(CacheEntry::Positive(pos)) => {
                     out.v6_is_answer =
                         !followed_additional_cname && matches!(pos.rank, CacheRank::Answer);
@@ -2714,7 +2766,12 @@ fn lookup_cached_target_family_addrs(
         }
 
         let a_key = CacheKey::new(owner.clone(), RecordType::A, scope.clone());
-        match cache.lookup_for_origin(&a_key, origin, now) {
+        let entry = if allow_additional {
+            cache.lookup_for_origin(&a_key, origin, now)
+        } else {
+            cache.lookup(&a_key, now)
+        };
+        match entry {
             Some(CacheEntry::Positive(pos)) => {
                 out.v4_is_answer =
                     !followed_additional_cname && matches!(pos.rank, CacheRank::Answer);
@@ -2736,7 +2793,7 @@ fn lookup_cached_target_family_addrs(
             Some(CacheEntry::Negative(_)) | None => {}
         }
 
-        if !out.v6.is_empty() || !out.v4.is_empty() || saw_trusted_neg {
+        if !out.v6.is_empty() || !out.v4.is_empty() || saw_trusted_neg || !allow_additional {
             return out;
         }
 

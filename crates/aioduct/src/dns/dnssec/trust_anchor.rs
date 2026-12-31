@@ -29,7 +29,7 @@ const IANA_ROOT_KSK_2024_DIGEST: [u8; 32] = [
 ];
 
 /// Payload of a single configured DNSSEC trust anchor.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum TrustAnchorKind {
     /// Delegation Signer digest matching a zone apex `DNSKEY` (RFC 4034 §5).
     Ds(DsRecord),
@@ -39,7 +39,7 @@ pub(crate) enum TrustAnchorKind {
 
 /// A single DNSSEC trust anchor binding a canonical zone apex name and DNS
 /// class (typically `IN`) to a trusted `DS` digest or `DNSKEY`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TrustAnchor {
     /// Canonical lowercase owner zone apex (for example `"."` for the DNS root).
     pub(crate) zone: Name,
@@ -69,6 +69,32 @@ impl TrustAnchor {
     }
 }
 
+/// Return the built-in `IN`-class IANA Root Zone Trust Anchors
+/// (KSK-2017 tag `20326` and KSK-2024 tag `38696`).
+pub(crate) fn iana_root_anchors() -> Vec<TrustAnchor> {
+    let root = Name::root();
+    vec![
+        TrustAnchor::from_ds(
+            root.clone(),
+            DsRecord {
+                key_tag: IANA_ROOT_KSK_2017_KEY_TAG,
+                algorithm: DNSSEC_ALG_RSASHA256,
+                digest_type: DS_DIGEST_SHA256,
+                digest: IANA_ROOT_KSK_2017_DIGEST.to_vec(),
+            },
+        ),
+        TrustAnchor::from_ds(
+            root,
+            DsRecord {
+                key_tag: IANA_ROOT_KSK_2024_KEY_TAG,
+                algorithm: DNSSEC_ALG_RSASHA256,
+                digest_type: DS_DIGEST_SHA256,
+                digest: IANA_ROOT_KSK_2024_DIGEST.to_vec(),
+            },
+        ),
+    ]
+}
+
 /// Collection of DNSSEC trust anchors indexed deterministically by
 /// `(class_code, canonical_zone)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -86,25 +112,9 @@ impl TrustAnchorStore {
     /// Anchors (KSK-2017 tag `20326` and KSK-2024 tag `38696`).
     pub(crate) fn iana_root() -> Self {
         let mut store = Self::empty();
-        let root = Name::root();
-        store.insert(TrustAnchor::from_ds(
-            root.clone(),
-            DsRecord {
-                key_tag: IANA_ROOT_KSK_2017_KEY_TAG,
-                algorithm: DNSSEC_ALG_RSASHA256,
-                digest_type: DS_DIGEST_SHA256,
-                digest: IANA_ROOT_KSK_2017_DIGEST.to_vec(),
-            },
-        ));
-        store.insert(TrustAnchor::from_ds(
-            root,
-            DsRecord {
-                key_tag: IANA_ROOT_KSK_2024_KEY_TAG,
-                algorithm: DNSSEC_ALG_RSASHA256,
-                digest_type: DS_DIGEST_SHA256,
-                digest: IANA_ROOT_KSK_2024_DIGEST.to_vec(),
-            },
-        ));
+        for anchor in iana_root_anchors() {
+            store.insert(anchor);
+        }
         store
     }
 

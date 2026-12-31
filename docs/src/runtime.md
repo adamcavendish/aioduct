@@ -174,9 +174,30 @@ hostname resolution) without pulling in Tokio:
   service-binding queries automatically.
 
 - Configure a client with `.dns(config)` (using `DnsConfig`, `NameServer`,
-  `DomainRoute`, `LookupSource`, `MdnsPolicy`, and `AddressSelectionPolicy`
-  from `aioduct::dns`) or `.dns_from_system()?` to load the host resolver
+  `DomainRoute`, `LookupSource`, `MdnsPolicy`, `AddressSelectionPolicy`, and —
+  with the `dnssec` feature — `DnssecPolicy` and `DnssecTrustAnchor` from
+  `aioduct::dns`) or `.dns_from_system()?` to load the host resolver
   configuration.
+- Opt into end-to-end Sans-IO DNSSEC validation (`dnssec` feature with either
+  `rustls-ring` or `rustls-aws-lc-rs`, no `rustls` required for UDP/TCP) via
+  `DnsConfig::with_dnssec(DnssecPolicy::Validate)` (defaults to
+  `DnssecPolicy::Disabled`). By default validation anchors at the built-in IANA
+  Root Zone Trust Anchors (KSK-2017 `20326` and KSK-2024 `38696`), or custom
+  anchors can be supplied via `DnsConfig::with_dnssec_trust_anchors(...)`
+  (`DnssecTrustAnchor::{iana_root, from_ds, from_dnskey}`). When enabled on
+  non-mDNS routes, `DnsResolver` forces EDNS0 `DO=1` and `CD=1` with `AD=0`,
+  suppresses EDNS0 downgrade retries, runs local RFC 4035/5155/6840 validation
+  using `RuntimeCompletion::system_time()` (`wall_now`), caches verified zone
+  trust per `(CacheScope, class, zone)` in a bounded LRU (cleared on cache
+  clear, TLS reconfiguration, and topology reload), clamps answer TTLs to RRSIG
+  remaining lifetimes, fails over across configured servers on `Bogus`
+  responses before failing closed with
+  `DnsError::DnssecValidation(DnssecValidationKind)` (never serving stale or
+  poisoning the cache), overrides upstream `AD` bits with the local
+  `Secure`/`Insecure` verdict, skips unvalidated Additional-section SVCB/HTTPS
+  chaining and glue, and treats `DnssecPolicy::Validate` routes as
+  cryptographically protected under RFC 9460 §3.1. `/etc/hosts`, IP literals,
+  `.localhost.`, `.onion.`, and mDNS (`.local.`) bypass DNSSEC validation.
 - Opt into Multicast DNS (RFC 6762) with `DnsConfig::with_mdns(MdnsPolicy::Rfc6762)`
   (defaults to `MdnsPolicy::Disabled`, including on `DnsConfig::from_system()`
   and `DnsResolver::from_system()`, so Kubernetes `*.svc.cluster.local.` and

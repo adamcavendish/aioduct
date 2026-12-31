@@ -355,7 +355,7 @@ pub(super) fn verify_authority_denial_records<'a>(
             Rdata::Unknown {
                 rtype: rtype @ (RecordType::Nsec | RecordType::Nsec3),
                 ..
-            } => {
+            } if rr.name.is_subdomain_of(scope.zone) => {
                 return Err(BogusReason::CanonicalizationFailed(
                     DnsWireKind::OpaqueKnownRdata {
                         rtype: rtype.to_u16(),

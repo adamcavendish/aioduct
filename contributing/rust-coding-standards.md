@@ -239,8 +239,8 @@ pub fn check_pool_capacity(active: usize, limit: usize) -> Result<(), AioductErr
 
   where `<runtime>` is `tokio`, `smol`, or `compio`, and `<capability>` maps to
   feature gates (`core`, `tls`, `blocking`, `http3`, `dns`, `dns_tls`,
-  `dns_http3`, `dot`, `doh`, `json`, `gzip`, `brotli`, `zstd`, `deflate`,
-  `tower`, `wasmtime`).
+  `dns_http3`, `dnssec`, `dnssec_tls`, `dot`, `doh`, `json`, `gzip`, `brotli`,
+  `zstd`, `deflate`, `tower`, `wasmtime`).
   - Run native `http3` and `dns_http3` contracts on Tokio and smol. Both
     implement `RuntimePoll`, which the QUIC driver requires. Use `core` for
     shared HTTP/1.1 and HTTP/2 scenarios across all three native runtimes.

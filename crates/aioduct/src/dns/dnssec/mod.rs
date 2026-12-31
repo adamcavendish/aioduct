@@ -30,10 +30,16 @@ mod validator;
 mod tests;
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
-use crate::dns::DnsWireKind;
+use crate::dns::DnssecValidationKind;
 use crate::dns::wire::{DnskeyRecord, Name};
 
+#[cfg(any(test, feature = "__fuzz"))]
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use algorithms::MockDnssecCrypto;
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use algorithms::{DS_DIGEST_SHA1, DS_DIGEST_SHA256, DS_DIGEST_SHA384, DnssecCrypto};
 #[cfg(all(
     feature = "dnssec",
     not(target_arch = "wasm32"),
@@ -42,12 +48,17 @@ use crate::dns::wire::{DnskeyRecord, Name};
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use crypto::DefaultDnssecCrypto;
 #[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use trust_anchor::{TrustAnchor, TrustAnchorKind, TrustAnchorStore};
+pub(crate) use trust_anchor::{TrustAnchor, TrustAnchorKind, TrustAnchorStore, iana_root_anchors};
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use validator::{
-    DnssecAction, DnssecValidatorMachine, ValidatedAnswerKind, ValidatedResponse, ValidationLimits,
-    ValidationReport, VerifiedZoneUpdate, ZoneTrust, ZoneTrustSnapshot,
+    DnssecAction, DnssecValidatorMachine, ValidatedAnswerKind, ValidatedResponse, ValidationInput,
+    ValidationLimits, ValidationReport, ValidationScope, VerifiedZoneUpdate, ZoneTrust,
+    ZoneTrustSnapshot,
 };
+
+/// Internal alias for [`DnssecValidationKind`] used throughout the DNSSEC
+/// validation engine.
+pub(crate) type BogusReason = DnssecValidationKind;
 
 /// Wrapper ordering [`Name`] by RFC 4034 §6.1 canonical DNS name order so
 /// validator maps and sets iterate deterministically without `HashMap`
@@ -121,94 +132,13 @@ pub(crate) enum InsecureReason {
     InsecureChainTarget,
 }
 
-/// Structured reason a DNSSEC validation failed closed as `Bogus`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum BogusReason {
-    /// Response carried an unexpected DNS RCODE (not `NOERROR`, `NXDOMAIN`, or
-    /// a `DNAME`-backed `YXDOMAIN` per RFC 6672 §2.2).
-    UnexpectedRcode(u16),
-    /// Response was truncated (`TC=1`) and cannot be validated.
-    TruncatedMessage,
-    /// Query type cannot be validated directly (for example `RRSIG` or pseudo-type).
-    UnsignableQueryType(u16),
-    /// Query class is a reserved or meta-class (`CLASS0`, `NONE`, `ANY`, etc.,
-    /// RFC 6895 §3.2) and cannot be signed.
-    UnsignableQueryClass(u16),
-    /// Wall-clock validation timestamp preceded the Unix epoch (`1970-01-01T00:00:00Z`).
-    ClockBeforeUnixEpoch,
-    /// Required `RRSIG` covering an RRset in a signed zone was absent.
-    MissingRrsig,
-    /// Every matching `RRSIG` had an invalid inception/expiration range, was
-    /// not yet valid, or had expired under RFC 1982 serial arithmetic.
-    SignatureTimeInvalid,
-    /// `RRSIG` `Signer's Name` did not match the authoritative zone apex or
-    /// did not enclose the RRset owner name.
-    SignerZoneMismatch,
-    /// No valid non-revoked zone-signing `DNSKEY` matched the `RRSIG`
-    /// algorithm/key tag or verified its cryptographic signature.
-    SignatureVerificationFailed,
-    /// Canonicalization or signing-data assembly failed for an RRset.
-    CanonicalizationFailed(DnsWireKind),
-    /// Zone `DNSKEY` RRset was empty, contained no valid zone-signing keys, or
-    /// could not be authenticated against the parent `DS` RRset or trust anchor.
-    DnskeyAuthenticationFailed,
-    /// Parent `DS` query failed to yield either a valid signed `DS` RRset or a
-    /// valid authenticated negative/delegation proof.
-    InvalidDsProof,
-    /// `NXDOMAIN` response lacked a valid authenticated NSEC/NSEC3 proof of
-    /// name and wildcard non-existence.
-    InvalidNxdomainProof,
-    /// `NOERROR` NODATA response lacked a valid authenticated NSEC/NSEC3 proof
-    /// (or matching NSEC/NSEC3 carried `QTYPE` or `CNAME`).
-    InvalidNodataProof,
-    /// Wildcard-expanded RRset lacked a valid authenticated NSEC/NSEC3 proof
-    /// that no closer name exists (RFC 4035 §5.3.4, RFC 5155 §8.8).
-    InvalidWildcardProof,
-    /// Signed NSEC3 RRset exceeded the configured RFC 9276 iteration limit.
-    Nsec3IterationsExceeded {
-        /// Observed NSEC3 iterations count.
-        iterations: u16,
-        /// Configured maximum permitted iterations.
-        max: u16,
-    },
-    /// NSEC3 hash computation work budget was exhausted.
-    Nsec3HashBudgetExceeded,
-    /// Cryptographic signature verification work budget was exhausted
-    /// (KeyTrap / CVE-2023-50387 guard).
-    SignatureBudgetExceeded,
-    /// Answer section contained a contradictory or looping `CNAME` chain, or
-    /// exceeded the maximum hop limit.
-    InvalidCnameChain,
-    /// Answer section contained an invalid `DNAME` or mismatched synthesized
-    /// `CNAME` target (RFC 6672 §5.3).
-    InvalidDnameSynthesis,
-    /// Trust-chain walk exceeded maximum zone depth or sub-query budget.
-    ChainBudgetExceeded,
-    /// Sub-query response did not match the pending `(name, type)` requested by
-    /// the validator state machine.
-    UnexpectedSubqueryResponse,
-}
-
-impl BogusReason {
-    /// Return `true` for global clock/work-budget errors that MUST terminate
-    /// validation immediately instead of being masked by fallback probes.
-    pub(crate) const fn is_clock_or_budget_fatal(self) -> bool {
-        matches!(
-            self,
-            Self::ClockBeforeUnixEpoch
-                | Self::SignatureBudgetExceeded
-                | Self::Nsec3HashBudgetExceeded
-        )
-    }
-}
-
 /// Authenticated zone-signing `DNSKEY` set and lifetime bounds for one signed
 /// DNS zone apex.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ValidatedZoneKeys {
     /// Authenticated valid zone-signing DNSKEYs (`protocol == 3`, `ZONE` flag
     /// set, not revoked, supported signing algorithm).
-    pub(crate) keys: Vec<DnskeyRecord>,
+    pub(crate) keys: Arc<[DnskeyRecord]>,
     /// Effective clamped TTL in seconds (clamped across `DNSKEY` and parent
     /// `DS` per RFC 4035 §5.3.3).
     pub(crate) ttl: u32,

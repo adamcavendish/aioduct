@@ -313,7 +313,7 @@ pub use connector::{ConnectInfo, ConnectorService};
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
 pub use dns::{
     DnsConfig, DnsError, DnsFramingKind, DnsHttpKind, DnsRdataLengthExpectation, DnsResolver,
-    DnsResponseMismatchKind, DnsSection, DnsTlsKind, DnsWireKind,
+    DnsResponseMismatchKind, DnsSection, DnsTlsKind, DnsWireKind, DnssecValidationKind,
 };
 #[cfg(all(
     not(all(feature = "dns", not(target_arch = "wasm32"))),
@@ -322,7 +322,7 @@ pub use dns::{
 #[doc(hidden)]
 pub use dns::{
     DnsError, DnsFramingKind, DnsHttpKind, DnsRdataLengthExpectation, DnsResponseMismatchKind,
-    DnsSection, DnsTlsKind, DnsWireKind,
+    DnsSection, DnsTlsKind, DnsWireKind, DnssecValidationKind,
 };
 
 #[cfg(not(target_arch = "wasm32"))]

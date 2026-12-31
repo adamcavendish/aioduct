@@ -99,6 +99,7 @@ impl EndpointDiscoveryErrorKind {
             | DnsError::Wire(_)
             | DnsError::MalformedResponse(_)
             | DnsError::ResponseMismatch(_)
+            | DnsError::DnssecValidation(_)
             | DnsError::ServerRcode { .. }
             | DnsError::TruncatedTcpResponse
             | DnsError::Framing(_)

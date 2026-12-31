@@ -420,9 +420,33 @@ fn is_dns_matches_uppercase_dns_and_io_timed_out_is_timeout() {
 fn is_dns_matches_direct_dns_resolver_errors_and_rejects_unrelated_other() {
     #[cfg(any(not(target_arch = "wasm32"), feature = "__fuzz"))]
     {
-        use crate::dns::{DnsError, DnsWireKind};
+        use crate::dns::{DnsError, DnsWireKind, DnssecValidationKind};
 
         let url: Uri = "https://service.example/".parse().unwrap();
+
+        let dnssec_err = AioductError::Dns(DnsError::DnssecValidation(
+            DnssecValidationKind::SignatureVerificationFailed,
+        ));
+        assert!(dnssec_err.is_dns());
+        assert!(!dnssec_err.is_timeout());
+        assert!(!dnssec_err.is_connect());
+        assert!(!dnssec_err.is_closed());
+        assert_eq!(
+            dnssec_err.dns().and_then(DnsError::dnssec_validation_kind),
+            Some(DnssecValidationKind::SignatureVerificationFailed)
+        );
+        let wrapped_dnssec = with_url(dnssec_err, url.clone());
+        assert!(wrapped_dnssec.is_dns());
+        assert!(!wrapped_dnssec.is_timeout());
+        assert!(!wrapped_dnssec.is_connect());
+        assert!(!wrapped_dnssec.is_closed());
+        assert_eq!(wrapped_dnssec.url(), Some(&url));
+        assert_eq!(
+            wrapped_dnssec
+                .dns()
+                .and_then(DnsError::dnssec_validation_kind),
+            Some(DnssecValidationKind::SignatureVerificationFailed)
+        );
 
         let all_servers_failed = AioductError::Dns(DnsError::AllServersFailed {
             last_server: "127.0.0.1:53".parse().unwrap(),

@@ -880,6 +880,151 @@ impl fmt::Display for DnsHttpKind {
     }
 }
 
+/// Structured reason a DNSSEC validation failed closed as `Bogus`
+/// (RFC 4033 §5, RFC 4035 §5, RFC 5155 §8, RFC 6840, RFC 9276).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DnssecValidationKind {
+    /// Response carried an unexpected DNS RCODE (not `NOERROR`, `NXDOMAIN`, or
+    /// a `DNAME`-backed `YXDOMAIN` per RFC 6672 §2.2).
+    UnexpectedRcode(u16),
+    /// Response was truncated (`TC=1`) and cannot be validated.
+    TruncatedMessage,
+    /// Query type cannot be validated directly (for example `RRSIG` or pseudo-type).
+    UnsignableQueryType(u16),
+    /// Query class is a reserved or meta-class (`CLASS0`, `NONE`, `ANY`, etc.,
+    /// RFC 6895 §3.2) and cannot be signed.
+    UnsignableQueryClass(u16),
+    /// Wall-clock validation timestamp preceded the Unix epoch (`1970-01-01T00:00:00Z`).
+    ClockBeforeUnixEpoch,
+    /// Required `RRSIG` covering an RRset in a signed zone was absent.
+    MissingRrsig,
+    /// Every matching `RRSIG` had an invalid inception/expiration range, was
+    /// not yet valid, or had expired under RFC 1982 serial arithmetic.
+    SignatureTimeInvalid,
+    /// `RRSIG` `Signer's Name` did not match the authoritative zone apex or
+    /// did not enclose the RRset owner name.
+    SignerZoneMismatch,
+    /// No valid non-revoked zone-signing `DNSKEY` matched the `RRSIG`
+    /// algorithm/key tag or verified its cryptographic signature.
+    SignatureVerificationFailed,
+    /// Canonicalization or signing-data assembly failed for an RRset.
+    CanonicalizationFailed(DnsWireKind),
+    /// Zone `DNSKEY` RRset was empty, contained no valid zone-signing keys, or
+    /// could not be authenticated against the parent `DS` RRset or trust anchor.
+    DnskeyAuthenticationFailed,
+    /// Parent `DS` query failed to yield either a valid signed `DS` RRset or a
+    /// valid authenticated negative/delegation proof.
+    InvalidDsProof,
+    /// `NXDOMAIN` response lacked a valid authenticated NSEC/NSEC3 proof of
+    /// name and wildcard non-existence.
+    InvalidNxdomainProof,
+    /// `NOERROR` NODATA response lacked a valid authenticated NSEC/NSEC3 proof
+    /// (or matching NSEC/NSEC3 carried `QTYPE` or `CNAME`).
+    InvalidNodataProof,
+    /// Wildcard-expanded RRset lacked a valid authenticated NSEC/NSEC3 proof
+    /// that no closer name exists (RFC 4035 §5.3.4, RFC 5155 §8.8).
+    InvalidWildcardProof,
+    /// Signed NSEC3 RRset exceeded the configured RFC 9276 iteration limit.
+    Nsec3IterationsExceeded {
+        /// Observed NSEC3 iterations count.
+        iterations: u16,
+        /// Configured maximum permitted iterations.
+        max: u16,
+    },
+    /// NSEC3 hash computation work budget was exhausted.
+    Nsec3HashBudgetExceeded,
+    /// Cryptographic signature verification work budget was exhausted
+    /// (KeyTrap / CVE-2023-50387 guard).
+    SignatureBudgetExceeded,
+    /// Answer section contained a contradictory or looping `CNAME` chain, or
+    /// exceeded the maximum hop limit.
+    InvalidCnameChain,
+    /// Answer section contained an invalid `DNAME` or mismatched synthesized
+    /// `CNAME` target (RFC 6672 §5.3).
+    InvalidDnameSynthesis,
+    /// Trust-chain walk exceeded maximum zone depth or sub-query budget.
+    ChainBudgetExceeded,
+    /// Sub-query response did not match the pending `(name, type)` requested by
+    /// the validator state machine.
+    UnexpectedSubqueryResponse,
+}
+
+impl DnssecValidationKind {
+    /// Return `true` for global clock/work-budget errors that MUST terminate
+    /// validation immediately instead of being masked by fallback probes.
+    #[cfg(any(
+        feature = "dnssec",
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    pub(crate) const fn is_clock_or_budget_fatal(self) -> bool {
+        matches!(
+            self,
+            Self::ClockBeforeUnixEpoch
+                | Self::SignatureBudgetExceeded
+                | Self::Nsec3HashBudgetExceeded
+        )
+    }
+}
+
+impl fmt::Display for DnssecValidationKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnexpectedRcode(rcode) => {
+                write!(f, "unexpected response RCODE {}", DisplayRcode(*rcode))
+            }
+            Self::TruncatedMessage => f.write_str("truncated DNS response (TC=1)"),
+            Self::UnsignableQueryType(qtype) => {
+                write!(f, "unsignable DNSSEC query TYPE{qtype}")
+            }
+            Self::UnsignableQueryClass(qclass) => {
+                write!(f, "unsignable DNSSEC query CLASS{qclass}")
+            }
+            Self::ClockBeforeUnixEpoch => f.write_str("validation wall clock precedes Unix epoch"),
+            Self::MissingRrsig => f.write_str("missing required RRSIG"),
+            Self::SignatureTimeInvalid => {
+                f.write_str("RRSIG expired, not yet valid, or invalid time window")
+            }
+            Self::SignerZoneMismatch => {
+                f.write_str("RRSIG signer name does not match authoritative zone")
+            }
+            Self::SignatureVerificationFailed => {
+                f.write_str("cryptographic RRSIG verification failed")
+            }
+            Self::CanonicalizationFailed(kind) => {
+                write!(f, "DNSSEC RRset canonicalization failed: {kind}")
+            }
+            Self::DnskeyAuthenticationFailed => {
+                f.write_str("zone DNSKEY RRset failed authentication against DS or trust anchor")
+            }
+            Self::InvalidDsProof => f.write_str("invalid or missing parent DS proof"),
+            Self::InvalidNxdomainProof => {
+                f.write_str("invalid or missing authenticated NXDOMAIN proof")
+            }
+            Self::InvalidNodataProof => {
+                f.write_str("invalid or missing authenticated NODATA proof")
+            }
+            Self::InvalidWildcardProof => {
+                f.write_str("invalid or missing authenticated wildcard expansion proof")
+            }
+            Self::Nsec3IterationsExceeded { iterations, max } => {
+                write!(f, "NSEC3 iterations ({iterations}) exceed limit ({max})")
+            }
+            Self::Nsec3HashBudgetExceeded => f.write_str("NSEC3 hash work budget exceeded"),
+            Self::SignatureBudgetExceeded => {
+                f.write_str("cryptographic signature verification budget exceeded")
+            }
+            Self::InvalidCnameChain => f.write_str("invalid, looping, or excessive CNAME chain"),
+            Self::InvalidDnameSynthesis => f.write_str("invalid DNAME synthesis"),
+            Self::ChainBudgetExceeded => {
+                f.write_str("DNSSEC trust chain depth or sub-query budget exceeded")
+            }
+            Self::UnexpectedSubqueryResponse => f.write_str("unexpected DNSSEC sub-query response"),
+        }
+    }
+}
+
 /// Structured DNS failure payload reachable through [`crate::AioductError::Dns`]
 /// and [`crate::AioductError::dns`].
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -987,6 +1132,10 @@ pub enum DnsError {
         message: String,
     },
 
+    /// DNSSEC cryptographic or protocol validation failed closed (`Bogus`).
+    #[error("DNSSEC validation failed: {0}")]
+    DnssecValidation(DnssecValidationKind),
+
     /// Requested DNS transport protocol is unsupported by the active driver.
     #[error("DNS transport protocol is unsupported")]
     UnsupportedTransport,
@@ -1076,6 +1225,16 @@ impl DnsError {
         }
     }
 
+    /// Returns the structured DNSSEC validation failure kind when validation
+    /// failed closed as `Bogus` (unwrapping any [`DnsError::AllServersFailed`]
+    /// layers).
+    pub fn dnssec_validation_kind(&self) -> Option<DnssecValidationKind> {
+        match self.leaf_failure() {
+            Self::DnssecValidation(kind) => Some(*kind),
+            _ => None,
+        }
+    }
+
     /// Returns the underlying `std::io::ErrorKind` when known (unwrapping any
     /// [`DnsError::AllServersFailed`] layers).
     pub fn io_kind(&self) -> Option<ErrorKind> {
@@ -1154,6 +1313,7 @@ impl DnsError {
                 | Self::InvalidServerTarget { .. }
                 | Self::ForbiddenDotPort { .. }
                 | Self::UnsupportedTransport
+                | Self::DnssecValidation(_)
                 | Self::Tls { .. }
                 | Self::Http { .. }
         ) {
@@ -1225,7 +1385,7 @@ mod tests {
 
     use super::{
         DnsError, DnsFramingKind, DnsHttpKind, DnsRdataLengthExpectation, DnsResponseMismatchKind,
-        DnsSection, DnsTlsKind, DnsWireKind, rcode_name,
+        DnsSection, DnsTlsKind, DnsWireKind, DnssecValidationKind, rcode_name,
     };
 
     fn assert_pairwise_distinct_clone_and_display<T>(samples: &[T])
@@ -1517,6 +1677,44 @@ mod tests {
             DnsHttpKind::Transport,
             DnsHttpKind::Protocol,
         ]);
+
+        assert_pairwise_distinct_clone_and_display(&[
+            DnssecValidationKind::UnexpectedRcode(2),
+            DnssecValidationKind::UnexpectedRcode(5),
+            DnssecValidationKind::TruncatedMessage,
+            DnssecValidationKind::UnsignableQueryType(46),
+            DnssecValidationKind::UnsignableQueryType(255),
+            DnssecValidationKind::UnsignableQueryClass(0),
+            DnssecValidationKind::UnsignableQueryClass(255),
+            DnssecValidationKind::ClockBeforeUnixEpoch,
+            DnssecValidationKind::MissingRrsig,
+            DnssecValidationKind::SignatureTimeInvalid,
+            DnssecValidationKind::SignerZoneMismatch,
+            DnssecValidationKind::SignatureVerificationFailed,
+            DnssecValidationKind::CanonicalizationFailed(DnsWireKind::RrsigSignedDataEmptyRrset),
+            DnssecValidationKind::CanonicalizationFailed(DnsWireKind::OpaqueKnownRdata {
+                rtype: 43,
+            }),
+            DnssecValidationKind::DnskeyAuthenticationFailed,
+            DnssecValidationKind::InvalidDsProof,
+            DnssecValidationKind::InvalidNxdomainProof,
+            DnssecValidationKind::InvalidNodataProof,
+            DnssecValidationKind::InvalidWildcardProof,
+            DnssecValidationKind::Nsec3IterationsExceeded {
+                iterations: 150,
+                max: 100,
+            },
+            DnssecValidationKind::Nsec3IterationsExceeded {
+                iterations: 200,
+                max: 100,
+            },
+            DnssecValidationKind::Nsec3HashBudgetExceeded,
+            DnssecValidationKind::SignatureBudgetExceeded,
+            DnssecValidationKind::InvalidCnameChain,
+            DnssecValidationKind::InvalidDnameSynthesis,
+            DnssecValidationKind::ChainBudgetExceeded,
+            DnssecValidationKind::UnexpectedSubqueryResponse,
+        ]);
     }
 
     #[test]
@@ -1585,6 +1783,8 @@ mod tests {
                 kind: DnsHttpKind::InvalidContentType,
                 message: "unavailable".to_owned(),
             },
+            DnsError::DnssecValidation(DnssecValidationKind::SignatureVerificationFailed),
+            DnsError::DnssecValidation(DnssecValidationKind::MissingRrsig),
             DnsError::UnsupportedTransport,
             DnsError::AllServersFailed {
                 last_server: addr,
@@ -1703,6 +1903,20 @@ mod tests {
         };
         assert!(wrapped_entropy.is_entropy());
         assert_eq!(wrapped_entropy.os_code(), Some(12));
+
+        let wrapped_dnssec = DnsError::AllServersFailed {
+            last_server: addr,
+            last_failure: Box::new(DnsError::DnssecValidation(
+                DnssecValidationKind::SignatureVerificationFailed,
+            )),
+        };
+        assert_eq!(
+            wrapped_dnssec.dnssec_validation_kind(),
+            Some(DnssecValidationKind::SignatureVerificationFailed)
+        );
+        assert!(wrapped_dnssec.is_fatal_service_binding_error(false));
+        assert!(wrapped_dnssec.is_fatal_service_binding_error(true));
+        assert_eq!(servfail.dnssec_validation_kind(), None);
 
         // Iterative leaf_failure handles deep nesting without recursion blowup.
         let mut deep = DnsError::TimedOut;

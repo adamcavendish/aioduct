@@ -111,10 +111,15 @@ pub(crate) struct ExchangeConfig {
     /// exact-case echo on responses (default `true`).
     pub(crate) use_0x20: bool,
     /// Set the EDNS0 `DO` (DNSSEC OK) bit on outbound OPT records (default
-    /// `false`; seam for future DNSSEC validation).
+    /// `false`).
     pub(crate) dnssec_ok: bool,
-    /// Wire encoding/decoding mode (default [`WireMode::Unicast`]; seam for
-    /// future mDNS support).
+    /// Enable client-side DNSSEC validation wire semantics on non-mDNS
+    /// queries: always emit EDNS0 `DO=1` + `CD=1` (RFC 4035 §§3.2.1–3.2.2),
+    /// omit `AD` and never downgrade past EDNS0 on `FORMERR`/`BADVERS`/`NOTIMP`,
+    /// allow RFC 6672 `YXDOMAIN` responses to reach the validator, and treat
+    /// server failures as cryptographically protected per RFC 9460 §3.1.
+    pub(crate) dnssec_validating: bool,
+    /// Wire encoding/decoding mode (default [`WireMode::Unicast`]).
     pub(crate) wire_mode: WireMode,
     /// Advertised EDNS0 UDP payload size in octets (default `1232`; clamped up
     /// to `512` per RFC 6891 §6.2.3).
@@ -136,6 +141,7 @@ impl ExchangeConfig {
             options,
             use_0x20: true,
             dnssec_ok: false,
+            dnssec_validating: false,
             wire_mode: WireMode::Unicast,
             edns_udp_payload_size: DEFAULT_EDNS_UDP_PAYLOAD_SIZE,
         }
@@ -287,6 +293,22 @@ pub(crate) struct ExchangeResponse {
     /// `true` if an EDNS0 OPT record was advertised on the query that elicited
     /// this response.
     pub(crate) edns0_used: bool,
+    /// HTTP `Age` header value in seconds reported on a DoH response (`0` for
+    /// non-DoH or unaged responses). When `dnssec_validating` is active, RR
+    /// TTLs are aged immediately while `SOA` `MINIMUM` aging is deferred until
+    /// after cryptographic verification completes.
+    pub(crate) age_secs: u32,
+    /// Fatal failure observed on a sibling protected server while retaining an
+    /// untrusted negative fallback under `dnssec_validating`. If the fallback
+    /// validates `Secure`, cryptographic proof supersedes this failure; if it
+    /// validates `Insecure`, `ValidatedExchange` fails closed with this error
+    /// per RFC 9460 §3.1.
+    pub(crate) suppressed_protected_failure: Option<Box<(SocketAddr, DnsError)>>,
+    /// Per-server failed attempt counts accumulated before this response
+    /// arrived under `dnssec_validating`, so failover after a `Bogus` verdict
+    /// deducts already-consumed attempts instead of retrying dead servers past
+    /// their configured attempt budget (`None` when zero prior attempts failed).
+    pub(crate) failed_server_attempts: Option<Box<[(NameServer, u8)]>>,
 }
 
 /// Action emitted by [`ExchangeMachine::start`] or
@@ -385,12 +407,14 @@ pub(crate) struct ExchangeMachine {
     state: MachineState,
     server_order: Vec<usize>,
     untrusted_negative_servers: Vec<bool>,
+    failed_attempts: Vec<u8>,
     round: usize,
     max_rounds: usize,
     cursor: usize,
     fallback_negative: Option<ExchangeResponse>,
     last_failure: Option<(SocketAddr, DnsError)>,
     fatal_protected_failure: Option<(SocketAddr, DnsError)>,
+    fatal_encrypted_failure: Option<(SocketAddr, DnsError)>,
     any_non_timeout_failure: bool,
     had_timeout_failure: bool,
 }
@@ -422,12 +446,14 @@ impl ExchangeMachine {
             state: MachineState::Idle,
             server_order: Vec::new(),
             untrusted_negative_servers: vec![false; server_count],
+            failed_attempts: vec![0; server_count],
             round: 0,
             max_rounds,
             cursor: 0,
             fallback_negative: None,
             last_failure: None,
             fatal_protected_failure: None,
+            fatal_encrypted_failure: None,
             any_non_timeout_failure: false,
             had_timeout_failure: false,
         }
@@ -693,7 +719,13 @@ impl ExchangeMachine {
         }
 
         if age_secs > 0 {
-            response.apply_age_secs(age_secs);
+            if self.config.dnssec_validating {
+                // Keep `SOA` wire RDATA intact until DNSSEC verification
+                // finishes; `ValidatedExchange` ages `SOA` `MINIMUM` afterwards.
+                response.apply_age_secs_ttls_only(age_secs);
+            } else {
+                response.apply_age_secs(age_secs);
+            }
         }
         if is_mdns {
             // RFC 6762 §6.7: clamp all RR TTLs in legacy unicast responses to
@@ -712,7 +744,13 @@ impl ExchangeMachine {
 
         if is_mdns {
             let rtt = now.saturating_duration_since(sent_at);
-            let negative = is_negative_response(&response, &self.name, self.qtype, self.qclass);
+            let negative = is_negative_response(
+                &response,
+                &self.name,
+                self.qtype,
+                self.qclass,
+                NegativeCheckScope::Mdns,
+            );
             let exchange_response = ExchangeResponse {
                 message: response,
                 server: self.servers[server_idx].clone(),
@@ -721,6 +759,9 @@ impl ExchangeMachine {
                 rtt,
                 used_tcp: false,
                 edns0_used: false,
+                age_secs: 0,
+                suppressed_protected_failure: None,
+                failed_server_attempts: None,
             };
             if !negative {
                 // Reject contradictory packets that pair any matching positive
@@ -750,9 +791,11 @@ impl ExchangeMachine {
 
         // RFC 6891 §6.2.2 / §7: if EDNS0 was advertised and the server returns
         // FORMERR, BADVERS, or NOTIMP, cache EDNS0 downgrade and retry the same
-        // server once without an OPT record.
+        // server once without an OPT record (except when validating DNSSEC,
+        // which mandates EDNS0 `DO=1` per RFC 4035 §3.2.1).
         if edns0_used
             && !edns0_retried
+            && !self.config.dnssec_validating
             && matches!(rcode, Rcode::FormErr | Rcode::BadVers | Rcode::NotImp)
         {
             //= references/rfc/rfc6891.txt#section-7
@@ -775,7 +818,11 @@ impl ExchangeMachine {
         }
 
         // Server-side error RCODEs fail this attempt and advance to the next server.
-        if !matches!(rcode, Rcode::NoError | Rcode::NxDomain) {
+        // When validating DNSSEC, allow `RCODE=YXDOMAIN` through so the
+        // validator can verify RFC 6672 signed `DNAME` overflow proofs.
+        let rcode_allowed = matches!(rcode, Rcode::NoError | Rcode::NxDomain)
+            || (self.config.dnssec_validating && rcode == Rcode::YxDomain);
+        if !rcode_allowed {
             tracker.record_failure(&self.servers[server_idx], now);
             self.record_attempt_failure(
                 server_idx,
@@ -798,9 +845,10 @@ impl ExchangeMachine {
                 //# When the client receives
                 //# such a response, it takes the TC flag as an indication that it should
                 //# retry over TCP instead.
-                let next_edns0 = edns0_used
-                    && self.config.options.edns0
-                    && tracker.edns0_allowed(&self.servers[server_idx], now);
+                let next_edns0 = self.config.dnssec_validating
+                    || (edns0_used
+                        && self.config.options.edns0
+                        && tracker.edns0_allowed(&self.servers[server_idx], now));
                 return Some(self.emit_transmission(
                     TransmissionPlan {
                         server_idx,
@@ -822,9 +870,20 @@ impl ExchangeMachine {
         }
 
         let rtt = now.saturating_duration_since(sent_at);
-        tracker.record_success(&self.servers[server_idx], rtt, now);
+        // When DNSSEC validation is active, defer `record_success` until
+        // `ValidatedExchange` verifies the response so a persistently `Bogus`
+        // upstream never resets its exponential backoff or poisons SRTT.
+        if !self.config.dnssec_validating {
+            tracker.record_success(&self.servers[server_idx], rtt, now);
+        }
 
-        let negative = is_negative_response(&response, &self.name, self.qtype, self.qclass);
+        let negative = is_negative_response(
+            &response,
+            &self.name,
+            self.qtype,
+            self.qclass,
+            NegativeCheckScope::Unicast,
+        );
         let exchange_response = ExchangeResponse {
             message: response,
             server: self.servers[server_idx].clone(),
@@ -833,11 +892,17 @@ impl ExchangeMachine {
             rtt,
             used_tcp: active_transport == QueryTransport::Tcp,
             edns0_used,
+            age_secs,
+            suppressed_protected_failure: None,
+            failed_server_attempts: None,
         };
 
         if negative && !exchange_response.server.trust_negative_responses {
             self.untrusted_negative_servers[server_idx] = true;
-            if self.fallback_negative.is_none() {
+            let should_store = self.fallback_negative.as_ref().is_none_or(|existing| {
+                !existing.server.is_encrypted() && exchange_response.server.is_encrypted()
+            });
+            if should_store {
                 self.fallback_negative = Some(exchange_response);
             }
             return Some(self.dispatch_next_server(tracker, rng, now));
@@ -871,10 +936,39 @@ impl ExchangeMachine {
             self.cursor = 0;
         }
 
-        if self.fatal_protected_failure.is_none()
-            && let Some(fallback) = self.fallback_negative.take()
-        {
-            return self.finish_ok(fallback);
+        // Preserve a saved untrusted negative:
+        // - Under `dnssec_validating`, return `fallback` to `ValidatedExchange`
+        //   carrying any `suppressed_protected_failure` so cryptographically
+        //   `Secure` negatives succeed while `Insecure` fallbacks fail closed
+        //   with the sibling protected server's fatal error (RFC 9460 §3.1).
+        // - Without `dnssec_validating`, suppress plaintext fallback whenever
+        //   a protected server failed fatally.
+        if self.config.dnssec_validating {
+            if let Some(mut fallback) = self.fallback_negative.take() {
+                // Encrypted fallbacks already authenticated their transport;
+                // only a sibling encrypted server's fatal failure may suppress
+                // an `Insecure` negative (matching `Disabled + trust_ad`),
+                // preventing an on-path plaintext UDP `SERVFAIL` spoof from
+                // overriding TLS-authenticated DoT/DoH negatives.
+                fallback.suppressed_protected_failure = if fallback.server.is_encrypted() {
+                    self.fatal_encrypted_failure.take()
+                } else {
+                    self.fatal_encrypted_failure
+                        .take()
+                        .or_else(|| self.fatal_protected_failure.take())
+                }
+                .map(Box::new);
+                return self.finish_ok(fallback);
+            }
+        } else {
+            let fallback_blocked_by_fatal = self.fatal_protected_failure.is_some()
+                && self
+                    .fallback_negative
+                    .as_ref()
+                    .is_some_and(|fb| !fb.server.is_encrypted());
+            if !fallback_blocked_by_fatal && let Some(fallback) = self.fallback_negative.take() {
+                return self.finish_ok(fallback);
+            }
         }
 
         self.finish_exhausted()
@@ -891,8 +985,8 @@ impl ExchangeMachine {
         let transport =
             QueryTransport::from_server(server, self.config.options.use_vc, self.config.wire_mode);
         let edns0_used = transport != QueryTransport::Mdns
-            && self.config.options.edns0
-            && tracker.edns0_allowed(server, now);
+            && (self.config.dnssec_validating
+                || (self.config.options.edns0 && tracker.edns0_allowed(server, now)));
         let attempt_timeout = if transport == QueryTransport::Mdns {
             self.config
                 .options
@@ -935,7 +1029,10 @@ impl ExchangeMachine {
         let edns = if plan.edns0_used && !is_mdns {
             let effective_size =
                 OptRecord::new(self.config.edns_udp_payload_size).effective_udp_payload_size();
-            Some(OptRecord::new(effective_size).with_dnssec_ok(self.config.dnssec_ok))
+            Some(
+                OptRecord::new(effective_size)
+                    .with_dnssec_ok(self.config.dnssec_ok || self.config.dnssec_validating),
+            )
         } else {
             None
         };
@@ -954,10 +1051,15 @@ impl ExchangeMachine {
         //# In both multicast query and multicast response messages, the Checking
         //# Disabled bit [RFC2535] MUST be zero on transmission, and MUST be
         //# ignored on reception.
+        //
+        //= references/rfc/rfc4035.txt#section-3.2.2
+        //# The CD bit exists in order to allow a security-aware resolver to
+        //# disable signature validation in a security-aware name server's
+        //# processing of a particular query.
         let query_options = QueryOptions {
             rd: !is_mdns,
-            cd: false,
-            ad: !is_mdns && self.config.options.trust_ad,
+            cd: !is_mdns && self.config.dnssec_validating,
+            ad: !is_mdns && !self.config.dnssec_validating && self.config.options.trust_ad,
             edns,
             mode: encode_mode,
             unicast_response: false,
@@ -1038,11 +1140,18 @@ impl ExchangeMachine {
     }
 
     fn record_attempt_failure(&mut self, server_idx: usize, failure: DnsError) {
+        self.failed_attempts[server_idx] = self.failed_attempts[server_idx].saturating_add(1);
         let server = &self.servers[server_idx];
         let server_addr = server.addr;
         let is_mdns = server.protocol == NameServerProtocol::Mdns;
-        let protected_attempt = !is_mdns && (self.config.options.trust_ad || server.is_encrypted());
+        let protected_attempt = !is_mdns
+            && (self.config.options.trust_ad
+                || self.config.dnssec_validating
+                || server.is_encrypted());
         if protected_attempt && failure.is_fatal_service_binding_error(true) {
+            if server.is_encrypted() {
+                self.fatal_encrypted_failure = Some((server_addr, failure.clone()));
+            }
             self.fatal_protected_failure = Some((server_addr, failure.clone()));
         }
         if matches!(failure, DnsError::TimedOut) {
@@ -1053,7 +1162,19 @@ impl ExchangeMachine {
         self.last_failure = Some((server_addr, failure));
     }
 
-    fn finish_ok(&mut self, response: ExchangeResponse) -> ExchangeAction {
+    fn finish_ok(&mut self, mut response: ExchangeResponse) -> ExchangeAction {
+        if self.config.dnssec_validating {
+            let failed: Vec<(NameServer, u8)> = self
+                .servers
+                .iter()
+                .zip(self.failed_attempts.iter().copied())
+                .filter(|&(_, count)| count > 0)
+                .map(|(server, count)| (server.clone(), count))
+                .collect();
+            if !failed.is_empty() {
+                response.failed_server_attempts = Some(failed.into_boxed_slice());
+            }
+        }
         self.state = MachineState::Completed;
         ExchangeAction::Complete(Ok(response))
     }
@@ -1071,12 +1192,12 @@ impl ExchangeMachine {
         if self.is_all_mdns() {
             return false;
         }
-        self.config.options.trust_ad
-            || self
-                .servers
-                .iter()
-                .enumerate()
-                .any(|(idx, server)| server.is_encrypted() && !self.untrusted_negative_servers[idx])
+        self.servers.iter().enumerate().any(|(idx, server)| {
+            !self.untrusted_negative_servers[idx]
+                && (self.config.options.trust_ad
+                    || self.config.dnssec_validating
+                    || server.is_encrypted())
+        })
     }
 
     fn finish_deadline_expired(&mut self) -> ExchangeAction {
@@ -1241,23 +1362,40 @@ fn mdns_answer_chain_contradicted_by_nsec(
     false
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NegativeCheckScope {
+    Unicast,
+    Mdns,
+}
+
 /// Returns `true` if `message` is a negative DNS response (`NXDOMAIN`, or
-/// `NOERROR` with no matching answer RR or `CNAME` for `qname`).
+/// `NOERROR` with no matching answer RR, `CNAME`, or — for unicast — strictly
+/// enclosing RFC 6672 `DNAME` for `qname`).
 fn is_negative_response(
     message: &Message,
     qname: &Name,
     qtype: RecordType,
     qclass: DnsClass,
+    scope: NegativeCheckScope,
 ) -> bool {
     match message.rcode() {
         Rcode::NxDomain => true,
         Rcode::NoError => !message.answers.iter().any(|record| {
             let class_matches = qclass == DnsClass::Any || record.class == qclass;
+            if !class_matches {
+                return false;
+            }
+            if scope == NegativeCheckScope::Unicast
+                && record.rtype() == RecordType::Dname
+                && qname.is_strict_subdomain_of(&record.name)
+            {
+                return true;
+            }
             let name_matches = record.name.eq_ignore_ascii_case(qname);
             let type_matches = qtype == RecordType::Any
                 || record.rtype() == qtype
                 || record.rtype() == RecordType::Cname;
-            class_matches && name_matches && type_matches
+            name_matches && type_matches
         }),
         _ => false,
     }
@@ -5625,5 +5763,96 @@ mod tests {
             chain_resp.message.answers[1].rdata,
             Rdata::A(Ipv4Addr::new(192, 168, 1, 61))
         );
+    }
+
+    #[test]
+    fn dnssec_validating_sets_do_cd_clears_ad_suppresses_edns_downgrade_and_allows_yxdomain() {
+        let t0 = MonoTime::ZERO;
+        let s1 = ns_udp("192.0.2.53:53");
+        let s2 = ns_udp("198.51.100.53:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(4035);
+
+        // Even with edns0=false and trust_ad=true, `dnssec_validating=true`
+        // forces EDNS0 + DO=1 + CD=1 and AD=0, suppresses EDNS0 downgrade on
+        // FORMERR/BADVERS/NOTIMP, and passes RCODE=YXDOMAIN through.
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.edns0 = false;
+        cfg.options.trust_ad = true;
+        cfg.options.attempts = 1;
+        cfg.dnssec_validating = true;
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone(), s2.clone()],
+            cfg.clone(),
+            None,
+        );
+        let (server1, _tr1, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        assert_eq!(server1, s1);
+        //= references/rfc/rfc4035.txt#section-3.2.2
+        //= type=test
+        //# The CD bit exists in order to allow a security-aware resolver to
+        //# disable signature validation in a security-aware name server's
+        //# processing of a particular query.
+        let q1 = decode_message(&pkt1, WireMode::Unicast).unwrap();
+        assert!(q1.header.cd, "DNSSEC validating query must set CD=1");
+        assert!(!q1.header.ad, "DNSSEC validating query must clear AD=0");
+        assert!(
+            q1.edns.as_ref().is_some_and(|opt| opt.dnssec_ok),
+            "DNSSEC validating query must emit EDNS0 with DO=1 even if options.edns0=false"
+        );
+
+        // FORMERR on s1 must NOT downgrade EDNS0 or record edns0_disabled on s1;
+        // it must fail over directly to s2 with DO=1 + CD=1 still set!
+        let formerr_wire =
+            build_matching_response(&pkt1, Rcode::FormErr, false, Vec::new(), Vec::new(), None);
+        let (server2, _tr2, pkt2, _) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &formerr_wire,
+                        now: t0.plus(Duration::from_millis(5)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(server2, s2);
+        assert!(
+            tracker.edns0_allowed(&s1, t0.plus(Duration::from_millis(5))),
+            "DNSSEC validating mode must not persist EDNS0 downgrade for s1"
+        );
+        let q2 = decode_message(&pkt2, WireMode::Unicast).unwrap();
+        assert!(q2.header.cd);
+        assert!(!q2.header.ad);
+        assert!(q2.edns.as_ref().is_some_and(|opt| opt.dnssec_ok));
+
+        // RCODE=YXDOMAIN on s2 passes through as Ok(ExchangeResponse) so the
+        // DNSSEC validator can verify RFC 6672 DNAME proofs.
+        let yx_wire =
+            build_matching_response(&pkt2, Rcode::YxDomain, false, Vec::new(), Vec::new(), None);
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s2.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &yx_wire,
+                        now: t0.plus(Duration::from_millis(10)),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp.server, s2);
+        assert_eq!(resp.message.rcode(), Rcode::YxDomain);
     }
 }

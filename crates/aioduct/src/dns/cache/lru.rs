@@ -195,6 +195,25 @@ where
         removed
     }
 
+    /// Visits all occupied entries in MRU-to-LRU order without mutating order.
+    #[cfg(any(
+        feature = "dnssec",
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    pub(super) fn for_each(&self, mut f: impl FnMut(&K, &V)) {
+        let mut cursor = self.head;
+        while let Some(idx) = cursor {
+            match self.slots.get(idx) {
+                Some(Slot::Occupied(slot)) => {
+                    f(&slot.key, &slot.value);
+                    cursor = slot.next;
+                }
+                _ => break,
+            }
+        }
+    }
+
     /// Clears all entries and resets the linked list and free-list.
     pub(super) fn clear(&mut self) {
         self.index.clear();

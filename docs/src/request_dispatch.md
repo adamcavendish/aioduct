@@ -87,10 +87,12 @@ and blocking clients consume `HTTPS` records by default
   request URI origin, never the SVCB `TargetName`. Disabling TLS SNI
   (`tls_sni(false)`) disables `HTTPS` service-binding queries.
 - **Fail-closed protected DNS (RFC 9460 §3.1)**: When DNS responses are
-  cryptographically protected (DoT, DoH, or DNSSEC `trust_ad`), `SERVFAIL`,
-  transport, authentication, or timeout failures abort the attempt instead of
-  silently downgrading to plaintext `A`/`AAAA`. Plaintext UDP/TCP `TYPE65`
-  errors fall back under SVCB-optional semantics.
+  cryptographically protected (DoT, DoH, local `DnssecPolicy::Validate`, or
+  DNSSEC `trust_ad`), `SERVFAIL`, transport, authentication (`DnsError::DnssecValidation`),
+  or timeout failures abort the attempt instead of silently downgrading to
+  plaintext `A`/`AAAA`. Plaintext UDP/TCP `TYPE65` errors fall back under
+  SVCB-optional semantics (while local `DnssecValidation` errors are always
+  fatal).
 - **`Alt-Svc` consistency (RFC 9460 §9.3)**: Cached `Alt-Svc: h3` routes query
   the alt-authority's `HTTPS` record first, applying any compatible `TargetName`
   and `port` or rejecting the `Alt-Svc` route when the alt-authority's `HTTPS`

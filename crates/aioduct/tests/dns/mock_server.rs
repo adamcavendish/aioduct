@@ -13,6 +13,14 @@ pub(crate) const TYPE_CNAME: u16 = 5;
 pub(crate) const TYPE_SOA: u16 = 6;
 pub(crate) const TYPE_AAAA: u16 = 28;
 pub(crate) const TYPE_OPT: u16 = 41;
+#[cfg(feature = "dnssec")]
+pub(crate) const TYPE_DS: u16 = 43;
+#[cfg(feature = "dnssec")]
+pub(crate) const TYPE_RRSIG: u16 = 46;
+#[cfg(feature = "dnssec")]
+pub(crate) const TYPE_NSEC: u16 = 47;
+#[cfg(feature = "dnssec")]
+pub(crate) const TYPE_DNSKEY: u16 = 48;
 pub(crate) const TYPE_SVCB: u16 = 64;
 pub(crate) const TYPE_HTTPS: u16 = 65;
 
@@ -40,6 +48,12 @@ pub(crate) struct ParsedQuery {
     pub(crate) qtype: u16,
     pub(crate) qclass: u16,
     pub(crate) has_edns0: bool,
+    #[cfg(feature = "dnssec")]
+    pub(crate) ad: bool,
+    #[cfg(feature = "dnssec")]
+    pub(crate) cd: bool,
+    #[cfg(feature = "dnssec")]
+    pub(crate) dnssec_ok: bool,
     pub(crate) transport: TransportKind,
     pub(crate) peer: SocketAddr,
 }
@@ -73,6 +87,13 @@ pub(crate) enum MockRecord {
         priority: u16,
         target: String,
         params_wire: Vec<u8>,
+    },
+    #[cfg(feature = "dnssec")]
+    Raw {
+        name: String,
+        rtype: u16,
+        ttl: u32,
+        rdata: Vec<u8>,
     },
 }
 
@@ -172,6 +193,7 @@ pub(crate) enum TcpDelivery {
 pub(crate) struct MockReply {
     pub(crate) rcode: u16,
     pub(crate) tc: bool,
+    pub(crate) ad: bool,
     pub(crate) answers: Vec<MockRecord>,
     pub(crate) authorities: Vec<MockRecord>,
     pub(crate) additionals: Vec<MockRecord>,
@@ -186,6 +208,7 @@ impl MockReply {
         Self {
             rcode: RCODE_NOERROR,
             tc: false,
+            ad: false,
             answers,
             authorities: Vec::new(),
             additionals: Vec::new(),
@@ -200,6 +223,7 @@ impl MockReply {
         Self {
             rcode: RCODE_NOERROR,
             tc: false,
+            ad: false,
             answers: Vec::new(),
             authorities: vec![MockRecord::Soa {
                 zone: zone.to_owned(),
@@ -218,6 +242,7 @@ impl MockReply {
         Self {
             rcode: RCODE_NXDOMAIN,
             tc: false,
+            ad: false,
             answers: Vec::new(),
             authorities: vec![MockRecord::Soa {
                 zone: zone.to_owned(),
@@ -236,6 +261,7 @@ impl MockReply {
         Self {
             rcode: RCODE_NXDOMAIN,
             tc: false,
+            ad: false,
             answers: Vec::new(),
             authorities: Vec::new(),
             additionals: Vec::new(),
@@ -250,6 +276,7 @@ impl MockReply {
         Self {
             rcode,
             tc: false,
+            ad: false,
             answers: Vec::new(),
             authorities: Vec::new(),
             additionals: Vec::new(),
@@ -264,6 +291,7 @@ impl MockReply {
         Self {
             rcode: RCODE_NOERROR,
             tc: true,
+            ad: false,
             answers: Vec::new(),
             authorities: Vec::new(),
             additionals: Vec::new(),
@@ -278,6 +306,7 @@ impl MockReply {
         Self {
             rcode: RCODE_NOERROR,
             tc: false,
+            ad: false,
             answers: Vec::new(),
             authorities: Vec::new(),
             additionals: Vec::new(),
@@ -290,6 +319,18 @@ impl MockReply {
 
     pub(crate) fn with_additionals(mut self, additionals: Vec<MockRecord>) -> Self {
         self.additionals = additionals;
+        self
+    }
+
+    #[cfg(feature = "dnssec")]
+    pub(crate) fn with_authorities(mut self, authorities: Vec<MockRecord>) -> Self {
+        self.authorities = authorities;
+        self
+    }
+
+    #[cfg(feature = "dnssec")]
+    pub(crate) fn with_ad(mut self, ad: bool) -> Self {
+        self.ad = ad;
         self
     }
 
@@ -333,6 +374,9 @@ impl MockReply {
         let mut flags: u16 = 0x8000 | 0x0400 | 0x0100 | 0x0080 | low_rcode;
         if self.tc {
             flags |= 0x0200;
+        }
+        if self.ad {
+            flags |= 0x0020;
         }
 
         let mut out = Vec::with_capacity(512);
@@ -703,6 +747,8 @@ pub(crate) fn parse_query(
         return None;
     }
     let txid = u16::from_be_bytes([packet[0], packet[1]]);
+    #[cfg(feature = "dnssec")]
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
     let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
     let ancount = u16::from_be_bytes([packet[6], packet[7]]);
     let nscount = u16::from_be_bytes([packet[8], packet[9]]);
@@ -729,6 +775,8 @@ pub(crate) fn parse_query(
     }
 
     let mut has_edns0 = false;
+    #[cfg(feature = "dnssec")]
+    let mut dnssec_ok = false;
     for _ in 0..arcount {
         let (_, next) = decode_wire_name(packet, offset)?;
         if next + 10 > packet.len() {
@@ -738,6 +786,11 @@ pub(crate) fn parse_query(
         let rdlen = usize::from(u16::from_be_bytes([packet[next + 8], packet[next + 9]]));
         if rtype == TYPE_OPT {
             has_edns0 = true;
+            #[cfg(feature = "dnssec")]
+            {
+                let edns_flags = u16::from_be_bytes([packet[next + 6], packet[next + 7]]);
+                dnssec_ok = (edns_flags & 0x8000) != 0;
+            }
         }
         offset = next + 10 + rdlen;
         if offset > packet.len() {
@@ -753,6 +806,12 @@ pub(crate) fn parse_query(
         qtype,
         qclass,
         has_edns0,
+        #[cfg(feature = "dnssec")]
+        ad: (flags & 0x0020) != 0,
+        #[cfg(feature = "dnssec")]
+        cd: (flags & 0x0010) != 0,
+        #[cfg(feature = "dnssec")]
+        dnssec_ok,
         transport,
         peer,
     })
@@ -882,6 +941,20 @@ fn encode_record(rr: &MockRecord, out: &mut Vec<u8>) {
             rdata.extend_from_slice(params_wire);
             out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
             out.extend_from_slice(&rdata);
+        }
+        #[cfg(feature = "dnssec")]
+        MockRecord::Raw {
+            name,
+            rtype,
+            ttl,
+            rdata,
+        } => {
+            encode_wire_name(name, out);
+            out.extend_from_slice(&rtype.to_be_bytes());
+            out.extend_from_slice(&1u16.to_be_bytes()); // IN
+            out.extend_from_slice(&ttl.to_be_bytes());
+            out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(rdata);
         }
     }
 }

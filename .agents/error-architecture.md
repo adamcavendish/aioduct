@@ -26,7 +26,7 @@ Public sub-enums stay strictly payload-only (`pub fn` returns
 | Sub-enum | Owning domain / RFC boundary | Accessor | Compile-time availability |
 | --- | --- | --- | --- |
 | `MessageSignatureError` | RFC 9421 signing base, formatting, and verification | `message_signature()` | Portable (always compiled) |
-| `DnsError` | RFC 1035 / 5452 / 7766 / 7858 / 8484 wire, validation, exchange, RCODEs, and entropy | `dns()` | `dns` on native targets |
+| `DnsError` | RFC 1035 / 4033–4035 / 5155 / 5452 / 6840 / 7766 / 7858 / 8484 / 8914 wire, validation, DNSSEC (`DnssecValidationKind`), exchange, RCODEs, and entropy | `dns()` | `dns` on native targets |
 | `TlsError` | TLS handshakes, verification, ALPN, WASI TLS failures, and strict PEM CA-bundle parsing | `tls()` | Portable value enum (native `rustls` + `wasi-p2`) |
 | `ProxyError` | HTTP `CONNECT`, SOCKS4/4a, SOCKS5 auth/protocol/target rejections, routing, and chains | `proxy()` | Portable value enum (portable config + native handshakes) |
 | `HttpProtocolError` | HTTP/1.1, HTTP/2, HTTP/3 framing, stream resets, `GOAWAY`, incomplete messages, QUIC transport | `http_protocol()` | Portable value enum (decoupled from `hyper`/`quinn-proto` and internal `h2_proto`/`h3_proto`) |

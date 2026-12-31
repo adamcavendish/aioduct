@@ -368,7 +368,7 @@ pub(crate) enum SignatureVerifyOutcome {
 /// Production code implements this via `DefaultDnssecCrypto` (backed by
 /// `ring` under `rustls-ring` or `aws-lc-rs` under `rustls-aws-lc-rs`), while
 /// Miri and fuzz tests inject deterministic pure-Rust implementations.
-pub(crate) trait DnssecCrypto: Send + Sync {
+pub(crate) trait DnssecCrypto: Send + Sync + 'static {
     /// Compute the 20-byte SHA-1 digest of `data` (used for NSEC3 hash
     /// algorithm 1 and legacy DS digest type 1).
     fn sha1(&self, data: &[u8]) -> [u8; 20];
@@ -471,14 +471,14 @@ pub(super) fn pure_sha1(data: &[u8]) -> [u8; 20] {
 /// libFuzzer harness: real pure-Rust SHA-1 / SHA-256 digests with tagged
 /// SHA-256 signatures (optional permissive accept mode for fuzzing).
 #[cfg(any(test, feature = "__fuzz"))]
-pub(super) struct MockDnssecCrypto {
+pub(crate) struct MockDnssecCrypto {
     #[cfg(feature = "__fuzz")]
     accept_all_supported: bool,
 }
 
 #[cfg(any(test, feature = "__fuzz"))]
 impl MockDnssecCrypto {
-    pub(super) const fn strict() -> Self {
+    pub(crate) const fn strict() -> Self {
         Self {
             #[cfg(feature = "__fuzz")]
             accept_all_supported: false,
@@ -486,7 +486,7 @@ impl MockDnssecCrypto {
     }
 
     #[cfg(feature = "__fuzz")]
-    pub(super) const fn permissive() -> Self {
+    pub(crate) const fn permissive() -> Self {
         Self {
             accept_all_supported: true,
         }
@@ -501,7 +501,7 @@ impl MockDnssecCrypto {
     }
 
     #[cfg(test)]
-    pub(super) fn sign(algorithm: u8, public_key: &[u8], signed_data: &[u8]) -> Vec<u8> {
+    pub(crate) fn sign(algorithm: u8, public_key: &[u8], signed_data: &[u8]) -> Vec<u8> {
         Self::compute_mock_tag(algorithm, public_key, signed_data).to_vec()
     }
 }

@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use super::pool::DnsConnPool;
 #[cfg(any(feature = "dot", feature = "doh"))]
@@ -163,6 +163,10 @@ pub(super) trait DnsTransport: 'static {
     ///
     /// Must share the exact same monotonic clock as [`Self::sleep_until`].
     fn now() -> Instant;
+
+    /// Return the current UTC wall-clock time on this transport's clock
+    /// (used for RFC 1982 DNSSEC RRSIG validity checks).
+    fn system_time() -> SystemTime;
 
     /// Sleep until an absolute monotonic `deadline` on this transport's clock.
     fn sleep_until(deadline: Instant) -> Self::Sleep;
@@ -629,6 +633,10 @@ impl DnsTransport for TokioTransport {
         <crate::runtime::TokioRuntime as crate::runtime::RuntimeCompletion>::now()
     }
 
+    fn system_time() -> SystemTime {
+        <crate::runtime::TokioRuntime as crate::runtime::RuntimeCompletion>::system_time()
+    }
+
     fn sleep_until(deadline: Instant) -> Self::Sleep {
         <crate::runtime::TokioRuntime as crate::runtime::RuntimeCompletion>::sleep_until(deadline)
     }
@@ -750,6 +758,10 @@ impl DnsTransport for SmolTransport {
 
     fn now() -> Instant {
         <crate::runtime::SmolRuntime as crate::runtime::RuntimeCompletion>::now()
+    }
+
+    fn system_time() -> SystemTime {
+        <crate::runtime::SmolRuntime as crate::runtime::RuntimeCompletion>::system_time()
     }
 
     fn sleep_until(deadline: Instant) -> Self::Sleep {
@@ -875,6 +887,10 @@ impl DnsTransport for CompioTransport {
 
     fn now() -> Instant {
         <crate::runtime::CompioRuntime as crate::runtime::RuntimeCompletion>::now()
+    }
+
+    fn system_time() -> SystemTime {
+        <crate::runtime::CompioRuntime as crate::runtime::RuntimeCompletion>::system_time()
     }
 
     fn sleep_until(deadline: Instant) -> Self::Sleep {
@@ -1016,6 +1032,10 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
 
     fn now() -> Instant {
         R::now()
+    }
+
+    fn system_time() -> SystemTime {
+        R::system_time()
     }
 
     fn sleep_until(deadline: Instant) -> Self::Sleep {

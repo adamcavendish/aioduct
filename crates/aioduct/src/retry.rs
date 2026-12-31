@@ -678,7 +678,9 @@ mod tests {
         {
             use std::io::ErrorKind;
 
-            use crate::dns::{DnsError, DnsHttpKind, DnsTlsKind, DnsWireKind};
+            use crate::dns::{
+                DnsError, DnsHttpKind, DnsTlsKind, DnsWireKind, DnssecValidationKind,
+            };
 
             let server = "127.0.0.1:53".parse().unwrap();
             let url: http::Uri = "https://service.example/".parse().unwrap();
@@ -733,6 +735,8 @@ mod tests {
                 },
                 DnsError::ForbiddenDotPort { port: 53 },
                 DnsError::Wire(DnsWireKind::EmptyName),
+                DnsError::DnssecValidation(DnssecValidationKind::SignatureVerificationFailed),
+                DnsError::DnssecValidation(DnssecValidationKind::SignatureTimeInvalid),
                 DnsError::Tls {
                     kind: DnsTlsKind::Certificate,
                     message: "bad cert".to_owned(),
