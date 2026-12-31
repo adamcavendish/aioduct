@@ -8,6 +8,8 @@ use std::sync::atomic::AtomicBool;
 #[cfg(feature = "rustls")]
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll};
+use std::time::Duration;
+#[cfg(test)]
 use std::time::Instant;
 
 use futures_core::Stream;
@@ -15,11 +17,13 @@ use futures_util::stream;
 use pin_project_lite::pin_project;
 
 use super::endpoint_resolution::LimitedStream;
-use super::fallback_resolver::FallbackStream;
+use super::fallback_resolver::SelectAnswers;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 use super::system_resolver::{Client, ClientScopedStream};
-use super::time::SleepUntil;
+use super::time::SleepUntilMono;
 use super::{EndpointAnswer, EndpointAnswers, EndpointQuery, Resolve, RuntimeCompletion};
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
 use crate::mode::{ExecutionMode, sealed::Sealed};
 use crate::{AddressFamily, AioductError};
 
@@ -75,8 +79,8 @@ enum ResolvePlanKind {
         resolver: Arc<dyn Resolve>,
         request: ResolveRequest,
     },
-    WithDeadline {
-        deadline: Instant,
+    WithTimeout {
+        timeout: Duration,
         inner: Box<ResolvePlanKind>,
     },
     Fallback {
@@ -104,12 +108,17 @@ impl ResolvePlan {
         }
     }
 
-    /// Bound execution of this plan by an absolute monotonic deadline.
-    pub fn with_deadline(self, deadline: Option<Instant>) -> Self {
-        match deadline {
-            Some(deadline) => Self {
-                kind: ResolvePlanKind::WithDeadline {
-                    deadline,
+    /// Bound execution of this plan by a relative timeout anchored on first poll.
+    ///
+    /// Passing `None` leaves the plan unchanged (preserving any inner timeout).
+    /// Passing `Some(Duration::ZERO)` expires immediately on first poll, even
+    /// for already-ready plans. Nested `with_timeout` calls narrow execution to
+    /// whichever deadline elapses first.
+    pub fn with_timeout(self, timeout: Option<Duration>) -> Self {
+        match timeout {
+            Some(timeout) => Self {
+                kind: ResolvePlanKind::WithTimeout {
+                    timeout,
                     inner: Box::new(self.kind),
                 },
             },
@@ -122,19 +131,19 @@ impl ResolvePlan {
         state: Arc<crate::dns::resolver::DnsResolverState>,
         request: ResolveRequest,
     ) -> Self {
-        let deadline = request.deadline;
+        let timeout = request.timeout;
         Self {
             kind: ResolvePlanKind::SansIo { state, request },
         }
-        .with_deadline(deadline)
+        .with_timeout(timeout)
     }
 
     pub(super) fn delegate(resolver: Arc<dyn Resolve>, request: ResolveRequest) -> Self {
-        let deadline = request.deadline;
+        let timeout = request.timeout;
         Self {
             kind: ResolvePlanKind::Delegate { resolver, request },
         }
-        .with_deadline(deadline)
+        .with_timeout(timeout)
     }
 
     pub(super) fn fallback(
@@ -142,7 +151,7 @@ impl ResolvePlan {
         fallback: Arc<dyn Resolve>,
         request: ResolveRequest,
     ) -> Self {
-        let deadline = request.deadline;
+        let timeout = request.timeout;
         Self {
             kind: ResolvePlanKind::Fallback {
                 primary,
@@ -150,7 +159,7 @@ impl ResolvePlan {
                 request,
             },
         }
-        .with_deadline(deadline)
+        .with_timeout(timeout)
     }
 
     /// Drive this plan to completion on runtime `R`.
@@ -161,6 +170,7 @@ impl ResolvePlan {
     /// [`LocalMode`](crate::mode::LocalMode) (such as `CompioRuntime`).
     pub fn drive<R: RuntimeCompletion>(self) -> ResolvePlanFuture<R> {
         ResolvePlanFuture {
+            clock: None,
             deadline: None,
             timer: None,
             fallbacks: Vec::new(),
@@ -176,7 +186,7 @@ fn resolve_plan_is_pre_query_protected(kind: &ResolvePlanKind) -> bool {
     match kind {
         #[cfg(feature = "dns")]
         ResolvePlanKind::SansIo { state, request } => state.is_resolve_pre_query_protected(request),
-        ResolvePlanKind::WithDeadline { inner, .. } => resolve_plan_is_pre_query_protected(inner),
+        ResolvePlanKind::WithTimeout { inner, .. } => resolve_plan_is_pre_query_protected(inner),
         ResolvePlanKind::Fallback {
             primary,
             fallback,
@@ -210,7 +220,7 @@ fn service_binding_plan_is_pre_query_protected(kind: &ServiceBindingPlanKind) ->
         ServiceBindingPlanKind::SansIo { state, query } => {
             state.is_service_binding_pre_query_protected(query)
         }
-        ServiceBindingPlanKind::WithDeadline { inner, .. } => {
+        ServiceBindingPlanKind::WithTimeout { inner, .. } => {
             service_binding_plan_is_pre_query_protected(inner)
         }
         ServiceBindingPlanKind::Fallback {
@@ -385,7 +395,7 @@ impl ProtectedDnsTracker {
 struct PendingFallback {
     resolver: Arc<dyn Resolve>,
     request: ResolveRequest,
-    restore_deadline: Option<Instant>,
+    restore_deadline: Option<MonoTime>,
 }
 
 enum ResolveState<M: ExecutionMode> {
@@ -403,9 +413,10 @@ pin_project! {
     #[project = ResolvePlanFutureProj]
     #[must_use = "futures do nothing unless you `.await` or poll them"]
     pub struct ResolvePlanFuture<R: RuntimeCompletion> {
-        deadline: Option<Instant>,
+        clock: Option<MonoClock>,
+        deadline: Option<MonoTime>,
         #[pin]
-        timer: Option<SleepUntil<R>>,
+        timer: Option<SleepUntilMono<R>>,
         fallbacks: Vec<PendingFallback>,
         filter_family: Option<AddressFamily>,
         protected: ProtectedDnsTracker,
@@ -429,9 +440,12 @@ impl<R: RuntimeCompletion> ResolvePlanFutureProj<'_, R> {
         #[cfg(feature = "rustls")]
         self.protected
             .record_pre_query_timeout(resolve_state_is_pre_query_protected(self.state));
-        let now = R::now();
+        let now = self.clock.map(MonoClock::now);
         while let Some(pending) = self.fallbacks.pop() {
-            if pending.restore_deadline.is_none_or(|outer| now < outer) {
+            if pending
+                .restore_deadline
+                .is_none_or(|outer| now.is_none_or(|now| now < outer))
+            {
                 self.protected.record_timeout_and_reset();
                 *self.deadline = pending.restore_deadline;
                 self.timer.set(None);
@@ -474,8 +488,9 @@ impl<R: RuntimeCompletion> ResolvePlanFutureProj<'_, R> {
                     Err(err) => self.protected.record_error_and_reset(err),
                     Ok(_) => self.protected.reset_current(),
                 }
-                let now = R::now();
-                if pending.restore_deadline.is_some_and(|outer| now >= outer) {
+                if let (Some(clock), Some(outer)) = (*self.clock, pending.restore_deadline)
+                    && clock.now() >= outer
+                {
                     return self.expire_or_fallback();
                 }
                 *self.deadline = pending.restore_deadline;
@@ -518,8 +533,8 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
         loop {
-            if let Some(end) = *this.deadline
-                && R::now() >= end
+            if let (Some(clock), Some(end)) = (*this.clock, *this.deadline)
+                && clock.now() >= end
             {
                 if let Some(outcome) = this.expire_or_fallback() {
                     return Poll::Ready(outcome);
@@ -548,8 +563,10 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
                                 #[cfg(not(feature = "rustls"))]
                                 let initial_protected = false;
                                 let flag = this.protected.begin_sans_io(initial_protected);
-                                request.deadline =
-                                    narrow_deadline(request.deadline, *this.deadline);
+                                request.timeout = remaining_timeout(
+                                    request.timeout,
+                                    this.clock.zip(*this.deadline),
+                                );
                                 *this.state = ResolveState::Future(
                                     crate::dns::driver::drive_resolve::<R>(state, request, flag),
                                 );
@@ -558,13 +575,22 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
                                 resolver,
                                 mut request,
                             } => {
-                                request.deadline =
-                                    narrow_deadline(request.deadline, *this.deadline);
+                                request.timeout = remaining_timeout(
+                                    request.timeout,
+                                    this.clock.zip(*this.deadline),
+                                );
                                 let next = resolver.resolve(request).kind;
                                 *this.state = ResolveState::Plan(next);
                             }
-                            ResolvePlanKind::WithDeadline { deadline, inner } => {
-                                narrow_outer_deadline(this.deadline, this.timer.as_mut(), deadline);
+                            ResolvePlanKind::WithTimeout { timeout, inner } => {
+                                let clock =
+                                    *this.clock.get_or_insert_with(MonoClock::for_runtime::<R>);
+                                let inner_end = clock.now().saturating_add(timeout);
+                                narrow_outer_deadline(
+                                    this.deadline,
+                                    this.timer.as_mut(),
+                                    inner_end,
+                                );
                                 *this.state = ResolveState::Plan(*inner);
                             }
                             ResolvePlanKind::Fallback {
@@ -572,8 +598,10 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
                                 fallback,
                                 mut request,
                             } => {
-                                request.deadline =
-                                    narrow_deadline(request.deadline, *this.deadline);
+                                request.timeout = remaining_timeout(
+                                    request.timeout,
+                                    this.clock.zip(*this.deadline),
+                                );
                                 let family = request.address_family;
                                 this.fallbacks.push(PendingFallback {
                                     resolver: fallback,
@@ -591,8 +619,8 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
                 }
                 ResolveState::Future(future) => match Pin::new(future).poll(cx) {
                     Poll::Ready(result) => {
-                        if let Some(end) = *this.deadline
-                            && R::now() >= end
+                        if let (Some(clock), Some(end)) = (*this.clock, *this.deadline)
+                            && clock.now() >= end
                         {
                             if let Some(outcome) = this.expire_or_fallback() {
                                 return Poll::Ready(outcome);
@@ -604,7 +632,11 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
                         }
                     }
                     Poll::Pending => {
-                        if poll_active_timer(*this.deadline, this.timer.as_mut(), cx) {
+                        if poll_active_timer(
+                            this.clock.zip(*this.deadline),
+                            this.timer.as_mut(),
+                            cx,
+                        ) {
                             if let Some(outcome) = this.expire_or_fallback() {
                                 return Poll::Ready(outcome);
                             }
@@ -647,8 +679,8 @@ enum ServiceBindingPlanKind {
         resolver: Arc<dyn Resolve>,
         query: ServiceBindingQuery,
     },
-    WithDeadline {
-        deadline: Instant,
+    WithTimeout {
+        timeout: Duration,
         inner: Box<ServiceBindingPlanKind>,
     },
     Fallback {
@@ -683,29 +715,79 @@ impl ServiceBindingPlan {
         }
     }
 
-    /// Return `true` when this plan is known synchronously to produce no
-    /// service-binding data (either `Unsupported` or an already-ready empty
-    /// answer), allowing callers to bypass timer/observer setup and allocations.
+    /// Resolve any lazy `Delegate` wrapper layers and return `None` when this
+    /// plan is known synchronously to produce no service-binding data
+    /// (`Unsupported`, already-ready empty answer, or a delegate that does not
+    /// support service binding), allowing `HttpEngine` to bypass timer/observer
+    /// setup and allocations without calling any delegate twice.
+    ///
+    /// Delegates advertising `__supports_service_binding() == true` are peeled
+    /// synchronously even when `min_timeout == Some(Duration::ZERO)` so custom
+    /// `Resolve` implementations inheriting default
+    /// `ServiceBindingPlan::unsupported()` and nested `StaticResolver`
+    /// overrides still take the zero-observer no-op fast path. Queries with an
+    /// invalid RFC 9460 §9 scheme are not short-circuited on
+    /// `!__supports_service_binding` so `InvalidConfig` is preserved.
     #[cfg(feature = "rustls")]
-    pub(crate) fn is_noop_for_client(&self) -> bool {
-        fn kind_is_noop(kind: &ServiceBindingPlanKind) -> bool {
+    pub(crate) fn into_client_plan(self) -> Option<Self> {
+        const MAX_DELEGATE_DEPTH: usize = 32;
+
+        let mut min_timeout: Option<Duration> = None;
+        let mut kind = self.kind;
+        let mut delegates_peeled = 0;
+
+        loop {
             match kind {
-                ServiceBindingPlanKind::Unsupported => true,
-                ServiceBindingPlanKind::Ready(Ok(answer)) => answer.is_empty(),
-                ServiceBindingPlanKind::Ready(Err(AioductError::Unsupported(_))) => true,
-                ServiceBindingPlanKind::WithDeadline { inner, .. } => kind_is_noop(inner),
-                _ => false,
+                ServiceBindingPlanKind::Unsupported => return None,
+                ServiceBindingPlanKind::Ready(Ok(ref answer)) if answer.is_empty() => return None,
+                ServiceBindingPlanKind::Ready(Err(ref err))
+                    if matches!(err.unwrap_context(), AioductError::Unsupported(_)) =>
+                {
+                    return None;
+                }
+                ServiceBindingPlanKind::WithTimeout { timeout, inner } => {
+                    min_timeout = Some(min_timeout.map_or(timeout, |cur| cur.min(timeout)));
+                    kind = *inner;
+                }
+                ServiceBindingPlanKind::Delegate { resolver, query } => {
+                    if query.scheme.validate().is_ok()
+                        && !resolver.__supports_service_binding(super::RESOLVE_INTERNAL_TOKEN)
+                    {
+                        return None;
+                    }
+                    if delegates_peeled >= MAX_DELEGATE_DEPTH {
+                        kind = ServiceBindingPlanKind::Delegate { resolver, query };
+                        break;
+                    }
+                    delegates_peeled += 1;
+                    let mut delegated = query;
+                    if let Some(outer) = min_timeout {
+                        delegated.timeout =
+                            Some(delegated.timeout.map_or(outer, |inner| inner.min(outer)));
+                    }
+                    kind = resolver.resolve_service_binding(delegated).kind;
+                }
+                other => {
+                    kind = other;
+                    break;
+                }
             }
         }
-        kind_is_noop(&self.kind)
+
+        Some(Self { kind }.with_timeout(min_timeout))
     }
 
-    /// Bound execution of this plan by an absolute monotonic deadline.
-    pub fn with_deadline(self, deadline: Option<Instant>) -> Self {
-        match deadline {
-            Some(deadline) => Self {
-                kind: ServiceBindingPlanKind::WithDeadline {
-                    deadline,
+    /// Bound execution of this plan by a relative timeout anchored on first poll.
+    ///
+    /// Passing `None` leaves the plan unchanged (preserving any inner timeout).
+    /// Passing `Some(Duration::ZERO)` expires immediately on first poll, even
+    /// for already-ready plans. Nested `with_timeout` calls narrow execution to
+    /// whichever deadline elapses first.
+    pub fn with_timeout(self, timeout: Option<Duration>) -> Self {
+        match timeout {
+            Some(timeout) => Self {
+                kind: ServiceBindingPlanKind::WithTimeout {
+                    timeout,
                     inner: Box::new(self.kind),
                 },
             },
@@ -713,16 +795,24 @@ impl ServiceBindingPlan {
         }
     }
 
+    pub(super) fn delegate(resolver: Arc<dyn Resolve>, query: ServiceBindingQuery) -> Self {
+        let timeout = query.timeout;
+        Self {
+            kind: ServiceBindingPlanKind::Delegate { resolver, query },
+        }
+        .with_timeout(timeout)
+    }
+
     #[cfg(feature = "dns")]
     pub(crate) fn sans_io(
         state: Arc<crate::dns::resolver::DnsResolverState>,
         query: ServiceBindingQuery,
     ) -> Self {
-        let deadline = query.deadline;
+        let timeout = query.timeout;
         Self {
             kind: ServiceBindingPlanKind::SansIo { state, query },
         }
-        .with_deadline(deadline)
+        .with_timeout(timeout)
     }
 
     pub(super) fn fallback(
@@ -730,7 +820,7 @@ impl ServiceBindingPlan {
         fallback: Arc<dyn Resolve>,
         query: ServiceBindingQuery,
     ) -> Self {
-        let deadline = query.deadline;
+        let timeout = query.timeout;
         Self {
             kind: ServiceBindingPlanKind::Fallback {
                 primary,
@@ -738,7 +828,7 @@ impl ServiceBindingPlan {
                 query,
             },
         }
-        .with_deadline(deadline)
+        .with_timeout(timeout)
     }
 
     /// Drive this plan to completion on runtime `R`.
@@ -750,6 +840,7 @@ impl ServiceBindingPlan {
     /// `CompioRuntime`).
     pub fn drive<R: RuntimeCompletion>(self) -> ServiceBindingPlanFuture<R> {
         ServiceBindingPlanFuture {
+            clock: None,
             deadline: None,
             timer: None,
             fallbacks: Vec::new(),
@@ -763,7 +854,7 @@ impl ServiceBindingPlan {
 struct PendingServiceBindingFallback {
     resolver: Arc<dyn Resolve>,
     query: ServiceBindingQuery,
-    restore_deadline: Option<Instant>,
+    restore_deadline: Option<MonoTime>,
 }
 
 enum ServiceBindingState<M: ExecutionMode> {
@@ -781,9 +872,10 @@ pin_project! {
     #[project = ServiceBindingPlanFutureProj]
     #[must_use = "futures do nothing unless you `.await` or poll them"]
     pub struct ServiceBindingPlanFuture<R: RuntimeCompletion> {
-        deadline: Option<Instant>,
+        clock: Option<MonoClock>,
+        deadline: Option<MonoTime>,
         #[pin]
-        timer: Option<SleepUntil<R>>,
+        timer: Option<SleepUntilMono<R>>,
         fallbacks: Vec<PendingServiceBindingFallback>,
         preserved_error: Option<AioductError>,
         protected: ProtectedDnsTracker,
@@ -807,9 +899,12 @@ impl<R: RuntimeCompletion> ServiceBindingPlanFutureProj<'_, R> {
         #[cfg(feature = "rustls")]
         self.protected
             .record_pre_query_timeout(service_binding_state_is_pre_query_protected(self.state));
-        let now = R::now();
+        let now = self.clock.map(MonoClock::now);
         while let Some(pending) = self.fallbacks.pop() {
-            if pending.restore_deadline.is_none_or(|outer| now < outer) {
+            if pending
+                .restore_deadline
+                .is_none_or(|outer| now.is_none_or(|now| now < outer))
+            {
                 self.protected.record_timeout_and_reset();
                 *self.preserved_error = Some(AioductError::Timeout);
                 *self.deadline = pending.restore_deadline;
@@ -859,11 +954,12 @@ impl<R: RuntimeCompletion> ServiceBindingPlanFutureProj<'_, R> {
             Err(err) => {
                 if let Some(pending) = self.fallbacks.pop() {
                     self.protected.record_error_and_reset(&err);
-                    let now = R::now();
-                    if pending.restore_deadline.is_some_and(|outer| now >= outer) {
+                    if let (Some(clock), Some(outer)) = (*self.clock, pending.restore_deadline)
+                        && clock.now() >= outer
+                    {
                         return self.expire_or_fallback();
                     }
-                    if !matches!(err, AioductError::Unsupported(_)) {
+                    if !matches!(err.unwrap_context(), AioductError::Unsupported(_)) {
                         *self.preserved_error = Some(err);
                     }
                     *self.deadline = pending.restore_deadline;
@@ -878,7 +974,11 @@ impl<R: RuntimeCompletion> ServiceBindingPlanFutureProj<'_, R> {
                 self.timer.set(None);
                 *self.state = ServiceBindingState::Done;
                 let final_err = match (err, self.preserved_error.take()) {
-                    (AioductError::Unsupported(_), Some(prior)) => prior,
+                    (err, Some(prior))
+                        if matches!(err.unwrap_context(), AioductError::Unsupported(_)) =>
+                    {
+                        prior
+                    }
                     (err, _) => err,
                 };
                 let final_err = self.protected.prefer_protected_error(final_err);
@@ -894,8 +994,8 @@ impl<R: RuntimeCompletion> Future for ServiceBindingPlanFuture<R> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
         loop {
-            if let Some(end) = *this.deadline
-                && R::now() >= end
+            if let (Some(clock), Some(end)) = (*this.clock, *this.deadline)
+                && clock.now() >= end
             {
                 if let Some(outcome) = this.expire_or_fallback() {
                     return Poll::Ready(outcome);
@@ -936,7 +1036,10 @@ impl<R: RuntimeCompletion> Future for ServiceBindingPlanFuture<R> {
                                 #[cfg(not(feature = "rustls"))]
                                 let initial_protected = false;
                                 let flag = this.protected.begin_sans_io(initial_protected);
-                                query.deadline = narrow_deadline(query.deadline, *this.deadline);
+                                query.timeout = remaining_timeout(
+                                    query.timeout,
+                                    this.clock.zip(*this.deadline),
+                                );
                                 *this.state = ServiceBindingState::Future(
                                     crate::dns::driver::drive_service_binding::<R>(
                                         state, query, flag,
@@ -947,12 +1050,22 @@ impl<R: RuntimeCompletion> Future for ServiceBindingPlanFuture<R> {
                                 resolver,
                                 mut query,
                             } => {
-                                query.deadline = narrow_deadline(query.deadline, *this.deadline);
+                                query.timeout = remaining_timeout(
+                                    query.timeout,
+                                    this.clock.zip(*this.deadline),
+                                );
                                 let next = resolver.resolve_service_binding(query).kind;
                                 *this.state = ServiceBindingState::Plan(next);
                             }
-                            ServiceBindingPlanKind::WithDeadline { deadline, inner } => {
-                                narrow_outer_deadline(this.deadline, this.timer.as_mut(), deadline);
+                            ServiceBindingPlanKind::WithTimeout { timeout, inner } => {
+                                let clock =
+                                    *this.clock.get_or_insert_with(MonoClock::for_runtime::<R>);
+                                let inner_end = clock.now().saturating_add(timeout);
+                                narrow_outer_deadline(
+                                    this.deadline,
+                                    this.timer.as_mut(),
+                                    inner_end,
+                                );
                                 *this.state = ServiceBindingState::Plan(*inner);
                             }
                             ServiceBindingPlanKind::Fallback {
@@ -960,7 +1073,10 @@ impl<R: RuntimeCompletion> Future for ServiceBindingPlanFuture<R> {
                                 fallback,
                                 mut query,
                             } => {
-                                query.deadline = narrow_deadline(query.deadline, *this.deadline);
+                                query.timeout = remaining_timeout(
+                                    query.timeout,
+                                    this.clock.zip(*this.deadline),
+                                );
                                 this.fallbacks.push(PendingServiceBindingFallback {
                                     resolver: fallback,
                                     query: query.clone(),
@@ -977,8 +1093,8 @@ impl<R: RuntimeCompletion> Future for ServiceBindingPlanFuture<R> {
                 }
                 ServiceBindingState::Future(future) => match Pin::new(future).poll(cx) {
                     Poll::Ready(result) => {
-                        if let Some(end) = *this.deadline
-                            && R::now() >= end
+                        if let (Some(clock), Some(end)) = (*this.clock, *this.deadline)
+                            && clock.now() >= end
                         {
                             if let Some(outcome) = this.expire_or_fallback() {
                                 return Poll::Ready(outcome);
@@ -990,7 +1106,11 @@ impl<R: RuntimeCompletion> Future for ServiceBindingPlanFuture<R> {
                         }
                     }
                     Poll::Pending => {
-                        if poll_active_timer(*this.deadline, this.timer.as_mut(), cx) {
+                        if poll_active_timer(
+                            this.clock.zip(*this.deadline),
+                            this.timer.as_mut(),
+                            cx,
+                        ) {
                             if let Some(outcome) = this.expire_or_fallback() {
                                 return Poll::Ready(outcome);
                             }
@@ -1008,9 +1128,9 @@ impl<R: RuntimeCompletion> Future for ServiceBindingPlanFuture<R> {
 }
 
 fn narrow_outer_deadline<R: RuntimeCompletion>(
-    deadline: &mut Option<Instant>,
-    mut timer: Pin<&mut Option<SleepUntil<R>>>,
-    inner_deadline: Instant,
+    deadline: &mut Option<MonoTime>,
+    mut timer: Pin<&mut Option<SleepUntilMono<R>>>,
+    inner_deadline: MonoTime,
 ) {
     let narrowed = match *deadline {
         Some(current) if current <= inner_deadline => current,
@@ -1023,20 +1143,31 @@ fn narrow_outer_deadline<R: RuntimeCompletion>(
 }
 
 fn poll_active_timer<R: RuntimeCompletion>(
-    deadline: Option<Instant>,
-    mut timer: Pin<&mut Option<SleepUntil<R>>>,
+    deadline: Option<(MonoClock, MonoTime)>,
+    mut timer: Pin<&mut Option<SleepUntilMono<R>>>,
     cx: &mut Context<'_>,
 ) -> bool {
-    let Some(end) = deadline else {
+    let Some((clock, end)) = deadline else {
         return false;
     };
     if timer.is_none() {
-        timer.set(Some(SleepUntil::new(end)));
+        timer.set(Some(clock.sleep_until::<R>(end)));
     }
     timer
         .as_mut()
         .as_pin_mut()
         .is_some_and(|sleep| sleep.poll(cx).is_ready())
+}
+
+pub(super) fn remaining_timeout(
+    existing: Option<Duration>,
+    outer: Option<(MonoClock, MonoTime)>,
+) -> Option<Duration> {
+    let outer_remaining = outer.map(|(clock, end)| end.saturating_duration_since(clock.now()));
+    match (existing, outer_remaining) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Execution plan produced by [`Resolve::resolve_endpoints`].
@@ -1062,8 +1193,8 @@ pub(super) enum EndpointPlanKind {
         resolver: Arc<dyn Resolve>,
         query: EndpointQuery,
     },
-    WithDeadline {
-        deadline: Instant,
+    WithTimeout {
+        timeout: Duration,
         inner: Box<EndpointPlanKind>,
     },
     #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
@@ -1104,12 +1235,19 @@ impl EndpointPlan {
         }))
     }
 
-    /// Bound execution of this plan by an absolute monotonic deadline.
-    pub fn with_deadline(self, deadline: Option<Instant>) -> Self {
-        match deadline {
-            Some(deadline) => Self {
-                kind: EndpointPlanKind::WithDeadline {
-                    deadline,
+    /// Bound execution of this plan by a relative timeout anchored on first poll.
+    ///
+    /// Passing `None` leaves the plan unchanged (preserving any inner timeout).
+    /// Passing `Some(Duration::ZERO)` expires immediately on first poll, even
+    /// for already-ready streams. Nested `with_timeout` calls narrow execution
+    /// to whichever deadline elapses first. If the timeout elapses after at
+    /// least one answer has already been delivered, the stream terminates
+    /// cleanly (`None`) without yielding [`AioductError::Timeout`].
+    pub fn with_timeout(self, timeout: Option<Duration>) -> Self {
+        match timeout {
+            Some(timeout) => Self {
+                kind: EndpointPlanKind::WithTimeout {
+                    timeout,
                     inner: Box::new(self.kind),
                 },
             },
@@ -1122,20 +1260,20 @@ impl EndpointPlan {
         state: Arc<crate::dns::resolver::DnsResolverState>,
         query: EndpointQuery,
     ) -> Self {
-        // `drive_endpoints` enforces `query.deadline` natively via the driver's
-        // single monotonic timer; any outer `.with_deadline(...)` narrows
-        // `query.deadline` inside `EndpointStream::new_with_deadline`.
+        // `drive_endpoints` enforces `query.timeout` natively via the driver's
+        // single monotonic timer; any outer `.with_timeout(...)` narrows
+        // `query.timeout` inside `EndpointStream::materialize`.
         Self {
             kind: EndpointPlanKind::SansIo { state, query },
         }
     }
 
     pub(super) fn delegate(resolver: Arc<dyn Resolve>, query: EndpointQuery) -> Self {
-        let deadline = query.deadline;
+        let timeout = query.timeout;
         Self {
             kind: EndpointPlanKind::Delegate { resolver, query },
         }
-        .with_deadline(deadline)
+        .with_timeout(timeout)
     }
 
     #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
@@ -1158,7 +1296,7 @@ impl EndpointPlan {
         fallback: Arc<dyn Resolve>,
         query: EndpointQuery,
     ) -> Self {
-        let deadline = query.deadline;
+        let timeout = query.timeout;
         Self {
             kind: EndpointPlanKind::Fallback {
                 primary,
@@ -1166,7 +1304,7 @@ impl EndpointPlan {
                 query,
             },
         }
-        .with_deadline(deadline)
+        .with_timeout(timeout)
     }
 
     /// Drive this endpoint discovery plan on runtime `R`.
@@ -1205,9 +1343,15 @@ pub(super) struct EndpointStream<R: RuntimeCompletion> {
     inner: EndpointStreamInner<R>,
 }
 
+struct LazyEndpointPlan {
+    kind: EndpointPlanKind,
+    outer_deadline: Option<(MonoClock, MonoTime)>,
+}
+
 // Keep the feature-gated `ClientScoped` branch outside `pin_project!` because
 // `pin-project-lite` does not support `#[cfg]` on individual enum variants.
 enum EndpointStreamInner<R: RuntimeCompletion> {
+    Lazy(Option<Box<LazyEndpointPlan>>),
     Node(Pin<Box<EndpointStreamNode<R>>>),
     #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
     ClientScoped(Pin<Box<ClientScopedStream<R>>>),
@@ -1219,27 +1363,14 @@ pin_project! {
         Stream {
             answers: <R::Mode as Sealed>::DiscoveryAnswers,
         },
-        Delegate {
-            resolver: Option<Arc<dyn Resolve>>,
-            query: Option<EndpointQuery>,
-            outer_deadline: Option<Instant>,
-            inner: Option<EndpointStream<R>>,
-        },
         WithDeadline {
             #[pin]
             limited: LimitedStream<R, EndpointStream<R>>,
         },
         Fallback {
             #[pin]
-            fallback: FallbackStream<R>,
+            fallback: SelectAnswers<R>,
         },
-    }
-}
-
-fn narrow_deadline(existing: Option<Instant>, outer: Option<Instant>) -> Option<Instant> {
-    match (existing, outer) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (a, b) => a.or(b),
     }
 }
 
@@ -1248,75 +1379,91 @@ impl<R: RuntimeCompletion> EndpointStream<R> {
         Self::new_with_deadline(kind, None)
     }
 
-    /// Builds an endpoint stream while propagating `outer_deadline`, which is
-    /// `Some(d)` if and only if an enclosing `LimitedStream` is already
-    /// actively enforcing deadline `d` on this stream.
+    /// Creates a lazy endpoint stream carrying `outer_deadline`, which is
+    /// `Some((clock, end))` if and only if an enclosing `LimitedStream` is
+    /// already actively enforcing deadline `end` on `clock`.
     pub(super) fn new_with_deadline(
         kind: EndpointPlanKind,
-        outer_deadline: Option<Instant>,
+        outer_deadline: Option<(MonoClock, MonoTime)>,
     ) -> Self {
-        let inner = match kind {
-            EndpointPlanKind::Stream(answers) => {
-                EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Stream {
-                    answers: R::Mode::lift_send_answers(answers),
-                }))
-            }
-            #[cfg(feature = "dns")]
-            EndpointPlanKind::SansIo { state, mut query } => {
-                query.deadline = narrow_deadline(query.deadline, outer_deadline);
-                EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Stream {
-                    answers: crate::dns::driver::drive_endpoints::<R>(state, query),
-                }))
-            }
-            EndpointPlanKind::Delegate {
-                resolver,
-                mut query,
-            } => {
-                query.deadline = narrow_deadline(query.deadline, outer_deadline);
-                EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Delegate {
-                    resolver: Some(resolver),
-                    query: Some(query),
-                    outer_deadline,
-                    inner: None,
-                }))
-            }
-            EndpointPlanKind::WithDeadline { deadline, inner } => {
-                if outer_deadline.is_some_and(|outer| outer <= deadline) {
-                    return Self::new_with_deadline(*inner, outer_deadline);
+        Self {
+            inner: EndpointStreamInner::Lazy(Some(Box::new(LazyEndpointPlan {
+                kind,
+                outer_deadline,
+            }))),
+        }
+    }
+
+    fn materialize(
+        mut kind: EndpointPlanKind,
+        outer_deadline: Option<(MonoClock, MonoTime)>,
+    ) -> EndpointStreamInner<R> {
+        loop {
+            match kind {
+                EndpointPlanKind::Stream(answers) => {
+                    return EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Stream {
+                        answers: R::Mode::lift_send_answers(answers),
+                    }));
                 }
-                EndpointStreamInner::Node(Box::pin(EndpointStreamNode::WithDeadline {
-                    limited: LimitedStream::new(
-                        deadline,
-                        Self::new_with_deadline(*inner, Some(deadline)),
-                    ),
-                }))
-            }
-            #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
-            EndpointPlanKind::ClientScoped {
-                client,
-                inner,
-                mut query,
-            } => {
-                query.deadline = narrow_deadline(query.deadline, outer_deadline);
-                EndpointStreamInner::ClientScoped(Box::pin(ClientScopedStream::new(
+                #[cfg(feature = "dns")]
+                EndpointPlanKind::SansIo { state, mut query } => {
+                    query.timeout = remaining_timeout(query.timeout, outer_deadline);
+                    return EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Stream {
+                        answers: crate::dns::driver::drive_endpoints::<R>(state, query),
+                    }));
+                }
+                EndpointPlanKind::Delegate {
+                    resolver,
+                    mut query,
+                } => {
+                    query.timeout = remaining_timeout(query.timeout, outer_deadline);
+                    kind = resolver.resolve_endpoints(query).kind;
+                }
+                EndpointPlanKind::WithTimeout { timeout, inner } => {
+                    let clock = outer_deadline
+                        .map(|(clock, _)| clock)
+                        .unwrap_or_else(MonoClock::for_runtime::<R>);
+                    let end = clock.now().saturating_add(timeout);
+                    if outer_deadline.is_some_and(|(_, outer_end)| outer_end <= end) {
+                        kind = *inner;
+                        continue;
+                    }
+                    return EndpointStreamInner::Node(Box::pin(EndpointStreamNode::WithDeadline {
+                        limited: LimitedStream::new(
+                            clock,
+                            end,
+                            Self::new_with_deadline(*inner, Some((clock, end))),
+                        ),
+                    }));
+                }
+                #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+                EndpointPlanKind::ClientScoped {
                     client,
                     inner,
                     query,
-                    outer_deadline,
-                )))
+                } => {
+                    return EndpointStreamInner::ClientScoped(Box::pin(ClientScopedStream::new(
+                        client,
+                        inner,
+                        query,
+                        outer_deadline,
+                    )));
+                }
+                EndpointPlanKind::Fallback {
+                    primary,
+                    fallback,
+                    query,
+                } => {
+                    // `EndpointPlan::fallback` wraps any `query.timeout` in an
+                    // outer `WithTimeout` so `LimitedStream` always enforces
+                    // the deadline before materializing `Fallback`.
+                    debug_assert!(query.timeout.is_none() || outer_deadline.is_some());
+                    return EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Fallback {
+                        fallback: SelectAnswers::new(primary, fallback, query, outer_deadline),
+                    }));
+                }
             }
-            EndpointPlanKind::Fallback {
-                primary,
-                fallback,
-                mut query,
-            } => {
-                query.deadline = narrow_deadline(query.deadline, outer_deadline);
-                EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Fallback {
-                    fallback: FallbackStream::new(primary, fallback, query, outer_deadline),
-                }))
-            }
-        };
-        Self { inner }
+        }
     }
 }
 
@@ -1324,28 +1471,16 @@ impl<R: RuntimeCompletion> Stream for EndpointStream<R> {
     type Item = Result<EndpointAnswer, AioductError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let EndpointStreamInner::Lazy(lazy) = &mut self.inner {
+            let Some(lazy) = lazy.take() else {
+                return Poll::Ready(None);
+            };
+            self.inner = Self::materialize(lazy.kind, lazy.outer_deadline);
+        }
         match &mut self.inner {
+            EndpointStreamInner::Lazy(_) => Poll::Ready(None),
             EndpointStreamInner::Node(node) => match node.as_mut().project() {
                 EndpointStreamNodeProj::Stream { answers } => Pin::new(answers).poll_next(cx),
-                EndpointStreamNodeProj::Delegate {
-                    resolver,
-                    query,
-                    outer_deadline,
-                    inner,
-                } => {
-                    if inner.is_none()
-                        && let (Some(resolver), Some(query)) = (resolver.take(), query.take())
-                    {
-                        *inner = Some(Self::new_with_deadline(
-                            resolver.resolve_endpoints(query).kind,
-                            *outer_deadline,
-                        ));
-                    }
-                    match inner.as_mut() {
-                        Some(stream) => Pin::new(stream).poll_next(cx),
-                        None => Poll::Ready(None),
-                    }
-                }
                 EndpointStreamNodeProj::WithDeadline { limited } => limited.poll_next(cx),
                 EndpointStreamNodeProj::Fallback { fallback } => fallback.poll_next(cx),
             },

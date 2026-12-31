@@ -77,7 +77,7 @@ pub trait Resolve: Send + Sync + 'static {
     /// Plan an ordinary hostname lookup for `request`.
     ///
     /// Resolvers should honor [`ResolveRequest::address_family`] and
-    /// [`ResolveRequest::deadline`] when possible; the HTTP client also
+    /// [`ResolveRequest::timeout`] when possible; the HTTP client also
     /// enforces its configured address-family preference and request/connect
     /// deadlines.
     fn resolve(&self, request: ResolveRequest) -> ResolvePlan;
@@ -88,13 +88,13 @@ pub trait Resolve: Send + Sync + 'static {
     /// yield [`AioductError::Unsupported`] here by default. Opt in by supplying
     /// a complete address set for each reported scope and family. Keep the
     /// coverage in [`EndpointScope`] stable across partial refreshes. Honor
-    /// [`EndpointSelection::Pinned`] and carry [`EndpointQuery::deadline`]
+    /// [`EndpointSelection::Pinned`] and carry [`EndpointQuery::timeout`]
     /// through nested queries.
     ///
     /// # Errors
     ///
     /// - Yields `Err(AioductError::Timeout)` and terminates if
-    ///   [`EndpointQuery::deadline`] elapses before any answer is delivered.
+    ///   [`EndpointQuery::timeout`] elapses before any answer is delivered.
     ///   Once at least one answer has been delivered, expiry terminates the
     ///   stream without an error.
     /// - Yields an outer `Err` for unscoped lookup failures (such as I/O
@@ -110,12 +110,20 @@ pub trait Resolve: Send + Sync + 'static {
     ///
     /// `HttpEngine` consults this automatically on direct `https://` requests
     /// when `https_service_binding` is enabled (the default) and the `rustls`
-    /// feature is active. Implementations that do not support SVCB / HTTPS
-    /// queries (such as OS `getaddrinfo`-backed resolvers) yield
-    /// [`AioductError::Unsupported`] here by default. Built-in `DnsResolver`
+    /// feature is active. Resolvers should honor
+    /// [`ServiceBindingQuery::timeout`] when possible; built-in `DnsResolver`
     /// and combinators ([`StaticResolver`], [`FallbackResolver`]) preserve
     /// plan structure across all [`RuntimeCompletion`] runtimes via
     /// [`ServiceBindingPlan::drive`].
+    ///
+    /// # Errors
+    ///
+    /// - Implementations that do not support SVCB / HTTPS queries (such as OS
+    ///   `getaddrinfo`-backed resolvers) yield [`AioductError::Unsupported`]
+    ///   here by default.
+    /// - Yields [`AioductError::Timeout`] if [`ServiceBindingQuery::timeout`]
+    ///   (or an enclosing [`ServiceBindingPlan::with_timeout`]) elapses before
+    ///   resolution completes.
     fn resolve_service_binding(&self, _query: ServiceBindingQuery) -> ServiceBindingPlan {
         ServiceBindingPlan::unsupported()
     }
@@ -178,8 +186,8 @@ where
     Fut: Future<Output = Result<Vec<SocketAddr>, AioductError>> + Send + 'static,
 {
     fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
-        let deadline = request.deadline;
-        ResolvePlan::from_future((self)(request)).with_deadline(deadline)
+        let timeout = request.timeout;
+        ResolvePlan::from_future((self)(request)).with_timeout(timeout)
     }
 
     #[cfg(feature = "rustls")]
@@ -248,10 +256,10 @@ impl StaticResolver {
 
 impl Resolve for StaticResolver {
     fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
-        let deadline = request.deadline;
+        let timeout = request.timeout;
         if let Some(addrs) = self.lookup_override(&request.host) {
             let filtered = request.address_family.apply(addrs.to_vec());
-            return ResolvePlan::ready(Ok(filtered)).with_deadline(deadline);
+            return ResolvePlan::ready(Ok(filtered)).with_timeout(timeout);
         }
         if let Some(ref fallback) = self.fallback {
             return ResolvePlan::delegate(fallback.clone(), request);
@@ -263,7 +271,7 @@ impl Resolve for StaticResolver {
         ResolvePlan::ready(Err(
             io::Error::new(io::ErrorKind::AddrNotAvailable, msg).into()
         ))
-        .with_deadline(deadline)
+        .with_timeout(timeout)
     }
 
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
@@ -273,29 +281,27 @@ impl Resolve for StaticResolver {
         if let Some(ref fallback) = self.fallback {
             return EndpointPlan::delegate(fallback.clone(), query);
         }
-        let deadline = query.deadline;
+        let timeout = query.timeout;
         let error = AioductError::InvalidUrl(format!(
             "no DNS resolver configured for {}:{}",
             query.host, query.port
         ));
-        EndpointPlan::from_stream(stream::iter([Err(error)])).with_deadline(deadline)
+        EndpointPlan::from_stream(stream::iter([Err(error)])).with_timeout(timeout)
     }
 
     fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
-        let deadline = query.deadline;
+        let timeout = query.timeout;
         if let Err(err) = query.scheme.validate() {
-            return ServiceBindingPlan::ready(Err(err)).with_deadline(deadline);
+            return ServiceBindingPlan::ready(Err(err)).with_timeout(timeout);
         }
         if self.has_override_for_dns_host(&query.host) {
             return ServiceBindingPlan::ready(Ok(ServiceBindingAnswer::empty()))
-                .with_deadline(deadline);
+                .with_timeout(timeout);
         }
         if let Some(ref fallback) = self.fallback {
-            return fallback
-                .resolve_service_binding(query)
-                .with_deadline(deadline);
+            return ServiceBindingPlan::delegate(fallback.clone(), query);
         }
-        ServiceBindingPlan::unsupported().with_deadline(deadline)
+        ServiceBindingPlan::unsupported().with_timeout(timeout)
     }
 
     #[cfg(feature = "rustls")]
@@ -482,7 +488,7 @@ mod plan_tests {
                     port: addr.port(),
                     address_family: crate::AddressFamily::Any,
                     selection: EndpointSelection::Initial,
-                    deadline: Some(Instant::now() + Duration::from_secs(2)),
+                    timeout: Some(Duration::from_secs(2)),
                 })
                 .drive::<R>();
             let answer = answers.next().await.unwrap().unwrap();
@@ -573,14 +579,14 @@ mod plan_tests {
     fn early_timer_wake_does_not_spuriously_time_out_resolve_or_endpoint_plan() {
         let mut resolve_fut = std::pin::pin!(
             ResolvePlan::from_future(std::future::pending())
-                .with_deadline(Some(Instant::now() + Duration::from_secs(5)))
+                .with_timeout(Some(Duration::from_secs(5)))
                 .drive::<EarlyWakeRuntime>()
         );
         let mut cx = Context::from_waker(Waker::noop());
         assert!(resolve_fut.as_mut().poll(&mut cx).is_pending());
 
         let mut endpoint_stream = EndpointPlan::from_stream(stream::pending())
-            .with_deadline(Some(Instant::now() + Duration::from_secs(5)))
+            .with_timeout(Some(Duration::from_secs(5)))
             .drive::<EarlyWakeRuntime>();
         assert!(
             Pin::new(&mut endpoint_stream)
@@ -590,29 +596,692 @@ mod plan_tests {
 
         let mut binding_fut = std::pin::pin!(
             ServiceBindingPlan::from_future(std::future::pending())
-                .with_deadline(Some(Instant::now() + Duration::from_secs(5)))
+                .with_timeout(Some(Duration::from_secs(5)))
                 .drive::<EarlyWakeRuntime>()
         );
         assert!(binding_fut.as_mut().poll(&mut cx).is_pending());
     }
 
     #[test]
-    fn ready_plan_polled_after_deadline_returns_timeout() {
-        use crate::runtime::fake::FakeLocalRuntime;
+    fn timeout_anchors_on_first_poll_zero_fails_immediately_and_drive_is_lazy() {
+        use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+
+        // Calling `.drive::<R>()` outside `FakeRuntime::enter` must NOT call
+        // `R::now()` eagerly for any of the three plan types.
+        let addr: SocketAddr = "10.0.0.9:80".parse().unwrap();
+        let driven_resolve = ResolvePlan::ready(Ok(vec![addr]))
+            .with_timeout(Some(Duration::from_millis(10)))
+            .drive::<FakeRuntime>();
+        let driven_ep = EndpointPlan::from_stream(stream::pending())
+            .with_timeout(Some(Duration::from_millis(10)))
+            .drive::<FakeRuntime>();
+        let driven_sb = ServiceBindingPlan::ready(Ok(ServiceBindingAnswer::empty()))
+            .with_timeout(Some(Duration::from_millis(10)))
+            .drive::<FakeRuntime>();
+        drop((driven_resolve, driven_ep, driven_sb));
 
         FakeLocalRuntime::enter(|rt| {
-            let addr: SocketAddr = "10.0.0.9:80".parse().unwrap();
+            // 1. Advancing time AFTER `.drive::<R>()` but BEFORE first poll
+            //    must NOT expire a non-zero timeout (anchored on first poll),
+            //    and pending plans across all three types expire at exact
+            //    `t_first_poll + 10ms`.
             let fut = ResolvePlan::ready(Ok(vec![addr]))
-                .with_deadline(Some(FakeLocalRuntime::now() + Duration::from_millis(10)))
+                .with_timeout(Some(Duration::from_millis(10)))
                 .drive::<FakeLocalRuntime>();
+            let mut pending_resolve = std::pin::pin!(
+                ResolvePlan::from_future(std::future::pending())
+                    .with_timeout(Some(Duration::from_millis(10)))
+                    .drive::<FakeLocalRuntime>()
+            );
+            let mut pending_ep = EndpointPlan::from_stream(stream::pending())
+                .with_timeout(Some(Duration::from_millis(10)))
+                .drive::<FakeLocalRuntime>();
+            let mut pending_sb = std::pin::pin!(
+                ServiceBindingPlan::from_future(std::future::pending())
+                    .with_timeout(Some(Duration::from_millis(10)))
+                    .drive::<FakeLocalRuntime>()
+            );
+
             rt.advance(Duration::from_millis(20));
-            let err = rt.block_on(fut).unwrap_err();
-            assert!(matches!(err, AioductError::Timeout));
+            assert_eq!(rt.block_on(fut).unwrap(), vec![addr]);
+
+            let t_first_poll = FakeLocalRuntime::now();
+            assert!(rt.poll_until_stalled(pending_resolve.as_mut()).is_pending());
+            assert!(
+                rt.poll_until_stalled(Pin::new(&mut pending_ep.next()))
+                    .is_pending()
+            );
+            assert!(rt.poll_until_stalled(pending_sb.as_mut()).is_pending());
+
+            rt.advance(Duration::from_millis(9));
+            assert!(rt.poll_until_stalled(pending_resolve.as_mut()).is_pending());
+            assert!(
+                rt.poll_until_stalled(Pin::new(&mut pending_ep.next()))
+                    .is_pending()
+            );
+            assert!(rt.poll_until_stalled(pending_sb.as_mut()).is_pending());
+
+            rt.advance(Duration::from_millis(1));
+            assert_eq!(
+                FakeLocalRuntime::now(),
+                t_first_poll + Duration::from_millis(10)
+            );
+            assert!(matches!(
+                rt.poll_until_stalled(pending_resolve.as_mut()),
+                Poll::Ready(Err(AioductError::Timeout))
+            ));
+            assert!(matches!(
+                rt.poll_until_stalled(Pin::new(&mut pending_ep.next())),
+                Poll::Ready(Some(Err(AioductError::Timeout)))
+            ));
+            assert!(matches!(
+                rt.poll_until_stalled(Pin::new(&mut pending_ep.next())),
+                Poll::Ready(None)
+            ));
+            assert!(matches!(
+                rt.poll_until_stalled(pending_sb.as_mut()),
+                Poll::Ready(Err(AioductError::Timeout))
+            ));
+
+            // 2. `Some(Duration::ZERO)` fails immediately on first poll even
+            //    for already-ready plans across all three plan types.
+            let zero_resolve = ResolvePlan::ready(Ok(vec![addr]))
+                .with_timeout(Some(Duration::ZERO))
+                .drive::<FakeLocalRuntime>();
+            assert!(matches!(
+                rt.block_on(zero_resolve),
+                Err(AioductError::Timeout)
+            ));
+
+            let mut zero_ep = EndpointPlan::from_stream(stream::iter([Ok(EndpointAnswer {
+                scope: EndpointScope {
+                    fqdn: None,
+                    view: EndpointView::default(),
+                    families: EndpointFamilies::Both,
+                },
+                families: EndpointFamilies::Both,
+                outcome: EndpointOutcome::Addresses(vec![addr]),
+                ttl: None,
+            })]))
+            .with_timeout(Some(Duration::ZERO))
+            .drive::<FakeLocalRuntime>();
+            assert!(matches!(
+                rt.block_on(zero_ep.next()),
+                Some(Err(AioductError::Timeout))
+            ));
+            assert!(rt.block_on(zero_ep.next()).is_none());
+
+            let zero_sb = ServiceBindingPlan::ready(Ok(ServiceBindingAnswer::empty()))
+                .with_timeout(Some(Duration::ZERO))
+                .drive::<FakeLocalRuntime>();
+            assert!(matches!(rt.block_on(zero_sb), Err(AioductError::Timeout)));
+
+            // 3. `Some(Duration::MAX)` saturates cleanly without panicking or
+            //    firing spuriously across all three plan types when virtual
+            //    time advances.
+            let mut max_resolve = std::pin::pin!(
+                ResolvePlan::from_future(std::future::pending())
+                    .with_timeout(Some(Duration::MAX))
+                    .drive::<FakeLocalRuntime>()
+            );
+            let mut max_ep = EndpointPlan::from_stream(stream::pending())
+                .with_timeout(Some(Duration::MAX))
+                .drive::<FakeLocalRuntime>();
+            let mut max_sb = std::pin::pin!(
+                ServiceBindingPlan::from_future(std::future::pending())
+                    .with_timeout(Some(Duration::MAX))
+                    .drive::<FakeLocalRuntime>()
+            );
+            assert!(rt.poll_until_stalled(max_resolve.as_mut()).is_pending());
+            assert!(
+                rt.poll_until_stalled(Pin::new(&mut max_ep.next()))
+                    .is_pending()
+            );
+            assert!(rt.poll_until_stalled(max_sb.as_mut()).is_pending());
+            rt.advance(Duration::from_secs(86_400 * 365));
+            assert!(rt.poll_until_stalled(max_resolve.as_mut()).is_pending());
+            assert!(
+                rt.poll_until_stalled(Pin::new(&mut max_ep.next()))
+                    .is_pending()
+            );
+            assert!(rt.poll_until_stalled(max_sb.as_mut()).is_pending());
+
+            // 4. Nested `.with_timeout(...)` narrows in both directions and
+            //    `.with_timeout(None)` preserves an inner timeout.
+            for (inner_to, outer_to) in [
+                (Duration::from_millis(10), Duration::from_secs(60)),
+                (Duration::from_secs(60), Duration::from_millis(10)),
+            ] {
+                let t0 = FakeLocalRuntime::now();
+                let res_err = rt.block_on(
+                    ResolvePlan::from_future(std::future::pending())
+                        .with_timeout(Some(inner_to))
+                        .with_timeout(Some(outer_to))
+                        .with_timeout(None)
+                        .drive::<FakeLocalRuntime>(),
+                );
+                assert!(matches!(res_err, Err(AioductError::Timeout)));
+                assert_eq!(FakeLocalRuntime::now(), t0 + Duration::from_millis(10));
+
+                let t1 = FakeLocalRuntime::now();
+                let mut ep_stream = EndpointPlan::from_stream(stream::pending())
+                    .with_timeout(Some(inner_to))
+                    .with_timeout(Some(outer_to))
+                    .with_timeout(None)
+                    .drive::<FakeLocalRuntime>();
+                assert!(matches!(
+                    rt.block_on(ep_stream.next()),
+                    Some(Err(AioductError::Timeout))
+                ));
+                assert_eq!(FakeLocalRuntime::now(), t1 + Duration::from_millis(10));
+
+                let t2 = FakeLocalRuntime::now();
+                let sb_err = rt.block_on(
+                    ServiceBindingPlan::from_future(std::future::pending())
+                        .with_timeout(Some(inner_to))
+                        .with_timeout(Some(outer_to))
+                        .with_timeout(None)
+                        .drive::<FakeLocalRuntime>(),
+                );
+                assert!(matches!(sb_err, Err(AioductError::Timeout)));
+                assert_eq!(FakeLocalRuntime::now(), t2 + Duration::from_millis(10));
+            }
         });
     }
 
     #[test]
-    fn static_resolver_miss_is_lazy_and_respects_expired_deadline() {
+    fn static_resolver_service_binding_miss_is_lazy_and_propagates_timeout() {
+        use crate::runtime::fake::FakeRuntime;
+
+        struct RecordingSbResolver {
+            calls: Arc<AtomicUsize>,
+            observed: Arc<std::sync::Mutex<Option<Duration>>>,
+        }
+
+        impl Resolve for RecordingSbResolver {
+            fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                ResolvePlan::ready(Ok(Vec::new()))
+            }
+
+            fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                *self.observed.lock().unwrap() = query.timeout;
+                ServiceBindingPlan::ready(Ok(ServiceBindingAnswer::empty()))
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(std::sync::Mutex::new(None));
+        let resolver = StaticResolver::with_fallback(RecordingSbResolver {
+            calls: Arc::clone(&calls),
+            observed: Arc::clone(&observed),
+        });
+
+        FakeRuntime::enter(|rt| {
+            // Building the plan on a miss must be lazy (no eager fallback call).
+            let plan = resolver.resolve_service_binding(
+                ServiceBindingQuery::https("miss.example", 443).with_timeout(Some(Duration::ZERO)),
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+            // Zero timeout expires before consulting the fallback resolver.
+            let err = rt.block_on(plan.drive::<FakeRuntime>()).unwrap_err();
+            assert!(matches!(err, AioductError::Timeout));
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+            // Outer `.with_timeout(...)` propagates exact remaining budget to the delegate.
+            let ans = rt
+                .block_on(
+                    resolver
+                        .resolve_service_binding(ServiceBindingQuery::https("miss.example", 443))
+                        .with_timeout(Some(Duration::from_secs(7)))
+                        .drive::<FakeRuntime>(),
+                )
+                .unwrap();
+            assert!(ans.is_empty());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+            assert_eq!(*observed.lock().unwrap(), Some(Duration::from_secs(7)));
+
+            // Override hits and endpoint misses also honor `Some(Duration::ZERO)`.
+            let hit_addr: SocketAddr = "10.0.0.42:443".parse().unwrap();
+            let ep_calls = Arc::new(AtomicUsize::new(0));
+            struct CountingEpFallback(Arc<AtomicUsize>);
+            impl Resolve for CountingEpFallback {
+                fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                    ResolvePlan::ready(Ok(Vec::new()))
+                }
+                fn resolve_endpoints(&self, _query: EndpointQuery) -> EndpointPlan {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    EndpointPlan::from_stream(stream::pending())
+                }
+            }
+            let mut sr_zero =
+                StaticResolver::with_fallback(CountingEpFallback(Arc::clone(&ep_calls)));
+            sr_zero.add("hit.example".into(), vec![hit_addr]);
+
+            assert!(matches!(
+                rt.block_on(
+                    sr_zero
+                        .resolve(
+                            ResolveRequest::new("hit.example", 443)
+                                .with_timeout(Some(Duration::ZERO)),
+                        )
+                        .drive::<FakeRuntime>(),
+                ),
+                Err(AioductError::Timeout)
+            ));
+            assert!(matches!(
+                rt.block_on(
+                    sr_zero
+                        .resolve_service_binding(
+                            ServiceBindingQuery::https("hit.example", 443)
+                                .with_timeout(Some(Duration::ZERO)),
+                        )
+                        .drive::<FakeRuntime>(),
+                ),
+                Err(AioductError::Timeout)
+            ));
+            let mut hit_ep = sr_zero
+                .resolve_endpoints(
+                    EndpointQuery {
+                        host: "hit.example".into(),
+                        port: 443,
+                        address_family: crate::AddressFamily::Any,
+                        selection: EndpointSelection::Initial,
+                        timeout: None,
+                    }
+                    .with_timeout(Some(Duration::ZERO)),
+                )
+                .drive::<FakeRuntime>();
+            assert!(matches!(
+                rt.block_on(hit_ep.next()),
+                Some(Err(AioductError::Timeout))
+            ));
+            let mut miss_ep = sr_zero
+                .resolve_endpoints(
+                    EndpointQuery {
+                        host: "miss.example".into(),
+                        port: 443,
+                        address_family: crate::AddressFamily::Any,
+                        selection: EndpointSelection::Initial,
+                        timeout: None,
+                    }
+                    .with_timeout(Some(Duration::ZERO)),
+                )
+                .drive::<FakeRuntime>();
+            assert!(matches!(
+                rt.block_on(miss_ep.next()),
+                Some(Err(AioductError::Timeout))
+            ));
+            assert_eq!(ep_calls.load(Ordering::SeqCst), 0);
+
+            let mut no_fb_ep = StaticResolver::new(None)
+                .resolve_endpoints(
+                    EndpointQuery {
+                        host: "miss.example".into(),
+                        port: 443,
+                        address_family: crate::AddressFamily::Any,
+                        selection: EndpointSelection::Initial,
+                        timeout: None,
+                    }
+                    .with_timeout(Some(Duration::ZERO)),
+                )
+                .drive::<FakeRuntime>();
+            assert!(matches!(
+                rt.block_on(no_fb_ep.next()),
+                Some(Err(AioductError::Timeout))
+            ));
+        });
+
+        // Verify public `PartialEq`/`Eq`/`Clone` derives on boundary types.
+        let q1 = EndpointQuery {
+            host: "eq.example".into(),
+            port: 443,
+            address_family: crate::AddressFamily::Any,
+            selection: EndpointSelection::Initial,
+            timeout: Some(Duration::from_secs(5)),
+        };
+        let q2 = q1.clone().with_timeout(Some(Duration::from_secs(6)));
+        assert_eq!(q1, q1.clone());
+        assert_ne!(q1, q2);
+
+        let a1 = EndpointAnswer {
+            scope: EndpointScope {
+                fqdn: None,
+                view: EndpointView::default(),
+                families: EndpointFamilies::Both,
+            },
+            families: EndpointFamilies::Both,
+            outcome: EndpointOutcome::Failed(AioductError::Timeout),
+            ttl: Some(Duration::from_secs(10)),
+        };
+        let mut a2 = a1.clone();
+        a2.ttl = Some(Duration::from_secs(11));
+        assert_eq!(a1, a1.clone());
+        assert_ne!(a1, a2);
+
+        let mut sb1 = ServiceBindingAnswer::empty();
+        sb1.ttl = Some(Duration::from_secs(30));
+        let mut sb2 = sb1.clone();
+        sb2.ttl = Some(Duration::from_secs(31));
+        assert_eq!(sb1, sb1.clone());
+        assert_ne!(sb1, sb2);
+
+        #[cfg(feature = "rustls")]
+        {
+            // `into_client_plan` peels lazy `Delegate` wrappers without calling
+            // non-noop delegates twice, and recognizes `Unsupported` from custom
+            // `Resolve` structs and inner `StaticResolver` overrides as no-ops
+            // even under `Some(Duration::ZERO)`.
+            struct CustomAOnly;
+            impl Resolve for CustomAOnly {
+                fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                    ResolvePlan::ready(Ok(Vec::new()))
+                }
+            }
+            let custom_static = StaticResolver::with_fallback(CustomAOnly);
+            assert!(
+                custom_static
+                    .resolve_service_binding(
+                        ServiceBindingQuery::https("miss.example", 443)
+                            .with_timeout(Some(Duration::ZERO)),
+                    )
+                    .into_client_plan()
+                    .is_none()
+            );
+
+            let sb_calls = Arc::new(AtomicUsize::new(0));
+            struct NonEmptySb(Arc<AtomicUsize>);
+            impl Resolve for NonEmptySb {
+                fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                    ResolvePlan::ready(Ok(Vec::new()))
+                }
+                fn resolve_service_binding(
+                    &self,
+                    _query: ServiceBindingQuery,
+                ) -> ServiceBindingPlan {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                    let mut ans = ServiceBindingAnswer::empty();
+                    ans.endpoints.push(ServiceEndpoint::new(1, "svc.example."));
+                    ServiceBindingPlan::from_future(async move { Ok(ans) })
+                }
+            }
+            let mut inner_static = StaticResolver::with_fallback(NonEmptySb(Arc::clone(&sb_calls)));
+            inner_static.add(
+                "pinned.example".into(),
+                vec!["127.0.0.1:443".parse().unwrap()],
+            );
+            let nested_static = StaticResolver::with_fallback(inner_static);
+            assert!(
+                nested_static
+                    .resolve_service_binding(ServiceBindingQuery::https("pinned.example", 443))
+                    .into_client_plan()
+                    .is_none()
+            );
+            assert_eq!(sb_calls.load(Ordering::SeqCst), 0);
+
+            FakeRuntime::enter(|rt| {
+                let active_plan = nested_static
+                    .resolve_service_binding(ServiceBindingQuery::https("live.example", 443))
+                    .into_client_plan()
+                    .expect("non-empty delegate must remain active");
+                let ans = rt.block_on(active_plan.drive::<FakeRuntime>()).unwrap();
+                assert_eq!(ans.endpoints.len(), 1);
+                assert_eq!(
+                    sb_calls.load(Ordering::SeqCst),
+                    1,
+                    "into_client_plan + drive must invoke the delegate exactly once"
+                );
+            });
+
+            #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+            {
+                let sys_static = StaticResolver::with_fallback(SystemResolver);
+                assert!(
+                    sys_static
+                        .resolve_service_binding(ServiceBindingQuery::https("miss.example", 443))
+                        .into_client_plan()
+                        .is_none()
+                );
+
+                // `into_client_plan` never swallows RFC 9460 §9 scheme
+                // `InvalidConfig` behind a `!__supports_service_binding` delegate.
+                let client_bare = crate::runtime::system_resolver::for_client(Arc::new(
+                    StaticResolver::new(None),
+                ));
+                let invalid_plan = client_bare
+                    .resolve_service_binding(ServiceBindingQuery::svcb("https", "example.com"))
+                    .into_client_plan()
+                    .expect("invalid scheme must preserve InvalidConfig");
+                FakeRuntime::enter(|rt| {
+                    assert!(matches!(
+                        rt.block_on(invalid_plan.drive::<FakeRuntime>()),
+                        Err(AioductError::InvalidConfig {
+                            field: "service_binding.scheme",
+                            ..
+                        })
+                    ));
+                });
+            }
+
+            // `Context`-wrapped `Unsupported` is recognized via `unwrap_context()`
+            // in both `into_client_plan` and `FallbackResolver::resolve_service_binding`.
+            let wrapped_unsupported = AioductError::Unsupported("nested unsupported".to_owned())
+                .with_url("https://ctx.example/".parse().unwrap());
+            assert!(
+                ServiceBindingPlan::ready(Err(wrapped_unsupported.clone()))
+                    .into_client_plan()
+                    .is_none()
+            );
+
+            struct WrappedUnsupportedSb(AioductError);
+            impl Resolve for WrappedUnsupportedSb {
+                fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                    ResolvePlan::ready(Ok(Vec::new()))
+                }
+                fn resolve_service_binding(
+                    &self,
+                    _query: ServiceBindingQuery,
+                ) -> ServiceBindingPlan {
+                    ServiceBindingPlan::ready(Err(self.0.clone()))
+                }
+            }
+            struct PrimaryIoFailSb;
+            impl Resolve for PrimaryIoFailSb {
+                fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                    ResolvePlan::ready(Ok(Vec::new()))
+                }
+                fn resolve_service_binding(
+                    &self,
+                    _query: ServiceBindingQuery,
+                ) -> ServiceBindingPlan {
+                    ServiceBindingPlan::ready(Err(io::Error::new(
+                        io::ErrorKind::ConnectionRefused,
+                        "primary refused",
+                    )
+                    .into()))
+                }
+            }
+            FakeRuntime::enter(|rt| {
+                let fb = FallbackResolver::new(
+                    PrimaryIoFailSb,
+                    WrappedUnsupportedSb(wrapped_unsupported),
+                );
+                let err = rt
+                    .block_on(
+                        fb.resolve_service_binding(ServiceBindingQuery::https("ctx.example", 443))
+                            .drive::<FakeRuntime>(),
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(err, AioductError::Io(ref io) if io.kind() == io::ErrorKind::ConnectionRefused),
+                    "primary error must be preserved over Context-wrapped Unsupported secondary, got {err:?}"
+                );
+            });
+        }
+
+        #[cfg(feature = "dns")]
+        {
+            use crate::dns::{DnsConfig, DnsResolver, LookupSource, NameServer};
+
+            let udp = NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap();
+            let dns = DnsResolver::from_config(
+                DnsConfig::from_name_servers([udp]).with_lookup_order([LookupSource::Dns]),
+            );
+            FakeRuntime::enter(|rt| {
+                let mut stream = dns
+                    .resolve_endpoints(EndpointQuery {
+                        host: "zero-dns.example".into(),
+                        port: 443,
+                        address_family: crate::AddressFamily::Any,
+                        selection: EndpointSelection::Initial,
+                        timeout: None,
+                    })
+                    .with_timeout(Some(Duration::ZERO))
+                    .drive::<FakeRuntime>();
+                assert!(matches!(
+                    rt.block_on(stream.next()),
+                    Some(Err(AioductError::Timeout))
+                ));
+                assert!(rt.block_on(stream.next()).is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn fallback_resolver_propagates_remaining_timeout_and_skips_branches_on_zero_timeout() {
+        use crate::runtime::fake::FakeRuntime;
+
+        struct DelayedFailResolver {
+            calls: Arc<AtomicUsize>,
+            delay: Duration,
+        }
+
+        impl Resolve for DelayedFailResolver {
+            fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let delay = self.delay;
+                ResolvePlan::from_future(async move {
+                    FakeRuntime::sleep(delay).await;
+                    Err(io::Error::new(io::ErrorKind::ConnectionRefused, "primary failed").into())
+                })
+            }
+
+            fn resolve_service_binding(&self, _query: ServiceBindingQuery) -> ServiceBindingPlan {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let delay = self.delay;
+                ServiceBindingPlan::from_future(async move {
+                    FakeRuntime::sleep(delay).await;
+                    Err(io::Error::new(io::ErrorKind::ConnectionRefused, "primary failed").into())
+                })
+            }
+        }
+
+        struct HangingCaptureResolver {
+            calls: Arc<AtomicUsize>,
+            seen_resolve: Arc<std::sync::Mutex<Option<Duration>>>,
+            seen_sb: Arc<std::sync::Mutex<Option<Duration>>>,
+        }
+
+        impl Resolve for HangingCaptureResolver {
+            fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                *self.seen_resolve.lock().unwrap() = request.timeout;
+                ResolvePlan::from_future(std::future::pending())
+            }
+
+            fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                *self.seen_sb.lock().unwrap() = query.timeout;
+                ServiceBindingPlan::from_future(std::future::pending())
+            }
+        }
+
+        // Verify symmetric `EndpointQuery::with_timeout(...)` builder helper.
+        let ep_q = EndpointQuery {
+            host: "ep.example".into(),
+            port: 443,
+            address_family: crate::AddressFamily::Any,
+            selection: EndpointSelection::Initial,
+            timeout: None,
+        }
+        .with_timeout(Some(Duration::from_secs(9)));
+        assert_eq!(ep_q.timeout, Some(Duration::from_secs(9)));
+
+        FakeRuntime::enter(|rt| {
+            let p_calls = Arc::new(AtomicUsize::new(0));
+            let f_calls = Arc::new(AtomicUsize::new(0));
+            let seen_resolve = Arc::new(std::sync::Mutex::new(None));
+            let seen_sb = Arc::new(std::sync::Mutex::new(None));
+            let fb = FallbackResolver::new(
+                DelayedFailResolver {
+                    calls: Arc::clone(&p_calls),
+                    delay: Duration::from_secs(4),
+                },
+                HangingCaptureResolver {
+                    calls: Arc::clone(&f_calls),
+                    seen_resolve: Arc::clone(&seen_resolve),
+                    seen_sb: Arc::clone(&seen_sb),
+                },
+            );
+
+            // Zero timeout skips both primary and fallback for resolve and service_binding.
+            assert!(matches!(
+                rt.block_on(
+                    fb.resolve(
+                        ResolveRequest::new("zero.example", 443).with_timeout(Some(Duration::ZERO)),
+                    )
+                    .drive::<FakeRuntime>()
+                ),
+                Err(AioductError::Timeout)
+            ));
+            assert!(matches!(
+                rt.block_on(
+                    fb.resolve_service_binding(
+                        ServiceBindingQuery::https("zero.example", 443)
+                            .with_timeout(Some(Duration::ZERO)),
+                    )
+                    .drive::<FakeRuntime>()
+                ),
+                Err(AioductError::Timeout)
+            ));
+            assert_eq!(p_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(f_calls.load(Ordering::SeqCst), 0);
+
+            // Primary sleeps 4s then fails under 10s budget -> fallback sees exact 6s
+            // and expires at exact `t0 + 10s`.
+            let t0 = FakeRuntime::now();
+            let err = rt
+                .block_on(
+                    fb.resolve(
+                        ResolveRequest::new("budget.example", 443)
+                            .with_timeout(Some(Duration::from_secs(10))),
+                    )
+                    .drive::<FakeRuntime>(),
+                )
+                .unwrap_err();
+            assert!(matches!(err, AioductError::Timeout));
+            assert_eq!(*seen_resolve.lock().unwrap(), Some(Duration::from_secs(6)));
+            assert_eq!(FakeRuntime::now(), t0 + Duration::from_secs(10));
+
+            let t1 = FakeRuntime::now();
+            let err = rt
+                .block_on(
+                    fb.resolve_service_binding(
+                        ServiceBindingQuery::https("budget.example", 443)
+                            .with_timeout(Some(Duration::from_secs(10))),
+                    )
+                    .drive::<FakeRuntime>(),
+                )
+                .unwrap_err();
+            assert!(matches!(err, AioductError::Timeout));
+            assert_eq!(*seen_sb.lock().unwrap(), Some(Duration::from_secs(6)));
+            assert_eq!(FakeRuntime::now(), t1 + Duration::from_secs(10));
+        });
+    }
+
+    #[test]
+    fn static_resolver_miss_is_lazy_and_respects_zero_timeout() {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_for_fallback = calls.clone();
         let resolver = StaticResolver::with_fallback(move |_req: ResolveRequest| {
@@ -620,8 +1289,8 @@ mod plan_tests {
             async { Ok(vec!["127.0.0.1:80".parse().unwrap()]) }
         });
 
-        let expired = ResolveRequest::new("unmatched.example", 80)
-            .with_deadline(Some(Instant::now() - Duration::from_millis(1)));
+        let expired =
+            ResolveRequest::new("unmatched.example", 80).with_timeout(Some(Duration::ZERO));
         let plan = resolver.resolve(expired);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
@@ -684,7 +1353,7 @@ mod plan_tests {
             fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 let res = self.answer.clone();
-                ServiceBindingPlan::from_future(async move { res }).with_deadline(query.deadline)
+                ServiceBindingPlan::from_future(async move { res }).with_timeout(query.timeout)
             }
         }
 
@@ -880,27 +1549,27 @@ mod plan_tests {
                     })
                 ));
 
-                // 6. Expired deadline yields Timeout, nested WithDeadline narrows
+                // 6. Zero timeout yields Timeout, nested WithTimeout narrows
                 //    in both directions, ClientResolver returns Unsupported, and
-                //    Fallback with expired outer deadline times out cleanly.
+                //    Fallback with zero outer timeout times out cleanly.
                 let expired = ServiceBindingPlan::from_future(std::future::pending())
-                    .with_deadline(Some(R::now()))
+                    .with_timeout(Some(Duration::ZERO))
                     .drive::<R>()
                     .await;
                 assert!(matches!(expired, Err(AioductError::Timeout)));
 
-                let far = R::now() + Duration::from_secs(60);
-                let near = R::now() + Duration::from_millis(20);
+                let far = Duration::from_secs(60);
+                let near = Duration::from_millis(20);
                 let narrowed_inner = ServiceBindingPlan::from_future(std::future::pending())
-                    .with_deadline(Some(near))
-                    .with_deadline(Some(far))
+                    .with_timeout(Some(near))
+                    .with_timeout(Some(far))
                     .drive::<R>()
                     .await;
                 assert!(matches!(narrowed_inner, Err(AioductError::Timeout)));
 
                 let narrowed_outer = ServiceBindingPlan::from_future(std::future::pending())
-                    .with_deadline(Some(far))
-                    .with_deadline(Some(R::now()))
+                    .with_timeout(Some(far))
+                    .with_timeout(Some(Duration::ZERO))
                     .drive::<R>()
                     .await;
                 assert!(matches!(narrowed_outer, Err(AioductError::Timeout)));
@@ -922,29 +1591,33 @@ mod plan_tests {
                     ));
                 }
 
-                // Fallback where outer deadline has already elapsed when branch A fails.
+                // Fallback where outer timeout is zero skips both branches and returns Timeout.
+                let zero_p_calls = Arc::new(AtomicUsize::new(0));
+                let zero_s_calls = Arc::new(AtomicUsize::new(0));
                 let expired_fb = FallbackResolver::new(
                     BindingResolver {
                         answer: Err(AioductError::Unsupported("not supported".to_owned())),
-                        calls: Arc::new(AtomicUsize::new(0)),
+                        calls: Arc::clone(&zero_p_calls),
                     },
                     BindingResolver {
                         answer: Ok(ServiceBindingAnswer::empty()),
-                        calls: Arc::new(AtomicUsize::new(0)),
+                        calls: Arc::clone(&zero_s_calls),
                     },
                 )
                 .resolve_service_binding(
                     ServiceBindingQuery::https("late.example.test", 443)
-                        .with_deadline(Some(R::now())),
+                        .with_timeout(Some(Duration::ZERO)),
                 )
                 .drive::<R>()
                 .await;
                 assert!(matches!(expired_fb, Err(AioductError::Timeout)));
+                assert_eq!(zero_p_calls.load(Ordering::SeqCst), 0);
+                assert_eq!(zero_s_calls.load(Ordering::SeqCst), 0);
 
-                // 7. Nested FallbackResolver preserves inner-deadline Timeout on branch B
+                // 7. Nested FallbackResolver preserves inner-timeout Timeout on branch B
                 //    even after branch A failed and a trailing branch returns Unsupported.
                 struct InnerTimeoutResolver {
-                    deadline: Instant,
+                    timeout: Duration,
                 }
                 impl Resolve for InnerTimeoutResolver {
                     fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
@@ -953,11 +1626,13 @@ mod plan_tests {
 
                     fn resolve_service_binding(&self, _query: ServiceBindingQuery) -> ServiceBindingPlan {
                         ServiceBindingPlan::from_future(std::future::pending())
-                            .with_deadline(Some(self.deadline))
+                            .with_timeout(Some(self.timeout))
                     }
                 }
 
-                let inner_to = InnerTimeoutResolver { deadline: R::now() };
+                let inner_to = InnerTimeoutResolver {
+                    timeout: Duration::ZERO,
+                };
                 assert!(
                     inner_to
                         .resolve(ResolveRequest::new("stub.test", 443))
@@ -987,14 +1662,14 @@ mod plan_tests {
                     .unwrap_err();
                 assert!(
                     matches!(nested_err, AioductError::Timeout),
-                    "inner-deadline Timeout on branch B must not be masked by earlier branch A error: {nested_err:?}"
+                    "inner-timeout Timeout on branch B must not be masked by earlier branch A error: {nested_err:?}"
                 );
 
-                // 8. Outer `.with_deadline(...)` narrows `query.deadline` across Delegate & Fallback.
-                struct DeadlineCaptureResolver {
-                    observed: Arc<std::sync::Mutex<Option<Instant>>>,
+                // 8. Outer `.with_timeout(...)` propagates remaining budget across Delegate & Fallback.
+                struct TimeoutCaptureResolver {
+                    observed: Arc<std::sync::Mutex<Option<Duration>>>,
                 }
-                impl Resolve for DeadlineCaptureResolver {
+                impl Resolve for TimeoutCaptureResolver {
                     fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
                         ResolvePlan::ready(Ok(Vec::new()))
                     }
@@ -1003,13 +1678,13 @@ mod plan_tests {
                         &self,
                         query: ServiceBindingQuery,
                     ) -> ServiceBindingPlan {
-                        *self.observed.lock().unwrap() = query.deadline;
+                        *self.observed.lock().unwrap() = query.timeout;
                         ServiceBindingPlan::ready(Ok(ServiceBindingAnswer::empty()))
                     }
                 }
                 let observed = Arc::new(std::sync::Mutex::new(None));
-                let outer_dl = R::now() + Duration::from_secs(3);
-                let capture_res = DeadlineCaptureResolver {
+                let outer_to = Duration::from_secs(30);
+                let capture_res = TimeoutCaptureResolver {
                     observed: Arc::clone(&observed),
                 };
                 assert!(
@@ -1026,17 +1701,24 @@ mod plan_tests {
                 );
                 let _ = chained
                     .resolve_service_binding(ServiceBindingQuery::https("narrow.example.test", 443))
-                    .with_deadline(Some(outer_dl))
+                    .with_timeout(Some(outer_to))
                     .drive::<R>()
                     .await
                     .unwrap();
-                assert_eq!(*observed.lock().unwrap(), Some(outer_dl));
+                let seen_to = observed
+                    .lock()
+                    .unwrap()
+                    .expect("outer timeout must propagate into Delegate & Fallback");
+                assert!(
+                    seen_to <= outer_to && seen_to > Duration::from_secs(1),
+                    "expected remaining budget near {outer_to:?}, got {seen_to:?}"
+                );
 
-                // 9. FallbackResolver recovers when branch A's inner deadline fires
-                //    during Poll::Pending while the outer deadline is still open.
+                // 9. FallbackResolver recovers when branch A's inner timeout fires
+                //    during Poll::Pending while the outer timeout is still open.
                 let fallback_after_inner_timeout = FallbackResolver::new(
                     InnerTimeoutResolver {
-                        deadline: R::now() + Duration::from_millis(10),
+                        timeout: Duration::from_millis(10),
                     },
                     BindingResolver {
                         answer: Ok(ok_ans.clone()),
@@ -1044,7 +1726,7 @@ mod plan_tests {
                     },
                 )
                 .resolve_service_binding(ServiceBindingQuery::https("fb-timer.example.test", 443))
-                .with_deadline(Some(R::now() + Duration::from_secs(5)))
+                .with_timeout(Some(Duration::from_secs(5)))
                 .drive::<R>()
                 .await
                 .unwrap();
@@ -1116,11 +1798,8 @@ mod plan_tests {
         );
         assert!(short_sb.as_ref().was_cryptographically_protected());
 
-        // 3. Pre-poll expired deadline preserves protection both before and
+        // 3. Zero timeout preserves protection both before and
         //    after polling across DnsResolver, StaticResolver, and FallbackResolver.
-        let past = Instant::now()
-            .checked_sub(Duration::from_millis(1))
-            .unwrap();
         let dot_only = DnsResolver::from_config(
             DnsConfig::from_name_servers([dot]).with_lookup_order([LookupSource::Dns]),
         );
@@ -1142,7 +1821,7 @@ mod plan_tests {
                 dot_only
                     .resolve_service_binding(
                         ServiceBindingQuery::https("expired.example", 443)
-                            .with_deadline(Some(past))
+                            .with_timeout(Some(Duration::ZERO))
                     )
                     .drive::<TestRuntime>()
             );
@@ -1155,8 +1834,10 @@ mod plan_tests {
 
             let fb = FallbackResolver::new(dot_only.clone(), StaticResolver::new(None));
             let mut expired_fb_res = pin!(
-                fb.resolve(ResolveRequest::new("expired.example", 443).with_deadline(Some(past)))
-                    .drive::<TestRuntime>()
+                fb.resolve(
+                    ResolveRequest::new("expired.example", 443).with_timeout(Some(Duration::ZERO))
+                )
+                .drive::<TestRuntime>()
             );
             assert!(expired_fb_res.as_ref().was_cryptographically_protected());
             assert!(matches!(
@@ -1170,7 +1851,7 @@ mod plan_tests {
                 fb_static
                     .resolve_service_binding(
                         ServiceBindingQuery::https("unpinned.example", 443)
-                            .with_deadline(Some(past))
+                            .with_timeout(Some(Duration::ZERO))
                     )
                     .drive::<TestRuntime>()
             );
@@ -1189,7 +1870,8 @@ mod plan_tests {
             let mut expired_static_arc = pin!(
                 static_arc_dot
                     .resolve_service_binding(
-                        ServiceBindingQuery::https("arc.example", 443).with_deadline(Some(past))
+                        ServiceBindingQuery::https("arc.example", 443)
+                            .with_timeout(Some(Duration::ZERO))
                     )
                     .drive::<TestRuntime>()
             );
@@ -1212,7 +1894,10 @@ mod plan_tests {
             assert!(fb_none_dot.__supports_service_binding(RESOLVE_INTERNAL_TOKEN));
             let mut expired_fb_none_resolve = pin!(
                 fb_none_dot
-                    .resolve(ResolveRequest::new("sec-dot.example", 443).with_deadline(Some(past)))
+                    .resolve(
+                        ResolveRequest::new("sec-dot.example", 443)
+                            .with_timeout(Some(Duration::ZERO))
+                    )
                     .drive::<TestRuntime>()
             );
             assert!(
@@ -1234,7 +1919,7 @@ mod plan_tests {
                 fb_none_dot
                     .resolve_service_binding(
                         ServiceBindingQuery::https("sec-dot.example", 443)
-                            .with_deadline(Some(past))
+                            .with_timeout(Some(Duration::ZERO))
                     )
                     .drive::<TestRuntime>()
             );
@@ -1285,7 +1970,7 @@ mod plan_tests {
                 fb_custom_dot
                     .resolve_service_binding(
                         ServiceBindingQuery::https("custom-sec.example", 443)
-                            .with_deadline(Some(past))
+                            .with_timeout(Some(Duration::ZERO))
                     )
                     .drive::<TestRuntime>()
             );
@@ -1296,32 +1981,35 @@ mod plan_tests {
             ));
             assert!(expired_fb_custom.as_ref().was_cryptographically_protected());
 
-            let fb_sys_dot = FallbackResolver::new(SystemResolver, dot_only.clone());
-            assert!(fb_sys_dot.__supports_service_binding(RESOLVE_INTERNAL_TOKEN));
-            let mut expired_fb_sys_dot = pin!(
-                fb_sys_dot
-                    .resolve_service_binding(
-                        ServiceBindingQuery::https("sys-sec.example", 443)
-                            .with_deadline(Some(past))
-                    )
-                    .drive::<TestRuntime>()
-            );
-            assert!(
-                expired_fb_sys_dot
-                    .as_ref()
-                    .was_cryptographically_protected()
-            );
-            assert!(matches!(
-                expired_fb_sys_dot.as_mut().await,
-                Err(AioductError::Timeout)
-            ));
-            assert!(
-                expired_fb_sys_dot
-                    .as_ref()
-                    .was_cryptographically_protected()
-            );
+            #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+            {
+                let fb_sys_dot = FallbackResolver::new(SystemResolver, dot_only.clone());
+                assert!(fb_sys_dot.__supports_service_binding(RESOLVE_INTERNAL_TOKEN));
+                let mut expired_fb_sys_dot = pin!(
+                    fb_sys_dot
+                        .resolve_service_binding(
+                            ServiceBindingQuery::https("sys-sec.example", 443)
+                                .with_timeout(Some(Duration::ZERO))
+                        )
+                        .drive::<TestRuntime>()
+                );
+                assert!(
+                    expired_fb_sys_dot
+                        .as_ref()
+                        .was_cryptographically_protected()
+                );
+                assert!(matches!(
+                    expired_fb_sys_dot.as_mut().await,
+                    Err(AioductError::Timeout)
+                ));
+                assert!(
+                    expired_fb_sys_dot
+                        .as_ref()
+                        .was_cryptographically_protected()
+                );
+            }
 
-            // 5. Protected primary hitting pre-poll expiry preserves Timeout even
+            // 5. Protected primary hitting zero timeout preserves Timeout even
             //    when secondary returns `Ok(ServiceBindingAnswer::empty())`.
             struct EmptyServiceBindingResolver;
             impl Resolve for EmptyServiceBindingResolver {
@@ -1341,7 +2029,7 @@ mod plan_tests {
                 fb_empty_sec
                     .resolve_service_binding(
                         ServiceBindingQuery::https("empty-sec.example", 443)
-                            .with_deadline(Some(past))
+                            .with_timeout(Some(Duration::ZERO))
                     )
                     .drive::<TestRuntime>()
             );
@@ -1362,10 +2050,12 @@ mod plan_tests {
 
             // 6. SystemResolver, runtime DefaultResolvers, and closure resolvers
             //    advertise no service-binding support for the zero-alloc fast path.
+            #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
             assert!(!SystemResolver.__supports_service_binding(RESOLVE_INTERNAL_TOKEN));
             let closure_resolver = |_req: ResolveRequest| async { Ok(Vec::new()) };
             assert!(!closure_resolver.__supports_service_binding(RESOLVE_INTERNAL_TOKEN));
             assert!(!StaticResolver::new(None).__supports_service_binding(RESOLVE_INTERNAL_TOKEN));
+            #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
             assert!(
                 !StaticResolver::new(Some(Arc::new(SystemResolver)))
                     .__supports_service_binding(RESOLVE_INTERNAL_TOKEN)
@@ -1395,7 +2085,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::pin::Pin;
     use std::task::{Context, Poll, Waker};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::*;
 
@@ -1431,14 +2121,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_plan_deadline_times_out_pending_lookup() {
+    async fn resolve_plan_timeout_times_out_pending_lookup() {
         let resolver = |_request: ResolveRequest| {
             std::future::pending::<Result<Vec<SocketAddr>, AioductError>>()
         };
         let err = resolver
             .resolve(
                 ResolveRequest::new("slow.example", 443)
-                    .with_deadline(Some(Instant::now() + Duration::from_millis(15))),
+                    .with_timeout(Some(Duration::from_millis(15))),
             )
             .drive::<TokioRuntime>()
             .await
@@ -1447,10 +2137,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_plan_already_expired_deadline_skips_ready_result() {
+    async fn resolve_plan_zero_timeout_skips_ready_result() {
         let addr: SocketAddr = "10.0.0.1:80".parse().unwrap();
         let err = ResolvePlan::ready(Ok(vec![addr]))
-            .with_deadline(Some(Instant::now() - Duration::from_millis(1)))
+            .with_timeout(Some(Duration::ZERO))
             .drive::<TokioRuntime>()
             .await
             .unwrap_err();

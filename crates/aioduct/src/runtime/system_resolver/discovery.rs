@@ -9,7 +9,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::Duration;
 
 use event_listener::{Event, EventListener};
 use futures_core::Stream;
@@ -18,8 +18,10 @@ use scoped_tls::scoped_thread_local;
 
 use super::{EndpointPlan, EndpointQuery, Resolve, ResolvePlan, ResolveRequest, lookup_all};
 use crate::AioductError;
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
 use crate::runtime::endpoint_resolution::system_list_answers;
-use crate::runtime::resolve_plan::EndpointStream;
+use crate::runtime::resolve_plan::{EndpointStream, remaining_timeout};
 use crate::runtime::{EndpointAnswer, RuntimeCompletion, ServiceBindingPlan, ServiceBindingQuery};
 use pool::Pool;
 
@@ -71,7 +73,7 @@ impl Resolve for ClientResolver {
     }
 
     fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
-        self.inner.resolve_service_binding(query)
+        ServiceBindingPlan::delegate(self.inner.clone(), query)
     }
 
     #[cfg(feature = "rustls")]
@@ -126,7 +128,7 @@ pin_project! {
             client: Arc<Client>,
             inner: Option<Arc<dyn Resolve>>,
             query: Option<EndpointQuery>,
-            outer_deadline: Option<Instant>,
+            outer_deadline: Option<(MonoClock, MonoTime)>,
         },
         Active {
             #[pin]
@@ -141,7 +143,7 @@ impl<R: RuntimeCompletion> ClientScopedStream<R> {
         client: Arc<Client>,
         inner: Arc<dyn Resolve>,
         query: EndpointQuery,
-        outer_deadline: Option<Instant>,
+        outer_deadline: Option<(MonoClock, MonoTime)>,
     ) -> Self {
         Self::Lazy {
             client,
@@ -170,15 +172,24 @@ impl<R: RuntimeCompletion> Stream for ClientScopedStream<R> {
                 self.set(Self::Done);
                 return Poll::Ready(None);
             }
-            let (Some(inner), Some(query)) = (inner.take(), query.take()) else {
+            let (Some(inner), Some(mut query)) = (inner.take(), query.take()) else {
                 self.set(Self::Done);
                 return Poll::Ready(None);
             };
             let client = client.clone();
             let outer_deadline = *outer_deadline;
+            query.timeout = remaining_timeout(query.timeout, outer_deadline);
+            if query.timeout == Some(Duration::ZERO) {
+                self.set(Self::Done);
+                return Poll::Ready(Some(Err(AioductError::Timeout)));
+            }
+            let inner_timeout = query.timeout;
             let answers = CLIENT.set(&client, || {
                 EndpointStream::new_with_deadline(
-                    inner.resolve_endpoints(query).kind,
+                    inner
+                        .resolve_endpoints(query)
+                        .with_timeout(inner_timeout)
+                        .kind,
                     outer_deadline,
                 )
             });

@@ -52,7 +52,7 @@ const _: fn() = || {
 // ── Deterministic zero-socket test harness ───────────────────────────────────
 
 pub(super) fn resolve_mode(request: ResolveRequest) -> LookupMode {
-    assert_eq!(request.deadline, None);
+    assert_eq!(request.timeout, None);
     LookupMode::Resolve {
         host: request.host,
         port: request.port,
@@ -61,7 +61,7 @@ pub(super) fn resolve_mode(request: ResolveRequest) -> LookupMode {
 }
 
 fn endpoints_mode(query: EndpointQuery) -> LookupMode {
-    assert_eq!(query.deadline, None);
+    assert_eq!(query.timeout, None);
     LookupMode::Endpoints {
         host: query.host,
         port: query.port,
@@ -460,7 +460,7 @@ fn endpoint_query(host: &str) -> EndpointQuery {
         port: 8443,
         address_family: AddressFamily::Any,
         selection: EndpointSelection::Initial,
-        deadline: None,
+        timeout: None,
     }
 }
 
@@ -2503,7 +2503,6 @@ fn post_completion_spoofed_and_stale_exchange_events_are_safe_noops() {
 #[test]
 fn membership_corroboration_integrates_with_lookup_machine() {
     let mut env = TestEnv::new(true).with_search(&["first.test.", "second.test."]);
-    let timeline = crate::core::time::Timeline::new(std::time::Instant::now());
     let mut table = Membership::new(AddressFamily::Any, None).unwrap();
     let mut query = endpoint_query("infer");
 
@@ -2521,11 +2520,7 @@ fn membership_corroboration_integrates_with_lookup_machine() {
     ));
     let scope = ipv4.scope.clone();
     assert_eq!(
-        table.observe(
-            id,
-            timeline.to_instant(env.now).unwrap(),
-            Ok(ipv4.into_public(timeline))
-        ),
+        table.observe(id, env.now, Ok(ipv4.into_public(env.now))),
         Publication::Published
     );
     assert_eq!(table.members().len(), 1);
@@ -2537,11 +2532,7 @@ fn membership_corroboration_integrates_with_lookup_machine() {
         vec![aaaa_rr("infer.first.test.", 30, "2001:db8::1")],
         Vec::new(),
     ));
-    table.observe(
-        id,
-        timeline.to_instant(env.now).unwrap(),
-        Ok(ipv6.into_public(timeline)),
-    );
+    table.observe(id, env.now, Ok(ipv6.into_public(env.now)));
     assert!(table.finish(id).unwrap().retry.is_none());
     let initial = table.members().to_vec();
     assert_eq!(initial.len(), 2);
@@ -2562,11 +2553,7 @@ fn membership_corroboration_integrates_with_lookup_machine() {
             vec![soa_rr("first.test.", 30, 30)],
         ));
         assert_eq!(
-            table.observe(
-                id,
-                timeline.to_instant(env.now).unwrap(),
-                Ok(nx.into_public(timeline))
-            ),
+            table.observe(id, env.now, Ok(nx.into_public(env.now))),
             Publication::Pending
         );
         assert_eq!(table.members(), initial);
@@ -2578,11 +2565,7 @@ fn membership_corroboration_integrates_with_lookup_machine() {
             Vec::new(),
             vec![soa_rr("first.test.", 30, 30)],
         ));
-        table.observe(
-            id,
-            timeline.to_instant(env.now).unwrap(),
-            Ok(other.into_public(timeline)),
-        );
+        table.observe(id, env.now, Ok(other.into_public(env.now)));
         let result = table.finish(id).unwrap();
         if a_rcode == Rcode::ServFail {
             assert_eq!(result.retry, Some(EndpointFamilies::Both));
@@ -4415,7 +4398,7 @@ fn mdns_cache_scope_cname_boundary_ipv6_scope_id_and_protection_isolation() {
     );
 
     // 7. When caching is disabled (`max_entries = 0`) and `min_positive_ttl` > 10s,
-    //    mDNS `EndpointAnswer::valid_until` still honors the RFC 6762 §6.7 10s
+    //    mDNS `LookupEndpointAnswer::valid_until` still honors the RFC 6762 §6.7 10s
     //    cap and never extends `TTL == 0` goodbye records.
     let mut disabled_env = TestEnv::new(true);
     disabled_env.snapshot.config = env.snapshot.config.clone();

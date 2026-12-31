@@ -1,6 +1,35 @@
 //! Per-round DNS evidence shared by resolver selection and membership publication.
 
 use super::{EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointScope};
+use crate::core::time::MonoTime;
+
+/// Buffered [`EndpointAnswer`] anchored at its exact monotonic receipt time so
+/// buffering across families or fallback probes never extends its TTL.
+pub(crate) struct BufferedAnswer {
+    pub(crate) answer: EndpointAnswer,
+    pub(crate) received_at: MonoTime,
+    pub(crate) valid_until: Option<MonoTime>,
+}
+
+impl BufferedAnswer {
+    pub(crate) fn new(answer: EndpointAnswer, now: MonoTime) -> Self {
+        let valid_until = answer.ttl.map(|ttl| now.saturating_add(ttl));
+        Self {
+            answer,
+            received_at: now,
+            valid_until,
+        }
+    }
+
+    /// Convert back into an [`EndpointAnswer`] at `now`, deducting any time
+    /// spent buffered from `ttl`.
+    pub(crate) fn into_answer(mut self, now: MonoTime) -> EndpointAnswer {
+        self.answer.ttl = self
+            .valid_until
+            .map(|end| end.saturating_duration_since(now));
+        self.answer
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct FamilyCoverage {
@@ -56,7 +85,7 @@ impl FamilyCoverage {
 pub(crate) struct ScopeEvidence {
     pub(crate) scope: EndpointScope,
     seen: FamilyCoverage,
-    pub(crate) pending: Vec<EndpointAnswer>,
+    pub(crate) pending: Vec<BufferedAnswer>,
     closed: bool,
 }
 
@@ -91,7 +120,7 @@ impl ScopeEvidence {
                 .families
                 .intersection(policy)
                 .is_some_and(|f| self.seen.covers(f))
-            && self.pending.iter().all(|answer| match &answer.outcome {
+            && self.pending.iter().all(|item| match &item.answer.outcome {
                 EndpointOutcome::NoData => true,
                 EndpointOutcome::NxDomain => self.seen.covers(self.scope.families),
                 EndpointOutcome::Addresses(addresses) => addresses.is_empty(),
@@ -112,11 +141,11 @@ impl ScopeEvidence {
     }
 
     pub(crate) fn has_usable_address(&self) -> bool {
-        self.pending.iter().any(has_address)
+        self.pending.iter().any(|item| has_address(&item.answer))
             && !self
                 .pending
                 .iter()
-                .any(|answer| matches!(answer.outcome, EndpointOutcome::NxDomain))
+                .any(|item| matches!(item.answer.outcome, EndpointOutcome::NxDomain))
     }
 
     pub(crate) fn can_replace(&self) -> bool {
@@ -126,7 +155,7 @@ impl ScopeEvidence {
             && !self
                 .pending
                 .iter()
-                .any(|answer| matches!(answer.outcome, EndpointOutcome::Failed(_)))
+                .any(|item| matches!(item.answer.outcome, EndpointOutcome::Failed(_)))
     }
 }
 

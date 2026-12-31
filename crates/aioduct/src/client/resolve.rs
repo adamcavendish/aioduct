@@ -1,9 +1,7 @@
 use std::net::SocketAddr;
 #[cfg(feature = "rustls")]
 use std::pin::pin;
-#[cfg(feature = "rustls")]
 use std::time::Duration;
-use std::time::Instant;
 
 use http::uri::Authority;
 
@@ -67,14 +65,16 @@ pub(super) enum ServiceBindingLookupOutcome {
     ConnectTimeoutFallbackEligible,
 }
 
-/// Temporary bridge converting a bounded [`DispatchDeadline`] back to a
-/// platform [`Instant`] for public resolver APIs (`ResolveRequest`,
-/// `ResolvePlan`, `ServiceBindingQuery`) that still take `Option<Instant>`.
+/// Compute the remaining timeout budget from a bounded [`DispatchDeadline`].
+///
+/// Returns `Some(Duration::ZERO)` when the deadline has already elapsed so
+/// downstream resolver plans fail immediately on first poll without starting
+/// network I/O.
 #[inline]
-fn dispatch_deadline_to_instant(deadline: DispatchDeadline) -> Option<Instant> {
+fn dispatch_deadline_remaining(deadline: DispatchDeadline) -> Option<Duration> {
     deadline
         .clock_and_end()
-        .map(|(clock, end)| clock.to_instant_clamped(end))
+        .map(|(clock, end)| end.saturating_duration_since(clock.now()))
 }
 
 impl<B> HttpEngineCore<B> {
@@ -139,12 +139,9 @@ impl<B> HttpEngineCore<B> {
         if let Some(ip) = parse_ip_literal(host) {
             return Ok(vec![std::net::SocketAddr::new(ip, port)]);
         }
-        self.resolve_with_family::<R>(
-            host,
-            port,
-            dispatch_deadline_to_instant(deadline),
-            |addrs| self.address_family.apply(addrs),
-        )
+        self.resolve_with_family::<R>(host, port, dispatch_deadline_remaining(deadline), |addrs| {
+            self.address_family.apply(addrs)
+        })
         .await
     }
 
@@ -162,7 +159,7 @@ impl<B> HttpEngineCore<B> {
         self.resolve_with_family::<R>(
             host,
             port,
-            dispatch_deadline_to_instant(deadline),
+            dispatch_deadline_remaining(deadline),
             |mut addrs| {
                 for addr in &mut addrs {
                     *addr = crate::h3_transport::transport_addr(*addr);
@@ -215,7 +212,7 @@ impl<B> HttpEngineCore<B> {
         // unrelated opposite-family error.
         let request = ResolveRequest::new(host, port)
             .with_address_family(self.address_family)
-            .with_deadline(dispatch_deadline_to_instant(
+            .with_timeout(dispatch_deadline_remaining(
                 connection_deadline.acquisition_deadline(),
             ));
         let mut fut = pin!(resolver.resolve(request).drive::<R>());
@@ -286,20 +283,21 @@ impl<B> HttpEngineCore<B> {
             )
             && connection_deadline.check().is_ok()
         {
-            let clock = connection_deadline.clock();
-            let cap_end = clock.now().saturating_add(OPPOSITE_FAMILY_PROBE_CAP);
-            let probe_mono_end = match connection_deadline.acquisition_deadline().end() {
-                Some(acq_end) => acq_end.min(cap_end),
-                None => cap_end,
-            };
-            let probe_end = Some(clock.to_instant_clamped(probe_mono_end));
+            let probe_timeout = Some(
+                match connection_deadline.acquisition_deadline().clock_and_end() {
+                    Some((clock, acq_end)) => acq_end
+                        .saturating_duration_since(clock.now())
+                        .min(OPPOSITE_FAMILY_PROBE_CAP),
+                    None => OPPOSITE_FAMILY_PROBE_CAP,
+                },
+            );
             let probe_req = ResolveRequest::new(host, port)
                 .with_address_family(probe_family)
-                .with_deadline(probe_end);
+                .with_timeout(probe_timeout);
             let mut probe_fut = pin!(
                 resolver
                     .resolve(probe_req)
-                    .with_deadline(probe_end)
+                    .with_timeout(probe_timeout)
                     .drive::<R>()
             );
             if let Ok(probe_addrs) = connection_deadline.run::<R, _, _>(probe_fut.as_mut()).await
@@ -359,13 +357,11 @@ impl<B> HttpEngineCore<B> {
         if !resolver.__supports_service_binding(RESOLVE_INTERNAL_TOKEN) {
             return Ok(ServiceBindingLookupOutcome::None);
         }
-        let query = ServiceBindingQuery::https(host, port).with_deadline(
-            dispatch_deadline_to_instant(deadline.acquisition_deadline()),
-        );
-        let plan = resolver.resolve_service_binding(query);
-        if plan.is_noop_for_client() {
+        let query = ServiceBindingQuery::https(host, port)
+            .with_timeout(dispatch_deadline_remaining(deadline.acquisition_deadline()));
+        let Some(plan) = resolver.resolve_service_binding(query).into_client_plan() else {
             return Ok(ServiceBindingLookupOutcome::None);
-        }
+        };
 
         let mut dns_acquisition = attempt_observer
             .and_then(|observer| observer.acquisition_scope(ConnectionAcquisitionPhase::Dns));
@@ -437,7 +433,7 @@ impl<B> HttpEngineCore<B> {
         &self,
         host: &str,
         port: u16,
-        deadline: Option<Instant>,
+        timeout: Option<Duration>,
         apply_family: impl FnOnce(Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr>,
     ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
         #[cfg(feature = "tracing")]
@@ -446,7 +442,7 @@ impl<B> HttpEngineCore<B> {
         let result = if let Some(resolver) = &self.resolver {
             let request = ResolveRequest::new(host, port)
                 .with_address_family(self.address_family)
-                .with_deadline(deadline);
+                .with_timeout(timeout);
             resolver
                 .resolve(request)
                 .drive::<R>()

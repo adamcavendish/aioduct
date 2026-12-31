@@ -39,7 +39,7 @@ impl Resolve for Outage {
                 },
                 families: EndpointFamilies::Both,
                 outcome: EndpointOutcome::Addresses(self.initial.to_vec()),
-                valid_until: None,
+                ttl: None,
             })
         } else {
             Err(AioductError::EndpointDiscovery {
@@ -47,7 +47,7 @@ impl Resolve for Outage {
                 message: "SERVFAIL".into(),
             })
         };
-        EndpointPlan::from_stream(stream::iter([answer])).with_deadline(query.deadline)
+        EndpointPlan::from_stream(stream::iter([answer])).with_timeout(query.timeout)
     }
 }
 

@@ -430,12 +430,12 @@ async fn tokio_stale_pre_invocation_ticket_skips_to_the_next_generation_safe_can
     ));
     assert!(poll(&mut race).is_pending());
     let replacement = member(2, 4);
-    let until = TokioRuntime::now() + Duration::from_millis(30);
+    let until = pool.now().plus(Duration::from_millis(30));
     pool.member_publisher(&key.origin)
         .publish([(&a, Some(until)), (&replacement, None), (&c, None)].into_iter())
         .run();
     assert!(matches!(race.await.unwrap(),BalancedDial::Connected(_,_,addr) if addr == c.address));
-    assert!(TokioRuntime::now() >= until);
+    assert!(pool.now() >= until);
     assert!(retained.lock().unwrap().take().unwrap().start().is_err());
     assert_eq!(rx.try_recv().unwrap(), c.address);
     assert!(rx.try_recv().is_err());

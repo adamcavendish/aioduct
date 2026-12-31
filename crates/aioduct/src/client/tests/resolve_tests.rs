@@ -237,13 +237,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn resolve_all_authority_on_propagates_deadline_to_request() {
+    #[tokio::test(start_paused = true)]
+    async fn resolve_all_authority_on_propagates_timeout_to_request() {
         let seen = Arc::new(Mutex::new(None));
         let captured = seen.clone();
         let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
             .resolver(move |request: crate::ResolveRequest| {
-                *captured.lock().unwrap() = request.deadline;
+                *captured.lock().unwrap() = request.timeout;
                 async { Ok(vec!["127.0.0.1:443".parse().unwrap()]) }
             })
             .build()
@@ -252,13 +252,13 @@ mod tests {
         let deadline =
             crate::client::AttemptTimeouts::with_clock(clock, None, Some(Duration::from_secs(5)))
                 .request_deadline();
-        let expected = clock.to_instant_clamped(deadline.end().unwrap());
+        tokio::time::advance(Duration::from_secs(2)).await;
         engine
             .core
             .resolve_all_authority_on::<TokioRuntime>("deadline.test", 443, deadline)
             .await
             .unwrap();
-        assert_eq!(*seen.lock().unwrap(), Some(expected));
+        assert_eq!(*seen.lock().unwrap(), Some(Duration::from_secs(3)));
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]

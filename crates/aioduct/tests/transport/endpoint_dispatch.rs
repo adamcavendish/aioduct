@@ -98,14 +98,14 @@ impl Resolve for Answers {
                 },
                 families: EndpointFamilies::Both,
                 outcome: EndpointOutcome::Addresses(addresses),
-                valid_until: None,
+                ttl: None,
             })
         });
         EndpointPlan::from_stream(answer.chain(stream::poll_fn(move |_| {
             let _ = published.try_send(());
             std::task::Poll::Ready(None)
         })))
-        .with_deadline(query.deadline)
+        .with_timeout(query.timeout)
     }
 }
 
@@ -128,10 +128,10 @@ impl Resolve for FirstFamily {
             },
             families: EndpointFamilies::Ipv4,
             outcome: EndpointOutcome::Addresses(vec![self.0]),
-            valid_until: Some(std::time::Instant::now() + Duration::from_secs(30)),
+            ttl: Some(Duration::from_secs(30)),
         };
         EndpointPlan::from_stream(stream::iter([Ok(answer)]).chain(stream::pending()))
-            .with_deadline(query.deadline)
+            .with_timeout(query.timeout)
     }
 }
 

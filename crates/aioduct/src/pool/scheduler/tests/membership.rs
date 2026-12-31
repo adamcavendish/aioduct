@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use http::uri::Scheme;
 
@@ -172,14 +172,14 @@ async fn cold_queue<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B>) 
         );
     }
     pool.member_publisher(&key.origin)
-        .publish([(&a, Some(R::now())), (&b, None)].into_iter())
+        .publish([(&a, Some(pool.now())), (&b, None)].into_iter())
         .run();
     let only_b = next().await.unwrap();
     assert_eq!(address(&only_b), b.address);
     let mut parked = Box::pin(next());
     assert!(poll(&mut parked).is_pending());
     pool.member_publisher(&key.origin)
-        .publish([(&a, Some(R::now()))].into_iter())
+        .publish([(&a, Some(pool.now()))].into_iter())
         .run();
     assert!(matches!(
         parked.await,
@@ -297,7 +297,7 @@ async fn expires_while_queued<R: RuntimeCompletion, B: 'static>(pool: &Connectio
     let ticket = *physical.lock().waiters.first_key_value().unwrap().0;
     // Shorten the cutoff of A without withdrawing it. There will be no
     // more publications or capacity notifications to unblock this waiter.
-    let until = R::now() + Duration::from_millis(40);
+    let until = pool.now().plus(Duration::from_millis(40));
     pool.member_publisher(&key.origin)
         .publish([(&a, Some(until)), (&b, None)].into_iter())
         .run();
@@ -305,7 +305,7 @@ async fn expires_while_queued<R: RuntimeCompletion, B: 'static>(pool: &Connectio
     let TcpAdmission::Dial(next, _owner) = waiting.await.unwrap() else {
         panic!("expected a dial on the other family");
     };
-    assert!(R::now() >= until);
+    assert!(pool.now() >= until);
     assert_eq!(next.member_address(), Some(b.address));
     assert_eq!(pool.snapshot().waiters, 0);
 }
@@ -327,7 +327,7 @@ async fn redial_expiry<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B
             .poll(&mut Context::from_waker(&waker))
             .is_pending()
     );
-    let until = R::now() + Duration::from_millis(40);
+    let until = pool.now().plus(Duration::from_millis(40));
     pool.member_publisher(&key.origin)
         .publish([(&a, Some(until))].into_iter())
         .run();
@@ -336,7 +336,7 @@ async fn redial_expiry<R: RuntimeCompletion, B: 'static>(pool: &ConnectionPool<B
     // The original dial still owns the only slot. No more events can wake us.
     let result = race_deadline(waiting, R::sleep(Duration::from_secs(3))).await;
     assert!(matches!(result, Some(Err(e)) if e.kind() == io::ErrorKind::AddrNotAvailable));
-    assert!(R::now() >= until);
+    assert!(pool.now() >= until);
     assert_eq!(pool.snapshot().connections, 1);
 }
 
@@ -394,7 +394,7 @@ fn a_live_renewal_keeps_waiters_asleep_but_shortening_wakes_them() {
     let a = member(1, 1);
     let publisher = pool.member_publisher(&key.origin);
     let publish = |until| publisher.publish([(&a, until)].into_iter()).run();
-    let until = Instant::now() + Duration::from_secs(60);
+    let until = pool.now().plus(Duration::from_secs(60));
     publish(Some(until));
     let physical = pool.inner.lock().unwrap().physical.clone();
     let _held = take(&mut ticket(&physical, &key, &a));
@@ -406,13 +406,13 @@ fn a_live_renewal_keeps_waiters_asleep_but_shortening_wakes_them() {
             .poll(&mut Context::from_waker(&waker))
             .is_pending()
     );
-    publish(Some(until + Duration::from_secs(60)));
+    publish(Some(until.plus(Duration::from_secs(60))));
     publish(None);
     assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
     publish(Some(until));
     assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
     assert!(poll(&mut parked).is_pending());
-    assert_eq!(parked.member_until, Some(pool.clock().at(until)));
+    assert_eq!(parked.member_until, Some(until));
 }
 
 #[test]

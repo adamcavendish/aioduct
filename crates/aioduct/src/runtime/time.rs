@@ -412,20 +412,6 @@ impl<R: RuntimeCompletion> DeadlineSleep<R> {
             },
         }
     }
-
-    /// Arm a sleep for the remaining budget since `start` out of `duration`, or
-    /// return `None` if `duration` has already elapsed on `R::now()`.
-    pub(crate) fn for_elapsed(start: Instant, duration: Duration) -> Option<Self> {
-        let remaining = duration.saturating_sub(R::now().saturating_duration_since(start));
-        (!remaining.is_zero()).then(|| match start.checked_add(duration) {
-            Some(end) if remaining <= MAX_SLEEP_SEGMENT => Self::Until {
-                sleep: SleepUntil::new(end),
-            },
-            _ => Self::Mono {
-                sleep: SleepUntilMono::after_from(start, duration),
-            },
-        })
-    }
 }
 
 impl<R: RuntimeCompletion> Future for DeadlineSleep<R> {
@@ -722,17 +708,6 @@ mod tests {
                 Duration::from_secs(6),
             ));
             assert_eq!(FakeRuntime::now(), t1 + Duration::from_secs(6));
-
-            // `for_elapsed` returns `Some` for remaining budget and `None` once elapsed.
-            let t2 = FakeRuntime::now();
-            rt.advance(Duration::from_secs(2));
-            let sleep = DeadlineSleep::<FakeRuntime>::for_elapsed(t2, Duration::from_secs(5))
-                .expect("3s remaining");
-            rt.block_on(sleep);
-            assert_eq!(FakeRuntime::now(), t2 + Duration::from_secs(5));
-            assert!(
-                DeadlineSleep::<FakeRuntime>::for_elapsed(t2, Duration::from_secs(5)).is_none()
-            );
             assert_eq!(rt.pending_timers(), 0);
         });
     }
@@ -1167,7 +1142,7 @@ mod tests {
             assert_eq!(send_a.now(), MonoTime::ZERO);
             assert_eq!(send_b.now(), MonoTime::ZERO);
             assert_eq!(
-                send_b.at(earlier),
+                send_b.resolve().at(earlier),
                 MonoTime::ZERO.minus(Duration::from_millis(30))
             );
             let target = MonoTime::ZERO.plus(Duration::from_millis(15));

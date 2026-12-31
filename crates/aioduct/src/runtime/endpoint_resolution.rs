@@ -5,15 +5,16 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Instant;
 
 use futures_core::Stream;
 use futures_util::stream;
 use pin_project_lite::pin_project;
 
-use super::time::poll_until_deadline;
+use super::time::SleepUntilMono;
 use super::{EndpointPlan, RuntimeCompletion};
 use crate::AioductError;
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
 
 pub(super) use crate::endpoint_discovery::types::ResolutionBranch;
 pub use crate::endpoint_discovery::types::{
@@ -36,18 +37,21 @@ pub type EndpointAnswers =
 
 pin_project! {
     pub(super) struct LimitedStream<R: RuntimeCompletion, S> {
-        end: Instant,
+        clock: MonoClock,
+        end: MonoTime,
         delivered: bool,
         #[pin]
         answers: Option<S>,
         #[pin]
-        timer: Option<R::Sleep>,
+        timer: Option<SleepUntilMono<R>>,
     }
 }
 
 impl<R: RuntimeCompletion, S> LimitedStream<R, S> {
-    pub(super) fn new(end: Instant, answers: S) -> Self {
+    pub(super) fn new(clock: MonoClock, end: MonoTime, answers: S) -> Self {
+        clock.assert_runtime::<R>();
         Self {
+            clock,
             end,
             delivered: false,
             answers: Some(answers),
@@ -71,17 +75,25 @@ where
         // Also check after polling: a ready result can cross the deadline
         // without the timer ever having registered a waker.
         let mut expired = true;
-        if R::now() < *this.end {
+        if this.clock.now() < *this.end {
             match answers.poll_next(cx) {
-                Poll::Ready(Some(item)) if R::now() < *this.end => {
+                Poll::Ready(Some(item)) if this.clock.now() < *this.end => {
                     *this.delivered = true;
                     return Poll::Ready(Some(item));
                 }
                 Poll::Ready(None) => expired = false,
-                Poll::Pending
-                    if poll_until::<R>(*this.end, this.timer.as_mut(), cx).is_pending() =>
-                {
-                    return Poll::Pending;
+                Poll::Pending => {
+                    if this.timer.is_none() {
+                        this.timer.set(Some(this.clock.sleep_until::<R>(*this.end)));
+                    }
+                    if this
+                        .timer
+                        .as_mut()
+                        .as_pin_mut()
+                        .is_none_or(|timer| timer.poll(cx).is_pending())
+                    {
+                        return Poll::Pending;
+                    }
                 }
                 _ => {}
             }
@@ -92,14 +104,6 @@ where
         // already delivered. Omitted families remain unknown.
         Poll::Ready((expired && !*this.delivered).then_some(Err(AioductError::Timeout)))
     }
-}
-
-pub(super) fn poll_until<R: RuntimeCompletion>(
-    end: Instant,
-    timer: Pin<&mut Option<R::Sleep>>,
-    cx: &mut Context<'_>,
-) -> Poll<()> {
-    poll_until_deadline(R::now, R::sleep_until, end, timer, cx)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -131,7 +135,7 @@ fn list_answers(
     query: EndpointQuery,
     empty_policy: EmptyListPolicy,
 ) -> EndpointPlan {
-    let deadline = query.deadline;
+    let timeout = query.timeout;
     let answer = async move {
         let requested = EndpointFamilies::from_policy(query.address_family);
         let mut scope = EndpointScope {
@@ -175,10 +179,10 @@ fn list_answers(
             scope,
             families,
             outcome: EndpointOutcome::Addresses(addresses),
-            valid_until: None,
+            ttl: None,
         })
     };
-    EndpointPlan::from_stream(stream::once(answer)).with_deadline(deadline)
+    EndpointPlan::from_stream(stream::once(answer)).with_timeout(timeout)
 }
 
 #[cfg(test)]

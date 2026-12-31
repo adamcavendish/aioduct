@@ -229,7 +229,7 @@ macro_rules! dns_contract {
                                     request.host,
                                     request.port,
                                     request.address_family,
-                                    request.deadline.is_some(),
+                                    request.timeout.is_some(),
                                 ));
                                 async move { Ok(vec![addr]) }
                             })

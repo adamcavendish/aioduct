@@ -1380,12 +1380,12 @@ async fn tokio_discovery_activity_counts_only_unexpired_direct_connections_of_th
     let mut forced = k.clone();
     forced.forced_addr = Some("127.0.0.1:80".parse().unwrap());
     pool.checkin(forced, make_h1_conn().await);
-    assert!(!cached(&k.origin, TokioRuntime::now()));
+    assert!(!cached(&k.origin, pool.now()));
     pool.checkin(k.clone(), make_h1_conn().await);
-    let now = TokioRuntime::now();
+    let now = pool.now();
     assert!(cached(&k.origin, now));
     assert!(!cached(&key("infer.test:8080").origin, now));
-    assert!(!cached(&k.origin, now + Duration::from_secs(11)));
+    assert!(!cached(&k.origin, now.plus(Duration::from_secs(11))));
     drop(pool);
     assert!(!cached(&k.origin, now));
 }

@@ -137,7 +137,7 @@ impl SentQuery {
 }
 
 fn sb_mode(query: ServiceBindingQuery) -> LookupMode {
-    assert_eq!(query.deadline, None);
+    assert_eq!(query.timeout, None);
     LookupMode::ServiceBinding {
         host: query.host,
         port: query.port,
@@ -5182,20 +5182,18 @@ fn mono_time_clock_overflow_handles_service_binding_and_additional_gracefully() 
     );
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn lookup_service_binding_answer_into_public_preserves_fields_and_clamps_expiry() {
-    let origin = std::time::Instant::now();
-    let timeline = crate::core::time::Timeline::new(origin);
+fn lookup_service_binding_answer_into_public_preserves_fields_and_computes_ttl() {
+    let now = MonoTime::ZERO;
 
-    // 1. Empty answer preserves `is_empty()` parity and `valid_until: None`.
+    // 1. Empty answer preserves `is_empty()` parity and `ttl: None`.
     let empty_lookup = LookupServiceBindingAnswer::empty();
-    let empty_public = empty_lookup.clone().into_public(timeline);
+    let empty_public = empty_lookup.clone().into_public(now);
     assert!(empty_lookup.is_empty());
     assert_eq!(empty_lookup.is_empty(), empty_public.is_empty());
-    assert_eq!(empty_public.valid_until, None);
+    assert_eq!(empty_public.ttl, None);
 
-    // 2. Populated answer preserves all fields and translates exact + clamped expiries.
+    // 2. Populated answer preserves all fields and translates exact, aged, and saturated TTLs.
     let mut env = SbEnv::new(true);
     env.now = MonoTime::ZERO;
     env.snapshot.config.options.trust_ad = true;
@@ -5221,7 +5219,7 @@ fn lookup_service_binding_answer_into_public_preserves_fields_and_clamps_expiry(
     let lookup_ans = expect_finish(done).unwrap();
     let expected_endpoints = lookup_ans.endpoints.clone();
     let expected_additional = lookup_ans.additional_addresses.clone();
-    let public_ans = lookup_ans.clone().into_public(timeline);
+    let public_ans = lookup_ans.clone().into_public(now);
     assert_eq!(lookup_ans.is_empty(), public_ans.is_empty());
     assert_eq!(public_ans.endpoints, expected_endpoints);
     assert_eq!(public_ans.alias_target, lookup_ans.alias_target);
@@ -5235,19 +5233,23 @@ fn lookup_service_binding_answer_into_public_preserves_fields_and_clamps_expiry(
         public_ans.additional_addresses_for("EDGE.EXAMPLE.TEST"),
         lookup_ans.additional_addresses_for("EDGE.EXAMPLE.TEST")
     );
-    assert_eq!(
-        public_ans.valid_until,
-        Some(origin + Duration::from_secs(90))
-    );
+    assert_eq!(public_ans.ttl, Some(Duration::from_secs(90)));
 
-    // 3. Extreme `MonoTime::MAX` expiry clamps monotonically without panicking.
+    // Aged lookup deducts elapsed monotonic time and saturates at zero once expired.
+    let aged_public = lookup_ans
+        .clone()
+        .into_public(now.plus(Duration::from_secs(25)));
+    assert_eq!(aged_public.ttl, Some(Duration::from_secs(65)));
+    let expired_public = lookup_ans
+        .clone()
+        .into_public(now.plus(Duration::from_secs(100)));
+    assert_eq!(expired_public.ttl, Some(Duration::ZERO));
+
+    // 3. Extreme `MonoTime::MAX` expiry saturates to `Duration::MAX` without panicking.
     let mut overflow_ans = lookup_ans;
     overflow_ans.valid_until = Some(MonoTime::MAX);
-    let clamped_public = overflow_ans.into_public(timeline);
-    assert_eq!(
-        clamped_public.valid_until,
-        Some(timeline.to_instant_clamped(MonoTime::MAX))
-    );
+    let clamped_public = overflow_ans.into_public(now);
+    assert_eq!(clamped_public.ttl, Some(Duration::MAX));
 }
 
 #[test]

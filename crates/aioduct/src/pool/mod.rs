@@ -39,7 +39,7 @@ use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use http::uri::{Authority, Scheme};
 
@@ -1149,7 +1149,7 @@ impl<B: 'static> ConnectionPool<B> {
         self.clock.now()
     }
 
-    pub(crate) fn discovery_activity(&self) -> impl Fn(&PoolOrigin, Instant) -> bool + use<B> {
+    pub(crate) fn discovery_activity(&self) -> impl Fn(&PoolOrigin, MonoTime) -> bool + use<B> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())

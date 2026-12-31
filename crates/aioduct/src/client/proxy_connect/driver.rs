@@ -929,7 +929,7 @@ mod tests {
                 let forced_v6: SocketAddr = "[2001:db8::99]:443".parse().unwrap();
 
                 let queries = Arc::new(Mutex::new(
-                    Vec::<(String, u16, Option<std::time::Instant>)>::new(),
+                    Vec::<(String, u16, Option<std::time::Duration>)>::new(),
                 ));
                 let queries_ref = Arc::clone(&queries);
                 let resolver = move |request: ResolveRequest| {
@@ -938,7 +938,7 @@ mod tests {
                         queries.lock().unwrap().push((
                             request.host.clone(),
                             request.port,
-                            request.deadline,
+                            request.timeout,
                         ));
                         let addrs = match request.host.as_str() {
                             "proxy1.example" => vec![p1_v4],
@@ -970,7 +970,7 @@ mod tests {
                     Some(Duration::from_secs(5)),
                 )
                 .request_deadline();
-                let expected_deadline = Some(clock.to_instant_clamped(deadline.end().unwrap()));
+                let expected_deadline = Some(Duration::from_secs(5));
 
                 // 1-hop SOCKS4 without force_addr: resolves proxy1 + origin with deadline,
                 // filters IPv6 out, and fills second_target_addrs with [None].

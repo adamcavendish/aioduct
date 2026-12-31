@@ -65,12 +65,12 @@ impl Resolve for SystemResolver {
         let host = request.host;
         let port = request.port;
         let family = request.address_family;
-        let deadline = request.deadline;
+        let timeout = request.timeout;
         ResolvePlan::from_future(async move {
             let addrs = unblock(move || lookup_all((host.as_str(), port))).await?;
             Ok(finalize_resolved_addrs(addrs, family)?)
         })
-        .with_deadline(deadline)
+        .with_timeout(timeout)
     }
 
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {

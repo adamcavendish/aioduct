@@ -3121,7 +3121,7 @@ pub(crate) mod fuzz_harness {
                         }
                     }
                     pool.member_publisher(&origin)
-                        .publish_mono(members.iter().map(|m| (m, until)))
+                        .publish(members.iter().map(|m| (m, until)))
                         .run();
                     active_members[o_idx] = members;
                     poll_trackers(&mut exchange_trackers);
@@ -3471,7 +3471,7 @@ pub(crate) mod fuzz_harness {
                         entry.dispose();
                     }
                     let (_, _, origin) = native_origin(origin_idx);
-                    let _ = scheduler.discovery_activity_mono()(&origin, fuzz_now());
+                    let _ = scheduler.discovery_activity()(&origin, fuzz_now());
                 }
                 FuzzNativeOp::WaitForDiscovery {
                     origin_idx,

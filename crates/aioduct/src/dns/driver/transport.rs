@@ -1348,7 +1348,7 @@ mod tests {
             assert_eq!(FakeRuntime::now(), resolve_start + Duration::from_secs(5));
             assert_eq!(rt.pending_timers(), 0);
 
-            // 2. Streaming `resolve_endpoints` with `deadline: None` likewise arms
+            // 2. Streaming `resolve_endpoints` with `timeout: None` likewise arms
             //    only the internal DNS exchange timer on `FakeRuntime`.
             let endpoints_start = FakeRuntime::now();
             let mut stream = pin!(
@@ -1358,7 +1358,7 @@ mod tests {
                         port: 443,
                         address_family: crate::AddressFamily::Ipv4Only,
                         selection: EndpointSelection::Initial,
-                        deadline: None,
+                        timeout: None,
                     })
                     .drive::<FakeRuntime>()
             );

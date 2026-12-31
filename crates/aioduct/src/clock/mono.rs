@@ -7,8 +7,8 @@
 //!   embedded directly inside already-`Arc`-backed store interiors (`HttpCache`,
 //!   `HstsStore`, `RateLimiter`, `BandwidthLimiter`).
 //! - [`LazyMonoClock`]: cheaply cloneable handle sharing one [`OnceMonoClock`]
-//!   across independently cloned pool components (`ConnectionPool`,
-//!   `Scheduler`, `MemberPublisher`, `discovery_activity`).
+//!   across independently cloned client and pool components (`HttpEngineCore`,
+//!   `ConnectionPool`, `Scheduler`, `Discovery`).
 
 #![forbid(unsafe_code)]
 
@@ -52,8 +52,7 @@ enum MonoClockInner {
 /// directly without exposing raw `std::time::Instant` to policy code.
 ///
 /// Pairing the [`Timeline`] origin with its owning clock source at construction
-/// guarantees every [`MonoTime`] sample and [`Self::at`] conversion shares one
-/// monotonic timeline.
+/// guarantees every [`MonoTime`] sample shares one monotonic timeline.
 #[derive(Clone, Copy)]
 pub(crate) struct MonoClock {
     inner: MonoClockInner,
@@ -141,6 +140,7 @@ impl MonoClock {
     ///
     /// Panics if called on a pure virtual clock created via
     /// [`Self::from_mono_fn`].
+    #[cfg(test)]
     #[inline]
     pub(crate) fn at(self, instant: Instant) -> MonoTime {
         match self.inner {
@@ -158,15 +158,11 @@ impl MonoClock {
     /// timeline, clamping monotonically to the host's nearest representable
     /// bound if `point` lies outside the platform [`Instant`] range.
     ///
-    /// Temporary bridge for public boundary APIs that still accept raw
-    /// [`Instant`] values (such as DNS `ResolveRequest::with_deadline`); never
-    /// use this to arm timers.
-    ///
     /// # Panics
     ///
     /// Panics if called on a pure virtual clock created via
     /// [`Self::from_mono_fn`].
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(crate) fn to_instant_clamped(self, point: MonoTime) -> Instant {
         match self.inner {
@@ -545,8 +541,8 @@ enum LazyMonoClockInner {
 }
 
 /// Cloneable lazily-anchored monotonic clock sharing one [`OnceMonoClock`]
-/// across independently cloned handles (such as `ConnectionPool`, `Scheduler`,
-/// `MemberPublisher`, and `discovery_activity`).
+/// across independently cloned handles (such as `HttpEngineCore`,
+/// `ConnectionPool`, `Scheduler`, and `Discovery`).
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone)]
 pub(crate) struct LazyMonoClock {
@@ -647,18 +643,6 @@ impl LazyMonoClock {
             LazyMonoClockInner::Fixed(clock) => clock.now(),
             LazyMonoClockInner::Shared(shared) => shared.now(),
         }
-    }
-
-    /// Map a platform `instant` sampled from this same runtime clock onto this
-    /// clock's timeline.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called on a pure virtual clock created via
-    /// [`MonoClock::from_mono_fn`].
-    #[inline]
-    pub(crate) fn at(&self, instant: Instant) -> MonoTime {
-        self.resolve().at(instant)
     }
 
     /// Arm a [`SleepUntilMono`] timer on runtime `R` anchored to this clock's

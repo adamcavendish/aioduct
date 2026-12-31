@@ -88,14 +88,21 @@ pub trait Resolve: Send + Sync + 'static {
 ```
 
 - **`ResolveRequest`** carries `host`, `port`, `address_family`, and an
-  optional absolute `deadline`. Construct one with `ResolveRequest::new(host, port)`
-  and refine it with `.with_address_family(...)` or `.with_deadline(...)`.
+  optional relative `timeout` (`Duration`). Construct one with
+  `ResolveRequest::new(host, port)` and refine it with `.with_address_family(...)`
+  or `.with_timeout(...)`.
+- **`EndpointQuery`** carries `host`, `port`, `address_family`, `selection`,
+  and an optional relative `timeout` (`Duration`), with a symmetric
+  `.with_timeout(...)` builder method.
 - **`ServiceBindingQuery`** carries `host`, optional `port`, `scheme`
   (`ServiceBindingScheme::Https` or `ServiceBindingScheme::Svcb`), and an
-  optional absolute `deadline`. Construct one with
+  optional relative `timeout` (`Duration`). Construct one with
   `ServiceBindingQuery::https(host, port)` or
   `ServiceBindingQuery::svcb(scheme, host)` (with `.with_port(...)`,
-  `.with_default_port(...)`, and `.with_deadline(...)`).
+  `.with_default_port(...)`, and `.with_timeout(...)`). Timeouts on plans and
+  queries anchor lazily on first poll against the driving runtime's clock, and
+  `EndpointAnswer` / `ServiceBindingAnswer` carry relative remaining `ttl`
+  (`Option<Duration>`).
 - **`ResolvePlan`**, **`EndpointPlan`**, and **`ServiceBindingPlan`** are
   `Send` execution plans rather than runtime-bound futures or streams. Custom
   resolvers return `ResolvePlan::ready`, `ResolvePlan::from_future`,
@@ -394,7 +401,7 @@ For `resolve_endpoints`, the native default resolvers and explicit
 `SystemResolver` run OS lookups in a dedicated, process-wide pool. It currently
 allows 32 concurrent calls. Workers start on demand and exit after 30 seconds
 of inactivity. Waiting for capacity is asynchronous
-and counts against the original query deadline. Calling a resolver directly
+and counts against the original query timeout. Calling a resolver directly
 uses the process limit without assigning unrelated lookups to one client.
 
 A client configured for load balancing currently shares a limit of four
@@ -403,11 +410,11 @@ calls across its clones and the system branches of `StaticResolver` and
 Only one OS lookup per host and port can run at a time for that client.
 The resolver asks the OS for the full address list even on a partial refresh.
 A timed-out lookup keeps its slot until the OS returns. A later query can
-stop waiting at its own deadline and never receives the old query's result.
+stop waiting at its own timeout and never receives the old query's result.
 
 Closing the last client or blocking session does not wait for these workers.
 A permanently stuck OS call still occupies one slot. When all slots are busy,
-new system discovery calls wait for capacity or their deadline. An OS failure
+new system discovery calls wait for capacity or their timeout. An OS failure
 or timeout provides no evidence that the endpoint set is empty.
 
 `DnsResolver` and custom asynchronous resolvers keep their own execution model.
@@ -429,9 +436,12 @@ Implement `Resolve::resolve(&self, request: ResolveRequest) -> ResolvePlan`
 with `.drive::<R>()`, which produces `EndpointPlanStream<R>`, a single `Unpin`
 stream of `Result<EndpointAnswer, AioductError>` (`Send` whenever
 `R::Mode = SendMode` and `R::Sleep: Send`, `!Send` for `LocalMode` runtimes). Replace the old `previous` and
-`allow_view_change` query fields with `selection`. Preserve the caller's
-absolute `deadline` when forwarding a query. Use `None` for an unbounded
-round. This adds no HTTP client timeout setting.
+`allow_view_change` query fields with `selection`, pass relative `timeout: Option<Duration>`
+(anchored lazily on first poll against the driving runtime's clock) instead of
+an absolute `Instant` deadline, and report remaining freshness on
+`EndpointAnswer.ttl: Option<Duration>`. Preserve the caller's remaining
+`timeout` when forwarding a query, and use `None` for an unbounded round. This
+adds no HTTP client timeout setting.
 
 | Query selection | What the resolver may return |
 | --- | --- |
@@ -512,11 +522,11 @@ mix views across network changes.
 
 ### Primary and fallback timing
 
-For an initial lookup with a deadline, `FallbackResolver` gives the primary
-the first half of the remaining time. An unscoped lookup error before selection
+For an initial lookup with a timeout, `FallbackResolver` gives the primary
+the first half of the remaining budget. An unscoped lookup error before selection
 ends that branch's lookup and starts the fallback without waiting for EOF.
 If the primary is still pending at the midpoint, both can finish within the
-original deadline. Without a deadline the initial lookup waits for the
+original timeout. Without a timeout the initial lookup waits for the
 primary before trying the fallback.
 
 On an initial lookup, the first applicable view on each branch can supply
@@ -541,14 +551,14 @@ allows switching. For example, if the fallback has just confirmed an empty
 set, keep that scope pinned until it recovers. A delayed answer from the old
 view cannot withdraw members after a switch.
 
-The deadline timer, `DnsResolver`, and explicit `SystemResolver` work on any
+The timeout timer, `DnsResolver`, and explicit `SystemResolver` work on any
 native executor (`TokioRuntime`, `SmolRuntime`, or `CompioRuntime`). Poll the
 stream in the runtime required by any custom source. For example, a
 `FallbackResolver` that pairs `DnsResolver` with `SystemResolver` works on any
 native runtime, while pairing a Tokio-bound custom resolver with
 `SystemResolver` still requires Tokio for that custom resolver.
 
-Built-in resolvers report `AioductError::Timeout` if the deadline expires
+Built-in resolvers report `AioductError::Timeout` if the timeout expires
 before the first result. After a result, expiry ends the stream and leaves
 missing families unknown. Dropping the stream cancels pending asynchronous
 queries. An OS lookup may continue on its worker.

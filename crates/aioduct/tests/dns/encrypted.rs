@@ -6,7 +6,7 @@
 //! custom `SendMode`/`LocalMode` `RuntimeCompletion` runtimes (`AsyncIoTransport`)
 //! against hermetic self-signed loopback TLS servers.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use aioduct::{AddressFamily, EndpointQuery, EndpointSelection};
 
@@ -23,7 +23,7 @@ fn endpoint_query(host: &str) -> EndpointQuery {
         port: 8443,
         address_family: AddressFamily::Any,
         selection: EndpointSelection::Initial,
-        deadline: Some(Instant::now() + Duration::from_secs(5)),
+        timeout: Some(Duration::from_secs(5)),
     }
 }
 
@@ -184,19 +184,13 @@ fn assert_doh_oversized_stream_oracle(streamed_chunks_sent: usize, total_chunks_
 }
 
 #[cfg(feature = "doh")]
-fn assert_doh_age_ttl_oracle(
-    valid_until: Option<Instant>,
-    before: Instant,
-    after: Instant,
-    expected_remaining_secs: u64,
-) {
-    let expiry = valid_until.expect("aged positive DoH answer should carry valid_until");
-    let min_expected = before + Duration::from_secs(expected_remaining_secs.saturating_sub(2));
-    let max_expected = after + Duration::from_secs(expected_remaining_secs + 2);
+fn assert_doh_age_ttl_oracle(ttl: Option<Duration>, expected_remaining_secs: u64) {
+    let remaining = ttl.expect("aged positive DoH answer should carry ttl");
+    let min_expected = Duration::from_secs(expected_remaining_secs.saturating_sub(2));
+    let max_expected = Duration::from_secs(expected_remaining_secs + 2);
     assert!(
-        expiry >= min_expected && expiry <= max_expected,
-        "expected valid_until within ~{expected_remaining_secs}s of lookup, got {:?}",
-        expiry.saturating_duration_since(before)
+        remaining >= min_expected && remaining <= max_expected,
+        "expected ttl within ~{expected_remaining_secs}s, got {remaining:?}"
     );
 }
 
@@ -679,7 +673,7 @@ macro_rules! dot_contract_mod {
                     .resolve(
                         ResolveRequest::new("hang-hs.dot.test.", 443)
                             .with_address_family(AddressFamily::Ipv4Only)
-                            .with_deadline(Some(Instant::now() + Duration::from_millis(80))),
+                            .with_timeout(Some(Duration::from_millis(80))),
                     )
                     .drive::<$runtime>()
                     .await
@@ -1176,26 +1170,24 @@ macro_rules! doh_contract_mod {
 
                 $runtime::block_on(async {
                     // 1. Streaming endpoint discovery over HTTP/2 verifies Age=40 reduces 100s TTL to ~60s.
-                    let before = Instant::now();
                     let mut stream = h2_resolver
                         .resolve_endpoints(endpoint_query("dual.doh.test."))
                         .drive::<$runtime>();
-                    let mut v4_valid_until = None;
+                    let mut v4_ttl = None;
                     let mut saw_v6 = false;
                     while let Some(item) = stream.next().await {
                         let ans = item.unwrap();
                         if let EndpointOutcome::Addresses(addrs) = ans.outcome {
                             if addrs.iter().any(SocketAddr::is_ipv4) {
-                                v4_valid_until = ans.valid_until;
+                                v4_ttl = ans.ttl;
                             }
                             if addrs.iter().any(SocketAddr::is_ipv6) {
                                 saw_v6 = true;
                             }
                         }
                     }
-                    let after = Instant::now();
                     assert!(saw_v6);
-                    assert_doh_age_ttl_oracle(v4_valid_until, before, after, 60);
+                    assert_doh_age_ttl_oracle(v4_ttl, 60);
 
                     // 2. CNAME chain over HTTP/2 (also proves Set-Cookie from query 1 was NOT echoed!).
                     let alias = h2_resolver
@@ -1242,13 +1234,11 @@ macro_rules! doh_contract_mod {
                     assert!(saw_nx);
 
                     // 4b. HTTPS service binding over DoH HTTP/2 verifies Age=40 subtracts from 100s TTL.
-                    let sb_before = Instant::now();
                     let binding = h2_resolver
                         .resolve_service_binding(ServiceBindingQuery::https("svc.doh.test.", 443))
                         .drive::<$runtime>()
                         .await
                         .unwrap();
-                    let sb_after = Instant::now();
                     assert_eq!(binding.endpoints.len(), 1);
                     assert_eq!(binding.endpoints[0].target, "svc.doh.test.");
                     assert_eq!(binding.endpoints[0].port, Some(8443));
@@ -1257,7 +1247,7 @@ macro_rules! doh_contract_mod {
                         binding.additional_addresses_for("svc.doh.test."),
                         &[IpAddr::V4(Ipv4Addr::new(192, 0, 2, 45))]
                     );
-                    assert_doh_age_ttl_oracle(binding.valid_until, sb_before, sb_after, 60);
+                    assert_doh_age_ttl_oracle(binding.ttl, 60);
 
                     // 5. HTTP/1.1 fallback when server negotiates `http/1.1` ALPN.
                     let h1_addrs = h1_resolver
@@ -1680,7 +1670,7 @@ macro_rules! doh_contract_mod {
                         .resolve(
                             ResolveRequest::new("hang-h2.doh.test.", 443)
                                 .with_address_family(AddressFamily::Ipv4Only)
-                                .with_deadline(Some(Instant::now() + Duration::from_millis(250))),
+                                .with_timeout(Some(Duration::from_millis(250))),
                         )
                         .drive::<$runtime>()
                         .await
@@ -1752,7 +1742,7 @@ macro_rules! doh_contract_mod {
                     .resolve(
                         ResolveRequest::new("hang-hs.doh.test.", 443)
                             .with_address_family(AddressFamily::Ipv4Only)
-                            .with_deadline(Some(Instant::now() + Duration::from_millis(80))),
+                            .with_timeout(Some(Duration::from_millis(80))),
                     )
                     .drive::<$runtime>()
                     .await

@@ -462,7 +462,7 @@ impl Resolve for DefaultResolver {
     fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
         let addr = format!("{}:{}", request.host, request.port);
         let family = request.address_family;
-        let deadline = request.deadline;
+        let timeout = request.timeout;
         ResolvePlan::from_future(async move {
             let addrs = compio_runtime::spawn_blocking(move || {
                 use std::net::ToSocketAddrs;
@@ -472,7 +472,7 @@ impl Resolve for DefaultResolver {
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
             Ok(finalize_resolved_addrs(addrs?, family)?)
         })
-        .with_deadline(deadline)
+        .with_timeout(timeout)
     }
 
     fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {

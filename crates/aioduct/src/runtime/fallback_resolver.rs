@@ -4,7 +4,6 @@ use std::mem;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
-use std::time::Instant;
 use std::vec::IntoIter;
 
 use futures_core::Stream;
@@ -17,11 +16,13 @@ use super::{
     ServiceBindingQuery,
     endpoint_resolution::{
         ResolutionBranch,
-        evidence::{FamilyCoverage, ScopeEvidence, has_address, project_answer},
-        poll_until,
+        evidence::{BufferedAnswer, FamilyCoverage, ScopeEvidence, has_address, project_answer},
     },
-    resolve_plan::EndpointStream,
+    resolve_plan::{EndpointStream, remaining_timeout},
+    time::SleepUntilMono,
 };
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
 use crate::{AddressFamily, AioductError};
 
 /// Chains two resolvers: tries the primary first, falls back to the
@@ -39,7 +40,7 @@ use crate::{AddressFamily, AioductError};
 /// [`Resolve::resolve_service_binding`] (RFC 9460 §3.1).
 ///
 /// For endpoint discovery the primary has first choice. With a finite
-/// deadline the fallback can start after half the remaining time. An initial
+/// timeout the fallback can start after half the remaining time. An initial
 /// negative answer still allows the fallback to supply addresses. If neither
 /// source does, a complete negative from the primary takes precedence over
 /// one from the fallback, regardless of arrival order. A complete negative
@@ -50,13 +51,13 @@ use crate::{AddressFamily, AioductError};
 /// pinned query only visits the selected branch.
 ///
 /// With the `dns` feature, try `DnsResolver` before the OS resolver.
-/// Both use the same absolute deadline for endpoint discovery and work on any
-/// native runtime (`TokioRuntime`, `SmolRuntime`, or `CompioRuntime`).
+/// Both share the same anchored timeout budget for endpoint discovery and work
+/// on any native runtime (`TokioRuntime`, `SmolRuntime`, or `CompioRuntime`).
 ///
 /// ```no_run
 /// # #[cfg(all(feature = "dns", feature = "tokio"))]
 /// # fn discover() -> Result<(), aioduct::AioductError> {
-/// use std::time::{Duration, Instant};
+/// use std::time::Duration;
 /// use aioduct::runtime::TokioRuntime;
 /// use aioduct::{
 ///     AddressFamily, DnsResolver, EndpointQuery, EndpointSelection,
@@ -70,7 +71,7 @@ use crate::{AddressFamily, AioductError};
 ///         port: 443,
 ///         address_family: AddressFamily::Any,
 ///         selection: EndpointSelection::Initial,
-///         deadline: Some(Instant::now() + Duration::from_secs(2)),
+///         timeout: Some(Duration::from_secs(2)),
 ///     })
 ///     .drive::<TokioRuntime>();
 /// # Ok(())
@@ -153,141 +154,103 @@ impl Resolve for FallbackResolver {
     }
 }
 
-pin_project! {
-    #[project = FallbackStreamProj]
-    pub(super) enum FallbackStream<R: RuntimeCompletion> {
-        Lazy {
-            primary: Option<Arc<dyn Resolve>>,
-            fallback: Option<Arc<dyn Resolve>>,
-            query: Option<EndpointQuery>,
-            outer_deadline: Option<Instant>,
-        },
-        Active {
-            #[pin]
-            select: SelectAnswers<R>,
-        },
-    }
-}
-
-impl<R: RuntimeCompletion> FallbackStream<R> {
+impl<R: RuntimeCompletion> SelectAnswers<R> {
     pub(super) fn new(
         primary: Arc<dyn Resolve>,
         fallback: Arc<dyn Resolve>,
         query: EndpointQuery,
-        outer_deadline: Option<Instant>,
+        outer_deadline: Option<(MonoClock, MonoTime)>,
     ) -> Self {
-        Self::Lazy {
-            primary: Some(primary),
-            fallback: Some(fallback),
-            query: Some(query),
-            outer_deadline,
-        }
-    }
-}
-
-impl<R: RuntimeCompletion> Stream for FallbackStream<R> {
-    type Item = Result<EndpointAnswer, AioductError>;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let FallbackStreamProj::Lazy {
-            primary,
-            fallback,
-            query,
-            outer_deadline,
-        } = self.as_mut().project()
+        let clock = outer_deadline
+            .map(|(clock, _)| clock)
+            .unwrap_or_else(MonoClock::for_runtime::<R>);
+        let source = if query
+            .selection
+            .scope()
+            .is_some_and(|scope| scope.view.starts_with_fallback())
         {
-            let (Some(primary), Some(fallback), Some(query)) =
-                (primary.take(), fallback.take(), query.take())
-            else {
-                return Poll::Ready(None);
-            };
-            let select = build_select::<R>(primary, fallback, query, *outer_deadline);
-            self.set(Self::Active { select });
+            CurrentSource::AdoptedFallback
+        } else {
+            CurrentSource::Primary
+        };
+        let pinned = query.selection.is_pinned();
+        let requested = EndpointFamilies::from_policy(query.address_family);
+        // A source's coverage may be wider or narrower than the service
+        // policy. A partial refresh changes neither of them.
+        let policy = query
+            .selection
+            .scope()
+            .and_then(|scope| scope.view.service_families())
+            .unwrap_or(requested);
+        let expected_primary_refresh = match &query.selection {
+            EndpointSelection::Refresh(scope) if source == CurrentSource::Primary => {
+                let expected = if requested == EndpointFamilies::Both {
+                    scope.families
+                } else {
+                    requested
+                };
+                Some((scope.clone(), expected))
+            }
+            _ => None,
+        };
+        let (current_branch, other_branch, current, other) = match source {
+            CurrentSource::AdoptedFallback => (
+                ResolutionBranch::Fallback,
+                ResolutionBranch::Primary,
+                fallback,
+                primary,
+            ),
+            CurrentSource::Primary => (
+                ResolutionBranch::Primary,
+                ResolutionBranch::Fallback,
+                primary,
+                fallback,
+            ),
+        };
+        let candidate_probe = (!pinned).then(|| {
+            BranchProbe::new(
+                other,
+                query.clone(),
+                other_branch,
+                policy,
+                clock,
+                outer_deadline,
+            )
+        });
+        let current_probe = BranchProbe::new(
+            current,
+            query,
+            current_branch,
+            policy,
+            clock,
+            outer_deadline,
+        );
+        // Only delay starting the backup. Both branches share the same deadline.
+        let delay_end = if source == CurrentSource::AdoptedFallback || pinned {
+            None
+        } else {
+            outer_deadline.map(|(_, end)| {
+                let now = clock.now();
+                now.saturating_add(end.saturating_duration_since(now) / 2)
+            })
+        };
+        Self {
+            clock,
+            current_probe: Some(current_probe),
+            current_stream: None,
+            candidate_probe,
+            replacement: None,
+            delay_end,
+            delay: None,
+            source,
+            expected_primary_refresh,
+            primary_covered: FamilyCoverage::default(),
+            primary_conclusive: false,
+            initial_negative: None,
+            error: None,
+            delivered: false,
+            racing: source == CurrentSource::AdoptedFallback,
         }
-        match self.project() {
-            FallbackStreamProj::Active { select } => select.poll_next(cx),
-            FallbackStreamProj::Lazy { .. } => Poll::Ready(None),
-        }
-    }
-}
-
-fn build_select<R: RuntimeCompletion>(
-    primary: Arc<dyn Resolve>,
-    fallback: Arc<dyn Resolve>,
-    query: EndpointQuery,
-    outer_deadline: Option<Instant>,
-) -> SelectAnswers<R> {
-    let deadline = query.deadline;
-    let source = if query
-        .selection
-        .scope()
-        .is_some_and(|scope| scope.view.starts_with_fallback())
-    {
-        CurrentSource::AdoptedFallback
-    } else {
-        CurrentSource::Primary
-    };
-    let pinned = query.selection.is_pinned();
-    let requested = EndpointFamilies::from_policy(query.address_family);
-    // A source's coverage may be wider or narrower than the service
-    // policy. A partial refresh changes neither of them.
-    let policy = query
-        .selection
-        .scope()
-        .and_then(|scope| scope.view.service_families())
-        .unwrap_or(requested);
-    let expected_primary_refresh = match &query.selection {
-        EndpointSelection::Refresh(scope) if source == CurrentSource::Primary => {
-            let expected = if requested == EndpointFamilies::Both {
-                scope.families
-            } else {
-                requested
-            };
-            Some((scope.clone(), expected))
-        }
-        _ => None,
-    };
-    let (current_branch, other_branch, current, other) = match source {
-        CurrentSource::AdoptedFallback => (
-            ResolutionBranch::Fallback,
-            ResolutionBranch::Primary,
-            fallback,
-            primary,
-        ),
-        CurrentSource::Primary => (
-            ResolutionBranch::Primary,
-            ResolutionBranch::Fallback,
-            primary,
-            fallback,
-        ),
-    };
-    let candidate_probe = (!pinned)
-        .then(|| BranchProbe::new(other, query.clone(), other_branch, policy, outer_deadline));
-    let current_probe = BranchProbe::new(current, query, current_branch, policy, outer_deadline);
-    // Only delay starting the backup. Both branches keep the same deadline.
-    let delay_end = if source == CurrentSource::AdoptedFallback || pinned {
-        None
-    } else {
-        deadline.map(|end| {
-            let now = R::now();
-            now + end.saturating_duration_since(now) / 2
-        })
-    };
-    SelectAnswers {
-        current_probe: Some(current_probe),
-        current_stream: None,
-        candidate_probe,
-        replacement: None,
-        delay_end,
-        delay: None,
-        source,
-        expected_primary_refresh,
-        primary_covered: FamilyCoverage::default(),
-        primary_conclusive: false,
-        initial_negative: None,
-        error: None,
-        delivered: false,
-        racing: source == CurrentSource::AdoptedFallback,
     }
 }
 
@@ -306,14 +269,15 @@ enum BranchRole {
 }
 
 struct SelectedBranch<R: RuntimeCompletion> {
-    first: Option<EndpointAnswer>,
+    clock: MonoClock,
+    first: Option<BufferedAnswer>,
     rest: BranchAnswers<EndpointStream<R>>,
     branch: ResolutionBranch,
     policy: EndpointFamilies,
 }
 
 enum SelectedStream<R: RuntimeCompletion> {
-    Iter(IntoIter<EndpointAnswer>),
+    Iter(IntoIter<BufferedAnswer>, MonoClock),
     Branch(Box<SelectedBranch<R>>),
 }
 
@@ -322,16 +286,19 @@ impl<R: RuntimeCompletion> Stream for SelectedStream<R> {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         match &mut *self {
-            Self::Iter(iter) => Poll::Ready(iter.next().map(Ok)),
+            Self::Iter(iter, clock) => {
+                Poll::Ready(iter.next().map(|item| Ok(item.into_answer(clock.now()))))
+            }
             Self::Branch(selected) => {
-                let item = if let Some(answer) = selected.first.take() {
-                    Poll::Ready(Some(Ok(answer)))
+                let item = if let Some(buffered) = selected.first.take() {
+                    Poll::Ready(Some(Ok(buffered)))
                 } else {
                     Pin::new(&mut selected.rest).poll_next(cx)
                 };
                 item.map(|opt| {
                     opt.map(|res| {
-                        res.map(|mut answer| {
+                        res.map(|buffered| {
+                            let mut answer = buffered.into_answer(selected.clock.now());
                             answer
                                 .scope
                                 .view
@@ -347,7 +314,7 @@ impl<R: RuntimeCompletion> Stream for SelectedStream<R> {
 
 enum BranchOutcome<R: RuntimeCompletion> {
     Selected(SelectedStream<R>),
-    CompleteNegative(Vec<EndpointAnswer>),
+    CompleteNegative(Vec<BufferedAnswer>),
     Failed(Option<AioductError>),
 }
 
@@ -357,12 +324,14 @@ enum BranchProbe<R: RuntimeCompletion> {
         query: EndpointQuery,
         branch: ResolutionBranch,
         policy: EndpointFamilies,
-        outer_deadline: Option<Instant>,
+        clock: MonoClock,
+        outer_deadline: Option<(MonoClock, MonoTime)>,
     },
     Polling {
         answers: BranchAnswers<EndpointStream<R>>,
         branch: ResolutionBranch,
         policy: EndpointFamilies,
+        clock: MonoClock,
     },
     Done,
 }
@@ -373,13 +342,15 @@ impl<R: RuntimeCompletion> BranchProbe<R> {
         query: EndpointQuery,
         branch: ResolutionBranch,
         policy: EndpointFamilies,
-        outer_deadline: Option<Instant>,
+        clock: MonoClock,
+        outer_deadline: Option<(MonoClock, MonoTime)>,
     ) -> Self {
         Self::Pending {
             resolver,
             query,
             branch,
             policy,
+            clock,
             outer_deadline,
         }
     }
@@ -395,11 +366,17 @@ impl<R: RuntimeCompletion> Future for BranchProbe<R> {
                 mut query,
                 branch,
                 policy,
+                clock,
                 outer_deadline,
             } = mem::replace(&mut *self, Self::Done)
             else {
                 return Poll::Ready(BranchOutcome::Failed(None));
             };
+            if let Some((deadline_clock, end)) = outer_deadline
+                && deadline_clock.now() >= end
+            {
+                return Poll::Ready(BranchOutcome::Failed(Some(AioductError::Timeout)));
+            }
             let role = match &mut query.selection {
                 EndpointSelection::Initial => BranchRole::Initial,
                 EndpointSelection::Refresh(scope) => {
@@ -430,12 +407,16 @@ impl<R: RuntimeCompletion> Future for BranchProbe<R> {
                 }
                 query.selection = EndpointSelection::Initial;
             }
+            // Recompute remaining timeout when this branch actually launches so
+            // delayed fallback branches never restart the original timeout.
+            query.timeout = remaining_timeout(query.timeout, outer_deadline);
             let mut scopes = Vec::new();
             let current = query.selection.scope().map(|scope| {
                 scopes.push(ScopeEvidence::new(scope.clone()));
                 0
             });
             let answers = BranchAnswers {
+                clock,
                 role,
                 requested,
                 policy,
@@ -451,6 +432,7 @@ impl<R: RuntimeCompletion> Future for BranchProbe<R> {
                 answers,
                 branch,
                 policy,
+                clock,
             };
         }
 
@@ -463,6 +445,7 @@ impl<R: RuntimeCompletion> Future for BranchProbe<R> {
             mut answers,
             branch,
             policy,
+            clock,
         } = mem::replace(&mut *self, Self::Done)
         else {
             return Poll::Ready(BranchOutcome::Failed(None));
@@ -471,10 +454,11 @@ impl<R: RuntimeCompletion> Future for BranchProbe<R> {
         let mut error = None;
         if let Some(result) = next {
             match result {
-                Ok(answer) => {
+                Ok(buffered) => {
                     return Poll::Ready(BranchOutcome::Selected(SelectedStream::Branch(Box::new(
                         SelectedBranch {
-                            first: Some(answer),
+                            clock,
+                            first: Some(buffered),
                             rest: answers,
                             branch,
                             policy,
@@ -490,8 +474,8 @@ impl<R: RuntimeCompletion> Future for BranchProbe<R> {
                 .iter_mut()
                 .find(|scope| scope.confirms_empty(policy))
         {
-            for answer in &mut negative.pending {
-                answer.scope.view.prepend_branch(branch, policy);
+            for item in &mut negative.pending {
+                item.answer.scope.view.prepend_branch(branch, policy);
             }
             return Poll::Ready(BranchOutcome::CompleteNegative(mem::take(
                 &mut negative.pending,
@@ -502,7 +486,7 @@ impl<R: RuntimeCompletion> Future for BranchProbe<R> {
             .into_iter()
             .flat_map(|scope| scope.pending)
             .rev()
-            .find_map(|answer| match answer.outcome {
+            .find_map(|item| match item.answer.outcome {
                 EndpointOutcome::Failed(error) => Some(error),
                 _ => None,
             });
@@ -516,20 +500,21 @@ pin_project! {
     // primary answer cancels the backup. A refresh of an adopted fallback keeps
     // driving the primary.
     pub(super) struct SelectAnswers<R: RuntimeCompletion> {
+        clock: MonoClock,
         #[pin]
         current_probe: Option<BranchProbe<R>>,
         current_stream: Option<SelectedStream<R>>,
         #[pin]
         candidate_probe: Option<BranchProbe<R>>,
         replacement: Option<SelectedStream<R>>,
-        delay_end: Option<Instant>,
+        delay_end: Option<MonoTime>,
         #[pin]
-        delay: Option<R::Sleep>,
+        delay: Option<SleepUntilMono<R>>,
         source: CurrentSource,
         expected_primary_refresh: Option<(EndpointScope, EndpointFamilies)>,
         primary_covered: FamilyCoverage,
         primary_conclusive: bool,
-        initial_negative: Option<Vec<EndpointAnswer>>,
+        initial_negative: Option<Vec<BufferedAnswer>>,
         error: Option<AioductError>,
         delivered: bool,
         racing: bool,
@@ -611,11 +596,23 @@ impl<R: RuntimeCompletion> Stream for SelectAnswers<R> {
                 *this.racing = true;
                 *this.delay_end = None;
                 this.delay.set(None);
-            } else if let Some(delay_end) = *this.delay_end
-                && poll_until::<R>(delay_end, this.delay.as_mut(), cx).is_ready()
-            {
-                *this.racing = true;
-                *this.delay_end = None;
+            } else if let Some(delay_end) = *this.delay_end {
+                if this.clock.now() >= delay_end {
+                    *this.racing = true;
+                    *this.delay_end = None;
+                    this.delay.set(None);
+                } else {
+                    if this.delay.is_none() {
+                        this.delay.set(Some(this.clock.sleep_until::<R>(delay_end)));
+                    }
+                    if let Some(delay) = this.delay.as_mut().as_pin_mut()
+                        && delay.poll(cx).is_ready()
+                    {
+                        *this.racing = true;
+                        *this.delay_end = None;
+                        this.delay.set(None);
+                    }
+                }
             }
         }
 
@@ -658,7 +655,7 @@ impl<R: RuntimeCompletion> Stream for SelectAnswers<R> {
         if !*this.delivered
             && let Some(answers) = this.initial_negative.take()
         {
-            let mut stream = SelectedStream::Iter(answers.into_iter());
+            let mut stream = SelectedStream::Iter(answers.into_iter(), *this.clock);
             let item = stream.poll_next_unpin(cx);
             *this.current_stream = Some(stream);
             *this.delivered = true;
@@ -684,17 +681,18 @@ impl<R: RuntimeCompletion> Stream for SelectAnswers<R> {
 // Keep one selection state across the first delivery and all subsequent
 // polls. In particular, nested resolvers can offer a later replacement.
 struct BranchAnswers<S> {
+    clock: MonoClock,
     role: BranchRole,
     requested: EndpointFamilies,
     policy: EndpointFamilies,
     current: Option<usize>,
     scopes: Vec<ScopeEvidence>,
-    ready: IntoIter<EndpointAnswer>,
+    ready: IntoIter<BufferedAnswer>,
     source: Option<S>,
 }
 
 impl<S> BranchAnswers<S> {
-    fn observe(&mut self, answer: EndpointAnswer) -> Option<EndpointAnswer> {
+    fn observe(&mut self, answer: EndpointAnswer) -> Option<BufferedAnswer> {
         let current = self
             .current
             .is_some_and(|id| self.scopes[id].scope == answer.scope);
@@ -715,11 +713,12 @@ impl<S> BranchAnswers<S> {
         if !scope.record(&answer) {
             return None;
         }
+        let buffered = BufferedAnswer::new(answer, self.clock.now());
         if current {
-            return Some(answer);
+            return Some(buffered);
         }
 
-        scope.pending.push(answer);
+        scope.pending.push(buffered);
         // Only the first initial view can start with one usable family.
         // Keep its other family's scoped failures for the caller, but do
         // not let a positive contradict an earlier name-wide negative.
@@ -742,7 +741,7 @@ impl<S> Stream for BranchAnswers<S>
 where
     S: Stream<Item = Result<EndpointAnswer, AioductError>> + Unpin,
 {
-    type Item = Result<EndpointAnswer, AioductError>;
+    type Item = Result<BufferedAnswer, AioductError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if let Some(answer) = self.ready.next() {
@@ -754,7 +753,8 @@ where
             };
             let answer = match ready!(answers.poll_next_unpin(cx)) {
                 Some(Ok(answer)) => answer,
-                other => return Poll::Ready(other),
+                Some(Err(err)) => return Poll::Ready(Some(Err(err))),
+                None => return Poll::Ready(None),
             };
             if let Some(answer) = self.observe(answer) {
                 return Poll::Ready(Some(Ok(answer)));
@@ -933,7 +933,7 @@ mod tests {
                     resolver
                         .resolve(
                             ResolveRequest::new("timeout.example", 80)
-                                .with_deadline(Some(start + Duration::from_millis(10))),
+                                .with_timeout(Some(Duration::from_millis(10))),
                         )
                         .drive::<FakeRuntime>(),
                 )

@@ -2,7 +2,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc;
 use std::task::{Context, Wake, Waker};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::{FutureExt, StreamExt, stream};
 use smol::{block_on, channel};
@@ -52,7 +52,7 @@ fn query() -> EndpointQuery {
         port: 443,
         address_family: AddressFamily::Any,
         selection: EndpointSelection::Initial,
-        deadline: None,
+        timeout: None,
     }
 }
 
@@ -140,7 +140,7 @@ fn assert_waits_for_original(mut retry: EndpointPlanStream<TestRuntime>) {
 
 fn short_query() -> EndpointQuery {
     EndpointQuery {
-        deadline: Some(Instant::now() + Duration::from_millis(30)),
+        timeout: Some(Duration::from_millis(30)),
         ..query()
     }
 }
@@ -217,10 +217,8 @@ fn dropping_client_resolver_before_driving_or_polling_skips_inner_lookup() {
     let resolver = for_client(Arc::new(CountingEndpoints(calls.clone())));
     let plan = resolver.resolve_endpoints(query());
     let driven_before_drop = resolver.resolve_endpoints(query()).drive::<TestRuntime>();
-    let expired_resolve = resolver.resolve(
-        ResolveRequest::new("localhost", 443)
-            .with_deadline(Some(Instant::now() - Duration::from_millis(1))),
-    );
+    let expired_resolve =
+        resolver.resolve(ResolveRequest::new("localhost", 443).with_timeout(Some(Duration::ZERO)));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     drop(resolver);
 
@@ -239,7 +237,7 @@ fn dropping_client_resolver_before_driving_or_polling_skips_inner_lookup() {
 fn the_deadline_does_not_release_the_physical_lookup() {
     let resolver = for_client(Arc::new(SystemResolver));
     let mut first = query();
-    first.deadline = Some(Instant::now() + Duration::from_millis(100));
+    first.timeout = Some(Duration::from_millis(100));
     let (mut answers, release) = block_on(stall(resolver.as_ref(), first));
     assert!(matches!(
         block_on(answers.next()),
@@ -339,7 +337,7 @@ fn an_expired_or_unpolled_query_never_reaches_a_worker() {
                 .drive::<TestRuntime>(),
         );
         let mut expired = query();
-        expired.deadline = Some(Instant::now());
+        expired.timeout = Some(Duration::ZERO);
         let mut answers = SystemResolver
             .resolve_endpoints(expired)
             .drive::<TestRuntime>();
@@ -370,7 +368,7 @@ impl Resolve for WarmSystem {
                     .drive::<TestRuntime>()
                     .map(|item| {
                         item.map(|mut answer| {
-                            answer.valid_until = Some(Instant::now());
+                            answer.ttl = Some(Duration::ZERO);
                             answer
                         })
                     }),
@@ -529,31 +527,30 @@ mod contract {
 #[cfg(feature = "tokio")]
 #[tokio::test(start_paused = true)]
 async fn paused_tokio_system_discovery_follows_runtime_clock_not_wall_clock() {
-    use crate::runtime::{RuntimeCompletion, TokioRuntime};
+    use crate::runtime::TokioRuntime;
 
-    // 1. Wall clock ahead of virtual deadline: paused Tokio time stays before
-    // `deadline` while real wall time sleeps past it; the lookup must still
+    // 1. Wall clock ahead of virtual timeout: paused Tokio time stays before
+    // `timeout` while real wall time sleeps past it; the lookup must still
     // submit and succeed instead of failing with a wall-clock `TimedOut`.
-    let before_wall_sleep = TokioRuntime::now();
     let mut still_valid = query();
-    still_valid.deadline = Some(before_wall_sleep + Duration::from_millis(20));
-    std::thread::sleep(Duration::from_millis(40));
+    still_valid.timeout = Some(Duration::from_millis(20));
     let (gate, started) = channel::unbounded();
     let mut answers = GATE.set(&gate, || {
         let mut answers = SystemResolver
             .resolve_endpoints(still_valid)
             .drive::<TokioRuntime>();
-        // Poll once without letting Tokio auto-advance paused time:
-        // wall clock is already past `deadline`, yet submission must proceed.
+        // Poll once to anchor the timeout on Tokio's paused clock, without
+        // letting Tokio auto-advance virtual time.
         assert!(answers.next().now_or_never().is_none());
         answers
     });
     drop(gate);
+    std::thread::sleep(Duration::from_millis(40));
     let (waker, wakes) = wake_signal();
     let mut cx = Context::from_waker(&waker);
     assert!(Pin::new(&mut answers).poll_next(&mut cx).is_pending());
     // Release the OS DNS worker and wait for it to wake the stream, still
-    // without auto-advancing Tokio's paused clock past `deadline`.
+    // without auto-advancing Tokio's paused clock past `timeout`.
     started.recv_blocking().unwrap().send(()).unwrap();
     wakes.recv_timeout(Duration::from_secs(2)).unwrap();
     let answer = answers.next().now_or_never().unwrap().unwrap().unwrap();
@@ -562,14 +559,36 @@ async fn paused_tokio_system_discovery_follows_runtime_clock_not_wall_clock() {
         EndpointOutcome::Addresses(ref addrs) if !addrs.is_empty()
     ));
 
-    // 2. Virtual clock ahead of wall clock: advance Tokio's paused clock far
-    // ahead, then submit a deadline behind `TokioRuntime::now()` (still far in
-    // the future on wall clock). It must time out immediately without reaching
-    // a worker thread.
+    // 2. Virtual clock ahead of wall clock: a gated lookup with a 5s timeout
+    // anchors at virtual `t0` on first poll, reaches the OS worker, and then
+    // expires immediately when virtual time advances by 5s even though wall
+    // clock barely moved.
+    let (gate, started) = channel::unbounded();
+    let mut virtual_timeout = query();
+    virtual_timeout.timeout = Some(Duration::from_secs(5));
+    let mut answers = GATE.set(&gate, || {
+        let mut answers = SystemResolver
+            .resolve_endpoints(virtual_timeout)
+            .drive::<TokioRuntime>();
+        assert!(answers.next().now_or_never().is_none());
+        answers
+    });
+    drop(gate);
+    let release = started.recv_blocking().unwrap();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    assert!(matches!(
+        answers.next().now_or_never(),
+        Some(Some(Err(AioductError::Timeout)))
+    ));
+    assert!(answers.next().now_or_never() == Some(None));
+    release.send(()).unwrap();
+
+    // 3. Zero timeout fails immediately without reaching a worker thread even
+    // when virtual time is already far ahead of wall clock.
     tokio::time::advance(Duration::from_secs(10)).await;
     let (gate, started) = channel::unbounded();
     let mut expired = query();
-    expired.deadline = Some(TokioRuntime::now() - Duration::from_secs(1));
+    expired.timeout = Some(Duration::ZERO);
     let mut expired_answers = GATE.set(&gate, || {
         SystemResolver
             .resolve_endpoints(expired)
@@ -581,4 +600,106 @@ async fn paused_tokio_system_discovery_follows_runtime_clock_not_wall_clock() {
         Some(Err(AioductError::Timeout))
     ));
     assert!(started.is_closed() && started.is_empty());
+}
+
+#[test]
+fn client_scoped_enforces_query_and_outer_timeouts_and_closed_precedence() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::runtime::fake::FakeRuntime;
+
+    struct RecordingPendingEndpoints {
+        calls: Arc<AtomicUsize>,
+        observed: Arc<Mutex<Option<Option<Duration>>>>,
+    }
+
+    impl Resolve for RecordingPendingEndpoints {
+        fn resolve(&self, _request: ResolveRequest) -> ResolvePlan {
+            ResolvePlan::ready(Ok(Vec::new()))
+        }
+
+        fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            *self.observed.lock().unwrap() = Some(query.timeout);
+            EndpointPlan::from_stream(stream::pending())
+        }
+    }
+
+    FakeRuntime::enter(|rt| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = Arc::new(Mutex::new(None));
+        let resolver = for_client(Arc::new(RecordingPendingEndpoints {
+            calls: Arc::clone(&calls),
+            observed: Arc::clone(&observed),
+        }));
+
+        // 1. Both query-level and outer `Some(Duration::ZERO)` short-circuit
+        //    with `Timeout` without invoking `inner.resolve_endpoints`.
+        let mut zero_query = resolver
+            .resolve_endpoints(query().with_timeout(Some(Duration::ZERO)))
+            .drive::<FakeRuntime>();
+        assert!(matches!(
+            rt.block_on(zero_query.next()),
+            Some(Err(AioductError::Timeout))
+        ));
+        assert!(rt.block_on(zero_query.next()).is_none());
+
+        let mut zero_outer = resolver
+            .resolve_endpoints(query())
+            .with_timeout(Some(Duration::ZERO))
+            .drive::<FakeRuntime>();
+        assert!(matches!(
+            rt.block_on(zero_outer.next()),
+            Some(Err(AioductError::Timeout))
+        ));
+        assert!(rt.block_on(zero_outer.next()).is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        // 2. Outer `.with_timeout(6s)` narrows `query.timeout` (`10s` -> `6s`)
+        //    delivered to `inner` and expires at exact `t0 + 6s` even when
+        //    `inner` returns an unbounded pending stream.
+        let t0 = FakeRuntime::now();
+        let mut outer_narrow = resolver
+            .resolve_endpoints(query().with_timeout(Some(Duration::from_secs(10))))
+            .with_timeout(Some(Duration::from_secs(6)))
+            .drive::<FakeRuntime>();
+        assert!(matches!(
+            rt.block_on(outer_narrow.next()),
+            Some(Err(AioductError::Timeout))
+        ));
+        assert_eq!(FakeRuntime::now(), t0 + Duration::from_secs(6));
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(Some(Duration::from_secs(6)))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 3. Inner `query.timeout = Some(4s)` under looser outer `.with_timeout(10s)`
+        //    enforces the tighter 4s timeout even when `inner` ignores `query.timeout`.
+        let t1 = FakeRuntime::now();
+        let mut inner_narrow = resolver
+            .resolve_endpoints(query().with_timeout(Some(Duration::from_secs(4))))
+            .with_timeout(Some(Duration::from_secs(10)))
+            .drive::<FakeRuntime>();
+        assert!(matches!(
+            rt.block_on(inner_narrow.next()),
+            Some(Err(AioductError::Timeout))
+        ));
+        assert_eq!(FakeRuntime::now(), t1 + Duration::from_secs(4));
+        assert_eq!(
+            *observed.lock().unwrap(),
+            Some(Some(Duration::from_secs(4)))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 4. Dropping the last `ClientResolver` takes precedence over
+        //    `Some(Duration::ZERO)` and closes the stream cleanly (`None`).
+        let mut closed_zero = resolver
+            .resolve_endpoints(query().with_timeout(Some(Duration::ZERO)))
+            .drive::<FakeRuntime>();
+        drop(resolver);
+        assert!(rt.block_on(closed_zero.next()).is_none());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    });
 }
