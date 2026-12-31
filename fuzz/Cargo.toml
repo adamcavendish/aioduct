@@ -486,3 +486,10 @@ path = "fuzz_targets/fuzz_quic_driver.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_dnssec_lookup"
+path = "fuzz_targets/fuzz_dnssec_lookup.rs"
+test = false
+doc = false
+bench = false

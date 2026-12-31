@@ -500,7 +500,7 @@ impl MockDnssecCrypto {
         crate::sha256::compute(&buf)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn sign(algorithm: u8, public_key: &[u8], signed_data: &[u8]) -> Vec<u8> {
         Self::compute_mock_tag(algorithm, public_key, signed_data).to_vec()
     }

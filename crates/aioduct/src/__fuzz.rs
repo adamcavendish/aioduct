@@ -188,6 +188,15 @@ pub mod dnssec {
     };
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod dnssec_lookup {
+    pub use crate::dns::machine::dnssec_fuzz_harness::{
+        check_dnssec_boundary_prefix_and_referrals, check_dnssec_doh_age_and_raw_wire,
+        check_dnssec_resolve_and_failover, check_dnssec_service_binding,
+        check_zone_trust_cache_and_config,
+    };
+}
+
 pub mod doh_response {
     pub use crate::dns::doh_response::fuzz_harness::{
         DOH_MEDIA_TYPE, MAX_DOH_RESPONSE_BYTES, append_bounded_dns_chunk, finalize_doh_reply,

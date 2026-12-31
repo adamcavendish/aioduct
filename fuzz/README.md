@@ -145,6 +145,24 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   covering positive `A`/`AAAA`/`NSEC`/`ANY`, wildcards, `NXDOMAIN`/`NODATA`,
   `CNAME` loops/cross-zone chains, `DNAME`/`YXDOMAIN` synthesis, cached
   `ZoneTrustSnapshot`, clock jumps, subquery failures, and mismatched replies.
+- `fuzz_dnssec_lookup`: fuzzes end-to-end Sans-IO DNSSEC integration across
+  `ValidatedExchange`, `LookupMachine` (`Resolve`, `Endpoints`, and
+  `ServiceBinding`), and `DnsCache` zone-trust caching using zero-TLS
+  `MockDnssecCrypto` across five explicitly dispatched tracks (`data[0] % 5`):
+  (0) `DnssecTrustAnchor` / `DnsConfig` policy invariants and bounded LRU
+  zone-trust cache isolation (`Global`/`Route`/`Mdns`), ancestor promotion,
+  expiry, backward wall-clock invalidation, `clear()`, and generation bumps;
+  (1) signed hierarchy resolution, RRSIG TTL clamping, warm zone-trust reuse,
+  forged-`AD` override on `Insecure` delegations, `Secure` negative proofs,
+  multi-server `Bogus` failover, dual-stack fail-closed, and bypasses;
+  (2) `BoundaryPrefix` trimming, `CNAME`/`DNAME` referrals (including
+  `YXDOMAIN`), `.onion.`/`.localhost.` zero-leak boundaries, split-DNS
+  `DomainRoute` / `svc.cluster.local.` isolation, and signed `CNAME` into
+  `Insecure` zones; (3) `ServiceBinding` (`SVCB`/`HTTPS`) validation,
+  Additional-section glue suppression, RFC 9460 §3.1
+  `suppressed_protected_failure`, and `Bogus` fail-closed; and (4) DoH `Age`
+  `SOA` subtraction ordering and raw-wire mutation fuzzing across initial and
+  `DS`/`DNSKEY` sub-queries.
 - `parse_multipart`: fuzzes `aioduct::Multipart` / `Part` construction and
   validators (RFC 7578 / RFC 2046 §5.1.1) with raw boundary/token/header inputs
   and structure-aware multi-part generators verifying RFC 2046 `bcharsnospace`
