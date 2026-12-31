@@ -1,13 +1,18 @@
-//! Unified single-task QUIC + HTTP/3 connection driver, handshake future, and
-//! connection handles built directly over pure Sans-IO `quinn_proto::Connection`.
+//! Sans-IO QUIC connection core plus thin Poll (readiness) and Completion
+//! (`compio`) single-task connection driver shells built directly on
+//! `quinn_proto::Connection`.
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, Waker};
@@ -16,24 +21,26 @@ use std::time::Instant;
 use atomic_waker::AtomicWaker;
 use bytes::Bytes;
 use parking_lot::Mutex;
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, any(feature = "tokio", feature = "compio")))]
 use quinn_proto::ConnectionStats;
 use quinn_proto::{
-    Connection, ConnectionError, ConnectionEvent, ConnectionHandle, Dir, Event, FinishError,
-    ReadError, ReadableError, StreamEvent, StreamId, Transmit, VarInt, WriteError,
+    Connection, ConnectionError, ConnectionEvent, ConnectionHandle, Dir, EndpointEvent, Event,
+    FinishError, ReadError, ReadableError, StreamEvent, StreamId, VarInt, WriteError,
 };
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use rustls::pki_types::CertificateDer;
 
+#[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
+use super::compio_udp::CompioUdpSocket;
 use super::driver_state::{Driver, DriverRole, HandleOwner, SocketOperation, should_record_io};
-use super::endpoint::EndpointShared;
-use super::runtime::{BoxUnitFuture, QuicRuntime};
+use super::endpoint::{EndpointCore, LocalUdpSocket, QuicDatagram};
+use super::runtime::{BoxUnitFuture, LocalBoxUnitFuture, LocalQuicRuntime, QuicRuntime};
 use super::stream::{
     FinishRejection, QuicChunk, QuicRecvStream, QuicSendStream, ReadRejection, RecvState,
     WriteRejection,
 };
 use super::udp::ecn_from_proto;
-use super::udp_api::{H3UdpSender, H3UdpSocket, UdpTransmit};
+use super::udp_api::{H3UdpSender, H3UdpSocket};
 
 /// Maximum segments requested in a single GSO transmit batch (matches upstream
 /// `quinn` to bound per-connection buffer allocation and avoid kernel GSO limits).
@@ -44,23 +51,68 @@ const MAX_TRANSMIT_SEGMENTS: usize = 10;
 /// preventing `EMSGSIZE` / `WSAEMSGSIZE` even on jumbo-MTU links.
 const MAX_GSO_PAYLOAD_BYTES: usize = 65_487;
 
-/// Maximum individual datagrams transmitted per `drive_transmits` pass before
+/// Maximum individual datagrams transmitted per transmit pass before
 /// cooperatively yielding to the executor so receive ACKs and sibling tasks
 /// stay responsive.
 const MAX_TRANSMIT_DATAGRAMS: usize = 20;
 
-/// Maximum consecutive `ErrorKind::Interrupted` retries inside one
-/// `drive_transmits` pass before cooperatively yielding to the executor.
+/// Maximum consecutive `ErrorKind::Interrupted` retries inside one readiness
+/// transmit pass before cooperatively yielding to the executor.
 const MAX_DRIVE_EINTR_RETRIES: usize = 8;
 
-/// Maximum consecutive drive rounds inside one `ConnectionDriver::poll` before
+/// Maximum consecutive drive rounds inside one connection driver poll before
 /// self-waking and yielding.
 const MAX_DRIVE_ROUNDS_PER_POLL: usize = 8;
 
+/// Thread-local handoff slot delivering a `!Send` attached protocol supervisor
+/// task from [`LocalQuicConnection::attach_driver_task`] into the connection's
+/// single background driver task.
+pub(super) type LocalAttachSlot = Rc<RefCell<Option<LocalBoxUnitFuture>>>;
+
+/// Output of one pure synchronous Sans-IO [`ConnectionShared::step_protocol`]
+/// pass over `quinn_proto::Connection`.
+pub(super) struct ProtocolStep {
+    pub(super) wakers: Vec<Waker>,
+    pub(super) ep_events: Vec<EndpointEvent>,
+    pub(super) ep_events_has_drained: bool,
+    pub(super) endpoint_lost: bool,
+    pub(super) drained: bool,
+    pub(super) close_reason: Option<ConnectionError>,
+    pub(super) received_while_closed: bool,
+}
+
+/// Pure RFC 9000 §10.2.2 transmit-discard predicate shared by both Poll and
+/// Completion shells.
+///
+/// Returns `true` when an unsent or unexecuted datagram must be discarded
+/// because the connection transitioned into Closing/Draining (pre-close
+/// `STREAM`/GSO datagram) or received a peer event while already closed
+/// (`Closed -> Draining` suppresses further packets; non-close packets in
+/// `Closed` re-arm `quinn-proto`'s close packet cleanly).
+#[inline]
+pub(super) fn should_discard_pending_tx(
+    generated_while_closed: bool,
+    is_closed: bool,
+    received_while_closed: bool,
+) -> bool {
+    (!generated_while_closed && is_closed) || (generated_while_closed && received_while_closed)
+}
+
+/// Compute bounded GSO segment count safe under both IPv4 and IPv6 UDP ceilings.
+#[inline]
+fn bounded_gso_segments(max_socket_segments: usize, mtu: u16) -> usize {
+    let mtu = usize::from(mtu).max(1);
+    max_socket_segments
+        .clamp(1, MAX_TRANSMIT_SEGMENTS)
+        .min((MAX_GSO_PAYLOAD_BYTES / mtu).max(1))
+        .max(1)
+}
+
+/// Mode-independent, clock-free, socket-free QUIC connection core shared across
+/// `SendMode` ([`QuicConnection`]) and `LocalMode` ([`LocalQuicConnection`]).
 pub(super) struct ConnectionShared {
     handle: ConnectionHandle,
-    endpoint: Weak<EndpointShared>,
-    runtime: Arc<dyn QuicRuntime>,
+    endpoint: Weak<EndpointCore>,
     driver: Driver,
     driver_waker: AtomicWaker,
     tx_flush_in_progress: AtomicBool,
@@ -79,6 +131,7 @@ struct ConnState {
     conn: Connection,
     inbox: VecDeque<ConnectionEvent>,
     connected: bool,
+    pending_close: Option<(VarInt, Bytes)>,
     close_reason: Option<ConnectionError>,
     endpoint_lost: bool,
     driver_finished: bool,
@@ -97,6 +150,13 @@ struct ConnState {
 }
 
 impl ConnState {
+    fn has_pending_work(&self) -> bool {
+        self.needs_drive
+            || !self.inbox.is_empty()
+            || self.endpoint_lost
+            || self.pending_close.is_some()
+    }
+
     fn alloc_waiter_id(&mut self) -> u64 {
         let id = self.next_waiter_id;
         self.next_waiter_id = id.wrapping_add(1);
@@ -146,6 +206,11 @@ impl ConnState {
 
 impl ConnectionShared {
     #[cfg(test)]
+    pub(super) fn handle(&self) -> ConnectionHandle {
+        self.handle
+    }
+
+    #[cfg(test)]
     pub(super) fn wake_driver(&self) {
         self.state.lock().needs_drive = true;
         self.driver_waker.wake();
@@ -185,21 +250,208 @@ impl ConnectionShared {
         self.driver_waker.wake();
     }
 
-    pub(super) fn close_local(&self, now: Instant, error_code: VarInt, reason: Bytes) {
+    /// Record a clock-free local close intent applied by the driver shell at
+    /// the next [`Self::step_protocol`] timestamp.
+    pub(super) fn close_local(&self, error_code: VarInt, reason: Bytes) {
         let mut wakers = Vec::new();
-        {
+        let wake_driver = {
             let mut state = self.state.lock();
-            state.conn.close(now, error_code, reason);
+            if state.pending_close.is_none() && !state.conn.is_closed() {
+                state.pending_close = Some((error_code, reason));
+            }
             state
                 .close_reason
                 .get_or_insert(ConnectionError::LocallyClosed);
             state.needs_drive = true;
             state.take_all_waiters(&mut wakers);
-        }
+            !state.driver_finished
+        };
         for waker in wakers {
             waker.wake();
         }
-        self.driver_waker.wake();
+        if wake_driver {
+            self.driver_waker.wake();
+        }
+    }
+
+    /// Pure synchronous Sans-IO protocol step: applies any queued local close,
+    /// due timeout, inbox events, endpoint events, and `quinn_proto::Connection`
+    /// state transitions in one critical section and returns pure outputs for
+    /// the calling I/O shell.
+    pub(super) fn step_protocol(&self, now: Instant, mut timeout_due: bool) -> ProtocolStep {
+        let mut wakers = Vec::new();
+        let mut ep_events = Vec::new();
+        let mut ep_events_has_drained = false;
+        let mut drained = false;
+        let mut received_while_closed = false;
+        let endpoint_lost;
+        let close_reason;
+
+        {
+            let mut state = self.state.lock();
+            state.needs_drive = false;
+            endpoint_lost = state.endpoint_lost;
+
+            // Apply queued local close intent before timeouts and inbox events
+            // so `quinn-proto` enters Closing with the caller's code/reason and
+            // queues a `CONNECTION_CLOSE` packet before a peer packet can move
+            // it to Draining.
+            if let Some((code, reason)) = state.pending_close.take() {
+                state.conn.close(now, code, reason);
+            }
+
+            // Handle any due timeout atomically inside the state lock BEFORE
+            // polling `conn` so a concurrent `close()` cannot overwrite
+            // `ConnectionError::TimedOut` with `LocallyClosed` and a due
+            // deadline can never be lost across cooperative yields.
+            if timeout_due || state.conn.poll_timeout().is_some_and(|d| d <= now) {
+                timeout_due = false;
+                state.conn.handle_timeout(now);
+            }
+            let _ = timeout_due;
+
+            // Always drain already-queued `inbox` events and `conn.poll()` even
+            // when `endpoint_lost` is set so buffered TLS alerts or coalesced
+            // GOAWAY + CONNECTION_CLOSE frames are never lost.
+            while let Some(ev) = state.inbox.pop_front() {
+                if state.conn.is_closed() {
+                    received_while_closed = true;
+                }
+                state.conn.handle_event(ev);
+            }
+
+            while let Some(ep_ev) = state.conn.poll_endpoint_events() {
+                if ep_ev.is_drained() {
+                    ep_events_has_drained = true;
+                    drained = true;
+                }
+                ep_events.push(ep_ev);
+            }
+
+            while let Some(ev) = state.conn.poll() {
+                match ev {
+                    Event::HandshakeDataReady => {}
+                    Event::Connected => {
+                        state.connected = true;
+                        if let Some(w) = state.handshake_waiter.take() {
+                            wakers.push(w);
+                        }
+                    }
+                    Event::ConnectionLost { reason } => {
+                        // A real protocol close decoded from buffered datagrams
+                        // must supersede a synthetic `endpoint_lost`
+                        // `LocallyClosed`.
+                        let replace_synthetic = state.endpoint_lost
+                            && matches!(state.close_reason, Some(ConnectionError::LocallyClosed));
+                        if state.close_reason.is_none() || replace_synthetic {
+                            state.close_reason = Some(reason);
+                        }
+                        state.take_all_waiters(&mut wakers);
+                    }
+                    Event::Stream(StreamEvent::Opened { dir: Dir::Bi }) => {
+                        wakers.extend(state.accept_bi_waiters.drain().map(|(_, w)| w));
+                    }
+                    Event::Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
+                        wakers.extend(state.accept_uni_waiters.drain().map(|(_, w)| w));
+                    }
+                    Event::Stream(StreamEvent::Available { dir: Dir::Bi }) => {
+                        wakers.extend(state.open_bi_waiters.drain().map(|(_, w)| w));
+                    }
+                    Event::Stream(StreamEvent::Available { dir: Dir::Uni }) => {
+                        wakers.extend(state.open_uni_waiters.drain().map(|(_, w)| w));
+                    }
+                    Event::Stream(StreamEvent::Readable { id }) => {
+                        if let Some(w) = state.recv_readable.remove(&id) {
+                            wakers.push(w);
+                        }
+                    }
+                    Event::Stream(StreamEvent::Writable { id }) => {
+                        if let Some(w) = state.send_writable.remove(&id) {
+                            wakers.push(w);
+                        }
+                    }
+                    Event::Stream(StreamEvent::Stopped { id, .. }) => {
+                        if let Some(w) = state.send_writable.remove(&id) {
+                            wakers.push(w);
+                        }
+                        if let Some(list) = state.send_stopped.remove(&id) {
+                            wakers.extend(list.into_iter().map(|(_, w)| w));
+                        }
+                    }
+                    Event::Stream(StreamEvent::Finished { id }) => {
+                        if let Some(list) = state.send_stopped.remove(&id) {
+                            wakers.extend(list.into_iter().map(|(_, w)| w));
+                        }
+                    }
+                    Event::DatagramReceived | Event::DatagramsUnblocked => {}
+                }
+            }
+
+            if drained || state.conn.is_drained() {
+                drained = true;
+            }
+            if endpoint_lost {
+                state
+                    .close_reason
+                    .get_or_insert(ConnectionError::LocallyClosed);
+                state.take_all_waiters(&mut wakers);
+            }
+            close_reason = state.close_reason.clone();
+        }
+
+        ProtocolStep {
+            wakers,
+            ep_events,
+            ep_events_has_drained,
+            endpoint_lost,
+            drained,
+            close_reason,
+            received_while_closed,
+        }
+    }
+
+    /// Pure synchronous Sans-IO outbound datagram pull: computes the bounded
+    /// GSO ceiling and returns an owned [`QuicDatagram`] (reusing `recycle_buf`
+    /// capacity) without exposing `quinn_proto` or locks to I/O backends.
+    pub(super) fn poll_next_datagram(
+        &self,
+        now: Instant,
+        max_socket_segments: usize,
+        recycle_buf: &mut Vec<u8>,
+    ) -> Option<QuicDatagram> {
+        let mut buf = std::mem::take(recycle_buf);
+        buf.clear();
+        let (tx, is_closed) = {
+            let mut state = self.state.lock();
+            let max_gso = bounded_gso_segments(max_socket_segments, state.conn.current_mtu());
+            let is_closed = state.conn.is_closed();
+            match state.conn.poll_transmit(now, max_gso, &mut buf) {
+                Some(tx) => (tx, is_closed),
+                None => {
+                    *recycle_buf = buf;
+                    return None;
+                }
+            }
+        };
+        let end = tx.size.min(buf.len());
+        buf.truncate(end);
+        Some(QuicDatagram {
+            destination: tx.destination,
+            ecn: ecn_from_proto(tx.ecn),
+            segment_size: tx.segment_size,
+            src_ip: tx.src_ip,
+            payload: buf,
+            generated_while_closed: is_closed,
+        })
+    }
+
+    fn poll_timeout(&self) -> Option<Instant> {
+        self.state.lock().conn.poll_timeout()
+    }
+
+    #[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
+    fn has_pending_work(&self) -> bool {
+        self.state.lock().has_pending_work()
     }
 
     pub(super) fn poll_send_write(
@@ -639,9 +891,7 @@ impl Drop for ConnectionHandles {
     fn drop(&mut self) {
         let should_close = self.shared.state.lock().close_reason.is_none();
         if should_close {
-            let now = self.shared.runtime.now();
-            self.shared
-                .close_local(now, VarInt::from_u32(0), Bytes::new());
+            self.shared.close_local(VarInt::from_u32(0), Bytes::new());
         }
     }
 }
@@ -663,14 +913,12 @@ impl QuicConnecting {
     pub(super) fn new(
         handle: ConnectionHandle,
         conn: Connection,
-        endpoint: Weak<EndpointShared>,
-        runtime: Arc<dyn QuicRuntime>,
+        endpoint: Weak<EndpointCore>,
         driver: Driver,
     ) -> (Self, Arc<ConnectionShared>) {
         let shared = Arc::new(ConnectionShared {
             handle,
             endpoint,
-            runtime,
             driver: driver.clone(),
             driver_waker: AtomicWaker::new(),
             tx_flush_in_progress: AtomicBool::new(false),
@@ -678,6 +926,7 @@ impl QuicConnecting {
                 conn,
                 inbox: VecDeque::new(),
                 connected: false,
+                pending_close: None,
                 close_reason: None,
                 endpoint_lost: false,
                 driver_finished: false,
@@ -746,7 +995,57 @@ impl Future for QuicConnecting {
     }
 }
 
-/// Cloneable handle to an established QUIC connection backed by `quinn-proto`.
+/// `!Send` future resolving to an established [`LocalQuicConnection`] once the
+/// QUIC TLS 1.3 handshake completes.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+#[allow(dead_code)] // Consumed by thread-local HTTP/3 transport and local QUIC unit tests.
+pub(crate) struct LocalQuicConnecting {
+    inner: QuicConnecting,
+    local_attachment: LocalAttachSlot,
+}
+
+impl fmt::Debug for LocalQuicConnecting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalQuicConnecting")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+#[allow(dead_code)] // Consumed by thread-local HTTP/3 transport and local QUIC unit tests.
+impl LocalQuicConnecting {
+    pub(super) fn from_quic(inner: QuicConnecting) -> (Self, LocalAttachSlot) {
+        let slot: LocalAttachSlot = Rc::new(RefCell::new(None));
+        (
+            Self {
+                inner,
+                local_attachment: Rc::clone(&slot),
+            },
+            slot,
+        )
+    }
+
+    /// Return the connection driver's lifecycle tracker.
+    pub(crate) fn driver(&self) -> &Driver {
+        self.inner.driver()
+    }
+}
+
+impl Future for LocalQuicConnecting {
+    type Output = Result<LocalQuicConnection, ConnectionError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.inner)
+            .poll(cx)
+            .map_ok(|conn| LocalQuicConnection {
+                inner: conn,
+                local_attachment: Rc::clone(&self.local_attachment),
+            })
+    }
+}
+
+/// Cloneable `Send + Sync` handle to an established QUIC connection backed by
+/// `quinn-proto`.
 #[derive(Clone, Debug)]
 pub(crate) struct QuicConnection {
     pub(super) shared: Arc<ConnectionShared>,
@@ -782,18 +1081,17 @@ impl QuicConnection {
         }
     }
 
-    /// Return `true` while the QUIC driver just hit its per-poll transmit
-    /// datagram budget (`more_possible: true`) and is actively flushing queued
-    /// frames on the next immediate turn.
+    /// Return `true` while the QUIC driver is actively flushing an in-progress
+    /// transmit burst or kernel completion so graceful shutdown defers closing
+    /// until queued frames hit the wire.
     pub(crate) fn tx_flush_in_progress(&self) -> bool {
         self.shared.tx_flush_in_progress.load(Ordering::Acquire)
     }
 
     /// Close the QUIC connection with application `error_code` and `reason`.
     pub(crate) fn close(&self, error_code: VarInt, reason: &[u8]) {
-        let now = self.shared.runtime.now();
         self.shared
-            .close_local(now, error_code, Bytes::copy_from_slice(reason));
+            .close_local(error_code, Bytes::copy_from_slice(reason));
     }
 
     /// Return the terminal [`ConnectionError`] if this connection has already closed.
@@ -889,20 +1187,135 @@ impl QuicConnection {
     }
 
     /// Return current QUIC connection statistics.
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     pub(crate) fn stats(&self) -> ConnectionStats {
         self.shared.state.lock().conn.stats()
     }
 
     /// Override the connection's maximum unacknowledged send window (test helper).
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     pub(crate) fn set_send_window(&self, send_window: u64) {
         self.shared.state.lock().conn.set_send_window(send_window);
         self.shared.wake_driver();
     }
 }
 
-/// Future returned by [`QuicConnection::closed`]. Cleans up its waiter slot on drop.
+/// Cloneable `!Send` handle to an established thread-local QUIC connection
+/// backed by `quinn-proto`.
+///
+/// Mirrors [`QuicConnection`] 1:1 while allowing `!Send` protocol driver tasks
+/// to be attached onto the connection's single thread-local background task.
+#[derive(Clone)]
+#[allow(dead_code)] // Consumed by thread-local HTTP/3 transport and local QUIC unit tests.
+pub(crate) struct LocalQuicConnection {
+    inner: QuicConnection,
+    local_attachment: LocalAttachSlot,
+}
+
+impl fmt::Debug for LocalQuicConnection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LocalQuicConnection")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+#[allow(dead_code)] // Consumed by thread-local HTTP/3 transport and local QUIC unit tests.
+impl LocalQuicConnection {
+    /// Return the connection driver's lifecycle tracker.
+    pub(crate) fn driver(&self) -> &Driver {
+        self.inner.driver()
+    }
+
+    /// Attach a `!Send` protocol-level driver future directly onto this
+    /// connection's single thread-local background driver task.
+    ///
+    /// If the QUIC driver has already finished, `task` is dropped immediately
+    /// outside the connection lock so its destructor finalizes synchronously.
+    pub(crate) fn attach_driver_task(&self, task: LocalBoxUnitFuture) {
+        let (dropped_task, wake) = {
+            let mut state = self.inner.shared.state.lock();
+            if state.driver_finished {
+                (Some(task), false)
+            } else {
+                let prev = self.local_attachment.borrow_mut().replace(task);
+                state.needs_drive = true;
+                (prev, true)
+            }
+        };
+        drop(dropped_task);
+        if wake {
+            self.inner.shared.driver_waker.wake();
+        }
+    }
+
+    /// Return `true` while the QUIC driver is actively flushing queued frames.
+    pub(crate) fn tx_flush_in_progress(&self) -> bool {
+        self.inner.tx_flush_in_progress()
+    }
+
+    /// Close the QUIC connection with application `error_code` and `reason`.
+    pub(crate) fn close(&self, error_code: VarInt, reason: &[u8]) {
+        self.inner.close(error_code, reason);
+    }
+
+    /// Return the terminal [`ConnectionError`] if this connection has already closed.
+    pub(crate) fn close_reason(&self) -> Option<ConnectionError> {
+        self.inner.close_reason()
+    }
+
+    /// Wait until this QUIC connection closes and return the [`ConnectionError`].
+    pub(crate) fn closed(&self) -> QuicClosed {
+        self.inner.closed()
+    }
+
+    /// Open a client-initiated bidirectional QUIC stream.
+    pub(crate) fn open_bi(&self) -> QuicOpenBi {
+        self.inner.open_bi()
+    }
+
+    /// Open a client-initiated unidirectional QUIC stream.
+    pub(crate) fn open_uni(&self) -> QuicOpenUni {
+        self.inner.open_uni()
+    }
+
+    /// Create a reusable acceptor for peer-initiated bidirectional QUIC streams.
+    pub(crate) fn accept_bi(&self) -> QuicAcceptBi {
+        self.inner.accept_bi()
+    }
+
+    /// Create a reusable acceptor for peer-initiated unidirectional QUIC streams.
+    pub(crate) fn accept_uni(&self) -> QuicAcceptUni {
+        self.inner.accept_uni()
+    }
+
+    /// Return the negotiated TLS ALPN protocol bytes.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) fn alpn_protocol(&self) -> Option<Vec<u8>> {
+        self.inner.alpn_protocol()
+    }
+
+    /// Return the peer's TLS certificate chain once the handshake completes.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) fn peer_certificates(&self) -> Option<Vec<CertificateDer<'static>>> {
+        self.inner.peer_certificates()
+    }
+
+    /// Return current QUIC connection statistics.
+    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    pub(crate) fn stats(&self) -> ConnectionStats {
+        self.inner.stats()
+    }
+
+    /// Override the connection's maximum unacknowledged send window (test helper).
+    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    pub(crate) fn set_send_window(&self, send_window: u64) {
+        self.inner.set_send_window(send_window);
+    }
+}
+
+/// Future returned by [`QuicConnection::closed`] / [`LocalQuicConnection::closed`].
+/// Cleans up its waiter slot on drop.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub(crate) struct QuicClosed {
     shared: Arc<ConnectionShared>,
@@ -945,7 +1358,8 @@ impl Drop for QuicClosed {
     }
 }
 
-/// Future returned by [`QuicConnection::open_bi`]. Cleans up its waiter slot on drop.
+/// Future returned by [`QuicConnection::open_bi`] / [`LocalQuicConnection::open_bi`].
+/// Cleans up its waiter slot on drop.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub(crate) struct QuicOpenBi {
     shared: Arc<ConnectionShared>,
@@ -977,7 +1391,8 @@ impl Drop for QuicOpenBi {
     }
 }
 
-/// Future returned by [`QuicConnection::open_uni`]. Cleans up its waiter slot on drop.
+/// Future returned by [`QuicConnection::open_uni`] / [`LocalQuicConnection::open_uni`].
+/// Cleans up its waiter slot on drop.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub(crate) struct QuicOpenUni {
     shared: Arc<ConnectionShared>,
@@ -1071,49 +1486,7 @@ impl Drop for QuicAcceptUni {
     }
 }
 
-pub(super) fn spawn_connection_driver(
-    shared: Arc<ConnectionShared>,
-    socket: Arc<dyn H3UdpSocket>,
-    runtime: Arc<dyn QuicRuntime>,
-) {
-    let sender = Arc::clone(&socket).create_sender();
-    let driver = ConnectionDriver {
-        shared,
-        socket: Some(socket),
-        sender: Some(sender),
-        runtime: Arc::clone(&runtime),
-        attached_task: None,
-        timer: None,
-        timer_deadline: None,
-        transmit_buf: Vec::new(),
-        pending_transmit: None,
-        pending_transmit_closed: false,
-        drained_sent: false,
-        finished: false,
-    };
-    runtime.spawn(Box::pin(driver));
-}
-
-struct ConnectionDriver {
-    shared: Arc<ConnectionShared>,
-    socket: Option<Arc<dyn H3UdpSocket>>,
-    sender: Option<Pin<Box<dyn H3UdpSender>>>,
-    runtime: Arc<dyn QuicRuntime>,
-    attached_task: Option<BoxUnitFuture>,
-    timer: Option<BoxUnitFuture>,
-    timer_deadline: Option<Instant>,
-    transmit_buf: Vec<u8>,
-    pending_transmit: Option<Transmit>,
-    pending_transmit_closed: bool,
-    drained_sent: bool,
-    finished: bool,
-}
-
-enum TransmitStep {
-    Idle,
-    Sent { more_possible: bool },
-    Blocked,
-}
+// ── Shared driver exit & timer helpers ──
 
 enum ConnectionExit {
     Finished(Option<ConnectionError>),
@@ -1122,183 +1495,356 @@ enum ConnectionExit {
     Stopped,
 }
 
-impl ConnectionDriver {
-    fn send_drained_once(&mut self) {
-        if self.drained_sent {
-            return;
+#[derive(Clone, Copy)]
+enum PollTxOutcome {
+    Idle,
+    Sent { more_possible: bool },
+    Blocked,
+}
+
+fn send_drained_once(shared: &ConnectionShared, drained_sent: &mut bool) {
+    if *drained_sent {
+        return;
+    }
+    *drained_sent = true;
+    if let Some(endpoint) = shared.endpoint.upgrade() {
+        endpoint.notify_connection_dropped_without_drain(shared.handle);
+    }
+}
+
+fn apply_protocol_step_side_effects(
+    shared: &ConnectionShared,
+    step: ProtocolStep,
+    drained_sent: &mut bool,
+) -> (bool, bool, Option<ConnectionError>, bool) {
+    let mut endpoint_lost = step.endpoint_lost;
+    if !step.ep_events.is_empty() {
+        if step.ep_events_has_drained {
+            *drained_sent = true;
         }
-        self.drained_sent = true;
-        if let Some(endpoint) = self.shared.endpoint.upgrade() {
-            endpoint.notify_connection_dropped_without_drain(self.shared.handle);
+        if let Some(endpoint) = shared.endpoint.upgrade() {
+            endpoint.push_endpoint_events(shared.handle, step.ep_events);
+        } else {
+            endpoint_lost = true;
+        }
+    }
+    for waker in step.wakers {
+        waker.wake();
+    }
+    (
+        endpoint_lost,
+        step.drained,
+        step.close_reason,
+        step.received_while_closed,
+    )
+}
+
+fn finish_attached_task<T: Future<Output = ()> + Unpin>(
+    shared: &ConnectionShared,
+    attached_task: &mut Option<T>,
+    take_late: impl FnOnce(&mut ConnState) -> Option<T>,
+    cx: Option<&mut Context<'_>>,
+) {
+    let late = {
+        let mut state = shared.state.lock();
+        state.driver_finished = true;
+        take_late(&mut state)
+    };
+    if let Some(task) = late {
+        let prev = attached_task.replace(task);
+        drop(prev);
+    }
+    if let Some(cx) = cx
+        && let Some(task) = attached_task.as_mut()
+        && Pin::new(task).poll(cx).is_ready()
+    {
+        *attached_task = None;
+    }
+    // Drop any still-pending attached task BEFORE releasing socket/driver
+    // resources so its destructor drains buffered streams and drops its
+    // `TaskGroup` guard synchronously.
+    drop(attached_task.take());
+}
+
+fn record_connection_exit<T: Future<Output = ()> + Unpin>(
+    shared: &ConnectionShared,
+    exit: ConnectionExit,
+    drained_sent: &mut bool,
+    attached_task: &mut Option<T>,
+    take_late_attachment: impl FnOnce(&mut ConnState) -> Option<T>,
+    cx: Option<&mut Context<'_>>,
+) {
+    shared.tx_flush_in_progress.store(false, Ordering::Release);
+
+    match exit {
+        ConnectionExit::Finished(close_reason) => {
+            send_drained_once(shared, drained_sent);
+            let _ = shared.close_state_and_wake_waiters(|final_reason| {
+                shared
+                    .driver
+                    .set_finished_without_notify(close_reason.or_else(|| final_reason.cloned()));
+            });
+            finish_attached_task(shared, attached_task, take_late_attachment, cx);
+        }
+        ConnectionExit::EndpointLost => {
+            let _ = shared.close_state_and_wake_waiters(|final_reason| {
+                shared
+                    .driver
+                    .set_finished_without_notify(final_reason.cloned());
+            });
+            finish_attached_task(shared, attached_task, take_late_attachment, cx);
+        }
+        ConnectionExit::Io(error) => {
+            let _ = shared.close_state_and_wake_waiters(|_| {
+                shared.driver.set_io_without_notify(error);
+            });
+            finish_attached_task(shared, attached_task, take_late_attachment, cx);
+            send_drained_once(shared, drained_sent);
+        }
+        ConnectionExit::Stopped => {
+            let _ = shared.close_state_and_wake_waiters(|_| {
+                shared.driver.set_stopped_without_notify();
+            });
+            finish_attached_task(shared, attached_task, take_late_attachment, None);
+            send_drained_once(shared, drained_sent);
+        }
+    }
+    // Wake termination observers BEFORE dropping socket handles so
+    // `terminated()` never stalls behind a slow destructor.
+    shared.driver.notify_changed();
+}
+
+fn arm_or_check_timer<T: Future<Output = ()> + Unpin>(
+    shared: &ConnectionShared,
+    timer: &mut Option<T>,
+    timer_deadline: &mut Option<Instant>,
+    make_timer: impl FnOnce(Instant) -> T,
+    cx: &mut Context<'_>,
+    now: Instant,
+) -> bool {
+    match shared.poll_timeout() {
+        Some(deadline) if deadline <= now => {
+            *timer_deadline = None;
+            *timer = None;
+            true
+        }
+        Some(deadline) => {
+            if *timer_deadline != Some(deadline) {
+                *timer_deadline = Some(deadline);
+                *timer = Some(make_timer(deadline));
+            }
+            if let Some(active) = timer.as_mut()
+                && Pin::new(active).poll(cx).is_ready()
+            {
+                *timer_deadline = None;
+                *timer = None;
+                return true;
+            }
+            false
+        }
+        None => {
+            *timer_deadline = None;
+            *timer = None;
+            false
+        }
+    }
+}
+
+// ── Poll (readiness) connection shell (shared by `SendMode` and `LocalUdpSocket::Poll`) ──
+
+/// Pure I/O readiness transmit sink: knows only [`H3UdpSocket`], [`H3UdpSender`],
+/// and [`QuicDatagram`] (zero `ConnectionShared` or `quinn_proto` coupling).
+struct PollTxSink {
+    socket: Option<Arc<dyn H3UdpSocket>>,
+    sender: Option<Pin<Box<dyn H3UdpSender>>>,
+}
+
+impl PollTxSink {
+    fn new(socket: Arc<dyn H3UdpSocket>) -> Self {
+        let sender = Arc::clone(&socket).create_sender();
+        Self {
+            socket: Some(socket),
+            sender: Some(sender),
+        }
+    }
+
+    #[inline]
+    fn max_transmit_segments(&self) -> Option<usize> {
+        self.socket
+            .as_ref()
+            .map(|sock| sock.max_transmit_segments())
+    }
+
+    fn poll_send(&mut self, cx: &mut Context<'_>, dgram: &QuicDatagram) -> Poll<io::Result<()>> {
+        let Some(sender) = self.sender.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
+        let tx = dgram.as_udp_transmit();
+        sender.as_mut().poll_send(cx, &tx)
+    }
+
+    fn release(&mut self) {
+        drop(self.sender.take());
+        drop(self.socket.take());
+    }
+}
+
+trait PollDriverEnv: Unpin {
+    type Task: Future<Output = ()> + Unpin;
+    type Timer: Future<Output = ()> + Unpin;
+
+    fn now(&self) -> Instant;
+    fn sleep_until(&self, deadline: Instant) -> Self::Timer;
+    fn take_pending_attachment(&mut self, state: &mut ConnState) -> Option<Self::Task>;
+    fn has_pending_attachment(&self, state: &ConnState) -> bool;
+}
+
+struct SendPollEnv(Arc<dyn QuicRuntime>);
+
+impl PollDriverEnv for SendPollEnv {
+    type Task = BoxUnitFuture;
+    type Timer = BoxUnitFuture;
+
+    fn now(&self) -> Instant {
+        self.0.now()
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Self::Timer {
+        self.0.sleep_until(deadline)
+    }
+
+    fn take_pending_attachment(&mut self, state: &mut ConnState) -> Option<Self::Task> {
+        state.pending_attachment.take()
+    }
+
+    fn has_pending_attachment(&self, state: &ConnState) -> bool {
+        state.pending_attachment.is_some()
+    }
+}
+
+struct LocalPollEnv {
+    runtime: Rc<dyn LocalQuicRuntime>,
+    local_attachment: LocalAttachSlot,
+}
+
+impl PollDriverEnv for LocalPollEnv {
+    type Task = LocalBoxUnitFuture;
+    type Timer = LocalBoxUnitFuture;
+
+    fn now(&self) -> Instant {
+        self.runtime.now()
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Self::Timer {
+        self.runtime.sleep_until(deadline)
+    }
+
+    fn take_pending_attachment(&mut self, _state: &mut ConnState) -> Option<Self::Task> {
+        self.local_attachment.borrow_mut().take()
+    }
+
+    fn has_pending_attachment(&self, _state: &ConnState) -> bool {
+        self.local_attachment.borrow().is_some()
+    }
+}
+
+struct PollConnectionDriver<E: PollDriverEnv> {
+    shared: Arc<ConnectionShared>,
+    env: E,
+    tx_sink: PollTxSink,
+    pending_tx: Option<QuicDatagram>,
+    recycle_buf: Vec<u8>,
+    attached_task: Option<E::Task>,
+    timer: Option<E::Timer>,
+    timer_deadline: Option<Instant>,
+    drained_sent: bool,
+    finished: bool,
+}
+
+impl<E: PollDriverEnv> PollConnectionDriver<E> {
+    fn new(shared: Arc<ConnectionShared>, env: E, socket: Arc<dyn H3UdpSocket>) -> Self {
+        Self {
+            shared,
+            env,
+            tx_sink: PollTxSink::new(socket),
+            pending_tx: None,
+            recycle_buf: Vec::new(),
+            attached_task: None,
+            timer: None,
+            timer_deadline: None,
+            drained_sent: false,
+            finished: false,
         }
     }
 
     fn poll_attached_task(&mut self, cx: &mut Context<'_>) {
         if let Some(task) = self.attached_task.as_mut()
-            && task.as_mut().poll(cx).is_ready()
+            && Pin::new(task).poll(cx).is_ready()
         {
             self.attached_task = None;
         }
-    }
-
-    fn finish_attached_task(&mut self, cx: Option<&mut Context<'_>>) {
-        let late = {
-            let mut state = self.shared.state.lock();
-            state.driver_finished = true;
-            state.pending_attachment.take()
-        };
-        if let Some(task) = late {
-            let prev = self.attached_task.replace(task);
-            drop(prev);
-        }
-        if let Some(cx) = cx {
-            self.poll_attached_task(cx);
-        }
-        // Drop any still-pending attached task BEFORE releasing socket/driver
-        // resources so its destructor (`ActivatedDriver::drop`) drains buffered
-        // streams and drops its `TaskGroup` guard synchronously.
-        drop(self.attached_task.take());
-    }
-
-    fn release_resources(&mut self) {
-        // Wake termination observers BEFORE dropping sender/socket handles so
-        // `terminated()` never stalls behind a slow destructor.
-        self.shared.driver.notify_changed();
-        drop(self.timer.take());
-        drop(self.sender.take());
-        drop(self.socket.take());
-        self.shared.driver.mark_disposed();
-    }
-
-    fn teardown(&mut self, exit: ConnectionExit, cx: Option<&mut Context<'_>>) {
-        self.finished = true;
-        self.shared
-            .tx_flush_in_progress
-            .store(false, Ordering::Release);
-        match exit {
-            ConnectionExit::Finished(close_reason) => {
-                self.send_drained_once();
-                let _ = self.shared.close_state_and_wake_waiters(|final_reason| {
-                    self.shared.driver.set_finished_without_notify(
-                        close_reason.or_else(|| final_reason.cloned()),
-                    );
-                });
-                self.finish_attached_task(cx);
-            }
-            ConnectionExit::EndpointLost => {
-                let _ = self.shared.close_state_and_wake_waiters(|final_reason| {
-                    self.shared
-                        .driver
-                        .set_finished_without_notify(final_reason.cloned());
-                });
-                self.finish_attached_task(cx);
-            }
-            ConnectionExit::Io(error) => {
-                let _ = self.shared.close_state_and_wake_waiters(|_| {
-                    self.shared.driver.set_io_without_notify(error);
-                });
-                self.finish_attached_task(cx);
-                self.send_drained_once();
-            }
-            ConnectionExit::Stopped => {
-                let _ = self.shared.close_state_and_wake_waiters(|_| {
-                    self.shared.driver.set_stopped_without_notify();
-                });
-                self.finish_attached_task(None);
-                self.send_drained_once();
-            }
-        }
-        self.release_resources();
     }
 
     fn drive_transmits(
         &mut self,
         cx: &mut Context<'_>,
         now: Instant,
-    ) -> Result<TransmitStep, io::Error> {
-        let Some(socket) = self.socket.as_ref() else {
-            return Ok(TransmitStep::Idle);
-        };
-        let Some(sender) = self.sender.as_mut() else {
-            return Ok(TransmitStep::Idle);
+    ) -> Result<PollTxOutcome, io::Error> {
+        let Some(max_segments) = self.tx_sink.max_transmit_segments() else {
+            return Ok(PollTxOutcome::Idle);
         };
 
         let mut sent_datagrams = 0usize;
         let mut eintr_retries = 0usize;
 
         while sent_datagrams < MAX_TRANSMIT_DATAGRAMS {
-            let transmit = match self.pending_transmit.take() {
+            let dgram = match self.pending_tx.take() {
                 Some(tx) => tx,
                 None => {
-                    self.transmit_buf.clear();
-                    let mut state = self.shared.state.lock();
-                    let mtu = usize::from(state.conn.current_mtu()).max(1);
-                    let max_gso = socket
-                        .max_transmit_segments()
-                        .clamp(1, MAX_TRANSMIT_SEGMENTS)
-                        .min((MAX_GSO_PAYLOAD_BYTES / mtu).max(1))
-                        .max(1);
-                    let is_closed = state.conn.is_closed();
-                    match state
-                        .conn
-                        .poll_transmit(now, max_gso, &mut self.transmit_buf)
-                    {
-                        Some(tx) => {
-                            self.pending_transmit_closed = is_closed;
-                            tx
-                        }
-                        None => {
-                            return Ok(if sent_datagrams > 0 {
-                                TransmitStep::Sent {
-                                    more_possible: false,
-                                }
-                            } else {
-                                TransmitStep::Idle
-                            });
-                        }
-                    }
+                    let Some(tx) =
+                        self.shared
+                            .poll_next_datagram(now, max_segments, &mut self.recycle_buf)
+                    else {
+                        return Ok(if sent_datagrams > 0 {
+                            PollTxOutcome::Sent {
+                                more_possible: false,
+                            }
+                        } else {
+                            PollTxOutcome::Idle
+                        });
+                    };
+                    tx
                 }
             };
 
-            let end = transmit.size.min(self.transmit_buf.len());
-            let udp_tx = UdpTransmit {
-                destination: transmit.destination,
-                ecn: ecn_from_proto(transmit.ecn),
-                contents: &self.transmit_buf[..end],
-                segment_size: transmit.segment_size,
-                src_ip: transmit.src_ip,
-            };
-
-            match sender.as_mut().poll_send(cx, &udp_tx) {
+            match self.tx_sink.poll_send(cx, &dgram) {
                 Poll::Ready(Ok(())) => {
                     eintr_retries = 0;
-                    let count = match transmit.segment_size {
-                        Some(seg) if seg > 0 => end.div_ceil(seg).max(1),
-                        _ => 1,
-                    };
-                    sent_datagrams = sent_datagrams.saturating_add(count);
+                    sent_datagrams = sent_datagrams.saturating_add(dgram.datagram_count());
+                    self.recycle_buf = dgram.payload;
                 }
                 Poll::Pending => {
-                    self.pending_transmit = Some(transmit);
-                    return Ok(TransmitStep::Blocked);
+                    self.pending_tx = Some(dgram);
+                    return Ok(PollTxOutcome::Blocked);
                 }
                 Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => {
-                    self.pending_transmit = Some(transmit);
+                    self.pending_tx = Some(dgram);
                     eintr_retries += 1;
                     if eintr_retries >= MAX_DRIVE_EINTR_RETRIES {
                         cx.waker().wake_by_ref();
-                        return Ok(TransmitStep::Blocked);
+                        return Ok(PollTxOutcome::Blocked);
                     }
                     continue;
                 }
                 Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::WouldBlock => {
                     // Defensive fallback for custom `H3UdpSender` implementations
                     // that surface `WouldBlock` instead of `Poll::Pending`.
-                    self.pending_transmit = Some(transmit);
+                    self.pending_tx = Some(dgram);
                     cx.waker().wake_by_ref();
-                    return Ok(TransmitStep::Blocked);
+                    return Ok(PollTxOutcome::Blocked);
                 }
                 Poll::Ready(Err(err)) => {
+                    self.recycle_buf = dgram.payload;
                     if should_record_io(DriverRole::Connection, SocketOperation::Send, err.kind()) {
                         return Err(err);
                     }
@@ -1306,43 +1852,30 @@ impl ConnectionDriver {
             }
         }
 
-        Ok(TransmitStep::Sent {
+        Ok(PollTxOutcome::Sent {
             more_possible: true,
         })
     }
 
-    fn arm_or_check_timer(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
-        let next_timeout = self.shared.state.lock().conn.poll_timeout();
-        match next_timeout {
-            Some(deadline) if deadline <= now => {
-                self.timer_deadline = None;
-                self.timer = None;
-                true
-            }
-            Some(deadline) => {
-                if self.timer_deadline != Some(deadline) {
-                    self.timer_deadline = Some(deadline);
-                    self.timer = Some(self.runtime.sleep_until(deadline));
-                }
-                if let Some(timer) = self.timer.as_mut()
-                    && timer.as_mut().poll(cx).is_ready()
-                {
-                    self.timer_deadline = None;
-                    self.timer = None;
-                    return true;
-                }
-                false
-            }
-            None => {
-                self.timer_deadline = None;
-                self.timer = None;
-                false
-            }
-        }
+    fn teardown(&mut self, exit: ConnectionExit, cx: Option<&mut Context<'_>>) {
+        self.finished = true;
+        let env = &mut self.env;
+        record_connection_exit(
+            &self.shared,
+            exit,
+            &mut self.drained_sent,
+            &mut self.attached_task,
+            |state| env.take_pending_attachment(state),
+            cx,
+        );
+        drop(self.timer.take());
+        self.pending_tx = None;
+        self.tx_sink.release();
+        self.shared.driver.mark_disposed();
     }
 }
 
-impl Future for ConnectionDriver {
+impl<E: PollDriverEnv> Future for PollConnectionDriver<E> {
     type Output = ();
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
@@ -1354,7 +1887,7 @@ impl Future for ConnectionDriver {
         this.shared.driver_waker.register(cx.waker());
         let mut timeout_due = false;
         if let Some(timer) = this.timer.as_mut()
-            && timer.as_mut().poll(cx).is_ready()
+            && Pin::new(timer).poll(cx).is_ready()
         {
             this.timer_deadline = None;
             this.timer = None;
@@ -1362,155 +1895,31 @@ impl Future for ConnectionDriver {
         }
 
         for round in 0..MAX_DRIVE_ROUNDS_PER_POLL {
-            let now = this.runtime.now();
+            let now = this.env.now();
             if this.timer_deadline.is_some_and(|d| d <= now) {
                 this.timer_deadline = None;
                 this.timer = None;
                 timeout_due = true;
             }
 
-            let mut wakers = Vec::new();
-            let mut ep_events = Vec::new();
-            let mut ep_events_has_drained = false;
-            let mut drained = false;
-            let mut received_while_closed = false;
-            let mut endpoint_lost;
-            let close_reason;
-            let new_attachment;
-
-            {
+            let new_attachment = {
                 let mut state = this.shared.state.lock();
-                state.needs_drive = false;
-                new_attachment = state.pending_attachment.take();
-                endpoint_lost = state.endpoint_lost;
-
-                // Handle any due timeout atomically inside the state lock BEFORE
-                // polling `conn` so a concurrent `close()` cannot overwrite
-                // `ConnectionError::TimedOut` with `LocallyClosed` and a due
-                // deadline can never be lost across cooperative `Poll::Pending`
-                // yields.
-                if timeout_due || state.conn.poll_timeout().is_some_and(|d| d <= now) {
-                    timeout_due = false;
-                    state.conn.handle_timeout(now);
-                }
-
-                // Always drain already-queued `inbox` events and `conn.poll()`
-                // even when `endpoint_lost` is set so buffered TLS alerts or
-                // coalesced GOAWAY + CONNECTION_CLOSE frames are never lost.
-                while let Some(ev) = state.inbox.pop_front() {
-                    if state.conn.is_closed() {
-                        received_while_closed = true;
-                    }
-                    state.conn.handle_event(ev);
-                }
-
-                while let Some(ep_ev) = state.conn.poll_endpoint_events() {
-                    if ep_ev.is_drained() {
-                        ep_events_has_drained = true;
-                        drained = true;
-                    }
-                    ep_events.push(ep_ev);
-                }
-
-                while let Some(ev) = state.conn.poll() {
-                    match ev {
-                        Event::HandshakeDataReady => {}
-                        Event::Connected => {
-                            state.connected = true;
-                            if let Some(w) = state.handshake_waiter.take() {
-                                wakers.push(w);
-                            }
-                        }
-                        Event::ConnectionLost { reason } => {
-                            // A real protocol close decoded from buffered
-                            // datagrams must supersede a synthetic
-                            // `endpoint_lost` `LocallyClosed`.
-                            let replace_synthetic = state.endpoint_lost
-                                && matches!(
-                                    state.close_reason,
-                                    Some(ConnectionError::LocallyClosed)
-                                );
-                            if state.close_reason.is_none() || replace_synthetic {
-                                state.close_reason = Some(reason);
-                            }
-                            state.take_all_waiters(&mut wakers);
-                        }
-                        Event::Stream(StreamEvent::Opened { dir: Dir::Bi }) => {
-                            wakers.extend(state.accept_bi_waiters.drain().map(|(_, w)| w));
-                        }
-                        Event::Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
-                            wakers.extend(state.accept_uni_waiters.drain().map(|(_, w)| w));
-                        }
-                        Event::Stream(StreamEvent::Available { dir: Dir::Bi }) => {
-                            wakers.extend(state.open_bi_waiters.drain().map(|(_, w)| w));
-                        }
-                        Event::Stream(StreamEvent::Available { dir: Dir::Uni }) => {
-                            wakers.extend(state.open_uni_waiters.drain().map(|(_, w)| w));
-                        }
-                        Event::Stream(StreamEvent::Readable { id }) => {
-                            if let Some(w) = state.recv_readable.remove(&id) {
-                                wakers.push(w);
-                            }
-                        }
-                        Event::Stream(StreamEvent::Writable { id }) => {
-                            if let Some(w) = state.send_writable.remove(&id) {
-                                wakers.push(w);
-                            }
-                        }
-                        Event::Stream(StreamEvent::Stopped { id, .. }) => {
-                            if let Some(w) = state.send_writable.remove(&id) {
-                                wakers.push(w);
-                            }
-                            if let Some(list) = state.send_stopped.remove(&id) {
-                                wakers.extend(list.into_iter().map(|(_, w)| w));
-                            }
-                        }
-                        Event::Stream(StreamEvent::Finished { id }) => {
-                            if let Some(list) = state.send_stopped.remove(&id) {
-                                wakers.extend(list.into_iter().map(|(_, w)| w));
-                            }
-                        }
-                        Event::DatagramReceived | Event::DatagramsUnblocked => {}
-                    }
-                }
-
-                if drained || state.conn.is_drained() {
-                    drained = true;
-                }
-                if endpoint_lost {
-                    state
-                        .close_reason
-                        .get_or_insert(ConnectionError::LocallyClosed);
-                    state.take_all_waiters(&mut wakers);
-                }
-                close_reason = state.close_reason.clone();
-            }
-
+                this.env.take_pending_attachment(&mut state)
+            };
             if let Some(task) = new_attachment {
                 let prev = this.attached_task.replace(task);
                 drop(prev);
             }
 
-            if !ep_events.is_empty() {
-                if ep_events_has_drained {
-                    this.drained_sent = true;
-                }
-                if let Some(endpoint) = this.shared.endpoint.upgrade() {
-                    endpoint.push_endpoint_events(this.shared.handle, ep_events);
-                } else {
-                    endpoint_lost = true;
-                }
-            }
-
-            for waker in wakers {
-                waker.wake();
-            }
+            let step = this.shared.step_protocol(now, timeout_due);
+            timeout_due = false;
+            let (endpoint_lost, drained, close_reason, received_while_closed) =
+                apply_protocol_step_side_effects(&this.shared, step, &mut this.drained_sent);
 
             if endpoint_lost {
                 this.teardown(ConnectionExit::EndpointLost, Some(cx));
                 return Poll::Ready(());
             }
-
             if drained {
                 this.teardown(ConnectionExit::Finished(close_reason), Some(cx));
                 return Poll::Ready(());
@@ -1519,24 +1928,18 @@ impl Future for ConnectionDriver {
             //= references/rfc/rfc9000.txt#section-10.2.2
             //# While otherwise identical to the closing state, an
             //# endpoint in the draining state MUST NOT send any packets.
-            // Discard any cached pre-close STREAM/GSO datagram on transition to
-            // Closing/Draining, and discard any cached Closing packet when a
-            // peer event arrives while already closed (`Closed -> Draining`
-            // suppresses further packets; non-close packets in `Closed` re-arm
-            // `quinn-proto`'s close packet cleanly).
-            if this.pending_transmit.is_some()
-                && ((!this.pending_transmit_closed && close_reason.is_some())
-                    || (this.pending_transmit_closed && received_while_closed))
+            if let Some(pending) = this.pending_tx.as_ref()
+                && should_discard_pending_tx(
+                    pending.generated_while_closed,
+                    close_reason.is_some(),
+                    received_while_closed,
+                )
+                && let Some(discarded) = this.pending_tx.take()
             {
-                this.pending_transmit = None;
+                this.recycle_buf = discarded.payload;
             }
 
-            // Flush already-queued QUIC frames (such as stream `RESET_STREAM`,
-            // `STOP_SENDING`, or `FIN`) BEFORE polling the attached protocol
-            // supervisor so a concurrent graceful shutdown (`all_senders_dropped`
-            // or pool retirement) cannot call `conn.close(H3_NO_ERROR)` and
-            // discard unsent stream frames before they hit the wire.
-            let tx_step = match this.drive_transmits(cx, now) {
+            let tx_outcome = match this.drive_transmits(cx, now) {
                 Ok(step) => step,
                 Err(err) => {
                     this.teardown(ConnectionExit::Io(err), Some(cx));
@@ -1544,65 +1947,77 @@ impl Future for ConnectionDriver {
                 }
             };
 
-            // Drive any attached protocol supervisor (HTTP/3 control/QPACK/GOAWAY
-            // and retirement) on EVERY pass — including when TX hit its batch
-            // budget (`more_possible: true`) or is backpressured (`Blocked`) —
-            // so GOAWAY, control errors, and retirement are never starved during
-            // sustained uploads. Expose active TX burst flushing so graceful
-            // `all_senders_dropped` waits for the finite tail to hit the wire.
-            let flushing_burst = matches!(
-                tx_step,
-                TransmitStep::Sent {
+            let flushing = matches!(
+                tx_outcome,
+                PollTxOutcome::Sent {
                     more_possible: true
                 }
             );
             this.shared
                 .tx_flush_in_progress
-                .store(flushing_burst, Ordering::Release);
+                .store(flushing, Ordering::Release);
             this.poll_attached_task(cx);
-            if flushing_burst {
+            if flushing {
                 this.shared
                     .tx_flush_in_progress
                     .store(false, Ordering::Release);
             }
 
             let mut should_loop = false;
-            match tx_step {
-                TransmitStep::Sent {
+            match tx_outcome {
+                PollTxOutcome::Sent {
                     more_possible: true,
                 } => {
-                    let _ = this.arm_or_check_timer(cx, this.runtime.now());
+                    let _ = arm_or_check_timer(
+                        &this.shared,
+                        &mut this.timer,
+                        &mut this.timer_deadline,
+                        |d| this.env.sleep_until(d),
+                        cx,
+                        this.env.now(),
+                    );
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
-                TransmitStep::Blocked => {
-                    if this.arm_or_check_timer(cx, this.runtime.now()) {
+                PollTxOutcome::Blocked => {
+                    if arm_or_check_timer(
+                        &this.shared,
+                        &mut this.timer,
+                        &mut this.timer_deadline,
+                        |d| this.env.sleep_until(d),
+                        cx,
+                        this.env.now(),
+                    ) {
                         timeout_due = true;
                         should_loop = true;
                     } else {
                         return Poll::Pending;
                     }
                 }
-                TransmitStep::Sent {
+                PollTxOutcome::Sent {
                     more_possible: false,
                 } => {
                     should_loop = true;
                 }
-                TransmitStep::Idle => {}
+                PollTxOutcome::Idle => {}
             }
 
-            if !matches!(tx_step, TransmitStep::Blocked) {
-                let state = this.shared.state.lock();
-                if state.needs_drive
-                    || !state.inbox.is_empty()
-                    || state.endpoint_lost
-                    || state.pending_attachment.is_some()
-                {
+            if !matches!(tx_outcome, PollTxOutcome::Blocked) {
+                let has_work = {
+                    let state = this.shared.state.lock();
+                    state.has_pending_work() || this.env.has_pending_attachment(&state)
+                };
+                if has_work {
                     should_loop = true;
                 }
-                drop(state);
-
-                if this.arm_or_check_timer(cx, this.runtime.now()) {
+                if arm_or_check_timer(
+                    &this.shared,
+                    &mut this.timer,
+                    &mut this.timer_deadline,
+                    |d| this.env.sleep_until(d),
+                    cx,
+                    this.env.now(),
+                ) {
                     timeout_due = true;
                     should_loop = true;
                 }
@@ -1621,10 +2036,438 @@ impl Future for ConnectionDriver {
     }
 }
 
-impl Drop for ConnectionDriver {
+impl<E: PollDriverEnv> Drop for PollConnectionDriver<E> {
     fn drop(&mut self) {
         if !self.finished {
             self.teardown(ConnectionExit::Stopped, None);
+        }
+    }
+}
+
+// ── Native Completion I/O shell for `CompioRuntime` (zero per-packet `Box::pin`) ──
+
+#[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
+enum CompioSendResult {
+    Completed(io::Result<()>, Vec<u8>),
+    Cancelled,
+}
+
+/// Stack-local coordination between the Sans-IO protocol loop and the
+/// stack-pinned straight-line `tx_loop` inside [`run_compio_connection`].
+#[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
+struct CompioTxLink {
+    next_tx: RefCell<Option<QuicDatagram>>,
+    recycle_buf: RefCell<Vec<u8>>,
+    in_flight: Cell<bool>,
+    in_flight_closed: Cell<bool>,
+    cancel_in_flight: Cell<bool>,
+    yield_after_eintr: Cell<bool>,
+    fatal_err: RefCell<Option<io::Error>>,
+}
+
+#[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
+impl CompioTxLink {
+    fn new() -> Self {
+        Self {
+            next_tx: RefCell::new(None),
+            recycle_buf: RefCell::new(Vec::new()),
+            in_flight: Cell::new(false),
+            in_flight_closed: Cell::new(false),
+            cancel_in_flight: Cell::new(false),
+            yield_after_eintr: Cell::new(false),
+            fatal_err: RefCell::new(None),
+        }
+    }
+}
+
+/// RAII teardown guard ensuring `run_compio_connection` drops in-flight sends
+/// and its `CompioUdpSocket` clone BEFORE calling `driver.mark_disposed()` on
+/// both normal exit and external cancellation.
+#[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
+struct CompioConnectionTeardown {
+    shared: Arc<ConnectionShared>,
+    local_attachment: LocalAttachSlot,
+    attached_task: Option<LocalBoxUnitFuture>,
+    timer: Option<LocalBoxUnitFuture>,
+    timer_deadline: Option<Instant>,
+    drained_sent: bool,
+    torn_down: bool,
+    disposed: bool,
+}
+
+#[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
+impl CompioConnectionTeardown {
+    fn new(shared: Arc<ConnectionShared>, local_attachment: LocalAttachSlot) -> Self {
+        Self {
+            shared,
+            local_attachment,
+            attached_task: None,
+            timer: None,
+            timer_deadline: None,
+            drained_sent: false,
+            torn_down: false,
+            disposed: false,
+        }
+    }
+
+    fn poll_attached_task(&mut self, cx: &mut Context<'_>) {
+        if let Some(task) = self.attached_task.as_mut()
+            && Pin::new(task).poll(cx).is_ready()
+        {
+            self.attached_task = None;
+        }
+    }
+
+    fn teardown_before_socket_drop(&mut self, exit: ConnectionExit, cx: Option<&mut Context<'_>>) {
+        if self.torn_down {
+            return;
+        }
+        self.torn_down = true;
+        let local_attachment = &self.local_attachment;
+        record_connection_exit(
+            &self.shared,
+            exit,
+            &mut self.drained_sent,
+            &mut self.attached_task,
+            |_state| local_attachment.borrow_mut().take(),
+            cx,
+        );
+        drop(self.timer.take());
+    }
+
+    fn finish_disposed(mut self) {
+        self.disposed = true;
+        self.shared.driver.mark_disposed();
+    }
+}
+
+#[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
+impl Drop for CompioConnectionTeardown {
+    fn drop(&mut self) {
+        if !self.torn_down {
+            self.teardown_before_socket_drop(ConnectionExit::Stopped, None);
+        }
+        if !self.disposed {
+            self.disposed = true;
+            self.shared.driver.mark_disposed();
+        }
+    }
+}
+
+/// Single-task completion-native QUIC connection shell over [`CompioUdpSocket`].
+///
+/// Runs the pure Sans-IO protocol core alongside a stack-pinned straight-line
+/// `tx_loop` calling `&socket.send_datagram(dgram).await` directly — zero
+/// per-packet `Box::pin`, zero per-packet `socket.clone()`, and exact in-flight
+/// flush visibility without heuristic deferral counters.
+#[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
+async fn run_compio_connection(
+    shared: Arc<ConnectionShared>,
+    local_attachment: LocalAttachSlot,
+    socket: CompioUdpSocket,
+    runtime: Rc<dyn LocalQuicRuntime>,
+) {
+    // Declaration order guarantees reverse drop order on cancellation:
+    // inner `tx_fut` drops first -> `socket` drops second -> `teardown` drops
+    // last and calls `driver.mark_disposed()`.
+    let mut teardown = CompioConnectionTeardown::new(shared, local_attachment);
+    let socket = socket;
+
+    let exit = {
+        let socket_ref = &socket;
+        let runtime_ref = &*runtime;
+        let link = CompioTxLink::new();
+
+        let mut tx_fut = std::pin::pin!(async {
+            loop {
+                let dgram = std::future::poll_fn(|_cx| match link.next_tx.borrow_mut().take() {
+                    Some(d) => Poll::Ready(d),
+                    None => Poll::Pending,
+                })
+                .await;
+
+                link.in_flight.set(true);
+                link.in_flight_closed.set(dgram.generated_while_closed);
+                link.cancel_in_flight.set(false);
+
+                let outcome = {
+                    let mut send_fut = std::pin::pin!(socket_ref.send_datagram(dgram));
+                    std::future::poll_fn(|cx| {
+                        if link.cancel_in_flight.get() {
+                            return Poll::Ready(CompioSendResult::Cancelled);
+                        }
+                        match send_fut.as_mut().poll(cx) {
+                            Poll::Ready((res, buf)) => {
+                                Poll::Ready(CompioSendResult::Completed(res, buf))
+                            }
+                            Poll::Pending => Poll::Pending,
+                        }
+                    })
+                    .await
+                };
+
+                link.in_flight.set(false);
+                match outcome {
+                    CompioSendResult::Completed(Ok(()), buf) => {
+                        *link.recycle_buf.borrow_mut() = buf;
+                    }
+                    CompioSendResult::Completed(Err(err), buf) => {
+                        *link.recycle_buf.borrow_mut() = buf;
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            link.yield_after_eintr.set(true);
+                        } else if should_record_io(
+                            DriverRole::Connection,
+                            SocketOperation::Send,
+                            err.kind(),
+                        ) {
+                            *link.fatal_err.borrow_mut() = Some(err);
+                            return;
+                        }
+                    }
+                    CompioSendResult::Cancelled => {}
+                }
+            }
+        });
+
+        let mut in_flight_count = 0usize;
+
+        std::future::poll_fn(|cx| {
+            teardown.shared.driver_waker.register(cx.waker());
+            let mut timeout_due = false;
+            if let Some(timer) = teardown.timer.as_mut()
+                && Pin::new(timer).poll(cx).is_ready()
+            {
+                teardown.timer_deadline = None;
+                teardown.timer = None;
+                timeout_due = true;
+            }
+
+            for round in 0..MAX_DRIVE_ROUNDS_PER_POLL {
+                let now = runtime_ref.now();
+                if teardown.timer_deadline.is_some_and(|d| d <= now) {
+                    teardown.timer_deadline = None;
+                    teardown.timer = None;
+                    timeout_due = true;
+                }
+
+                if let Some(task) = teardown.local_attachment.borrow_mut().take() {
+                    let prev = teardown.attached_task.replace(task);
+                    drop(prev);
+                }
+
+                let step = teardown.shared.step_protocol(now, timeout_due);
+                timeout_due = false;
+                let (endpoint_lost, drained, close_reason, received_while_closed) =
+                    apply_protocol_step_side_effects(
+                        &teardown.shared,
+                        step,
+                        &mut teardown.drained_sent,
+                    );
+
+                if endpoint_lost {
+                    return Poll::Ready(ConnectionExit::EndpointLost);
+                }
+                if drained {
+                    return Poll::Ready(ConnectionExit::Finished(close_reason));
+                }
+
+                //= references/rfc/rfc9000.txt#section-10.2.2
+                //# While otherwise identical to the closing state, an
+                //# endpoint in the draining state MUST NOT send any packets.
+                if link.in_flight.get()
+                    && should_discard_pending_tx(
+                        link.in_flight_closed.get(),
+                        close_reason.is_some(),
+                        received_while_closed,
+                    )
+                {
+                    link.cancel_in_flight.set(true);
+                    let _ = tx_fut.as_mut().poll(cx);
+                    in_flight_count = 0;
+                }
+
+                let mut sent_datagrams = 0usize;
+                let mut yielded_eintr = false;
+
+                // First harvest any previously in-flight completion.
+                if link.in_flight.get() {
+                    let _ = tx_fut.as_mut().poll(cx);
+                    if let Some(err) = link.fatal_err.borrow_mut().take() {
+                        return Poll::Ready(ConnectionExit::Io(err));
+                    }
+                    if link.yield_after_eintr.replace(false) {
+                        in_flight_count = 0;
+                        cx.waker().wake_by_ref();
+                        yielded_eintr = true;
+                    } else if !link.in_flight.get() {
+                        sent_datagrams = sent_datagrams.saturating_add(in_flight_count);
+                        in_flight_count = 0;
+                    }
+                }
+
+                // Pull fresh Sans-IO datagrams and hand them to the stack-pinned
+                // `tx_loop` until idle, budget reached, or a kernel send pends.
+                if !yielded_eintr {
+                    while !link.in_flight.get() && sent_datagrams < MAX_TRANSMIT_DATAGRAMS {
+                        let mut buf = std::mem::take(&mut *link.recycle_buf.borrow_mut());
+                        let maybe_dgram = teardown.shared.poll_next_datagram(
+                            now,
+                            socket_ref.max_transmit_segments(),
+                            &mut buf,
+                        );
+                        let Some(dgram) = maybe_dgram else {
+                            *link.recycle_buf.borrow_mut() = buf;
+                            break;
+                        };
+                        let count = dgram.datagram_count();
+                        *link.next_tx.borrow_mut() = Some(dgram);
+                        let _ = tx_fut.as_mut().poll(cx);
+
+                        if let Some(err) = link.fatal_err.borrow_mut().take() {
+                            return Poll::Ready(ConnectionExit::Io(err));
+                        }
+                        if link.yield_after_eintr.replace(false) {
+                            cx.waker().wake_by_ref();
+                            yielded_eintr = true;
+                            break;
+                        }
+                        if link.in_flight.get() {
+                            in_flight_count = count;
+                            break;
+                        }
+                        sent_datagrams = sent_datagrams.saturating_add(count);
+                    }
+                }
+
+                let tx_blocked = yielded_eintr || link.in_flight.get();
+                let hit_budget = !tx_blocked && sent_datagrams >= MAX_TRANSMIT_DATAGRAMS;
+                let flushing = hit_budget || link.in_flight.get();
+
+                teardown
+                    .shared
+                    .tx_flush_in_progress
+                    .store(flushing, Ordering::Release);
+                teardown.poll_attached_task(cx);
+                if flushing {
+                    teardown
+                        .shared
+                        .tx_flush_in_progress
+                        .store(false, Ordering::Release);
+                }
+
+                let mut should_loop = false;
+                if hit_budget {
+                    let _ = arm_or_check_timer(
+                        &teardown.shared,
+                        &mut teardown.timer,
+                        &mut teardown.timer_deadline,
+                        |d| runtime_ref.sleep_until(d),
+                        cx,
+                        runtime_ref.now(),
+                    );
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                } else if tx_blocked {
+                    if arm_or_check_timer(
+                        &teardown.shared,
+                        &mut teardown.timer,
+                        &mut teardown.timer_deadline,
+                        |d| runtime_ref.sleep_until(d),
+                        cx,
+                        runtime_ref.now(),
+                    ) {
+                        timeout_due = true;
+                        should_loop = true;
+                    } else {
+                        return Poll::Pending;
+                    }
+                } else {
+                    if sent_datagrams > 0
+                        || teardown.shared.has_pending_work()
+                        || teardown.local_attachment.borrow().is_some()
+                    {
+                        should_loop = true;
+                    }
+                    if arm_or_check_timer(
+                        &teardown.shared,
+                        &mut teardown.timer,
+                        &mut teardown.timer_deadline,
+                        |d| runtime_ref.sleep_until(d),
+                        cx,
+                        runtime_ref.now(),
+                    ) {
+                        timeout_due = true;
+                        should_loop = true;
+                    }
+                }
+
+                if !should_loop {
+                    return Poll::Pending;
+                }
+                if round + 1 == MAX_DRIVE_ROUNDS_PER_POLL {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+            }
+
+            Poll::Pending
+        })
+        .await
+    };
+
+    // Inner `tx_fut` has already dropped, cancelling any in-flight kernel send.
+    // Give any attached protocol supervisor one final poll & synchronous drop,
+    // release our `CompioUdpSocket` clone, and finally mark disposed.
+    let mut exit = Some(exit);
+    std::future::poll_fn(|cx| {
+        if let Some(exit) = exit.take() {
+            teardown.teardown_before_socket_drop(exit, Some(cx));
+        }
+        Poll::Ready(())
+    })
+    .await;
+    drop(socket);
+    teardown.finish_disposed();
+}
+
+// ── Shell spawners ──
+
+pub(super) fn spawn_connection_driver(
+    shared: Arc<ConnectionShared>,
+    socket: Arc<dyn H3UdpSocket>,
+    runtime: Arc<dyn QuicRuntime>,
+) {
+    let driver = PollConnectionDriver::new(shared, SendPollEnv(Arc::clone(&runtime)), socket);
+    runtime.spawn(Box::pin(driver));
+}
+
+#[allow(dead_code)] // Consumed by `LocalQuicEndpoint::connect` and local QUIC unit tests.
+pub(super) fn spawn_local_connection_driver(
+    shared: Arc<ConnectionShared>,
+    local_attachment: LocalAttachSlot,
+    socket: LocalUdpSocket,
+    runtime: Rc<dyn LocalQuicRuntime>,
+) {
+    match socket {
+        #[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
+        LocalUdpSocket::Compio(socket) => {
+            runtime.spawn_local(Box::pin(run_compio_connection(
+                shared,
+                local_attachment,
+                socket,
+                Rc::clone(&runtime),
+            )));
+        }
+        LocalUdpSocket::Poll(socket) => {
+            let driver = PollConnectionDriver::new(
+                shared,
+                LocalPollEnv {
+                    runtime: Rc::clone(&runtime),
+                    local_attachment,
+                },
+                socket,
+            );
+            runtime.spawn_local(Box::pin(driver));
         }
     }
 }

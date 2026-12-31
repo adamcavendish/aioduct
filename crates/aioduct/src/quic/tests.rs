@@ -1,12 +1,14 @@
 //! Deterministic and multi-runtime unit tests for aioduct's `quinn-proto`
 //! async QUIC driver and UDP socket abstractions.
 
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(any(feature = "tokio", feature = "smol"))]
 use std::sync::Barrier;
@@ -24,14 +26,17 @@ use quinn_proto::{
     ServerConfig, TransportConfig, VarInt,
 };
 
+use super::connection::should_discard_pending_tx;
 use super::driver_state::{DriverRole, DriverTermination, SocketOperation, should_record_io};
-use super::endpoint::MAX_RECV_LOOPS_PER_POLL;
-use super::runtime::BoxUnitFuture;
+use super::endpoint::{EndpointCore, MAX_RECV_LOOPS_PER_POLL};
+use super::runtime::{BoxUnitFuture, LocalBoxUnitFuture};
 use super::udp::{MAX_POLL_SEND_RETRIES, poll_send_loop};
 use super::{
-    EcnCodepoint, H3UdpSender, H3UdpSocket, QuicEndpoint, QuicRuntime, ReadRejection, UdpRecvMeta,
-    UdpTransmit, WriteRejection,
+    EcnCodepoint, H3UdpSender, H3UdpSocket, LocalQuicEndpoint, LocalQuicRuntime, LocalUdpSocket,
+    QuicEndpoint, QuicRuntime, ReadRejection, UdpRecvMeta, UdpTransmit, WriteRejection,
 };
+#[cfg(feature = "compio")]
+use super::{RuntimeLocalQuic, spawn_blocking_bind_local};
 #[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::runtime::RuntimePoll;
 
@@ -1705,4 +1710,922 @@ fn endpoint_and_connection_drivers_drop_socket_before_marking_disposed() {
         assert!(ep_disposed.as_mut().poll(&mut ep_cx).is_ready());
         assert_eq!(Arc::strong_count(&sock), 1);
     }
+}
+
+#[test]
+fn pure_sans_io_endpoint_and_connection_handshake_pending_close_and_draining_discard() {
+    // Pure synchronous Sans-IO test: drives `EndpointCore` + `ConnectionShared`
+    // through a full QUIC TLS 1.3 handshake, clock-free `close_local` intent
+    // application, and RFC 9000 §10.2.2 Draining packet discard with zero
+    // runtime, zero executor, zero socket, and zero `Future` polling.
+    let (client_cfg, server_cfg) = make_tls_pair();
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 42101).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 42143).into();
+
+    let mut now = Instant::now();
+    let client_core =
+        EndpointCore::new(EndpointConfig::default(), true, Some(true), Some([71; 32]));
+    let (_connecting, conn_shared) = client_core
+        .connect_core(now, client_cfg, server_addr, "localhost")
+        .unwrap();
+
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(server_cfg)),
+        false,
+        Some([73; 32]),
+    );
+    let mut server_conn = None;
+    let mut tx_recycle = Vec::new();
+    let mut response_buf = Vec::new();
+    let mut stateless_out = Vec::new();
+    let mut server_buf = Vec::new();
+
+    // Pump pure synchronous Sans-IO steps until the client finishes handshake.
+    let mut established = false;
+    for _ in 0..32 {
+        let step = conn_shared.step_protocol(now, false);
+        assert!(!step.endpoint_lost && !step.drained);
+        if !step.ep_events.is_empty() {
+            client_core.push_endpoint_events(conn_shared.handle(), step.ep_events);
+            client_core.drain_endpoint_events();
+        }
+        while let Some(dgram) = conn_shared.poll_next_datagram(now, 1, &mut tx_recycle) {
+            assert!(!dgram.generated_while_closed);
+            server_buf.clear();
+            let proto_ecn = super::udp::ecn_to_proto(dgram.ecn);
+            match server_ep.handle(
+                now,
+                client_addr,
+                Some(server_addr.ip()),
+                proto_ecn,
+                BytesMut::from(dgram.payload.as_slice()),
+                &mut server_buf,
+            ) {
+                Some(DatagramEvent::NewConnection(incoming)) => {
+                    server_buf.clear();
+                    let (ch, conn) = server_ep
+                        .accept(incoming, now, &mut server_buf, None)
+                        .unwrap();
+                    if !server_buf.is_empty() {
+                        client_core.ingest_datagram(
+                            now,
+                            UdpRecvMeta {
+                                addr: server_addr,
+                                len: server_buf.len(),
+                                stride: server_buf.len(),
+                                ecn: None,
+                                dst_ip: Some(client_addr.ip()),
+                            },
+                            &server_buf,
+                            &mut response_buf,
+                            &mut stateless_out,
+                        );
+                    }
+                    server_conn = Some((ch, conn));
+                }
+                Some(DatagramEvent::ConnectionEvent(_, ev)) => {
+                    if let Some((_, sc)) = server_conn.as_mut() {
+                        sc.handle_event(ev);
+                    }
+                }
+                Some(DatagramEvent::Response(tx)) => {
+                    client_core.ingest_datagram(
+                        now,
+                        UdpRecvMeta {
+                            addr: server_addr,
+                            len: tx.size,
+                            stride: tx.size,
+                            ecn: super::udp::ecn_from_proto(tx.ecn),
+                            dst_ip: Some(client_addr.ip()),
+                        },
+                        &server_buf[..tx.size],
+                        &mut response_buf,
+                        &mut stateless_out,
+                    );
+                }
+                None => {}
+            }
+            tx_recycle = dgram.payload;
+        }
+
+        if let Some((ch, sc)) = server_conn.as_mut() {
+            while let Some(ep_ev) = sc.poll_endpoint_events() {
+                if let Some(ev) = server_ep.handle_event(*ch, ep_ev) {
+                    sc.handle_event(ev);
+                }
+            }
+            while let Some(ev) = sc.poll() {
+                if matches!(ev, quinn_proto::Event::Connected) {
+                    established = true;
+                }
+            }
+            loop {
+                server_buf.clear();
+                let Some(tx) = sc.poll_transmit(now, 1, &mut server_buf) else {
+                    break;
+                };
+                client_core.ingest_datagram(
+                    now,
+                    UdpRecvMeta {
+                        addr: server_addr,
+                        len: tx.size,
+                        stride: tx.size,
+                        ecn: super::udp::ecn_from_proto(tx.ecn),
+                        dst_ip: Some(client_addr.ip()),
+                    },
+                    &server_buf[..tx.size],
+                    &mut response_buf,
+                    &mut stateless_out,
+                );
+            }
+        }
+
+        if established {
+            let _ = conn_shared.step_protocol(now, false);
+            break;
+        }
+        now += Duration::from_millis(5);
+    }
+    assert!(
+        established,
+        "pure Sans-IO QUIC handshake failed to establish"
+    );
+
+    // Clock-free `close_local` queues a `pending_close` intent without needing
+    // a clock; the next `step_protocol(now, false)` applies it and produces a
+    // `CONNECTION_CLOSE` datagram tagged `generated_while_closed == true`.
+    conn_shared.close_local(
+        VarInt::from_u32(0x105),
+        bytes::Bytes::from_static(b"sync-bye"),
+    );
+    let close_step = conn_shared.step_protocol(now, false);
+    assert!(matches!(
+        close_step.close_reason,
+        Some(ConnectionError::LocallyClosed)
+    ));
+    let close_dgram = conn_shared
+        .poll_next_datagram(now, 1, &mut tx_recycle)
+        .expect("expected CONNECTION_CLOSE datagram after pending_close step");
+    assert!(close_dgram.generated_while_closed);
+
+    // Verify the single shared RFC 9000 §10.2.2 discard predicate across all
+    // state transitions.
+    assert!(!should_discard_pending_tx(false, false, false));
+    assert!(should_discard_pending_tx(false, true, false));
+    assert!(!should_discard_pending_tx(true, true, false));
+    assert!(should_discard_pending_tx(true, true, true));
+}
+
+/// Strictly `!Send` in-process manual executor + virtual clock implementing
+/// [`LocalQuicRuntime`] for deterministic `LocalMode` QUIC driver tests.
+struct ManualLocalRuntime {
+    now: RefCell<Instant>,
+    tasks: RefCell<Vec<Option<LocalBoxUnitFuture>>>,
+    timer_wakers: RefCell<Vec<(Instant, Waker)>>,
+}
+
+impl fmt::Debug for ManualLocalRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ManualLocalRuntime")
+            .field("tasks", &self.tasks.borrow().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ManualLocalRuntime {
+    fn new() -> Rc<Self> {
+        Rc::new(Self {
+            now: RefCell::new(Instant::now()),
+            tasks: RefCell::new(Vec::new()),
+            timer_wakers: RefCell::new(Vec::new()),
+        })
+    }
+
+    fn advance(&self, delta: Duration) {
+        let now = {
+            let mut guard = self.now.borrow_mut();
+            *guard += delta;
+            *guard
+        };
+        let due: Vec<Waker> = {
+            let mut timers = self.timer_wakers.borrow_mut();
+            let mut ready = Vec::new();
+            let mut idx = 0;
+            while idx < timers.len() {
+                if timers[idx].0 <= now {
+                    ready.push(timers.swap_remove(idx).1);
+                } else {
+                    idx += 1;
+                }
+            }
+            ready
+        };
+        for w in due {
+            w.wake();
+        }
+    }
+
+    fn poll_all(&self) {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        for _ in 0..8 {
+            let count = self.tasks.borrow().len();
+            for idx in 0..count {
+                let task = self.tasks.borrow_mut()[idx].take();
+                if let Some(mut fut) = task
+                    && fut.as_mut().poll(&mut cx).is_pending()
+                {
+                    self.tasks.borrow_mut()[idx] = Some(fut);
+                }
+            }
+        }
+    }
+}
+
+struct ManualLocalSleep {
+    rt: Rc<ManualLocalRuntime>,
+    deadline: Instant,
+}
+
+impl Future for ManualLocalSleep {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if *self.rt.now.borrow() >= self.deadline {
+            Poll::Ready(())
+        } else {
+            self.rt
+                .timer_wakers
+                .borrow_mut()
+                .push((self.deadline, cx.waker().clone()));
+            Poll::Pending
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RcManualLocalRuntime(Rc<ManualLocalRuntime>);
+
+impl LocalQuicRuntime for RcManualLocalRuntime {
+    fn now(&self) -> Instant {
+        *self.0.now.borrow()
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> LocalBoxUnitFuture {
+        Box::pin(ManualLocalSleep {
+            rt: Rc::clone(&self.0),
+            deadline,
+        })
+    }
+
+    fn spawn_local(&self, future: LocalBoxUnitFuture) {
+        self.0.tasks.borrow_mut().push(Some(future));
+    }
+
+    fn wrap_udp_socket(&self, _socket: std::net::UdpSocket) -> io::Result<LocalUdpSocket> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "manual local runtime uses VirtualUdpSocket directly",
+        ))
+    }
+}
+
+fn pump_local_client_and_proto_server(
+    rt: &ManualLocalRuntime,
+    client_sock: &VirtualUdpSocket,
+    server_addr: SocketAddr,
+    server_ep: &mut Endpoint,
+    server_conn: &mut Option<(quinn_proto::ConnectionHandle, quinn_proto::Connection)>,
+) {
+    let mut buf = Vec::new();
+    for _ in 0..16 {
+        rt.poll_all();
+        let now = *rt.now.borrow();
+        let mut moved = false;
+
+        while let Some((_dst, pkt, ecn)) = client_sock.pop_tx() {
+            moved = true;
+            buf.clear();
+            let proto_ecn = super::udp::ecn_to_proto(ecn);
+            match server_ep.handle(
+                now,
+                client_sock.local,
+                Some(server_addr.ip()),
+                proto_ecn,
+                BytesMut::from(pkt.as_slice()),
+                &mut buf,
+            ) {
+                Some(DatagramEvent::NewConnection(incoming)) => {
+                    buf.clear();
+                    let (ch, conn) = server_ep.accept(incoming, now, &mut buf, None).unwrap();
+                    if !buf.is_empty() {
+                        client_sock.push_rx(server_addr, buf.clone(), None);
+                    }
+                    *server_conn = Some((ch, conn));
+                }
+                Some(DatagramEvent::ConnectionEvent(_ch, ev)) => {
+                    if let Some((_, conn)) = server_conn.as_mut() {
+                        conn.handle_event(ev);
+                    }
+                }
+                Some(DatagramEvent::Response(tx)) => {
+                    client_sock.push_rx(
+                        server_addr,
+                        buf[..tx.size].to_vec(),
+                        super::udp::ecn_from_proto(tx.ecn),
+                    );
+                }
+                None => {}
+            }
+        }
+
+        if let Some((ch, conn)) = server_conn.as_mut() {
+            while let Some(ep_ev) = conn.poll_endpoint_events() {
+                if let Some(ev) = server_ep.handle_event(*ch, ep_ev) {
+                    conn.handle_event(ev);
+                }
+            }
+            while let Some(_ev) = conn.poll() {}
+            loop {
+                buf.clear();
+                let Some(tx) = conn.poll_transmit(now, 1, &mut buf) else {
+                    break;
+                };
+                moved = true;
+                client_sock.push_rx(
+                    server_addr,
+                    buf[..tx.size].to_vec(),
+                    super::udp::ecn_from_proto(tx.ecn),
+                );
+            }
+        }
+
+        if !moved {
+            break;
+        }
+    }
+    rt.poll_all();
+}
+
+#[test]
+fn local_poll_endpoint_handshake_non_send_attached_task_and_socket_disposal() {
+    use std::sync::Weak;
+
+    struct DropFlag(Rc<Cell<bool>>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    struct StrongCountWaker {
+        socket: Weak<VirtualUdpSocket>,
+        observed_count: AtomicUsize,
+        woken: AtomicBool,
+    }
+
+    impl Wake for StrongCountWaker {
+        fn wake(self: Arc<Self>) {
+            self.observed_count
+                .store(self.socket.strong_count(), Ordering::Release);
+            self.woken.store(true, Ordering::Release);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.observed_count
+                .store(self.socket.strong_count(), Ordering::Release);
+            self.woken.store(true, Ordering::Release);
+        }
+    }
+
+    let (client_cfg, server_cfg) = make_tls_pair();
+    let rt_inner = ManualLocalRuntime::new();
+    let rt: Rc<dyn LocalQuicRuntime> = Rc::new(RcManualLocalRuntime(Rc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 42201).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 42243).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+
+    let mut client_ep = LocalQuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        LocalUdpSocket::Poll(Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>),
+        Rc::clone(&rt),
+        Some([61u8; 32]),
+    );
+    assert_eq!(client_ep.local_addr().unwrap(), client_addr);
+    assert_eq!(client_ep.open_connections(), 0);
+    client_ep.set_default_client_config(client_cfg);
+
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(server_cfg)),
+        false,
+        Some([67u8; 32]),
+    );
+    let mut server_conn = None;
+
+    let mut connecting = std::pin::pin!(client_ep.connect(server_addr, "localhost").unwrap());
+    assert_eq!(client_ep.stats().outgoing_handshakes, 1);
+    assert_eq!(client_ep.open_connections(), 1);
+    let mut cx = Context::from_waker(Waker::noop());
+    let client_conn = loop {
+        pump_local_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+        if let Poll::Ready(res) = connecting.as_mut().poll(&mut cx) {
+            break res.unwrap();
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    };
+
+    assert_eq!(
+        client_conn.alpn_protocol().as_deref(),
+        Some(b"h3".as_slice())
+    );
+    assert_eq!(client_conn.peer_certificates().unwrap().len(), 1);
+
+    // Attach a genuinely `!Send` task (`Rc<Cell<_>>`) onto the local connection
+    // driver and verify live polling + drop on teardown + synchronous drop on
+    // late attach.
+    let task_polls = Rc::new(Cell::new(0usize));
+    let task_dropped = Rc::new(Cell::new(false));
+    {
+        let polls = Rc::clone(&task_polls);
+        let guard = DropFlag(Rc::clone(&task_dropped));
+        client_conn.attach_driver_task(Box::pin(std::future::poll_fn(move |_cx| {
+            let _keep = &guard;
+            polls.set(polls.get() + 1);
+            Poll::<()>::Pending
+        })));
+    }
+    rt_inner.poll_all();
+    assert!(
+        task_polls.get() >= 1,
+        "attached !Send task was not polled by local connection driver"
+    );
+    assert!(!task_dropped.get());
+
+    // Stream transfer > 4x the 4 KiB window over LocalUdpSocket::Poll.
+    let mut open_bi = std::pin::pin!(client_conn.open_bi());
+    let Poll::Ready(Ok((mut send, mut recv))) = open_bi.as_mut().poll(&mut cx) else {
+        panic!("expected local bidi stream open");
+    };
+    let payload = vec![0x5Au8; 20 * 1024];
+    let mut sent = 0usize;
+    let mut server_rx = Vec::new();
+    let mut server_tx = 0usize;
+    let mut client_rx = Vec::new();
+    let mut server_sid = None;
+    let mut client_fin = false;
+    let mut server_fin = false;
+    let mut client_saw_fin = false;
+
+    for _ in 0..128 {
+        if sent < payload.len()
+            && let Poll::Ready(Ok(n)) = Pin::new(&mut send).poll_write(&mut cx, &payload[sent..])
+        {
+            sent += n;
+        }
+        if sent == payload.len() && !client_fin {
+            send.finish().unwrap();
+            client_fin = true;
+        }
+        pump_local_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+        if let Some((_, sc)) = server_conn.as_mut() {
+            if server_sid.is_none() {
+                server_sid = sc.streams().accept(quinn_proto::Dir::Bi);
+            }
+            if let Some(sid) = server_sid {
+                if let Ok(mut chunks) = sc.recv_stream(sid).read(true) {
+                    while let Ok(Some(ch)) = chunks.next(usize::MAX) {
+                        server_rx.extend_from_slice(&ch.bytes);
+                    }
+                    let _ = chunks.finalize();
+                }
+                if server_tx < payload.len()
+                    && let Ok(n) = sc.send_stream(sid).write(&payload[server_tx..])
+                {
+                    server_tx += n;
+                }
+                if server_tx == payload.len() && !server_fin {
+                    sc.send_stream(sid).finish().unwrap();
+                    server_fin = true;
+                }
+            }
+        }
+        pump_local_client_and_proto_server(
+            &rt_inner,
+            &client_sock,
+            server_addr,
+            &mut server_ep,
+            &mut server_conn,
+        );
+        loop {
+            match recv.poll_read_chunk(&mut cx, usize::MAX) {
+                Poll::Ready(Ok(Some(ch))) => client_rx.extend_from_slice(&ch.bytes),
+                Poll::Ready(Ok(None)) => {
+                    client_saw_fin = true;
+                    break;
+                }
+                Poll::Pending => break,
+                Poll::Ready(Err(err)) => panic!("unexpected local recv error: {err:?}"),
+            }
+        }
+        if client_saw_fin && server_rx.len() == payload.len() {
+            break;
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    }
+    assert_eq!(server_rx, payload);
+    assert_eq!(client_rx, payload);
+    assert!(client_saw_fin);
+    drop(send);
+    drop(recv);
+
+    // Close the endpoint and verify wait_idle + attached !Send task drop +
+    // socket Arc release BEFORE mark_disposed().
+    let ep_driver = client_ep.driver().clone();
+    let conn_driver = client_conn.driver().clone();
+
+    let ep_observer = Arc::new(StrongCountWaker {
+        socket: Arc::downgrade(&client_sock),
+        observed_count: AtomicUsize::new(usize::MAX),
+        woken: AtomicBool::new(false),
+    });
+    let ep_waker = Waker::from(Arc::clone(&ep_observer));
+    let mut ep_cx = Context::from_waker(&ep_waker);
+    let mut ep_disposed = std::pin::pin!(ep_driver.disposed());
+    assert!(ep_disposed.as_mut().poll(&mut ep_cx).is_pending());
+
+    {
+        let mut idle_fut = std::pin::pin!(client_ep.wait_idle());
+        assert!(idle_fut.as_mut().poll(&mut cx).is_pending());
+
+        client_ep.close(VarInt::from_u32(0x100), b"local-close");
+        let mut conn_disposed = std::pin::pin!(conn_driver.disposed());
+        let mut disposed_ready = false;
+        for _ in 0..64 {
+            pump_local_client_and_proto_server(
+                &rt_inner,
+                &client_sock,
+                server_addr,
+                &mut server_ep,
+                &mut server_conn,
+            );
+            if conn_disposed.as_mut().poll(&mut cx).is_ready() {
+                disposed_ready = true;
+                break;
+            }
+            rt_inner.advance(Duration::from_millis(50));
+        }
+        assert!(disposed_ready);
+        assert!(
+            task_dropped.get(),
+            "attached !Send task must be dropped before local connection driver marks disposed"
+        );
+        assert!(idle_fut.as_mut().poll(&mut cx).is_ready());
+    }
+    assert_eq!(client_ep.open_connections(), 0);
+
+    // Late attach after driver finished must drop the !Send task synchronously.
+    let late_dropped = Rc::new(Cell::new(false));
+    {
+        let guard = DropFlag(Rc::clone(&late_dropped));
+        client_conn.attach_driver_task(Box::pin(async move {
+            let _keep = guard;
+        }));
+    }
+    assert!(
+        late_dropped.get(),
+        "late attach_driver_task must drop !Send task synchronously after driver finished"
+    );
+
+    drop(client_conn);
+    drop(client_ep);
+    rt_inner.poll_all();
+
+    assert!(ep_observer.woken.load(Ordering::Acquire));
+    assert_eq!(
+        ep_observer.observed_count.load(Ordering::Acquire),
+        1,
+        "LocalEndpointDriver still held socket reference when mark_disposed() woke observers"
+    );
+    assert!(ep_disposed.as_mut().poll(&mut ep_cx).is_ready());
+    assert_eq!(Arc::strong_count(&client_sock), 1);
+}
+
+#[cfg(feature = "compio")]
+async fn quic_write_all(send: &mut super::QuicSendStream, mut data: &[u8]) {
+    while !data.is_empty() {
+        let n = std::future::poll_fn(|cx| Pin::new(&mut *send).poll_write(cx, data))
+            .await
+            .unwrap();
+        assert!(n > 0);
+        data = &data[n..];
+    }
+}
+
+#[cfg(feature = "compio")]
+async fn quic_read_to_end(recv: &mut super::QuicRecvStream) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(chunk) = std::future::poll_fn(|cx| recv.poll_read_chunk(cx, usize::MAX))
+        .await
+        .unwrap()
+    {
+        out.extend_from_slice(&chunk.bytes);
+    }
+    out
+}
+
+#[cfg(feature = "compio")]
+#[test]
+fn compio_quic_loopback_handshake_bi_uni_streams_attached_task_and_port_release() {
+    struct DropFlag(Rc<Cell<bool>>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    let (client_cfg, server_cfg) = make_tls_pair();
+
+    // Start a real loopback `quinn-proto` QUIC server on `peer_runtime()`'s
+    // background thread so the `compio` client thread has zero ambient Tokio.
+    let server_ep = aioduct_test_server::peer_runtime().block_on(async {
+        aioduct_test_server::h3::quic::Endpoint::server(
+            server_cfg,
+            (IpAddr::V4(Ipv4Addr::LOCALHOST), 0).into(),
+        )
+        .unwrap()
+    });
+    let server_addr = server_ep.local_addr().unwrap();
+
+    // Server task handles two independent connections:
+    // - Conn 1: echoes 32 KiB bi stream, receives client uni stream, opens
+    //   server uni stream back to client.
+    // - Conn 2: echoes 1 byte bi stream, then waits for client close (verifying
+    //   independent connection isolation when Conn 1 closes with an app error).
+    let server_task = aioduct_test_server::peer_runtime().spawn({
+        let server_ep = server_ep.clone();
+        async move {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let incoming = server_ep.accept().await.unwrap();
+                let conn = incoming.accept().unwrap().await.unwrap();
+                handlers.push(tokio::spawn(async move {
+                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                    let data = recv.read_to_end(128 * 1024).await.unwrap();
+                    send.write_all(&data).await.unwrap();
+                    send.finish().unwrap();
+
+                    if data.len() > 16 {
+                        // Also exercise both uni stream directions on Conn 1.
+                        let mut client_uni = conn.accept_uni().await.unwrap();
+                        let uni_in = client_uni.read_to_end(4096).await.unwrap();
+                        assert_eq!(uni_in, b"client-uni-payload");
+
+                        let mut server_uni = conn.open_uni().await.unwrap();
+                        server_uni.write_all(b"server-uni-payload").await.unwrap();
+                        server_uni.finish().unwrap();
+                        let _ = server_uni.stopped().await;
+                        conn.close(VarInt::from_u32(0x110), b"conn1-done");
+                    } else {
+                        let _ = conn.closed().await;
+                    }
+                }));
+            }
+            for h in handlers {
+                h.await.unwrap();
+            }
+            server_ep.close(VarInt::from_u32(0), b"shutdown");
+        }
+    });
+
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        #[cfg(feature = "tokio")]
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "compio test must run without any ambient Tokio runtime"
+        );
+
+        let std_sock = spawn_blocking_bind_local::<crate::runtime::CompioRuntime, _>(|| {
+            std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let client_local_addr = std_sock.local_addr().unwrap();
+
+        let local_rt: Rc<dyn LocalQuicRuntime> =
+            Rc::new(RuntimeLocalQuic::<crate::runtime::CompioRuntime>::new());
+        let local_sock = local_rt.wrap_udp_socket(std_sock).unwrap();
+        let close_handle = local_sock
+            .compio_close_handle()
+            .expect("CompioRuntime must wrap UDP socket as LocalUdpSocket::Compio");
+
+        let mut client_ep = LocalQuicEndpoint::new(EndpointConfig::default(), local_sock, local_rt);
+        client_ep.set_default_client_config(client_cfg);
+
+        let test_body = async {
+            let conn_a = client_ep
+                .connect(server_addr, "localhost")
+                .unwrap()
+                .await
+                .unwrap();
+            let conn_b = client_ep
+                .connect(server_addr, "localhost")
+                .unwrap()
+                .await
+                .unwrap();
+
+            assert_eq!(conn_a.alpn_protocol().as_deref(), Some(b"h3".as_slice()));
+            assert_eq!(conn_a.peer_certificates().unwrap().len(), 1);
+            assert!(conn_a.stats().udp_tx.datagrams >= 1);
+
+            // Attach a `!Send` task onto `conn_a` (`CompioDriverMode`).
+            let task_polls = Rc::new(Cell::new(0usize));
+            let task_dropped = Rc::new(Cell::new(false));
+            {
+                let polls = Rc::clone(&task_polls);
+                let guard = DropFlag(Rc::clone(&task_dropped));
+                conn_a.attach_driver_task(Box::pin(std::future::poll_fn(move |_cx| {
+                    let _keep = &guard;
+                    polls.set(polls.get() + 1);
+                    Poll::<()>::Pending
+                })));
+            }
+
+            // 32 KiB bi stream (> 8x 4 KiB window) on conn_a.
+            let payload = vec![0xA5u8; 32 * 1024];
+            let (mut send_a, mut recv_a) = conn_a.open_bi().await.unwrap();
+            quic_write_all(&mut send_a, &payload).await;
+            send_a.finish().unwrap();
+
+            let echoed = quic_read_to_end(&mut recv_a).await;
+            assert_eq!(echoed, payload);
+            assert!(
+                task_polls.get() >= 1,
+                "attached !Send task was not polled on CompioDriverMode"
+            );
+
+            // Client-initiated + server-initiated uni streams on conn_a.
+            let mut client_uni = conn_a.open_uni().await.unwrap();
+            quic_write_all(&mut client_uni, b"client-uni-payload").await;
+            client_uni.finish().unwrap();
+
+            let mut accept_uni = conn_a.accept_uni();
+            let mut server_uni = std::future::poll_fn(|cx| accept_uni.poll_accept(cx))
+                .await
+                .unwrap();
+            let uni_out = quic_read_to_end(&mut server_uni).await;
+            assert_eq!(uni_out, b"server-uni-payload");
+
+            // Server closes conn_a with 0x110; conn_b and endpoint stay healthy.
+            let conn_a_driver = conn_a.driver().clone();
+            assert!(matches!(
+                &*conn_a_driver.terminated().await,
+                DriverTermination::Finished(Some(ConnectionError::ApplicationClosed(close)))
+                    if close.error_code == VarInt::from_u32(0x110)
+                        && close.reason.as_ref() == b"conn1-done"
+            ));
+            assert!(conn_b.driver().outcome().is_none());
+            assert!(client_ep.driver().outcome().is_none());
+
+            // Conn B independently exchanges data after Conn A closes.
+            let (mut send_b, mut recv_b) = conn_b.open_bi().await.unwrap();
+            quic_write_all(&mut send_b, b"ok").await;
+            send_b.finish().unwrap();
+            let b_reply = quic_read_to_end(&mut recv_b).await;
+            assert_eq!(b_reply, b"ok");
+            conn_b.close(VarInt::from_u32(0), b"client-b-done");
+
+            // Drop all handles and verify deterministic exclusive UDP port
+            // release via `CompioUdpCloseHandle::close().await`.
+            let conn_b_driver = conn_b.driver().clone();
+            let ep_driver = client_ep.driver().clone();
+            drop(send_a);
+            drop(recv_a);
+            drop(client_uni);
+            drop(server_uni);
+            drop(accept_uni);
+            drop(conn_a);
+            drop(send_b);
+            drop(recv_b);
+            drop(conn_b);
+            drop(client_ep);
+
+            conn_a_driver.handles_disposed().await;
+            conn_a_driver.disposed().await;
+            assert!(
+                task_dropped.get(),
+                "attached !Send task must be dropped before Compio connection driver marks disposed"
+            );
+            conn_b_driver.handles_disposed().await;
+            conn_b_driver.disposed().await;
+            ep_driver.disposed().await;
+
+            close_handle.close().await.unwrap();
+            std::net::UdpSocket::bind(client_local_addr)
+                .expect("exclusive compio UDP port must be immediately rebindable after close()");
+        };
+
+        crate::timeout::race_deadline(
+            test_body,
+            <crate::runtime::CompioRuntime as crate::runtime::RuntimeCompletion>::sleep(
+                Duration::from_secs(15),
+            ),
+        )
+        .await
+        .expect("compio QUIC loopback test stalled");
+    });
+
+    aioduct_test_server::peer_runtime()
+        .block_on(server_task)
+        .unwrap();
+}
+
+#[cfg(feature = "compio")]
+#[test]
+fn compio_quic_idle_timeout_cancellation_and_blocking_bind_guard() {
+    // Outside a compio runtime, `spawn_blocking_bind_local::<CompioRuntime>`
+    // must return `Unsupported` instead of panicking.
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut bind_fut =
+        std::pin::pin!(spawn_blocking_bind_local::<crate::runtime::CompioRuntime, _>(|| 1usize));
+    let Poll::Ready(Err(err)) = bind_fut.as_mut().poll(&mut cx) else {
+        panic!("expected immediate Unsupported outside compio runtime");
+    };
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+
+    let (mut client_cfg, _server_cfg) = make_tls_pair();
+    let mut transport = TransportConfig::default();
+    transport.max_idle_timeout(Some(VarInt::from_u32(150).into()));
+    transport.initial_rtt(Duration::from_millis(10));
+    client_cfg.transport_config(Arc::new(transport));
+
+    // Silent UDP blackhole (reads nothing, never replies) to deterministically
+    // exercise handshake timeout and handshake cancellation on CompioRuntime.
+    let blackhole = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let blackhole_addr = blackhole.local_addr().unwrap();
+
+    compio_runtime::Runtime::new().unwrap().block_on(async {
+        let std_sock = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let local_addr = std_sock.local_addr().unwrap();
+        let local_rt: Rc<dyn LocalQuicRuntime> =
+            Rc::new(RuntimeLocalQuic::<crate::runtime::CompioRuntime>::new());
+        let local_sock = local_rt.wrap_udp_socket(std_sock).unwrap();
+        let close_handle = local_sock.compio_close_handle().unwrap();
+
+        let mut ep = LocalQuicEndpoint::new(EndpointConfig::default(), local_sock, local_rt);
+        ep.set_default_client_config(client_cfg);
+
+        let test_body = async {
+            // 1. Handshake cancellation: dropping `LocalQuicConnecting` closes
+            // and disposes the connection promptly.
+            let cancelled = ep.connect(blackhole_addr, "localhost").unwrap();
+            let cancel_driver = cancelled.driver().clone();
+            drop(cancelled);
+            cancel_driver.handles_disposed().await;
+            cancel_driver.disposed().await;
+
+            // 2. Idle/handshake timeout driven by `CompioRuntime` timers.
+            let timed_out = ep.connect(blackhole_addr, "localhost").unwrap();
+            let timeout_driver = timed_out.driver().clone();
+            let err = timed_out.await.unwrap_err();
+            assert!(
+                matches!(err, ConnectionError::TimedOut),
+                "expected ConnectionError::TimedOut, got {err:?}"
+            );
+            timeout_driver.handles_disposed().await;
+            timeout_driver.disposed().await;
+
+            let ep_driver = ep.driver().clone();
+            drop(ep);
+            ep_driver.disposed().await;
+            close_handle.close().await.unwrap();
+            std::net::UdpSocket::bind(local_addr).unwrap();
+        };
+
+        crate::timeout::race_deadline(
+            test_body,
+            <crate::runtime::CompioRuntime as crate::runtime::RuntimeCompletion>::sleep(
+                Duration::from_secs(10),
+            ),
+        )
+        .await
+        .expect("compio timeout/cancellation test stalled");
+    });
+
+    drop(blackhole);
 }

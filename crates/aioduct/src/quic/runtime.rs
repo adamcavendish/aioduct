@@ -1,9 +1,9 @@
-//! Runtime adapter bridging aioduct's [`RuntimePoll`] to the internal
-//! `quinn-proto` QUIC endpoint and connection drivers.
+//! Runtime adapters bridging aioduct's [`RuntimePoll`] and [`RuntimeLocal`] to
+//! the thin Poll and Completion I/O shells driving the Sans-IO QUIC core.
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "tokio")]
+#[cfg(any(feature = "tokio", feature = "compio"))]
 use std::any::TypeId;
 use std::fmt;
 use std::future::Future;
@@ -14,16 +14,20 @@ use std::marker::PhantomData;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use std::net::UdpSocket;
 use std::pin::Pin;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use super::udp::wrap_h3_udp_socket;
+use super::endpoint::LocalUdpSocket;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use super::udp::{wrap_async_io_udp_socket, wrap_h3_udp_socket};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use super::udp_api::H3UdpSocket;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::runtime::RuntimePoll;
-#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::runtime::time::SleepUntil;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::runtime::{RuntimeLocal, RuntimePoll};
 
 /// Returns `true` when `R` is `TokioRuntime`.
 ///
@@ -36,8 +40,19 @@ pub(super) fn is_tokio_runtime<R: RuntimePoll>() -> bool {
     TypeId::of::<R>() == TypeId::of::<crate::runtime::TokioRuntime>()
 }
 
+/// Returns `true` when `R` is `CompioRuntime`.
+///
+/// Centralizes local runtime dispatch so native `compio_net::UdpSocket`
+/// wrapping and blocking binds never sniff an ambient Compio runtime when
+/// running on a custom [`RuntimeLocal`] (or test local runtime).
+#[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
+#[inline]
+pub(super) fn is_compio_runtime<R: RuntimeLocal>() -> bool {
+    TypeId::of::<R>() == TypeId::of::<crate::runtime::CompioRuntime>()
+}
+
 /// Run a blocking exclusive UDP socket bind on the appropriate blocking pool
-/// for runtime `R`.
+/// for poll runtime `R`.
 ///
 /// Only dispatches onto Tokio's blocking pool when `R` itself is `TokioRuntime`
 /// (never sniffing an ambient Tokio handle under `SmolRuntime` or a custom
@@ -72,12 +87,78 @@ pub(crate) async fn spawn_blocking_bind<R: RuntimePoll, T: Send + 'static>(
     }
 }
 
+/// Run a blocking exclusive UDP socket bind on the appropriate blocking pool
+/// for local runtime `R`.
+///
+/// Dispatches onto `compio_runtime::spawn_blocking` when `R` is `CompioRuntime`
+/// (guarded with `Runtime::try_with_current` so out-of-runtime calls return
+/// `Unsupported` instead of panicking), and `blocking::unblock` otherwise.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg_attr(not(feature = "compio"), allow(clippy::extra_unused_type_parameters))]
+#[allow(dead_code)] // Consumed by thread-local HTTP/3 endpoints and local QUIC unit tests.
+pub(crate) async fn spawn_blocking_bind_local<R: RuntimeLocal, T: Send + 'static>(
+    bind: impl FnOnce() -> T + Send + 'static,
+) -> io::Result<T> {
+    #[cfg(feature = "compio")]
+    if is_compio_runtime::<R>() {
+        let join = compio_runtime::Runtime::try_with_current(|rt| rt.spawn_blocking(bind))
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "HTTP/3 exclusive bind on CompioRuntime requires an active Compio runtime",
+                )
+            })?;
+        return join
+            .await
+            .map_err(|_| io::Error::other("HTTP/3 blocking bind task panicked"));
+    }
+    #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
+    {
+        Ok(blocking::unblock(bind).await)
+    }
+    #[cfg(not(any(feature = "tokio", feature = "smol", feature = "compio")))]
+    {
+        let (send, receive) = futures_channel::oneshot::channel();
+        std::thread::Builder::new().spawn(move || {
+            let _ = send.send(bind());
+        })?;
+        receive.await.map_err(io::Error::other)
+    }
+}
+
 /// Type-erased `Send` unit future crossing the object-safe [`QuicRuntime`] and
 /// attached connection-driver task seams.
 pub(crate) type BoxUnitFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
-/// Object-safe runtime interface consumed by [`QuicEndpoint`](super::QuicEndpoint)
-/// and per-connection QUIC drivers so `HttpEngineCore` stays non-generic over `R`.
+/// Type-erased `!Send` unit future crossing the object-safe [`LocalQuicRuntime`]
+/// and local attached connection-driver task seams.
+#[allow(dead_code)] // Consumed by local QUIC drivers and thread-local HTTP/3 endpoints.
+pub(crate) type LocalBoxUnitFuture = Pin<Box<dyn Future<Output = ()>>>;
+
+/// Internal clock-read seam allowing the single [`PollEndpointDriver`](super::endpoint)
+/// shell to work with both `Arc<dyn QuicRuntime>` (`Send`) and
+/// `Rc<dyn LocalQuicRuntime>` (`!Send`) without duplicating driver loops.
+pub(super) trait QuicNow: Unpin {
+    fn now(&self) -> Instant;
+}
+
+impl QuicNow for Arc<dyn QuicRuntime> {
+    #[inline]
+    fn now(&self) -> Instant {
+        QuicRuntime::now(self.as_ref())
+    }
+}
+
+impl QuicNow for Rc<dyn LocalQuicRuntime> {
+    #[inline]
+    fn now(&self) -> Instant {
+        LocalQuicRuntime::now(self.as_ref())
+    }
+}
+
+/// Object-safe `Send` runtime interface consumed by [`QuicEndpoint`](super::QuicEndpoint)
+/// and `SendMode` per-connection QUIC I/O shells so `HttpEngineCore` stays
+/// non-generic over `R`.
 pub(crate) trait QuicRuntime: fmt::Debug + Send + Sync + 'static {
     /// Return the current monotonic instant for QUIC timers and loss detection.
     fn now(&self) -> Instant;
@@ -98,6 +179,24 @@ pub(crate) trait QuicRuntime: fmt::Debug + Send + Sync + 'static {
     /// Wrap a standard OS [`UdpSocket`] into a runtime-native [`H3UdpSocket`].
     #[cfg(all(feature = "http3", feature = "rustls"))]
     fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Box<dyn H3UdpSocket>>;
+}
+
+/// Object-safe `!Send` runtime interface consumed by
+/// [`LocalQuicEndpoint`](super::LocalQuicEndpoint) and `LocalMode` QUIC I/O shells.
+#[allow(dead_code)] // Consumed by `LocalQuicEndpoint` and thread-local HTTP/3 endpoints.
+pub(crate) trait LocalQuicRuntime: fmt::Debug + 'static {
+    /// Return the current monotonic instant for QUIC timers and loss detection.
+    fn now(&self) -> Instant;
+
+    /// Create a `!Send` future completing at or after `deadline`.
+    fn sleep_until(&self, deadline: Instant) -> LocalBoxUnitFuture;
+
+    /// Spawn a `!Send` background QUIC driver task onto the thread-local executor.
+    fn spawn_local(&self, future: LocalBoxUnitFuture);
+
+    /// Wrap a standard OS [`UdpSocket`] into a runtime-native [`LocalUdpSocket`].
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<LocalUdpSocket>;
 }
 
 /// Zero-sized [`QuicRuntime`] implementation delegating to any [`RuntimePoll`].
@@ -147,5 +246,54 @@ impl<R: RuntimePoll> QuicRuntime for RuntimePollQuic<R> {
 
     fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Box<dyn H3UdpSocket>> {
         wrap_h3_udp_socket::<R>(socket)
+    }
+}
+
+/// Zero-sized [`LocalQuicRuntime`] implementation delegating to any [`RuntimeLocal`].
+#[cfg(all(feature = "http3", feature = "rustls"))]
+#[allow(dead_code)] // Consumed by thread-local HTTP/3 endpoints and compio QUIC unit tests.
+pub(crate) struct RuntimeLocalQuic<R: RuntimeLocal>(PhantomData<fn() -> R>);
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<R: RuntimeLocal> RuntimeLocalQuic<R> {
+    #[allow(dead_code)]
+    pub(crate) const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<R: RuntimeLocal> fmt::Debug for RuntimeLocalQuic<R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("RuntimeLocalQuic")
+            .field(&std::any::type_name::<R>())
+            .finish()
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<R: RuntimeLocal> LocalQuicRuntime for RuntimeLocalQuic<R> {
+    fn now(&self) -> Instant {
+        R::now()
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> LocalBoxUnitFuture {
+        Box::pin(SleepUntil::<R>::new(deadline))
+    }
+
+    fn spawn_local(&self, future: LocalBoxUnitFuture) {
+        R::spawn_local(future);
+    }
+
+    fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<LocalUdpSocket> {
+        #[cfg(feature = "compio")]
+        if is_compio_runtime::<R>() {
+            return Ok(LocalUdpSocket::Compio(
+                super::compio_udp::CompioUdpSocket::from_std(socket)?,
+            ));
+        }
+        Ok(LocalUdpSocket::Poll(Arc::from(wrap_async_io_udp_socket(
+            socket,
+        )?)))
     }
 }

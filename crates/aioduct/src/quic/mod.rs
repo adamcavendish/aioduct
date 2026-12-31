@@ -1,8 +1,17 @@
 //! Internal multi-runtime QUIC async driver built directly over pure Sans-IO
-//! `quinn-proto` and `quinn-udp`, plus `aioduct`-owned UDP socket abstractions.
+//! `quinn-proto`, `quinn-udp`, native completion-based `compio_net::UdpSocket`,
+//! and `aioduct`-owned UDP socket abstractions.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    feature = "compio",
+    feature = "http3",
+    feature = "rustls"
+))]
+#[allow(unsafe_code)]
+mod compio_udp;
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
 pub(crate) mod driver_state;
 #[cfg(all(not(target_arch = "wasm32"), feature = "__fuzz"))]
@@ -38,28 +47,41 @@ mod udp;
 
 #[cfg(all(
     not(target_arch = "wasm32"),
+    feature = "compio",
+    feature = "http3",
+    feature = "rustls"
+))]
+#[allow(unused_imports)] // Exposed for thread-local HTTP/3 transport endpoints and tests.
+pub(crate) use compio_udp::{CompioUdpCloseHandle, CompioUdpSocket};
+#[cfg(all(
+    not(target_arch = "wasm32"),
     any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
 ))]
-#[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(unused_imports))]
+#[allow(unused_imports)] // Local types exposed for thread-local HTTP/3 transport and tests.
 pub(crate) use connection::{
-    QuicAcceptBi, QuicAcceptUni, QuicClosed, QuicConnecting, QuicConnection,
+    LocalQuicConnecting, LocalQuicConnection, QuicAcceptBi, QuicAcceptUni, QuicClosed,
+    QuicConnecting, QuicConnection,
 };
 #[cfg(all(
     not(target_arch = "wasm32"),
     any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
 ))]
-#[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(unused_imports))]
-pub(crate) use endpoint::QuicEndpoint;
+#[allow(unused_imports)] // Local types exposed for thread-local HTTP/3 transport and tests.
+pub(crate) use endpoint::{LocalQuicEndpoint, LocalUdpSocket, QuicEndpoint};
 #[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
 pub(crate) use runtime::BoxUnitFuture;
 #[cfg(all(
     not(target_arch = "wasm32"),
     any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
 ))]
-#[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(unused_imports))]
-pub(crate) use runtime::QuicRuntime;
+#[allow(unused_imports)] // Local types exposed for thread-local HTTP/3 transport and tests.
+pub(crate) use runtime::{LocalBoxUnitFuture, LocalQuicRuntime, QuicRuntime};
 #[cfg(all(feature = "http3", feature = "rustls"))]
-pub(crate) use runtime::{RuntimePollQuic, spawn_blocking_bind};
+#[allow(unused_imports)]
+// `RuntimeLocalQuic` and `spawn_blocking_bind_local` exposed for local HTTP/3 endpoints.
+pub(crate) use runtime::{
+    RuntimeLocalQuic, RuntimePollQuic, spawn_blocking_bind, spawn_blocking_bind_local,
+};
 #[cfg(all(
     not(target_arch = "wasm32"),
     any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")

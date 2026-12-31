@@ -57,7 +57,7 @@ base64.workspace = true
 brotli = { workspace = true, features = ["std"], optional = true }
 bytes.workspace = true
 compio-driver = { workspace = true, features = ["polling"], optional = true }
-compio-io = { workspace = true, features = ["compat"], optional = true }
+compio-io = { workspace = true, features = ["compat", "ancillary"], optional = true }
 compio-net = { workspace = true, optional = true }
 compio-runtime = { workspace = true, features = ["time"], optional = true }
 encoding_rs = { workspace = true, optional = true }
@@ -99,6 +99,7 @@ async-io.workspace = true
 atomic-waker.workspace = true
 aws-lc-rs = { workspace = true, optional = true }
 blocking = { workspace = true, optional = true }
+compio-buf = { workspace = true, optional = true }
 event-listener.workspace = true
 futures-util.workspace = true
 parking_lot.workspace = true
@@ -112,7 +113,6 @@ wasmtime-wasi = { workspace = true, features = ["p2"], optional = true }
 wasmtime-wasi-http = { workspace = true, features = ["p2"], optional = true }
 
 [target.'cfg(all(unix, not(target_arch = "wasm32")))'.dependencies]
-compio-buf = { workspace = true, optional = true }
 libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
