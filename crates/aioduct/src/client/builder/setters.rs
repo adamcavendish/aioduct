@@ -449,7 +449,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         self
     }
 
-    /// Use the built-in runtime-agnostic Sans-IO [`DnsResolver`](crate::DnsResolver)
+    /// Use the built-in runtime-agnostic [`DnsResolver`](crate::DnsResolver)
     /// configured with `config`.
     ///
     /// Requires the `dns` feature. Works across `TokioClient`, `SmolClient`,
@@ -478,7 +478,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         self.resolver(crate::dns::DnsResolver::from_config(config))
     }
 
-    /// Use the built-in runtime-agnostic Sans-IO [`DnsResolver`](crate::DnsResolver)
+    /// Use the built-in runtime-agnostic [`DnsResolver`](crate::DnsResolver)
     /// loaded from the operating system's DNS configuration with automatic lazy
     /// reloading.
     ///

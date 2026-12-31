@@ -1,8 +1,8 @@
 # HTTP/3
 
-aioduct has experimental HTTP/3 support built on an in-house, zero-`unsafe` pure
-Sans-IO HTTP/3 + QPACK protocol engine (`h3_proto`, RFC 9114 / RFC 9204) and a
-thin multi-runtime QUIC async driver (`quic`) directly over
+aioduct has experimental HTTP/3 support built on an in-house, zero-`unsafe`
+HTTP/3 + QPACK protocol engine (RFC 9114 / RFC 9204) and a
+thin multi-runtime QUIC async driver directly over
 [quinn-proto](https://crates.io/crates/quinn-proto) and
 [quinn-udp](https://crates.io/crates/quinn-udp) — with no runtime dependency on
 the upstream `quinn` or `h3` crates. Unsupported higher-level protocol features
@@ -102,7 +102,7 @@ does not count against individual peers.
 
 ## QUIC driver over `quinn-proto` and `quinn-udp`
 
-The HTTP/3 client drives pure Sans-IO `quinn-proto` (`0.11.x`) and `quinn-udp`
+The HTTP/3 client drives `quinn-proto` (`0.11.x`) and `quinn-udp`
 (`0.6.x`) directly from crates.io without depending on the `quinn` runtime
 crate or any Git patch. Each client endpoint owns one `EndpointDriver` task for
 UDP receive/demultiplexing and spawns a single unified `ConnectionDriver` task
@@ -630,7 +630,7 @@ The code gives no assurance about prior application processing. A buffered
 
 ## Deferred Protocol Capabilities
 
-The in-house `h3_proto` engine enforces RFC 9114 framing, control-stream and
+The built-in HTTP/3 protocol engine enforces RFC 9114 framing, control-stream and
 peer QPACK unidirectional-stream validation (RFC 9204), bounded pre-decode
 header allocation, strict wire-level pseudo-header and trailer validation,
 QPACK `NeverIndexed` (`N=1`) encoding for sensitive headers, and exact `GOAWAY`
@@ -641,7 +641,7 @@ The following capabilities remain intentionally deferred and fail closed:
 
 - **Authority-free `OPTIONS *` forwarding** — forwarded `OPTIONS *` without
   authority fails closed until forwarding parity work lifts the boundary.
-- **Request and response trailers** — `h3_proto` strictly validates incoming
+- **Request and response trailers** — the HTTP/3 protocol engine strictly validates incoming
   response trailer sections (rejecting malformed trailers and trailers on
   contentless responses such as `HEAD`, `204`, `205`, or `304` with
   `H3_MESSAGE_ERROR`), while valid trailers still return

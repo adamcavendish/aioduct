@@ -20,7 +20,7 @@ aioduct uses hyper 1.x **the way it was intended** — as a protocol engine you 
 
 ## Features
 
-- **No hyper-util, no `h2` crate** — custom IO adapters directly against `hyper::rt` traits for HTTP/1.x, plus a built-in runtime-agnostic Sans-IO HTTP/2 engine (`h2_proto` + `h2_transport`)
+- **No hyper-util, no `h2` crate** — custom IO adapters directly against `hyper::rt` traits for HTTP/1.x, plus a built-in runtime-agnostic HTTP/2 engine
 - **Multi-runtime** — tokio, smol, and compio (io_uring) via feature flags, plus a WASI Preview 2 guest client
 - **rustls TLS** — async handshake with ALPN-based HTTP/1.1 and HTTP/2 negotiation
 - **Connection pooling** — keyed by scheme, authority, protocol hint, proxy route, forced transport address, and effective HTTP/3 endpoint, with idle timeout and per-host limits plus `pool_stats()` diagnostics (hit/miss/eviction counters and per-host idle/active inventory)
@@ -42,7 +42,7 @@ aioduct uses hyper 1.x **the way it was intended** — as a protocol engine you 
 - **HTTP Message Signatures** — RFC 9421 request/response signing and verification, `Accept-Signature`, `Content-Digest`, trailer components, async signers, and forwarded message signing
 - **Wasmtime host adapter** — host-owned WASI HTTP forwarding via `aioduct::wasmtime`, with Tokio, smol, and compio transports plus explicit header policy controls
 - **Blocking client** — synchronous wrapper for non-async contexts (`BlockingTokioClient`, `BlockingSmolClient`, `BlockingCompioClient`)
-- **Custom & Encrypted DNS** — pluggable resolver via the `Resolve` trait; built-in runtime-agnostic Sans-IO `DnsResolver` (`dns`), DNS-over-HTTPS (`doh`), DNS-over-TLS (`dot`), and client-side DNSSEC validation (`dnssec`) across Tokio, smol, compio, and blocking
+- **Custom & Encrypted DNS** — pluggable resolver via the `Resolve` trait; built-in runtime-agnostic `DnsResolver` (`dns`), DNS-over-HTTPS (`doh`), DNS-over-TLS (`dot`), and client-side DNSSEC validation (`dnssec`) across Tokio, smol, compio, and blocking
 - **HTTP/2 tuning** — configurable window sizes, frame size, adaptive window, keepalive PINGs
 - **Per-request h2c** — `RequestBuilder` exposes `h2c_prior_knowledge()`, while adaptive h2c probes and caches by effective route and endpoint so one client can mix h1 and h2c targets
 - **Connection coalescing** — reuses h2/h3 connections whose TLS certificate SANs cover the target domain (RFC 9113 §9.1.1), matching browser behavior
@@ -136,17 +136,17 @@ let resp = client.get("https://httpbin.org/get")?.send().await?;
 | `brotli`  | Brotli response decompression          | Stable       |
 | `zstd`    | Zstd response decompression            | Stable       |
 | `blocking`| Synchronous wrapper for Tokio, smol, or compio clients | Stable |
-| `dns`     | Runtime-agnostic Sans-IO DNS resolver (UDP/TCP, all native runtimes) | Stable |
-| `dnssec`  | Client-side Sans-IO DNSSEC validation (implies `dns`, requires one crypto provider) | Experimental |
+| `dns`     | Built-in runtime-agnostic DNS resolver (UDP/TCP, all native runtimes) | Stable |
+| `dnssec`  | Client-side DNSSEC validation (implies `dns`, requires one crypto provider) | Experimental |
 | `doh`     | Runtime-agnostic DNS-over-HTTPS (implies `dns`, `rustls`) | Stable |
 | `dot`     | Runtime-agnostic DNS-over-TLS (implies `dns`, `rustls`)   | Stable |
 | `tower`   | Tower `Service` and `Layer` integration | Stable      |
 | `tracing` | Transport tracing diagnostics         | Stable       |
-| `http3`   | HTTP/3 via aioduct's pure Sans-IO `h3_proto` engine and thin QUIC driver over [quinn-proto](https://crates.io/crates/quinn-proto) + [quinn-udp](https://crates.io/crates/quinn-udp); works with `tokio` or `smol`, `rustls`, and one rustls provider | Experimental |
+| `http3`   | Built-in HTTP/3 engine and multi-runtime QUIC driver over [quinn-proto](https://crates.io/crates/quinn-proto) + [quinn-udp](https://crates.io/crates/quinn-udp); works with `tokio` or `smol`, `rustls`, and one rustls provider | Experimental |
 
 At least one runtime feature must be enabled or compilation will fail. When `rustls` is enabled, choose exactly one of `rustls-ring` or `rustls-aws-lc-rs`. The `native-tls` backend name is reserved for possible future OpenSSL/native TLS support and is not implemented today.
 
-HTTP/3 runs aioduct's in-house, zero-`unsafe` Sans-IO HTTP/3 + QPACK protocol
+HTTP/3 runs aioduct's in-house, zero-`unsafe` HTTP/3 + QPACK protocol
 engine and multi-runtime QUIC async driver directly over `quinn-proto` and
 `quinn-udp` with no runtime dependency on the upstream `quinn` or `h3`
 crates. Deferred capabilities fail closed until they can be implemented with

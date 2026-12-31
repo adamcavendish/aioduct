@@ -22,13 +22,13 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `brotli`              | brotli                                      | Stable       | Brotli response decompression                                                                                      |
 | `zstd`                | zstd                                        | Stable       | Zstd response decompression                                                                                        |
 | `blocking`            | selected native runtime                     | Stable       | Synchronous wrapper for Tokio, smol, or compio clients                                                             |
-| `dns`                 | socket2 (native)                            | Stable       | Runtime-agnostic Sans-IO DNS resolver (UDP, TCP, and opt-in RFC 6762 mDNS; works across tokio, smol, compio, and blocking) |
-| `dnssec`              | `dns`, `ring` or `aws-lc-rs`                | Experimental | Runtime-agnostic Sans-IO DNSSEC cryptographic validation in `DnsResolver` (RFC 4033/4034/4035/5155/6840; `DnssecPolicy::Validate` + `DnssecTrustAnchor`, requires exactly one of `rustls-ring` or `rustls-aws-lc-rs`) |
-| `doh`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-HTTPS (RFC 8484; requires one rustls provider, works across all native runtimes) |
-| `dot`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-TLS (RFC 7858; requires one rustls provider, works across all native runtimes)   |
+| `dns`                 | socket2 (native)                            | Stable       | Built-in runtime-agnostic DNS resolver (UDP, TCP, and opt-in RFC 6762 mDNS; works across tokio, smol, compio, and blocking) |
+| `dnssec`              | `dns`, `ring` or `aws-lc-rs`                | Experimental | Client-side DNSSEC cryptographic validation in `DnsResolver` (RFC 4033/4034/4035/5155/6840; `DnssecPolicy::Validate` + `DnssecTrustAnchor`, requires exactly one of `rustls-ring` or `rustls-aws-lc-rs`) |
+| `doh`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic DNS-over-HTTPS (RFC 8484; requires one rustls provider, works across all native runtimes) |
+| `dot`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic DNS-over-TLS (RFC 7858; requires one rustls provider, works across all native runtimes)   |
 | `tower`               | tower-service, tower-layer                  | Stable       | Tower Service/Layer integration                                                                                    |
 | `tracing`             | tracing                                     | Stable       | Transport tracing diagnostics                                                                                      |
-| `http3`               | quinn-proto, quinn-udp (in-house `h3_proto`) | Experimental | HTTP/3 transport; works with `tokio` or `smol`, `rustls`, and one rustls provider                                  |
+| `http3`               | quinn-proto, quinn-udp                      | Experimental | Built-in HTTP/3 transport; works with `tokio` or `smol`, `rustls`, and one rustls provider                         |
 
 The native runtimes use the `blocking` crate for ordinary
 [`SystemResolver` lookups](runtime.md#native-dns-resolution). Enable the
@@ -39,7 +39,7 @@ directly on the active `RuntimeCompletion` clock and timer.
 [System discovery](runtime.md#system-lookups-during-discovery) uses dedicated
 workers and `scoped-tls` to track the client's limit across resolver calls,
 and works on any native executor. The built-in
-[`dns` resolver](runtime.md#built-in-sans-io-dns-resolver) runs natively on
+[`dns` resolver](runtime.md#built-in-dns-resolver) runs natively on
 Tokio, smol, compio, and blocking clients without pulling in Tokio. Ordinary
 lookups through Tokio's default resolver require a Tokio context.
 WASI guests use host-managed resolution.
@@ -96,7 +96,7 @@ aioduct = { version = "0.2.6", features = ["tokio", "rustls", "rustls-ring", "tr
 # With tower integration
 aioduct = { version = "0.2.6", features = ["tokio", "rustls", "rustls-ring", "tower"] }
 
-# Built-in Sans-IO DNS resolver (works with tokio, smol, or compio; smol shown)
+# Built-in DNS resolver (works with tokio, smol, or compio; smol shown)
 aioduct = { version = "0.2.6", features = ["smol", "dns"] }
 
 # Built-in DNS with end-to-end DNSSEC validation over UDP/TCP (no rustls required)
@@ -144,7 +144,7 @@ transport.
 
 These are pulled in regardless of feature flags:
 
-- `hyper` 1.x — HTTP/1.1 protocol engine and I/O traits (HTTP/2 is driven by aioduct's built-in Sans-IO engine)
+- `hyper` 1.x — HTTP/1.1 protocol engine and I/O traits (HTTP/2 is driven by aioduct's built-in engine)
 - `http` — Standard HTTP types (Method, StatusCode, HeaderMap, etc.)
 - `http-body-util` — Body combinators for hyper
 - `bytes` — Zero-copy byte buffers

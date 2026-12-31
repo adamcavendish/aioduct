@@ -1,4 +1,4 @@
-//! Public runtime-agnostic Sans-IO [`DnsResolver`] implementing [`Resolve`].
+//! Public runtime-agnostic [`DnsResolver`] implementing [`Resolve`].
 
 #![forbid(unsafe_code)]
 
@@ -142,7 +142,7 @@ impl DnsResolverState {
     }
 }
 
-/// Runtime-agnostic Sans-IO DNS stub resolver supporting UDP, automatic TCP
+/// Runtime-agnostic DNS stub resolver supporting UDP, automatic TCP
 /// fallback, optional Multicast DNS, optional DNS-over-TLS (`dot`),
 /// DNS-over-HTTPS (`doh`), and client-side DNSSEC validation (`dnssec`),
 /// positive/negative/zone-trust caching, split-DNS routing, streaming endpoint

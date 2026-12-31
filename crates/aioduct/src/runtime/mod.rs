@@ -69,7 +69,7 @@ pub(crate) const RESOLVE_INTERNAL_TOKEN: ResolveInternalToken = ResolveInternalT
 /// for custom resolvers.
 ///
 /// Built-in combinators ([`StaticResolver`], [`FallbackResolver`]) and the
-/// built-in Sans-IO DNS resolver (`DnsResolver`) preserve plan structure inside
+/// built-in DNS resolver (`DnsResolver`) preserve plan structure inside
 /// [`ResolvePlan`], [`EndpointPlan`], and [`ServiceBindingPlan`], allowing both
 /// `Send` (`tokio`, `smol`) and completion-based (`compio`) engines to drive
 /// resolution natively without a separate local resolver trait.
