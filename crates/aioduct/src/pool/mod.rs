@@ -1871,22 +1871,13 @@ pub(super) mod fuzz_mock {
     use std::future::Future;
     use std::io;
     use std::pin::{Pin, pin};
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, OnceLock};
     use std::task::{Context, Poll, Waker};
-    use std::time::Instant;
 
     use super::{H2Body, PooledConnection};
     use crate::body::BoxBodySend;
-    use crate::core::time::{MonoTime, Timeline};
-
-    static FUZZ_H2_TIMELINE: OnceLock<Timeline> = OnceLock::new();
-
-    pub(super) fn fuzz_h2_instant(at: MonoTime) -> Instant {
-        FUZZ_H2_TIMELINE
-            .get_or_init(|| Timeline::new(Instant::now()))
-            .to_instant_clamped(at)
-    }
+    use crate::core::time::MonoTime;
 
     struct MockIo {
         read_buf: VecDeque<u8>,
@@ -2005,7 +1996,7 @@ pub(super) mod fuzz_mock {
         };
         let (sender, conn) =
             crate::h2_transport::handshake_with_clock_instance::<_, _, H2Body<BoxBodySend>>(
-                crate::h2_transport::FixedH2Clock(fuzz_h2_instant(created_at)),
+                crate::h2_transport::FixedH2Clock(created_at),
                 io,
                 crate::h2_proto::settings::LocalSettings::default(),
             );

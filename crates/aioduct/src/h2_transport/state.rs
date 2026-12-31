@@ -15,7 +15,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use event_listener::Event;
@@ -23,13 +23,14 @@ use http::HeaderMap;
 use http_body::Frame;
 use parking_lot::Mutex;
 
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
 use crate::error::AioductError;
 use crate::h2_proto::client::PrefaceState;
 use crate::h2_proto::frame::Reason;
 use crate::h2_proto::settings::PeerConnectProtocolState;
 use crate::pool::connection::ConnectionMetrics;
 use crate::runtime::RuntimeCompletion;
-use crate::runtime::time::DeadlineSleep;
 
 use super::body::H2RecvBody;
 use super::error::{
@@ -186,12 +187,13 @@ pub(super) enum TerminalErrorUpdate {
 }
 
 struct ControlState {
+    clock: Option<MonoClock>,
     admission: AdmissionPhase,
-    preface: PrefaceState<Instant>,
+    preface: PrefaceState,
     connect_protocol: PeerConnectProtocolState,
     remote_goaway: Option<RemoteGoAwayInfo>,
     terminal_error: Option<AioductError>,
-    terminal_error_at: Option<Instant>,
+    terminal_error_at: Option<MonoTime>,
     stream_id_exhausted: bool,
     natural_close: bool,
     metrics: Option<Arc<ConnectionMetrics>>,
@@ -212,11 +214,11 @@ impl ControlState {
 
     fn evaluate_preface_for_probe(
         &self,
-        deadline: Option<Instant>,
-        now: Instant,
+        deadline: MonoTime,
+        now: MonoTime,
         timed_out: bool,
-    ) -> Option<Result<Instant, AioductError>> {
-        let is_timely = |at: Instant| deadline.is_none_or(|end| at < end);
+    ) -> Option<Result<MonoTime, AioductError>> {
+        let is_timely = |at: MonoTime| at < deadline;
         match self.preface {
             PrefaceState::Valid { observed_at } => {
                 if !is_timely(observed_at) {
@@ -286,13 +288,32 @@ pub(crate) struct H2Control {
 }
 
 impl H2Control {
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn new(max_send_buf_size: usize, recv_release_batch: u32) -> Self {
+        Self::with_clock_opt(max_send_buf_size, recv_release_batch, None)
+    }
+
+    #[cfg(any(test, all(feature = "__fuzz", not(target_arch = "wasm32"))))]
+    pub(crate) fn with_clock(
+        max_send_buf_size: usize,
+        recv_release_batch: u32,
+        clock: MonoClock,
+    ) -> Self {
+        Self::with_clock_opt(max_send_buf_size, recv_release_batch, Some(clock))
+    }
+
+    pub(super) fn with_clock_opt(
+        max_send_buf_size: usize,
+        recv_release_batch: u32,
+        clock: Option<MonoClock>,
+    ) -> Self {
         Self {
             max_send_buf_size: max_send_buf_size.max(1),
             recv_release_batch: AtomicU32::new(recv_release_batch.max(1)),
             conn_window_low: AtomicBool::new(false),
             deferred_conn_consumed: AtomicU64::new(0),
             state: Mutex::new(ControlState {
+                clock,
                 admission: AdmissionPhase::Open,
                 preface: PrefaceState::Pending,
                 connect_protocol: PeerConnectProtocolState::Pending,
@@ -309,6 +330,15 @@ impl H2Control {
             preface_changed: Event::new(),
             connect_protocol_changed: Event::new(),
             driver_finished: Event::new(),
+        }
+    }
+
+    pub(super) fn bind_clock(&self, clock: MonoClock) {
+        let mut guard = self.state.lock();
+        if let Some(existing) = guard.clock {
+            existing.assert_same_timeline(clock);
+        } else {
+            guard.clock = Some(clock);
         }
     }
 
@@ -448,14 +478,19 @@ impl H2Control {
     pub(crate) async fn wait_preface_within<R: RuntimeCompletion>(
         &self,
         timeout: Duration,
-    ) -> Result<Instant, AioductError> {
-        let deadline = R::now().checked_add(timeout);
-        let mut sleep = pin!(DeadlineSleep::<R>::new(deadline, timeout));
+    ) -> Result<MonoTime, AioductError> {
+        let clock = {
+            let mut guard = self.state.lock();
+            *guard.clock.get_or_insert_with(MonoClock::for_runtime::<R>)
+        };
+        clock.assert_runtime::<R>();
+        let deadline = clock.now().saturating_add(timeout);
+        let mut sleep = pin!(clock.sleep_until::<R>(deadline));
         loop {
             if let Some(decision) =
                 self.state
                     .lock()
-                    .evaluate_preface_for_probe(deadline, R::now(), false)
+                    .evaluate_preface_for_probe(deadline, clock.now(), false)
             {
                 return decision;
             }
@@ -463,7 +498,7 @@ impl H2Control {
             if let Some(decision) =
                 self.state
                     .lock()
-                    .evaluate_preface_for_probe(deadline, R::now(), false)
+                    .evaluate_preface_for_probe(deadline, clock.now(), false)
             {
                 return decision;
             }
@@ -481,7 +516,7 @@ impl H2Control {
                 return self
                     .state
                     .lock()
-                    .evaluate_preface_for_probe(deadline, R::now(), true)
+                    .evaluate_preface_for_probe(deadline, clock.now(), true)
                     .unwrap_or_else(|| Err(preface_timeout_error()));
             }
         }
@@ -544,7 +579,7 @@ impl H2Control {
         }
     }
 
-    pub(crate) fn set_preface(&self, preface: PrefaceState<Instant>) {
+    pub(crate) fn set_preface(&self, preface: PrefaceState) {
         {
             let mut guard = self.state.lock();
             guard.preface = preface;
@@ -557,7 +592,7 @@ impl H2Control {
         self.connect_protocol_changed.notify(usize::MAX);
     }
 
-    pub(crate) fn mark_goaway(&self, info: RemoteGoAwayInfo, observed_at: Instant) {
+    pub(crate) fn mark_goaway(&self, info: RemoteGoAwayInfo, observed_at: MonoTime) {
         let changed = {
             let mut guard = self.state.lock();
             guard.remote_goaway = Some(info);
@@ -591,8 +626,8 @@ impl H2Control {
     pub(super) fn terminate_admission(
         &self,
         error: TerminalErrorUpdate,
-        observed_at: Instant,
-        invalid_preface: Option<PrefaceState<Instant>>,
+        observed_at: MonoTime,
+        invalid_preface: Option<PrefaceState>,
         connect_protocol: Option<PeerConnectProtocolState>,
     ) {
         let (notify_admission, notify_preface, notify_connect_protocol) = {
@@ -638,7 +673,11 @@ impl H2Control {
         }
     }
 
-    pub(crate) fn mark_transport_closing(&self, error: Option<AioductError>, observed_at: Instant) {
+    pub(crate) fn mark_transport_closing(
+        &self,
+        error: Option<AioductError>,
+        observed_at: MonoTime,
+    ) {
         let changed = {
             let mut guard = self.state.lock();
             if guard.terminal_error.is_none() {
@@ -664,7 +703,7 @@ impl H2Control {
     /// Close new-stream admission cleanly after allocating `MAX_STREAM_ID`
     /// without recording a synthetic transport error so natural close observes
     /// `Ok(None)`.
-    pub(super) fn mark_stream_id_exhausted(&self, observed_at: Instant) {
+    pub(super) fn mark_stream_id_exhausted(&self, observed_at: MonoTime) {
         let changed = {
             let mut guard = self.state.lock();
             guard.stream_id_exhausted = true;
@@ -688,7 +727,7 @@ impl H2Control {
     pub(crate) fn finish_driver(
         &self,
         error: Option<AioductError>,
-        observed_at: Instant,
+        observed_at: MonoTime,
         exit: DriverExit,
     ) -> (Option<Arc<ConnectionMetrics>>, Option<AioductError>) {
         let natural_close = exit == DriverExit::Natural;

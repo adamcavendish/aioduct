@@ -254,7 +254,9 @@ where
 {
     let close_guard = group.close_on_drop();
     let (sender, mut driver) =
-        crate::h2_transport::handshake::<R, S, H2Body<M::BoxBody>>(stream, http2);
+        crate::h2_transport::handshake_with_runtime_clock::<R, S, H2Body<M::BoxBody>>(
+            clock, stream, http2,
+        );
     if let Err(error) = driver.flush_initial_preface().await {
         drop(driver);
         return Err(fail_group_establishment(&group, observation.as_ref(), error).await);

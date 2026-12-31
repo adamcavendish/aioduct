@@ -19,14 +19,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 
 use super::sync::{ReplySender, ShutdownSignal, ShutdownSubscription, next_pool_id, reply_channel};
 use super::{ConnReuse, RetryDisposition};
+use crate::core::time::{MonoTime, Timeline};
 use crate::dns::DnsError;
-use crate::dns::driver::engine::SleepUntil;
+use crate::dns::driver::engine::{MonoDeadline, SleepUntilMono};
 use crate::dns::driver::transport::{DnsTransport, FramedDnsQuery};
 use crate::dns::wire::{TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame};
 
@@ -220,6 +221,7 @@ where
         id,
         shared: Arc::clone(&shared),
     };
+    let timeline = Timeline::new(T::now());
     let driver = FramedMuxDriver {
         id,
         stream,
@@ -232,7 +234,8 @@ where
         read_buf: vec![0u8; INITIAL_READ_BUF_BYTES],
         read_filled: 0,
         completed_replies: 0,
-        last_activity: T::now(),
+        timeline,
+        last_activity: MonoTime::ZERO,
         idle_timeout,
         max_in_flight: max_in_flight.max(1),
         idle_sleep: None,
@@ -263,10 +266,11 @@ where
     read_buf: Vec<u8>,
     read_filled: usize,
     completed_replies: usize,
-    last_activity: Instant,
+    timeline: Timeline,
+    last_activity: MonoTime,
     idle_timeout: Duration,
     max_in_flight: usize,
-    idle_sleep: Option<Pin<Box<SleepUntil<T>>>>,
+    idle_sleep: Option<Pin<Box<SleepUntilMono<T>>>>,
     shutdown: ShutdownSubscription,
     on_evict: Option<E>,
     finished: bool,
@@ -352,23 +356,20 @@ where
             // Re-check queue under lock and arm driver_waker if no more work
             // is immediately ready.
             if self.all_live_callers_idle() {
-                if let Some(deadline) = self.last_activity.checked_add(self.idle_timeout) {
-                    let sleep = self
-                        .idle_sleep
-                        .get_or_insert_with(|| Box::pin(SleepUntil::<T>::new(deadline)));
-                    if sleep.as_mut().poll(cx).is_ready() {
-                        //= references/rfc/rfc7766.txt#section-6.2.3
-                        //# To mitigate the risk of unintentional server overload, DNS clients
-                        //# MUST take care to minimise the idle time of established DNS-over-TCP
-                        //# sessions made to any individual server.  DNS clients SHOULD close the
-                        //# TCP connection of an idle session, unless an idle timeout has been
-                        //# established using some other signalling mechanism, for example,
-                        //# [edns-tcp-keepalive].
-                        self.close_and_evict(CloseReason::Graceful);
-                        return Poll::Ready(());
-                    }
-                } else {
-                    self.idle_sleep = None;
+                let deadline = self.last_activity.saturating_add(self.idle_timeout);
+                let sleep = self.idle_sleep.get_or_insert_with(|| {
+                    Box::pin(MonoDeadline::new(self.timeline, deadline).sleep::<T>())
+                });
+                if sleep.as_mut().poll(cx).is_ready() {
+                    //= references/rfc/rfc7766.txt#section-6.2.3
+                    //# To mitigate the risk of unintentional server overload, DNS clients
+                    //# MUST take care to minimise the idle time of established DNS-over-TCP
+                    //# sessions made to any individual server.  DNS clients SHOULD close the
+                    //# TCP connection of an idle session, unless an idle timeout has been
+                    //# established using some other signalling mechanism, for example,
+                    //# [edns-tcp-keepalive].
+                    self.close_and_evict(CloseReason::Graceful);
+                    return Poll::Ready(());
                 }
             } else {
                 self.idle_sleep = None;
@@ -511,7 +512,7 @@ where
             wire_state: query.wire_state,
             reply: query.reply,
         });
-        self.last_activity = T::now();
+        self.last_activity = self.timeline.at(T::now());
         self.idle_sleep = None;
         true
     }
@@ -650,7 +651,7 @@ where
     }
 
     fn dispatch_response_frame(&mut self, pkt: Vec<u8>) -> Option<CloseReason> {
-        self.last_activity = T::now();
+        self.last_activity = self.timeline.at(T::now());
         self.idle_sleep = None;
 
         if self.in_flight.is_empty() {

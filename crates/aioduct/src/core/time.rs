@@ -350,68 +350,6 @@ impl Timeline {
                 .checked_sub(MonoTime::ZERO.checked_duration_since(point)?)
         }
     }
-
-    /// Map a [`MonoTime`] back to a platform [`Instant`] on this timeline,
-    /// clamping monotonically to the host's nearest representable bound if
-    /// `point` lies outside the platform [`Instant`] range.
-    ///
-    /// Test and fuzz helper for legacy `Instant`-taking harnesses; never use
-    /// this to arm timers (use segmented [`MonoTime`] timers instead).
-    #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn to_instant_clamped(self, point: MonoTime) -> Instant {
-        if let Some(exact) = self.to_instant(point) {
-            return exact;
-        }
-        if point >= MonoTime::ZERO {
-            let delta = point.saturating_duration_since(MonoTime::ZERO);
-            saturating_step_instant(self.origin, delta, Instant::checked_add)
-        } else {
-            let delta = MonoTime::ZERO.saturating_duration_since(point);
-            saturating_step_instant(self.origin, delta, Instant::checked_sub)
-        }
-    }
-}
-
-/// Binary-search the largest `d <= duration` for which `step(&base, d)` returns
-/// `Some(inst)`, probing the full `Duration::new(secs, nanos)` in a single
-/// step so platforms with non-integer-nanosecond ticks do not double-truncate.
-#[cfg(any(test, feature = "__fuzz"))]
-fn saturating_step_instant(
-    base: Instant,
-    duration: Duration,
-    step: impl Fn(&Instant, Duration) -> Option<Instant>,
-) -> Instant {
-    if let Some(exact) = step(&base, duration) {
-        return exact;
-    }
-    let mut lo_secs = 0u64;
-    let mut hi_secs = duration.as_secs();
-    while lo_secs < hi_secs {
-        let mid = lo_secs + (hi_secs - lo_secs).div_ceil(2);
-        if step(&base, Duration::from_secs(mid)).is_some() {
-            lo_secs = mid;
-        } else {
-            hi_secs = mid - 1;
-        }
-    }
-    let max_nanos = if lo_secs == duration.as_secs() {
-        duration.subsec_nanos()
-    } else {
-        NANOS_PER_SEC - 1
-    };
-    let mut lo_ns = 0u32;
-    let mut hi_ns = max_nanos;
-    while lo_ns < hi_ns {
-        let mid = lo_ns + (hi_ns - lo_ns).div_ceil(2);
-        if step(&base, Duration::new(lo_secs, mid)).is_some() {
-            lo_ns = mid;
-        } else {
-            hi_ns = mid - 1;
-        }
-    }
-    step(&base, Duration::new(lo_secs, lo_ns))
-        .or_else(|| step(&base, Duration::from_secs(lo_secs)))
-        .unwrap_or(base)
 }
 
 #[cfg(test)]
@@ -622,24 +560,6 @@ mod tests {
             MonoTime::MAX.saturating_add(Duration::from_nanos(1)),
             MonoTime::MAX
         );
-
-        // `to_instant_clamped` preserves exact representable instants and is
-        // monotonic across the exact representable -> overflow boundary.
-        let clamped_max = timeline.to_instant_clamped(MonoTime::MAX);
-        let clamped_min = timeline.to_instant_clamped(MonoTime::MIN);
-        assert!(clamped_max >= origin);
-        assert!(clamped_min <= origin);
-        let exact_max_mono = timeline.at(clamped_max);
-        assert_eq!(timeline.to_instant(exact_max_mono), Some(clamped_max));
-        assert_eq!(timeline.to_instant_clamped(exact_max_mono), clamped_max);
-        let one_ns_over = exact_max_mono.saturating_add(Duration::from_nanos(1));
-        assert_eq!(timeline.to_instant_clamped(one_ns_over), clamped_max);
-        let exact_min_mono = timeline.at(clamped_min);
-        assert_eq!(timeline.to_instant(exact_min_mono), Some(clamped_min));
-        assert_eq!(timeline.to_instant_clamped(exact_min_mono), clamped_min);
-        if let Some(one_ns_under) = exact_min_mono.checked_sub(Duration::from_nanos(1)) {
-            assert_eq!(timeline.to_instant_clamped(one_ns_under), clamped_min);
-        }
     }
 
     #[test]

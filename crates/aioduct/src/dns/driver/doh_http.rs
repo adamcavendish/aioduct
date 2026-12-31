@@ -19,18 +19,18 @@ use std::task::{Context, Poll};
     feature = "__fuzz"
 ))]
 use std::time::Duration;
-use std::time::Instant;
 
 use bytes::Bytes;
 use http_body::Body as _;
 use http_body_util::Full;
 
+use crate::core::time::{MonoTime, Timeline};
 use crate::dns::config::ValidatedDohEndpoint;
 use crate::dns::doh_response::{
     DOH_MEDIA_TYPE, DohExchangeReply, MAX_DOH_RESPONSE_BYTES, append_bounded_dns_chunk,
     finalize_doh_reply, validate_doh_response_head,
 };
-use crate::dns::driver::engine::SleepUntil;
+use crate::dns::driver::engine::{MonoDeadline, SleepUntilMono};
 use crate::dns::driver::transport::DnsTransport;
 use crate::dns::{DnsError, DnsHttpKind, DnsWireKind};
 use crate::error::{AioductError, HttpProtocolError, PeerOrigin};
@@ -41,26 +41,49 @@ use crate::http2::Http2Config;
 /// [`H2Clock`] backed by any [`DnsTransport`]'s monotonic clock and timer so
 /// DoH HTTP/2 drivers respect virtual clocks and custom `RuntimeCompletion`
 /// executors without hardcoding `Instant::now()` or `+ Send`.
-pub(super) struct DnsTransportH2Clock<T>(PhantomData<fn() -> T>);
+pub(super) struct DnsTransportH2Clock<T> {
+    timeline: Timeline,
+    _transport: PhantomData<fn() -> T>,
+}
 
-impl<T> Default for DnsTransportH2Clock<T> {
+impl<T: DnsTransport> DnsTransportH2Clock<T> {
+    #[cfg(any(
+        feature = "tokio",
+        feature = "smol",
+        feature = "compio",
+        test,
+        feature = "__fuzz"
+    ))]
+    #[inline]
+    pub(super) const fn with_timeline(timeline: Timeline) -> Self {
+        Self {
+            timeline,
+            _transport: PhantomData,
+        }
+    }
+}
+
+impl<T: DnsTransport> Default for DnsTransportH2Clock<T> {
     #[inline]
     fn default() -> Self {
-        Self(PhantomData)
+        Self {
+            timeline: Timeline::new(T::now()),
+            _transport: PhantomData,
+        }
     }
 }
 
 impl<T: DnsTransport> H2Clock for DnsTransportH2Clock<T> {
-    type Sleep = Pin<Box<SleepUntil<T>>>;
+    type Sleep = Pin<Box<SleepUntilMono<T>>>;
 
     #[inline]
-    fn now(&self) -> Instant {
-        T::now()
+    fn now(&self) -> MonoTime {
+        self.timeline.at(T::now())
     }
 
     #[inline]
-    fn sleep_until(&self, deadline: Instant) -> Self::Sleep {
-        Box::pin(SleepUntil::<T>::new(deadline))
+    fn sleep_until(&self, deadline: MonoTime) -> Self::Sleep {
+        Box::pin(MonoDeadline::new(self.timeline, deadline).sleep::<T>())
     }
 }
 

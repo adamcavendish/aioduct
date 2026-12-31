@@ -122,15 +122,15 @@ const RESET_STREAM_TTL: Duration = Duration::from_secs(30);
 
 /// State of the server's initial RFC 9113 §3.4 `SETTINGS` connection preface.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PrefaceState<T = MonoTime> {
+pub(crate) enum PrefaceState {
     /// Waiting for the server's initial non-ACK `SETTINGS` frame.
     Pending,
     /// Server delivered a complete, valid initial `SETTINGS` frame at `observed_at`.
-    Valid { observed_at: T },
+    Valid { observed_at: MonoTime },
     /// Server violated the initial `SETTINGS` preface rule at `observed_at`.
     Invalid {
         reason: Reason,
-        observed_at: T,
+        observed_at: MonoTime,
         message: &'static str,
     },
 }

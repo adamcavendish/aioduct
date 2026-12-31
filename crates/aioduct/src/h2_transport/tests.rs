@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
 use futures_channel::oneshot;
@@ -19,6 +19,7 @@ use http_body_util::{BodyExt, Empty, Full};
 use hyper::rt::{Read, ReadBuf, ReadBufCursor, Write};
 use parking_lot::Mutex as FastMutex;
 
+use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
 use crate::error::{
     AioductError, Http2ErrorScope, HttpProtocolError, HttpProtocolVersion, PeerOrigin,
@@ -37,7 +38,7 @@ use crate::observer::{
 };
 use crate::pool::connection::ConnectionMetrics;
 use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
-use crate::runtime::time::{MAX_SLEEP_SEGMENT, SleepUntil};
+use crate::runtime::time::{MAX_SLEEP_SEGMENT, SleepUntilMono};
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
 use super::driver::{FixedH2Clock, FnNowH2Clock, H2Clock, H2Driver, RuntimeH2Clock};
@@ -911,7 +912,7 @@ fn wait_preface_within_validates_and_rejects_non_h2_or_timeout() {
                     .wait_preface_within::<FakeRuntime>(Duration::from_millis(200)),
             )
             .expect("valid SETTINGS preface");
-        assert_eq!(observed, rt.now());
+        assert_eq!(observed, MonoTime::ZERO);
     });
 
     // 2. Non-HTTP/2 bytes rejected with PROTOCOL_ERROR.
@@ -1473,7 +1474,7 @@ fn upgrade_io_body_and_control_state_edge_cases() {
                     message: "invalid connect protocol".to_owned(),
                 },
             )),
-            FakeRuntime::now(),
+            MonoTime::ZERO,
             None,
             Some(PeerConnectProtocolState::Invalid),
         );
@@ -1604,19 +1605,19 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
     //    stays Pending; FixedH2Clock stays pinned across advances with Pending sleep.
     let mut cx = Context::from_waker(Waker::noop());
     FakeRuntime::enter(|rt| {
-        let t0 = rt.now();
         let fn_clock = FnNowH2Clock::new(FakeRuntime::now);
-        let fixed_clock = FixedH2Clock(t0);
-        assert_eq!(fn_clock.now(), t0);
-        assert_eq!(fixed_clock.now(), t0);
+        let pinned = MonoTime::ZERO.plus(Duration::from_secs(7));
+        let fixed_clock = FixedH2Clock(pinned);
+        assert_eq!(fn_clock.now(), MonoTime::ZERO);
+        assert_eq!(fixed_clock.now(), pinned);
 
         rt.advance(Duration::from_secs(5));
-        assert_eq!(fn_clock.now(), t0 + Duration::from_secs(5));
-        assert_eq!(fixed_clock.now(), t0);
+        assert_eq!(fn_clock.now(), MonoTime::ZERO.plus(Duration::from_secs(5)));
+        assert_eq!(fixed_clock.now(), pinned);
 
         let mut fn_sleep = fn_clock.sleep_until(fn_clock.now());
         assert!(Pin::new(&mut fn_sleep).poll(&mut cx).is_pending());
-        let mut fixed_sleep = fixed_clock.sleep_until(t0);
+        let mut fixed_sleep = fixed_clock.sleep_until(pinned);
         assert!(Pin::new(&mut fixed_sleep).poll(&mut cx).is_pending());
     });
 
@@ -1935,10 +1936,11 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
 #[test]
 fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
     FakeRuntime::enter(|rt| {
-        let now = FakeRuntime::now();
+        let clock = MonoClock::for_runtime::<FakeRuntime>();
+        let now = clock.now();
 
         // 1. Remote GOAWAY without terminal_error produces Http2GoAway rejection_error.
-        let ctrl_goaway = H2Control::new(16_384, 16_384);
+        let ctrl_goaway = H2Control::with_clock(16_384, 16_384, clock);
         ctrl_goaway.mark_goaway(
             RemoteGoAwayInfo {
                 last_stream_id: 3,
@@ -1965,7 +1967,7 @@ fn control_preface_goaway_and_post_finish_metrics_edge_cases() {
 
         // 2. PrefaceState::Invalid on still-open control rejects reuse cleanly,
         //    and already-decided control resolves wait_preface_within immediately.
-        let ctrl_inv = H2Control::new(16_384, 16_384);
+        let ctrl_inv = H2Control::with_clock(16_384, 16_384, clock);
         ctrl_inv.set_preface(PrefaceState::Invalid {
             reason: Reason::ProtocolError,
             observed_at: now,
@@ -3065,19 +3067,24 @@ fn tunnel_same_packet_end_stream_and_rst_fails_pending_shutdown_and_preserves_ab
 #[test]
 fn keep_alive_lazy_rearm_avoids_reset_on_activity_and_fires_after_idle() {
     struct CountingClock {
+        clock: MonoClock,
         sleep_calls: Arc<AtomicUsize>,
     }
 
     impl H2Clock for CountingClock {
-        type Sleep = Pin<Box<SleepUntil<FakeRuntime>>>;
+        type Sleep = Pin<Box<SleepUntilMono<FakeRuntime>>>;
 
-        fn now(&self) -> Instant {
-            FakeRuntime::now()
+        fn now(&self) -> MonoTime {
+            self.clock.now()
         }
 
-        fn sleep_until(&self, deadline: Instant) -> Self::Sleep {
+        fn sleep_until(&self, deadline: MonoTime) -> Self::Sleep {
             self.sleep_calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(SleepUntil::<FakeRuntime>::new(deadline))
+            Box::pin(self.clock.sleep_until::<FakeRuntime>(deadline))
+        }
+
+        fn control_clock(&self) -> Option<MonoClock> {
+            Some(self.clock)
         }
     }
 
@@ -3090,6 +3097,7 @@ fn keep_alive_lazy_rearm_avoids_reset_on_activity_and_fires_after_idle() {
 
         let (io, peer) = mock_duplex();
         let clock = CountingClock {
+            clock: MonoClock::for_runtime::<FakeRuntime>(),
             sleep_calls: Arc::clone(&sleep_calls),
         };
         let (conn, driver) = super::handshake_with_clock_instance::<_, _, Empty<Bytes>>(
@@ -4211,7 +4219,7 @@ fn timerless_clocks_and_blackholed_remote_goaway_exit_without_terminal_flush_han
         let (io_fixed, peer_fixed) = mock_duplex();
         let (_conn_fixed, driver_fixed) =
             handshake_with_clock_instance::<FixedH2Clock, _, Empty<Bytes>>(
-                FixedH2Clock(FakeRuntime::now()),
+                FixedH2Clock(MonoTime::ZERO),
                 io_fixed,
                 LocalSettings::default(),
             );
@@ -5324,26 +5332,9 @@ fn rejected_prepopulated_streaming_and_tunnel_delivery_resets_before_conn_window
 
 #[test]
 fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation() {
-    struct RecordingClock {
-        armed: Arc<FastMutex<Vec<Instant>>>,
-    }
-
-    impl H2Clock for RecordingClock {
-        type Sleep = Pin<Box<SleepUntil<FakeRuntime>>>;
-
-        fn now(&self) -> Instant {
-            FakeRuntime::now()
-        }
-
-        fn sleep_until(&self, deadline: Instant) -> Self::Sleep {
-            self.armed.lock().push(deadline);
-            Box::pin(SleepUntil::<FakeRuntime>::new(deadline))
-        }
-    }
-
     FakeRuntime::enter(|rt| {
-        // 1. Lossless `PrefaceState::Valid` timestamp round-trip across `Timeline`
-        //    plus `H2Driver::mono_to_instant` fallback on unreachable `MonoTime::MAX`.
+        // 1. Exact `PrefaceState::Valid` `MonoTime` timestamp shared between
+        //    `H2Driver` and `H2Control::wait_preface_within`.
         rt.advance(Duration::from_millis(123));
         let (io, peer) = mock_duplex();
         let control = Arc::new(H2Control::new(65_535, 16_384));
@@ -5356,11 +5347,7 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
             Arc::clone(&submit_queue),
         );
         rt.advance(Duration::from_millis(47));
-        let expected_valid_at = FakeRuntime::now();
-        assert_eq!(
-            driver.mono_to_instant_for_test(MonoTime::MAX),
-            expected_valid_at
-        );
+        let expected_valid_at = MonoTime::ZERO.plus(Duration::from_millis(47));
         FakeRuntime::spawn_send(driver);
 
         peer.push_bytes(&settings_wire(&[]));
@@ -5372,8 +5359,8 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
         control.request_graceful_shutdown();
         rt.run_until_stalled();
 
-        // 2a. Lossless `PrefaceState::Invalid` timestamp round-trip across `Timeline`:
-        //     arrival strictly before `deadline` (31 ms < 50 ms) reports PROTOCOL_ERROR.
+        // 2a. Exact `PrefaceState::Invalid` timestamp comparison: arrival
+        //     strictly before `deadline` (31 ms < 50 ms) reports PROTOCOL_ERROR.
         let (io_bad, peer_bad) = mock_duplex();
         let control_bad = Arc::new(H2Control::new(65_535, 16_384));
         let submit_bad = Arc::new(H2SubmitQueue::<Empty<Bytes>>::new());
@@ -5410,7 +5397,7 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
         rt.run_until_stalled();
 
         // 2b. Exact boundary (`observed_at == deadline` at 50 ms): strict `< deadline`
-        //     check via exact `Timeline` round-trip classifies as preface timeout.
+        //     check in `MonoTime` classifies as preface timeout.
         let (io_edge, peer_edge) = mock_duplex();
         let control_edge = Arc::new(H2Control::new(65_535, 16_384));
         let submit_edge = Arc::new(H2SubmitQueue::<Empty<Bytes>>::new());
@@ -5438,11 +5425,10 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
         );
         rt.run_until_stalled();
 
-        // 3. Far-future `keep_alive_interval = Some(Duration::MAX)` where
-        //    `Timeline::to_instant(deadline)` returns `None`: segments in
-        //    bounded `MAX_SLEEP_SEGMENT` chunks, never emits premature PINGs,
-        //    and parks cleanly without spinning when `FakeClock` clamps at `Instant::MAX`.
-        let armed = Arc::new(FastMutex::new(Vec::new()));
+        // 3. Far-future `keep_alive_interval = Some(Duration::MAX)`:
+        //    `RuntimeH2Clock` + `SleepUntilMono` segments in bounded
+        //    `MAX_SLEEP_SEGMENT` chunks, never emits premature PINGs, and
+        //    parks cleanly with zero timers when `FakeClock` clamps at `Instant::MAX`.
         let cfg = Http2Config::new()
             .keep_alive_interval(Some(Duration::MAX))
             .keep_alive_timeout(Duration::from_secs(5))
@@ -5450,9 +5436,7 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
         let (io_far, peer_far) = mock_duplex();
         let start_far = FakeRuntime::now();
         let (conn_far, driver_far) = handshake_with_clock_instance::<_, _, Empty<Bytes>>(
-            RecordingClock {
-                armed: Arc::clone(&armed),
-            },
+            RuntimeH2Clock::<FakeRuntime>::default(),
             io_far,
             LocalSettings::from_config(Some(&cfg)),
         );
@@ -5463,8 +5447,8 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
         let _ = peer_far.take_client_bytes();
 
         assert_eq!(
-            *armed.lock(),
-            vec![start_far + MAX_SLEEP_SEGMENT],
+            rt.clock().next_deadline(),
+            Some(start_far + MAX_SLEEP_SEGMENT),
             "far-future keep-alive must arm a bounded MAX_SLEEP_SEGMENT timer"
         );
 
@@ -5479,16 +5463,13 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
             "far-future segmented wake must not emit premature PING: {after_seg1:?}"
         );
         assert_eq!(
-            *armed.lock(),
-            vec![
-                start_far + MAX_SLEEP_SEGMENT,
-                start_far + MAX_SLEEP_SEGMENT * 2
-            ],
+            rt.clock().next_deadline(),
+            Some(start_far + MAX_SLEEP_SEGMENT * 2),
             "far-future keep-alive must re-arm the next bounded segment"
         );
 
-        // Advance to host `Instant::MAX`: `now.checked_add(MAX_SLEEP_SEGMENT)` returns `None`,
-        // so `H2Driver` parks with `sleep: None` without panicking or spinning.
+        // Advance to host `Instant::MAX`: `SleepUntilMono` parks cleanly with
+        // zero armed timers, no panics, and zero premature PINGs.
         rt.advance(Duration::MAX);
         rt.run_until_stalled();
         let after_max = parse_client_frames(&peer_far.take_client_bytes());
@@ -5498,7 +5479,7 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
                 .any(|(hdr, _)| hdr.frame_type == frame::TYPE_PING),
             "clamped Instant::MAX wake must not emit premature PING: {after_max:?}"
         );
-        assert_eq!(armed.lock().len(), 2);
+        assert_eq!(rt.pending_timers(), 0);
 
         // Connection remains healthy and serves a normal GET while parked.
         let req = Request::builder()
@@ -5516,8 +5497,89 @@ fn timeline_boundary_preface_timestamps_and_far_future_keep_alive_segmentation()
         };
         assert_eq!(opened.response.status(), StatusCode::OK);
 
+        // 4. Terminal flush at host `Instant::MAX` does NOT prematurely fire
+        //    on `Instant::checked_add` overflow (unlike raw `Instant::checked_add`);
+        //    the driver stays alive waiting to flush, and once writes unpause,
+        //    the reciprocal GOAWAY flushes and the driver exits cleanly.
+        peer_far.set_pause_writes(true);
         drop(conn_far);
         rt.run_until_stalled();
+        assert_eq!(rt.pending_timers(), 0);
+        assert_eq!(
+            rt.pending_tasks(),
+            1,
+            "terminal flush at host Instant::MAX must stay pending until flush completes"
+        );
+        peer_far.set_pause_writes(false);
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_tasks(), 0);
+        let flush_frames = parse_client_frames(&peer_far.take_client_bytes());
+        assert!(
+            flush_frames
+                .iter()
+                .any(|(hdr, _)| hdr.frame_type == frame::TYPE_GOAWAY),
+            "expected reciprocal GOAWAY once writes unpaused, got {flush_frames:?}"
+        );
+
+        // 5. `wait_preface_within` at host `Instant::MAX` does NOT prematurely
+        //    time out on `Instant::checked_add` overflow; it parks cleanly with
+        //    zero timers and resolves when peer SETTINGS arrives.
+        let (io_max, peer_max) = mock_duplex();
+        let (conn_max, driver_max) = handshake::<FakeRuntime, _, Empty<Bytes>>(io_max, None);
+        FakeRuntime::spawn_send(driver_max);
+        {
+            let mut wait_max = pin!(
+                conn_max
+                    .control()
+                    .wait_preface_within::<FakeRuntime>(Duration::from_secs(5))
+            );
+            assert!(rt.poll_until_stalled(wait_max.as_mut()).is_pending());
+            assert_eq!(rt.pending_timers(), 0);
+            peer_max.push_bytes(&settings_wire(&[]));
+            let observed_max = match rt.poll_until_stalled(wait_max.as_mut()) {
+                Poll::Ready(Ok(ts)) => ts,
+                other => panic!("expected valid SETTINGS at host Instant::MAX, got {other:?}"),
+            };
+            assert_eq!(observed_max, MonoTime::ZERO);
+        }
+        drop(conn_max);
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_tasks(), 0);
+    });
+
+    // 6. `wait_preface_within(Duration::MAX)` segments cleanly at
+    //    `MAX_SLEEP_SEGMENT` without premature timeout and still resolves on
+    //    SETTINGS arrival after advancing a segment.
+    FakeRuntime::enter(|rt| {
+        let start = FakeRuntime::now();
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake::<FakeRuntime, _, Empty<Bytes>>(io, None);
+        FakeRuntime::spawn_send(driver);
+        {
+            let mut wait_fut = pin!(
+                conn.control()
+                    .wait_preface_within::<FakeRuntime>(Duration::MAX)
+            );
+            assert!(rt.poll_until_stalled(wait_fut.as_mut()).is_pending());
+            assert_eq!(rt.clock().next_deadline(), Some(start + MAX_SLEEP_SEGMENT));
+
+            rt.advance(MAX_SLEEP_SEGMENT);
+            assert!(rt.poll_until_stalled(wait_fut.as_mut()).is_pending());
+            assert_eq!(
+                rt.clock().next_deadline(),
+                Some(start + MAX_SLEEP_SEGMENT * 2)
+            );
+
+            peer.push_bytes(&settings_wire(&[]));
+            let observed = match rt.poll_until_stalled(wait_fut.as_mut()) {
+                Poll::Ready(Ok(ts)) => ts,
+                other => panic!("expected SETTINGS after segmented wait, got {other:?}"),
+            };
+            assert_eq!(observed, MonoTime::ZERO.plus(MAX_SLEEP_SEGMENT));
+        }
+        drop(conn);
+        rt.run_until_stalled();
+        assert_eq!(rt.pending_tasks(), 0);
     });
 }
 

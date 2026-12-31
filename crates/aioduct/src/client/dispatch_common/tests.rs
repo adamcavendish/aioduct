@@ -3908,6 +3908,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             crate::pool::HttpConnection::H2(h2) => Arc::clone(h2.control()),
             _ => panic!("expected H2"),
         };
+        let obs_clock = engine.core.clock.clock_for_runtime::<R>();
         observer.set_hook(move || {
             control.mark_transport_closing(
                 Some(AioductError::HttpProtocol(HttpProtocolError::Io {
@@ -3915,7 +3916,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                     os_code: None,
                     message: "closed during ConnectionAcquired callback".to_owned(),
                 })),
-                R::now(),
+                obs_clock.now(),
             );
         });
 
@@ -4029,6 +4030,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
         };
         let conn_rb = M::share_and_spawn_multiplex(&engine_rb.core, &pool_key, conn_rb, true);
 
+        let rb_clock = engine_rb.core.clock.clock_for_runtime::<R>();
         let rb_req = Request::builder()
             .method(Method::POST)
             .uri("http://adaptive.test/rollback")
@@ -4041,7 +4043,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                             os_code: None,
                             message: "closed after budget.sending".to_owned(),
                         })),
-                        R::now(),
+                        rb_clock.now(),
                     );
                 },
             )))
@@ -4253,7 +4255,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                 version: Some(HttpProtocolVersion::Http2),
                 message: "HTTP/2 keep-alive ping timed out".to_owned(),
             })),
-            R::now(),
+            engine.core.clock.clock_for_runtime::<R>().now(),
         );
         let step_ka = rt
             .block_on(dispatch_ka)
