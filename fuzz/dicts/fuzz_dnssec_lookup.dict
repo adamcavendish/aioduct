@@ -1,0 +1,47 @@
+# DNSSEC end-to-end lookup integration dictionary
+kw_root="."
+kw_test="test."
+kw_example="example.test."
+kw_corp="corp.example.test."
+kw_unsigned="unsigned.example.test."
+kw_onion="onion."
+kw_localhost="localhost."
+kw_local="local."
+kw_cluster_local="svc.cluster.local."
+kw_bad_zone="bad..name"
+
+# Wire labels
+wire_example="\x07example\x04test\x00"
+wire_corp="\x04corp\x07example\x04test\x00"
+wire_local="\x05local\x00"
+wire_onion="\x05onion\x00"
+
+# DNSSEC RR types (big-endian u16)
+rr_a="\x00\x01"
+rr_ns="\x00\x02"
+rr_cname="\x00\x05"
+rr_soa="\x00\x06"
+rr_aaaa="\x00\x1c"
+rr_dname="\x00\x27"
+rr_opt="\x00\x29"
+rr_ds="\x00\x2b"
+rr_rrsig="\x00\x2e"
+rr_nsec="\x00\x2f"
+rr_dnskey="\x00\x30"
+rr_nsec3="\x00\x32"
+rr_svcb="\x00\x40"
+rr_https="\x00\x41"
+
+# DNS flags / EDNS0 DO=1, CD=1, AD=0, YXDOMAIN
+hdr_cd_qr="\x81\x90"
+edns_do="\x00\x00\x29\x04\xd0\x00\x00\x80\x00\x00\x00"
+rcode_nxdomain="\x81\x83"
+rcode_yxdomain="\x81\x86"
+
+# DNSKEY flags (ZSK/KSK) and protocol
+dnskey_ksk="\x01\x01\x03\x0f"
+dnskey_zsk="\x01\x00\x03\x0f"
+
+# SVCB ALPN tokens
+alpn_h2="h2"
+alpn_h3="h3"

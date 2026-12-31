@@ -5,6 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod dnssec_fuzz_harness;
 pub(crate) mod exchange;
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]

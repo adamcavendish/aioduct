@@ -49,7 +49,7 @@ pub(crate) const DEFAULT_MAX_ENTRIES: usize = 1024;
     feature = "__fuzz",
     all(test, not(target_arch = "wasm32"))
 ))]
-const DEFAULT_MAX_ZONE_TRUST_ENTRIES: usize = 256;
+pub(crate) const DEFAULT_MAX_ZONE_TRUST_ENTRIES: usize = 256;
 /// Default minimum TTL applied to positive entries (`0s`, so RFC 1035/2181
 /// `TTL == 0` records are not cached unless explicitly configured).
 pub(crate) const DEFAULT_MIN_POSITIVE_TTL: Duration = Duration::ZERO;
@@ -829,7 +829,7 @@ impl DnsCache {
     }
 
     /// Returns the number of cached DNSSEC zone trust entries.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
+    #[cfg(any(feature = "__fuzz", all(test, not(target_arch = "wasm32"))))]
     pub(crate) fn zone_trust_len(&self) -> usize {
         self.zone_trust.len()
     }
