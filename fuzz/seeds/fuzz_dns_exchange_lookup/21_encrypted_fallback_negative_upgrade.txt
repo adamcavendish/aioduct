@@ -1,0 +1,2 @@
+@encrypted-fallback-upgrade
+# Untrusted plaintext negative upgraded to encrypted (DoH/DoT) fallback negative

@@ -20,6 +20,7 @@
 "@mdns-cname-cross"
 "@mdns-goodbye-cache"
 "@mdns-svcb"
+"@encrypted-fallback-upgrade"
 "\x00\x2f"
 "\x80\x01"
 "\x14\xe9"

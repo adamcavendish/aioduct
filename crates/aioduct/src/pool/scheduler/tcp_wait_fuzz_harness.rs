@@ -952,6 +952,8 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
                                     }
                                 }
                             },
+                            #[cfg(test)]
+                            |_, _, _| {},
                         )
                         .await;
                     match res {
