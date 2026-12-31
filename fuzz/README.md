@@ -610,9 +610,11 @@ cargo +nightly fuzz list --fuzz-dir fuzz
   is covered by `.github/workflows/fuzz.yml`'s `on.pull_request.paths` (with no
   stale/missing workflow path entries). `.github/workflows/fuzz.yml` never
   hardcodes target names.
-- **Dictionaries (`fuzz/dicts/<target>.dict`)**: LibFuzzer keyword
-  dictionaries are provided for 66/66 targets, syntax-checked and
-  orphan-checked by `cargo xtask fuzz list`, and automatically passed via
+- **Dictionaries (`fuzz/dicts/<target>.dict`)**: Every registered fuzz
+  target must have a non-empty libFuzzer keyword dictionary at
+  `fuzz/dicts/<target>.dict`. Presence, non-emptiness, syntax, and
+  orphan rejection are enforced by `cargo xtask fuzz list` (and
+  `just check-gates`), and the dictionary is automatically passed via
   `-dict=` during `fuzz check`, `fuzz explore`, and `run-shard`.
 - **Sharded persistent corpus & automatic crash minimization**: Scheduled and
   manual runs execute across 6 shards assigned by stable FNV-1a hash (up to 4
