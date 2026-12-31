@@ -2931,3 +2931,240 @@ async fn fresh_h3_connection_recovers_zero_byte_post_on_pre_submit_close_and_obs
     drop(client);
     server_task.abort();
 }
+
+#[tokio::test]
+async fn request_trailers_enforce_peer_max_field_section_size_and_keep_connection_usable() {
+    use http_body_util::BodyExt as _;
+
+    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
+    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let group = pooled.task_group.clone().unwrap();
+    let HttpConnection::H3(sender) = &mut pooled.conn else {
+        unreachable!()
+    };
+
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        // Advertise SETTINGS_MAX_FIELD_SECTION_SIZE (0x06) = 200 bytes.
+        let mut settings_payload = Vec::new();
+        assert!(crate::h3_proto::varint::encode_vec(
+            0x06,
+            &mut settings_payload
+        ));
+        assert!(crate::h3_proto::varint::encode_vec(
+            200,
+            &mut settings_payload
+        ));
+        let mut preface = vec![0x00u8];
+        preface.extend_from_slice(&h3_raw_frame(
+            crate::h3_proto::frame::FRAME_SETTINGS,
+            &settings_payload,
+        ));
+        let mut control = peer.open_uni().await.unwrap();
+        control.write_all(&preface).await.unwrap();
+
+        // Stream 1: oversized request trailers fail locally and reset stream with H3_REQUEST_CANCELLED.
+        {
+            let (_send, mut recv) = peer.accept_bi().await.unwrap();
+            let err = recv.read_to_end(8192).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    aioduct_test_server::h3::quic::ReadToEndError::Read(
+                        aioduct_test_server::h3::quic::ReadError::Reset(code)
+                    )
+                        if code.into_inner() == crate::h3_proto::error::H3ErrorCode::H3_REQUEST_CANCELLED.value()
+                ),
+                "expected H3_REQUEST_CANCELLED reset on oversized request trailers, got {err:?}"
+            );
+        }
+
+        // Stream 2: small request trailers within 200-byte limit succeed on the same connection.
+        {
+            let (mut send, mut recv) = peer.accept_bi().await.unwrap();
+            let raw = recv.read_to_end(8192).await.unwrap();
+            let mut buf = Bytes::from(raw);
+            let mut dec = crate::h3_proto::frame::FrameDecoder::new();
+            let mut headers_frames = Vec::new();
+            let mut data = Vec::new();
+            while !buf.is_empty() {
+                let item = dec
+                    .decode_next(&mut buf, |ft, len| {
+                        Ok::<_, ()>(if ft == crate::h3_proto::frame::FRAME_DATA {
+                            crate::h3_proto::frame::FrameAction::StreamData
+                        } else {
+                            crate::h3_proto::frame::FrameAction::Buffer(len as usize)
+                        })
+                    })
+                    .unwrap()
+                    .unwrap();
+                match item {
+                    crate::h3_proto::frame::FrameItem::Data(chunk) => {
+                        data.extend_from_slice(&chunk)
+                    }
+                    crate::h3_proto::frame::FrameItem::Buffered {
+                        frame_type: crate::h3_proto::frame::FRAME_HEADERS,
+                        payload,
+                    } => headers_frames.push(payload),
+                    _ => {}
+                }
+            }
+            assert_eq!(data, b"ok");
+            assert_eq!(
+                headers_frames.len(),
+                2,
+                "expected initial HEADERS + trailer HEADERS"
+            );
+            let trailers = crate::h3_proto::headers::decode_response_trailers(
+                &headers_frames[1],
+                &http::Method::POST,
+                http::StatusCode::OK,
+                200,
+            )
+            .unwrap();
+            assert_eq!(trailers["x-ok"], "yes");
+
+            let mut resp_wire = h3_raw_qpack_headers(&[(b":status", b"200")]);
+            resp_wire.extend_from_slice(&h3_raw_frame(
+                crate::h3_proto::frame::FRAME_DATA,
+                b"accepted",
+            ));
+            send.write_all(&resp_wire).await.unwrap();
+            send.finish().unwrap();
+        }
+
+        let _ = done_rx.await;
+        drop(control);
+    });
+
+    within::<TokioRuntime, _>(sender.wait_peer_settings()).await;
+
+    // 1. Oversized trailer (> 200 bytes) fails with HeaderTooLarge before wire write.
+    let mut big_trailers = http::HeaderMap::new();
+    big_trailers.insert(
+        "x-big",
+        http::HeaderValue::from_str(&"a".repeat(260)).unwrap(),
+    );
+    let big_frames = futures_util::stream::iter([
+        Ok::<_, AioductError>(http_body::Frame::data(Bytes::from_static(b"hello"))),
+        Ok(http_body::Frame::trailers(big_trailers)),
+    ]);
+    let big_body = crate::body::box_send_body(http_body_util::StreamBody::new(big_frames));
+    let uri1: Uri = "https://localhost/oversized-trailer".parse().unwrap();
+    let err = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+        sender,
+        Request::post(&uri1).body(big_body).unwrap(),
+        uri1,
+        None,
+        None,
+    ))
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            err.http_protocol(),
+            Some(HttpProtocolError::HeaderTooLarge {
+                version: Some(crate::HttpProtocolVersion::Http3),
+                ..
+            })
+        ),
+        "expected H3 HeaderTooLarge for oversized request trailers, got {err:?}"
+    );
+
+    // 2. Valid small trailer succeeds on the same QUIC connection.
+    let mut small_trailers = http::HeaderMap::new();
+    small_trailers.insert("x-ok", http::HeaderValue::from_static("yes"));
+    let small_frames = futures_util::stream::iter([
+        Ok::<_, AioductError>(http_body::Frame::data(Bytes::from_static(b"ok"))),
+        Ok(http_body::Frame::trailers(small_trailers)),
+    ]);
+    let small_body = crate::body::box_send_body(http_body_util::StreamBody::new(small_frames));
+    let uri2: Uri = "https://localhost/small-trailer".parse().unwrap();
+    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+        sender,
+        Request::post(&uri2).body(small_body).unwrap(),
+        uri2,
+        None,
+        None,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    let collected = within::<TokioRuntime, _>(resp.into_body().collect())
+        .await
+        .unwrap();
+    assert_eq!(collected.to_bytes(), Bytes::from_static(b"accepted"));
+
+    let _ = done_tx.send(());
+    drop(pooled);
+    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<TokioRuntime, _>(group.drained()).await;
+}
+
+#[tokio::test]
+async fn request_trailers_enforce_write_timeout_on_quic_flow_control_stall() {
+    use aioduct_test_server::h3::{TransportConfig, server_endpoint};
+
+    let mut transport = TransportConfig::default();
+    transport
+        .stream_receive_window(quinn_proto::VarInt::from_u32(128))
+        .initial_rtt(Duration::from_millis(10));
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let (server_ep, _) = server_endpoint(udp, Arc::new(transport));
+    let addr = server_ep.local_addr().unwrap();
+
+    let (done_tx, done_rx) = oneshot::channel::<()>();
+    let server_task = tokio::spawn(async move {
+        let Some(incoming) = server_ep.accept().await else {
+            return;
+        };
+        let Ok(conn) = incoming.await else {
+            return;
+        };
+        let mut control = conn.open_uni().await.unwrap();
+        let _ = control.write_all(&[0x00, 0x04, 0x00]).await;
+        // Accept the request stream and deliberately do NOT read from it so
+        // the 128-byte QUIC stream receive window stays completely saturated.
+        let _bi = conn.accept_bi().await.unwrap();
+        let _ = done_rx.await;
+        drop(control);
+    });
+
+    let client = crate::TokioClient::builder()
+        .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
+        .http3(true)
+        .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
+        .write_timeout(Duration::from_millis(60))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // Small DATA fills the 128-byte stream receive window (together with the
+    // initial HEADERS frame), so the subsequent large trailer HEADERS frame
+    // stalls in `send_trailers` until `write_timeout` fires.
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert(
+        "x-large-trailer",
+        http::HeaderValue::from_str(&"t".repeat(2048)).unwrap(),
+    );
+    let frames = futures_util::stream::iter([
+        Ok::<_, AioductError>(http_body::Frame::data(Bytes::from(vec![b'd'; 64]))),
+        Ok(http_body::Frame::trailers(trailers)),
+    ]);
+    let body = crate::body::StreamingBody::new(http_body_util::StreamBody::new(frames));
+    let err = client
+        .post(&format!("https://127.0.0.1:{}/stall-trailer", addr.port()))
+        .unwrap()
+        .body_stream(body)
+        .send()
+        .await
+        .expect_err("stalled trailer write must hit write_timeout");
+    assert!(
+        matches!(err.inner().unwrap_or(&err), AioductError::WriteTimeout),
+        "expected WriteTimeout on stalled H3 trailer write, got {err:?}"
+    );
+
+    let _ = done_tx.send(());
+    drop(client);
+    server_task.abort();
+}

@@ -21,8 +21,6 @@ use http::{Request, Uri};
 use crate::body::BoxBodySend;
 use crate::error::AioductError;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::error::UnsupportedCapability;
-#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::h3_proto::error::H3ErrorCode;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::response::Response;
@@ -86,6 +84,7 @@ impl H3SendOutcome {
 pub(super) enum H3Operation {
     OpenRequest,
     SendData,
+    SendTrailers,
     FinishUpload,
     ReceiveResponse,
     ReceiveData,
@@ -96,6 +95,7 @@ impl std::fmt::Display for H3Operation {
         formatter.write_str(match self {
             Self::OpenRequest => "open request stream",
             Self::SendData => "send request data",
+            Self::SendTrailers => "send request trailers",
             Self::FinishUpload => "finish request upload",
             Self::ReceiveResponse => "receive response headers",
             Self::ReceiveData => "receive response data",
@@ -1088,8 +1088,6 @@ where
 {
     let mut body = IsolatedUploadBody(Some(body));
     let mut validator = crate::message_framing::BodyLengthValidator::from_expected(expected_length);
-    // TODO(http3-trailers): validate trailer fields, ordering, timeout, and
-    // cancellation end to end before encoding request trailers via h3_proto.
     while let Some(frame) = body.next_frame().await {
         let frame = frame.map_err(crate::error::http_protocol::isolate_request_body_error)?;
         match frame.into_data() {
@@ -1106,15 +1104,32 @@ where
                 }
             }
             Err(frame) => {
-                let _trailers = frame.into_trailers().map_err(|_| {
+                let trailers = frame.into_trailers().map_err(|_| {
                     AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
                         code: None,
                         message: "HTTP/3 request body emitted an unsupported frame".to_owned(),
                     })
                 })?;
-                return Err(UnsupportedCapability::Http3RequestTrailers
-                    .into_error()
-                    .into());
+                validator.finish("HTTP/3 request")?;
+                if !trailers.is_empty() {
+                    let wire_frame = crate::h3_proto::headers::encode_request_trailers(
+                        &trailers,
+                        stream.peer_max_field_section_size(),
+                    )?;
+                    transport_write::<R, _>(
+                        H3Operation::SendTrailers,
+                        write_progress,
+                        write_timeout,
+                        stream.send_trailers(wire_frame),
+                    )
+                    .await?;
+                }
+                //= references/rfc/rfc9114.txt#section-4.1
+                //# After sending a request, a client MUST
+                //# close the stream for sending.  Unless using the CONNECT method (see
+                //# Section 4.4), clients MUST NOT make stream closure dependent on
+                //# receiving a response to their request.
+                return map_stream_write_result(H3Operation::FinishUpload, stream.finish());
             }
         }
         yield_once().await;
@@ -1244,7 +1259,11 @@ mod tests {
     #[tokio::test]
     async fn peer_stop_during_data_or_finish_interrupts_the_write_with_its_code() {
         let progress = WriteProgress::default();
-        for operation in [H3Operation::SendData, H3Operation::FinishUpload] {
+        for operation in [
+            H3Operation::SendData,
+            H3Operation::SendTrailers,
+            H3Operation::FinishUpload,
+        ] {
             for code in [
                 H3ErrorCode::H3_NO_ERROR,
                 H3ErrorCode(0x21),

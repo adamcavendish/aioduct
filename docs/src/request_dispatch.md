@@ -227,10 +227,8 @@ Hop-by-hop cleanup parses every `Connection` field value and removes every
 field it names. Successful upgrades preserve only their required connection
 fields. When HTTP/1.1 trailer negotiation applies, aioduct regenerates the
 canonical `Connection: TE` and `TE: trailers` fields; HTTP/1.0 egress strips
-`TE`. HTTP/2 and HTTP/3 egress may retain only canonical `TE: trailers`, but
-actual HTTP/3 trailer frames still fail closed as described in the
-[HTTP/3 limitations](http3.md#deferred-protocol-capabilities). Other `TE`
-values remain invalid for HTTP/2 and HTTP/3.
+`TE`. HTTP/2 and HTTP/3 egress may retain only canonical `TE: trailers`; other
+`TE` values remain invalid for HTTP/2 and HTTP/3.
 
 Forwarded request bodies stay streaming. A real
 `Request<hyper::body::Incoming>` is not collected merely to support retries.
@@ -238,28 +236,35 @@ Forwarded request bodies stay streaming. A real
 ## HTTP/3 Request Lifecycle
 
 HTTP/3 sends request headers before consuming the complete body. The transport
-supports data frames followed by the request-stream FIN:
+supports data frames, an optional trailing `HEADERS` section, and the
+request-stream FIN:
 
 ```text
-headers -> data* -> FIN
+headers -> data* -> trailers? -> FIN
 ```
 
 The upload and response directions are driven concurrently. An early final
 response does not itself stop the upload. After handing the response to the
-caller, aioduct continues the upload in a detached supervisor until the body and
-FIN complete, the peer sends STOP_SENDING, the request is canceled, or the
-upload fails. Producer stalls and QUIC flow-control stalls are separate timeout
-conditions: body polling uses the request write timeout, while `send_data` and
-`finish` require transport progress within that budget.
+caller, aioduct continues the upload in a detached supervisor until the body,
+optional trailers, and FIN complete, the peer sends STOP_SENDING, the request
+is canceled, or the upload fails. Producer stalls and QUIC flow-control stalls
+are separate timeout conditions: body polling uses the request write timeout,
+while `send_data`, `send_trailers`, and `finish` require transport progress
+within that budget.
 
-Request trailers are not supported on HTTP/3. A trailer observed
-before response handoff fails the request with `AioductError::Unsupported`, including
-when the trailer and final response become ready together. A trailer emitted
-after response handoff still fails and cancels the detached upload, but it
-cannot retroactively replace the response already returned by `send()`.
-Response trailers fail with `AioductError::Unsupported` when the response body reaches
-them. Extended CONNECT and 0-RTT also remain fail-closed or deferred as
-described in the
+Request and response trailers are supported on HTTP/3 under the same RFC 9110
+§6.5 / RFC 9114 §4.2 field rules as HTTP/2. Outgoing request trailers validate
+declared `Content-Length`, forbidden/connection-specific fields, and the peer's
+advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` before writing the trailing
+`HEADERS` frame; an invalid or oversized trailer observed before response
+handoff fails `send()` (even if a final response became ready on the same
+poll), while an invalid trailer emitted only after response handoff fails and
+cancels the detached send stream. Incoming response trailers are decoded and
+delivered as `http_body::Frame::trailers(...)` (and exposed through
+`Response::into_body()` or `BodyStream::trailers()`), while malformed trailers
+or trailers on contentless responses (`HEAD`, `204`, `205`, `304`) fail with
+`H3_MESSAGE_ERROR`. Extended CONNECT and 0-RTT remain fail-closed or deferred
+as described in the
 [HTTP/3 limitations](http3.md#deferred-protocol-capabilities).
 
 ## Proxy Route Consistency

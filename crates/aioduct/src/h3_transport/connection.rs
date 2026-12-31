@@ -710,6 +710,10 @@ mod native {
             self.write_progress.clone()
         }
 
+        pub(in crate::h3_transport) fn peer_max_field_section_size(&self) -> Option<u64> {
+            self.shared.peer_max_field_section_size()
+        }
+
         /// Encode and write one non-empty HTTP/3 `DATA` frame (`0x00` + length +
         /// payload bytes) directly into QUIC without copying `data`.
         pub(in crate::h3_transport) async fn send_data(
@@ -729,6 +733,15 @@ mod native {
             };
             self.write_slice(&header[..header_len]).await?;
             self.write_slice(&data).await
+        }
+
+        /// Write a pre-encoded trailing HTTP/3 `HEADERS` frame (`0x01` + length
+        /// + QPACK payload) directly into QUIC (RFC 9114 §4.1).
+        pub(in crate::h3_transport) async fn send_trailers(
+            &mut self,
+            wire_frame: Bytes,
+        ) -> Result<(), StreamWriteRejection> {
+            self.write_slice(&wire_frame).await
         }
 
         async fn write_slice(&mut self, mut slice: &[u8]) -> Result<(), StreamWriteRejection> {

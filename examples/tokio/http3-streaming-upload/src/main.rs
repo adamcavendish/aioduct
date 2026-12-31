@@ -73,10 +73,32 @@ async fn demonstrate_write_timeout() -> Result<(), aioduct::AioductError> {
     Ok(())
 }
 
-async fn demonstrate_trailer_rejection() -> Result<(), aioduct::AioductError> {
+async fn demonstrate_trailers() -> Result<(), aioduct::AioductError> {
     let (address, _, _) =
         aioduct_test_server::h3::h3_server_streaming(|_request, mut stream| async move {
-            while stream.recv_data().await.unwrap_or(None).is_some() {}
+            let mut body_len = 0usize;
+            while let Some(chunk) = stream.recv_data().await.unwrap() {
+                body_len += chunk.len();
+            }
+            let trailers = stream.recv_trailers().await.unwrap().unwrap();
+            assert_eq!(trailers["x-upload-checksum"], "sha256:demo");
+            assert_eq!(body_len, b"payload".len());
+
+            stream
+                .send_response(http::Response::builder().status(200).body(()).unwrap())
+                .await
+                .unwrap();
+            stream
+                .send_data(Bytes::from_static(b"verified"))
+                .await
+                .unwrap();
+            let mut resp_trailers = http::HeaderMap::new();
+            resp_trailers.insert(
+                "x-response-checksum",
+                http::HeaderValue::from_static("sha256:verified"),
+            );
+            stream.send_trailers(resp_trailers).await.unwrap();
+            stream.finish().await.unwrap();
         })
         .await;
     let mut trailers = http::HeaderMap::new();
@@ -84,20 +106,29 @@ async fn demonstrate_trailer_rejection() -> Result<(), aioduct::AioductError> {
         "x-upload-checksum",
         http::HeaderValue::from_static("sha256:demo"),
     );
-    let frames = futures_util::stream::iter([Ok::<_, aioduct::AioductError>(
-        hyper::body::Frame::trailers(trailers),
-    )]);
+    let frames = futures_util::stream::iter([
+        Ok::<_, aioduct::AioductError>(hyper::body::Frame::data(Bytes::from_static(b"payload"))),
+        Ok(hyper::body::Frame::trailers(trailers)),
+    ]);
     let body = StreamingBody::new(http_body_util::StreamBody::new(frames));
     let url = format!("https://127.0.0.1:{}/trailers", address.port());
-    let error = h3_client(Duration::from_secs(1))?
+    let response = h3_client(Duration::from_secs(1))?
         .post(&url)?
         .body_stream(body)
         .send()
-        .await
-        .expect_err("HTTP/3 request trailers are intentionally unsupported");
-    let inner = error.inner().unwrap_or(&error);
-    assert!(matches!(inner, aioduct::AioductError::Unsupported(_)));
-    println!("request trailers failed closed: {error}");
+        .await?;
+
+    let mut stream = response.into_bytes_stream();
+    let mut received = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        received.extend_from_slice(&chunk?);
+    }
+    assert_eq!(received, b"verified");
+    let response_trailers = stream
+        .trailers()
+        .expect("server sent HTTP/3 response trailers");
+    assert_eq!(response_trailers["x-response-checksum"], "sha256:verified");
+    println!("exchanged HTTP/3 request and response trailers: {response_trailers:?}");
     Ok(())
 }
 
@@ -105,6 +136,6 @@ async fn demonstrate_trailer_rejection() -> Result<(), aioduct::AioductError> {
 async fn main() -> Result<(), aioduct::AioductError> {
     stream_ordered_chunks().await?;
     demonstrate_write_timeout().await?;
-    demonstrate_trailer_rejection().await?;
+    demonstrate_trailers().await?;
     Ok(())
 }

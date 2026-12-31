@@ -18,7 +18,8 @@ use super::frame::{
 };
 use super::headers::{
     decode_response_headers, decode_response_trailers, encode_request_headers,
-    response_forbids_content, validate_h3_request_head,
+    encode_request_trailers, response_forbids_content, validate_h3_request_head,
+    validate_h3_request_trailers,
 };
 use super::qpack::{
     DecodeSectionOutcome, DecoderStreamValidator, EncoderStreamValidator, Indexing,
@@ -957,6 +958,35 @@ pub fn fuzz_headers_invariants(
             });
             assert!(matches!(item, Ok(Some(FrameItem::Buffered { .. }))));
             assert!(wire.is_empty());
+        }
+    }
+
+    // 1b. Outgoing request trailer validation, encoding, and QPACK round-trip.
+    let trailer_val_res = validate_h3_request_trailers(&header_map, Some(cap));
+    let trailer_enc_res = encode_request_trailers(&header_map, Some(cap));
+    assert_eq!(trailer_val_res.is_ok(), trailer_enc_res.is_ok());
+    if let Ok(mut wire) = trailer_enc_res {
+        let mut dec = FrameDecoder::new();
+        let item = dec.decode_next(&mut wire, |ft, len| -> Result<_, ()> {
+            assert_eq!(ft, FRAME_HEADERS);
+            Ok(FrameAction::Buffer(len as usize))
+        });
+        assert!(wire.is_empty());
+        let Ok(Some(FrameItem::Buffered { payload, .. })) = item else {
+            unreachable!("encoded request trailers must decode as one HEADERS frame");
+        };
+        let roundtrip = decode_response_trailers(&payload, &Method::POST, StatusCode::OK, cap)
+            .expect("valid encoded request trailers must decode as valid response trailers");
+        assert_eq!(roundtrip.len(), header_map.len());
+        for (name, expected_value) in &header_map {
+            let matching = roundtrip
+                .get_all(name)
+                .iter()
+                .any(|v| v.as_bytes() == expected_value.as_bytes());
+            assert!(
+                matching,
+                "round-tripped trailers missing value for `{name}`"
+            );
         }
     }
 

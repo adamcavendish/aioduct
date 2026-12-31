@@ -47,7 +47,7 @@ pub(crate) enum ResponseEvent {
     /// Non-empty response body chunk (zero-copy `Bytes`).
     Data(Bytes),
     /// Validated trailing `HEADERS` section (RFC 9114 §4.1).
-    Trailers(#[cfg_attr(not(any(test, feature = "__fuzz")), allow(dead_code))] HeaderMap),
+    Trailers(HeaderMap),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -334,6 +334,11 @@ fn classify_request_stream_frame(
             )
             .into()),
             MessagePhase::AwaitingEnd | MessagePhase::Finished => {
+                //= references/rfc/rfc9114.txt#section-4.1
+                //# Receipt of an invalid sequence of frames MUST be treated as a
+                //# connection error of type H3_FRAME_UNEXPECTED.  In particular, a DATA
+                //# frame before any HEADERS frame, or a HEADERS or DATA frame after the
+                //# trailing HEADERS frame, is considered invalid.
                 Err(H3ConnectionClose::frame_unexpected(
                     "DATA frame received after HTTP/3 response trailers",
                 )

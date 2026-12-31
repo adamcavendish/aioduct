@@ -56,6 +56,16 @@ connection SHOULD be established for the new origin.
 
 [[spec]]
 target = "references/rfc/rfc9114.txt#section-4.1"
+level = "MUST"
+quote = '''
+Receipt of an invalid sequence of frames MUST be treated as a
+connection error of type H3_FRAME_UNEXPECTED.  In particular, a DATA
+frame before any HEADERS frame, or a HEADERS or DATA frame after the
+trailing HEADERS frame, is considered invalid.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.1"
 level = "MAY"
 quote = '''
 A response MAY consist of multiple messages when and only when one or
@@ -154,12 +164,30 @@ accept a malformed response.
 '''
 
 [[spec]]
+target = "references/rfc/rfc9114.txt#section-4.3"
+level = "MUST"
+quote = '''
+Pseudo-header fields MUST NOT appear in trailer
+sections.  Endpoints MUST treat a request or response that contains
+undefined or invalid pseudo-header fields as malformed.
+'''
+
+[[spec]]
 target = "references/rfc/rfc9114.txt#section-4.3.1"
 level = "MUST"
 quote = '''
 The authority MUST NOT include the
 deprecated userinfo subcomponent for URIs of scheme "http" or
 "https".
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.3"
+level = "MUST"
+quote = '''
+Pseudo-header fields MUST NOT appear in trailer
+sections.  Endpoints MUST treat a request or response that contains
+undefined or invalid pseudo-header fields as malformed.
 '''
 
 [[spec]]
@@ -172,6 +200,15 @@ MUST include a value of / (ASCII 0x2f).  An OPTIONS request that
 does not include a path component includes the value * (ASCII
 0x2a) for the :path pseudo-header field; see Section 7.1 of
 [HTTP].
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.3"
+level = "MUST"
+quote = '''
+Pseudo-header fields MUST NOT appear in trailer
+sections.  Endpoints MUST treat a request or response that contains
+undefined or invalid pseudo-header fields as malformed.
 '''
 
 [[spec]]

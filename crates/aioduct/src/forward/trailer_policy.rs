@@ -9,7 +9,6 @@ const PRESERVE_TRAILERS: u8 = 0;
 const DECLARED_TRAILERS_ONLY: u8 = 1;
 const DISALLOW_TRAILERS: u8 = 2;
 const DEFER_TRAILER_POLICY: u8 = 3;
-const UNSUPPORTED_H3_TRAILERS: u8 = 4;
 
 #[derive(Clone, Debug)]
 pub(crate) struct TrailerPolicy {
@@ -67,9 +66,6 @@ impl TrailerPolicy {
         if let Some(protocol) = FieldProtocol::from_version(version) {
             policy.native_source = Some(protocol);
             policy.require_strict_field_values(protocol);
-            if protocol == FieldProtocol::Http3 {
-                policy.set_mode(UNSUPPORTED_H3_TRAILERS);
-            }
         }
         policy
     }
@@ -91,45 +87,32 @@ impl TrailerPolicy {
                 self.declared_names.push(name);
             }
         }
-        if other_mode == UNSUPPORTED_H3_TRAILERS {
-            self.set_mode(UNSUPPORTED_H3_TRAILERS);
-            if other.native_source == Some(FieldProtocol::Http3) || other.permanently_disallowed {
-                self.permanently_disallowed = true;
-            }
-        } else if other.permanently_disallowed
-            || (other_mode == DISALLOW_TRAILERS && self.mode() != UNSUPPORTED_H3_TRAILERS)
-        {
+        if other.permanently_disallowed || other_mode == DISALLOW_TRAILERS {
             self.disallow_trailers();
         }
     }
 
     pub(crate) fn disallow_trailers(&mut self) {
         self.permanently_disallowed = true;
-        if self.mode() != UNSUPPORTED_H3_TRAILERS {
-            self.set_mode(DISALLOW_TRAILERS);
-        }
+        self.set_mode(DISALLOW_TRAILERS);
     }
 
     pub(crate) fn restrict_to_declaration(&mut self, headers: &HeaderMap) {
         self.declared_names = self.declared_names(headers);
-        if !self.permanently_disallowed
-            && !matches!(self.mode(), UNSUPPORTED_H3_TRAILERS | DISALLOW_TRAILERS)
-        {
+        if !self.permanently_disallowed && self.mode() != DISALLOW_TRAILERS {
             self.set_mode(DECLARED_TRAILERS_ONLY);
         }
     }
 
     pub(crate) fn defer_to_connection(&mut self, headers: &HeaderMap) {
         self.declared_names = self.declared_names(headers);
-        if !self.permanently_disallowed
-            && !matches!(self.mode(), UNSUPPORTED_H3_TRAILERS | DISALLOW_TRAILERS)
-        {
+        if !self.permanently_disallowed && self.mode() != DISALLOW_TRAILERS {
             self.set_mode(DEFER_TRAILER_POLICY);
         }
     }
 
     pub(crate) fn select_for_version(&self, version: http::Version) {
-        if self.native_source == Some(FieldProtocol::Http3) || self.permanently_disallowed {
+        if self.permanently_disallowed {
             return;
         }
         let mode = match version {
@@ -137,13 +120,9 @@ impl TrailerPolicy {
                 self.restore_native_strict_protocol();
                 DISALLOW_TRAILERS
             }
-            http::Version::HTTP_2 => {
+            http::Version::HTTP_2 | http::Version::HTTP_3 => {
                 self.require_strict_field_values_for_version(version);
                 PRESERVE_TRAILERS
-            }
-            http::Version::HTTP_3 => {
-                self.require_strict_field_values_for_version(version);
-                UNSUPPORTED_H3_TRAILERS
             }
             _ => {
                 self.restore_native_strict_protocol();
@@ -213,18 +192,6 @@ impl TrailerPolicy {
     ) -> Result<Option<http_body::Frame<D>>, AioductError> {
         match frame.into_trailers() {
             Ok(mut trailers) => {
-                if self.native_source == Some(FieldProtocol::Http3)
-                    || self.mode() == UNSUPPORTED_H3_TRAILERS
-                {
-                    return Err(match self.direction {
-                        FieldDirection::Request => AioductError::Unsupported(
-                            "HTTP/3 request trailers are not supported by aioduct".to_owned(),
-                        ),
-                        FieldDirection::Response => AioductError::Unsupported(
-                            "HTTP/3 response trailers are not supported by aioduct".to_owned(),
-                        ),
-                    });
-                }
                 if let Some(source) = self.native_source {
                     self.validate_native_h2_h3_trailers(source, &trailers)?;
                 } else if let Some(protocol) = self.strict_protocol() {
@@ -467,17 +434,10 @@ mod tests {
                 let error = policy
                     .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers))
                     .unwrap_err();
-                match version {
-                    http::Version::HTTP_2 => assert!(
-                        matches!(error, AioductError::InvalidHeader(_)),
-                        "accepted native {version:?} trailer field {name}"
-                    ),
-                    http::Version::HTTP_3 => assert!(
-                        matches!(error, AioductError::Unsupported(_)),
-                        "did not fail closed for native {version:?} trailer field {name}"
-                    ),
-                    _ => unreachable!(),
-                }
+                assert!(
+                    matches!(error, AioductError::InvalidHeader(_)),
+                    "accepted native {version:?} trailer field {name}: {error:?}"
+                );
             }
 
             let mut source_headers = HeaderMap::new();
@@ -514,17 +474,10 @@ mod tests {
                     let error = policy
                         .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers))
                         .unwrap_err();
-                    match version {
-                        http::Version::HTTP_2 => assert!(
-                            matches!(error, AioductError::InvalidHeader(_)),
-                            "accepted native {version:?} {direction:?} trailer field {name}"
-                        ),
-                        http::Version::HTTP_3 => assert!(
-                            matches!(error, AioductError::Unsupported(_)),
-                            "did not fail closed for native {version:?} {direction:?} trailer field {name}"
-                        ),
-                        _ => unreachable!(),
-                    }
+                    assert!(
+                        matches!(error, AioductError::InvalidHeader(_)),
+                        "accepted native {version:?} {direction:?} trailer field {name}: {error:?}"
+                    );
                 }
             }
 
@@ -601,55 +554,56 @@ mod tests {
             },
         ];
 
-        let version = http::Version::HTTP_2;
-        for case in &cases {
-            for (direction, allowed) in [
-                (FieldDirection::Request, case.request_allowed),
-                (FieldDirection::Response, case.response_allowed),
-            ] {
-                let status =
-                    (direction == FieldDirection::Response).then_some(http::StatusCode::OK);
-                let mut trailers = HeaderMap::new();
-                trailers.insert(
-                    HeaderName::from_static(case.name),
-                    HeaderValue::from_static("value"),
-                );
+        for version in [http::Version::HTTP_2, http::Version::HTTP_3] {
+            for case in &cases {
+                for (direction, allowed) in [
+                    (FieldDirection::Request, case.request_allowed),
+                    (FieldDirection::Response, case.response_allowed),
+                ] {
+                    let status =
+                        (direction == FieldDirection::Response).then_some(http::StatusCode::OK);
+                    let mut trailers = HeaderMap::new();
+                    trailers.insert(
+                        HeaderName::from_static(case.name),
+                        HeaderValue::from_static("value"),
+                    );
 
-                let native = TrailerPolicy::capture_with_direction(
-                    &HeaderMap::new(),
-                    version,
-                    direction,
-                    status,
-                )
-                .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers.clone()));
-                assert_eq!(
-                    native.is_ok(),
-                    allowed,
-                    "unexpected native {version:?} {direction:?} result for {}: {native:?}",
-                    case.name
-                );
+                    let native = TrailerPolicy::capture_with_direction(
+                        &HeaderMap::new(),
+                        version,
+                        direction,
+                        status,
+                    )
+                    .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers.clone()));
+                    assert_eq!(
+                        native.is_ok(),
+                        allowed,
+                        "unexpected native {version:?} {direction:?} result for {}: {native:?}",
+                        case.name
+                    );
 
-                let mut translated = TrailerPolicy::capture_with_direction(
-                    &HeaderMap::new(),
-                    http::Version::HTTP_11,
-                    direction,
-                    status,
-                );
-                translated.merge(TrailerPolicy::capture_with_direction(
-                    &HeaderMap::new(),
-                    version,
-                    direction,
-                    status,
-                ));
-                let translated = translated
-                    .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers))
-                    .unwrap();
-                assert_eq!(
-                    translated.is_some(),
-                    allowed,
-                    "unexpected H1-to-{version:?} {direction:?} translation for {}",
-                    case.name
-                );
+                    let mut translated = TrailerPolicy::capture_with_direction(
+                        &HeaderMap::new(),
+                        http::Version::HTTP_11,
+                        direction,
+                        status,
+                    );
+                    translated.merge(TrailerPolicy::capture_with_direction(
+                        &HeaderMap::new(),
+                        version,
+                        direction,
+                        status,
+                    ));
+                    let translated = translated
+                        .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers))
+                        .unwrap();
+                    assert_eq!(
+                        translated.is_some(),
+                        allowed,
+                        "unexpected H1-to-{version:?} {direction:?} translation for {}",
+                        case.name
+                    );
+                }
             }
         }
     }
@@ -666,93 +620,80 @@ mod tests {
                 let error = policy
                     .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers))
                     .unwrap_err();
-                if version == http::Version::HTTP_3 {
-                    assert!(matches!(error, AioductError::Unsupported(_)), "{error:?}");
-                } else {
-                    assert!(
-                        error.to_string().contains("must not contain trailers"),
-                        "unexpected native {version:?} {status} trailer error: {error}"
-                    );
-                }
+                assert!(
+                    error.to_string().contains("must not contain trailers"),
+                    "unexpected native {version:?} {status} trailer error: {error}"
+                );
             }
         }
     }
 
     #[test]
-    fn h1_trailers_remain_sanitized_when_egress_policy_is_h2() {
-        let mut source_headers = HeaderMap::new();
-        source_headers.insert(CONNECTION, HeaderValue::from_static("x-initial-secret"));
-        let mut policy =
-            TrailerPolicy::capture_request_for_version(&source_headers, http::Version::HTTP_11);
-        policy.merge(TrailerPolicy::capture_request_for_version(
-            &HeaderMap::new(),
-            http::Version::HTTP_2,
-        ));
+    fn h1_trailers_remain_sanitized_when_egress_policy_is_h2_or_h3() {
+        for egress in [http::Version::HTTP_2, http::Version::HTTP_3] {
+            let mut source_headers = HeaderMap::new();
+            source_headers.insert(CONNECTION, HeaderValue::from_static("x-initial-secret"));
+            let mut policy =
+                TrailerPolicy::capture_request_for_version(&source_headers, http::Version::HTTP_11);
+            policy.merge(TrailerPolicy::capture_request_for_version(
+                &HeaderMap::new(),
+                egress,
+            ));
 
-        let mut trailers = HeaderMap::new();
-        trailers.insert(CONNECTION, HeaderValue::from_static("x-frame-secret"));
-        trailers.insert("x-initial-secret", HeaderValue::from_static("remove"));
-        trailers.insert("x-frame-secret", HeaderValue::from_static("remove"));
-        trailers.insert("keep-alive", HeaderValue::from_static("remove"));
-        trailers.insert("proxy-connection", HeaderValue::from_static("remove"));
-        trailers.insert("transfer-encoding", HeaderValue::from_static("chunked"));
-        trailers.insert("upgrade", HeaderValue::from_static("websocket"));
-        trailers.insert("http2-settings", HeaderValue::from_static("remove"));
-        trailers.insert(http::header::TE, HeaderValue::from_static("gzip"));
-        trailers.insert("x-checksum", HeaderValue::from_static("preserve"));
+            let mut trailers = HeaderMap::new();
+            trailers.insert(CONNECTION, HeaderValue::from_static("x-frame-secret"));
+            trailers.insert("x-initial-secret", HeaderValue::from_static("remove"));
+            trailers.insert("x-frame-secret", HeaderValue::from_static("remove"));
+            trailers.insert("keep-alive", HeaderValue::from_static("remove"));
+            trailers.insert("proxy-connection", HeaderValue::from_static("remove"));
+            trailers.insert("transfer-encoding", HeaderValue::from_static("chunked"));
+            trailers.insert("upgrade", HeaderValue::from_static("websocket"));
+            trailers.insert("http2-settings", HeaderValue::from_static("remove"));
+            trailers.insert(http::header::TE, HeaderValue::from_static("gzip"));
+            trailers.insert("x-checksum", HeaderValue::from_static("preserve"));
 
-        let trailers = policy
-            .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers))
-            .unwrap()
-            .unwrap()
-            .into_trailers()
-            .unwrap();
+            let trailers = policy
+                .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers))
+                .unwrap()
+                .unwrap()
+                .into_trailers()
+                .unwrap();
 
-        assert_eq!(trailers.len(), 1);
-        assert_eq!(trailers["x-checksum"], "preserve");
+            assert_eq!(trailers.len(), 1, "egress={egress:?}");
+            assert_eq!(trailers["x-checksum"], "preserve");
+        }
     }
 
     #[test]
-    fn h3_source_and_sink_trailers_fail_closed_before_sanitization() {
-        for (mut policy, context) in [
-            (
-                TrailerPolicy::capture_request_for_version(
-                    &HeaderMap::new(),
-                    http::Version::HTTP_3,
-                ),
-                "source",
-            ),
-            (
-                {
-                    let mut policy = TrailerPolicy::capture_request_for_version(
-                        &HeaderMap::new(),
-                        http::Version::HTTP_11,
-                    );
-                    policy.merge(TrailerPolicy::capture_request_for_version(
-                        &HeaderMap::new(),
-                        http::Version::HTTP_3,
-                    ));
-                    policy
-                },
-                "sink",
-            ),
-        ] {
-            policy.disallow_trailers();
-            let mut trailers = HeaderMap::new();
-            trailers.insert(
-                http::header::AUTHORIZATION,
-                HeaderValue::from_static("must-not-be-silently-removed"),
-            );
+    fn native_h3_source_still_rejects_forbidden_trailers_when_disallowed_while_h1_to_h3_drops() {
+        let mut native_h3 =
+            TrailerPolicy::capture_request_for_version(&HeaderMap::new(), http::Version::HTTP_3);
+        native_h3.disallow_trailers();
+        let mut forbidden = HeaderMap::new();
+        forbidden.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("must-not-be-silently-removed"),
+        );
+        let error = native_h3
+            .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(
+                forbidden.clone(),
+            ))
+            .unwrap_err();
+        assert!(matches!(error, AioductError::InvalidHeader(_)), "{error:?}");
 
-            let error = policy
-                .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers))
-                .unwrap_err();
-            assert!(
-                matches!(error, AioductError::Unsupported(_)),
-                "{context}: {error:?}"
-            );
-            assert!(error.to_string().contains("HTTP/3 request trailers"));
-        }
+        let mut h1_to_h3 =
+            TrailerPolicy::capture_request_for_version(&HeaderMap::new(), http::Version::HTTP_11);
+        h1_to_h3.merge(TrailerPolicy::capture_request_for_version(
+            &HeaderMap::new(),
+            http::Version::HTTP_3,
+        ));
+        h1_to_h3.disallow_trailers();
+        assert!(
+            h1_to_h3
+                .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(forbidden))
+                .unwrap()
+                .is_none()
+        );
     }
 
     //= references/rfc/rfc9110.txt#section-6.6.2
@@ -901,17 +842,26 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(TRAILER, HeaderValue::from_static("x-checksum"));
 
-        // Pooled H3 recovery onto fresh H2 must re-enable H2 request trailers.
+        // Pooled H3 selection preserves safe trailers (including undeclared),
+        // and recovery onto fresh H2 keeps strictness aligned with H2.
         let mut h1_to_h3_then_h2 = TrailerPolicy::capture(&headers);
         h1_to_h3_then_h2.defer_to_connection(&headers);
         h1_to_h3_then_h2.select_for_version(http::Version::HTTP_3);
+        assert_eq!(
+            h1_to_h3_then_h2.strict_protocol(),
+            Some(FieldProtocol::Http3)
+        );
         let mut h3_trailers = HeaderMap::new();
         h3_trailers.insert("x-checksum", HeaderValue::from_static("sha256=1"));
-        assert!(matches!(
-            h1_to_h3_then_h2
-                .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(h3_trailers)),
-            Err(AioductError::Unsupported(_))
-        ));
+        h3_trailers.insert("x-extra", HeaderValue::from_static("preserved-h3"));
+        let retained_h3 = h1_to_h3_then_h2
+            .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(h3_trailers))
+            .unwrap()
+            .unwrap()
+            .into_trailers()
+            .unwrap();
+        assert_eq!(retained_h3["x-checksum"], "sha256=1");
+        assert_eq!(retained_h3["x-extra"], "preserved-h3");
 
         h1_to_h3_then_h2.select_for_version(http::Version::HTTP_2);
         assert_eq!(
@@ -992,19 +942,40 @@ mod tests {
                 .is_some()
         );
 
-        // Native HTTP/3 inbound stays permanently unsupported even if
-        // `select_for_version(HTTP_2)` is invoked later.
+        // Native HTTP/3 inbound preserves safe trailers onto HTTP/2 and keeps
+        // strict H3 validation on HTTP/1.1 egress (declared-only).
         let mut native_h3 =
             TrailerPolicy::capture_request_for_version(&headers, http::Version::HTTP_3);
         native_h3.defer_to_connection(&headers);
         native_h3.select_for_version(http::Version::HTTP_2);
         let mut native_h3_trailers = HeaderMap::new();
         native_h3_trailers.insert("x-checksum", HeaderValue::from_static("sha256=4"));
-        assert!(matches!(
-            native_h3.sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(
-                native_h3_trailers
-            )),
-            Err(AioductError::Unsupported(_))
-        ));
+        native_h3_trailers.insert("x-extra", HeaderValue::from_static("ok"));
+        let retained_native_h3 = native_h3
+            .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(
+                native_h3_trailers,
+            ))
+            .unwrap()
+            .unwrap()
+            .into_trailers()
+            .unwrap();
+        assert_eq!(retained_native_h3["x-checksum"], "sha256=4");
+        assert_eq!(retained_native_h3["x-extra"], "ok");
+
+        native_h3.select_for_version(http::Version::HTTP_11);
+        assert_eq!(native_h3.strict_protocol(), Some(FieldProtocol::Http3));
+        let mut h3_to_h1_trailers = HeaderMap::new();
+        h3_to_h1_trailers.insert("x-checksum", HeaderValue::from_static("sha256=5"));
+        h3_to_h1_trailers.insert("x-undeclared", HeaderValue::from_static("drop"));
+        let retained_h3_h1 = native_h3
+            .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(
+                h3_to_h1_trailers,
+            ))
+            .unwrap()
+            .unwrap()
+            .into_trailers()
+            .unwrap();
+        assert_eq!(retained_h3_h1.len(), 1);
+        assert_eq!(retained_h3_h1["x-checksum"], "sha256=5");
     }
 }

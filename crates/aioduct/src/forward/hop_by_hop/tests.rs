@@ -911,33 +911,28 @@ fn every_downstream_protocol_rejects_payload_frames_for_bodyless_responses() {
 }
 
 #[test]
-fn every_downstream_protocol_rejects_native_h2_204_and_304_trailers() {
-    for protocol in [
-        HeaderProtocol::Http10,
-        HeaderProtocol::Http11,
-        HeaderProtocol::Http2,
-        HeaderProtocol::Http3,
-    ] {
-        for status in [http::StatusCode::NO_CONTENT, http::StatusCode::NOT_MODIFIED] {
-            let policy = ResponseHeaderPolicy::new(protocol, http::Method::GET, true, None);
-            let mut body_policy = policy
-                .sanitize(status, &mut HeaderMap::new(), Some(http::Version::HTTP_2))
-                .unwrap();
-            let mut trailers = HeaderMap::new();
-            trailers.insert("x-result", HeaderValue::from_static("must-reject"));
+fn every_downstream_protocol_rejects_native_h2_and_h3_204_and_304_trailers() {
+    for source_version in [http::Version::HTTP_2, http::Version::HTTP_3] {
+        for protocol in [
+            HeaderProtocol::Http10,
+            HeaderProtocol::Http11,
+            HeaderProtocol::Http2,
+            HeaderProtocol::Http3,
+        ] {
+            for status in [http::StatusCode::NO_CONTENT, http::StatusCode::NOT_MODIFIED] {
+                let policy = ResponseHeaderPolicy::new(protocol, http::Method::GET, true, None);
+                let mut body_policy = policy
+                    .sanitize(status, &mut HeaderMap::new(), Some(source_version))
+                    .unwrap();
+                let mut trailers = HeaderMap::new();
+                trailers.insert("x-result", HeaderValue::from_static("must-reject"));
 
-            let error = body_policy
-                .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers))
-                .unwrap_err();
-            if protocol == HeaderProtocol::Http3 {
-                assert!(
-                    error.to_string().contains("HTTP/3 response trailers"),
-                    "unexpected {protocol:?} {status} trailer error: {error}"
-                );
-            } else {
+                let error = body_policy
+                    .sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers))
+                    .unwrap_err();
                 assert!(
                     error.to_string().contains("must not contain trailers"),
-                    "unexpected {protocol:?} {status} trailer error: {error}"
+                    "unexpected {source_version:?}->{protocol:?} {status} trailer error: {error}"
                 );
             }
         }
@@ -1188,17 +1183,10 @@ fn bodyless_responses_strip_trailer_header_and_block_trailers_on_all_protocols()
             trailers.insert("x-checksum", HeaderValue::from_static("sha256=abc"));
             let result =
                 body_policy.sanitize_frame(http_body::Frame::<bytes::Bytes>::trailers(trailers));
-            if protocol == HeaderProtocol::Http3 {
-                assert!(
-                    matches!(result, Err(AioductError::Unsupported(_))),
-                    "{protocol:?} {method} {status}: {result:?}"
-                );
-            } else {
-                assert!(
-                    matches!(result, Ok(None)),
-                    "{protocol:?} {method} {status} forwarded trailers on bodyless response: {result:?}"
-                );
-            }
+            assert!(
+                matches!(result, Ok(None)),
+                "{protocol:?} {method} {status} forwarded trailers on bodyless response: {result:?}"
+            );
         }
     }
 }

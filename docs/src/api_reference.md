@@ -941,8 +941,9 @@ drives a synchronous host read.
 
 ## Trailers
 
-HTTP trailers are optional header fields sent after the body in chunked
-transfer encoding. They are available through three channels:
+HTTP trailers are optional header fields sent after the body in HTTP/1.1
+chunked transfer encoding, HTTP/2, or HTTP/3. They are available through three
+channels:
 
 ### Via the bytes stream
 

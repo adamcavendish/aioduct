@@ -1966,3 +1966,148 @@ fn request_stream_unknown_frame_skipped_bytes_bounded_and_reset_by_data() {
     assert!(s_ok.decode_next(&mut ok_input).unwrap().is_none());
     s_ok.finish().unwrap();
 }
+
+//= references/rfc/rfc9114.txt#section-4.1
+//= type=test
+//# Receipt of an invalid sequence of frames MUST be treated as a
+//# connection error of type H3_FRAME_UNEXPECTED.  In particular, a DATA
+//# frame before any HEADERS frame, or a HEADERS or DATA frame after the
+//# trailing HEADERS frame, is considered invalid.
+//
+//= references/rfc/rfc9114.txt#section-4.3
+//= type=test
+//# Pseudo-header fields MUST NOT appear in trailer
+//# sections.  Endpoints MUST treat a request or response that contains
+//# undefined or invalid pseudo-header fields as malformed.
+#[test]
+fn request_and_response_trailers_enforce_rfc9114_encoding_size_and_framing() {
+    use super::headers::{encode_request_trailers, validate_h3_request_trailers};
+    use crate::error::{AioductError, HttpProtocolError, HttpProtocolVersion};
+
+    // 1. Valid request trailers (including multi-value and sensitive fields)
+    //    encode to a single HEADERS frame and preserve NeverIndexed on decode.
+    let mut trailers = HeaderMap::new();
+    trailers.append("x-checksum", HeaderValue::from_static("sha256=abc"));
+    trailers.append("x-checksum", HeaderValue::from_static("sha256=def"));
+    let mut secret = HeaderValue::from_static("token-value");
+    secret.set_sensitive(true);
+    trailers.insert("x-secret-trailer", secret);
+
+    let exact_size: u64 = trailers
+        .iter()
+        .map(|(n, v)| (n.as_str().len() + v.len() + 32) as u64)
+        .sum();
+    validate_h3_request_trailers(&trailers, Some(exact_size)).unwrap();
+    let mut wire = encode_request_trailers(&trailers, Some(exact_size)).unwrap();
+    let mut dec = FrameDecoder::new();
+    let Some(FrameItem::Buffered {
+        frame_type: FRAME_HEADERS,
+        payload,
+    }) = dec
+        .decode_next(&mut wire, |_, len| {
+            Ok::<_, ()>(FrameAction::Buffer(len as usize))
+        })
+        .unwrap()
+    else {
+        panic!("expected encoded trailer HEADERS frame");
+    };
+    assert!(wire.is_empty());
+    let decoded = decode_response_trailers(&payload, &Method::POST, StatusCode::OK, exact_size)
+        .expect("encoded request trailers must decode cleanly");
+    let checksums: Vec<&[u8]> = decoded
+        .get_all("x-checksum")
+        .iter()
+        .map(HeaderValue::as_bytes)
+        .collect();
+    assert_eq!(checksums, vec![b"sha256=abc".as_slice(), b"sha256=def"]);
+    let decoded_secret = decoded.get("x-secret-trailer").unwrap();
+    assert_eq!(decoded_secret.as_bytes(), b"token-value");
+    assert!(
+        decoded_secret.is_sensitive(),
+        "sensitive request trailer must encode with QPACK NeverIndexed"
+    );
+
+    // 2. Peer SETTINGS_MAX_FIELD_SECTION_SIZE boundary enforcement.
+    let err = encode_request_trailers(&trailers, Some(exact_size - 1)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AioductError::HttpProtocol(HttpProtocolError::HeaderTooLarge {
+                version: Some(HttpProtocolVersion::Http3),
+                ..
+            })
+        ),
+        "expected H3 HeaderTooLarge, got {err:?}"
+    );
+
+    // 3. Empty trailers encode to [0x01, 0x02, 0x00, 0x00].
+    let empty_wire = encode_request_trailers(&HeaderMap::new(), Some(0)).unwrap();
+    assert_eq!(empty_wire.as_ref(), &[0x01, 0x02, 0x00, 0x00]);
+
+    // 4. Forbidden common, request-only, and connection-specific trailers fail.
+    for forbidden in [
+        "authorization",
+        "cookie",
+        "content-length",
+        "host",
+        "te",
+        "etag",
+        "accept-ranges",
+        "connection",
+        "http2-settings",
+    ] {
+        let mut bad = HeaderMap::new();
+        bad.insert(
+            http::header::HeaderName::from_static(forbidden),
+            HeaderValue::from_static("value"),
+        );
+        let err = encode_request_trailers(&bad, None).unwrap_err();
+        assert!(
+            matches!(err, AioductError::InvalidHeader(_)),
+            "forbidden request trailer `{forbidden}` should fail with InvalidHeader, got {err:?}"
+        );
+    }
+
+    // 5. Leading/trailing ASCII whitespace in trailer values is rejected.
+    let mut bad_ws = HeaderMap::new();
+    bad_ws.insert("x-note", HeaderValue::from_bytes(b" leading").unwrap());
+    assert!(matches!(
+        encode_request_trailers(&bad_ws, None),
+        Err(AioductError::InvalidHeader(_))
+    ));
+
+    // 6. Pseudo-header in response trailer section fails with H3_MESSAGE_ERROR.
+    let pseudo_trailer = encode_response_qpack(&[(b":status", b"200")]);
+    assert!(matches!(
+        decode_response_trailers(&pseudo_trailer, &Method::GET, StatusCode::OK, 4096),
+        Err(H3StreamRejection::Stream {
+            code: H3ErrorCode::H3_MESSAGE_ERROR,
+            ..
+        })
+    ));
+
+    // 7. Second HEADERS frame after trailing HEADERS fails with H3_FRAME_UNEXPECTED.
+    let mut stream = ResponseStream::new(Method::GET, 4096);
+    let mut two_trailers = encode_headers_frame(&encode_response_qpack(&[(b":status", b"200")]))
+        .unwrap()
+        .to_vec();
+    two_trailers.extend_from_slice(
+        &encode_headers_frame(&encode_response_qpack(&[(b"x-one", b"1")])).unwrap(),
+    );
+    two_trailers.extend_from_slice(
+        &encode_headers_frame(&encode_response_qpack(&[(b"x-two", b"2")])).unwrap(),
+    );
+    let mut buf = Bytes::from(two_trailers);
+    assert!(matches!(
+        stream.decode_next(&mut buf).unwrap(),
+        Some(ResponseEvent::Head(_))
+    ));
+    assert!(matches!(
+        stream.decode_next(&mut buf).unwrap(),
+        Some(ResponseEvent::Trailers(_))
+    ));
+    assert!(matches!(
+        stream.decode_next(&mut buf),
+        Err(H3StreamRejection::Connection(c)) if c.code == H3ErrorCode::H3_FRAME_UNEXPECTED
+    ));
+}
