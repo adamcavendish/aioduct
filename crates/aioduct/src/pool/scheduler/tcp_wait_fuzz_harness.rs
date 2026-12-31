@@ -884,7 +884,7 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
                         .race::<FuzzRuntime, _, _>(
                             &mut pending.active,
                             dl,
-                            obs.as_deref(),
+                            obs.as_deref().map(|o| o as &dyn ConnectAttemptObserver),
                             move |observe| {
                                 sink.borrow_mut().push(observe);
                             },

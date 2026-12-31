@@ -7,6 +7,7 @@ use std::future::{Future, pending};
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV6, UdpSocket};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use aioduct_test_server::h3::H3RequestStream;
 use bytes::{Buf, Bytes};
@@ -125,7 +126,7 @@ impl Service {
 
     async fn connect(
         &self,
-        on_quic_complete: impl FnOnce(),
+        on_quic_complete: impl FnOnce() + Send,
     ) -> (Option<Connection>, aioduct_test_server::h3::Connection) {
         let TcpAdmission::Dial(mut dials, mut active) = next(self.pool(), &self.key).await else {
             panic!("expected a fresh H3 dial");
@@ -337,7 +338,7 @@ async fn tokio_h3_reservation_ignores_ipv6_flowinfo_but_requires_the_same_scope_
         };
         // Only an authorized address reaches route validation. Stop there so
         // the test needs neither a link-local interface nor an IPv6 socket.
-        let checked = Cell::new(false);
+        let checked = AtomicBool::new(false);
         let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
             &endpoints,
             &mut dials,
@@ -347,7 +348,7 @@ async fn tokio_h3_reservation_ignores_ipv6_flowinfo_but_requires_the_same_scope_
                 addrs: &[peer.into()],
                 server_name: "service.test",
                 is_current: || {
-                    checked.set(true);
+                    checked.store(true, Ordering::Relaxed);
                     false
                 },
             },
@@ -358,7 +359,7 @@ async fn tokio_h3_reservation_ignores_ipv6_flowinfo_but_requires_the_same_scope_
         .await
         .unwrap();
         assert!(result.is_none());
-        assert_eq!(checked.get(), matches, "{peer:?}");
+        assert_eq!(checked.load(Ordering::Relaxed), matches, "{peer:?}");
         assert_eq!(pool.snapshot().connections, 0);
     }
 }

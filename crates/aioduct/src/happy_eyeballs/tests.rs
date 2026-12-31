@@ -38,10 +38,10 @@ async fn connect_happy_eyeballs<R: crate::runtime::RuntimePoll, C: ConnectorSend
     addrs: &[SocketAddr],
     local: Option<IpAddr>,
 ) -> io::Result<(C::Stream, SocketAddr)> {
-    race::<R, _, _, _, _>(
+    race_send::<R, _, _, _, _>(
         addrs,
         TransportKind::Tcp,
-        None::<&CandidateRecords>,
+        None,
         test_ticket,
         |ticket, addr, started| async move {
             let ticket = ticket.with_start(started);
@@ -65,7 +65,7 @@ async fn connect_happy_eyeballs_local<
     race::<R, _, _, _, _>(
         addrs,
         TransportKind::Tcp,
-        None::<&CandidateRecords>,
+        None,
         test_ticket,
         |ticket, addr, started| async move {
             let ticket = ticket.with_start(started);
@@ -1334,7 +1334,7 @@ async fn tokio_middleware_failure_cannot_overtake_the_first_poll_receipt() {
     let race = race::<crate::runtime::TokioRuntime, _, _, _, _>(
         &addrs,
         TransportKind::Tcp,
-        None::<&CandidateRecords>,
+        None,
         || std::future::ready(Ok(())),
         |(), addr, started| {
             // The supervisor owns the first poll, but its middleware
@@ -1455,7 +1455,7 @@ fn check_minimum_spacing<R: RuntimeCompletion>(
         let mut fut = pin!(race::<R, _, (), _, _>(
             &addrs,
             TransportKind::Tcp,
-            None::<&CandidateRecords>,
+            None,
             || std::future::ready(Ok(())),
             |(), _, started| {
                 started.observe(async {
@@ -2145,10 +2145,10 @@ async fn race_scripted_send<R: crate::runtime::RuntimePoll>(
     addrs: &[SocketAddr],
     records: Option<&CandidateRecords>,
 ) -> Result<(DummyStream, SocketAddr), AioductError> {
-    race::<R, _, _, _, _>(
+    race_send::<R, _, _, _, _>(
         addrs,
         TransportKind::Tcp,
-        records,
+        records.map(|r| r as &dyn ConnectAttemptObserver),
         test_ticket,
         |ticket, addr, started| async move {
             let ticket = ticket.with_start(started);
@@ -2170,7 +2170,7 @@ async fn race_scripted_local<R: crate::runtime::RuntimeLocal>(
     race::<R, _, _, _, _>(
         addrs,
         TransportKind::Tcp,
-        records,
+        records.map(|r| r as &dyn ConnectAttemptObserver),
         test_ticket,
         |ticket, addr, started| async move {
             let ticket = ticket.with_start(started);

@@ -46,7 +46,7 @@ impl Drop for EstablishmentScope {
 }
 
 /// Candidate events shared by the TCP and QUIC transport races.
-pub(crate) trait ConnectAttemptObserver {
+pub(crate) trait ConnectAttemptObserver: Sync {
     fn connect_attempts_enabled(&self) -> bool {
         true
     }
@@ -56,21 +56,12 @@ pub(crate) trait ConnectAttemptObserver {
     fn connect_attempt_failed(&self, attempt: ConnectAttempt, error: &AioductError);
     fn connect_attempt_cancelled(&self, attempt: ConnectAttempt);
 
-    fn connect_attempt_scope(
-        &self,
-        attempt: ConnectAttempt,
-    ) -> Option<ConnectAttemptScope<'_, Self>>
+    #[cfg(feature = "__fuzz")]
+    fn connect_attempt_scope(&self, attempt: ConnectAttempt) -> Option<ConnectAttemptScope<'_>>
     where
         Self: Sized,
     {
-        self.connect_attempts_enabled().then(|| {
-            self.connect_attempt_started(attempt);
-            ConnectAttemptScope {
-                observer: self,
-                attempt,
-                completed: false,
-            }
-        })
+        ConnectAttemptScope::open(self, attempt)
     }
 }
 
@@ -128,13 +119,27 @@ impl ConnectAttemptObserver for ConnectionObservationOwner {
 
 /// A connection-local candidate scope whose drop means that the candidate was
 /// cancelled before its underlying connect completed.
-pub(crate) struct ConnectAttemptScope<'a, T: ConnectAttemptObserver> {
-    observer: &'a T,
+pub(crate) struct ConnectAttemptScope<'a> {
+    observer: &'a dyn ConnectAttemptObserver,
     attempt: ConnectAttempt,
     completed: bool,
 }
 
-impl<T: ConnectAttemptObserver> ConnectAttemptScope<'_, T> {
+impl<'a> ConnectAttemptScope<'a> {
+    pub(crate) fn open(
+        observer: &'a dyn ConnectAttemptObserver,
+        attempt: ConnectAttempt,
+    ) -> Option<Self> {
+        observer.connect_attempts_enabled().then(|| {
+            observer.connect_attempt_started(attempt);
+            Self {
+                observer,
+                attempt,
+                completed: false,
+            }
+        })
+    }
+
     pub(crate) fn succeeded(&mut self) {
         if !self.completed {
             self.completed = true;
@@ -150,7 +155,7 @@ impl<T: ConnectAttemptObserver> ConnectAttemptScope<'_, T> {
     }
 }
 
-impl<T: ConnectAttemptObserver> Drop for ConnectAttemptScope<'_, T> {
+impl Drop for ConnectAttemptScope<'_> {
     fn drop(&mut self) {
         if !self.completed {
             self.completed = true;

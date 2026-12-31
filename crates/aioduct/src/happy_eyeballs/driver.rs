@@ -1,6 +1,7 @@
 //! Thin multi-runtime async driver over [`HappyEyeballsMachine`].
 //!
-//! Bridges runtime monotonic clocks ([`MonoClock`], [`SleepUntilMono`]),
+//! Bridges runtime monotonic clocks ([`MonoClock`],
+//! [`crate::runtime::time::SleepUntilMono`]),
 //! supervised transport start receipts ([`AttemptStart`], [`PendingTcp`]),
 //! lazy `allow_parallel` gating, capacity admission, and connect-attempt
 //! observability onto the pure synchronous state machine.
@@ -13,9 +14,10 @@ use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::pin::{Pin, pin};
 use std::sync::{Arc, OnceLock};
-use std::task::Poll;
+use std::task::{Context, Poll};
 
 use futures_channel::oneshot;
+use futures_util::future::Either;
 
 use super::machine::{
     AdmissionOutcome, AttemptOutcome, HAPPY_EYEBALLS_DELAY, HappyEyeballsAction,
@@ -23,9 +25,10 @@ use super::machine::{
 };
 use crate::core::time::MonoTime;
 use crate::error::AioductError;
-use crate::observer::{ConnectAttempt, ConnectAttemptObserver, TransportKind};
-use crate::runtime::RuntimeCompletion;
-use crate::runtime::time::{MonoClock, SleepUntilMono};
+use crate::mode::{LocalMode, SendMode};
+use crate::observer::{ConnectAttempt, ConnectAttemptObserver, ConnectAttemptScope, TransportKind};
+use crate::runtime::time::MonoClock;
+use crate::runtime::{RuntimeCompletion, RuntimePoll};
 
 enum AttemptStartState {
     Unobserved,
@@ -212,13 +215,17 @@ pub(crate) enum Admission<A> {
     Reroute,
 }
 
+fn always_current() -> bool {
+    true
+}
+
 /// An address waiting for a physical slot must never stall a viable dial.
 /// Only one admission can be pending per race. Start the stagger for the
 /// following address when the preceding address actually gets a slot.
 pub(crate) async fn race<R, A, T, Reserve, Dial>(
     addrs: &[SocketAddr],
     kind: TransportKind,
-    observer: Option<&impl ConnectAttemptObserver>,
+    observer: Option<&dyn ConnectAttemptObserver>,
     reserve: impl Fn() -> Reserve,
     connect: impl Fn(A, SocketAddr, AttemptStart) -> Dial,
 ) -> Result<(T, SocketAddr), AioductError>
@@ -228,7 +235,30 @@ where
     Dial: Future<Output = Result<T, AioductError>>,
 {
     Ok(
-        race_while::<R, _, _, _, _>(addrs, kind, observer, reserve, || true, connect)
+        race_while::<R, _, _, _, _>(addrs, kind, observer, reserve, always_current, connect)
+            .await?
+            .unwrap_or_else(|| unreachable!("unconditional dial admission")),
+    )
+}
+
+/// [`SendMode`] variant of [`race`] keeping the returned future `Send` while
+/// erasing multi-candidate closures and futures behind `dyn Future + Send`.
+pub(crate) async fn race_send<R, A, T, Reserve, Dial>(
+    addrs: &[SocketAddr],
+    kind: TransportKind,
+    observer: Option<&dyn ConnectAttemptObserver>,
+    reserve: impl Fn() -> Reserve + Send + Sync,
+    connect: impl Fn(A, SocketAddr, AttemptStart) -> Dial + Send + Sync,
+) -> Result<(T, SocketAddr), AioductError>
+where
+    R: RuntimePoll,
+    A: Send,
+    T: Send,
+    Reserve: Future<Output = io::Result<A>> + Send,
+    Dial: Future<Output = Result<T, AioductError>> + Send,
+{
+    Ok(
+        race_while_send::<R, _, _, _, _>(addrs, kind, observer, reserve, always_current, connect)
             .await?
             .unwrap_or_else(|| unreachable!("unconditional dial admission")),
     )
@@ -239,7 +269,7 @@ where
 pub(crate) async fn race_while<R, A, T, Reserve, Dial>(
     addrs: &[SocketAddr],
     kind: TransportKind,
-    observer: Option<&impl ConnectAttemptObserver>,
+    observer: Option<&dyn ConnectAttemptObserver>,
     reserve: impl Fn() -> Reserve,
     route_is_current: impl Fn() -> bool,
     connect: impl Fn(A, SocketAddr, AttemptStart) -> Dial,
@@ -261,22 +291,67 @@ where
     .await
 }
 
+#[derive(Clone, Copy)]
+struct AttemptContext<'a> {
+    observer: Option<&'a dyn ConnectAttemptObserver>,
+    kind: TransportKind,
+    addr: SocketAddr,
+    index: usize,
+}
+
+async fn run_classified_attempt<A, T, Dial>(
+    ctx: AttemptContext<'_>,
+    slot: A,
+    started: AttemptStart,
+    route_is_current: impl Fn() -> bool,
+    connect: impl Fn(A, SocketAddr, AttemptStart) -> Dial,
+    classify_error: fn(AioductError) -> Attempt<T>,
+) -> Attempt<T>
+where
+    Dial: Future<Output = Result<T, AioductError>>,
+{
+    if !route_is_current() {
+        return Attempt::Reroute;
+    }
+    match observed(ctx.observer, ctx.kind, ctx.addr, None, ctx.index, async {
+        connect(slot, ctx.addr, started).await
+    })
+    .await
+    {
+        Ok(stream) => Attempt::Connected(stream),
+        Err(error) => classify_error(error),
+    }
+}
+
+fn select_winner<T>(
+    observer: Option<&dyn ConnectAttemptObserver>,
+    kind: TransportKind,
+    winner: Option<(T, SocketAddr, usize)>,
+) -> Option<(T, SocketAddr)> {
+    winner.map(|(stream, addr, index)| {
+        selected(observer, kind, addr, None, index);
+        (stream, addr)
+    })
+}
+
 /// Variant of [`race_while`] where the transport adapter classifies each failed
 /// attempt as [`Attempt::Fatal`] or [`Attempt::RetryableFailure`].
 pub(crate) async fn race_while_classified<R, A, T, Reserve, Dial>(
     addrs: &[SocketAddr],
     kind: TransportKind,
-    observer: Option<&impl ConnectAttemptObserver>,
+    observer: Option<&dyn ConnectAttemptObserver>,
     reserve: impl Fn() -> Reserve,
     route_is_current: impl Fn() -> bool,
     connect: impl Fn(A, SocketAddr, AttemptStart) -> Dial,
-    classify_error: impl Fn(AioductError) -> Attempt<T>,
+    classify_error: fn(AioductError) -> Attempt<T>,
 ) -> Result<Option<(T, SocketAddr)>, AioductError>
 where
     R: RuntimeCompletion,
     Reserve: Future<Output = io::Result<A>>,
     Dial: Future<Output = Result<T, AioductError>>,
 {
+    let route_is_current = &route_is_current;
+    let connect = &connect;
     race_candidates::<R, _, _, _, _, _>(
         MonoClock::for_runtime::<R>(),
         addrs,
@@ -284,31 +359,98 @@ where
         ready(()),
         |_| async { reserve().await.map(Admission::Ready) },
         |slot, addr, index, started| {
-            let route_is_current = &route_is_current;
-            let connect = &connect;
-            let classify_error = &classify_error;
-            ControlFlow::Continue(async move {
-                if !route_is_current() {
-                    return Attempt::Reroute;
-                }
-                match observed(observer, kind, addr, None, index, async {
-                    connect(slot, addr, started).await
-                })
-                .await
-                {
-                    Ok(stream) => Attempt::Connected(stream),
-                    Err(error) => classify_error(error),
-                }
-            })
+            ControlFlow::Continue(run_classified_attempt(
+                AttemptContext {
+                    observer,
+                    kind,
+                    addr,
+                    index,
+                },
+                slot,
+                started,
+                route_is_current,
+                connect,
+                classify_error,
+            ))
         },
     )
     .await
-    .map(|winner| {
-        winner.map(|(stream, addr, index)| {
-            selected(observer, kind, addr, None, index);
-            (stream, addr)
-        })
-    })
+    .map(|winner| select_winner(observer, kind, winner))
+}
+
+/// [`SendMode`] variant of [`race_while`] keeping the returned future `Send`.
+pub(crate) async fn race_while_send<R, A, T, Reserve, Dial>(
+    addrs: &[SocketAddr],
+    kind: TransportKind,
+    observer: Option<&dyn ConnectAttemptObserver>,
+    reserve: impl Fn() -> Reserve + Send + Sync,
+    route_is_current: impl Fn() -> bool + Send + Sync,
+    connect: impl Fn(A, SocketAddr, AttemptStart) -> Dial + Send + Sync,
+) -> Result<Option<(T, SocketAddr)>, AioductError>
+where
+    R: RuntimePoll,
+    A: Send,
+    T: Send,
+    Reserve: Future<Output = io::Result<A>> + Send,
+    Dial: Future<Output = Result<T, AioductError>> + Send,
+{
+    race_while_classified_send::<R, _, _, _, _>(
+        addrs,
+        kind,
+        observer,
+        reserve,
+        route_is_current,
+        connect,
+        Attempt::RetryableFailure,
+    )
+    .await
+}
+
+/// [`SendMode`] variant of [`race_while_classified`] keeping the returned
+/// future `Send`.
+pub(crate) async fn race_while_classified_send<R, A, T, Reserve, Dial>(
+    addrs: &[SocketAddr],
+    kind: TransportKind,
+    observer: Option<&dyn ConnectAttemptObserver>,
+    reserve: impl Fn() -> Reserve + Send + Sync,
+    route_is_current: impl Fn() -> bool + Send + Sync,
+    connect: impl Fn(A, SocketAddr, AttemptStart) -> Dial + Send + Sync,
+    classify_error: fn(AioductError) -> Attempt<T>,
+) -> Result<Option<(T, SocketAddr)>, AioductError>
+where
+    R: RuntimePoll,
+    A: Send,
+    T: Send,
+    Reserve: Future<Output = io::Result<A>> + Send,
+    Dial: Future<Output = Result<T, AioductError>> + Send,
+{
+    let route_is_current = &route_is_current;
+    let reserve_ref = &reserve;
+    let connect_ref = &connect;
+    race_candidates_send::<R, _, _, _, _, _>(
+        MonoClock::for_runtime::<R>(),
+        addrs,
+        &mut None,
+        ready(()),
+        move |_| async move { reserve_ref().await.map(Admission::Ready) },
+        move |slot, addr, index, started| {
+            ControlFlow::Continue(run_classified_attempt(
+                AttemptContext {
+                    observer,
+                    kind,
+                    addr,
+                    index,
+                },
+                slot,
+                started,
+                route_is_current,
+                connect_ref,
+                classify_error,
+            ))
+        },
+    )
+    .await
+    .map(|winner| select_winner(observer, kind, winner))
 }
 
 fn candidate(
@@ -328,7 +470,7 @@ fn candidate(
 
 /// Report only the transport handed off by the race, after releasing losers.
 pub(crate) fn selected(
-    observer: Option<&impl ConnectAttemptObserver>,
+    observer: Option<&dyn ConnectAttemptObserver>,
     kind: TransportKind,
     addr: SocketAddr,
     generation: Option<u64>,
@@ -347,7 +489,7 @@ pub(crate) fn selected(
 /// The connection attempt sequence must fit the observer's 32-bit counter.
 #[must_use = "dropping the attempt cancels it without polling the transport"]
 pub(crate) fn observed<T>(
-    observer: Option<&impl ConnectAttemptObserver>,
+    observer: Option<&dyn ConnectAttemptObserver>,
     kind: TransportKind,
     addr: SocketAddr,
     generation: Option<u64>,
@@ -355,7 +497,7 @@ pub(crate) fn observed<T>(
     connect: impl Future<Output = Result<T, AioductError>>,
 ) -> impl Future<Output = Result<T, AioductError>> {
     let mut scope = observer.and_then(|observer| {
-        observer.connect_attempt_scope(candidate(kind, addr, generation, index))
+        ConnectAttemptScope::open(observer, candidate(kind, addr, generation, index))
     });
     async move {
         let result = connect.await;
@@ -387,15 +529,19 @@ fn map_terminal_outcome<T, M>(
     }
 }
 
-fn finish_single_or_empty<T, M>(
+#[inline(never)]
+fn finish_single_or_empty_meta<M: Copy + Into<SocketAddr>>(
     machine: &mut HappyEyeballsMachine<M>,
     failure: &mut Option<AioductError>,
-    winning_stream: Option<(usize, T)>,
-) -> Result<Option<(T, M, usize)>, AioductError> {
+) -> Result<Option<(M, usize)>, AioductError> {
     match machine.poll_action() {
         Some(HappyEyeballsAction::Finish(outcome)) => {
             *failure = machine.take_last_failure();
-            map_terminal_outcome(outcome, winning_stream)
+            match outcome {
+                RaceOutcome::Winner { id, member } => Ok(Some((member, id))),
+                RaceOutcome::Reroute => Ok(None),
+                RaceOutcome::Failed(error) => Err(error),
+            }
         }
         _ => {
             debug_assert!(false, "single-candidate machine stalled without Finish");
@@ -404,15 +550,120 @@ fn finish_single_or_empty<T, M>(
     }
 }
 
+#[inline(never)]
+fn single_start<M: Copy + Into<SocketAddr>>(
+    first: Option<M>,
+    failure: &mut Option<AioductError>,
+) -> Result<Option<(HappyEyeballsMachine<M>, usize, M)>, AioductError> {
+    // Empty and single-candidate races never arm stagger or spacing timers, so
+    // `MonoTime::ZERO` avoids redundant clock reads on the hot path while
+    // `AttemptStart::for_clock(clock)` keeps `PendingTcp` and `fallback_clock`
+    // anchored to the caller's shared `MonoClock`.
+    let mut machine = HappyEyeballsMachine::new(first.as_slice());
+    machine.handle_event(HappyEyeballsEvent::Start {
+        now: MonoTime::ZERO,
+    });
+    match machine.poll_action() {
+        Some(HappyEyeballsAction::Admit { id, member }) => Ok(Some((machine, id, member))),
+        Some(HappyEyeballsAction::Finish(outcome)) => {
+            *failure = machine.take_last_failure();
+            match outcome {
+                RaceOutcome::Reroute => Ok(None),
+                RaceOutcome::Failed(error) => Err(error),
+                RaceOutcome::Winner { .. } => {
+                    debug_assert!(false, "unexpected Winner before admit");
+                    Ok(None)
+                }
+            }
+        }
+        _ => {
+            debug_assert!(false, "unexpected initial single-candidate action");
+            Ok(None)
+        }
+    }
+}
+
+#[inline(never)]
+fn single_after_admit<M: Copy + Into<SocketAddr>>(
+    machine: &mut HappyEyeballsMachine<M>,
+    id: usize,
+    outcome: AdmissionOutcome,
+    failure: &mut Option<AioductError>,
+) -> Result<Option<M>, AioductError> {
+    machine.handle_event(HappyEyeballsEvent::Admitted {
+        id,
+        outcome,
+        now: MonoTime::ZERO,
+    });
+    match machine.poll_action() {
+        Some(HappyEyeballsAction::StartAttempt {
+            id: start_id,
+            member: start_member,
+            observe_start,
+        }) => {
+            debug_assert_eq!(start_id, id);
+            debug_assert!(!observe_start);
+            Ok(Some(start_member))
+        }
+        Some(HappyEyeballsAction::Finish(outcome)) => {
+            *failure = machine.take_last_failure();
+            match outcome {
+                RaceOutcome::Reroute => Ok(None),
+                RaceOutcome::Failed(error) => Err(error),
+                RaceOutcome::Winner { .. } => {
+                    debug_assert!(false, "unexpected Winner without attempt");
+                    Ok(None)
+                }
+            }
+        }
+        _ => {
+            debug_assert!(false, "unexpected post-admit single-candidate action");
+            Ok(None)
+        }
+    }
+}
+
+#[inline(never)]
+fn single_immediate_win<M: Copy + Into<SocketAddr>>(
+    machine: &mut HappyEyeballsMachine<M>,
+    id: usize,
+    failure: &mut Option<AioductError>,
+) -> Result<Option<(M, usize)>, AioductError> {
+    machine.handle_event(HappyEyeballsEvent::ImmediateWin { id });
+    finish_single_or_empty_meta(machine, failure)
+}
+
+#[inline(never)]
+fn single_after_attempt<M: Copy + Into<SocketAddr>>(
+    machine: &mut HappyEyeballsMachine<M>,
+    id: usize,
+    outcome: AttemptOutcome,
+    failure: &mut Option<AioductError>,
+) -> Result<Option<(M, usize)>, AioductError> {
+    machine.handle_event(HappyEyeballsEvent::AttemptCompleted {
+        id,
+        outcome,
+        now: MonoTime::ZERO,
+    });
+    finish_single_or_empty_meta(machine, failure)
+}
+
+fn assert_runtime_fn<R: RuntimeCompletion>(clock: MonoClock) {
+    clock.assert_runtime::<R>();
+}
+
 /// Zero-allocation driver for empty and single-candidate races through
 /// [`HappyEyeballsMachine`].
 ///
-/// Linearized so neither the admitted slot `A` nor the winning transport `T`
-/// is retained across `.await` suspension points.
+/// Machine transitions stay in `M`-only `#[inline(never)]` helpers so per-caller
+/// monomorphization only polls `reserve` and `dial` without duplicating state
+/// machine dispatch, while keeping `A` and `T` out of suspended async states.
 async fn race_single_or_empty<M, A, T, Reserve, Dial>(
     clock: MonoClock,
-    addrs: &[M],
+    first: Option<M>,
     failure: &mut Option<AioductError>,
+    assert_runtime: fn(MonoClock),
+    allow_parallel: impl Future<Output = ()>,
     reserve: impl FnOnce(M) -> Reserve,
     dial: impl FnOnce(A, M, usize, AttemptStart) -> ControlFlow<T, Dial>,
 ) -> Result<Option<(T, M, usize)>, AioductError>
@@ -421,25 +672,11 @@ where
     Reserve: Future<Output = io::Result<Admission<A>>>,
     Dial: Future<Output = Attempt<T>>,
 {
-    // Empty and single-candidate races never arm stagger or spacing timers, so
-    // `MonoTime::ZERO` avoids redundant clock reads on the hot path while
-    // `AttemptStart::for_clock(clock)` keeps `PendingTcp` and `fallback_clock`
-    // anchored to the caller's shared `MonoClock`.
-    let mut machine = HappyEyeballsMachine::new(addrs);
-    machine.handle_event(HappyEyeballsEvent::Start {
-        now: MonoTime::ZERO,
-    });
-
-    let (id, member) = match machine.poll_action() {
-        Some(HappyEyeballsAction::Admit { id, member }) => (id, member),
-        Some(HappyEyeballsAction::Finish(outcome)) => {
-            *failure = machine.take_last_failure();
-            return map_terminal_outcome(outcome, None);
-        }
-        _ => {
-            debug_assert!(false, "unexpected initial single-candidate action");
-            return Ok(None);
-        }
+    assert_runtime(clock);
+    *failure = None;
+    drop(allow_parallel);
+    let Some((mut machine, id, member)) = single_start(first, failure)? else {
+        return Ok(None);
     };
 
     let (outcome, slot) = match reserve(member).await {
@@ -448,55 +685,83 @@ where
         Ok(Admission::Reroute) => (AdmissionOutcome::Reroute, None),
         Err(error) => (AdmissionOutcome::Failed(error.into()), None),
     };
-    machine.handle_event(HappyEyeballsEvent::Admitted {
-        id,
-        outcome,
-        now: MonoTime::ZERO,
-    });
-
-    let attempt = match machine.poll_action() {
-        Some(HappyEyeballsAction::StartAttempt {
-            id: start_id,
-            member: start_member,
-            observe_start,
-        }) => {
-            debug_assert_eq!(start_id, id);
-            debug_assert!(!observe_start);
-            let Some(slot) = slot else {
-                debug_assert!(false, "StartAttempt without matching admitted slot");
-                return Ok(None);
-            };
-            match dial(slot, start_member, start_id, AttemptStart::for_clock(clock)) {
-                ControlFlow::Break(ready) => {
-                    machine.handle_event(HappyEyeballsEvent::ImmediateWin { id: start_id });
-                    return finish_single_or_empty(&mut machine, failure, Some((start_id, ready)));
-                }
-                ControlFlow::Continue(attempt) => attempt,
-            }
+    let Some(start_member) = single_after_admit(&mut machine, id, outcome, failure)? else {
+        return Ok(None);
+    };
+    let Some(slot) = slot else {
+        debug_assert!(false, "StartAttempt without matching admitted slot");
+        return Ok(None);
+    };
+    let attempt = match dial(slot, start_member, id, AttemptStart::for_clock(clock)) {
+        ControlFlow::Break(ready) => {
+            return Ok(single_immediate_win(&mut machine, id, failure)?
+                .map(|(member, win_id)| (ready, member, win_id)));
         }
-        Some(HappyEyeballsAction::Finish(outcome)) => {
-            *failure = machine.take_last_failure();
-            return map_terminal_outcome(outcome, None);
-        }
-        _ => {
-            debug_assert!(false, "unexpected post-admit single-candidate action");
-            return Ok(None);
-        }
+        ControlFlow::Continue(attempt) => attempt,
     };
 
     let (outcome, stream) = match attempt.await {
-        Attempt::Connected(stream) => (AttemptOutcome::Connected, Some((id, stream))),
+        Attempt::Connected(stream) => (AttemptOutcome::Connected, Some(stream)),
         Attempt::SkipMember => (AttemptOutcome::SkipMember, None),
         Attempt::Reroute => (AttemptOutcome::Reroute, None),
         Attempt::RetryableFailure(error) => (AttemptOutcome::RetryableFailure(error), None),
         Attempt::Fatal(error) => (AttemptOutcome::Fatal(error), None),
     };
-    machine.handle_event(HappyEyeballsEvent::AttemptCompleted {
-        id,
-        outcome,
-        now: MonoTime::ZERO,
-    });
-    finish_single_or_empty(&mut machine, failure, stream)
+    let Some((member, win_id)) = single_after_attempt(&mut machine, id, outcome, failure)? else {
+        return Ok(None);
+    };
+    let Some(stream) = stream else {
+        debug_assert!(false, "Winner without matching stream");
+        return Ok(None);
+    };
+    Ok(Some((stream, member, win_id)))
+}
+
+trait RaceMode {
+    type AllowParallel<'a>: Future<Output = ()> + Unpin + 'a;
+    type SleepFuture: Future<Output = ()> + Unpin + 'static;
+    type ReserveFuture<'a, A: 'a>: Future<Output = io::Result<Admission<A>>> + Unpin + 'a;
+    type DialFuture<'a, T: 'a>: Future<Output = Attempt<T>> + Unpin + 'a;
+    type ReserveFn<'a, M: 'a, A: 'a>: FnMut(M) -> Self::ReserveFuture<'a, A> + Unpin + 'a;
+    type DialFn<'a, M: 'a, A: 'a, T: 'a>: FnMut(A, M, usize, AttemptStart) -> ControlFlow<T, Self::DialFuture<'a, T>>
+        + Unpin
+        + 'a;
+}
+
+impl RaceMode for SendMode {
+    type AllowParallel<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+    type SleepFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+    type ReserveFuture<'a, A: 'a> =
+        Pin<Box<dyn Future<Output = io::Result<Admission<A>>> + Send + 'a>>;
+    type DialFuture<'a, T: 'a> = Pin<Box<dyn Future<Output = Attempt<T>> + Send + 'a>>;
+    type ReserveFn<'a, M: 'a, A: 'a> = Box<dyn FnMut(M) -> Self::ReserveFuture<'a, A> + Send + 'a>;
+    type DialFn<'a, M: 'a, A: 'a, T: 'a> = Box<
+        dyn FnMut(A, M, usize, AttemptStart) -> ControlFlow<T, Self::DialFuture<'a, T>> + Send + 'a,
+    >;
+}
+
+impl RaceMode for LocalMode {
+    type AllowParallel<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
+    type SleepFuture = Pin<Box<dyn Future<Output = ()>>>;
+    type ReserveFuture<'a, A: 'a> = Pin<Box<dyn Future<Output = io::Result<Admission<A>>> + 'a>>;
+    type DialFuture<'a, T: 'a> = Pin<Box<dyn Future<Output = Attempt<T>> + 'a>>;
+    type ReserveFn<'a, M: 'a, A: 'a> = Box<dyn FnMut(M) -> Self::ReserveFuture<'a, A> + 'a>;
+    type DialFn<'a, M: 'a, A: 'a, T: 'a> =
+        Box<dyn FnMut(A, M, usize, AttemptStart) -> ControlFlow<T, Self::DialFuture<'a, T>> + 'a>;
+}
+
+fn sleep_until_send<R: RuntimePoll>(
+    clock: MonoClock,
+    target: MonoTime,
+) -> <SendMode as RaceMode>::SleepFuture {
+    Box::pin(clock.sleep_until::<R>(target))
+}
+
+fn sleep_until_local<R: RuntimeCompletion>(
+    clock: MonoClock,
+    target: MonoTime,
+) -> <LocalMode as RaceMode>::SleepFuture {
+    Box::pin(clock.sleep_until::<R>(target))
 }
 
 enum DrainOutcome<T, M> {
@@ -504,18 +769,18 @@ enum DrainOutcome<T, M> {
     Finished(Result<Option<(T, M, usize)>, AioductError>),
 }
 
-struct MultiRaceDriver<'a, M, Dial> {
+struct MultiRaceDriver<'a, M, Mode: RaceMode, T: 'a> {
     clock: MonoClock,
     machine: HappyEyeballsMachine<M>,
     failure: &'a mut Option<AioductError>,
-    attempts: Vec<(usize, Pin<Box<Dial>>)>,
+    attempts: Vec<(usize, Mode::DialFuture<'a, T>)>,
     starting: Option<(usize, oneshot::Receiver<MonoTime>)>,
     pending_admit: Option<(usize, M)>,
     admission_id: Option<usize>,
     delay_deadline: Option<MonoTime>,
 }
 
-impl<M, Dial> Drop for MultiRaceDriver<'_, M, Dial> {
+impl<'a, M, Mode: RaceMode, T: 'a> Drop for MultiRaceDriver<'a, M, Mode, T> {
     fn drop(&mut self) {
         // Flush any unconsumed retryable failure to the caller's out-slot on
         // mid-flight cancellation without cloning errors during the race.
@@ -525,9 +790,11 @@ impl<M, Dial> Drop for MultiRaceDriver<'_, M, Dial> {
     }
 }
 
-impl<'a, M, Dial> MultiRaceDriver<'a, M, Dial>
+impl<'a, M, Mode, T> MultiRaceDriver<'a, M, Mode, T>
 where
     M: Copy + Into<SocketAddr>,
+    Mode: RaceMode,
+    T: 'a,
 {
     fn new(clock: MonoClock, addrs: &[M], failure: &'a mut Option<AioductError>) -> Self {
         let mut machine = HappyEyeballsMachine::new(addrs);
@@ -544,17 +811,15 @@ where
         }
     }
 
-    fn drain_actions<R, A, T, Reserve>(
+    fn drain_actions<A: 'a>(
         &mut self,
         pending_slot: &mut Option<(usize, A)>,
         winning_stream: &mut Option<(usize, T)>,
-        admission: &mut Pin<&mut Option<Reserve>>,
-        delay: &mut Pin<&mut Option<SleepUntilMono<R>>>,
-        dial: &mut impl FnMut(A, M, usize, AttemptStart) -> ControlFlow<T, Dial>,
-    ) -> DrainOutcome<T, M>
-    where
-        R: RuntimeCompletion,
-    {
+        admission: &mut Option<Mode::ReserveFuture<'a, A>>,
+        delay: &mut Option<Mode::SleepFuture>,
+        sleep_until: fn(MonoClock, MonoTime) -> Mode::SleepFuture,
+        dial: &mut Mode::DialFn<'a, M, A, T>,
+    ) -> DrainOutcome<T, M> {
         while let Some(action) = self.machine.poll_action() {
             match action {
                 HappyEyeballsAction::Admit { id, member } => {
@@ -568,7 +833,7 @@ where
                     }
                     if self.admission_id == Some(id) {
                         self.admission_id = None;
-                        admission.set(None);
+                        *admission = None;
                     }
                 }
                 HappyEyeballsAction::StartAttempt {
@@ -598,7 +863,7 @@ where
                         }
                         ControlFlow::Continue(attempt) => {
                             self.starting = rx.map(|rx| (id, rx));
-                            self.attempts.push((id, Box::pin(attempt)));
+                            self.attempts.push((id, attempt));
                         }
                     }
                 }
@@ -611,8 +876,8 @@ where
                     }
                 }
                 HappyEyeballsAction::Finish(outcome) => {
-                    admission.set(None);
-                    delay.set(None);
+                    *admission = None;
+                    *delay = None;
                     self.pending_admit = None;
                     self.admission_id = None;
                     self.delay_deadline = None;
@@ -627,24 +892,310 @@ where
             }
         }
 
-        self.sync_delay::<R>(delay);
+        self.sync_delay(delay, sleep_until);
         DrainOutcome::Continue
     }
 
-    fn sync_delay<R: RuntimeCompletion>(
+    fn sync_delay(
         &mut self,
-        delay: &mut Pin<&mut Option<SleepUntilMono<R>>>,
+        delay: &mut Option<Mode::SleepFuture>,
+        sleep_until: fn(MonoClock, MonoTime) -> Mode::SleepFuture,
     ) {
         match self.machine.next_timeout() {
             Some(target) if self.delay_deadline != Some(target) => {
-                delay.set(Some(self.clock.sleep_until::<R>(target)));
+                *delay = Some(sleep_until(self.clock, target));
                 self.delay_deadline = Some(target);
             }
             None if self.delay_deadline.is_some() => {
-                delay.set(None);
+                *delay = None;
                 self.delay_deadline = None;
             }
             _ => {}
+        }
+    }
+}
+
+// Field order is load-bearing: Rust drops struct fields in declaration order.
+// Drop the parallel gate, stagger timer, and capacity admission before the
+// driver cancels active attempts and flushes retryable failures.
+struct MultiRaceFuture<'a, M: 'a, A: 'a, T: 'a, Mode: RaceMode> {
+    allow_parallel: Mode::AllowParallel<'a>,
+    delay: Option<Mode::SleepFuture>,
+    admission: Option<Mode::ReserveFuture<'a, A>>,
+    driver: MultiRaceDriver<'a, M, Mode, T>,
+    sleep_until: fn(MonoClock, MonoTime) -> Mode::SleepFuture,
+    dial: Mode::DialFn<'a, M, A, T>,
+    reserve: Mode::ReserveFn<'a, M, A>,
+}
+
+impl<'a, M, A, T, Mode> MultiRaceFuture<'a, M, A, T, Mode>
+where
+    M: Copy + Into<SocketAddr> + 'a,
+    A: 'a,
+    T: 'a,
+    Mode: RaceMode,
+{
+    fn new(
+        clock: MonoClock,
+        addrs: &[M],
+        failure: &'a mut Option<AioductError>,
+        allow_parallel: Mode::AllowParallel<'a>,
+        sleep_until: fn(MonoClock, MonoTime) -> Mode::SleepFuture,
+        reserve: Mode::ReserveFn<'a, M, A>,
+        dial: Mode::DialFn<'a, M, A, T>,
+    ) -> Self {
+        Self {
+            allow_parallel,
+            delay: None,
+            admission: None,
+            driver: MultiRaceDriver::new(clock, addrs, failure),
+            sleep_until,
+            dial,
+            reserve,
+        }
+    }
+}
+
+impl<'a, M, A, T, Mode> Future for MultiRaceFuture<'a, M, A, T, Mode>
+where
+    M: Copy + Into<SocketAddr> + Unpin + 'a,
+    A: 'a,
+    T: 'a,
+    Mode: RaceMode,
+{
+    type Output = Result<Option<(T, M, usize)>, AioductError>;
+
+    #[inline(never)]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        // Ephemeral per-poll handoff slots: always `None` across `Poll::Pending`,
+        // keeping `A` and `T` out of the suspended future state.
+        let mut pending_slot: Option<(usize, A)> = None;
+        let mut winning_stream: Option<(usize, T)> = None;
+        loop {
+            if let DrainOutcome::Finished(done) = this.driver.drain_actions(
+                &mut pending_slot,
+                &mut winning_stream,
+                &mut this.admission,
+                &mut this.delay,
+                this.sleep_until,
+                &mut this.dial,
+            ) {
+                return Poll::Ready(done);
+            }
+
+            // Poll active attempts before constructing or polling capacity admission
+            // so an already-connected dial is never overtaken by starting another candidate.
+            let completed =
+                this.driver
+                    .attempts
+                    .iter_mut()
+                    .enumerate()
+                    .find_map(|(idx, (id, attempt))| match Pin::new(attempt).poll(cx) {
+                        Poll::Ready(result) => Some((idx, *id, result)),
+                        Poll::Pending => None,
+                    });
+            if let Some((idx, id, result)) = completed {
+                let (_, finished) = this.driver.attempts.remove(idx);
+                drop(finished);
+                let now = this.driver.clock.now();
+                let outcome = match result {
+                    Attempt::Connected(stream) => {
+                        winning_stream = Some((id, stream));
+                        AttemptOutcome::Connected
+                    }
+                    Attempt::SkipMember => AttemptOutcome::SkipMember,
+                    Attempt::Reroute => AttemptOutcome::Reroute,
+                    Attempt::RetryableFailure(error) => AttemptOutcome::RetryableFailure(error),
+                    Attempt::Fatal(error) => AttemptOutcome::Fatal(error),
+                };
+                this.driver
+                    .machine
+                    .handle_event(HappyEyeballsEvent::AttemptCompleted { id, outcome, now });
+                continue;
+            }
+
+            // Poll pending first-poll start receipt in-place without repolling active attempts.
+            if let Some((id, rx)) = this.driver.starting.as_mut()
+                && let Poll::Ready(result) = Pin::new(rx).poll(cx)
+            {
+                let id = *id;
+                this.driver.starting = None;
+                let now = this.driver.clock.now();
+                match result {
+                    Ok(at) => this
+                        .driver
+                        .machine
+                        .handle_event(HappyEyeballsEvent::AttemptStarted { id, at, now }),
+                    Err(_) => {
+                        this.driver
+                            .machine
+                            .handle_event(HappyEyeballsEvent::AttemptStartRevoked { id, now });
+                    }
+                }
+                if let DrainOutcome::Finished(done) = this.driver.drain_actions(
+                    &mut pending_slot,
+                    &mut winning_stream,
+                    &mut this.admission,
+                    &mut this.delay,
+                    this.sleep_until,
+                    &mut this.dial,
+                ) {
+                    return Poll::Ready(done);
+                }
+            }
+
+            // Poll stagger / minimum-spacing timer in-place without repolling active attempts.
+            if let Some(timer) = this.delay.as_mut()
+                && Pin::new(timer).poll(cx).is_ready()
+            {
+                this.delay = None;
+                this.driver.delay_deadline = None;
+                let now = this.driver.clock.now();
+                this.driver
+                    .machine
+                    .handle_event(HappyEyeballsEvent::Timeout { now });
+                if let DrainOutcome::Finished(done) = this.driver.drain_actions(
+                    &mut pending_slot,
+                    &mut winning_stream,
+                    &mut this.admission,
+                    &mut this.delay,
+                    this.sleep_until,
+                    &mut this.dial,
+                ) {
+                    return Poll::Ready(done);
+                }
+            }
+
+            // Only poll `allow_parallel` lazily when the machine is gated on it,
+            // draining resulting actions in-place without repolling active attempts.
+            if this.driver.machine.awaiting_parallel_gate()
+                && Pin::new(&mut this.allow_parallel).poll(cx).is_ready()
+            {
+                let now = this.driver.clock.now();
+                this.driver
+                    .machine
+                    .handle_event(HappyEyeballsEvent::ParallelAllowed { now });
+                if let DrainOutcome::Finished(done) = this.driver.drain_actions(
+                    &mut pending_slot,
+                    &mut winning_stream,
+                    &mut this.admission,
+                    &mut this.delay,
+                    this.sleep_until,
+                    &mut this.dial,
+                ) {
+                    return Poll::Ready(done);
+                }
+            }
+
+            // Materialize any deferred `Admit` now that active attempts have been polled
+            // and timers / parallel permission have settled.
+            if let Some((id, member)) = this.driver.pending_admit.take() {
+                debug_assert!(this.driver.admission_id.is_none());
+                this.driver.admission_id = Some(id);
+                this.admission = Some((this.reserve)(member));
+            }
+
+            // Poll pending capacity admission. On readiness, loop back to the top so
+            // `ControlFlow::Break` wins before repolling older attempts, while
+            // `SkipMember` polls remaining attempts before reserving the next candidate.
+            if let Some(slot) = this.admission.as_mut()
+                && let Poll::Ready(result) = Pin::new(slot).poll(cx)
+            {
+                this.admission = None;
+                if let Some(id) = this.driver.admission_id.take() {
+                    let now = this.driver.clock.now();
+                    let outcome = match result {
+                        Ok(Admission::Ready(slot)) => {
+                            pending_slot = Some((id, slot));
+                            AdmissionOutcome::Ready
+                        }
+                        Ok(Admission::SkipMember) => AdmissionOutcome::SkipMember,
+                        Ok(Admission::Reroute) => AdmissionOutcome::Reroute,
+                        Err(error) => AdmissionOutcome::Failed(error.into()),
+                    };
+                    this.driver
+                        .machine
+                        .handle_event(HappyEyeballsEvent::Admitted { id, outcome, now });
+                    continue;
+                }
+            }
+
+            debug_assert!(pending_slot.is_none() && winning_stream.is_none());
+            return Poll::Pending;
+        }
+    }
+}
+
+enum LazyMultiRace<'a, M: 'a, A: 'a, T: 'a, Mode: RaceMode> {
+    // Field order preserves `allow_parallel` before `dial` and `reserve` if
+    // dropped without ever being polled.
+    Unstarted {
+        allow_parallel: Mode::AllowParallel<'a>,
+        clock: MonoClock,
+        addrs: &'a [M],
+        failure: &'a mut Option<AioductError>,
+        assert_runtime: fn(MonoClock),
+        sleep_until: fn(MonoClock, MonoTime) -> Mode::SleepFuture,
+        dial: Mode::DialFn<'a, M, A, T>,
+        reserve: Mode::ReserveFn<'a, M, A>,
+    },
+    Running(Box<MultiRaceFuture<'a, M, A, T, Mode>>),
+    Done,
+}
+
+impl<'a, M, A, T, Mode> Future for LazyMultiRace<'a, M, A, T, Mode>
+where
+    M: Copy + Into<SocketAddr> + Unpin + 'a,
+    A: 'a,
+    T: 'a,
+    Mode: RaceMode,
+{
+    type Output = Result<Option<(T, M, usize)>, AioductError>;
+
+    #[inline(never)]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        loop {
+            match this {
+                Self::Unstarted { .. } => {
+                    let Self::Unstarted {
+                        allow_parallel,
+                        clock,
+                        addrs,
+                        failure,
+                        assert_runtime,
+                        sleep_until,
+                        dial,
+                        reserve,
+                    } = std::mem::replace(this, Self::Done)
+                    else {
+                        unreachable!("matched Self::Unstarted");
+                    };
+                    assert_runtime(clock);
+                    *failure = None;
+                    *this = Self::Running(Box::new(MultiRaceFuture::new(
+                        clock,
+                        addrs,
+                        failure,
+                        allow_parallel,
+                        sleep_until,
+                        reserve,
+                        dial,
+                    )));
+                }
+                Self::Running(running) => {
+                    let poll = Pin::new(&mut **running).poll(cx);
+                    if poll.is_ready() {
+                        // Drop `allow_parallel`, callbacks, and driver state
+                        // immediately on completion even if the caller retains
+                        // the pinned future.
+                        *this = Self::Done;
+                    }
+                    return poll;
+                }
+                Self::Done => unreachable!("LazyMultiRace polled after completion"),
+            }
         }
     }
 }
@@ -659,183 +1210,99 @@ where
 /// if the race wins, reroutes, aborts on a fatal/admission error, or is
 /// canceled mid-flight. Return that error directly (and leave `failure` as
 /// `None`) when exhaustion itself fails the race.
-pub(crate) async fn race_candidates<R, M, A, T, Reserve, Dial>(
+#[must_use = "dropping an unpolled race cancels it without dialing any candidate"]
+pub(crate) fn race_candidates<'a, R, M, A, T, Reserve, Dial>(
     clock: MonoClock,
-    addrs: &[M],
-    failure: &mut Option<AioductError>,
-    allow_parallel: impl Future<Output = ()>,
-    reserve: impl Fn(M) -> Reserve,
-    mut dial: impl FnMut(A, M, usize, AttemptStart) -> ControlFlow<T, Dial>,
-) -> Result<Option<(T, M, usize)>, AioductError>
+    addrs: &'a [M],
+    failure: &'a mut Option<AioductError>,
+    allow_parallel: impl Future<Output = ()> + 'a,
+    reserve: impl Fn(M) -> Reserve + 'a,
+    mut dial: impl FnMut(A, M, usize, AttemptStart) -> ControlFlow<T, Dial> + 'a,
+) -> impl Future<Output = Result<Option<(T, M, usize)>, AioductError>> + 'a
 where
     R: RuntimeCompletion,
-    M: Copy + Into<SocketAddr>,
-    Reserve: Future<Output = io::Result<Admission<A>>>,
-    Dial: Future<Output = Attempt<T>>,
+    M: Copy + Into<SocketAddr> + Unpin + 'a,
+    A: 'a,
+    T: 'a,
+    Reserve: Future<Output = io::Result<Admission<A>>> + 'a,
+    Dial: Future<Output = Attempt<T>> + 'a,
 {
-    clock.assert_runtime::<R>();
-    *failure = None;
     if addrs.len() <= 1 {
-        drop(allow_parallel);
-        return race_single_or_empty(clock, addrs, failure, reserve, dial).await;
+        Either::Left(race_single_or_empty(
+            clock,
+            addrs.first().copied(),
+            failure,
+            assert_runtime_fn::<R>,
+            allow_parallel,
+            reserve,
+            dial,
+        ))
+    } else {
+        Either::Right(LazyMultiRace::<_, _, _, LocalMode>::Unstarted {
+            allow_parallel: Box::pin(allow_parallel),
+            clock,
+            addrs,
+            failure,
+            assert_runtime: assert_runtime_fn::<R>,
+            sleep_until: sleep_until_local::<R>,
+            dial: Box::new(move |slot, member, id, started| {
+                match dial(slot, member, id, started) {
+                    ControlFlow::Break(ready) => ControlFlow::Break(ready),
+                    ControlFlow::Continue(attempt) => ControlFlow::Continue(Box::pin(attempt) as _),
+                }
+            }),
+            reserve: Box::new(move |member| Box::pin(reserve(member)) as _),
+        })
     }
+}
 
-    let mut driver = MultiRaceDriver::new(clock, addrs, failure);
-    let mut admission = pin!(None::<Reserve>);
-    let mut delay = pin!(None::<SleepUntilMono<R>>);
-    let mut allow_parallel = pin!(allow_parallel);
-
-    poll_fn(|cx| {
-        // Ephemeral per-poll handoff slots: always `None` across `Poll::Pending`,
-        // keeping `A` and `T` out of the suspended async state machine.
-        let mut pending_slot: Option<(usize, A)> = None;
-        let mut winning_stream: Option<(usize, T)> = None;
-        loop {
-            if let DrainOutcome::Finished(done) = driver.drain_actions::<R, _, _, _>(
-                &mut pending_slot,
-                &mut winning_stream,
-                &mut admission,
-                &mut delay,
-                &mut dial,
-            ) {
-                return Poll::Ready(done);
-            }
-
-            // Poll active attempts before constructing or polling capacity admission
-            // so an already-connected dial is never overtaken by starting another candidate.
-            let completed = driver.attempts.iter_mut().enumerate().find_map(
-                |(idx, (id, attempt))| match attempt.as_mut().poll(cx) {
-                    Poll::Ready(result) => Some((idx, *id, result)),
-                    Poll::Pending => None,
-                },
-            );
-            if let Some((idx, id, result)) = completed {
-                let (_, finished) = driver.attempts.remove(idx);
-                drop(finished);
-                let now = driver.clock.now();
-                let outcome = match result {
-                    Attempt::Connected(stream) => {
-                        winning_stream = Some((id, stream));
-                        AttemptOutcome::Connected
-                    }
-                    Attempt::SkipMember => AttemptOutcome::SkipMember,
-                    Attempt::Reroute => AttemptOutcome::Reroute,
-                    Attempt::RetryableFailure(error) => AttemptOutcome::RetryableFailure(error),
-                    Attempt::Fatal(error) => AttemptOutcome::Fatal(error),
-                };
-                driver
-                    .machine
-                    .handle_event(HappyEyeballsEvent::AttemptCompleted { id, outcome, now });
-                continue;
-            }
-
-            // Poll pending first-poll start receipt in-place without repolling active attempts.
-            if let Some((id, rx)) = driver.starting.as_mut()
-                && let Poll::Ready(result) = Pin::new(rx).poll(cx)
-            {
-                let id = *id;
-                driver.starting = None;
-                let now = driver.clock.now();
-                match result {
-                    Ok(at) => driver
-                        .machine
-                        .handle_event(HappyEyeballsEvent::AttemptStarted { id, at, now }),
-                    Err(_) => {
-                        driver
-                            .machine
-                            .handle_event(HappyEyeballsEvent::AttemptStartRevoked { id, now });
-                    }
+/// [`SendMode`] variant of [`race_candidates`] keeping the returned future
+/// `Send` while erasing multi-candidate closures and futures behind
+/// `dyn Future + Send`.
+#[must_use = "dropping an unpolled race cancels it without dialing any candidate"]
+pub(crate) fn race_candidates_send<'a, R, M, A, T, Reserve, Dial>(
+    clock: MonoClock,
+    addrs: &'a [M],
+    failure: &'a mut Option<AioductError>,
+    allow_parallel: impl Future<Output = ()> + Send + 'a,
+    reserve: impl Fn(M) -> Reserve + Send + 'a,
+    mut dial: impl FnMut(A, M, usize, AttemptStart) -> ControlFlow<T, Dial> + Send + 'a,
+) -> impl Future<Output = Result<Option<(T, M, usize)>, AioductError>> + Send + 'a
+where
+    R: RuntimePoll,
+    M: Copy + Into<SocketAddr> + Send + Sync + Unpin + 'a,
+    A: Send + 'a,
+    T: Send + 'a,
+    Reserve: Future<Output = io::Result<Admission<A>>> + Send + 'a,
+    Dial: Future<Output = Attempt<T>> + Send + 'a,
+{
+    if addrs.len() <= 1 {
+        Either::Left(race_single_or_empty(
+            clock,
+            addrs.first().copied(),
+            failure,
+            assert_runtime_fn::<R>,
+            allow_parallel,
+            reserve,
+            dial,
+        ))
+    } else {
+        Either::Right(LazyMultiRace::<_, _, _, SendMode>::Unstarted {
+            allow_parallel: Box::pin(allow_parallel),
+            clock,
+            addrs,
+            failure,
+            assert_runtime: assert_runtime_fn::<R>,
+            sleep_until: sleep_until_send::<R>,
+            dial: Box::new(move |slot, member, id, started| {
+                match dial(slot, member, id, started) {
+                    ControlFlow::Break(ready) => ControlFlow::Break(ready),
+                    ControlFlow::Continue(attempt) => ControlFlow::Continue(Box::pin(attempt) as _),
                 }
-                if let DrainOutcome::Finished(done) = driver.drain_actions::<R, _, _, _>(
-                    &mut pending_slot,
-                    &mut winning_stream,
-                    &mut admission,
-                    &mut delay,
-                    &mut dial,
-                ) {
-                    return Poll::Ready(done);
-                }
-            }
-
-            // Poll stagger / minimum-spacing timer in-place without repolling active attempts.
-            if let Some(timer) = delay.as_mut().as_pin_mut()
-                && timer.poll(cx).is_ready()
-            {
-                delay.set(None);
-                driver.delay_deadline = None;
-                let now = driver.clock.now();
-                driver
-                    .machine
-                    .handle_event(HappyEyeballsEvent::Timeout { now });
-                if let DrainOutcome::Finished(done) = driver.drain_actions::<R, _, _, _>(
-                    &mut pending_slot,
-                    &mut winning_stream,
-                    &mut admission,
-                    &mut delay,
-                    &mut dial,
-                ) {
-                    return Poll::Ready(done);
-                }
-            }
-
-            // Only poll `allow_parallel` lazily when the machine is gated on it,
-            // draining resulting actions in-place without repolling active attempts.
-            if driver.machine.awaiting_parallel_gate()
-                && allow_parallel.as_mut().poll(cx).is_ready()
-            {
-                let now = driver.clock.now();
-                driver
-                    .machine
-                    .handle_event(HappyEyeballsEvent::ParallelAllowed { now });
-                if let DrainOutcome::Finished(done) = driver.drain_actions::<R, _, _, _>(
-                    &mut pending_slot,
-                    &mut winning_stream,
-                    &mut admission,
-                    &mut delay,
-                    &mut dial,
-                ) {
-                    return Poll::Ready(done);
-                }
-            }
-
-            // Materialize any deferred `Admit` now that active attempts have been polled
-            // and timers / parallel permission have settled.
-            if let Some((id, member)) = driver.pending_admit.take() {
-                debug_assert!(driver.admission_id.is_none());
-                driver.admission_id = Some(id);
-                admission.set(Some(reserve(member)));
-            }
-
-            // Poll pending capacity admission. On readiness, loop back to the top so
-            // `ControlFlow::Break` wins before repolling older attempts, while
-            // `SkipMember` polls remaining attempts before reserving the next candidate.
-            if let Some(slot) = admission.as_mut().as_pin_mut()
-                && let Poll::Ready(result) = slot.poll(cx)
-            {
-                admission.set(None);
-                if let Some(id) = driver.admission_id.take() {
-                    let now = driver.clock.now();
-                    let outcome = match result {
-                        Ok(Admission::Ready(slot)) => {
-                            pending_slot = Some((id, slot));
-                            AdmissionOutcome::Ready
-                        }
-                        Ok(Admission::SkipMember) => AdmissionOutcome::SkipMember,
-                        Ok(Admission::Reroute) => AdmissionOutcome::Reroute,
-                        Err(error) => AdmissionOutcome::Failed(error.into()),
-                    };
-                    driver
-                        .machine
-                        .handle_event(HappyEyeballsEvent::Admitted { id, outcome, now });
-                    continue;
-                }
-            }
-
-            debug_assert!(pending_slot.is_none() && winning_stream.is_none());
-            return Poll::Pending;
-        }
-    })
-    .await
+            }),
+            reserve: Box::new(move |member| Box::pin(reserve(member)) as _),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1053,7 +1520,7 @@ mod tests {
         let outcome = rt.block_on(race_while_classified::<R, _, usize, _, _>(
             &addrs,
             TransportKind::Quic,
-            None::<&crate::observer::ConnectionObservationOwner>,
+            None,
             || ready(Ok(())),
             || true,
             move |(), addr, _started| {
@@ -1084,7 +1551,7 @@ mod tests {
             .block_on(race_while_classified::<R, _, usize, _, _>(
                 &addrs,
                 TransportKind::Quic,
-                None::<&crate::observer::ConnectionObservationOwner>,
+                None,
                 || ready(Ok(())),
                 || true,
                 move |(), addr, _started| {
@@ -1111,5 +1578,499 @@ mod tests {
         FakeLocalRuntime::enter(
             assert_race_while_classified_fatal_vs_retryable::<FakeLocalRuntime>,
         );
+    }
+
+    #[test]
+    fn send_mode_driver_futures_are_send_and_handle_stagger() {
+        fn assert_send<F: Future + Send>(fut: F) -> F {
+            fut
+        }
+
+        FakeRuntime::enter(|rt| {
+            let addrs: [SocketAddr; 2] = [
+                "[2001:db8::1]:443".parse().unwrap(),
+                "192.0.2.1:443".parse().unwrap(),
+            ];
+            let clock = MonoClock::for_runtime::<FakeRuntime>();
+
+            let mut failure = None;
+            let winner = rt
+                .block_on(assert_send(race_candidates_send::<
+                    FakeRuntime,
+                    _,
+                    _,
+                    usize,
+                    _,
+                    _,
+                >(
+                    clock,
+                    &addrs,
+                    &mut failure,
+                    ready(()),
+                    |_| ready(Ok(Admission::Ready(()))),
+                    move |(), addr, _, started| {
+                        let (delay, value) = if addr == addrs[0] {
+                            (Duration::from_millis(500), 1usize)
+                        } else {
+                            (Duration::from_millis(5), 2usize)
+                        };
+                        ControlFlow::Continue(started.observe(async move {
+                            FakeRuntime::sleep(delay).await;
+                            Attempt::Connected(value)
+                        }))
+                    },
+                )))
+                .unwrap();
+            assert_eq!(winner, Some((2, addrs[1], 1)));
+            assert!(failure.is_none());
+
+            let (val, addr) = rt
+                .block_on(assert_send(race_send::<FakeRuntime, _, _, _, _>(
+                    &addrs,
+                    TransportKind::Tcp,
+                    None,
+                    || ready(Ok(())),
+                    move |(), addr, started| {
+                        started.observe(async move {
+                            if addr == addrs[0] {
+                                Err(AioductError::from(io::Error::from(
+                                    io::ErrorKind::ConnectionRefused,
+                                )))
+                            } else {
+                                Ok(42usize)
+                            }
+                        })
+                    },
+                )))
+                .unwrap();
+            assert_eq!((val, addr), (42, addrs[1]));
+
+            let withdrawn = rt
+                .block_on(assert_send(race_while_send::<FakeRuntime, _, usize, _, _>(
+                    &addrs,
+                    TransportKind::Quic,
+                    None,
+                    || ready(Ok(())),
+                    || false,
+                    |(), _, _| ready(Ok(0)),
+                )))
+                .unwrap();
+            assert!(withdrawn.is_none());
+
+            let fatal_err = AioductError::InvalidConfig {
+                field: "tls_sni",
+                message: "fatal handshake".to_owned(),
+            };
+            let fatal_dial = fatal_err.clone();
+            let classified = rt.block_on(assert_send(race_while_classified_send::<
+                FakeRuntime,
+                _,
+                usize,
+                _,
+                _,
+            >(
+                &addrs,
+                TransportKind::Quic,
+                None,
+                || ready(Ok(())),
+                || true,
+                move |(), _, _| {
+                    let err = fatal_dial.clone();
+                    async move { Err(err) }
+                },
+                Attempt::Fatal,
+            )));
+            assert_eq!(classified, Err(fatal_err));
+        });
+    }
+
+    #[test]
+    fn race_candidates_defers_side_effects_until_first_poll() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlagOnDrop(Arc<AtomicBool>);
+        impl Drop for FlagOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let addrs: [SocketAddr; 2] = [
+            "[2001:db8::1]:443".parse().unwrap(),
+            "192.0.2.1:443".parse().unwrap(),
+        ];
+        let preexisting = AioductError::from(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "preexisting failure",
+        ));
+
+        // Constructing a multi-address race outside `FakeRuntime::enter` using
+        // a previously created runtime clock must not call `FakeRuntime::now()`
+        // or clear `failure` before first poll.
+        let clock = FakeRuntime::enter(|_| MonoClock::for_runtime::<FakeRuntime>());
+        for use_send in [false, true] {
+            for slice in [&addrs[..1], &addrs[..]] {
+                let mut failure = Some(preexisting.clone());
+                let gate_dropped = Arc::new(AtomicBool::new(false));
+                let gate_guard = FlagOnDrop(Arc::clone(&gate_dropped));
+                {
+                    let gate = async move {
+                        let _guard = gate_guard;
+                        std::future::pending::<()>().await;
+                    };
+                    if use_send {
+                        let fut = race_candidates_send::<FakeRuntime, _, _, (), _, _>(
+                            clock,
+                            slice,
+                            &mut failure,
+                            gate,
+                            |_| ready(Ok(Admission::Ready(()))),
+                            |(), _, _, _| {
+                                ControlFlow::<_, std::future::Ready<Attempt<()>>>::Break(())
+                            },
+                        );
+                        assert!(
+                            !gate_dropped.load(Ordering::SeqCst),
+                            "gate must not drop during construction (send={use_send}, len={})",
+                            slice.len()
+                        );
+                        drop(fut);
+                    } else {
+                        let fut = race_candidates::<FakeRuntime, _, _, (), _, _>(
+                            clock,
+                            slice,
+                            &mut failure,
+                            gate,
+                            |_| ready(Ok(Admission::Ready(()))),
+                            |(), _, _, _| {
+                                ControlFlow::<_, std::future::Ready<Attempt<()>>>::Break(())
+                            },
+                        );
+                        assert!(
+                            !gate_dropped.load(Ordering::SeqCst),
+                            "gate must not drop during construction (send={use_send}, len={})",
+                            slice.len()
+                        );
+                        drop(fut);
+                    }
+                }
+                assert!(gate_dropped.load(Ordering::SeqCst));
+                assert_eq!(
+                    failure,
+                    Some(preexisting.clone()),
+                    "unpolled drop must preserve preexisting failure (send={use_send}, len={})",
+                    slice.len()
+                );
+            }
+        }
+
+        // Constructing outside `FakeRuntime::enter` and polling inside succeeds.
+        for use_send in [false, true] {
+            let mut failure = Some(preexisting.clone());
+            if use_send {
+                let fut = race_candidates_send::<FakeRuntime, _, _, usize, _, _>(
+                    clock,
+                    &addrs,
+                    &mut failure,
+                    ready(()),
+                    |_| ready(Ok(Admission::Ready(()))),
+                    |(), _, _, _| ControlFlow::<_, std::future::Ready<Attempt<usize>>>::Break(9),
+                );
+                let winner = FakeRuntime::enter(|rt| rt.block_on(fut)).unwrap();
+                assert_eq!(winner, Some((9, addrs[0], 0)));
+            } else {
+                let fut = race_candidates::<FakeRuntime, _, _, usize, _, _>(
+                    clock,
+                    &addrs,
+                    &mut failure,
+                    ready(()),
+                    |_| ready(Ok(Admission::Ready(()))),
+                    |(), _, _, _| ControlFlow::<_, std::future::Ready<Attempt<usize>>>::Break(9),
+                );
+                let winner = FakeRuntime::enter(|rt| rt.block_on(fut)).unwrap();
+                assert_eq!(winner, Some((9, addrs[0], 0)));
+            }
+            assert!(failure.is_none());
+        }
+    }
+
+    #[test]
+    fn multi_race_cancellation_preserves_drop_order() {
+        use std::sync::Mutex;
+
+        struct RecordDrop {
+            log: Arc<Mutex<Vec<&'static str>>>,
+            label: &'static str,
+        }
+        impl Drop for RecordDrop {
+            fn drop(&mut self) {
+                self.log.lock().unwrap().push(self.label);
+            }
+        }
+        struct DropOnFuture<F> {
+            inner: F,
+            _guard: RecordDrop,
+        }
+        impl<F: Future + Unpin> Future for DropOnFuture<F> {
+            type Output = F::Output;
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                Pin::new(&mut self.inner).poll(cx)
+            }
+        }
+
+        let addrs: [SocketAddr; 2] = [
+            "[2001:db8::1]:443".parse().unwrap(),
+            "192.0.2.1:443".parse().unwrap(),
+        ];
+
+        for use_send in [false, true] {
+            // 1. Stagger timer pending: gate drops before active attempt.
+            FakeRuntime::enter(|_rt| {
+                let clock = MonoClock::for_runtime::<FakeRuntime>();
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let gate_log = Arc::clone(&log);
+                let attempt_log = Arc::clone(&log);
+                let mut failure = None;
+                {
+                    let gate = DropOnFuture {
+                        inner: std::future::pending::<()>(),
+                        _guard: RecordDrop {
+                            log: gate_log,
+                            label: "gate",
+                        },
+                    };
+                    let dial = move |(), _, _, started: AttemptStart| {
+                        let attempt_log = Arc::clone(&attempt_log);
+                        ControlFlow::Continue(started.observe(async move {
+                            let _guard = RecordDrop {
+                                log: attempt_log,
+                                label: "attempt",
+                            };
+                            std::future::pending::<Attempt<()>>().await
+                        }))
+                    };
+                    let mut cx = Context::from_waker(std::task::Waker::noop());
+                    if use_send {
+                        let mut race = pin!(race_candidates_send::<FakeRuntime, _, _, (), _, _>(
+                            clock,
+                            &addrs,
+                            &mut failure,
+                            gate,
+                            |_| ready(Ok(Admission::Ready(()))),
+                            dial,
+                        ));
+                        assert!(race.as_mut().poll(&mut cx).is_pending());
+                        assert!(log.lock().unwrap().is_empty());
+                    } else {
+                        let mut race = pin!(race_candidates::<FakeRuntime, _, _, (), _, _>(
+                            clock,
+                            &addrs,
+                            &mut failure,
+                            gate,
+                            |_| ready(Ok(Admission::Ready(()))),
+                            dial,
+                        ));
+                        assert!(race.as_mut().poll(&mut cx).is_pending());
+                        assert!(log.lock().unwrap().is_empty());
+                    }
+                }
+                assert_eq!(*log.lock().unwrap(), vec!["gate", "attempt"]);
+            });
+
+            // 2. Capacity admission pending for candidate 1: gate -> admission -> attempt.
+            FakeRuntime::enter(|rt| {
+                let clock = MonoClock::for_runtime::<FakeRuntime>();
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let gate_log = Arc::clone(&log);
+                let admit_log = Arc::clone(&log);
+                let attempt_log = Arc::clone(&log);
+                let mut failure = None;
+                {
+                    let gate = DropOnFuture {
+                        inner: ready(()),
+                        _guard: RecordDrop {
+                            log: gate_log,
+                            label: "gate",
+                        },
+                    };
+                    let reserve = move |addr: SocketAddr| {
+                        let admit_log = Arc::clone(&admit_log);
+                        async move {
+                            if addr == addrs[0] {
+                                Ok(Admission::Ready(()))
+                            } else {
+                                let _guard = RecordDrop {
+                                    log: admit_log,
+                                    label: "admission",
+                                };
+                                std::future::pending::<io::Result<Admission<()>>>().await
+                            }
+                        }
+                    };
+                    let dial = move |(), _, _, started: AttemptStart| {
+                        let attempt_log = Arc::clone(&attempt_log);
+                        ControlFlow::Continue(started.observe(async move {
+                            let _guard = RecordDrop {
+                                log: attempt_log,
+                                label: "attempt",
+                            };
+                            std::future::pending::<Attempt<()>>().await
+                        }))
+                    };
+                    let mut cx = Context::from_waker(std::task::Waker::noop());
+                    if use_send {
+                        let mut race = pin!(race_candidates_send::<FakeRuntime, _, _, (), _, _>(
+                            clock,
+                            &addrs,
+                            &mut failure,
+                            gate,
+                            reserve,
+                            dial,
+                        ));
+                        assert!(race.as_mut().poll(&mut cx).is_pending());
+                        rt.advance(HAPPY_EYEBALLS_DELAY);
+                        assert!(race.as_mut().poll(&mut cx).is_pending());
+                        assert!(log.lock().unwrap().is_empty());
+                    } else {
+                        let mut race = pin!(race_candidates::<FakeRuntime, _, _, (), _, _>(
+                            clock,
+                            &addrs,
+                            &mut failure,
+                            gate,
+                            reserve,
+                            dial,
+                        ));
+                        assert!(race.as_mut().poll(&mut cx).is_pending());
+                        rt.advance(HAPPY_EYEBALLS_DELAY);
+                        assert!(race.as_mut().poll(&mut cx).is_pending());
+                        assert!(log.lock().unwrap().is_empty());
+                    }
+                }
+                assert_eq!(*log.lock().unwrap(), vec!["gate", "admission", "attempt"]);
+            });
+
+            // 3. Retryable failure followed by pending candidate 1: gate -> attempt + flush.
+            FakeRuntime::enter(|rt| {
+                let clock = MonoClock::for_runtime::<FakeRuntime>();
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let gate_log = Arc::clone(&log);
+                let attempt_log = Arc::clone(&log);
+                let err0 = AioductError::from(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    "candidate 0 failed",
+                ));
+                let err0_dial = err0.clone();
+                let mut failure = None;
+                {
+                    let gate = DropOnFuture {
+                        inner: std::future::pending::<()>(),
+                        _guard: RecordDrop {
+                            log: gate_log,
+                            label: "gate",
+                        },
+                    };
+                    let dial = move |(), addr, _, started: AttemptStart| {
+                        let err0 = err0_dial.clone();
+                        let attempt_log = Arc::clone(&attempt_log);
+                        ControlFlow::Continue(started.observe(async move {
+                            if addr == addrs[0] {
+                                FakeRuntime::sleep(Duration::from_millis(15)).await;
+                                Attempt::RetryableFailure(err0)
+                            } else {
+                                let _guard = RecordDrop {
+                                    log: attempt_log,
+                                    label: "attempt",
+                                };
+                                std::future::pending::<Attempt<()>>().await
+                            }
+                        }))
+                    };
+                    let mut cx = Context::from_waker(std::task::Waker::noop());
+                    if use_send {
+                        let mut race = pin!(race_candidates_send::<FakeRuntime, _, _, (), _, _>(
+                            clock,
+                            &addrs,
+                            &mut failure,
+                            gate,
+                            |_| ready(Ok(Admission::Ready(()))),
+                            dial,
+                        ));
+                        assert!(race.as_mut().poll(&mut cx).is_pending());
+                        rt.advance(Duration::from_millis(15));
+                        assert!(race.as_mut().poll(&mut cx).is_pending());
+                        assert!(log.lock().unwrap().is_empty());
+                    } else {
+                        let mut race = pin!(race_candidates::<FakeRuntime, _, _, (), _, _>(
+                            clock,
+                            &addrs,
+                            &mut failure,
+                            gate,
+                            |_| ready(Ok(Admission::Ready(()))),
+                            dial,
+                        ));
+                        assert!(race.as_mut().poll(&mut cx).is_pending());
+                        rt.advance(Duration::from_millis(15));
+                        assert!(race.as_mut().poll(&mut cx).is_pending());
+                        assert!(log.lock().unwrap().is_empty());
+                    }
+                }
+                assert_eq!(*log.lock().unwrap(), vec!["gate", "attempt"]);
+                assert_eq!(failure, Some(err0));
+            });
+        }
+    }
+
+    #[test]
+    fn multi_race_releases_gate_immediately_on_completion_while_retained() {
+        let addrs: [SocketAddr; 2] = [
+            "[2001:db8::1]:443".parse().unwrap(),
+            "192.0.2.1:443".parse().unwrap(),
+        ];
+
+        for use_send in [false, true] {
+            FakeRuntime::enter(|_rt| {
+                let clock = MonoClock::for_runtime::<FakeRuntime>();
+                let (gate_tx, mut gate_rx) = oneshot::channel::<()>();
+                let gate = async move {
+                    let _tx = gate_tx;
+                    std::future::pending::<()>().await;
+                };
+                let mut failure = None;
+                let mut cx = Context::from_waker(std::task::Waker::noop());
+                if use_send {
+                    let mut race = pin!(race_candidates_send::<FakeRuntime, _, _, usize, _, _>(
+                        clock,
+                        &addrs,
+                        &mut failure,
+                        gate,
+                        |_| ready(Ok(Admission::Ready(()))),
+                        |(), _, _, _| ControlFlow::Continue(ready(Attempt::Connected(7))),
+                    ));
+                    assert_eq!(
+                        race.as_mut().poll(&mut cx),
+                        Poll::Ready(Ok(Some((7, addrs[0], 0))))
+                    );
+                    // Receiver observes cancellation immediately even while `race`
+                    // stays pinned and live in scope.
+                    assert!(matches!(gate_rx.try_recv(), Err(oneshot::Canceled)));
+                    let _keep_alive = &race;
+                } else {
+                    let mut race = pin!(race_candidates::<FakeRuntime, _, _, usize, _, _>(
+                        clock,
+                        &addrs,
+                        &mut failure,
+                        gate,
+                        |_| ready(Ok(Admission::Ready(()))),
+                        |(), _, _, _| ControlFlow::Continue(ready(Attempt::Connected(7))),
+                    ));
+                    assert_eq!(
+                        race.as_mut().poll(&mut cx),
+                        Poll::Ready(Ok(Some((7, addrs[0], 0))))
+                    );
+                    assert!(matches!(gate_rx.try_recv(), Err(oneshot::Canceled)));
+                    let _keep_alive = &race;
+                }
+            });
+        }
     }
 }

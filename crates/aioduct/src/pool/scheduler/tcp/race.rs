@@ -9,7 +9,7 @@ use std::future::{Future, pending};
 use std::io;
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, OnceLock};
 
 use futures_util::future::{Either, select};
@@ -32,9 +32,9 @@ use crate::pool::scheduler::{
     PoolMember, State, TriedMembers,
 };
 use crate::pool::{ActiveReservation, PoolKey, PooledConnection};
-use crate::runtime::RuntimeCompletion;
 use crate::runtime::time::{MonoClock, RaceDeadline};
 use crate::runtime::transport::{DialTicket, TransportControl};
+use crate::runtime::{RuntimeCompletion, RuntimePoll};
 use crate::timeout::race_deadline;
 
 pub(crate) enum BalancedDial<B, S> {
@@ -625,7 +625,10 @@ impl<T> DialCandidates<T> {
 
 /// A negotiation belongs to one candidate until it wins. Releasing it is
 /// independent of the physical charge, which survives until actual disposal.
-struct Running<'a, T, Report: Fn(PoolMember, PhysicalId, io::ErrorKind)> {
+struct Running<'a, T, Report>
+where
+    Report: Fn(PoolMember, PhysicalId, io::ErrorKind),
+{
     dials: &'a DialCandidates<T>,
     member: PoolMember,
     id: PhysicalId,
@@ -634,7 +637,7 @@ struct Running<'a, T, Report: Fn(PoolMember, PhysicalId, io::ErrorKind)> {
     control: Option<&'a TransportControl>,
     connect_end: Option<MonoTime>,
     won: &'a OnceLock<MonoTime>,
-    report: &'a Report,
+    report: Report,
 }
 
 impl<T, Report: Fn(PoolMember, PhysicalId, io::ErrorKind)> Drop for Running<'_, T, Report> {
@@ -689,6 +692,71 @@ enum Winner<T, S> {
     Warm(Acquired<T>),
 }
 
+#[derive(Clone, Copy)]
+struct TcpRaceParams<'local, 'call> {
+    clock: MonoClock,
+    first: PoolMember,
+    fallback: bool,
+    track: bool,
+    negotiate: bool,
+    connect_end: Option<MonoTime>,
+    won: &'local OnceLock<MonoTime>,
+    observer: Option<&'call dyn ConnectAttemptObserver>,
+}
+
+struct PreparedTcpRace {
+    clock: MonoClock,
+    budget: DispatchDeadline,
+    first: PoolMember,
+    order: Vec<PoolMember>,
+    fallback: bool,
+    track: bool,
+    negotiate: bool,
+    connect_end: Option<MonoTime>,
+}
+
+impl PreparedTcpRace {
+    fn params<'local, 'call>(
+        &self,
+        won: &'local OnceLock<MonoTime>,
+        observer: Option<&'call dyn ConnectAttemptObserver>,
+    ) -> TcpRaceParams<'local, 'call> {
+        TcpRaceParams {
+            clock: self.clock,
+            first: self.first,
+            fallback: self.fallback,
+            track: self.track,
+            negotiate: self.negotiate,
+            connect_end: self.connect_end,
+            won,
+            observer,
+        }
+    }
+}
+
+fn claim_or_start_tcp_candidate<B, S>(
+    resource: Acquired<PooledConnection<B>>,
+    clock: MonoClock,
+    won: &OnceLock<MonoTime>,
+) -> ControlFlow<Winner<PooledConnection<B>, S>, super::super::Reservation<PooledConnection<B>>> {
+    let Acquired::Dial(reservation) = resource else {
+        let _ = won.set(clock.now());
+        return ControlFlow::Break(Winner::Warm(resource));
+    };
+    ControlFlow::Continue(reservation)
+}
+
+async fn tcp_allow_parallel(fallback: bool) {
+    if fallback {
+        // TCP owns its SYN timer and warm handoff in connect_or_reuse.
+        pending::<()>().await;
+    }
+}
+
+type SendConnectFuture<'a, S> = Pin<Box<dyn Future<Output = io::Result<S>> + Send + 'a>>;
+type LocalConnectFuture<'a, S> = Pin<Box<dyn Future<Output = io::Result<S>> + 'a>>;
+type TcpRaceWinner<B, S> = (Winner<PooledConnection<B>, S>, PoolMember, usize);
+
 impl<B> DialCandidates<PooledConnection<B>> {
     /// Limit the fallback clock to the actual TCP connect. If the warm sender
     /// has lost credit, keep waiting for the only viable socket.
@@ -722,24 +790,160 @@ impl<B> DialCandidates<PooledConnection<B>> {
         ControlFlow::Continue(connect.await)
     }
 
-    /// Finish at TCP handoff. TLS and protocol negotiation continue under
-    /// the caller's original connection deadline and the winner's generation.
-    pub(crate) async fn race<R: RuntimeCompletion, S, Dial: Future<Output = io::Result<S>>>(
+    #[allow(clippy::too_many_arguments)]
+    async fn dial_one_candidate<R, S, ConnectFut>(
+        &self,
+        reservation: super::super::Reservation<PooledConnection<B>>,
+        member: PoolMember,
+        index: usize,
+        mut started: AttemptStart,
+        params: TcpRaceParams<'_, '_>,
+        spawn: impl Fn(DialObservation<PooledConnection<B>>) + Copy,
+        connect: impl Fn(SocketAddr, DialTicket) -> ConnectFut + Copy,
+        #[cfg(test)] report_cb: impl Fn(SocketAddr, u64, io::ErrorKind) + Copy,
+    ) -> Attempt<Winner<PooledConnection<B>, S>>
+    where
+        R: RuntimeCompletion,
+        ConnectFut: Future<Output = io::Result<S>>,
+    {
+        let TcpRaceParams {
+            clock,
+            first,
+            fallback,
+            track,
+            negotiate,
+            connect_end,
+            won,
+            observer,
+        } = params;
+        let dials = self;
+        let report = move |_member: PoolMember, id, _kind| {
+            dials.failed(id, Failure::Transport);
+            #[cfg(test)]
+            report_cb(_member.address, _member.generation, _kind);
+        };
+        let solo = fallback && member == first;
+        let fallback_start = solo.then(|| started.fallback_clock()).flatten();
+        let id = reservation.id;
+        let (candidate, ticket, observe) = match reservation.begin() {
+            Ok(parts) => parts,
+            Err(error) => return dials.begin_failure(error, None),
+        };
+        let control = ticket.control().clone();
+        let mut running = Running {
+            dials,
+            member,
+            id,
+            negotiation: negotiate.then_some(id),
+            tcp: track.then(|| started.track_tcp()).flatten(),
+            control: Some(&control),
+            connect_end,
+            won,
+            report,
+        };
+        spawn(observe);
+        if !dials.current(member) {
+            drop(ticket);
+            drop(candidate);
+            dials.release_withdrawn(id).await;
+            return dials.withdrawn_outcome(None);
+        }
+        let addr = member.address;
+        let tcp = happy_eyeballs::observed(
+            observer,
+            TransportKind::Tcp,
+            addr,
+            Some(member.generation),
+            index,
+            async {
+                connect(addr, ticket.with_start(started))
+                    .await
+                    .map_err(AioductError::from)
+            },
+        );
+        let attempt =
+            dials.connect_or_reuse::<R, _>(member, fallback_start.zip(running.tcp.as_ref()), tcp);
+        // A warm sender has already been claimed under the scheduler
+        // lock. A later withdrawal of the cold member is irrelevant.
+        let result = race_deadline(attempt, dials.withdrawn::<R>(member))
+            .await
+            .filter(|result| result.is_break() || dials.current(member));
+        running.connect_end = None;
+        running.control = None;
+        if result.is_none() {
+            control.close();
+        }
+        if matches!(result, Some(ControlFlow::Continue(Ok(_))))
+            || (result.is_none() && control.was_invoked())
+        {
+            dials.consume_redial(member);
+        }
+        let winner = match result {
+            Some(ControlFlow::Break(sender)) => {
+                if dials.current(member) {
+                    running.tcp = None;
+                    (running.report)(member, id, io::ErrorKind::TimedOut);
+                }
+                Winner::Warm(sender)
+            }
+            None => {
+                drop(candidate);
+                dials.release_withdrawn(id).await;
+                return dials.withdrawn_outcome(None);
+            }
+            Some(ControlFlow::Continue(Ok(stream))) => {
+                Winner::Fresh(stream, candidate, running.negotiation.take())
+            }
+            Some(ControlFlow::Continue(Err(error))) => {
+                let (retryable, direct_kind) = match error {
+                    AioductError::Io(ref source) => {
+                        let retryable = is_retryable_endpoint_io_kind(source.kind());
+                        (retryable, retryable.then_some(source.kind()))
+                    }
+                    _ => (false, None),
+                };
+                running.tcp = None;
+                // The outer error governs fallback. A layer can
+                // wrap a real refusal or reject before invocation.
+                let failure = control.tcp_failure(direct_kind);
+                if let Some(kind) = failure {
+                    (running.report)(member, id, kind);
+                }
+                if !retryable {
+                    return Attempt::Fatal(error.with_remote_addr(addr));
+                }
+                // H1 followers and h2c downgrades are pinned to
+                // one generation. A real refusal releases that pin.
+                if dials.dial_protocol == DialProtocol::Http1Only {
+                    dials.record_failed_setup(member, id, clock.now());
+                    return Attempt::RetryableFailure(error.with_remote_addr(addr));
+                }
+                dials.record_outcome(member, DialOutcome::Failed);
+                if let Some(sender) = dials.warm(member, None) {
+                    Winner::Warm(sender)
+                } else {
+                    return Attempt::RetryableFailure(error.with_remote_addr(addr));
+                }
+            }
+        };
+        if track && !solo {
+            let _ = won.set(clock.now());
+        }
+        Attempt::Connected(winner)
+    }
+
+    async fn prepare_tcp_race<R: RuntimeCompletion>(
         &mut self,
         active: &mut ActiveReservation<B>,
         deadline: ConnectionDeadline,
-        observer: Option<&impl ConnectAttemptObserver>,
-        spawn: impl Fn(DialObservation<PooledConnection<B>>),
-        connect: impl Fn(SocketAddr, DialTicket) -> Dial,
-        #[cfg(test)] report: impl Fn(SocketAddr, u64, io::ErrorKind),
-    ) -> Result<BalancedDial<B, S>, AioductError> {
+    ) -> Result<Option<PreparedTcpRace>, AioductError> {
         self.pool.assert_runtime::<R>();
         #[cfg(debug_assertions)]
         self.pool
             .clock_for_runtime::<R>()
             .assert_same_timeline(deadline.clock());
         let Some(first) = self.member else {
-            return Ok(BalancedDial::Reroute);
+            return Ok(None);
         };
         let clock = self.pool.clock_for_runtime::<R>();
         let budget = deadline.acquisition_deadline();
@@ -779,164 +983,214 @@ impl<B> DialCandidates<PooledConnection<B>> {
         // request until establishment succeeds or the request drops.
         let negotiate =
             self.dial_protocol != DialProtocol::Http1Only && active.negotiation.take().is_some();
-        let won = OnceLock::new();
-        let dials = &*self;
-        let report = |_member: PoolMember, id, _kind| {
-            dials.failed(id, Failure::Transport);
-            #[cfg(test)]
-            report(_member.address, _member.generation, _kind);
-        };
-        let dial = |resource, member: PoolMember, index, mut started: AttemptStart| {
-            let (won, spawn, connect, report) = (&won, &spawn, &connect, &report);
-            let Acquired::Dial(reservation) = resource else {
-                let _ = won.set(clock.now());
-                return ControlFlow::Break(Winner::Warm(resource));
-            };
-            ControlFlow::Continue(async move {
-                let solo = fallback && member == first;
-                let fallback_start = solo.then(|| started.fallback_clock()).flatten();
-                let id = reservation.id;
-                let (candidate, ticket, observe) = match reservation.begin() {
-                    Ok(parts) => parts,
-                    Err(error) => return dials.begin_failure(error, None),
-                };
-                let control = ticket.control().clone();
-                let mut running = Running {
-                    dials,
-                    member,
-                    id,
-                    negotiation: negotiate.then_some(id),
-                    tcp: track.then(|| started.track_tcp()).flatten(),
-                    control: Some(&control),
-                    connect_end,
-                    won,
-                    report,
-                };
-                spawn(observe);
-                if !dials.current(member) {
-                    drop(ticket);
-                    drop(candidate);
-                    dials.release_withdrawn(id).await;
-                    return dials.withdrawn_outcome(None);
-                }
-                let addr = member.address;
-                let tcp = happy_eyeballs::observed(
-                    observer,
-                    TransportKind::Tcp,
-                    addr,
-                    Some(member.generation),
-                    index,
-                    async {
-                        connect(addr, ticket.with_start(started))
-                            .await
-                            .map_err(AioductError::from)
-                    },
-                );
-                let attempt = dials.connect_or_reuse::<R, _>(
-                    member,
-                    fallback_start.zip(running.tcp.as_ref()),
-                    tcp,
-                );
-                // A warm sender has already been claimed under the scheduler
-                // lock. A later withdrawal of the cold member is irrelevant.
-                let result = race_deadline(attempt, dials.withdrawn::<R>(member))
-                    .await
-                    .filter(|result| result.is_break() || dials.current(member));
-                running.connect_end = None;
-                running.control = None;
-                if result.is_none() {
-                    control.close();
-                }
-                if matches!(result, Some(ControlFlow::Continue(Ok(_))))
-                    || (result.is_none() && control.was_invoked())
-                {
-                    dials.consume_redial(member);
-                }
-                let winner = match result {
-                    Some(ControlFlow::Break(sender)) => {
-                        if dials.current(member) {
-                            running.tcp = None;
-                            report(member, id, io::ErrorKind::TimedOut);
-                        }
-                        Winner::Warm(sender)
-                    }
-                    None => {
-                        drop(candidate);
-                        dials.release_withdrawn(id).await;
-                        return dials.withdrawn_outcome(None);
-                    }
-                    Some(ControlFlow::Continue(Ok(stream))) => {
-                        Winner::Fresh(stream, candidate, running.negotiation.take())
-                    }
-                    Some(ControlFlow::Continue(Err(error))) => {
-                        let (retryable, direct_kind) = match error {
-                            AioductError::Io(ref source) => {
-                                let retryable = is_retryable_endpoint_io_kind(source.kind());
-                                (retryable, retryable.then_some(source.kind()))
-                            }
-                            _ => (false, None),
-                        };
-                        running.tcp = None;
-                        // The outer error governs fallback. A layer can
-                        // wrap a real refusal or reject before invocation.
-                        let failure = control.tcp_failure(direct_kind);
-                        if let Some(kind) = failure {
-                            report(member, id, kind);
-                        }
-                        if !retryable {
-                            return Attempt::Fatal(error.with_remote_addr(addr));
-                        }
-                        // H1 followers and h2c downgrades are pinned to
-                        // one generation. A real refusal releases that pin.
-                        if dials.dial_protocol == DialProtocol::Http1Only {
-                            dials.record_failed_setup(member, id, clock.now());
-                            return Attempt::RetryableFailure(error.with_remote_addr(addr));
-                        }
-                        dials.record_outcome(member, DialOutcome::Failed);
-                        if let Some(sender) = dials.warm(member, None) {
-                            Winner::Warm(sender)
-                        } else {
-                            return Attempt::RetryableFailure(error.with_remote_addr(addr));
-                        }
-                    }
-                };
-                if track && !solo {
-                    let _ = won.set(clock.now());
-                }
-                Attempt::Connected(winner)
-            })
-        };
-        let mut failure = None;
-        let result = {
-            let race = happy_eyeballs::race_candidates::<R, _, _, _, _, _>(
-                clock,
-                &order,
-                &mut failure,
-                async {
-                    if fallback {
-                        // TCP owns its SYN timer and warm handoff in connect_or_reuse.
-                        pending().await
-                    }
-                },
-                |member| dials.admit::<R>(member, None),
-                dial,
-            );
-            within_budget::<R, _>(budget, pin!(race)).await
-        };
+        Ok(Some(PreparedTcpRace {
+            clock,
+            budget,
+            first,
+            order,
+            fallback,
+            track,
+            negotiate,
+            connect_end,
+        }))
+    }
+
+    fn finalize_tcp_race<S>(
+        &mut self,
+        active: &mut ActiveReservation<B>,
+        result: Result<Option<TcpRaceWinner<B, S>>, AioductError>,
+        failure: Option<AioductError>,
+        observer: Option<&dyn ConnectAttemptObserver>,
+    ) -> Result<BalancedDial<B, S>, AioductError> {
         // An already expired deadline can prevent the first poll altogether.
         self.first.get_mut().take();
-        let result = result??;
+        let result = result?;
         if let Some(error) = failure {
             self.prior_failure = OnceLock::from(Box::new(error));
         }
         Ok(self.finish_race(active, result, observer, TransportKind::Tcp))
     }
 
+    async fn race_erased_local<'cb, 'fut: 'cb, R: RuntimeCompletion, S: 'fut>(
+        &mut self,
+        active: &mut ActiveReservation<B>,
+        deadline: ConnectionDeadline,
+        observer: Option<&dyn ConnectAttemptObserver>,
+        spawn: &'cb dyn Fn(DialObservation<PooledConnection<B>>),
+        connect: &'cb dyn Fn(SocketAddr, DialTicket) -> LocalConnectFuture<'fut, S>,
+        #[cfg(test)] report: &'cb dyn Fn(SocketAddr, u64, io::ErrorKind),
+    ) -> Result<BalancedDial<B, S>, AioductError>
+    where
+        B: 'fut,
+    {
+        let Some(prepared) = self.prepare_tcp_race::<R>(active, deadline).await? else {
+            return Ok(BalancedDial::Reroute);
+        };
+        let won = OnceLock::new();
+        let mut failure = None;
+        let result = {
+            let params = prepared.params(&won, observer);
+            let dials = &*self;
+            let race = happy_eyeballs::race_candidates::<R, _, _, _, _, _>(
+                prepared.clock,
+                &prepared.order,
+                &mut failure,
+                tcp_allow_parallel(prepared.fallback),
+                move |member| dials.admit::<R>(member, None),
+                move |resource, member, index, started| match claim_or_start_tcp_candidate(
+                    resource,
+                    prepared.clock,
+                    params.won,
+                ) {
+                    ControlFlow::Break(warm) => ControlFlow::Break(warm),
+                    ControlFlow::Continue(reservation) => {
+                        ControlFlow::Continue(dials.dial_one_candidate::<R, S, _>(
+                            reservation,
+                            member,
+                            index,
+                            started,
+                            params,
+                            spawn,
+                            connect,
+                            #[cfg(test)]
+                            report,
+                        ))
+                    }
+                },
+            );
+            within_budget::<R, _>(prepared.budget, pin!(race))
+                .await
+                .and_then(|inner| inner)
+        };
+        self.finalize_tcp_race(active, result, failure, observer)
+    }
+
+    async fn race_erased_send<'cb, 'fut: 'cb, R: RuntimePoll, S: Send + 'static>(
+        &mut self,
+        active: &mut ActiveReservation<B>,
+        deadline: ConnectionDeadline,
+        observer: Option<&dyn ConnectAttemptObserver>,
+        spawn: &'cb (dyn Fn(DialObservation<PooledConnection<B>>) + Send + Sync),
+        connect: &'cb (dyn Fn(SocketAddr, DialTicket) -> SendConnectFuture<'fut, S> + Send + Sync),
+        #[cfg(test)] report: &'cb (dyn Fn(SocketAddr, u64, io::ErrorKind) + Send + Sync),
+    ) -> Result<BalancedDial<B, S>, AioductError>
+    where
+        B: Send + 'static,
+    {
+        let Some(prepared) = self.prepare_tcp_race::<R>(active, deadline).await? else {
+            return Ok(BalancedDial::Reroute);
+        };
+        let won = OnceLock::new();
+        let mut failure = None;
+        let result = {
+            let params = prepared.params(&won, observer);
+            let dials = &*self;
+            let race = happy_eyeballs::race_candidates_send::<R, _, _, _, _, _>(
+                prepared.clock,
+                &prepared.order,
+                &mut failure,
+                tcp_allow_parallel(prepared.fallback),
+                move |member| dials.admit::<R>(member, None),
+                move |resource, member, index, started| match claim_or_start_tcp_candidate(
+                    resource,
+                    prepared.clock,
+                    params.won,
+                ) {
+                    ControlFlow::Break(warm) => ControlFlow::Break(warm),
+                    ControlFlow::Continue(reservation) => {
+                        ControlFlow::Continue(dials.dial_one_candidate::<R, S, _>(
+                            reservation,
+                            member,
+                            index,
+                            started,
+                            params,
+                            spawn,
+                            connect,
+                            #[cfg(test)]
+                            report,
+                        ))
+                    }
+                },
+            );
+            within_budget::<R, _>(prepared.budget, pin!(race))
+                .await
+                .and_then(|inner| inner)
+        };
+        self.finalize_tcp_race(active, result, failure, observer)
+    }
+
+    /// Finish at TCP handoff. TLS and protocol negotiation continue under
+    /// the caller's original connection deadline and the winner's generation.
+    pub(crate) async fn race<
+        'a,
+        R: RuntimeCompletion,
+        S: 'a,
+        Dial: Future<Output = io::Result<S>> + 'a,
+    >(
+        &mut self,
+        active: &mut ActiveReservation<B>,
+        deadline: ConnectionDeadline,
+        observer: Option<&dyn ConnectAttemptObserver>,
+        spawn: impl Fn(DialObservation<PooledConnection<B>>),
+        connect: impl Fn(SocketAddr, DialTicket) -> Dial + 'a,
+        #[cfg(test)] report: impl Fn(SocketAddr, u64, io::ErrorKind),
+    ) -> Result<BalancedDial<B, S>, AioductError>
+    where
+        B: 'a,
+    {
+        let connect_erased = move |addr: SocketAddr, ticket: DialTicket| {
+            Box::pin(connect(addr, ticket)) as LocalConnectFuture<'a, S>
+        };
+        self.race_erased_local::<R, S>(
+            active,
+            deadline,
+            observer,
+            &spawn,
+            &connect_erased,
+            #[cfg(test)]
+            &report,
+        )
+        .await
+    }
+
+    /// [`crate::mode::SendMode`] variant of [`Self::race`] keeping the returned future `Send`.
+    pub(crate) async fn race_send<
+        'a,
+        R: RuntimePoll,
+        S: Send + 'static,
+        Dial: Future<Output = io::Result<S>> + Send + 'a,
+    >(
+        &mut self,
+        active: &mut ActiveReservation<B>,
+        deadline: ConnectionDeadline,
+        observer: Option<&dyn ConnectAttemptObserver>,
+        spawn: impl Fn(DialObservation<PooledConnection<B>>) + Send + Sync,
+        connect: impl Fn(SocketAddr, DialTicket) -> Dial + Send + Sync + 'a,
+        #[cfg(test)] report: impl Fn(SocketAddr, u64, io::ErrorKind) + Send + Sync,
+    ) -> Result<BalancedDial<B, S>, AioductError>
+    where
+        B: Send + 'static,
+    {
+        let connect_erased = move |addr: SocketAddr, ticket: DialTicket| {
+            Box::pin(connect(addr, ticket)) as SendConnectFuture<'a, S>
+        };
+        self.race_erased_send::<R, S>(
+            active,
+            deadline,
+            observer,
+            &spawn,
+            &connect_erased,
+            #[cfg(test)]
+            &report,
+        )
+        .await
+    }
+
     fn finish_race<S>(
         &mut self,
         active: &mut ActiveReservation<B>,
         result: Option<(Winner<PooledConnection<B>, S>, PoolMember, usize)>,
-        observer: Option<&impl ConnectAttemptObserver>,
+        observer: Option<&dyn ConnectAttemptObserver>,
         kind: TransportKind,
     ) -> BalancedDial<B, S> {
         match result {

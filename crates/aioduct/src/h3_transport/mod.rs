@@ -1,7 +1,7 @@
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use std::borrow::Cow;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use std::io;
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -507,16 +507,49 @@ mod transport_impl {
 
     /// An ordinary Alt-Svc handshake can finish after the advertisement expires.
     /// Managed races stop on route loss and skip individual withdrawn generations.
-    pub(crate) async fn connect_h3_addrs<R: RuntimePoll>(
-        endpoints: &Endpoints,
-        dials: &mut DialCandidates<PooledConnection<BoxBodySend>>,
-        active: &mut ActiveReservation<BoxBodySend>,
-        target: DialTarget<'_, impl Fn() -> bool>,
+    pub(crate) async fn connect_h3_addrs<'a, R: RuntimePoll>(
+        endpoints: &'a Endpoints,
+        dials: &'a mut DialCandidates<PooledConnection<BoxBodySend>>,
+        active: &'a mut ActiveReservation<BoxBodySend>,
+        target: DialTarget<'a, impl Fn() -> bool + Send + Sync + 'a>,
         retain_peer_chain: bool,
         observation: Option<ConnectionObservationOwner>,
-        on_quic_complete: impl FnOnce(),
+        on_quic_complete: impl FnOnce() + Send,
     ) -> Result<Option<H3Acquisition>, AioductError> {
-        let route_is_current = &target.is_current;
+        let mut on_quic_complete = Some(on_quic_complete);
+        let mut call_on_quic_complete = move || {
+            if let Some(callback) = on_quic_complete.take() {
+                callback();
+            }
+        };
+        let target_erased = DialTarget {
+            addrs: target.addrs,
+            server_name: target.server_name,
+            is_current: &target.is_current as &(dyn Fn() -> bool + Send + Sync),
+            deadline: target.deadline,
+        };
+        connect_h3_addrs_erased::<R>(
+            endpoints,
+            dials,
+            active,
+            target_erased,
+            retain_peer_chain,
+            observation,
+            &mut call_on_quic_complete,
+        )
+        .await
+    }
+
+    async fn connect_h3_addrs_erased<'a, 'cb, R: RuntimePoll>(
+        endpoints: &'a Endpoints,
+        dials: &'a mut DialCandidates<PooledConnection<BoxBodySend>>,
+        active: &'a mut ActiveReservation<BoxBodySend>,
+        target: DialTarget<'a, &'cb (dyn Fn() -> bool + Send + Sync)>,
+        retain_peer_chain: bool,
+        observation: Option<ConnectionObservationOwner>,
+        on_quic_complete: &'cb mut (dyn FnMut() + Send),
+    ) -> Result<Option<H3Acquisition>, AioductError> {
+        let route_is_current = target.is_current;
         if let Err(error) = validate_sni_for_host(endpoints.sni_enabled(), target.server_name) {
             if let Some(observation) = observation.as_ref() {
                 observation.establishment_failed(&error);
@@ -574,7 +607,9 @@ mod transport_impl {
                     active,
                     &addrs,
                     route_is_current,
-                    observation.as_ref(),
+                    observation
+                        .as_ref()
+                        .map(|o| o as &dyn crate::observer::ConnectAttemptObserver),
                     connect,
                     target.deadline,
                 );
@@ -612,10 +647,12 @@ mod transport_impl {
                 // An older dial can win before the race first polls the next address.
                 // On a shared endpoint, start its record in the dial itself.
                 Endpoints::Shared(shared) => {
-                    crate::happy_eyeballs::race_while_classified::<R, _, _, _, _>(
+                    crate::happy_eyeballs::race_while_classified_send::<R, _, _, _, _>(
                         &addrs,
                         TransportKind::Quic,
-                        observation.as_ref(),
+                        observation
+                            .as_ref()
+                            .map(|o| o as &dyn crate::observer::ConnectAttemptObserver),
                         || std::future::ready(Ok(())),
                         route_is_current,
                         |(), addr, started| async move {
@@ -630,10 +667,12 @@ mod transport_impl {
                     .await
                 }
                 Endpoints::Exclusive(config) => {
-                    crate::happy_eyeballs::race_while_classified::<R, _, _, _, _>(
+                    crate::happy_eyeballs::race_while_classified_send::<R, _, _, _, _>(
                         &addrs,
                         TransportKind::Quic,
-                        observation.as_ref(),
+                        observation
+                            .as_ref()
+                            .map(|o| o as &dyn crate::observer::ConnectAttemptObserver),
                         start,
                         route_is_current,
                         |(candidate, ticket), addr, started| async move {
