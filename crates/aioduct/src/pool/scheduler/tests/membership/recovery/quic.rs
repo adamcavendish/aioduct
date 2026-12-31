@@ -81,7 +81,7 @@ impl<R: RuntimePoll, C: ConnectorSend + Default> Pair<R, C> {
             panic!("expected a reserved dial");
         };
         let mut result = connect_h3_addrs::<R>(
-            self.client.core.h3_endpoint.as_ref().unwrap(),
+            self.client.h3_endpoint.as_ref().unwrap(),
             &mut dials,
             &mut active,
             DialTarget {

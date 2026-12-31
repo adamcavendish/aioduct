@@ -167,7 +167,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         };
         #[cfg(all(feature = "http3", feature = "rustls"))]
         if direct_https
-            && self.core.h3_endpoint.is_some()
+            && self.core.h3_enabled
             && (effective_protocol == ProtocolHint::Http3
                 || (effective_protocol == ProtocolHint::Auto && self.core.prefer_h3))
         {
@@ -303,7 +303,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let h3_dispatch_selected = direct_https
-            && self.core.h3_endpoint.is_some()
+            && self.core.h3_enabled
             && (effective_protocol == ProtocolHint::Http3
                 || (effective_protocol == ProtocolHint::Auto
                     && (self.core.prefer_h3 || h3_alt_svc.is_some())));
@@ -482,7 +482,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             #[cfg(all(feature = "http3", feature = "rustls"))]
             if balanced
                 && pool_key.h3_endpoint.is_some()
-                && let Some(endpoint) = &self.core.h3_endpoint
+                && let Some(endpoint) = &self.h3_endpoint
             {
                 let lookup =
                     self.discover(original_uri, connection_deadline.acquisition_deadline());
@@ -740,7 +740,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
         'h3_dispatch: {
             if !balanced
                 && direct_https
-                && let Some(endpoint) = &self.core.h3_endpoint
+                && let Some(endpoint) = &self.h3_endpoint
             {
                 let used_alt_svc = h3_alt_svc.is_some();
                 let opportunistic_h3 = effective_protocol == ProtocolHint::Auto

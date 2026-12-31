@@ -72,7 +72,7 @@ pub(crate) trait BuildEngineMode<R: RuntimeCompletion>: ExecutionMode {
     #[cfg(all(feature = "http3", feature = "rustls"))]
     fn build_h3_endpoint(
         inputs: H3BuildInputs<'_>,
-    ) -> Result<Option<crate::h3_transport::Endpoints>, AioductError>;
+    ) -> Result<Option<Self::H3Endpoints>, AioductError>;
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     fn resolve_prefer_h3(prefer_h3: bool) -> bool;
@@ -170,7 +170,7 @@ impl<R: RuntimeLocal> BuildEngineMode<R> for LocalMode {
     #[inline]
     fn build_h3_endpoint(
         _inputs: H3BuildInputs<'_>,
-    ) -> Result<Option<crate::h3_transport::Endpoints>, AioductError> {
+    ) -> Result<Option<Self::H3Endpoints>, AioductError> {
         Ok(None)
     }
 
@@ -850,7 +850,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
                 #[cfg(feature = "rustls")]
                 tls,
                 #[cfg(all(feature = "http3", feature = "rustls"))]
-                h3_endpoint,
+                h3_enabled: h3_endpoint.is_some(),
                 #[cfg(all(feature = "http3", feature = "rustls"))]
                 prefer_h3: M::resolve_prefer_h3(self.prefer_h3),
                 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -858,6 +858,8 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             },
             discovery,
             h1_returns: Default::default(),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            h3_endpoint,
             connector: self.connector,
             observer: Arc::new(self.observer),
             timing_precision,

@@ -5,7 +5,7 @@ use std::pin::Pin;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use std::sync::Arc;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use std::task::Poll;
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -18,16 +18,20 @@ use http::Request;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use http::{Request, Uri};
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::body::BoxBodyLocal;
 use crate::body::BoxBodySend;
 use crate::error::AioductError;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::h3_proto::error::H3ErrorCode;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::response::Response;
+use crate::mode::{ExecutionMode, LocalMode, SendMode};
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::runtime::RuntimePoll;
+use crate::response::{Response, ResponseBody};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::runtime::executor::yield_once;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::{HttpProtocolError, PeerOrigin};
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -52,15 +56,15 @@ pub(crate) enum H3ReplayEvidence {
 
 /// Outcome of a pooled HTTP/3 send failure, carrying an unsent request back
 /// when the stream failed cleanly during `OpenRequest`.
-pub(crate) enum H3SendOutcome {
+pub(crate) enum H3SendOutcome<B = BoxBodySend> {
     Recovered {
         error: AioductError,
-        request: Box<Request<BoxBodySend>>,
+        request: Box<Request<B>>,
     },
     Failed(AioductError),
 }
 
-impl std::fmt::Debug for H3SendOutcome {
+impl<B> std::fmt::Debug for H3SendOutcome<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Recovered { error, .. } => f
@@ -72,7 +76,7 @@ impl std::fmt::Debug for H3SendOutcome {
     }
 }
 
-impl H3SendOutcome {
+impl<B> H3SendOutcome<B> {
     pub(crate) fn into_error(self) -> AioductError {
         match self {
             Self::Recovered { error, .. } | Self::Failed(error) => error,
@@ -172,9 +176,108 @@ impl From<AioductError> for UploadInterruption {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
+trait H3RequestMode<R: RuntimeCompletion>: ExecutionMode {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal HTTP/3 upload task spawning bridge"
+    )]
+    fn spawn_upload(
+        tasks: &crate::runtime::task_group::TaskGroup,
+        send: H3RequestSendStream,
+        stopped: StoppedWatcher,
+        body: Self::BoxBody,
+        expected_length: Option<u64>,
+        write_timeout: Option<Duration>,
+        control_receiver: futures_channel::oneshot::Receiver<UploadControl>,
+        result_sender: futures_channel::oneshot::Sender<Result<(), UploadFailure>>,
+        connection_owner: super::ownership::Sender,
+        lease: Option<Arc<crate::pool::H3Lease>>,
+    ) -> bool;
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<R: RuntimePoll> H3RequestMode<R> for SendMode {
+    fn spawn_upload(
+        tasks: &crate::runtime::task_group::TaskGroup,
+        send: H3RequestSendStream,
+        stopped: StoppedWatcher,
+        body: BoxBodySend,
+        expected_length: Option<u64>,
+        write_timeout: Option<Duration>,
+        control_receiver: futures_channel::oneshot::Receiver<UploadControl>,
+        result_sender: futures_channel::oneshot::Sender<Result<(), UploadFailure>>,
+        connection_owner: super::ownership::Sender,
+        lease: Option<Arc<crate::pool::H3Lease>>,
+    ) -> bool {
+        let upload = supervise_upload::<R, BoxBodySend>(
+            send,
+            stopped,
+            body,
+            expected_length,
+            write_timeout,
+            control_receiver,
+            result_sender,
+            lease.is_some(),
+        );
+        let Some(task) = tasks.track(async move {
+            let finished = upload.await;
+            // The H3 driver closes QUIC when its last sender handle drops. An
+            // early response can leave this task as the only owner of a
+            // detached upload.
+            drop(connection_owner);
+            if finished && let Some(lease) = lease {
+                lease.upload_finished();
+            }
+        }) else {
+            return false;
+        };
+        R::spawn_send(task);
+        true
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<R: RuntimeLocal> H3RequestMode<R> for LocalMode {
+    fn spawn_upload(
+        tasks: &crate::runtime::task_group::TaskGroup,
+        send: H3RequestSendStream,
+        stopped: StoppedWatcher,
+        body: BoxBodyLocal,
+        expected_length: Option<u64>,
+        write_timeout: Option<Duration>,
+        control_receiver: futures_channel::oneshot::Receiver<UploadControl>,
+        result_sender: futures_channel::oneshot::Sender<Result<(), UploadFailure>>,
+        connection_owner: super::ownership::Sender,
+        lease: Option<Arc<crate::pool::H3Lease>>,
+    ) -> bool {
+        let upload = supervise_upload::<R, BoxBodyLocal>(
+            send,
+            stopped,
+            body,
+            expected_length,
+            write_timeout,
+            control_receiver,
+            result_sender,
+            lease.is_some(),
+        );
+        let Some(task) = tasks.track(async move {
+            let finished = upload.await;
+            drop(connection_owner);
+            if finished && let Some(lease) = lease {
+                lease.upload_finished();
+            }
+        }) else {
+            return false;
+        };
+        R::spawn_local(task);
+        true
+    }
+}
+
 #[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
 pub(crate) fn send_on_h3<R>(
-    connection: &mut super::H3Connection,
+    connection: &mut super::H3Connection<BoxBodySend>,
     request: Request<BoxBodySend>,
     url: Uri,
     write_timeout: Option<Duration>,
@@ -186,9 +289,23 @@ where
     send_request::<R, _>(connection, request, url, write_timeout, lease, || {})
 }
 
+#[cfg(all(test, feature = "compio", feature = "http3", feature = "rustls"))]
+pub(crate) fn send_on_h3_local<R>(
+    connection: &mut super::H3Connection<BoxBodyLocal>,
+    request: Request<BoxBodyLocal>,
+    url: Uri,
+    write_timeout: Option<Duration>,
+    lease: Option<std::sync::Arc<crate::pool::H3Lease>>,
+) -> impl std::future::Future<Output = Result<Response<ResponseBody<LocalMode>>, AioductError>> + use<R>
+where
+    R: RuntimeLocal,
+{
+    send_request_local::<R, _>(connection, request, url, write_timeout, lease, || {})
+}
+
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) fn send_request<R, F: FnOnce() + Send + 'static>(
-    connection: &mut super::H3Connection,
+    connection: &mut super::H3Connection<BoxBodySend>,
     request: Request<BoxBodySend>,
     url: Uri,
     write_timeout: Option<Duration>,
@@ -212,13 +329,13 @@ where
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) fn send_request_pooled<R, F: FnOnce() + Send + 'static>(
-    connection: &mut super::H3Connection,
+    connection: &mut super::H3Connection<BoxBodySend>,
     request: Request<BoxBodySend>,
     url: Uri,
     write_timeout: Option<Duration>,
     lease: Option<std::sync::Arc<crate::pool::H3Lease>>,
     headers_sent: F,
-) -> impl std::future::Future<Output = Result<Response, H3SendOutcome>> + Send + use<R, F>
+) -> impl std::future::Future<Output = Result<Response, H3SendOutcome<BoxBodySend>>> + Send + use<R, F>
 where
     R: RuntimePoll,
 {
@@ -234,17 +351,170 @@ where
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
+#[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
+pub(crate) fn send_request_local<R, F: FnOnce() + 'static>(
+    connection: &mut super::H3Connection<BoxBodyLocal>,
+    request: Request<BoxBodyLocal>,
+    url: Uri,
+    write_timeout: Option<Duration>,
+    lease: Option<std::sync::Arc<crate::pool::H3Lease>>,
+    headers_sent: F,
+) -> impl std::future::Future<Output = Result<Response<ResponseBody<LocalMode>>, AioductError>> + use<R, F>
+where
+    R: RuntimeLocal,
+{
+    let future = send_request_inner_local::<R, F>(
+        connection,
+        request,
+        url,
+        write_timeout,
+        lease,
+        false,
+        headers_sent,
+    );
+    async move { future.await.map_err(H3SendOutcome::into_error) }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+#[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
+pub(crate) fn send_request_pooled_local<R, F: FnOnce() + 'static>(
+    connection: &mut super::H3Connection<BoxBodyLocal>,
+    request: Request<BoxBodyLocal>,
+    url: Uri,
+    write_timeout: Option<Duration>,
+    lease: Option<std::sync::Arc<crate::pool::H3Lease>>,
+    headers_sent: F,
+) -> impl std::future::Future<
+    Output = Result<Response<ResponseBody<LocalMode>>, H3SendOutcome<BoxBodyLocal>>,
+> + use<R, F>
+where
+    R: RuntimeLocal,
+{
+    send_request_inner_local::<R, F>(
+        connection,
+        request,
+        url,
+        write_timeout,
+        lease,
+        true,
+        headers_sent,
+    )
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn send_request_inner<R, F: FnOnce() + Send + 'static>(
-    connection: &mut super::H3Connection,
-    mut request: Request<BoxBodySend>,
+    connection: &mut super::H3Connection<BoxBodySend>,
+    request: Request<BoxBodySend>,
     url: Uri,
     write_timeout: Option<Duration>,
     lease: Option<std::sync::Arc<crate::pool::H3Lease>>,
     enable_recovery: bool,
     headers_sent: F,
-) -> Pin<Box<dyn std::future::Future<Output = Result<Response, H3SendOutcome>> + Send>>
+) -> Pin<Box<dyn std::future::Future<Output = Result<Response, H3SendOutcome<BoxBodySend>>> + Send>>
 where
     R: RuntimePoll,
+{
+    Box::pin(send_request_core::<R, SendMode, F>(
+        connection,
+        request,
+        url,
+        write_timeout,
+        lease,
+        enable_recovery,
+        headers_sent,
+    ))
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+type LocalSendFuture = Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<Response<ResponseBody<LocalMode>>, H3SendOutcome<BoxBodyLocal>>,
+            >,
+    >,
+>;
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+#[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
+fn send_request_inner_local<R, F: FnOnce() + 'static>(
+    connection: &mut super::H3Connection<BoxBodyLocal>,
+    request: Request<BoxBodyLocal>,
+    url: Uri,
+    write_timeout: Option<Duration>,
+    lease: Option<std::sync::Arc<crate::pool::H3Lease>>,
+    enable_recovery: bool,
+    headers_sent: F,
+) -> LocalSendFuture
+where
+    R: RuntimeLocal,
+{
+    Box::pin(send_request_core::<R, LocalMode, F>(
+        connection,
+        request,
+        url,
+        write_timeout,
+        lease,
+        enable_recovery,
+        headers_sent,
+    ))
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+async fn await_opening_with_write_timeout<R, B>(
+    mut opening: super::ownership::OpeningHandle<B>,
+    write_progress: &WriteProgress,
+    headers_write_started: &AtomicBool,
+    write_timeout: Option<Duration>,
+) -> Result<super::ownership::OpeningOpened<B>, AioductError>
+where
+    R: RuntimeCompletion,
+{
+    let Some(duration) = write_timeout else {
+        return opening.await;
+    };
+    let mut observed_progress = 0u64;
+    let mut sleep: Option<Pin<Box<crate::runtime::time::DeadlineSleep<R>>>> = None;
+    futures_util::future::poll_fn(|cx| {
+        if let Poll::Ready(result) = Pin::new(&mut opening).poll(cx) {
+            return Poll::Ready(result);
+        }
+        if headers_write_started.load(Ordering::Acquire) {
+            let current_progress = write_progress.load();
+            if sleep.is_none() || current_progress != observed_progress {
+                observed_progress = current_progress;
+                sleep = Some(Box::pin(crate::runtime::time::DeadlineSleep::<R>::after(
+                    duration,
+                )));
+            }
+            if let Some(timer) = sleep.as_mut()
+                && timer.as_mut().poll(cx).is_ready()
+            {
+                opening.cancel_for_write_timeout();
+                return Poll::Ready(Err(
+                    super::connection::OpenRejection::WriteTimeout.into_error()
+                ));
+            }
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+fn send_request_core<R, M, F>(
+    connection: &mut super::H3Connection<M::BoxBody>,
+    mut request: Request<M::BoxBody>,
+    url: Uri,
+    write_timeout: Option<Duration>,
+    lease: Option<std::sync::Arc<crate::pool::H3Lease>>,
+    enable_recovery: bool,
+    headers_sent: F,
+) -> impl std::future::Future<Output = Result<Response<ResponseBody<M>>, H3SendOutcome<M::BoxBody>>>
++ use<R, M, F>
+where
+    R: RuntimeCompletion,
+    M: H3RequestMode<R>,
+    F: FnOnce() + 'static,
 {
     let prepared = crate::h3_proto::headers::validate_h3_request_head(
         request.method(),
@@ -257,7 +527,7 @@ where
             .extensions_mut()
             .remove::<crate::client::DispatchDeadline>()
             .unwrap_or_else(crate::client::DispatchDeadline::none);
-        let lifecycle = connection.lifecycle.clone();
+        let lifecycle = Arc::clone(&connection.lifecycle.core);
         let admission = connection.admission.clone();
         let control_sync = connection.control_sync.clone();
         let connection_owner = connection.send_request.clone();
@@ -271,77 +541,33 @@ where
         } else {
             (None, None)
         };
-        let mut upload = super::request_open::OpeningBody::prepare(request, return_to);
+        let upload = super::request_open::OpeningBody::prepare(request, return_to);
         let sender = connection_owner.clone_raw();
         let driver = lifecycle.driver.clone();
         let submitted_stream_id = Arc::new(AtomicU64::new(NO_SUBMITTED_STREAM));
-        let opening_submitted_stream_id = Arc::clone(&submitted_stream_id);
+        let write_progress = WriteProgress::with_clock(R::now);
+        let headers_write_started = Arc::new(AtomicBool::new(false));
         // Register before returning a future. A caller that never polls it must
         // not keep the body, opener or raw sender alive after terminal cleanup.
-        let opening = lifecycle.requests.opening(async move {
-            let sender = sender?;
-            // Encode and validate against the peer's SETTINGS_MAX_FIELD_SECTION_SIZE
-            // BEFORE opening a QUIC stream so oversized headers never consume a
-            // QUIC stream ID or H3Lease slot (RFC 9114 §4.2.2).
-            let (wire_frame, method) = {
-                let Some(head) = upload.head() else {
-                    upload.discard();
-                    return Err(AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
-                        code: None,
-                        message: "HTTP/3 request head already consumed during opening".to_owned(),
-                    }));
-                };
-                match crate::h3_proto::headers::encode_validated_request_headers(
-                    &head.method,
-                    &head.uri,
-                    &head.headers,
-                    sender.peer_max_field_section_size(),
-                ) {
-                    Ok(wire_frame) => (wire_frame, head.method.clone()),
-                    Err(err) => {
-                        upload.discard();
-                        return Err(err);
-                    }
-                }
-            };
-            let opened = match super::lifecycle::until_driver_ends(
-                &driver,
-                sender.open_request::<R>(
-                    wire_frame,
-                    method,
-                    lease.clone(),
-                    retry,
-                    Some(opening_submitted_stream_id),
-                    write_timeout,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(opened)) => opened,
-                Ok(Err(rejection)) => {
-                    if matches!(rejection, super::connection::OpenRejection::WriteTimeout) {
-                        upload.discard();
-                    }
-                    return Err(rejection.into_error());
-                }
-                Err(outcome) => {
-                    let cause = sender.resolve_driver_termination(outcome);
-                    return Err(AioductError::HttpProtocol(cause));
-                }
-            };
-            let Some(body) = upload.into_body() else {
-                return Err(AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
-                    code: None,
-                    message: "HTTP/3 request body already consumed during opening".to_owned(),
-                }));
-            };
-            headers_sent();
-            Ok((opened, body, connection_owner, lease))
-        });
+        let opening = connection.lifecycle.openings.open(
+            upload,
+            super::ownership::OpeningInit {
+                sender,
+                driver,
+                lease,
+                retry,
+                submitted_stream_id: Arc::clone(&submitted_stream_id),
+                write_progress: write_progress.clone(),
+                headers_write_started: Arc::clone(&headers_write_started),
+                connection_owner,
+            },
+        );
         (
             opening,
             recovered,
             submitted_stream_id,
+            write_progress,
+            headers_write_started,
             recovery,
             lifecycle,
             admission,
@@ -349,18 +575,28 @@ where
             expected_length,
         )
     });
-    Box::pin(async move {
+    async move {
         let (
             opening,
             recovered,
             submitted_stream_id,
+            write_progress,
+            headers_write_started,
             recovery,
             lifecycle,
             admission,
             control_sync,
             expected_length,
         ) = prepared.map_err(H3SendOutcome::Failed)?;
-        let opened = match recovery.before_dispatch(opening).await {
+        let opened = match recovery
+            .before_dispatch(await_opening_with_write_timeout::<R, M::BoxBody>(
+                opening,
+                &write_progress,
+                &headers_write_started,
+                write_timeout,
+            ))
+            .await
+        {
             Ok(Ok(opened)) => Ok(opened),
             Ok(Err(error)) => Err(prefer_driver_error(
                 H3Operation::OpenRequest,
@@ -370,11 +606,14 @@ where
             Err(error) => Err(error),
         };
         let opening_result = match opened {
-            Ok(super::ownership::Opened {
+            Ok(super::ownership::OpeningOpened {
                 value: Ok((opened, body, connection_owner, lease)),
                 registration: handoff,
-            }) => Ok((opened, body, connection_owner, lease, handoff)),
-            Ok(super::ownership::Opened {
+            }) => {
+                headers_sent();
+                Ok((opened, body, connection_owner, lease, handoff))
+            }
+            Ok(super::ownership::OpeningOpened {
                 value: Err(error),
                 registration: handoff,
             }) => {
@@ -422,7 +661,7 @@ where
         // dropping `Receiving` or the upload task on an error cannot release
         // the final `H3Lease` and trigger `TaskGroup::retire()` before
         // `H3ClientDriver` drains a coalesced peer `GOAWAY` (RFC 9114 §5.2).
-        // On success, this clone drops as `send_request_inner` returns while
+        // On success, this clone drops as `send_request_core` returns while
         // the returned `Response`'s `ReceiveBody` retains its own clone.
         let _exchange_lease = lease.clone();
 
@@ -436,16 +675,6 @@ where
             connection_owner.clone(),
             lease.clone(),
         );
-        let upload = supervise_upload::<R>(
-            send,
-            stopped,
-            body,
-            expected_length,
-            write_timeout,
-            control_receiver,
-            result_sender,
-            lease.is_some(),
-        );
         enum ExchangeOutcome {
             Response(http::Response<()>),
             Failure {
@@ -454,17 +683,18 @@ where
             },
         }
 
-        let outcome = if let Some(upload) = lifecycle.tasks.track(async move {
-            let finished = upload.await;
-            // The H3 driver closes QUIC when its last sender handle drops. An
-            // early response can leave this task as the only owner of a
-            // detached upload.
-            drop(connection_owner);
-            if finished && let Some(lease) = lease {
-                lease.upload_finished();
-            }
-        }) {
-            R::spawn_send(upload);
+        let outcome = if M::spawn_upload(
+            &lifecycle.tasks,
+            send,
+            stopped,
+            body,
+            expected_length,
+            write_timeout,
+            control_receiver,
+            result_sender,
+            connection_owner,
+            lease,
+        ) {
             drop(handoff);
 
             let progress = futures_util::future::poll_fn(|context| {
@@ -591,15 +821,20 @@ where
 
         match outcome {
             ExchangeOutcome::Response(response) => receive_response
-                .finish(response, started, R::now)
+                .finish::<M>(response, started, R::now)
                 .map_err(H3SendOutcome::Failed),
             ExchangeOutcome::Failure { operation, error } => {
                 let saw_interim = receive_response.saw_interim();
                 drop(receive_response);
-                Err(Box::pin(failure_ctx.finish_send_failure(operation, error, saw_interim)).await)
+                Err(Box::pin(failure_ctx.finish_send_failure::<M::BoxBody>(
+                    operation,
+                    error,
+                    saw_interim,
+                ))
+                .await)
             }
         }
-    })
+    }
 }
 
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
@@ -773,12 +1008,12 @@ impl<'a> ExchangeFailureContext<'a> {
         error
     }
 
-    pub(super) async fn finish_send_failure(
+    pub(super) async fn finish_send_failure<B>(
         &self,
         operation: H3Operation,
         error: AioductError,
         saw_interim: bool,
-    ) -> H3SendOutcome {
+    ) -> H3SendOutcome<B> {
         if saw_interim {
             return H3SendOutcome::Failed(downgrade_error_after_interim(error));
         }
@@ -793,11 +1028,11 @@ impl<'a> ExchangeFailureContext<'a> {
     // A driver can publish a more precise cause or a peer GOAWAY after the opening
     // returned its body or was revoked. Apply GOAWAY promotion (preserving fatal
     // causes and stream-ID exclusion bounds) before checking opening recovery.
-    async fn finish_opening_failure(
+    async fn finish_opening_failure<B>(
         &self,
         error: AioductError,
-        recovered: Option<futures_channel::oneshot::Receiver<Box<Request<BoxBodySend>>>>,
-    ) -> H3SendOutcome {
+        recovered: Option<futures_channel::oneshot::Receiver<Box<Request<B>>>>,
+    ) -> H3SendOutcome<B> {
         let error = self.promote_error(H3Operation::OpenRequest, error).await;
         if let Some(recovered) = recovered
             && error
@@ -888,16 +1123,20 @@ pub(super) fn is_graceful_goaway_companion(cause: &HttpProtocolError) -> bool {
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 #[allow(clippy::too_many_arguments)]
-async fn supervise_upload<R: RuntimePoll>(
+async fn supervise_upload<R, B>(
     mut stream: H3RequestSendStream,
     mut stopped: StoppedWatcher,
-    body: BoxBodySend,
+    body: B,
     expected_length: Option<u64>,
     write_timeout: Option<Duration>,
     control: futures_channel::oneshot::Receiver<UploadControl>,
     result: futures_channel::oneshot::Sender<Result<(), UploadFailure>>,
     await_delivery: bool,
-) -> bool {
+) -> bool
+where
+    R: RuntimeCompletion,
+    B: http_body::Body<Data = Bytes, Error = AioductError> + Unpin,
+{
     let write_progress = stream.write_progress();
     let mut cancelled = std::pin::pin!(async move {
         if matches!(control.await, Ok(UploadControl::Detach)) {
@@ -1083,7 +1322,7 @@ async fn upload_body<R, B>(
     write_timeout: Option<Duration>,
 ) -> Result<(), UploadInterruption>
 where
-    R: RuntimePoll,
+    R: RuntimeCompletion,
     B: http_body::Body<Data = Bytes, Error = AioductError> + Unpin,
 {
     let mut body = IsolatedUploadBody(Some(body));
@@ -1166,7 +1405,7 @@ async fn transport_write<R, F>(
     future: F,
 ) -> Result<(), UploadInterruption>
 where
-    R: RuntimePoll,
+    R: RuntimeCompletion,
     F: std::future::Future<Output = Result<(), StreamWriteRejection>>,
 {
     let mut future = std::pin::pin!(future);
@@ -1450,7 +1689,7 @@ mod tests {
             H3ErrorCode::H3_REQUEST_CANCELLED.value(),
         ));
         let ctx4 = ctx(4);
-        let mut two_phase = std::pin::pin!(ctx4.finish_send_failure(
+        let mut two_phase = std::pin::pin!(ctx4.finish_send_failure::<BoxBodySend>(
             H3Operation::ReceiveResponse,
             cancelled.clone(),
             false,
@@ -1476,13 +1715,14 @@ mod tests {
         );
 
         // Stream 4 >= GOAWAY(4) without 1xx -> promoted immediately to Http3GoAway(4).
-        let promoted = futures_util::FutureExt::now_or_never(ctx4.finish_send_failure(
-            H3Operation::SendData,
-            cancelled.clone(),
-            false,
-        ))
-        .expect("already-observed GOAWAY resolves immediately")
-        .into_error();
+        let promoted =
+            futures_util::FutureExt::now_or_never(ctx4.finish_send_failure::<BoxBodySend>(
+                H3Operation::SendData,
+                cancelled.clone(),
+                false,
+            ))
+            .expect("already-observed GOAWAY resolves immediately")
+            .into_error();
         assert_eq!(
             replay_evidence(&promoted),
             Some(H3ReplayEvidence::ProvenUnprocessed)
@@ -1497,13 +1737,14 @@ mod tests {
         // Local H3_NO_ERROR (pool_retired) also promotes to Http3GoAway(4) for
         // excluded streams while remaining Ambiguous for non-excluded streams.
         let pool_retired_err = AioductError::HttpProtocol(super::super::lifecycle::pool_retired());
-        let promoted_local = futures_util::FutureExt::now_or_never(ctx4.finish_send_failure(
-            H3Operation::ReceiveResponse,
-            pool_retired_err.clone(),
-            false,
-        ))
-        .expect("already-observed GOAWAY promotes Local H3_NO_ERROR")
-        .into_error();
+        let promoted_local =
+            futures_util::FutureExt::now_or_never(ctx4.finish_send_failure::<BoxBodySend>(
+                H3Operation::ReceiveResponse,
+                pool_retired_err.clone(),
+                false,
+            ))
+            .expect("already-observed GOAWAY promotes Local H3_NO_ERROR")
+            .into_error();
         assert_eq!(
             replay_evidence(&promoted_local),
             Some(H3ReplayEvidence::ProvenUnprocessed)
@@ -1516,50 +1757,54 @@ mod tests {
         );
 
         let ctx0 = ctx(0);
-        let unpromoted_local = futures_util::FutureExt::now_or_never(ctx0.finish_send_failure(
-            H3Operation::ReceiveResponse,
-            pool_retired_err,
-            false,
-        ))
-        .expect("finished control_sync resolves immediately")
-        .into_error();
+        let unpromoted_local =
+            futures_util::FutureExt::now_or_never(ctx0.finish_send_failure::<BoxBodySend>(
+                H3Operation::ReceiveResponse,
+                pool_retired_err,
+                false,
+            ))
+            .expect("finished control_sync resolves immediately")
+            .into_error();
         assert_eq!(
             replay_evidence(&unpromoted_local),
             Some(H3ReplayEvidence::Ambiguous)
         );
 
         // Stream 0 < GOAWAY(4) -> remains Ambiguous (and preserves stream reset).
-        let unpromoted = futures_util::FutureExt::now_or_never(ctx0.finish_send_failure(
-            H3Operation::ReceiveResponse,
-            cancelled.clone(),
-            false,
-        ))
-        .expect("finished control_sync resolves immediately")
-        .into_error();
+        let unpromoted =
+            futures_util::FutureExt::now_or_never(ctx0.finish_send_failure::<BoxBodySend>(
+                H3Operation::ReceiveResponse,
+                cancelled.clone(),
+                false,
+            ))
+            .expect("finished control_sync resolves immediately")
+            .into_error();
         assert_eq!(
             replay_evidence(&unpromoted),
             Some(H3ReplayEvidence::Ambiguous)
         );
 
         // Stream 4 after 1xx interim -> NEVER promoted, and Http3GoAway downgrades to Ambiguous.
-        let after_interim = futures_util::FutureExt::now_or_never(ctx4.finish_send_failure(
-            H3Operation::ReceiveResponse,
-            cancelled.clone(),
-            true,
-        ))
-        .expect("interim rejection resolves immediately")
-        .into_error();
+        let after_interim =
+            futures_util::FutureExt::now_or_never(ctx4.finish_send_failure::<BoxBodySend>(
+                H3Operation::ReceiveResponse,
+                cancelled.clone(),
+                true,
+            ))
+            .expect("interim rejection resolves immediately")
+            .into_error();
         assert_eq!(
             replay_evidence(&after_interim),
             Some(H3ReplayEvidence::Ambiguous)
         );
-        let goaway_after_interim = futures_util::FutureExt::now_or_never(ctx4.finish_send_failure(
-            H3Operation::ReceiveResponse,
-            AioductError::HttpProtocol(super::super::error::map_h3_remote_closing(4)),
-            true,
-        ))
-        .expect("interim GOAWAY downgrade resolves immediately")
-        .into_error();
+        let goaway_after_interim =
+            futures_util::FutureExt::now_or_never(ctx4.finish_send_failure::<BoxBodySend>(
+                H3Operation::ReceiveResponse,
+                AioductError::HttpProtocol(super::super::error::map_h3_remote_closing(4)),
+                true,
+            ))
+            .expect("interim GOAWAY downgrade resolves immediately")
+            .into_error();
         assert_eq!(
             replay_evidence(&goaway_after_interim),
             Some(H3ReplayEvidence::Ambiguous)
@@ -1583,22 +1828,21 @@ mod tests {
             || None,
             |_| {},
         );
-        let fatal_wins = futures_util::FutureExt::now_or_never(ctx4.finish_send_failure(
-            H3Operation::ReceiveResponse,
-            cancelled.clone(),
-            false,
-        ))
-        .expect("already-observed GOAWAY resolves immediately")
-        .into_error();
+        let fatal_wins =
+            futures_util::FutureExt::now_or_never(ctx4.finish_send_failure::<BoxBodySend>(
+                H3Operation::ReceiveResponse,
+                cancelled.clone(),
+                false,
+            ))
+            .expect("already-observed GOAWAY resolves immediately")
+            .into_error();
         assert_eq!(
             replay_evidence(&fatal_wins),
             Some(H3ReplayEvidence::VersionFallback)
         );
-        let reset_preserved = futures_util::FutureExt::now_or_never(ctx0.finish_send_failure(
-            H3Operation::ReceiveResponse,
-            cancelled,
-            false,
-        ))
+        let reset_preserved = futures_util::FutureExt::now_or_never(
+            ctx0.finish_send_failure::<BoxBodySend>(H3Operation::ReceiveResponse, cancelled, false),
+        )
         .expect("finished control_sync resolves immediately")
         .into_error();
         assert_eq!(
@@ -1607,16 +1851,17 @@ mod tests {
                 .and_then(HttpProtocolError::h3_error_code),
             Some(HttpProtocolError::H3_REQUEST_CANCELLED)
         );
-        let unusable_upgraded = futures_util::FutureExt::now_or_never(ctx0.finish_send_failure(
-            H3Operation::ReceiveResponse,
-            AioductError::HttpProtocol(HttpProtocolError::QuicClosed {
-                kind: crate::QuicCloseKind::Reset,
-                message: "stateless reset".to_owned(),
-            }),
-            false,
-        ))
-        .expect("finished control_sync resolves immediately")
-        .into_error();
+        let unusable_upgraded =
+            futures_util::FutureExt::now_or_never(ctx0.finish_send_failure::<BoxBodySend>(
+                H3Operation::ReceiveResponse,
+                AioductError::HttpProtocol(HttpProtocolError::QuicClosed {
+                    kind: crate::QuicCloseKind::Reset,
+                    message: "stateless reset".to_owned(),
+                }),
+                false,
+            ))
+            .expect("finished control_sync resolves immediately")
+            .into_error();
         assert_eq!(
             replay_evidence(&unusable_upgraded),
             Some(H3ReplayEvidence::VersionFallback)
@@ -1636,7 +1881,7 @@ mod tests {
             control_sync: &racing_sync,
             lifecycle: &racing_lifecycle,
         };
-        let mut racing = std::pin::pin!(racing_ctx.finish_send_failure(
+        let mut racing = std::pin::pin!(racing_ctx.finish_send_failure::<BoxBodySend>(
             H3Operation::FinishUpload,
             AioductError::HttpProtocol(HttpProtocolError::QuicClosed {
                 kind: crate::QuicCloseKind::LocallyClosed,

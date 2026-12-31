@@ -329,7 +329,7 @@ impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
     ) -> bool {
         #[cfg(all(feature = "http3", feature = "rustls"))]
         {
-            core.h3_endpoint.is_some() && !conn.is_h3()
+            core.h3_enabled && !conn.is_h3()
         }
         #[cfg(not(all(feature = "http3", feature = "rustls")))]
         {

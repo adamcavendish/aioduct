@@ -404,8 +404,8 @@ async fn exchange_failure<R: RuntimePoll>(failure: Failure, mode: ResponseMode) 
     within::<R, _>(group.drained()).await;
     within::<R, _>(receipt.disposed()).await;
     assert!(dropped.load(Ordering::SeqCst));
-    assert_eq!(lifecycle.responses.active(), 0);
-    assert_eq!(lifecycle.requests.active(), 0);
+    assert_eq!(lifecycle.core.responses.active(), 0);
+    assert_eq!(lifecycle.active_requests(), 0);
     failure.check_protocol(&lifecycle.cause().unwrap());
     if let Some(sse) = sse.as_mut() {
         let error = within::<R, _>(sse.next()).await.unwrap().unwrap_err();
@@ -490,8 +490,8 @@ async fn parked_opening<R: RuntimePoll>(failure: Failure, mode: OpeningMode) {
                 .is_pending()
         );
     }
-    assert_eq!(lifecycle.responses.active(), 0, "{failure:?}/{mode:?}");
-    assert_eq!(lifecycle.requests.active(), 2, "raw sender + opening");
+    assert_eq!(lifecycle.core.responses.active(), 0, "{failure:?}/{mode:?}");
+    assert_eq!(lifecycle.active_requests(), 2, "raw sender + opening");
     let accepted = if matches!(mode, OpeningMode::HeaderWrite) {
         assert_eq!(
             streams.load(Ordering::SeqCst),
@@ -504,10 +504,10 @@ async fn parked_opening<R: RuntimePoll>(failure: Failure, mode: OpeningMode) {
     };
     failure.trigger(&runtime, &retained);
     // Never poll `sending` again until after all owner-disposal assertions.
-    within::<R, _>(lifecycle.tasks.drained()).await;
+    within::<R, _>(lifecycle.core.tasks.drained()).await;
     within::<R, _>(receipt.disposed()).await;
     assert!(dropped.load(Ordering::SeqCst), "{failure:?}/{mode:?}");
-    assert_eq!(lifecycle.requests.active(), 0);
+    assert_eq!(lifecycle.active_requests(), 0);
     assert_eq!(streams.load(Ordering::SeqCst), 0);
     assert!(!pooled.is_ready());
     assert!(!retained_sender.is_ready());
@@ -622,7 +622,7 @@ async fn scenarios<R: RuntimePoll>() {
         // dropping the revoked request outside the registry lock.
         within::<R, _>(group.drained()).await;
         assert!(dropped.load(Ordering::SeqCst), "{failure:?}");
-        assert_eq!(sender.lifecycle.requests.active(), 0, "{failure:?}");
+        assert_eq!(sender.lifecycle.active_requests(), 0, "{failure:?}");
     }
 
     // Commit normal H3 shutdown, then fail QUIC's closing write. The persisted
@@ -648,9 +648,9 @@ async fn scenarios<R: RuntimePoll>() {
             &retained,
         );
         write.trigger();
-        let outcome = within::<R, _>(lifecycle.driver.terminated()).await;
+        let outcome = within::<R, _>(lifecycle.core.driver.terminated()).await;
         Failure::WriteIo.check_termination(&outcome);
-        within::<R, _>(lifecycle.tasks.drained()).await;
+        within::<R, _>(lifecycle.core.tasks.drained()).await;
         assert!(lifecycle.cause().unwrap().is_h3_no_error_equivalent());
         // A stream-specific rejection remains replay evidence even after loss.
         let rejection = crate::h3_transport::request::prefer_driver_error(
@@ -660,7 +660,7 @@ async fn scenarios<R: RuntimePoll>() {
                     crate::h3_proto::error::H3ErrorCode::H3_REQUEST_REJECTED.value(),
                 ),
             ),
-            &lifecycle,
+            &lifecycle.core,
         );
         assert_eq!(
             crate::h3_transport::replay_evidence(&rejection),
@@ -817,7 +817,7 @@ async fn active_read_keeps_io_cause_before_h3_driver_observes_failure() {
             .unwrap();
     let mut sse = response.into_sse_stream();
     Failure::WriteIo.trigger(&runtime, &retained);
-    within::<TokioRuntime, _>(lifecycle.driver.disposed()).await;
+    within::<TokioRuntime, _>(lifecycle.core.driver.disposed()).await;
     // Unified QUIC+H3 driver finishes H3 supervision synchronously before marking disposed.
     within::<TokioRuntime, _>(group.drained()).await;
     Failure::WriteIo.check_protocol(&lifecycle.cause().unwrap());
@@ -875,14 +875,14 @@ async fn dropping_pool_senders_closes_normally<R: RuntimePoll>() {
     let lifecycle = sender.lifecycle.clone();
     drop(pooled);
     assert!(retained_sender.is_ready());
-    assert_eq!(lifecycle.requests.active(), 1);
+    assert_eq!(lifecycle.active_requests(), 1);
     // The lifecycle and driver retain only a Weak registry entry. They must
     // not keep the last upstream SendRequest alive after the pool drops it.
     drop(retained_sender);
-    assert_eq!(lifecycle.requests.active(), 0);
+    assert_eq!(lifecycle.active_requests(), 0);
     assert!(matches!(within::<R, _>(peer.closed()).await,
         ServerConnectionError::ApplicationClosed(close) if close.error_code.into_inner() == 0x100));
-    within::<R, _>(lifecycle.tasks.drained()).await;
+    within::<R, _>(lifecycle.core.tasks.drained()).await;
     within::<R, _>(receipt.disposed()).await;
     assert!(matches!(
         receipt.outcome().as_deref(),
@@ -910,7 +910,7 @@ async fn single_slot_admits_waiter_after_quic_driver_loss() {
             .pool_connection_wait_timeout(Duration::from_secs(3))
             .build()
             .unwrap();
-        let Some(crate::h3_transport::Endpoints::Exclusive(config)) = &mut client.core.h3_endpoint
+        let Some(crate::h3_transport::Endpoints::Exclusive(config)) = &mut client.h3_endpoint
         else {
             panic!("a finite physical cap requires an exclusive endpoint");
         };
@@ -1036,7 +1036,7 @@ async fn candidate_handle_disposal<R: RuntimePoll>(exclusive: bool) {
         )
         .unwrap();
         let opened = sender
-            .open_request::<TokioRuntime>(wire, http::Method::GET, None, None, None, None)
+            .open_request(wire, http::Method::GET, None, None, None, None, None)
             .await
             .unwrap();
         let stopped = opened.stopped;
@@ -1120,7 +1120,7 @@ async fn retirement_with_buffered_upload<R: RuntimePoll>() {
             unreachable!()
         };
         let lifecycle = sender.lifecycle.clone();
-        let group = &lifecycle.tasks;
+        let group = &lifecycle.core.tasks;
         let (body, frames) = futures_channel::mpsc::unbounded();
         // The single-frame body reaches local EOF without dropping the producer.
         // Its channel closes when the upload task releases the request body.

@@ -239,7 +239,7 @@ pub fn wrap_h3_udp_socket<R: RuntimePoll>(socket: UdpSocket) -> io::Result<Box<d
 /// Wrap a standard OS [`std::net::UdpSocket`] with `async-io` for non-Tokio
 /// poll runtimes and custom non-Compio local runtimes.
 #[cfg(all(feature = "http3", feature = "rustls"))]
-pub(super) fn wrap_async_io_udp_socket(socket: UdpSocket) -> io::Result<Box<dyn H3UdpSocket>> {
+pub(crate) fn wrap_async_io_udp_socket(socket: UdpSocket) -> io::Result<Box<dyn H3UdpSocket>> {
     Ok(Box::new(AsyncIoUdpSocket::from_std(socket)?))
 }
 

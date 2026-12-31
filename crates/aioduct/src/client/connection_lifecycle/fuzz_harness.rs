@@ -672,7 +672,7 @@ fn empty_core<R: RuntimeCompletion, B: 'static>(no_reuse: bool) -> HttpEngineCor
         #[cfg(feature = "rustls")]
         tls: None,
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        h3_endpoint: None,
+        h3_enabled: false,
         #[cfg(all(feature = "http3", feature = "rustls"))]
         prefer_h3: false,
         #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -685,6 +685,8 @@ fn make_send_engine(no_reuse: bool) -> HttpEngine<FuzzSendRuntime, (), NoopObser
         core: empty_core::<FuzzSendRuntime, _>(no_reuse),
         discovery: None,
         h1_returns: SendH1Returns::default(),
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        h3_endpoint: None,
         connector: (),
         observer: Arc::new(NoopObserver),
         timing_precision: crate::observer::TimingPrecision::Coarse,
@@ -699,6 +701,8 @@ fn make_local_engine(no_reuse: bool) -> HttpEngine<FuzzLocalRuntime, (), NoopObs
         core: empty_core::<FuzzLocalRuntime, _>(no_reuse),
         discovery: None,
         h1_returns: LocalH1Returns::default(),
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        h3_endpoint: None,
         connector: (),
         observer: Arc::new(NoopObserver),
         timing_precision: crate::observer::TimingPrecision::Coarse,

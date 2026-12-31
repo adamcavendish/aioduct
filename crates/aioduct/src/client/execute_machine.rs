@@ -653,7 +653,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             //# be ignored.
             if !was_proxied
                 && self.cache_alt_svc_enabled
-                && self.core.h3_endpoint.is_some()
+                && self.core.h3_enabled
                 && resp.status() != StatusCode::MISDIRECTED_REQUEST
             {
                 self.core.cache_alt_svc(uri, resp.headers(), delay);
@@ -1708,7 +1708,7 @@ pub(crate) mod fuzz_harness {
             #[cfg(feature = "rustls")]
             tls: None,
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            h3_endpoint: None,
+            h3_enabled: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             prefer_h3: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]

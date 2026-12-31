@@ -7,20 +7,20 @@ use http::{Request, request::Parts};
 use crate::body::BoxBodySend;
 
 // Keep the channel payload pointer-sized. Allocate the box only on recovery.
-pub(super) type ReturnRequest = oneshot::Sender<Box<Request<BoxBodySend>>>;
+pub(super) type ReturnRequest<B = BoxBodySend> = oneshot::Sender<Box<Request<B>>>;
 
 /// Owns the request head and body without cloning `HeaderMap` until either
 /// handed off to the upload task, discarded on invalid-head validation, or
 /// returned to `ExchangeFailureContext::finish_opening_failure` for
 /// post-synchronization recovery gating.
-pub(super) struct OpeningBody {
+pub(super) struct OpeningBody<B = BoxBodySend> {
     head: Option<Parts>,
-    body: Option<BoxBodySend>,
-    return_to: Option<ReturnRequest>,
+    body: Option<B>,
+    return_to: Option<ReturnRequest<B>>,
 }
 
-impl OpeningBody {
-    pub(super) fn prepare(request: Request<BoxBodySend>, return_to: Option<ReturnRequest>) -> Self {
+impl<B> OpeningBody<B> {
+    pub(super) fn prepare(request: Request<B>, return_to: Option<ReturnRequest<B>>) -> Self {
         let (head, body) = request.into_parts();
         Self {
             head: Some(head),
@@ -33,7 +33,12 @@ impl OpeningBody {
         self.head.as_ref()
     }
 
-    pub(super) fn into_body(mut self) -> Option<BoxBodySend> {
+    #[cfg(feature = "__fuzz")]
+    pub(super) fn into_body(mut self) -> Option<B> {
+        self.take_body()
+    }
+
+    pub(super) fn take_body(&mut self) -> Option<B> {
         self.return_to = None;
         self.head = None;
         self.body.take()
@@ -57,7 +62,7 @@ impl OpeningBody {
     }
 }
 
-impl Drop for OpeningBody {
+impl<B> Drop for OpeningBody<B> {
     fn drop(&mut self) {
         // The owner registry can revoke a parked opening without polling its
         // caller, or an opening can fail before `ControlSync::sync` observes

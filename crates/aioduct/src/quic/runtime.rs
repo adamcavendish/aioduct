@@ -3,7 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(any(feature = "tokio", feature = "compio"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 use std::any::TypeId;
 use std::fmt;
 use std::future::Future;
@@ -34,7 +38,7 @@ use crate::runtime::{RuntimeLocal, RuntimePoll};
 /// Centralizes runtime dispatch so QUIC UDP wrapping, blocking binds, and
 /// shared-endpoint preconditions never sniff an ambient Tokio handle when
 /// running on `SmolRuntime` or a custom [`RuntimePoll`].
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 #[inline]
 pub(super) fn is_tokio_runtime<R: RuntimePoll>() -> bool {
     TypeId::of::<R>() == TypeId::of::<crate::runtime::TokioRuntime>()
@@ -194,6 +198,13 @@ pub(crate) trait LocalQuicRuntime: fmt::Debug + 'static {
     /// Spawn a `!Send` background QUIC driver task onto the thread-local executor.
     fn spawn_local(&self, future: LocalBoxUnitFuture);
 
+    /// Verify that attaching a socket and spawning an endpoint driver in the
+    /// current thread context is valid for this runtime.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn ensure_spawn_context(&self) -> io::Result<()> {
+        Ok(())
+    }
+
     /// Wrap a standard OS [`UdpSocket`] into a runtime-native [`LocalUdpSocket`].
     #[cfg(all(feature = "http3", feature = "rustls"))]
     fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<LocalUdpSocket>;
@@ -283,6 +294,17 @@ impl<R: RuntimeLocal> LocalQuicRuntime for RuntimeLocalQuic<R> {
 
     fn spawn_local(&self, future: LocalBoxUnitFuture) {
         R::spawn_local(future);
+    }
+
+    fn ensure_spawn_context(&self) -> io::Result<()> {
+        #[cfg(feature = "compio")]
+        if is_compio_runtime::<R>() && compio_runtime::Runtime::try_with_current(|_| ()).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "HTTP/3 endpoint on CompioRuntime requires an active Compio runtime",
+            ));
+        }
+        Ok(())
     }
 
     fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<LocalUdpSocket> {

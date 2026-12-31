@@ -127,7 +127,7 @@ async fn completed_response_survives_driver_close<R: RuntimePoll>(wait_for_heade
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
-    let responses = sender.lifecycle.responses.clone();
+    let responses = sender.lifecycle.core.responses.clone();
     let mut received = Box::pin(received);
     let mut sending = Box::pin(send_on_h3::<R>(sender, request, uri, None, None));
     within::<R, _>(futures_util::future::poll_fn(|cx| {
@@ -317,7 +317,7 @@ async fn lost_upload_waits_for_driver_outcome_instead_of_inventing_internal_erro
     within::<TokioRuntime, _>(group.drained()).await;
     assert!(dropped.load(Ordering::SeqCst));
     assert!(error.to_string().contains("driver stopped"), "{error}");
-    assert_eq!(lifecycle.responses.active(), 0);
+    assert_eq!(lifecycle.core.responses.active(), 0);
 }
 
 #[tokio::test]
@@ -375,7 +375,7 @@ async fn lost_h3_driver_detaches_retained_sse_and_pending_upload() {
     runtime.abort(1);
     within::<TokioRuntime, _>(group.drained()).await;
     assert!(dropped.load(Ordering::SeqCst));
-    assert_eq!(lifecycle.responses.active(), 0);
+    assert_eq!(lifecycle.core.responses.active(), 0);
     assert!(matches!(
         retained.close_reason(),
         Some(quinn_proto::ConnectionError::LocallyClosed)
@@ -422,15 +422,16 @@ async fn unpolled_driver_loss_is_persistent_and_explicitly_closes_quic() {
         pair_with_client_runtime::<TokioRuntime>(runtime.clone(), 16).await;
     let retained = connection.clone();
     let driver_receipt = connection.driver().clone();
-    let prepared = crate::h3_transport::prepare_h3_with_group::<TokioRuntime>(
-        crate::h3_transport::lifecycle::HandshakeGuard::new(connection),
-        None,
-        crate::runtime::task_group::TaskGroup::default(),
-        crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
-        crate::core::time::MonoTime::ZERO,
-    )
-    .await
-    .unwrap();
+    let prepared =
+        crate::h3_transport::prepare_h3_with_group::<TokioRuntime, crate::mode::SendMode>(
+            crate::h3_transport::lifecycle::HandshakeGuard::new(connection),
+            None,
+            crate::runtime::task_group::TaskGroup::default(),
+            crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+            crate::core::time::MonoTime::ZERO,
+        )
+        .await
+        .unwrap();
     // Abort the unified connection driver before activate() attaches the H3
     // driver task; attach_driver_task must synchronously finalize the unpolled
     // H3 supervisor and mark the connection unusable.
@@ -505,15 +506,16 @@ async fn established_peer_version_fallback_survives_concurrent_endpoint_loss() {
     let runtime = AbortableQuicRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()));
     let (endpoint, connection, peer) =
         pair_with_client_runtime::<TokioRuntime>(runtime.clone(), 16).await;
-    let prepared = crate::h3_transport::prepare_h3_with_group::<TokioRuntime>(
-        crate::h3_transport::lifecycle::HandshakeGuard::new(connection.clone()),
-        None,
-        crate::runtime::task_group::TaskGroup::default(),
-        crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
-        crate::core::time::MonoTime::ZERO,
-    )
-    .await
-    .unwrap();
+    let prepared =
+        crate::h3_transport::prepare_h3_with_group::<TokioRuntime, crate::mode::SendMode>(
+            crate::h3_transport::lifecycle::HandshakeGuard::new(connection.clone()),
+            None,
+            crate::runtime::task_group::TaskGroup::default(),
+            crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+            crate::core::time::MonoTime::ZERO,
+        )
+        .await
+        .unwrap();
     // Peer closes with H3_VERSION_FALLBACK and the client decodes it into
     // `connection.close_reason()`, then the endpoint driver concurrently fails
     // before `activate()` finalizes the attached H3 supervisor.

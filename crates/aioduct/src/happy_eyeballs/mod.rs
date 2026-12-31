@@ -31,12 +31,12 @@ mod tests;
 
 #[cfg(any(all(test, feature = "tokio"), feature = "__fuzz"))]
 pub(crate) use driver::race_while;
-#[cfg(all(feature = "http3", feature = "rustls"))]
-pub(crate) use driver::race_while_classified_send;
 pub(crate) use driver::{
     Admission, Attempt, AttemptStart, PendingTcp, observed, race, race_candidates,
     race_candidates_send, race_send, selected,
 };
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(crate) use driver::{race_while_classified, race_while_classified_send};
 #[cfg(any(test, feature = "__fuzz"))]
 pub(crate) use machine::interleave_addrs;
 pub(crate) use machine::{HAPPY_EYEBALLS_DELAY, MIN_ATTEMPT_DELAY};

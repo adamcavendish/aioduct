@@ -1,5 +1,7 @@
 //! Only explicitly recognized QUIC handshake failures allow a second address.
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use std::future::Future;
 use std::io::ErrorKind;
 use std::sync::Arc;
 
@@ -13,30 +15,59 @@ use quinn_proto::ConnectionError;
 
 use super::error::{from_driver_termination, map_connection_error};
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use super::lifecycle;
+use super::lifecycle::{self, AsQuicConnection};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::QuicConnectErrorKind;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::quic::driver_state::Driver;
 use crate::quic::driver_state::{DriverTermination, MappedConnectionClose};
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::quic::{QuicConnecting, QuicConnection};
+use crate::quic::{LocalQuicConnecting, LocalQuicConnection, QuicConnecting, QuicConnection};
 use crate::{
     AioductError, HttpProtocolError, HttpProtocolVersion, QuicCloseKind, QuicDriverErrorKind,
 };
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-pub(super) async fn finish_connect(
-    mut connecting: QuicConnecting,
-) -> Result<QuicConnection, AioductError> {
+pub(super) trait ModeQuicConnecting:
+    Future<Output = Result<Self::Connection, ConnectionError>> + Unpin
+{
+    type Connection: AsQuicConnection;
+
+    fn driver(&self) -> &Driver;
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl ModeQuicConnecting for QuicConnecting {
+    type Connection = QuicConnection;
+
+    fn driver(&self) -> &Driver {
+        QuicConnecting::driver(self)
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl ModeQuicConnecting for LocalQuicConnecting {
+    type Connection = LocalQuicConnection;
+
+    fn driver(&self) -> &Driver {
+        LocalQuicConnecting::driver(self)
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) async fn finish_connect<C: ModeQuicConnecting>(
+    mut connecting: C,
+) -> Result<C::Connection, AioductError> {
     let driver = connecting.driver().clone();
     match lifecycle::until_driver_ends(&driver, &mut connecting).await {
         Ok(Err(error)) => Err(connect_error(error, driver.outcome())),
         Ok(Ok(connection)) => match driver.outcome() {
             Some(exit) => Err(AioductError::HttpProtocol(lifecycle::setup_driver_cause(
                 exit,
-                connection.close_reason(),
+                connection.as_quic().close_reason(),
             ))),
             None => {
-                verify_h3_alpn(&connection)?;
+                verify_h3_alpn(connection.as_quic())?;
                 Ok(connection)
             }
         },
@@ -46,7 +77,7 @@ pub(super) async fn finish_connect(
             Some(Err(error)) => Err(connect_error(error, Some(exit))),
             Some(Ok(connection)) => Err(AioductError::HttpProtocol(lifecycle::setup_driver_cause(
                 exit,
-                connection.close_reason(),
+                connection.as_quic().close_reason(),
             ))),
             None => Err(AioductError::HttpProtocol(from_driver_termination(&exit))),
         },

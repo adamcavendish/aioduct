@@ -25,11 +25,35 @@ use super::handshake::driver_can_explain;
 use super::handshake::driver_can_explain_mapped as driver_can_explain;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::pool::connection::ConnectionMetrics;
-#[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::quic::QuicConnection;
 use crate::quic::driver_state::{Driver, DriverReason, DriverTermination};
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::quic::{LocalQuicConnection, QuicConnection};
 use crate::runtime::task_group::TaskGroup;
 use crate::{HttpProtocolError, PeerOrigin, QuicCloseKind, QuicDriverErrorKind};
+
+/// Internal bridge exposing the shared `Send + Sync` [`QuicConnection`] core
+/// from either `QuicConnection` (`SendMode`) or `LocalQuicConnection`
+/// (`LocalMode`).
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) trait AsQuicConnection: Clone {
+    fn as_quic(&self) -> &QuicConnection;
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl AsQuicConnection for QuicConnection {
+    #[inline]
+    fn as_quic(&self) -> &QuicConnection {
+        self
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl AsQuicConnection for LocalQuicConnection {
+    #[inline]
+    fn as_quic(&self) -> &QuicConnection {
+        LocalQuicConnection::as_quic(self)
+    }
+}
 
 /// Shared state for the driver, pooled senders and exchanges on one H3 connection.
 pub(super) struct Lifecycle {
@@ -61,7 +85,7 @@ impl Lifecycle {
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    fn terminate(
+    pub(super) fn terminate(
         &self,
         cause: HttpProtocolError,
         connection: &QuicConnection,
@@ -107,18 +131,7 @@ impl Lifecycle {
         cause
     }
 
-    #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(super) fn driver(
-        self: &Arc<Self>,
-        metrics: Arc<ConnectionMetrics>,
-        connection: QuicConnection,
-    ) -> DriverOutcome {
-        DriverOutcome {
-            lifecycle: self.clone(),
-            metrics: Some(metrics),
-            connection,
-        }
-    }
+    // (Lifecycle::driver moved to LifecycleHandle<B>::driver)
 }
 
 pub(super) fn normalize_close_cause(
@@ -146,16 +159,78 @@ pub(super) fn h3_close_code(cause: &HttpProtocolError) -> u32 {
     }
 }
 
+/// Per-connection lifecycle handle combining the mode-independent
+/// [`Lifecycle`] core (shared with [`ReceiveBody`](super::response::ReceiveBody))
+/// and the body-parameterized [`OpeningOwners<B>`](super::ownership::OpeningOwners)
+/// registry so `SendMode` handles stay `Send + Sync` and `LocalMode` handles
+/// stay `!Send + !Sync`.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) struct LifecycleHandle<B> {
+    pub(super) core: Arc<Lifecycle>,
+    pub(super) openings: super::ownership::OpeningOwners<B>,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B> Clone for LifecycleHandle<B> {
+    fn clone(&self) -> Self {
+        Self {
+            core: Arc::clone(&self.core),
+            openings: self.openings.clone(),
+        }
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B> LifecycleHandle<B> {
+    pub(super) fn new(driver: Driver, tasks: TaskGroup) -> Self {
+        Self {
+            core: Arc::new(Lifecycle::new(driver, tasks)),
+            openings: super::ownership::OpeningOwners::default(),
+        }
+    }
+
+    pub(super) fn cause(&self) -> Option<HttpProtocolError> {
+        self.core.cause()
+    }
+
+    pub(super) fn terminate(
+        &self,
+        cause: HttpProtocolError,
+        connection: &QuicConnection,
+    ) -> HttpProtocolError {
+        let cause = self.core.terminate(cause, connection);
+        self.openings.close(cause.clone());
+        cause
+    }
+
+    pub(super) fn driver(
+        &self,
+        metrics: Arc<ConnectionMetrics>,
+        connection: QuicConnection,
+    ) -> DriverOutcome<B> {
+        DriverOutcome {
+            lifecycle: self.clone(),
+            metrics: Some(metrics),
+            connection,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn active_requests(&self) -> usize {
+        self.core.requests.active() + self.openings.active()
+    }
+}
+
 /// Constructed before spawn so dropping an unpolled driver is observable too.
 #[cfg(all(feature = "http3", feature = "rustls"))]
-pub(super) struct DriverOutcome {
-    lifecycle: Arc<Lifecycle>,
+pub(super) struct DriverOutcome<B> {
+    lifecycle: LifecycleHandle<B>,
     metrics: Option<Arc<ConnectionMetrics>>,
     connection: QuicConnection,
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-impl DriverOutcome {
+impl<B> DriverOutcome<B> {
     /// Return any QUIC close reason already decoded on the underlying connection.
     pub(super) fn connection_close_reason(&self) -> Option<DriverReason> {
         self.connection.close_reason()
@@ -164,7 +239,7 @@ impl DriverOutcome {
     /// Compute the fallback termination cause when the driver task is
     /// cancelled or dropped without `poll_drive` returning `Poll::Ready`.
     pub(super) fn cancel_cause(&self) -> HttpProtocolError {
-        if let Some(outcome) = self.lifecycle.driver.outcome() {
+        if let Some(outcome) = self.lifecycle.core.driver.outcome() {
             if !matches!(&*outcome, DriverTermination::Finished(_)) {
                 return established_driver_cause(outcome, self.connection.close_reason());
             }
@@ -178,7 +253,7 @@ impl DriverOutcome {
             Some(reason) if !matches!(reason, QuinnConnectionError::LocallyClosed) => {
                 transport_cause(reason)
             }
-            _ if self.lifecycle.tasks.retired_by_pool() => pool_retired(),
+            _ if self.lifecycle.core.tasks.retired_by_pool() => pool_retired(),
             _ => driver_lost(),
         }
     }
@@ -193,7 +268,7 @@ impl DriverOutcome {
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-impl Drop for DriverOutcome {
+impl<B> Drop for DriverOutcome<B> {
     fn drop(&mut self) {
         if let Some(metrics) = self.metrics.take() {
             let cause = self.cancel_cause();
@@ -316,14 +391,14 @@ pub(super) fn driver_lost() -> HttpProtocolError {
 /// Cancelled or failed H3 setup must explicitly close its QUIC connection,
 /// including when another diagnostic/endpoint owner retains a connection clone.
 #[cfg(all(feature = "http3", feature = "rustls"))]
-pub(super) struct HandshakeGuard {
-    pub(super) connection: QuicConnection,
+pub(super) struct HandshakeGuard<C: AsQuicConnection = QuicConnection> {
+    pub(super) connection: C,
     armed: bool,
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-impl HandshakeGuard {
-    pub(super) fn new(connection: QuicConnection) -> Self {
+impl<C: AsQuicConnection> HandshakeGuard<C> {
+    pub(super) fn new(connection: C) -> Self {
         Self {
             connection,
             armed: true,
@@ -336,10 +411,10 @@ impl HandshakeGuard {
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-impl Drop for HandshakeGuard {
+impl<C: AsQuicConnection> Drop for HandshakeGuard<C> {
     fn drop(&mut self) {
-        if self.armed && self.connection.close_reason().is_none() {
-            self.connection.close(
+        if self.armed && self.connection.as_quic().close_reason().is_none() {
+            self.connection.as_quic().close(
                 quinn_proto::VarInt::from_u32(0x100), // H3_NO_ERROR
                 b"H3 setup abandoned",
             );

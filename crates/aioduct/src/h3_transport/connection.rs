@@ -137,12 +137,12 @@ pub(super) use native::{
 mod native {
     use std::future::Future;
     use std::pin::Pin;
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, OnceLock};
     use std::task::{Context, Poll, Waker};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use bytes::Bytes;
     use futures_util::ready;
@@ -169,7 +169,6 @@ mod native {
         FinishRejection, QuicAcceptBi, QuicAcceptUni, QuicClosed, QuicConnection, QuicRecvStream,
         QuicSendStream, QuicStopped, ReadRejection, WriteRejection,
     };
-    use crate::runtime::RuntimePoll;
     use crate::{HttpProtocolError, PeerOrigin};
 
     use super::{
@@ -227,10 +226,10 @@ mod native {
         }
     }
 
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     struct ActiveStreamGuard(Arc<AtomicUsize>);
 
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     impl ActiveStreamGuard {
         fn acquire(counter: &Arc<AtomicUsize>) -> Self {
             counter.fetch_add(1, Ordering::SeqCst);
@@ -238,7 +237,7 @@ mod native {
         }
     }
 
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     impl Drop for ActiveStreamGuard {
         fn drop(&mut self) {
             self.0.fetch_sub(1, Ordering::SeqCst);
@@ -255,9 +254,9 @@ mod native {
         opened_request_streams: AtomicU64,
         local_close: OnceLock<HttpProtocolError>,
         now: fn() -> Instant,
-        #[cfg(all(test, feature = "tokio"))]
+        #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
         active_streams: Arc<AtomicUsize>,
-        #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
+        #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
         peer_settings_ready: Arc<SignalEvent>,
     }
 
@@ -409,12 +408,12 @@ mod native {
             ))
         }
 
-        #[cfg(all(test, feature = "tokio"))]
+        #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
         pub(in crate::h3_transport) fn active_streams_counter(&self) -> Arc<AtomicUsize> {
             Arc::clone(&self.shared.active_streams)
         }
 
-        #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
+        #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
         pub(in crate::h3_transport) fn peer_settings_ready(&self) -> Arc<SignalEvent> {
             Arc::clone(&self.shared.peer_settings_ready)
         }
@@ -429,15 +428,20 @@ mod native {
 
         /// Open a QUIC bidirectional request stream under `Admission` and write
         /// the complete QPACK-encoded `HEADERS` frame (`wire_frame`), tracking
-        /// exact zero-write proof, first-byte timestamps, and `write_timeout`.
-        pub(in crate::h3_transport) async fn open_request<R: RuntimePoll>(
+        /// exact zero-write proof and first-byte timestamps.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "internal HTTP/3 stream-opening pipeline"
+        )]
+        pub(in crate::h3_transport) async fn open_request(
             &self,
             wire_frame: Bytes,
             method: Method,
             lease: Option<Arc<crate::pool::H3Lease>>,
             retry: Option<crate::client::RetryDispatch>,
             submitted_stream_id: Option<Arc<AtomicU64>>,
-            write_timeout: Option<Duration>,
+            write_progress: Option<WriteProgress>,
+            headers_write_started: Option<Arc<AtomicBool>>,
         ) -> Result<OpenedRequest, OpenRejection> {
             let mut opening = self.shared.admission.opening();
             let connection = self.shared.connection.clone();
@@ -482,7 +486,7 @@ mod native {
                 parts: Some(OpenStreamParts {
                     send,
                     recv,
-                    #[cfg(all(test, feature = "tokio"))]
+                    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
                     active: ActiveStreamGuard::acquire(&self.shared.active_streams),
                 }),
             };
@@ -491,16 +495,17 @@ mod native {
             // mutex inside `write_request_headers_frame`, enforcing `Terminal`
             // causes (such as `H3_VERSION_FALLBACK` or a local protocol error)
             // ahead of `GOAWAY` without racing `H3ClientDriver::poll_drive`.
-            let write_progress = WriteProgress::with_clock(self.shared.now);
+            let write_progress =
+                write_progress.unwrap_or_else(|| WriteProgress::with_clock(self.shared.now));
             if let Some(parts) = guard.parts.as_mut() {
-                self.write_request_headers_frame::<R>(
+                self.write_request_headers_frame(
                     &mut parts.send,
                     &wire_frame,
                     stream_id,
                     &write_progress,
                     retry,
                     submitted_stream_id,
-                    write_timeout,
+                    headers_write_started,
                 )
                 .await?;
             }
@@ -508,7 +513,7 @@ mod native {
             let Some(OpenStreamParts {
                 send,
                 recv,
-                #[cfg(all(test, feature = "tokio"))]
+                #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
                 active,
             }) = guard.parts.take()
             else {
@@ -529,7 +534,7 @@ mod native {
                 },
                 stopped: StoppedWatcher {
                     stopped,
-                    #[cfg(all(test, feature = "tokio"))]
+                    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
                     _active: active,
                     shared: Arc::clone(&self.shared),
                 },
@@ -550,7 +555,7 @@ mod native {
             clippy::too_many_arguments,
             reason = "internal HEADERS write state machine"
         )]
-        async fn write_request_headers_frame<R: RuntimePoll>(
+        async fn write_request_headers_frame(
             &self,
             send: &mut QuicSendStream,
             wire_frame: &[u8],
@@ -558,7 +563,7 @@ mod native {
             write_progress: &WriteProgress,
             mut retry: Option<crate::client::RetryDispatch>,
             submitted_stream_id: Option<Arc<AtomicU64>>,
-            write_timeout: Option<Duration>,
+            headers_write_started: Option<Arc<AtomicBool>>,
         ) -> Result<(), OpenRejection> {
             enum OpenWriteOutcome {
                 Immediate(OpenRejection),
@@ -568,10 +573,12 @@ mod native {
                 NeedsGoawayCheck(WriteRejection),
             }
 
+            if let Some(started) = headers_write_started {
+                started.store(true, Ordering::Release);
+            }
+
             let mut written_total = 0usize;
             let mut first_gate = Some(self.shared.admission.opening());
-            let mut sleep =
-                write_timeout.map(|d| Box::pin(crate::runtime::time::DeadlineSleep::<R>::after(d)));
 
             while written_total < wire_frame.len() {
                 let chunk = &wire_frame[written_total..];
@@ -613,16 +620,7 @@ mod native {
                             }),
                         ))),
                         Poll::Ready(written) => Poll::Ready(Ok(written)),
-                        Poll::Pending => {
-                            if let Some(timer) = sleep.as_mut()
-                                && timer.as_mut().poll(cx).is_ready()
-                            {
-                                return Poll::Ready(Err(OpenWriteOutcome::Immediate(
-                                    OpenRejection::WriteTimeout,
-                                )));
-                            }
-                            Poll::Pending
-                        }
+                        Poll::Pending => Poll::Pending,
                     }
                 })
                 .await;
@@ -665,10 +663,6 @@ mod native {
                 }
                 write_progress.record(written);
                 written_total += written;
-                if written_total < wire_frame.len() {
-                    sleep = write_timeout
-                        .map(|d| Box::pin(crate::runtime::time::DeadlineSleep::<R>::after(d)));
-                }
             }
             Ok(())
         }
@@ -677,7 +671,7 @@ mod native {
     struct OpenStreamParts {
         send: QuicSendStream,
         recv: QuicRecvStream,
-        #[cfg(all(test, feature = "tokio"))]
+        #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
         active: ActiveStreamGuard,
     }
 
@@ -691,7 +685,7 @@ mod native {
             if let Some(mut parts) = self.parts.take() {
                 let _ = parts.send.reset(code);
                 let _ = parts.recv.stop(code);
-                #[cfg(all(test, feature = "tokio"))]
+                #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
                 drop(parts.active);
             }
         }
@@ -820,7 +814,7 @@ mod native {
     /// final QUIC delivery ACK after `QuicSendStream` finishes.
     pub(in crate::h3_transport) struct StoppedWatcher {
         stopped: QuicStopped,
-        #[cfg(all(test, feature = "tokio"))]
+        #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
         _active: ActiveStreamGuard,
         shared: Arc<SharedState>,
     }
@@ -1080,9 +1074,9 @@ mod native {
                 opened_request_streams: AtomicU64::new(0),
                 local_close: OnceLock::new(),
                 now,
-                #[cfg(all(test, feature = "tokio"))]
+                #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
                 active_streams: Arc::new(AtomicUsize::new(0)),
-                #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
+                #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
                 peer_settings_ready: Arc::new(SignalEvent::new()),
             });
             let sender = H3ClientSender {
@@ -1608,7 +1602,10 @@ mod native {
             match event {
                 ControlEvent::Settings(settings) => {
                     *shared.peer_settings.lock() = settings;
-                    #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
+                    #[cfg(all(
+                        test,
+                        any(feature = "tokio", feature = "smol", feature = "compio")
+                    ))]
                     shared.peer_settings_ready.signal();
                 }
                 ControlEvent::GoAway { last_stream_id } => {

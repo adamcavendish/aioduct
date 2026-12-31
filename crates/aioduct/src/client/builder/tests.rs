@@ -619,7 +619,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
                 .http3_config(crate::http3::Http3Config::new().stream_receive_window(64 * 1024))
                 .build()
                 .expect("http3 build with finite pool");
-            assert!(h3_preferred.core.h3_endpoint.is_some());
+            assert!(h3_preferred.h3_endpoint.is_some());
             assert!(h3_preferred.core.prefer_h3);
 
             // http3(true) and alt_svc_h3(true) work without explicit .tls(...),
@@ -633,7 +633,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
                 .min_tls_version(crate::tls::TlsVersion::Tls1_3)
                 .build()
                 .expect("http3(true) with default WebPKI TLS + min_tls_version");
-            assert!(h3_default_tls.core.h3_endpoint.is_some());
+            assert!(h3_default_tls.h3_endpoint.is_some());
             assert!(h3_default_tls.core.prefer_h3);
 
             let alt_svc_default_tls =
@@ -644,7 +644,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
                 .alt_svc_h3(true)
                 .build()
                 .expect("alt_svc_h3(true) with default WebPKI TLS");
-            assert!(alt_svc_default_tls.core.h3_endpoint.is_some());
+            assert!(alt_svc_default_tls.h3_endpoint.is_some());
             assert!(!alt_svc_default_tls.core.prefer_h3);
 
             // alt_svc_h3(false) while prefer_h3 is true retains h3_enabled and prefer_h3.
@@ -657,7 +657,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
             .alt_svc_h3(false)
             .build()
             .expect("http3 retained build");
-            assert!(h3_retain.core.h3_endpoint.is_some());
+            assert!(h3_retain.h3_endpoint.is_some());
             assert!(h3_retain.core.prefer_h3);
 
             // alt_svc_h3(true) enables endpoint without setting prefer_h3.
@@ -670,7 +670,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
                 .alt_svc_h3(true)
                 .build()
                 .expect("alt_svc_h3 build with finite pool");
-            assert!(h3_alt_svc.core.h3_endpoint.is_some());
+            assert!(h3_alt_svc.h3_endpoint.is_some());
             assert!(!h3_alt_svc.core.prefer_h3);
 
             // alt_svc_h3(false) when prefer_h3 is false disables h3_enabled.
@@ -683,7 +683,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
                 .alt_svc_h3(false)
                 .build()
                 .expect("alt_svc_h3 cleared build");
-            assert!(h3_alt_cleared.core.h3_endpoint.is_none());
+            assert!(h3_alt_cleared.h3_endpoint.is_none());
             assert!(!h3_alt_cleared.core.prefer_h3);
 
             // http3(false) clears both h3_enabled and prefer_h3.
@@ -695,7 +695,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
             .http3(false)
             .build()
             .expect("http3(false) build");
-            assert!(h3_off.core.h3_endpoint.is_none());
+            assert!(h3_off.h3_endpoint.is_none());
             assert!(!h3_off.core.prefer_h3);
 
             // Shared endpoint path exercises h3_udp_socket_factory and propagates
@@ -773,7 +773,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
     assert!(local_engine.core.unix_socket.is_none());
     #[cfg(all(feature = "http3", feature = "rustls"))]
     {
-        assert!(local_engine.core.h3_endpoint.is_none());
+        assert!(local_engine.h3_endpoint.is_none());
         assert!(!local_engine.core.prefer_h3);
     }
 }
@@ -2218,7 +2218,7 @@ fn linux_h3_interface_propagates_and_rejects_invalid_or_factory_configs() {
         .http3(true)
         .build()
         .expect("exclusive H3 endpoint with interface must build");
-        match exclusive.core.h3_endpoint.as_ref() {
+        match exclusive.h3_endpoint.as_ref() {
             Some(crate::h3_transport::Endpoints::Exclusive(cfg)) => {
                 assert_eq!(cfg.interface.as_deref(), Some("lo"));
             }

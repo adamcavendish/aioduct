@@ -250,7 +250,7 @@ pub(crate) struct HttpEngineCore<B> {
     #[cfg(feature = "rustls")]
     pub(crate) tls: Option<Arc<crate::tls::RustlsConnector>>,
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    pub(crate) h3_endpoint: Option<crate::h3_transport::Endpoints>,
+    pub(crate) h3_enabled: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(crate) prefer_h3: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -312,7 +312,7 @@ impl<B: 'static> Clone for HttpEngineCore<B> {
             #[cfg(feature = "rustls")]
             tls: self.tls.clone(),
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            h3_endpoint: self.h3_endpoint.clone(),
+            h3_enabled: self.h3_enabled,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             prefer_h3: self.prefer_h3,
             #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -331,6 +331,8 @@ pub struct HttpEngine<R, C, O = crate::observer::NoopObserver, M: ExecutionMode 
     pub(crate) core: HttpEngineCore<M::BoxBody>,
     discovery: Option<Arc<discovery::Discovery<M::BoxBody, M::DiscoveryAnswers>>>,
     h1_returns: M::H1Returns,
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) h3_endpoint: Option<M::H3Endpoints>,
     pub(crate) connector: C,
     pub(crate) observer: Arc<O>,
     pub(crate) timing_precision: crate::observer::TimingPrecision,
@@ -345,6 +347,8 @@ impl<R, C: Clone, O, M: ExecutionMode> Clone for HttpEngine<R, C, O, M> {
             core: self.core.clone(),
             discovery: self.discovery.clone(),
             h1_returns: self.h1_returns.clone(),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            h3_endpoint: self.h3_endpoint.clone(),
             connector: self.connector.clone(),
             observer: self.observer.clone(),
             timing_precision: self.timing_precision,

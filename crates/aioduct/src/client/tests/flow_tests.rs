@@ -37,7 +37,7 @@ async fn builder_alt_svc_h3_enable_creates_endpoint() {
         "alt_svc_h3 alone should not set prefer_h3"
     );
     assert!(
-        client.core.h3_endpoint.is_some(),
+        client.h3_endpoint.is_some(),
         "alt_svc_h3(true) should create an h3 endpoint for opportunistic upgrade"
     );
 }
@@ -53,7 +53,7 @@ async fn builder_alt_svc_h3_disable_clears_endpoint_without_prefer() {
         .build()
         .unwrap();
     assert!(
-        client.core.h3_endpoint.is_none(),
+        client.h3_endpoint.is_none(),
         "alt_svc_h3(false) without prefer_h3 should remove the endpoint"
     );
 }
@@ -68,7 +68,7 @@ async fn builder_http3_enable_sets_prefer_and_endpoint() {
         .build()
         .unwrap();
     assert!(client.core.prefer_h3);
-    assert!(client.core.h3_endpoint.is_some());
+    assert!(client.h3_endpoint.is_some());
 }
 
 #[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
@@ -119,7 +119,7 @@ async fn builder_alt_svc_h3_disable_keeps_endpoint_when_prefer_h3() {
         "prefer_h3 from http3(true) should persist"
     );
     assert!(
-        client.core.h3_endpoint.is_some(),
+        client.h3_endpoint.is_some(),
         "alt_svc_h3(false) should keep endpoint when prefer_h3 is set"
     );
 }
@@ -133,7 +133,7 @@ async fn builder_http3_without_explicit_tls_uses_default_webpki() {
         .http3(true)
         .build()
         .expect("http3(true) without explicit .tls() should use default WebPKI roots");
-    assert!(client.core.h3_endpoint.is_some());
+    assert!(client.h3_endpoint.is_some());
     assert!(client.core.prefer_h3);
 }
 
@@ -148,7 +148,7 @@ async fn builder_h3_zero_rtt_can_be_disabled_before_build() {
         .h3_zero_rtt(false)
         .build()
         .unwrap();
-    assert!(client.core.h3_endpoint.is_some());
+    assert!(client.h3_endpoint.is_some());
 }
 
 // ── process_redirect tests ──────────────────────────────────────────
@@ -1572,9 +1572,9 @@ async fn http3_convenience_constructors_configure_endpoint() {
 
     let h3_client = crate::TokioClient::with_http3().unwrap();
     assert!(h3_client.core.prefer_h3);
-    assert!(h3_client.core.h3_endpoint.is_some());
+    assert!(h3_client.h3_endpoint.is_some());
 
     let alt_svc_client = crate::TokioClient::with_alt_svc_h3().unwrap();
     assert!(!alt_svc_client.core.prefer_h3);
-    assert!(alt_svc_client.core.h3_endpoint.is_some());
+    assert!(alt_svc_client.h3_endpoint.is_some());
 }
