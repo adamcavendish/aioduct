@@ -1,4 +1,4 @@
-//! Runtime-agnostic Sans-IO DNS resolver and configuration types.
+//! Runtime-agnostic DNS resolver and configuration types.
 //!
 //! Available on native targets when the `dns` Cargo feature is enabled. The
 //! resolver executes UDP, TCP, optional Multicast DNS (RFC 6762, opt-in via

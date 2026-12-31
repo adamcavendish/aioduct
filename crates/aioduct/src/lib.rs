@@ -84,7 +84,7 @@ mod core;
 mod decompress;
 mod digest_auth;
 mod digest_fields;
-/// Runtime-agnostic Sans-IO DNS resolver and configuration types.
+/// Runtime-agnostic DNS resolver and configuration types.
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
 pub mod dns;
 #[cfg(all(

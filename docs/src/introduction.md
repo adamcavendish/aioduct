@@ -8,7 +8,7 @@ The Rust HTTP client ecosystem has a gap:
 
 - **reqwest** depends on hyper-util's `legacy::Client`, which wraps hyper 0.x-style patterns over hyper 1.x. It carries years of backwards-compatibility baggage.
 - **hyper-util** itself labels its client as "legacy" — the hyper team acknowledges it's not the right long-term answer.
-- **hyper 1.x** was redesigned to be a minimal HTTP protocol engine with clean connection-level primitives (`hyper::client::conn::http1`), while aioduct drives HTTP/2 directly with its own runtime-agnostic Sans-IO engine (`h2_proto` + `h2_transport`, zero `h2` / zero `tokio` runtime dependency).
+- **hyper 1.x** was redesigned to be a minimal HTTP protocol engine with clean connection-level primitives (`hyper::client::conn::http1`), while aioduct drives HTTP/2 directly with its own built-in runtime-agnostic HTTP/2 engine (zero `h2` / zero `tokio` runtime dependency).
 
 aioduct fills this gap: a production-quality HTTP client that uses hyper 1.x **the way it was intended** — as a protocol engine you drive yourself, with your own connection pool, TLS, and runtime integration.
 
@@ -18,7 +18,7 @@ aioduct fills this gap: a production-quality HTTP client that uses hyper 1.x **t
 2. **No default runtime** — the core crate is pure types, traits, and logic. Opt into a runtime via feature flags.
 3. **No default TLS** — plain HTTP works out of the box. Enable `rustls` for HTTPS.
 4. **Runtime-agnostic core** — `HttpEngine<R, C, O, M>` is generic over runtime, connector, observer, and execution mode (`SendMode` / `LocalMode`). All pool, TLS, and HTTP logic works with any conforming runtime.
-5. **HTTP/3 as experimental** — in-house pure Sans-IO `h3_proto` and thin QUIC async driver directly over `quinn-proto` + `quinn-udp`
+5. **HTTP/3 as experimental** — built-in HTTP/3 engine and thin multi-runtime QUIC driver directly over `quinn-proto` + `quinn-udp`
    behind a feature flag, with unsupported protocol edges failing closed.
 
 ## Comparison with reqwest

@@ -109,7 +109,7 @@ pub trait Resolve: Send + Sync + 'static {
   `EndpointPlan::from_stream`, `EndpointPlan::from_answers`,
   `ServiceBindingPlan::ready`, or `ServiceBindingPlan::from_future`. Built-in
   combinators (`StaticResolver`, `FallbackResolver`) preserve plan structure so
-  built-in and custom sans-IO DNS resolvers (such as `DnsResolver`) can run on
+  built-in and custom DNS resolvers (such as `DnsResolver`) can run on
   any `RuntimeCompletion` runtime (`TokioRuntime`, `SmolRuntime`,
   `CompioRuntime`, or a custom runtime) without splitting `Resolve` into
   separate `Send` and `Local` traits.
@@ -126,7 +126,7 @@ pub trait Resolve: Send + Sync + 'static {
   the default `Unsupported` behavior for `resolve_endpoints` and
   `resolve_service_binding`.
 
-### Built-in Sans-IO DNS resolver
+### Built-in DNS resolver
 
 Enable the `dns` feature for a runtime-agnostic DNS resolver (`DnsResolver`)
 that implements `Resolve::resolve`, `Resolve::resolve_endpoints`, and
@@ -185,7 +185,7 @@ hostname resolution) without pulling in Tokio:
   with the `dnssec` feature — `DnssecPolicy` and `DnssecTrustAnchor` from
   `aioduct::dns`) or `.dns_from_system()?` to load the host resolver
   configuration.
-- Opt into end-to-end Sans-IO DNSSEC validation (`dnssec` feature with either
+- Opt into end-to-end client-side DNSSEC validation (`dnssec` feature with either
   `rustls-ring` or `rustls-aws-lc-rs`, no `rustls` required for UDP/TCP) via
   `DnsConfig::with_dnssec(DnssecPolicy::Validate)` (defaults to
   `DnssecPolicy::Disabled`). By default validation anchors at the built-in IANA
@@ -737,8 +737,8 @@ an `InvalidData` error.
 
 ## HTTP/2 Connection Drivers
 
-aioduct drives HTTP/2 with its own runtime-agnostic Sans-IO engine (`h2_proto`
-+ `h2_transport`) without `hyper/http2`, the `h2` crate, or `hyper::rt::Executor`
+aioduct drives HTTP/2 with its own built-in runtime-agnostic HTTP/2 engine
+without `hyper/http2`, the `h2` crate, or `hyper::rt::Executor`
 glue. Each established HTTP/2 connection spawns a single background driver task
 directly via `RuntimePoll::spawn_send` (`SendMode`) or
 `RuntimeLocal::spawn_local` (`LocalMode`), keeping request-body generic bounds
