@@ -263,6 +263,21 @@ struct Inner {
 #[derive(Clone)]
 pub(crate) struct ConnectionObservationOwner(Arc<Inner>);
 
+/// Type-erased connection-observation factory stored on [`crate::client::HttpEngineInner`].
+///
+/// Shares the owning `Arc<O>` with [`crate::client::HttpEngine`] via unsizing
+/// coercion so custom observers add zero extra allocations and `NoopObserver`
+/// skips storage entirely.
+pub(crate) trait ConnectionObserverFactory: Send + Sync + 'static {
+    fn begin_connection(&self, precision: TimingPrecision) -> Option<ConnectionObservationOwner>;
+}
+
+impl<O: Observer> ConnectionObserverFactory for O {
+    fn begin_connection(&self, precision: TimingPrecision) -> Option<ConnectionObservationOwner> {
+        ConnectionObservationOwner::new_with_precision(self, precision)
+    }
+}
+
 impl ConnectionObservationOwner {
     #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn new<O: Observer>(observer: &O) -> Option<Self> {

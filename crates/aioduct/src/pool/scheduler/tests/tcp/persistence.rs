@@ -276,8 +276,14 @@ macro_rules! cases {
                         if warm {
                             assert_eq!(get("warm").await.unwrap().text().await.unwrap(), "ok");
                         }
-                        exchange::<$runtime, _, _, _>(case, peer, &client.core.pool, get, post)
-                            .await;
+                        exchange::<$runtime, _, _, _>(
+                            case,
+                            peer,
+                            &client.inner.core.pool,
+                            get,
+                            post,
+                        )
+                        .await;
                     };
                     crate::timeout::race_deadline(work, $runtime::sleep(Duration::from_secs(6)))
                         .await

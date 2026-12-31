@@ -42,8 +42,8 @@ struct PolicyCache(OnceLock<ProviderPolicy>);
 impl PolicyCache {
     fn record_from_engine<R, C, O, M: ExecutionMode>(&self, engine: &HttpEngine<R, C, O, M>) {
         let _ = self.0.get_or_init(|| ProviderPolicy {
-            accept_encoding: engine.core.accept_encoding.clone(),
-            default_retry: engine.core.retry.clone(),
+            accept_encoding: engine.inner.core.accept_encoding.clone(),
+            default_retry: engine.inner.core.retry.clone(),
         });
     }
 
@@ -206,7 +206,7 @@ where
     R: RuntimeCompletion,
     C: Clone + 'static,
     O: Observer,
-    M: RequestMode<R, C, O>,
+    M: RequestMode<R, C>,
     P: ChunkEngineProvider<R, C, O, M>,
 {
     let lease = transport.checkout()?;
@@ -227,7 +227,7 @@ where
     R: RuntimeCompletion,
     C: Clone + 'static,
     O: Observer,
-    M: RequestMode<R, C, O>,
+    M: RequestMode<R, C>,
     P: ChunkEngineProvider<R, C, O, M>,
 {
     let lease = transport.checkout()?;

@@ -44,7 +44,8 @@ impl Drop for SocketRelease {
 fn observe_sockets(client: &mut crate::TokioClient) -> Arc<ControlledRuntime> {
     let runtime =
         ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
-    let Some(crate::h3_transport::Endpoints::Exclusive(config)) = &mut client.h3_endpoint else {
+    let Some(crate::h3_transport::Endpoints::Exclusive(config)) = &mut client.inner.h3_endpoint
+    else {
         panic!("expected a finite physical cap");
     };
     config.runtime = runtime.clone();

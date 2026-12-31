@@ -113,7 +113,7 @@ macro_rules! retained_upgrade_case {
                                 .pool_max_connections_per_key(1)
                                 .$build()
                                 .unwrap();
-                            let pool = &client.core.pool;
+                            let pool = &client.inner.core.pool;
                             if reuse {
                                 let declined = client
                                     .$request(http::Method::GET, &url)
@@ -244,7 +244,15 @@ macro_rules! retained_upgrade_case {
                         *observer.terminal_events.lock().unwrap(),
                         [Terminal::HyperError]
                     );
-                    let physical = client.core.pool.inner.lock().unwrap().physical.clone();
+                    let physical = client
+                        .inner
+                        .core
+                        .pool
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .physical
+                        .clone();
                     until::<$runtime>(|| charged(&physical) == 0).await;
                     peer.join().unwrap();
                 };
@@ -334,7 +342,7 @@ fn compio_idle_h1_peer_eof_releases_capacity() {
             .pool_max_connections_per_key(1)
             .build()
             .unwrap();
-        let pool = &client.core.pool;
+        let pool = &client.inner.core.pool;
         let url = format!("http://{address}/");
         let response = client.get(&url).unwrap().send().await.unwrap();
         assert_eq!(response.status(), http::StatusCode::NO_CONTENT);

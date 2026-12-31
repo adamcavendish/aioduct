@@ -646,7 +646,7 @@ fn unified_forward_driver_preserves_send_and_accepts_local_modes() {
         B: Body<Data = Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        assert_send_type::<<SendMode as ForwardDriverMode<R, C, O>>::DispatchFuture<'a>>();
+        assert_send_type::<<SendMode as ForwardDriverMode<R, C>>::DispatchFuture<'a>>();
         assert_send(
             ForwardBuilder::new(engine, req)
                 .upstream("http://192.0.2.77:8080")
@@ -665,7 +665,7 @@ fn unified_forward_driver_preserves_send_and_accepts_local_modes() {
         B: Body<Data = Bytes> + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        assert_future_type::<<LocalMode as ForwardDriverMode<R, C, O>>::DispatchFuture<'a>>();
+        assert_future_type::<<LocalMode as ForwardDriverMode<R, C>>::DispatchFuture<'a>>();
         let marker = Rc::new(Cell::new(0_u8));
         let marker2 = marker.clone();
         assert_future(

@@ -67,6 +67,7 @@ pub async fn make_h2_conn() -> BenchConn {
     });
 
     let conn = crate::TokioClient::new()
+        .inner
         .connect_h2_prior_knowledge_with_observation(
             TokioIo::new(client_io),
             None,

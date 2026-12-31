@@ -108,7 +108,7 @@ async fn version_fallback_rechecks_h1_returned_between_lookup_and_admission() {
             .pool_connection_wait_timeout(wait)
             .build()
             .unwrap();
-        let pool = &client.core.pool;
+        let pool = &client.inner.core.pool;
         let response = client.get(&url).unwrap().send().await.unwrap();
         assert!(
             pool.checkout_tcp(&h1, TcpReuse::Http1Fallback(&auto))

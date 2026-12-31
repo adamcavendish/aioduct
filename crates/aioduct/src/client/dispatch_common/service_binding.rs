@@ -17,7 +17,7 @@ use crate::ServiceBindingAnswer;
 use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeToken;
 use crate::mode::ExecutionMode;
-use crate::observer::{AttemptObserver, ConnectionAcquisitionPhase, Observer};
+use crate::observer::{AttemptObserver, ConnectionAcquisitionPhase};
 use crate::pool::{
     ActiveReservation, PoolKey, PooledConnection, RejectedAlias, RetryPeers, TcpAdmission, TcpReuse,
 };
@@ -40,7 +40,7 @@ use super::super::service_binding::{
     should_query_https_service_binding,
 };
 use super::super::{
-    AttemptTimeouts, ConnectionDeadline, DispatchDeadline, HttpEngine, HttpEngineCore,
+    AttemptTimeouts, ConnectionDeadline, DispatchDeadline, HttpEngineCore, HttpEngineInner,
 };
 use super::{
     DispatchTransportMode, EstablishTcpContext, FreshSendContext, PooledDispatchContext,
@@ -350,7 +350,7 @@ pub(in crate::client) enum ServiceBindingTcpAttempt<B> {
 }
 
 /// Inputs for attempting one `TlsOverTcp` [`ServiceBindingCandidate`] via
-/// [`HttpEngine::try_establish_service_binding_tcp_candidate`].
+/// [`HttpEngineInner::try_establish_service_binding_tcp_candidate`].
 pub(in crate::client) struct ServiceBindingTcpContext<'a> {
     pub(in crate::client) candidate: &'a ServiceBindingCandidate,
     pub(in crate::client) answer: &'a ServiceBindingAnswer,
@@ -364,7 +364,7 @@ pub(in crate::client) struct ServiceBindingTcpContext<'a> {
     pub(in crate::client) connection_deadline: &'a mut ConnectionDeadline,
 }
 
-/// Checkout strategy used when [`HttpEngine::dispatch_pooled_service_binding`]
+/// Checkout strategy used when [`HttpEngineInner::dispatch_pooled_service_binding`]
 /// receives [`PooledDispatchStep::Reacquire`].
 #[derive(Clone, Copy)]
 pub(in crate::client) enum ServiceBindingReacquire {
@@ -376,7 +376,7 @@ pub(in crate::client) enum ServiceBindingReacquire {
     LocalTcp,
 }
 
-/// Inputs for [`HttpEngine::dispatch_pooled_service_binding`].
+/// Inputs for [`HttpEngineInner::dispatch_pooled_service_binding`].
 pub(in crate::client) struct PooledServiceBindingContext<'a> {
     pub(in crate::client) original_uri: &'a Uri,
     pub(in crate::client) host: &'a str,
@@ -400,7 +400,7 @@ pub(in crate::client) struct PooledServiceBindingContext<'a> {
 }
 
 /// Outcome of driving one checked-out service-binding connection (including any
-/// `Reacquire` loop on the same key) via [`HttpEngine::dispatch_pooled_service_binding`].
+/// `Reacquire` loop on the same key) via [`HttpEngineInner::dispatch_pooled_service_binding`].
 pub(in crate::client) enum PooledServiceBindingOutcome<M: ExecutionMode> {
     Done(Box<DispatchOutcome<M::BoxBody, M>>),
     NeedFresh {
@@ -410,7 +410,7 @@ pub(in crate::client) enum PooledServiceBindingOutcome<M: ExecutionMode> {
 }
 
 /// Inputs for executing a TCP-only RFC 9460 service-binding candidate list via
-/// [`HttpEngine::dispatch_tcp_service_binding_candidates`].
+/// [`HttpEngineInner::dispatch_tcp_service_binding_candidates`].
 pub(in crate::client) struct TcpServiceBindingDispatchContext<'a> {
     pub(in crate::client) base_pool_key: &'a PoolKey,
     pub(in crate::client) direct: &'a DirectRoute<'a>,
@@ -445,7 +445,7 @@ pub(in crate::client) enum SingleTcpCandidateOutcome<M: ExecutionMode> {
     Failed(Box<SingleTcpCandidateFailure<M>>),
 }
 
-/// Inputs for [`HttpEngine::dispatch_tcp_service_binding_candidate`].
+/// Inputs for [`HttpEngineInner::dispatch_tcp_service_binding_candidate`].
 pub(in crate::client) struct SingleTcpCandidateContext<'a> {
     pub(in crate::client) candidate: &'a ServiceBindingCandidate,
     pub(in crate::client) answer: &'a ServiceBindingAnswer,
@@ -511,8 +511,8 @@ impl<B> HttpEngineCore<B> {
     }
 }
 
-struct TcpServiceBindingDialer<'a, R, C, O, M: ExecutionMode> {
-    engine: &'a HttpEngine<R, C, O, M>,
+struct TcpServiceBindingDialer<'a, R, C, M: ExecutionMode> {
+    engine: &'a HttpEngineInner<R, C, M>,
     cand_key: &'a PoolKey,
     direct: &'a DirectRoute<'a>,
     reuse: bool,
@@ -522,10 +522,9 @@ struct TcpServiceBindingDialer<'a, R, C, O, M: ExecutionMode> {
     pool_miss_recorded: &'a mut bool,
 }
 
-impl<R, C, O, M> ServiceBindingDialer<R> for TcpServiceBindingDialer<'_, R, C, O, M>
+impl<R, C, M> ServiceBindingDialer<R> for TcpServiceBindingDialer<'_, R, C, M>
 where
     R: RuntimeCompletion,
-    O: Observer,
     M: ExecutionMode
         + DispatchTransportMode<R>
         + ProxyMode<R, C>
@@ -679,7 +678,7 @@ where
     }
 }
 
-impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
+impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     /// Attempt to establish (or reuse) a TLS-over-TCP connection for one
     /// RFC 9460 [`ServiceBindingCandidate`] using the three address tiers.
     pub(in crate::client) async fn try_establish_service_binding_tcp_candidate(
@@ -737,7 +736,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
     }
 
     /// Drive a checked-out service-binding connection through
-    /// [`HttpEngine::dispatch_pooled_connection`], handling `Reacquire` loops
+    /// [`HttpEngineInner::dispatch_pooled_connection`], handling `Reacquire` loops
     /// on the same pool key and updating `state` on `ContinueFresh`.
     pub(in crate::client) async fn dispatch_pooled_service_binding(
         &self,

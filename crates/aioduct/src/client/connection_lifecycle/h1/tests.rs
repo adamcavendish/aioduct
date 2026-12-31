@@ -504,6 +504,7 @@ async fn h1_request_close_closes_without_checkin_even_when_response_says_keep_al
     let mut conn = exchange.connection;
     conn.h1_request_close = true;
     let exchange = client
+        .inner
         .core
         .response_return(key.clone(), conn, &resp, &http::Method::POST)
         .expect("H1 response should produce H1Return");
@@ -519,7 +520,7 @@ async fn h1_request_close_closes_without_checkin_even_when_response_says_keep_al
     let resp = exchange.attach_body(resp, None, false);
     assert_eq!(resp.bytes().await.unwrap(), Bytes::from_static(b"done"));
     assert!(
-        client.core.pool.checkout(&key).is_none(),
+        client.inner.core.pool.checkout(&key).is_none(),
         "connection with request Connection: close must not be checked back into the pool"
     );
 
@@ -543,6 +544,7 @@ async fn h1_response_close_closes_without_checkin_even_when_upload_is_unfinished
     .await;
 
     let exchange = client
+        .inner
         .core
         .response_return(key.clone(), exchange.connection, &resp, &http::Method::POST)
         .expect("H1 response should produce H1Return");
@@ -558,7 +560,7 @@ async fn h1_response_close_closes_without_checkin_even_when_upload_is_unfinished
     let resp = exchange.attach_body(resp, None, false);
     assert_eq!(resp.bytes().await.unwrap(), Bytes::from_static(b"done"));
     assert!(
-        client.core.pool.checkout(&key).is_none(),
+        client.inner.core.pool.checkout(&key).is_none(),
         "connection with response Connection: close must not be checked back into the pool"
     );
 

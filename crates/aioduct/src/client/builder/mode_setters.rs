@@ -22,7 +22,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
     /// connection is replaced by a connection to the given socket path.
     /// Available only on [`SendMode`] clients (`tokio`, `smol`).
     pub fn unix_socket(mut self, path: impl Into<PathBuf>) -> Self {
-        self.unix_socket = Some(path.into());
+        self.inner.unix_socket = Some(path.into());
         self
     }
 
@@ -33,7 +33,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
     /// address matches DNS. HTTP/3 also checks the selected alternative service.
     /// A coalesced 421 excludes the rejected origin on that connection.
     pub fn connection_coalescing(mut self, enabled: bool) -> Self {
-        self.connection_coalescing = enabled;
+        self.inner.connection_coalescing = enabled;
         self
     }
 
@@ -50,7 +50,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
         config: MessageSignatureConfig,
         signer: impl MessageSignatureAsyncSigner,
     ) -> Self {
-        self.message_signature = Some(AutomaticMessageSignature::new_async_send(
+        self.inner.message_signature = Some(AutomaticMessageSignature::new_async_send(
             config,
             Arc::new(signer),
         ));
@@ -73,12 +73,12 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
     /// (`field: "tls_sni"`), while IP-literal HTTP/3 requests remain allowed.
     pub fn http3(mut self, enable: bool) -> Self {
         if enable {
-            self.h3_enabled = true;
-            self.prefer_h3 = true;
+            self.inner.h3_enabled = true;
+            self.inner.prefer_h3 = true;
         } else {
-            self.h3_enabled = false;
-            self.alt_svc_h3_enabled = false;
-            self.prefer_h3 = false;
+            self.inner.h3_enabled = false;
+            self.inner.alt_svc_h3_enabled = false;
+            self.inner.prefer_h3 = false;
         }
         self
     }
@@ -96,11 +96,11 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
     /// [`AioductError::InvalidConfig`](crate::error::AioductError::InvalidConfig)
     /// (`field: "tls_sni"`).
     pub fn alt_svc_h3(mut self, enable: bool) -> Self {
-        self.alt_svc_h3_enabled = enable;
+        self.inner.alt_svc_h3_enabled = enable;
         if enable {
-            self.h3_enabled = true;
-        } else if !self.prefer_h3 {
-            self.h3_enabled = false;
+            self.inner.h3_enabled = true;
+        } else if !self.inner.prefer_h3 {
+            self.inner.h3_enabled = false;
         }
         self
     }
@@ -114,7 +114,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
     /// retain and validate the peer's remembered HTTP/3 settings and handle
     /// early-data rejection before it can safely send 0-RTT requests.
     pub fn h3_zero_rtt(mut self, enable: bool) -> Self {
-        self.h3_zero_rtt = enable;
+        self.inner.h3_zero_rtt = enable;
         self
     }
 
@@ -126,7 +126,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
     /// returning [`crate::error::AioductError::InvalidConfig`] or
     /// [`crate::error::AioductError::ZeroLimit`].
     pub fn http3_config(mut self, config: crate::http3::Http3Config) -> Self {
-        self.h3_config = Some(config);
+        self.inner.h3_config = Some(config);
         self
     }
 
@@ -140,7 +140,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, SendMode> {
     /// [`crate::error::AioductError::Unsupported`] because custom factories
     /// cannot enforce `SO_BINDTODEVICE`.
     pub fn h3_udp_socket_factory(mut self, factory: Arc<dyn crate::H3UdpSocketFactory>) -> Self {
-        self.h3_udp_socket_factory = Some(factory);
+        self.inner.h3_udp_socket_factory = Some(factory);
         self
     }
 }
@@ -166,8 +166,8 @@ impl<R: RuntimePoll, C: ConnectorSend, O> HttpEngineBuilder<R, C, O, SendMode> {
         <L::Service as tower_service::Service<crate::connector::ConnectInfo>>::Future:
             Send + 'static,
     {
-        self.tower_connector = Some(crate::connector::TowerConnectorSendSlot::new(
-            crate::connector::apply_layer_send::<R, _, _>(self.connector.clone(), layer),
+        self.inner.tower_connector = Some(crate::connector::TowerConnectorSendSlot::new(
+            crate::connector::apply_layer_send::<R, _, _>(self.inner.connector.clone(), layer),
         ));
         self
     }
@@ -189,7 +189,7 @@ impl<R, C, O> HttpEngineBuilder<R, C, O, LocalMode> {
         config: MessageSignatureConfig,
         signer: impl MessageSignatureLocalAsyncSigner,
     ) -> Self {
-        self.message_signature = Some(AutomaticMessageSignature::new_async_local(
+        self.inner.message_signature = Some(AutomaticMessageSignature::new_async_local(
             config,
             Arc::new(signer),
         ));
@@ -214,8 +214,8 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O> HttpEngineBuilder<R, C, O, L
             > + Clone
             + 'static,
     {
-        self.tower_connector = Some(crate::connector::TowerConnectorLocalSlot::new(
-            crate::connector::apply_layer_local::<R, _, _>(self.connector.clone(), layer),
+        self.inner.tower_connector = Some(crate::connector::TowerConnectorLocalSlot::new(
+            crate::connector::apply_layer_local::<R, _, _>(self.inner.connector.clone(), layer),
         ));
         self
     }

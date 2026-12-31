@@ -36,7 +36,7 @@ mod tokio_tests {
 
         let io = TokioIo::new(client_io);
         let engine = make_engine();
-        let result = engine.connect_h1(io).await;
+        let result = engine.inner.connect_h1(io).await;
         assert!(result.is_ok());
         let pooled = result.unwrap();
         // Verify it's an H1 connection
@@ -67,7 +67,7 @@ mod tokio_tests {
 
         let io = TokioIo::new(client_io);
         let engine = make_engine();
-        let result = engine.connect_h2_prior_knowledge(io).await;
+        let result = engine.inner.connect_h2_prior_knowledge(io).await;
         assert!(result.is_ok());
         let pooled = result.unwrap();
         // Verify it's an H2 connection
@@ -92,7 +92,7 @@ mod tokio_tests {
 
         let io = TokioIo::new(client_io);
         let engine = make_engine();
-        let result = engine.connect_plaintext_with_hint(io, false).await;
+        let result = engine.inner.connect_plaintext_with_hint(io, false).await;
         assert!(result.is_ok());
         let pooled = result.unwrap();
         assert!(matches!(pooled.conn, crate::pool::HttpConnection::H1(_)));
@@ -115,7 +115,7 @@ mod tokio_tests {
 
         let io = TokioIo::new(client_io);
         let engine = make_engine();
-        let result = engine.connect_plaintext_with_hint(io, false).await;
+        let result = engine.inner.connect_plaintext_with_hint(io, false).await;
         assert!(result.is_ok());
         let pooled = result.unwrap();
         assert!(matches!(pooled.conn, crate::pool::HttpConnection::H1(_)));
@@ -145,7 +145,7 @@ mod tokio_tests {
 
         let io = TokioIo::new(client_io);
         let engine = make_engine();
-        let result = engine.connect_plaintext_with_hint(io, true).await;
+        let result = engine.inner.connect_plaintext_with_hint(io, true).await;
         assert!(result.is_ok());
         let pooled = result.unwrap();
         assert!(matches!(pooled.conn, crate::pool::HttpConnection::H2(_)));
@@ -176,7 +176,7 @@ mod tokio_tests {
         let io = TokioIo::new(client_io);
         let engine = make_h2_engine();
         // http2_prior_knowledge = true means connect_plaintext should use h2
-        let result = engine.connect_plaintext_with_hint(io, true).await;
+        let result = engine.inner.connect_plaintext_with_hint(io, true).await;
         assert!(result.is_ok());
         let pooled = result.unwrap();
         assert!(matches!(pooled.conn, crate::pool::HttpConnection::H2(_)));
@@ -191,7 +191,7 @@ mod tokio_tests {
 
         let io = TokioIo::new(client_io);
         let engine = make_engine();
-        let result = engine.connect_h1(io).await;
+        let result = engine.inner.connect_h1(io).await;
         // h1 handshake does not require server response — it just creates the sender
         assert!(result.is_ok());
     }
@@ -204,7 +204,7 @@ mod tokio_tests {
 
         let io = TokioIo::new(client_io);
         let engine = make_engine();
-        let result = engine.connect_h2_prior_knowledge(io).await;
+        let result = engine.inner.connect_h2_prior_knowledge(io).await;
         // h2 handshake needs server preface; will fail with closed connection
         assert!(result.is_err());
     }
@@ -233,7 +233,7 @@ mod tokio_tests {
         .unwrap();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            engine.connect_tls(stream, "example.com"),
+            engine.inner.connect_tls(stream, "example.com"),
         )
         .await
         .expect("tls handshake should complete within timeout");
@@ -258,7 +258,7 @@ mod tokio_tests {
         let io = TokioIo::new(client_io);
         let engine = make_engine();
         // connect_plaintext with default engine (no http2_prior_knowledge) should use H1
-        let result = engine.connect_plaintext_with_hint(io, false).await;
+        let result = engine.inner.connect_plaintext_with_hint(io, false).await;
         assert!(result.is_ok());
         let pooled = result.unwrap();
         assert!(

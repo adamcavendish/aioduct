@@ -16,7 +16,7 @@ use crate::error::{HttpProtocolError, HttpProtocolVersion};
 use crate::h3_transport::H3Acquisition;
 #[cfg(feature = "http3")]
 use crate::http_field::is_ip_literal;
-use crate::observer::{AttemptObserver, Observer};
+use crate::observer::AttemptObserver;
 #[cfg(feature = "http3")]
 use crate::pool::canonical_host;
 use crate::pool::{
@@ -47,7 +47,7 @@ use super::super::service_binding::{
     Http3Mode, ServiceBindingCandidate, ServiceBindingTransport, client_alpn_support,
     plan_https_candidates,
 };
-use super::super::{AttemptTimeouts, HttpEngineSend};
+use super::super::{AttemptTimeouts, HttpEngineInnerSend};
 #[cfg(feature = "http3")]
 use super::h3::{SendAcquiredH3Context, ServiceBindingH3Attempt, ServiceBindingH3Context, reroute};
 
@@ -61,7 +61,7 @@ struct AltSvcTarget<'a> {
     port: u16,
 }
 
-/// Borrowed inputs for [`HttpEngineSend::try_dispatch_https_service_binding`].
+/// Borrowed inputs for [`HttpEngineInnerSend::try_dispatch_https_service_binding`].
 pub(super) struct SendServiceBindingContext<'a> {
     pub(super) base_pool_key: &'a PoolKey,
     pub(super) direct: &'a DirectRoute<'a>,
@@ -144,7 +144,7 @@ fn checkout_tcp_candidate(
     pool.checkout_tcp(key, reuse_mode)
 }
 
-impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
+impl<R: RuntimePoll, C: ConnectorSend> HttpEngineInnerSend<R, C> {
     pub(super) fn try_dispatch_https_service_binding<'a>(
         &'a self,
         #[cfg(feature = "http3")] mut request: Request<BoxBodySend>,

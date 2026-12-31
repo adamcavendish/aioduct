@@ -13,7 +13,6 @@ use crate::error::AioductError;
 use crate::h3_transport::{Endpoints, H3Acquisition, permits_tcp_fallback};
 #[cfg(any(unix, feature = "rustls"))]
 use crate::observer;
-use crate::observer::Observer;
 #[cfg(any(
     feature = "rustls",
     all(unix, any(feature = "tokio", feature = "smol"))
@@ -37,11 +36,11 @@ use super::dispatch_machine::{DispatchMode, DispatchRouteInput, DispatchRoutePla
 use super::execute_driver::DispatchRequestContext;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use super::service_binding::{CanonicalEndpoint, request_allows_opportunistic_h3};
-use super::{ConnectionDeadline, FreshConnectionRequired, HttpEngineSend};
+use super::{ConnectionDeadline, FreshConnectionRequired, HttpEngineInnerSend};
 
 // ── Send path (RuntimePoll + ConnectorSend) ──────────────────────────────────
 
-impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
+impl<R: RuntimePoll, C: ConnectorSend> HttpEngineInnerSend<R, C> {
     pub(super) async fn dispatch_request(
         &self,
         mut request: Request<BoxBodySend>,
@@ -1352,7 +1351,7 @@ mod tests {
         let root_uri: Uri = "https://origin.example/public".parse().unwrap();
         let secret_uri: Uri = "https://origin.example/secret?x=1".parse().unwrap();
         let direct = engine_with_proxy(None, None);
-        assert!(direct.core.alt_svc_target_is_direct(
+        assert!(direct.inner.core.alt_svc_target_is_direct(
             &root_uri,
             "origin.example",
             Some("alt.example"),
@@ -1367,19 +1366,21 @@ mod tests {
         let proxied = engine_with_proxy(Some(settings), None);
 
         // Origin host + bypassed port is direct.
-        assert!(
-            proxied
-                .core
-                .alt_svc_target_is_direct(&root_uri, "origin.example", None, 443)
-        );
+        assert!(proxied.inner.core.alt_svc_target_is_direct(
+            &root_uri,
+            "origin.example",
+            None,
+            443
+        ));
         // Port-scoped NO_PROXY must NOT allow direct QUIC to a different port.
-        assert!(
-            !proxied
-                .core
-                .alt_svc_target_is_direct(&root_uri, "origin.example", None, 8443)
-        );
+        assert!(!proxied.inner.core.alt_svc_target_is_direct(
+            &root_uri,
+            "origin.example",
+            None,
+            8443
+        ));
         // Host outside NO_PROXY must NOT bypass HTTPS_PROXY via Alt-Svc.
-        assert!(!proxied.core.alt_svc_target_is_direct(
+        assert!(!proxied.inner.core.alt_svc_target_is_direct(
             &root_uri,
             "origin.example",
             Some("alt.example"),
@@ -1388,21 +1389,24 @@ mod tests {
         // Bare and bracketed IPv6 literals respect NO_PROXY port rules.
         assert!(
             proxied
+                .inner
                 .core
                 .alt_svc_target_is_direct(&root_uri, "[::1]", Some("::1"), 443)
         );
-        assert!(
-            proxied
-                .core
-                .alt_svc_target_is_direct(&root_uri, "[::1]", Some("[::1]"), 443)
-        );
-        assert!(
-            !proxied
-                .core
-                .alt_svc_target_is_direct(&root_uri, "[::1]", Some("::1"), 8443)
-        );
+        assert!(proxied.inner.core.alt_svc_target_is_direct(
+            &root_uri,
+            "[::1]",
+            Some("[::1]"),
+            443
+        ));
+        assert!(!proxied.inner.core.alt_svc_target_is_direct(
+            &root_uri,
+            "[::1]",
+            Some("::1"),
+            8443
+        ));
         // Malformed Alt-Svc host fails closed.
-        assert!(!proxied.core.alt_svc_target_is_direct(
+        assert!(!proxied.inner.core.alt_svc_target_is_direct(
             &root_uri,
             "origin.example",
             Some("bad host /"),
@@ -1416,13 +1420,13 @@ mod tests {
                 .then(|| path_proxy.clone())
         });
         let custom_engine = engine_with_proxy(Some(custom_settings), None);
-        assert!(custom_engine.core.alt_svc_target_is_direct(
+        assert!(custom_engine.inner.core.alt_svc_target_is_direct(
             &root_uri,
             "origin.example",
             Some("alt.example"),
             443
         ));
-        assert!(!custom_engine.core.alt_svc_target_is_direct(
+        assert!(!custom_engine.inner.core.alt_svc_target_is_direct(
             &secret_uri,
             "origin.example",
             Some("alt.example"),
@@ -1437,11 +1441,12 @@ mod tests {
             ),
             Some(ProxyChain::new(vec![proxy])),
         );
-        assert!(
-            !chained
-                .core
-                .alt_svc_target_is_direct(&root_uri, "origin.example", None, 443)
-        );
+        assert!(!chained.inner.core.alt_svc_target_is_direct(
+            &root_uri,
+            "origin.example",
+            None,
+            443
+        ));
         assert_eq!(
             cred_calls.load(Ordering::SeqCst),
             0,

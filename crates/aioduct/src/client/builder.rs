@@ -25,7 +25,7 @@ use crate::h2c_probe::H2cProbeCache;
 use crate::hsts::HstsStore;
 use crate::http2::Http2Config;
 use crate::mode::{EngineMode, ExecutionMode, LocalMode, SendMode};
-use crate::observer::Observer;
+use crate::observer::{ConnectionObserverFactory, NoopObserver, Observer, TimingPrecision};
 use crate::pool::ConnectionPool;
 use crate::proxy::{ProxyChain, ProxySettings};
 use crate::redirect::RedirectPolicy;
@@ -41,7 +41,9 @@ use crate::throttle::RateLimiter;
 use crate::tls::TlsVersion;
 
 use super::discovery::Discovery;
-use super::{DEFAULT_USER_AGENT, HttpEngine, HttpEngineCore, precompute_default_headers};
+use super::{
+    DEFAULT_USER_AGENT, HttpEngine, HttpEngineCore, HttpEngineInner, precompute_default_headers,
+};
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) struct H3BuildInputs<'a> {
@@ -217,9 +219,7 @@ pub(super) enum ResolverOption<R> {
     DnsRuntime(crate::dns::DnsResolver<R>),
 }
 
-/// Builder for configuring an [`HttpEngine`](super::HttpEngine).
-#[must_use = "a HttpEngineBuilder does nothing unless you call `.build()`"]
-pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: ExecutionMode = SendMode> {
+pub(super) struct HttpEngineBuilderInner<R, C, M: ExecutionMode = SendMode> {
     connector: C,
     base_url: Option<Arc<url::Url>>,
     address_family: crate::address_family::AddressFamily,
@@ -272,7 +272,6 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: Executi
     h2c_probe_ttl: Option<Duration>,
     connection_coalescing: bool,
     sensitive_headers: HashSet<HeaderName>,
-    observer: O,
     #[cfg(feature = "tower")]
     tower_connector: Option<M::TowerConnectorSlot>,
     #[cfg(feature = "rustls")]
@@ -307,9 +306,15 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: Executi
     _phantom: PhantomData<(R, C, M::ModeMarker)>,
 }
 
-impl<R, C, M: ExecutionMode> HttpEngineBuilder<R, C, crate::observer::NoopObserver, M> {
-    /// Create a new builder with the given connector and default settings.
-    pub fn new(connector: C) -> Self {
+/// Builder for configuring an [`HttpEngine`](super::HttpEngine).
+#[must_use = "a HttpEngineBuilder does nothing unless you call `.build()`"]
+pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: ExecutionMode = SendMode> {
+    pub(super) inner: HttpEngineBuilderInner<R, C, M>,
+    observer: O,
+}
+
+impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
+    fn new(connector: C) -> Self {
         let mut default_headers = HeaderMap::new();
         default_headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
 
@@ -366,7 +371,6 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilder<R, C, crate::observer::NoopObserv
             h2c_probe_ttl: None,
             connection_coalescing: true,
             sensitive_headers: HashSet::new(),
-            observer: crate::observer::NoopObserver,
             #[cfg(feature = "tower")]
             tower_connector: None,
             #[cfg(feature = "rustls")]
@@ -403,7 +407,17 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilder<R, C, crate::observer::NoopObserv
     }
 }
 
-impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
+impl<R, C, M: ExecutionMode> HttpEngineBuilder<R, C, crate::observer::NoopObserver, M> {
+    /// Create a new builder with the given connector and default settings.
+    pub fn new(connector: C) -> Self {
+        Self {
+            inner: HttpEngineBuilderInner::new(connector),
+            observer: crate::observer::NoopObserver,
+        }
+    }
+}
+
+impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
     fn build_resolver(&mut self) -> Result<Option<Arc<dyn Resolve>>, AioductError>
     where
         R: RuntimeCompletion,
@@ -576,113 +590,13 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         Ok(connector)
     }
 
-    /// Replace the request-level observer used by subsequently built clients.
-    ///
-    /// The observer type is selected at the builder boundary. It is not
-    /// propagated into responses, body streams, SSE streams, or upgrades.
-    pub fn observer<O2>(self, observer: O2) -> HttpEngineBuilder<R, C, O2, M> {
-        HttpEngineBuilder {
-            connector: self.connector,
-            base_url: self.base_url,
-            address_family: self.address_family,
-            pool_idle_timeout: self.pool_idle_timeout,
-            pool_max_lifetime: self.pool_max_lifetime,
-            pool_max_idle_connections_per_key: self.pool_max_idle_connections_per_key,
-            pool_wait_timeout: self.pool_wait_timeout,
-            pool_http2_expand_to: self.pool_http2_expand_to,
-            pool_max_waiters: self.pool_max_waiters,
-            pool_max_connections_per_key: self.pool_max_connections_per_key,
-            pool_max_in_flight_requests_per_connection: self
-                .pool_max_in_flight_requests_per_connection,
-            no_connection_reuse: self.no_connection_reuse,
-            tcp_fast_open: self.tcp_fast_open,
-            redirect_policy: self.redirect_policy,
-            timeout: self.timeout,
-            connect_timeout: self.connect_timeout,
-            read_timeout: self.read_timeout,
-            write_timeout: self.write_timeout,
-            tcp_keepalive: self.tcp_keepalive,
-            tcp_keepalive_interval: self.tcp_keepalive_interval,
-            tcp_keepalive_retries: self.tcp_keepalive_retries,
-            local_address: self.local_address,
-            #[cfg(target_os = "linux")]
-            interface: self.interface,
-            #[cfg(unix)]
-            unix_socket: self.unix_socket,
-            https_only: self.https_only,
-            https_service_binding: self.https_service_binding,
-            referer: self.referer,
-            accept_encoding: self.accept_encoding,
-            default_headers: self.default_headers,
-            retry: self.retry,
-            cookie_jar: self.cookie_jar,
-            proxy: self.proxy,
-            proxy_chain: self.proxy_chain,
-            client_side_load_balancing: self.client_side_load_balancing,
-            resolver: self.resolver,
-            static_resolves: self.static_resolves,
-            auto_tune: self.auto_tune,
-            http2: self.http2,
-            netrc: self.netrc,
-            rate_limiter: self.rate_limiter,
-            bandwidth_limiter: self.bandwidth_limiter,
-            digest_auth: self.digest_auth,
-            message_signature: self.message_signature,
-            automatic_content_digest: self.automatic_content_digest,
-            cache: self.cache,
-            hsts: self.hsts,
-            adaptive_h2c: self.adaptive_h2c,
-            h2c_probe_ttl: self.h2c_probe_ttl,
-            connection_coalescing: self.connection_coalescing,
-            sensitive_headers: self.sensitive_headers,
-            observer,
-            #[cfg(feature = "tower")]
-            tower_connector: self.tower_connector,
-            #[cfg(feature = "rustls")]
-            tls: self.tls,
-            #[cfg(feature = "rustls")]
-            min_tls_version: self.min_tls_version,
-            #[cfg(feature = "rustls")]
-            max_tls_version: self.max_tls_version,
-            #[cfg(feature = "rustls")]
-            tls_sni: self.tls_sni,
-            #[cfg(feature = "rustls")]
-            extra_root_certs: self.extra_root_certs,
-            #[cfg(feature = "rustls")]
-            client_identity: self.client_identity,
-            #[cfg(feature = "rustls")]
-            crls: self.crls,
-            #[cfg(feature = "rustls")]
-            danger_accept_invalid_hostnames: self.danger_accept_invalid_hostnames,
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            h3_enabled: self.h3_enabled,
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            alt_svc_h3_enabled: self.alt_svc_h3_enabled,
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            prefer_h3: self.prefer_h3,
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            h3_zero_rtt: self.h3_zero_rtt,
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            h3_config: self.h3_config,
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            h3_udp_socket_factory: self.h3_udp_socket_factory,
-            builder_error: self.builder_error,
-            _phantom: PhantomData,
-        }
-    }
-
-    /// Build the configured [`HttpEngine`](super::HttpEngine).
-    pub fn build(self) -> Result<HttpEngine<R, C, O, M>, AioductError>
-    where
-        M: EngineMode<R, C, O>,
-    {
-        M::build_engine(self)
-    }
-
-    pub(crate) fn build_inner(mut self) -> Result<HttpEngine<R, C, O, M>, AioductError>
+    fn build_inner(
+        mut self,
+        timing_precision: TimingPrecision,
+        connection_observer: Option<Arc<dyn ConnectionObserverFactory>>,
+    ) -> Result<HttpEngineInner<R, C, M>, AioductError>
     where
         R: RuntimeCompletion,
-        O: Observer,
         M: BuildEngineMode<R>,
     {
         if let Some(error) = self.builder_error.take() {
@@ -817,14 +731,13 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             .map(|config| Discovery::new(clock.clone(), config, M::drive_endpoint_plan))
             .map(Arc::new);
         let has_discovery = discovery.is_some();
-        let timing_precision = self.observer.timing_precision();
 
         let h2c_probe_cache = self
             .h2c_probe_ttl
             .map(|ttl| H2cProbeCache::with_ttl_and_clock(ttl, clock.clone()))
             .unwrap_or_else(|| H2cProbeCache::new_with_clock(clock.clone()));
 
-        Ok(HttpEngine {
+        Ok(HttpEngineInner {
             core: HttpEngineCore {
                 clock,
                 pool,
@@ -889,12 +802,53 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             #[cfg(all(feature = "http3", feature = "rustls"))]
             h3_endpoint,
             connector: self.connector,
-            observer: Arc::new(self.observer),
+            connection_observer,
             timing_precision,
             #[cfg(feature = "tower")]
             tower_connector: self.tower_connector,
             _phantom: PhantomData,
         })
+    }
+}
+
+impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
+    /// Replace the request-level observer used by subsequently built clients.
+    ///
+    /// The observer type is selected at the builder boundary. It is not
+    /// propagated into responses, body streams, SSE streams, or upgrades.
+    pub fn observer<O2>(self, observer: O2) -> HttpEngineBuilder<R, C, O2, M> {
+        HttpEngineBuilder {
+            inner: self.inner,
+            observer,
+        }
+    }
+
+    /// Build the configured [`HttpEngine`](super::HttpEngine).
+    pub fn build(self) -> Result<HttpEngine<R, C, O, M>, AioductError>
+    where
+        M: EngineMode<R, C, O>,
+    {
+        M::build_engine(self)
+    }
+
+    pub(crate) fn build_inner(self) -> Result<HttpEngine<R, C, O, M>, AioductError>
+    where
+        R: RuntimeCompletion,
+        O: Observer,
+        M: BuildEngineMode<R>,
+    {
+        let timing_precision = self.observer.timing_precision();
+        let observer = Arc::new(self.observer);
+        // `TypeId` comparison folds at compile time: `NoopObserver` keeps
+        // `connection_observer: None` with zero dynamic dispatch, while custom
+        // observers share the existing `Arc<O>` allocation via unsizing.
+        let connection_observer = (std::any::TypeId::of::<O>()
+            != std::any::TypeId::of::<NoopObserver>())
+        .then(|| Arc::clone(&observer) as Arc<dyn ConnectionObserverFactory>);
+        let inner = self
+            .inner
+            .build_inner(timing_precision, connection_observer)?;
+        Ok(HttpEngine { inner, observer })
     }
 }
 

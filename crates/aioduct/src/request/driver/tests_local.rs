@@ -406,7 +406,7 @@ fn connect_timeout_setter() {
         .get("http://example.com")
         .unwrap()
         .connect_timeout(Duration::from_secs(2));
-    assert_eq!(rb.connect_timeout, Some(Duration::from_secs(2)));
+    assert_eq!(rb.inner.connect_timeout, Some(Duration::from_secs(2)));
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn force_addr_setter_local() {
     let client = test_client();
     let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
     let rb = client.get("http://example.com").unwrap().force_addr(addr);
-    assert_eq!(rb.force_addr, Some(addr));
+    assert_eq!(rb.inner.force_addr, Some(addr));
 }
 
 #[test]
@@ -440,9 +440,9 @@ fn retry_setter_and_try_clone_local() {
         .unwrap()
         .retry(RetryConfig::default().max_retries(5))
         .max_download_bytes(4096);
-    assert_eq!(rb.retry.as_ref().unwrap().max_retries, 5);
-    assert_eq!(rb.max_download_bytes, Some(4096));
+    assert_eq!(rb.inner.retry.as_ref().unwrap().max_retries, 5);
+    assert_eq!(rb.inner.max_download_bytes, Some(4096));
     let cloned = rb.try_clone().unwrap();
-    assert_eq!(cloned.retry.as_ref().unwrap().max_retries, 5);
-    assert_eq!(cloned.max_download_bytes, Some(4096));
+    assert_eq!(cloned.inner.retry.as_ref().unwrap().max_retries, 5);
+    assert_eq!(cloned.inner.max_download_bytes, Some(4096));
 }

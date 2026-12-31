@@ -1834,13 +1834,13 @@ pub fn check_forward_mod_internals(spec: FuzzModSpec) {
                     }
                     let full_uri = Uri::from_static("http://127.0.0.1:8080/hello");
                     let _ = clock.drive(sign_final_forward_request::<SendMode>(
-                        &engine.core,
+                        &engine.inner.core,
                         &full_uri,
                         &mut req,
                         false,
                     ));
                     let sign_res = clock.drive(sign_final_forward_request::<SendMode>(
-                        &engine.core,
+                        &engine.inner.core,
                         &full_uri,
                         &mut req,
                         true,

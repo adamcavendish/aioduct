@@ -286,7 +286,7 @@ macro_rules! client_fifo {
                     let url = |path: &str| format!("http://{addr}/{path}");
                     let first = client.$get(&url("a")).unwrap().send().await.unwrap();
                     let work = handoff::<$rt, _>(
-                        &client.core.pool,
+                        &client.inner.core.pool,
                         first.text(),
                         async |path| client.$get(&url(path))?.send().await?.text().await,
                         mode,
@@ -348,7 +348,7 @@ macro_rules! client_fifo {
                     let mut c = Box::pin(get());
                     assert!(poll(&mut c).is_pending());
                     assert_eq!(first.text().await.unwrap(), "hello tls");
-                    let physical = client.core.pool.inner.lock().unwrap().physical.clone();
+                    let physical = client.inner.core.pool.inner.lock().unwrap().physical.clone();
                     crate::timeout::race_deadline(
                         until::<$rt>(|| {
                             physical
@@ -397,7 +397,7 @@ macro_rules! client_fifo {
                 .$build()
                 .unwrap();
                 let work =
-                    disposal::<$rt, _>(&client.core.pool, &calls, failed, peer, async |timeout| {
+                    disposal::<$rt, _>(&client.inner.core.pool, &calls, failed, peer, async |timeout| {
                         client.$get(URL)?.timeout(timeout).send().await?.text().await
                     });
                 crate::timeout::race_deadline(work, $rt::sleep(Duration::from_secs(5)))
@@ -422,7 +422,7 @@ macro_rules! client_fifo {
                     .$build()
                     .unwrap();
                 let first = client.$get(&url).unwrap().send().await.unwrap();
-                let physical = client.core.pool.inner.lock().unwrap().physical.clone();
+                let physical = client.inner.core.pool.inner.lock().unwrap().physical.clone();
                 for connect in [true, false] {
                     let deadline = Duration::from_millis(25);
                     let req = client.$get(&url).unwrap();
@@ -571,7 +571,15 @@ async fn reaper_expires_an_assigned_h1_while_its_waiter_is_parked() {
     let mut waiter = Box::pin(client.get(&url).unwrap().send());
     assert!(poll(&mut waiter).is_pending());
     assert_eq!(first.text().await.unwrap(), "a");
-    let registry = client.core.pool.inner.lock().unwrap().physical.clone();
+    let registry = client
+        .inner
+        .core
+        .pool
+        .inner
+        .lock()
+        .unwrap()
+        .physical
+        .clone();
     let assignment = || {
         registry
             .0
@@ -592,7 +600,7 @@ async fn reaper_expires_an_assigned_h1_while_its_waiter_is_parked() {
     )
     .await
     .unwrap();
-    expire_idle_now(&client.core.pool);
+    expire_idle_now(&client.inner.core.pool);
     // No checkout or waiter poll drives eviction. The peer observes EOF and
     // disposal hands the still-pending ticket a replacement dialing slot.
     tokio::task::spawn_blocking(move || server.join().unwrap())
@@ -642,7 +650,7 @@ async fn cached_h1_goes_to_the_oldest_waiter_after_its_assignment_expires() {
                 .unwrap();
             let url = format!("http://{addr}/");
             let get = || client.get(&url).unwrap().send();
-            let pool = &client.core.pool;
+            let pool = &client.inner.core.pool;
             let physical = pool.inner.lock().unwrap().physical.clone();
             let first = get().await.unwrap();
             let spare = get().await.unwrap();

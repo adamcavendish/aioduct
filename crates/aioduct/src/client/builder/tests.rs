@@ -267,7 +267,7 @@ fn builder_and_engine_preserve_send_and_accept_local_modes() {
     let send_engine = send_builder.build().expect("SendMode build");
     let _ = assert_send(&send_engine);
     #[cfg(feature = "tower")]
-    assert!(send_engine.tower_connector.is_none());
+    assert!(send_engine.inner.tower_connector.is_none());
 
     let local_connector = LocalNoopConnector::default();
     local_connector.tag.set(42);
@@ -277,9 +277,9 @@ fn builder_and_engine_preserve_send_and_accept_local_modes() {
         )
         .observer(CountingObserver::default());
     let local_engine = local_builder.build().expect("LocalMode build");
-    assert_eq!(local_engine.connector.tag.get(), 42);
+    assert_eq!(local_engine.inner.connector.tag.get(), 42);
     #[cfg(feature = "tower")]
-    assert!(local_engine.tower_connector.is_none());
+    assert!(local_engine.inner.tower_connector.is_none());
 
     // Direct `build_inner` works uniformly for both modes as well.
     let send_direct =
@@ -296,7 +296,7 @@ fn builder_and_engine_preserve_send_and_accept_local_modes() {
         )
         .build_inner()
         .expect("LocalMode build_inner");
-    assert!(!local_direct.core.connection_coalescing);
+    assert!(!local_direct.inner.core.connection_coalescing);
 }
 
 // ── 2. Validation and error precedence parity ────────────────────────────────
@@ -424,7 +424,12 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
         )
         .expect("overwriting zero pool limits with positive values must succeed");
         assert_eq!(
-            engine.core.pool.exchange_limit(http::Version::HTTP_2).get(),
+            engine
+                .inner
+                .core
+                .pool
+                .exchange_limit(http::Version::HTTP_2)
+                .get(),
             4
         );
     }
@@ -577,9 +582,9 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
         )
         .build()
         .expect("send default build");
-    assert!(send_default.core.connection_coalescing);
+    assert!(send_default.inner.core.connection_coalescing);
     #[cfg(unix)]
-    assert!(send_default.core.unix_socket.is_none());
+    assert!(send_default.inner.core.unix_socket.is_none());
 
     let send_custom =
         HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
@@ -589,10 +594,10 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
     #[cfg(unix)]
     let send_custom = send_custom.unix_socket("/tmp/aioduct-send-mode.sock");
     let send_custom = send_custom.build().expect("send custom build");
-    assert!(!send_custom.core.connection_coalescing);
+    assert!(!send_custom.inner.core.connection_coalescing);
     #[cfg(unix)]
     assert_eq!(
-        send_custom.core.unix_socket,
+        send_custom.inner.core.unix_socket,
         Some(PathBuf::from("/tmp/aioduct-send-mode.sock"))
     );
 
@@ -619,8 +624,8 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
                 .http3_config(crate::http3::Http3Config::new().stream_receive_window(64 * 1024))
                 .build()
                 .expect("http3 build with finite pool");
-            assert!(h3_preferred.h3_endpoint.is_some());
-            assert!(h3_preferred.core.prefer_h3);
+            assert!(h3_preferred.inner.h3_endpoint.is_some());
+            assert!(h3_preferred.inner.core.prefer_h3);
 
             // http3(true) and alt_svc_h3(true) work without explicit .tls(...),
             // defaulting to WebPKI roots or TLS builder modifiers at build().
@@ -633,8 +638,8 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
                 .min_tls_version(crate::tls::TlsVersion::Tls1_3)
                 .build()
                 .expect("http3(true) with default WebPKI TLS + min_tls_version");
-            assert!(h3_default_tls.h3_endpoint.is_some());
-            assert!(h3_default_tls.core.prefer_h3);
+            assert!(h3_default_tls.inner.h3_endpoint.is_some());
+            assert!(h3_default_tls.inner.core.prefer_h3);
 
             let alt_svc_default_tls =
                 HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
@@ -644,8 +649,8 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
                 .alt_svc_h3(true)
                 .build()
                 .expect("alt_svc_h3(true) with default WebPKI TLS");
-            assert!(alt_svc_default_tls.h3_endpoint.is_some());
-            assert!(!alt_svc_default_tls.core.prefer_h3);
+            assert!(alt_svc_default_tls.inner.h3_endpoint.is_some());
+            assert!(!alt_svc_default_tls.inner.core.prefer_h3);
 
             // alt_svc_h3(false) while prefer_h3 is true retains h3_enabled and prefer_h3.
             let h3_retain = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
@@ -657,8 +662,8 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
             .alt_svc_h3(false)
             .build()
             .expect("http3 retained build");
-            assert!(h3_retain.h3_endpoint.is_some());
-            assert!(h3_retain.core.prefer_h3);
+            assert!(h3_retain.inner.h3_endpoint.is_some());
+            assert!(h3_retain.inner.core.prefer_h3);
 
             // alt_svc_h3(true) enables endpoint without setting prefer_h3.
             let h3_alt_svc =
@@ -670,8 +675,8 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
                 .alt_svc_h3(true)
                 .build()
                 .expect("alt_svc_h3 build with finite pool");
-            assert!(h3_alt_svc.h3_endpoint.is_some());
-            assert!(!h3_alt_svc.core.prefer_h3);
+            assert!(h3_alt_svc.inner.h3_endpoint.is_some());
+            assert!(!h3_alt_svc.inner.core.prefer_h3);
 
             // alt_svc_h3(false) when prefer_h3 is false disables h3_enabled.
             let h3_alt_cleared =
@@ -683,8 +688,8 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
                 .alt_svc_h3(false)
                 .build()
                 .expect("alt_svc_h3 cleared build");
-            assert!(h3_alt_cleared.h3_endpoint.is_none());
-            assert!(!h3_alt_cleared.core.prefer_h3);
+            assert!(h3_alt_cleared.inner.h3_endpoint.is_none());
+            assert!(!h3_alt_cleared.inner.core.prefer_h3);
 
             // http3(false) clears both h3_enabled and prefer_h3.
             let h3_off = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
@@ -695,8 +700,8 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
             .http3(false)
             .build()
             .expect("http3(false) build");
-            assert!(h3_off.h3_endpoint.is_none());
-            assert!(!h3_off.core.prefer_h3);
+            assert!(h3_off.inner.h3_endpoint.is_none());
+            assert!(!h3_off.inner.core.prefer_h3);
 
             // Shared endpoint path exercises h3_udp_socket_factory and propagates
             // Endpoints::new_with / M::build_h3_endpoint errors out of build_inner.
@@ -746,35 +751,35 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
         )
         .client_side_load_balancing(ClientSideLoadBalancingConfig::default());
     assert!(
-        local_builder.connection_coalescing,
+        local_builder.inner.connection_coalescing,
         "builder struct default starts true before LocalMode normalization"
     );
     #[cfg(unix)]
     let local_builder = {
         let mut builder = local_builder;
-        builder.unix_socket = Some(PathBuf::from("/tmp/should-be-cleared.sock"));
+        builder.inner.unix_socket = Some(PathBuf::from("/tmp/should-be-cleared.sock"));
         builder
     };
     #[cfg(all(feature = "http3", feature = "rustls"))]
     let local_builder = {
         let mut builder = local_builder;
-        builder.h3_enabled = true;
-        builder.prefer_h3 = true;
-        builder.h3_zero_rtt = true;
+        builder.inner.h3_enabled = true;
+        builder.inner.prefer_h3 = true;
+        builder.inner.h3_zero_rtt = true;
         builder
     };
     let local_engine = local_builder
         .build()
         .expect("LocalMode must normalize unix_socket before resolver validation");
-    assert!(!local_engine.core.connection_coalescing);
-    assert!(local_engine.core.client_side_load_balancing);
-    assert!(local_engine.discovery.is_some());
+    assert!(!local_engine.inner.core.connection_coalescing);
+    assert!(local_engine.inner.core.client_side_load_balancing);
+    assert!(local_engine.inner.discovery.is_some());
     #[cfg(unix)]
-    assert!(local_engine.core.unix_socket.is_none());
+    assert!(local_engine.inner.core.unix_socket.is_none());
     #[cfg(all(feature = "http3", feature = "rustls"))]
     {
-        assert!(local_engine.h3_endpoint.is_none());
-        assert!(!local_engine.core.prefer_h3);
+        assert!(local_engine.inner.h3_endpoint.is_none());
+        assert!(!local_engine.inner.core.prefer_h3);
     }
 }
 
@@ -852,46 +857,59 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
                 .expect("configured engine build");
 
             assert_eq!(
-                engine.core.base_url.as_deref().map(url::Url::as_str),
+                engine.inner.core.base_url.as_deref().map(url::Url::as_str),
                 Some("https://api.example.test/v1/")
             );
-            assert_eq!(engine.core.address_family, AddressFamily::Ipv4Only);
+            assert_eq!(engine.inner.core.address_family, AddressFamily::Ipv4Only);
             assert!(
-                matches!(engine.core.redirect_policy, RedirectPolicy::Limited(3)),
+                matches!(
+                    engine.inner.core.redirect_policy,
+                    RedirectPolicy::Limited(3)
+                ),
                 "unexpected redirect_policy: {:?}",
-                engine.core.redirect_policy
+                engine.inner.core.redirect_policy
             );
-            assert_eq!(engine.core.timeout, Some(Duration::from_secs(15)));
-            assert_eq!(engine.core.connect_timeout, Some(Duration::from_secs(4)));
-            assert_eq!(engine.core.read_timeout, Some(Duration::from_secs(6)));
-            assert_eq!(engine.core.write_timeout, Some(Duration::from_secs(8)));
-            assert_eq!(engine.core.tcp_keepalive, Some(Duration::from_secs(30)));
+            assert_eq!(engine.inner.core.timeout, Some(Duration::from_secs(15)));
             assert_eq!(
-                engine.core.tcp_keepalive_interval,
+                engine.inner.core.connect_timeout,
+                Some(Duration::from_secs(4))
+            );
+            assert_eq!(engine.inner.core.read_timeout, Some(Duration::from_secs(6)));
+            assert_eq!(
+                engine.inner.core.write_timeout,
+                Some(Duration::from_secs(8))
+            );
+            assert_eq!(
+                engine.inner.core.tcp_keepalive,
+                Some(Duration::from_secs(30))
+            );
+            assert_eq!(
+                engine.inner.core.tcp_keepalive_interval,
                 Some(Duration::from_secs(5))
             );
-            assert_eq!(engine.core.tcp_keepalive_retries, Some(3));
+            assert_eq!(engine.inner.core.tcp_keepalive_retries, Some(3));
             assert_eq!(
-                engine.core.local_address,
+                engine.inner.core.local_address,
                 Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
             );
             #[cfg(target_os = "linux")]
-            assert_eq!(engine.core.interface.as_deref(), Some("lo"));
-            assert!(engine.core.https_only);
-            assert!(engine.core.referer);
-            assert!(engine.core.no_connection_reuse);
-            assert_eq!(engine.core.pool.idle_timeout(), Duration::ZERO);
-            assert_eq!(engine.core.pool.max_lifetime(), None);
-            assert!(engine.core.tcp_fast_open);
-            assert!(engine.core.accept_encoding_header.is_none());
-            assert!(engine.core.default_headers_has_framing);
+            assert_eq!(engine.inner.core.interface.as_deref(), Some("lo"));
+            assert!(engine.inner.core.https_only);
+            assert!(engine.inner.core.referer);
+            assert!(engine.inner.core.no_connection_reuse);
+            assert_eq!(engine.inner.core.pool.idle_timeout(), Duration::ZERO);
+            assert_eq!(engine.inner.core.pool.max_lifetime(), None);
+            assert!(engine.inner.core.tcp_fast_open);
+            assert!(engine.inner.core.accept_encoding_header.is_none());
+            assert!(engine.inner.core.default_headers_has_framing);
             assert_eq!(
-                engine.core.default_headers.get(CONTENT_LENGTH),
+                engine.inner.core.default_headers.get(CONTENT_LENGTH),
                 Some(&HeaderValue::from_static("12"))
             );
-            assert!(engine.core.default_headers.get(USER_AGENT).is_some());
+            assert!(engine.inner.core.default_headers.get(USER_AGENT).is_some());
             assert_eq!(
                 engine
+                    .inner
                     .core
                     .default_headers_with_accept_encoding
                     .get(CONTENT_LENGTH),
@@ -899,25 +917,27 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
             );
             assert!(
                 engine
+                    .inner
                     .core
                     .default_headers_with_accept_encoding
                     .get(ACCEPT_ENCODING)
                     .is_none()
             );
-            assert!(engine.core.retry.is_some());
-            assert!(engine.core.cookie_jar.is_some());
-            assert!(engine.core.proxy.is_some());
-            assert!(engine.core.proxy_chain.is_some());
-            assert!(engine.core.auto_tune.is_some());
-            assert!(engine.core.http2.is_some());
-            assert!(engine.core.netrc.is_some());
-            assert!(engine.core.rate_limiter.is_some());
-            assert!(engine.core.bandwidth_limiter.is_some());
-            assert!(engine.core.digest_auth.is_some());
-            assert!(engine.core.message_signature.is_some());
-            assert!(engine.core.automatic_content_digest);
+            assert!(engine.inner.core.retry.is_some());
+            assert!(engine.inner.core.cookie_jar.is_some());
+            assert!(engine.inner.core.proxy.is_some());
+            assert!(engine.inner.core.proxy_chain.is_some());
+            assert!(engine.inner.core.auto_tune.is_some());
+            assert!(engine.inner.core.http2.is_some());
+            assert!(engine.inner.core.netrc.is_some());
+            assert!(engine.inner.core.rate_limiter.is_some());
+            assert!(engine.inner.core.bandwidth_limiter.is_some());
+            assert!(engine.inner.core.digest_auth.is_some());
+            assert!(engine.inner.core.message_signature.is_some());
+            assert!(engine.inner.core.automatic_content_digest);
             assert!(
                 engine
+                    .inner
                     .core
                     .sensitive_headers
                     .contains(&HeaderName::from_static("x-secret"))
@@ -926,7 +946,7 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
             let _ = engine.observer.begin_connection();
             assert_eq!(engine.observer.hits.load(Ordering::SeqCst), 8);
             #[cfg(feature = "tower")]
-            assert!(engine.tower_connector.is_some());
+            assert!(engine.inner.tower_connector.is_some());
 
             // Verify virtual clock binding across cache, HSTS, h2c probe cache, and Alt-Svc cache.
             let cache = engine.cache().expect("cache present");
@@ -938,7 +958,7 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
                 http::header::CACHE_CONTROL,
                 HeaderValue::from_static("max-age=5"),
             );
-            let _stored = engine.core.store_cached_response::<M>(
+            let _stored = engine.inner.core.store_cached_response::<M>(
                 crate::client::ResponseProcessing {
                     method: http::Method::GET,
                     uri: cache_uri.clone(),
@@ -946,7 +966,7 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
                     cache_receipt: Some(crate::cache::CacheReceipt {
                         request_at: t0,
                         received_at: t0,
-                        received_wall: engine.core.wall_now_unix(),
+                        received_wall: engine.inner.core.wall_now_unix(),
                     }),
                     read_timeout: None,
                     no_decompression: false,
@@ -960,6 +980,7 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
             let mut cache_lookup_headers = HeaderMap::new();
             assert!(matches!(
                 engine
+                    .inner
                     .core
                     .cache_lookup::<M>(&http::Method::GET, &cache_uri, &mut cache_lookup_headers)
                     .0,
@@ -984,17 +1005,22 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
             )
             .endpoint(SocketAddr::from(([127, 0, 0, 1], 80)));
             match engine
+                .inner
                 .core
                 .h2c_probe_cache
                 .begin_endpoint_probe(endpoint.clone())
             {
                 H2cProbeAction::Probe(token) => {
-                    engine.core.h2c_probe_cache.confirm_h2c_endpoint(*token);
+                    engine
+                        .inner
+                        .core
+                        .h2c_probe_cache
+                        .confirm_h2c_endpoint(*token);
                 }
                 _ => panic!("expected H2cProbeAction::Probe"),
             }
             assert_eq!(
-                engine.core.h2c_probe_cache.lookup_endpoint(&endpoint),
+                engine.inner.core.h2c_probe_cache.lookup_endpoint(&endpoint),
                 Some(true)
             );
 
@@ -1012,11 +1038,12 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
                     recorded_at: R::now(),
                 });
                 engine
+                    .inner
                     .core
                     .alt_svc_cache
                     .insert(alt_origin.clone(), entries);
                 assert_eq!(
-                    engine.core.alt_svc_cache.lookup_h3(&alt_origin),
+                    engine.inner.core.alt_svc_cache.lookup_h3(&alt_origin),
                     Some((None, 443))
                 );
             }
@@ -1034,6 +1061,7 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
             let mut expired_lookup_headers = HeaderMap::new();
             assert!(matches!(
                 engine
+                    .inner
                     .core
                     .cache_lookup::<M>(&http::Method::GET, &cache_uri, &mut expired_lookup_headers)
                     .0,
@@ -1044,13 +1072,13 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
                 "HSTS entry must expire on bound runtime virtual clock"
             );
             assert_eq!(
-                engine.core.h2c_probe_cache.lookup_endpoint(&endpoint),
+                engine.inner.core.h2c_probe_cache.lookup_endpoint(&endpoint),
                 None,
                 "h2c probe entry must expire on bound runtime virtual clock"
             );
             #[cfg(all(feature = "http3", feature = "rustls"))]
             assert_eq!(
-                engine.core.alt_svc_cache.lookup_h3(&alt_origin),
+                engine.inner.core.alt_svc_cache.lookup_h3(&alt_origin),
                 None,
                 "Alt-Svc entry must expire on bound runtime virtual clock"
             );
@@ -1066,18 +1094,19 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
                     .observer(CountingObserver::default())
                     .build()
                     .expect("reuse-enabled engine build");
-            assert!(!reuse_engine.core.no_connection_reuse);
-            assert!(!reuse_engine.core.default_headers_has_framing);
+            assert!(!reuse_engine.inner.core.no_connection_reuse);
+            assert!(!reuse_engine.inner.core.default_headers_has_framing);
             assert_eq!(
-                reuse_engine.core.pool.idle_timeout(),
+                reuse_engine.inner.core.pool.idle_timeout(),
                 Duration::from_secs(45)
             );
             assert_eq!(
-                reuse_engine.core.pool.max_lifetime(),
+                reuse_engine.inner.core.pool.max_lifetime(),
                 Some(Duration::from_secs(120))
             );
             assert_eq!(
                 reuse_engine
+                    .inner
                     .core
                     .pool
                     .exchange_limit(http::Version::HTTP_2)
@@ -1094,12 +1123,14 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
             )
             .endpoint(SocketAddr::from(([127, 0, 0, 1], 80)));
             match reuse_engine
+                .inner
                 .core
                 .h2c_probe_cache
                 .begin_endpoint_probe(default_probe_ep.clone())
             {
                 H2cProbeAction::Probe(token) => {
                     reuse_engine
+                        .inner
                         .core
                         .h2c_probe_cache
                         .confirm_h2c_endpoint(*token);
@@ -1109,6 +1140,7 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
             rt.advance(Duration::from_secs(299));
             assert_eq!(
                 reuse_engine
+                    .inner
                     .core
                     .h2c_probe_cache
                     .lookup_endpoint(&default_probe_ep),
@@ -1117,6 +1149,7 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
             rt.advance(Duration::from_secs(2));
             assert_eq!(
                 reuse_engine
+                    .inner
                     .core
                     .h2c_probe_cache
                     .lookup_endpoint(&default_probe_ep),
@@ -1183,12 +1216,13 @@ fn build_inner_wires_mode_pool_reaper_on_contention_in_both_modes() {
         R::enter(|rt| {
             assert_eq!(rt.spawned_count(), 0);
             assert_eq!(engine.pool_stats().waiters, 0);
-            assert!(!engine.core.pool.is_reaper_spawned());
+            assert!(!engine.inner.core.pool.is_reaper_spawned());
 
             // Hold the single physical slot.
-            let mut deadline1 = AttemptTimeouts::with_clock(engine.core.pool.clock(), None, None)
-                .start_connection();
-            let mut first = pin!(engine.core.pool.acquire_fresh_dial::<R>(
+            let mut deadline1 =
+                AttemptTimeouts::with_clock(engine.inner.core.pool.clock(), None, None)
+                    .start_connection();
+            let mut first = pin!(engine.inner.core.pool.acquire_fresh_dial::<R>(
                 &key,
                 &mut deadline1,
                 None
@@ -1197,12 +1231,13 @@ fn build_inner_wires_mode_pool_reaper_on_contention_in_both_modes() {
                 panic!("expected immediate first reservation");
             };
             assert_eq!(rt.spawned_count(), 0);
-            assert!(!engine.core.pool.is_reaper_spawned());
+            assert!(!engine.inner.core.pool.is_reaper_spawned());
 
             // Second waiter contends on the finite slot and triggers M::start_reaper().
-            let mut deadline2 = AttemptTimeouts::with_clock(engine.core.pool.clock(), None, None)
-                .start_connection();
-            let mut waiter = pin!(engine.core.pool.acquire_fresh_dial::<R>(
+            let mut deadline2 =
+                AttemptTimeouts::with_clock(engine.inner.core.pool.clock(), None, None)
+                    .start_connection();
+            let mut waiter = pin!(engine.inner.core.pool.acquire_fresh_dial::<R>(
                 &key,
                 &mut deadline2,
                 None
@@ -1212,7 +1247,7 @@ fn build_inner_wires_mode_pool_reaper_on_contention_in_both_modes() {
                 Poll::Pending
             ));
             assert!(
-                engine.core.pool.is_reaper_spawned(),
+                engine.inner.core.pool.is_reaper_spawned(),
                 "contended pool wait must spawn the mode-specific reaper"
             );
             assert_eq!(rt.spawned_count(), 1);
@@ -1274,10 +1309,13 @@ fn build_inner_wires_endpoint_discovery_and_static_resolver_in_both_modes() {
             HttpEngineBuilder::<R, R::Connector, NoopObserver, M>::new(R::Connector::default()),
         )
         .expect("plain build");
-        assert!(!plain.core.client_side_load_balancing);
-        assert!(plain.discovery.is_none());
-        assert_eq!(plain.core.pool.idle_timeout(), Duration::from_secs(90));
-        assert_eq!(plain.core.pool.max_lifetime(), None);
+        assert!(!plain.inner.core.client_side_load_balancing);
+        assert!(plain.inner.discovery.is_none());
+        assert_eq!(
+            plain.inner.core.pool.idle_timeout(),
+            Duration::from_secs(90)
+        );
+        assert_eq!(plain.inner.core.pool.max_lifetime(), None);
 
         // With client_side_load_balancing + static resolve + fallback resolver:
         let engine = build_via_public_api(
@@ -1288,9 +1326,14 @@ fn build_inner_wires_endpoint_discovery_and_static_resolver_in_both_modes() {
         )
         .expect("discovery build");
 
-        assert!(engine.core.client_side_load_balancing);
-        assert!(engine.discovery.is_some());
-        let resolver = engine.core.resolver.as_ref().expect("resolver present");
+        assert!(engine.inner.core.client_side_load_balancing);
+        assert!(engine.inner.discovery.is_some());
+        let resolver = engine
+            .inner
+            .core
+            .resolver
+            .as_ref()
+            .expect("resolver present");
 
         R::enter(|rt| {
             // Static override takes precedence over fallback in resolve().
@@ -1354,7 +1397,11 @@ fn build_inner_wires_endpoint_discovery_and_static_resolver_in_both_modes() {
         .build()
         .expect("send discovery engine");
     FakeRuntime::enter(|rt| {
-        let mut fut = pin!(send_engine.discover(&uri, crate::client::DispatchDeadline::none()));
+        let mut fut = pin!(
+            send_engine
+                .inner
+                .discover(&uri, crate::client::DispatchDeadline::none())
+        );
         let Poll::Ready(Ok(Some(activity))) = rt.poll_until_stalled(fut.as_mut()) else {
             panic!("expected Some(Activity) from send discovery");
         };
@@ -1372,7 +1419,11 @@ fn build_inner_wires_endpoint_discovery_and_static_resolver_in_both_modes() {
         .build()
         .expect("local discovery engine");
     FakeLocalRuntime::enter(|rt| {
-        let mut fut = pin!(local_engine.discover(&uri, crate::client::DispatchDeadline::none()));
+        let mut fut = pin!(
+            local_engine
+                .inner
+                .discover(&uri, crate::client::DispatchDeadline::none())
+        );
         let Poll::Ready(Ok(Some(activity))) = rt.poll_until_stalled(fut.as_mut()) else {
             panic!("expected Some(Activity) from local discovery");
         };
@@ -1427,6 +1478,7 @@ fn custom_runtime_supplies_the_default_and_static_fallback() {
             builder(()).resolve("other.test", "127.0.0.1:82".parse().expect("valid addr")),
         ] {
             let resolver = config
+                .inner
                 .build_resolver()
                 .expect("build_resolver")
                 .expect("default resolver present");
@@ -1462,7 +1514,7 @@ fn build_inner_configures_tls_variants_and_errors_in_both_modes() {
                 R::Connector::default(),
             ))
             .expect("default tls build");
-        let default_tls = default_engine.core.tls.as_ref().expect("default tls");
+        let default_tls = default_engine.inner.core.tls.as_ref().expect("default tls");
         assert!(default_tls.config().enable_sni);
 
         // Explicit .tls(...) passes through the caller's connector directly without
@@ -1474,7 +1526,12 @@ fn build_inner_configures_tls_variants_and_errors_in_both_modes() {
                 .tls(custom_tls.clone()),
         )
         .expect("passthrough tls build");
-        let passthrough_tls = passthrough_engine.core.tls.as_ref().expect("tls present");
+        let passthrough_tls = passthrough_engine
+            .inner
+            .core
+            .tls
+            .as_ref()
+            .expect("tls present");
         assert!(Arc::ptr_eq(passthrough_tls.config(), custom_tls.config()));
         assert_eq!(
             passthrough_tls.config().alpn_protocols,
@@ -1489,7 +1546,7 @@ fn build_inner_configures_tls_variants_and_errors_in_both_modes() {
                 .tls_sni(false),
         )
         .expect("tls_sni(false) build");
-        let sni_off_tls = sni_off.core.tls.as_ref().expect("tls present");
+        let sni_off_tls = sni_off.inner.core.tls.as_ref().expect("tls present");
         assert!(!sni_off_tls.config().enable_sni);
         assert!(!Arc::ptr_eq(sni_off_tls.config(), custom_tls.config()));
         assert_eq!(
@@ -1574,6 +1631,7 @@ fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and
             let reads_before = rt.wall_reads();
             let mut req_headers = HeaderMap::new();
             engine
+                .inner
                 .core
                 .post_execute(
                     &resp,
@@ -1590,6 +1648,7 @@ fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and
             let mut out_headers = HeaderMap::new();
             let applied =
                 engine
+                    .inner
                     .core
                     .prepare_request_headers_tracking(&uri, None, &mut out_headers);
             assert!(applied.is_some());
@@ -1601,6 +1660,7 @@ fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and
             let mut after_headers = HeaderMap::new();
             assert!(
                 engine
+                    .inner
                     .core
                     .prepare_request_headers_tracking(&uri, None, &mut after_headers)
                     .is_none()
@@ -1619,7 +1679,7 @@ fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and
                 HeaderValue::from_static("Wed, 01 Jan 2025 00:02:00 GMT"),
             );
             let now = engine.cache().expect("cache present").now();
-            let _stored = engine.core.store_cached_response::<M>(
+            let _stored = engine.inner.core.store_cached_response::<M>(
                 ResponseProcessing {
                     method: Method::GET,
                     uri: uri.clone(),
@@ -1627,7 +1687,7 @@ fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and
                     cache_receipt: Some(crate::cache::CacheReceipt {
                         request_at: now,
                         received_at: now,
-                        received_wall: engine.core.wall_now_unix(),
+                        received_wall: engine.inner.core.wall_now_unix(),
                     }),
                     read_timeout: None,
                     no_decompression: false,
@@ -1641,6 +1701,7 @@ fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and
             let mut lookup_headers = HeaderMap::new();
             let (CacheLookupOutcome::Fresh(hit), _) =
                 engine
+                    .inner
                     .core
                     .cache_lookup::<M>(&Method::GET, &uri, &mut lookup_headers)
             else {
@@ -1662,6 +1723,7 @@ fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and
                 );
                 alt_headers.insert(ALT_SVC, HeaderValue::from_static(r#"h3=":8443"; ma=30"#));
                 engine
+                    .inner
                     .core
                     .cache_alt_svc(&https_uri, &alt_headers, Duration::ZERO);
 
@@ -1671,16 +1733,16 @@ fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and
                 );
                 // Remaining ma = 30 - 20 = 10s on the virtual monotonic clock.
                 assert_eq!(
-                    engine.core.alt_svc_cache.lookup_h3(&origin),
+                    engine.inner.core.alt_svc_cache.lookup_h3(&origin),
                     Some((None, 8443))
                 );
                 rt.advance(Duration::from_secs(9));
                 assert_eq!(
-                    engine.core.alt_svc_cache.lookup_h3(&origin),
+                    engine.inner.core.alt_svc_cache.lookup_h3(&origin),
                     Some((None, 8443))
                 );
                 rt.advance(Duration::from_secs(1));
-                assert_eq!(engine.core.alt_svc_cache.lookup_h3(&origin), None);
+                assert_eq!(engine.inner.core.alt_svc_cache.lookup_h3(&origin), None);
             }
         });
     }
@@ -1932,7 +1994,7 @@ fn engine_builder_caches_observer_timing_precision_once_and_propagates_to_observ
         M: BuildEngineMode<R>
             + EngineMode<R, FailingConnector, CountingPrecisionObserver>
             + TestForwardMode<R>
-            + crate::request::RequestMode<R, FailingConnector, CountingPrecisionObserver>,
+            + crate::request::RequestMode<R, FailingConnector>,
     {
         for precision in [TimingPrecision::Coarse, TimingPrecision::Precise] {
             let calls = Arc::new(AtomicUsize::new(0));
@@ -1956,13 +2018,13 @@ fn engine_builder_caches_observer_timing_precision_once_and_propagates_to_observ
                 1,
                 "timing_precision() must be queried once at build time"
             );
-            assert_eq!(engine.timing_precision, precision);
+            assert_eq!(engine.inner.timing_precision, precision);
 
             let cloned = engine.clone();
-            assert_eq!(cloned.timing_precision, precision);
+            assert_eq!(cloned.inner.timing_precision, precision);
             assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-            let owner = cloned.begin_connection_observation().unwrap();
+            let owner = cloned.inner.begin_connection_observation().unwrap();
             owner.emit_established(
                 crate::observer::ConnectionAssociation::allocate(),
                 http::Version::HTTP_11,
@@ -2022,8 +2084,8 @@ fn https_service_binding_defaults_enabled_and_preserves_toggle_across_observer_a
         )
         .build()
         .unwrap();
-    assert!(default_send.core.https_service_binding);
-    assert!(default_send.clone().core.https_service_binding);
+    assert!(default_send.inner.core.https_service_binding);
+    assert!(default_send.clone().inner.core.https_service_binding);
 
     let disabled_send =
         HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
@@ -2033,8 +2095,8 @@ fn https_service_binding_defaults_enabled_and_preserves_toggle_across_observer_a
         .observer(NoopObserver)
         .build()
         .unwrap();
-    assert!(!disabled_send.core.https_service_binding);
-    assert!(!disabled_send.clone().core.https_service_binding);
+    assert!(!disabled_send.inner.core.https_service_binding);
+    assert!(!disabled_send.clone().inner.core.https_service_binding);
 
     let default_local =
         HttpEngineBuilder::<FakeLocalRuntime, LocalNoopConnector, NoopObserver, LocalMode>::new(
@@ -2044,7 +2106,7 @@ fn https_service_binding_defaults_enabled_and_preserves_toggle_across_observer_a
         )
         .build()
         .unwrap();
-    assert!(default_local.core.https_service_binding);
+    assert!(default_local.inner.core.https_service_binding);
 
     let disabled_local =
         HttpEngineBuilder::<FakeLocalRuntime, LocalNoopConnector, NoopObserver, LocalMode>::new(
@@ -2056,8 +2118,8 @@ fn https_service_binding_defaults_enabled_and_preserves_toggle_across_observer_a
         .observer(NoopObserver)
         .build()
         .unwrap();
-    assert!(!disabled_local.core.https_service_binding);
-    assert!(!disabled_local.clone().core.https_service_binding);
+    assert!(!disabled_local.inner.core.https_service_binding);
+    assert!(!disabled_local.clone().inner.core.https_service_binding);
 }
 
 #[cfg(feature = "rustls")]
@@ -2108,7 +2170,7 @@ fn build_tls_rejects_combining_custom_tls_with_builder_modifiers() {
         ),
         ("danger_accept_invalid_hostnames", {
             let mut builder = HttpEngineBuilder::new(NoopSendConnector).tls(custom.clone());
-            builder.danger_accept_invalid_hostnames = true;
+            builder.inner.danger_accept_invalid_hostnames = true;
             builder
         }),
         (
@@ -2139,7 +2201,14 @@ fn build_tls_rejects_combining_custom_tls_with_builder_modifiers() {
     .build()
     .expect(".tls(custom).tls_sni(false) must succeed");
     assert!(
-        !engine.core.tls.as_ref().expect("tls").config().enable_sni,
+        !engine
+            .inner
+            .core
+            .tls
+            .as_ref()
+            .expect("tls")
+            .config()
+            .enable_sni,
         "tls_sni(false) must disable SNI on the custom connector"
     );
 
@@ -2155,6 +2224,7 @@ fn build_tls_rejects_combining_custom_tls_with_builder_modifiers() {
         .expect(".tls(custom_no_sni).tls_sni(true) must succeed");
     assert!(
         reenabled
+            .inner
             .core
             .tls
             .as_ref()
@@ -2218,7 +2288,7 @@ fn linux_h3_interface_propagates_and_rejects_invalid_or_factory_configs() {
         .http3(true)
         .build()
         .expect("exclusive H3 endpoint with interface must build");
-        match exclusive.h3_endpoint.as_ref() {
+        match exclusive.inner.h3_endpoint.as_ref() {
             Some(crate::h3_transport::Endpoints::Exclusive(cfg)) => {
                 assert_eq!(cfg.interface.as_deref(), Some("lo"));
             }
@@ -2560,9 +2630,9 @@ fn build_skips_eager_clock_reads_and_shares_one_timeline_across_core_pool_and_h2
             // Advancing time before first clock access must anchor all three
             // components to the same post-advance origin on first resolution.
             rt.advance(Duration::from_secs(3));
-            let core_clock = engine.core.clock.clock_for_runtime::<R>();
+            let core_clock = engine.inner.core.clock.clock_for_runtime::<R>();
             assert_eq!(rt.mono_reads(), reads_before + 1);
-            let pool_clock = engine.core.pool.clock();
+            let pool_clock = engine.inner.core.pool.clock();
             assert_eq!(
                 rt.mono_reads(),
                 reads_before + 1,
@@ -2579,9 +2649,10 @@ fn build_skips_eager_clock_reads_and_shares_one_timeline_across_core_pool_and_h2
             )
             .endpoint("127.0.0.1:80".parse().unwrap());
             let reads_before_miss = rt.mono_reads();
-            assert!(!engine.core.h2c_probe_cache.can_follow_h1(&key));
+            assert!(!engine.inner.core.h2c_probe_cache.can_follow_h1(&key));
             assert_eq!(rt.mono_reads(), reads_before_miss);
             let token = match engine
+                .inner
                 .core
                 .h2c_probe_cache
                 .begin_endpoint_probe(key.clone())
@@ -2589,14 +2660,21 @@ fn build_skips_eager_clock_reads_and_shares_one_timeline_across_core_pool_and_h2
                 crate::h2c_probe::H2cProbeAction::Probe(t) => *t,
                 crate::h2c_probe::H2cProbeAction::UseH1 => panic!("expected Probe"),
             };
-            engine.core.h2c_probe_cache.confirm_h2c_endpoint(token);
+            engine
+                .inner
+                .core
+                .h2c_probe_cache
+                .confirm_h2c_endpoint(token);
             assert_eq!(
-                engine.core.h2c_probe_cache.lookup_endpoint(&key),
+                engine.inner.core.h2c_probe_cache.lookup_endpoint(&key),
                 Some(true)
             );
             // Advancing past the 5m TTL expires the entry on the shared timeline.
             rt.advance(Duration::from_secs(301));
-            assert_eq!(engine.core.h2c_probe_cache.lookup_endpoint(&key), None);
+            assert_eq!(
+                engine.inner.core.h2c_probe_cache.lookup_endpoint(&key),
+                None
+            );
         }));
     }
 
@@ -2688,7 +2766,7 @@ fn build_inner_wires_runtime_bound_dns_resolver_and_shortcuts() {
             let engine = builder
                 .build()
                 .expect("builder with .dns_from_system() must build outside FakeRuntime");
-            assert!(engine.core.resolver.is_some());
+            assert!(engine.inner.core.resolver.is_some());
         }
         Err(err) => {
             assert!(
@@ -2707,7 +2785,7 @@ fn build_inner_wires_runtime_bound_dns_resolver_and_shortcuts() {
             .unwrap()
             .build()
             .expect("builder with .dns_over_tls() must build outside FakeRuntime");
-        assert!(dot_engine.core.resolver.is_some());
+        assert!(dot_engine.inner.core.resolver.is_some());
     }
     #[cfg(feature = "doh")]
     {
@@ -2719,12 +2797,12 @@ fn build_inner_wires_runtime_bound_dns_resolver_and_shortcuts() {
             .unwrap()
             .build()
             .expect("builder with .dns_over_https() must build outside FakeRuntime");
-        assert!(doh_engine.core.resolver.is_some());
+        assert!(doh_engine.inner.core.resolver.is_some());
     }
 
     FakeRuntime::enter(|rt| {
         // Check `.dns(cfg)` cache expires with FakeRuntime virtual clock.
-        let r1 = engine_shortcut.core.resolver.as_ref().unwrap();
+        let r1 = engine_shortcut.inner.core.resolver.as_ref().unwrap();
         let req = ResolveRequest::new("shortcut.example.test", 443)
             .with_address_family(AddressFamily::Ipv4Only);
         let addrs = poll_external_io(r1.resolve(req.clone()).drive::<FakeRuntime>()).unwrap();
@@ -2744,7 +2822,7 @@ fn build_inner_wires_runtime_bound_dns_resolver_and_shortcuts() {
         assert_eq!(server.query_count(), 2);
 
         // Check `.dns_resolver(shared)` shares cache between engine and direct handle.
-        let r2 = engine_attached.core.resolver.as_ref().unwrap();
+        let r2 = engine_attached.inner.core.resolver.as_ref().unwrap();
         let shared_req = ResolveRequest::new("shared.example.test", 443)
             .with_address_family(AddressFamily::Ipv4Only);
         let addrs2 =
@@ -2767,7 +2845,7 @@ fn build_inner_wires_runtime_bound_dns_resolver_and_shortcuts() {
         assert_eq!(server.query_count(), 4);
 
         // Check `.resolver(DnsResolver<SystemClock>)` is NOT expired by FakeRuntime jumps.
-        let r3 = engine_system.core.resolver.as_ref().unwrap();
+        let r3 = engine_system.inner.core.resolver.as_ref().unwrap();
         let sys_req = ResolveRequest::new("system.example.test", 443)
             .with_address_family(AddressFamily::Ipv4Only);
         let addrs3 = poll_external_io(r3.resolve(sys_req.clone()).drive::<FakeRuntime>()).unwrap();
@@ -2783,7 +2861,7 @@ fn build_inner_wires_runtime_bound_dns_resolver_and_shortcuts() {
     });
 
     FakeLocalRuntime::enter(|rt| {
-        let lr1 = local_shortcut.core.resolver.as_ref().unwrap();
+        let lr1 = local_shortcut.inner.core.resolver.as_ref().unwrap();
         let req1 = ResolveRequest::new("local-shortcut.example.test", 443)
             .with_address_family(AddressFamily::Ipv4Only);
         let addrs =
@@ -2796,7 +2874,7 @@ fn build_inner_wires_runtime_bound_dns_resolver_and_shortcuts() {
         assert_eq!(refreshed, vec!["192.0.2.55:443".parse().unwrap()]);
         assert_eq!(server.query_count(), 7);
 
-        let lr2 = local_attached.core.resolver.as_ref().unwrap();
+        let lr2 = local_attached.inner.core.resolver.as_ref().unwrap();
         let req2 = ResolveRequest::new("local-shared.example.test", 443)
             .with_address_family(AddressFamily::Ipv4Only);
         let addrs2 =
@@ -2812,5 +2890,267 @@ fn build_inner_wires_runtime_bound_dns_resolver_and_shortcuts() {
         let miss = poll_external_io(local_rt_dns.resolve(req2)).unwrap();
         assert_eq!(miss, vec!["192.0.2.55:443".parse().unwrap()]);
         assert_eq!(server.query_count(), 9);
+    });
+}
+
+#[test]
+fn observer_erasure_elides_noop_and_shares_custom_observer_arc() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::observer::{
+        ConnectionObservation, ConnectionObservationEvent, Interest, NoopRequestObservation,
+        Observer, RequestInfo, TimingPrecision,
+    };
+
+    struct ConnFactoryObserver {
+        conn_begins: Arc<AtomicUsize>,
+        req_begins: Arc<AtomicUsize>,
+        seen_contexts: Arc<Mutex<Vec<u64>>>,
+    }
+
+    struct NullConnObs;
+    impl ConnectionObservation for NullConnObs {
+        fn on_connection(&self, _event: &ConnectionObservationEvent<'_>) {}
+    }
+
+    impl Observer for ConnFactoryObserver {
+        type Context = u64;
+        type Observation = NoopRequestObservation;
+        type ConnectionObservation = NullConnObs;
+
+        fn begin(
+            &self,
+            _info: RequestInfo<'_>,
+            context: Option<u64>,
+        ) -> (Interest, NoopRequestObservation) {
+            self.req_begins.fetch_add(1, Ordering::SeqCst);
+            if let Some(ctx) = context {
+                self.seen_contexts.lock().unwrap().push(ctx);
+            }
+            (
+                Interest::REQUEST_START | Interest::REQUEST_FINISH,
+                NoopRequestObservation,
+            )
+        }
+
+        fn begin_connection(&self) -> (Interest, NullConnObs) {
+            self.conn_begins.fetch_add(1, Ordering::SeqCst);
+            (
+                Interest::CONNECTION_ESTABLISHMENT | Interest::CONNECTION_LIFECYCLE,
+                NullConnObs,
+            )
+        }
+
+        fn timing_precision(&self) -> TimingPrecision {
+            TimingPrecision::Precise
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct ImmediateFailConnector;
+
+    impl ConnectorSend for ImmediateFailConnector {
+        type Stream = NoopStream;
+        async fn connect(&self, _: SocketAddr, _: TransportLifetime) -> io::Result<Self::Stream> {
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "synthetic dial failure",
+            ))
+        }
+    }
+
+    impl ConnectorLocal for ImmediateFailConnector {
+        type Stream = NoopStream;
+        async fn connect(&self, _: SocketAddr, _: TransportLifetime) -> io::Result<Self::Stream> {
+            Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                "synthetic dial failure",
+            ))
+        }
+    }
+
+    // 1. NoopObserver elides the erased ConnectionObserverFactory entirely.
+    let noop_engine =
+        HttpEngineBuilder::<FakeRuntime, ImmediateFailConnector, NoopObserver, SendMode>::new(
+            ImmediateFailConnector,
+        )
+        .build()
+        .expect("noop engine build");
+    assert!(
+        noop_engine.inner.connection_observer.is_none(),
+        "NoopObserver must not allocate or store a dyn ConnectionObserverFactory"
+    );
+    assert_eq!(Arc::strong_count(&noop_engine.observer), 1);
+    assert!(noop_engine.inner.begin_connection_observation().is_none());
+
+    // 2. Custom observer shares the single Arc<O> control block with the erased factory.
+    let conn_begins = Arc::new(AtomicUsize::new(0));
+    let req_begins = Arc::new(AtomicUsize::new(0));
+    let seen_contexts = Arc::new(Mutex::new(Vec::new()));
+    let custom_engine =
+        HttpEngineBuilder::<FakeRuntime, ImmediateFailConnector, NoopObserver, SendMode>::new(
+            ImmediateFailConnector,
+        )
+        .resolve(
+            "example.invalid",
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)),
+        )
+        .observer(ConnFactoryObserver {
+            conn_begins: Arc::clone(&conn_begins),
+            req_begins: Arc::clone(&req_begins),
+            seen_contexts: Arc::clone(&seen_contexts),
+        })
+        .build()
+        .expect("custom engine build");
+    assert!(custom_engine.inner.connection_observer.is_some());
+    assert_eq!(
+        Arc::strong_count(&custom_engine.observer),
+        2,
+        "erased connection_observer must share the existing Arc<O> without an extra allocation"
+    );
+    let conn_owner = custom_engine.inner.begin_connection_observation();
+    assert!(conn_owner.is_some());
+    assert_eq!(conn_begins.load(Ordering::SeqCst), 1);
+    drop(conn_owner);
+
+    // 3. RequestBuilder & ForwardBuilder honor disable_observation, builder_error skip,
+    //    typed observation_context, and Send futures in SendMode.
+    fn assert_send_future<F: Future + Send>(f: F) -> F {
+        f
+    }
+
+    FakeRuntime::enter(|rt| {
+        // Deferred builder_error must skip Observer::begin.
+        let invalid_fut = assert_send_future(
+            custom_engine
+                .get("http://example.invalid/")
+                .unwrap()
+                .bearer_auth("bad\r\ntoken")
+                .observation_context(11)
+                .send(),
+        );
+        assert!(rt.block_on(invalid_fut).is_err());
+        assert_eq!(req_begins.load(Ordering::SeqCst), 0);
+
+        // disable_observation() must skip Observer::begin.
+        let disabled_fut = assert_send_future(
+            custom_engine
+                .get("http://example.invalid/")
+                .unwrap()
+                .observation_context(22)
+                .disable_observation()
+                .send(),
+        );
+        assert!(rt.block_on(disabled_fut).is_err());
+        assert_eq!(req_begins.load(Ordering::SeqCst), 0);
+
+        // Normal request must deliver typed O::Context.
+        let observed_fut = assert_send_future(
+            custom_engine
+                .get("http://example.invalid/")
+                .unwrap()
+                .observation_context(33)
+                .send(),
+        );
+        let observed_err = rt.block_on(observed_fut).unwrap_err();
+        assert!(
+            observed_err.is_connect(),
+            "unexpected error: {observed_err:?}"
+        );
+        assert_eq!(req_begins.load(Ordering::SeqCst), 1);
+
+        // ForwardBuilder: disable_observation skips Observer::begin; normal forward delivers context.
+        let fwd_req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("/x")
+            .header(http::header::HOST, "example.invalid")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let disabled_fwd = assert_send_future(
+            custom_engine
+                .forward(fwd_req)
+                .upstream("http://example.invalid")
+                .observation_context(44)
+                .disable_observation()
+                .send(),
+        );
+        let disabled_fwd_err = rt.block_on(disabled_fwd).unwrap_err();
+        assert!(
+            disabled_fwd_err.is_connect(),
+            "unexpected error: {disabled_fwd_err:?}"
+        );
+        assert_eq!(req_begins.load(Ordering::SeqCst), 1);
+
+        let fwd_req2 = http::Request::builder()
+            .method(http::Method::GET)
+            .uri("/y")
+            .header(http::header::HOST, "example.invalid")
+            .body(http_body_util::Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let observed_fwd = assert_send_future(
+            custom_engine
+                .forward(fwd_req2)
+                .upstream("http://example.invalid")
+                .observation_context(55)
+                .send(),
+        );
+        let observed_fwd_err = rt.block_on(observed_fwd).unwrap_err();
+        assert!(
+            observed_fwd_err.is_connect(),
+            "unexpected error: {observed_fwd_err:?}"
+        );
+        assert_eq!(req_begins.load(Ordering::SeqCst), 2);
+        assert_eq!(*seen_contexts.lock().unwrap(), vec![33, 55]);
+    });
+
+    // 4. LocalMode shares the exact same NoopObserver elision and custom Arc sharing.
+    let local_noop = HttpEngineBuilder::<
+        FakeLocalRuntime,
+        ImmediateFailConnector,
+        NoopObserver,
+        LocalMode,
+    >::new(ImmediateFailConnector)
+    .build()
+    .expect("local noop engine build");
+    assert!(local_noop.inner.connection_observer.is_none());
+
+    let local_conn_begins = Arc::new(AtomicUsize::new(0));
+    let local_req_begins = Arc::new(AtomicUsize::new(0));
+    let local_contexts = Arc::new(Mutex::new(Vec::new()));
+    let local_custom = HttpEngineBuilder::<
+        FakeLocalRuntime,
+        ImmediateFailConnector,
+        NoopObserver,
+        LocalMode,
+    >::new(ImmediateFailConnector)
+    .resolve(
+        "example.invalid",
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 8080)),
+    )
+    .observer(ConnFactoryObserver {
+        conn_begins: Arc::clone(&local_conn_begins),
+        req_begins: Arc::clone(&local_req_begins),
+        seen_contexts: Arc::clone(&local_contexts),
+    })
+    .build()
+    .expect("local custom engine build");
+    assert_eq!(Arc::strong_count(&local_custom.observer), 2);
+    assert!(local_custom.inner.begin_connection_observation().is_some());
+    assert_eq!(local_conn_begins.load(Ordering::SeqCst), 1);
+
+    FakeLocalRuntime::enter(|rt| {
+        assert!(
+            rt.block_on(
+                local_custom
+                    .get("http://example.invalid/")
+                    .unwrap()
+                    .observation_context(77)
+                    .send()
+            )
+            .is_err()
+        );
+        assert_eq!(local_req_begins.load(Ordering::SeqCst), 1);
+        assert_eq!(*local_contexts.lock().unwrap(), vec![77]);
     });
 }

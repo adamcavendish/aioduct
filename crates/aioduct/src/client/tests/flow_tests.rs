@@ -20,7 +20,7 @@ async fn builder_http3_enable_then_disable() {
         .http3(false)
         .build()
         .unwrap();
-    assert!(!client.core.prefer_h3);
+    assert!(!client.inner.core.prefer_h3);
 }
 
 #[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
@@ -33,11 +33,11 @@ async fn builder_alt_svc_h3_enable_creates_endpoint() {
         .build()
         .unwrap();
     assert!(
-        !client.core.prefer_h3,
+        !client.inner.core.prefer_h3,
         "alt_svc_h3 alone should not set prefer_h3"
     );
     assert!(
-        client.h3_endpoint.is_some(),
+        client.inner.h3_endpoint.is_some(),
         "alt_svc_h3(true) should create an h3 endpoint for opportunistic upgrade"
     );
 }
@@ -53,7 +53,7 @@ async fn builder_alt_svc_h3_disable_clears_endpoint_without_prefer() {
         .build()
         .unwrap();
     assert!(
-        client.h3_endpoint.is_none(),
+        client.inner.h3_endpoint.is_none(),
         "alt_svc_h3(false) without prefer_h3 should remove the endpoint"
     );
 }
@@ -67,8 +67,8 @@ async fn builder_http3_enable_sets_prefer_and_endpoint() {
         .http3(true)
         .build()
         .unwrap();
-    assert!(client.core.prefer_h3);
-    assert!(client.h3_endpoint.is_some());
+    assert!(client.inner.core.prefer_h3);
+    assert!(client.inner.h3_endpoint.is_some());
 }
 
 #[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
@@ -115,11 +115,11 @@ async fn builder_alt_svc_h3_disable_keeps_endpoint_when_prefer_h3() {
         .build()
         .unwrap();
     assert!(
-        client.core.prefer_h3,
+        client.inner.core.prefer_h3,
         "prefer_h3 from http3(true) should persist"
     );
     assert!(
-        client.h3_endpoint.is_some(),
+        client.inner.h3_endpoint.is_some(),
         "alt_svc_h3(false) should keep endpoint when prefer_h3 is set"
     );
 }
@@ -133,8 +133,8 @@ async fn builder_http3_without_explicit_tls_uses_default_webpki() {
         .http3(true)
         .build()
         .expect("http3(true) without explicit .tls() should use default WebPKI roots");
-    assert!(client.h3_endpoint.is_some());
-    assert!(client.core.prefer_h3);
+    assert!(client.inner.h3_endpoint.is_some());
+    assert!(client.inner.core.prefer_h3);
 }
 
 #[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
@@ -148,7 +148,7 @@ async fn builder_h3_zero_rtt_can_be_disabled_before_build() {
         .h3_zero_rtt(false)
         .build()
         .unwrap();
-    assert!(client.h3_endpoint.is_some());
+    assert!(client.inner.h3_endpoint.is_some());
 }
 
 // ── process_redirect tests ──────────────────────────────────────────
@@ -172,7 +172,7 @@ fn make_test_core() -> HttpEngineCore<crate::body::BoxBodySend> {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
-    client.core
+    client.inner.core
 }
 
 //= references/rfc/rfc9110.txt#section-15.4.2
@@ -736,6 +736,7 @@ fn process_redirect_cross_origin_strips_sensitive_headers() {
         .sensitive_header(http::header::HeaderName::from_static("x-api-key"))
         .build()
         .unwrap()
+        .inner
         .core;
     let resp = make_redirect_response(StatusCode::FOUND, "http://other.com/new");
     let uri: Uri = "http://origin.com/old".parse().unwrap();
@@ -831,6 +832,7 @@ fn process_redirect_with_referer_enabled() {
         .referer(true)
         .build()
         .unwrap()
+        .inner
         .core;
     let resp = make_redirect_response(StatusCode::FOUND, "http://origin.com/new");
     let uri: Uri = "http://origin.com/old".parse().unwrap();
@@ -909,6 +911,7 @@ fn prepare_request_headers_applies_cookies() {
         .cookie_jar(jar)
         .build()
         .unwrap()
+        .inner
         .core;
 
     let uri: Uri = "http://example.com/page".parse().unwrap();
@@ -936,6 +939,7 @@ fn refresh_replay_headers_replaces_only_the_previous_jar_cookie() {
         .cookie_jar(jar.clone())
         .build()
         .unwrap()
+        .inner
         .core;
     let uri: Uri = "http://example.com/page".parse().unwrap();
     let mut headers = HeaderMap::new();
@@ -1109,6 +1113,7 @@ fn post_execute_stores_cookies_and_learns_hsts() {
         .system_hsts(store.clone())
         .build()
         .unwrap()
+        .inner
         .core;
 
     use http_body_util::BodyExt;
@@ -1172,6 +1177,7 @@ fn post_execute_ignores_hsts_over_insecure_http() {
         .system_hsts(store.clone())
         .build()
         .unwrap()
+        .inner
         .core;
 
     use http_body_util::BodyExt;
@@ -1232,6 +1238,7 @@ fn post_execute_invalidates_cache_on_non_safe_method() {
         .system_cache(cache.clone())
         .build()
         .unwrap()
+        .inner
         .core;
 
     use http_body_util::BodyExt;
@@ -1281,6 +1288,7 @@ fn post_execute_redirect_applies_hsts_upgrade() {
         .system_hsts(store)
         .build()
         .unwrap()
+        .inner
         .core;
 
     let resp = make_redirect_response(StatusCode::FOUND, "http://target.example.com/redirected");
@@ -1316,6 +1324,7 @@ fn post_execute_redirect_https_only_rejects_http_target() {
         .https_only(true)
         .build()
         .unwrap()
+        .inner
         .core;
 
     let resp = make_redirect_response(StatusCode::FOUND, "http://insecure.com/page");
@@ -1343,6 +1352,7 @@ fn post_execute_done_when_redirect_policy_none() {
         .redirect_policy(crate::redirect::RedirectPolicy::None)
         .build()
         .unwrap()
+        .inner
         .core;
 
     let resp = make_redirect_response(StatusCode::FOUND, "http://origin.com/new");
@@ -1494,6 +1504,7 @@ fn process_redirect_strips_referer_on_https_to_http_downgrade_after_prior_hop() 
             .referer(referer_enabled)
             .build()
             .unwrap()
+            .inner
             .core;
         let resp = make_redirect_response(StatusCode::FOUND, "http://other.example/plain");
         let uri: Uri = "https://origin.example/step2".parse().unwrap();
@@ -1535,6 +1546,7 @@ fn apply_default_headers_with_preserves_multi_value_headers_when_non_empty() {
         .default_headers(defaults)
         .build()
         .unwrap()
+        .inner
         .core;
 
     let mut headers = HeaderMap::new();
@@ -1571,10 +1583,10 @@ async fn http3_convenience_constructors_configure_endpoint() {
     crate::tls::install_default_crypto_provider();
 
     let h3_client = crate::TokioClient::with_http3().unwrap();
-    assert!(h3_client.core.prefer_h3);
-    assert!(h3_client.h3_endpoint.is_some());
+    assert!(h3_client.inner.core.prefer_h3);
+    assert!(h3_client.inner.h3_endpoint.is_some());
 
     let alt_svc_client = crate::TokioClient::with_alt_svc_h3().unwrap();
-    assert!(!alt_svc_client.core.prefer_h3);
-    assert!(alt_svc_client.h3_endpoint.is_some());
+    assert!(!alt_svc_client.inner.core.prefer_h3);
+    assert!(alt_svc_client.inner.h3_endpoint.is_some());
 }

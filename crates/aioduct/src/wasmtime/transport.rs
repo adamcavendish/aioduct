@@ -172,7 +172,7 @@ where
         Box::pin(async move {
             let deadline_clock = options
                 .deadline
-                .map(|end| (transport.core.clock.clock_for_runtime::<R>(), end));
+                .map(|end| (transport.inner.core.clock.clock_for_runtime::<R>(), end));
             let options = match deadline_clock {
                 Some((clock, _)) => cap_options_for_deadline(options, clock.now())?,
                 None => options,
@@ -225,7 +225,7 @@ where
     }
 
     fn clock(&self) -> MonoClock {
-        self.core.clock.clock_for_runtime::<R>()
+        self.inner.core.clock.clock_for_runtime::<R>()
     }
 
     fn apply_response_deadline(
@@ -234,7 +234,7 @@ where
         deadline: MonoTime,
         rejection_observer: Option<Arc<dyn Fn(RejectionReason) + Send + Sync>>,
     ) -> HyperIncomingBody {
-        let clock = self.core.clock.clock_for_runtime::<R>();
+        let clock = self.inner.core.clock.clock_for_runtime::<R>();
         DeadlineBody::<_, R>::new(body, clock, deadline, rejection_observer).boxed_unsync()
     }
 }
@@ -545,7 +545,7 @@ where
                         },
                     );
                 }
-                let pool = transport.core.pool.clone();
+                let pool = transport.inner.core.pool.clone();
                 drop(transport);
                 drop(drain_tx);
                 // Keep the compio worker runtime alive until all in-flight

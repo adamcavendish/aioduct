@@ -8,7 +8,7 @@ use std::net::{IpAddr, SocketAddr};
 use http::Uri;
 use hyper::rt::{Read, Write};
 
-use super::{ConnectionDeadline, HttpEngine};
+use super::{ConnectionDeadline, HttpEngineInner};
 use crate::AioductError;
 #[cfg(feature = "tower")]
 use crate::connector::ConnectInfo;
@@ -42,7 +42,7 @@ impl<C, M: ExecutionMode> Clone for TcpDialEndpoint<'_, C, M> {
     }
 }
 
-/// Mode-specific TCP dialing and disposal hooks for [`HttpEngine`].
+/// Mode-specific TCP dialing and disposal hooks for [`HttpEngineInner`].
 pub(crate) trait TcpMode<R, C>: ExecutionMode {
     type Stream: Read + Write + SocketConfig + Unpin + 'static;
 
@@ -284,7 +284,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone> TcpMode<R, C> for LocalMode {
     }
 }
 
-impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
+impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     fn tcp_dial_endpoint(&self) -> TcpDialEndpoint<'_, C, M> {
         TcpDialEndpoint {
             connector: &self.connector,

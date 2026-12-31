@@ -299,7 +299,7 @@ macro_rules! test_routes {
                     .unwrap();
                     let before = counter.connections();
                     exercise::<$rt, _, _>(
-                        &client.core.pool,
+                        &client.inner.core.pool,
                         &counter,
                         wait,
                         ProtocolHint::H2c,
@@ -409,7 +409,7 @@ macro_rules! test_routes {
                         .unwrap();
                     let before = counter.connections();
                     exercise::<$rt, _, _>(
-                        &client.core.pool,
+                        &client.inner.core.pool,
                         &counter,
                         wait,
                         ProtocolHint::Http2,
@@ -764,7 +764,15 @@ async fn h2_wait_policy_is_independent_of_the_physical_cap() {
             let error = if wait.is_some_and(|duration| !duration.is_zero()) {
                 assert!(poll(&mut blocked).is_pending());
                 assert_eq!(client.pool_stats().waiters, 1);
-                let physical = client.core.pool.inner.lock().unwrap().physical.clone();
+                let physical = client
+                    .inner
+                    .core
+                    .pool
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .physical
+                    .clone();
                 make_waiters_due(&physical);
                 until::<crate::runtime::TokioRuntime>(|| {
                     physical.0.lock().unwrap().waiters.is_empty()
@@ -837,7 +845,7 @@ async fn a_late_setup_callback_cannot_displace_an_unclaimed_successor() {
         .pool_max_waiters(2)
         .build()
         .unwrap();
-    let pool = &client.core.pool;
+    let pool = &client.inner.core.pool;
     let key = PoolKey::new(http::uri::Scheme::HTTPS, "setup.test".parse().unwrap());
     let acquire = async |timeout| {
         let mut budget =
@@ -1546,6 +1554,7 @@ async fn tokio_alt_svc_fallback_reuses_same_origin_h2_without_alias_dns() {
         "h3=\"unreachable.test:443\"; ma=300".parse().unwrap(),
     );
     client
+        .inner
         .core
         .cache_alt_svc(&url.parse().unwrap(), &headers, Duration::ZERO);
     let response = client.get(&url).unwrap().send().await.unwrap();

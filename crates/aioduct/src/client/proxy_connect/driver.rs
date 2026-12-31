@@ -7,7 +7,7 @@ use crate::h2c_probe::{H2cProbeKey, H2cProbeToken};
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
     AcquisitionPhases, AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase,
-    ConnectionObservationOwner, Observer,
+    ConnectionObservationOwner,
 };
 use crate::pool::{Candidate, DialCandidates, PooledConnection};
 use crate::proxy::ProxyEstablishmentPlan;
@@ -28,7 +28,7 @@ use super::super::proxy_stream::{ProxyStreamLocal, ProxyStreamSend};
 #[cfg(feature = "rustls")]
 use super::super::proxy_tls;
 use super::super::tcp_dial::TcpMode;
-use super::super::{HttpEngine, HttpEngineCore};
+use super::super::{HttpEngineCore, HttpEngineInner};
 use super::machine::{
     ProxyConnectAction, ProxyConnectCandidates, ProxyConnectComplete, ProxyConnectEvent,
     ProxyConnectMachine, ProxyConnectMode, ProxyDialTarget, TlsBackendAvailability,
@@ -173,7 +173,7 @@ fn finish_proxy_connection<B>(
     Ok((connection, complete.probe_token))
 }
 
-/// Mode-specific proxy stream wrapping hooks for [`HttpEngine`].
+/// Mode-specific proxy stream wrapping hooks for [`HttpEngineInner`].
 pub(in crate::client) trait ProxyMode<R, C>: TcpMode<R, C> {
     type ProxyStream: Read + Write + Unpin + 'static;
 
@@ -209,7 +209,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone> ProxyMode<R, C> for LocalMode {
     }
 }
 
-impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
+impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     async fn connect_first_proxy(
         &self,
         dials: &DialCandidates<PooledConnection<M::BoxBody>>,
@@ -252,7 +252,7 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
     }
 }
 
-impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
+impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     async fn establish_proxy_origin(
         &self,
         group: TaskGroup,
@@ -729,8 +729,8 @@ mod tests {
         }
 
         #[allow(dead_code)]
-        fn check_send_mode<R: RuntimePoll, C: ConnectorSend, O: Observer>(
-            engine: &HttpEngine<R, C, O, SendMode>,
+        fn check_send_mode<R: RuntimePoll, C: ConnectorSend>(
+            engine: &HttpEngineInner<R, C, SendMode>,
             inputs: DriverCheckInputs<'_, BoxBodySend>,
             stream: ProxyStreamSend,
             negotiation: ProxyNegotiation<'_>,
@@ -756,8 +756,8 @@ mod tests {
         }
 
         #[allow(dead_code)]
-        fn check_local_mode<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>(
-            engine: &HttpEngine<R, C, O, LocalMode>,
+        fn check_local_mode<R: RuntimeLocal, C: ConnectorLocal + Clone>(
+            engine: &HttpEngineInner<R, C, LocalMode>,
             inputs: DriverCheckInputs<'_, BoxBodyLocal>,
             stream: ProxyStreamLocal,
             negotiation: ProxyNegotiation<'_>,
@@ -962,7 +962,7 @@ mod tests {
                     crate::tls::install_default_crypto_provider();
                     builder.tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
                 };
-                let core = builder.build().unwrap().core;
+                let core = builder.build().unwrap().inner.core;
                 let clock = core.clock.clock_for_runtime::<FakeRuntime>();
                 let deadline = crate::client::AttemptTimeouts::with_clock(
                     clock,

@@ -9,7 +9,7 @@ use futures_core::Stream;
 use http_body::{Body, Frame, SizeHint};
 
 use crate::body::BoxBodySend;
-use crate::client::HttpEngine;
+use crate::client::HttpEngineInner;
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
 use crate::response::{Response, ResponseBody};
@@ -328,7 +328,7 @@ impl<B: 'static> HttpEngineCore<B> {
     }
 }
 
-/// Mode-specific synchronous hooks for [`HttpEngine::finish_response_with_receipt`].
+/// Mode-specific synchronous hooks for [`HttpEngineInner::finish_response_with_receipt`].
 pub(in crate::client) trait FinishResponseMode<R: RuntimeCompletion>:
     ExecutionMode
 {
@@ -418,7 +418,7 @@ impl<R: RuntimeLocal> FinishResponseMode<R> for LocalMode {
     }
 }
 
-impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
+impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     #[cfg(any(test, feature = "__fuzz"))]
     pub(in crate::client) async fn finish_response(
         &self,

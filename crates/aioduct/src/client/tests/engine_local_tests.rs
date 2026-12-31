@@ -118,7 +118,7 @@ mod tests {
             .tls(crate::tls::RustlsConnector::with_webpki_roots())
             .build()
             .unwrap();
-        assert!(client.core.tls.is_some());
+        assert!(client.inner.core.tls.is_some());
     }
 
     #[cfg(feature = "rustls")]
@@ -129,7 +129,7 @@ mod tests {
             .min_tls_version(crate::tls::TlsVersion::Tls1_2)
             .build()
             .unwrap();
-        assert!(client.core.tls.is_some());
+        assert!(client.inner.core.tls.is_some());
     }
 
     #[cfg(feature = "rustls")]
@@ -140,7 +140,7 @@ mod tests {
             .max_tls_version(crate::tls::TlsVersion::Tls1_3)
             .build()
             .unwrap();
-        assert!(client.core.tls.is_some());
+        assert!(client.inner.core.tls.is_some());
     }
 
     #[cfg(feature = "rustls")]
@@ -152,7 +152,7 @@ mod tests {
             .max_tls_version(crate::tls::TlsVersion::Tls1_3)
             .build()
             .unwrap();
-        assert!(client.core.tls.is_some());
+        assert!(client.inner.core.tls.is_some());
     }
 
     #[cfg(feature = "rustls")]
@@ -165,7 +165,7 @@ mod tests {
             .add_root_certificates(&[cert])
             .build()
             .unwrap();
-        assert!(client.core.tls.is_some());
+        assert!(client.inner.core.tls.is_some());
     }
 
     #[cfg(feature = "rustls")]
@@ -179,7 +179,7 @@ mod tests {
             .min_tls_version(crate::tls::TlsVersion::Tls1_3)
             .build()
             .unwrap();
-        assert!(client.core.tls.is_some());
+        assert!(client.inner.core.tls.is_some());
     }
 
     #[cfg(feature = "rustls")]
@@ -194,7 +194,7 @@ mod tests {
             .identity(id)
             .build()
             .unwrap();
-        assert!(client.core.tls.is_some());
+        assert!(client.inner.core.tls.is_some());
     }
 
     #[cfg(feature = "rustls")]
@@ -210,7 +210,7 @@ mod tests {
             .min_tls_version(crate::tls::TlsVersion::Tls1_3)
             .build()
             .unwrap();
-        assert!(client.core.tls.is_some());
+        assert!(client.inner.core.tls.is_some());
     }
 
     #[cfg(feature = "rustls")]
@@ -221,7 +221,7 @@ mod tests {
             .danger_accept_invalid_hostnames(true)
             .build()
             .unwrap();
-        assert!(client.core.tls.is_some());
+        assert!(client.inner.core.tls.is_some());
     }
 
     #[cfg(feature = "rustls")]
@@ -237,7 +237,7 @@ mod tests {
             .danger_accept_invalid_hostnames(true)
             .build()
             .unwrap();
-        assert!(client.core.tls.is_some());
+        assert!(client.inner.core.tls.is_some());
     }
 
     #[cfg(feature = "rustls")]
@@ -251,7 +251,7 @@ mod tests {
             .danger_accept_invalid_hostnames(true)
             .build()
             .unwrap();
-        assert!(client.core.tls.is_some());
+        assert!(client.inner.core.tls.is_some());
     }
 
     #[cfg(feature = "rustls")]
@@ -262,7 +262,7 @@ mod tests {
             .tls_sni(false)
             .build()
             .unwrap();
-        let tls = client.core.tls.as_ref().unwrap();
+        let tls = client.inner.core.tls.as_ref().unwrap();
         assert!(!tls.config().enable_sni);
     }
 
@@ -274,7 +274,7 @@ mod tests {
             .danger_accept_invalid_certs()
             .build()
             .unwrap();
-        assert!(client.core.tls.is_some());
+        assert!(client.inner.core.tls.is_some());
     }
 
     #[cfg(feature = "rustls")]
@@ -284,7 +284,7 @@ mod tests {
         let client = HttpEngineLocal::<CompioRuntime, TcpConnector>::builder()
             .build()
             .unwrap();
-        assert!(client.core.tls.is_some());
+        assert!(client.inner.core.tls.is_some());
     }
 
     // ── LocalMode build() resolver path coverage ─────────────────────────
@@ -296,7 +296,7 @@ mod tests {
             .resolve("example.com", addr)
             .build()
             .unwrap();
-        assert!(client.core.resolver.is_some());
+        assert!(client.inner.core.resolver.is_some());
     }
 
     #[test]
@@ -308,7 +308,7 @@ mod tests {
             .resolve("other.com", addr2)
             .build()
             .unwrap();
-        assert!(client.core.resolver.is_some());
+        assert!(client.inner.core.resolver.is_some());
     }
 
     #[test]
@@ -317,6 +317,6 @@ mod tests {
             .no_connection_reuse()
             .build()
             .unwrap();
-        assert!(client.core.no_connection_reuse);
+        assert!(client.inner.core.no_connection_reuse);
     }
 }

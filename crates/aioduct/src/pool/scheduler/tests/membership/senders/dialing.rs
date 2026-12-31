@@ -45,12 +45,12 @@ fn tokio_balanced_dial_future_is_send() {
     fn assert_send(_: impl Send) {}
 
     let client = crate::TokioClient::new();
-    let (mut dials, mut active) = client.core.pool.reserve_tcp(&key()).unwrap();
+    let (mut dials, mut active) = client.inner.core.pool.reserve_tcp(&key()).unwrap();
     let uri = "https://service.test/".parse().unwrap();
-    assert_send(client.dial_balanced(
+    assert_send(client.inner.dial_balanced(
         &mut dials,
         &mut active,
-        deadline(&client.core.pool),
+        deadline(&client.inner.core.pool),
         &uri,
         None,
     ));

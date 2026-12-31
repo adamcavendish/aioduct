@@ -203,7 +203,13 @@ macro_rules! churn_case {
                         .await
                 };
                 crate::timeout::race_deadline(
-                    burst::<$rt, _, _, _>(&client.core.pool, send, release, &closed, $coalescing),
+                    burst::<$rt, _, _, _>(
+                        &client.inner.core.pool,
+                        send,
+                        release,
+                        &closed,
+                        $coalescing,
+                    ),
                     $rt::sleep(TEST_TIMEOUT),
                 )
                 .await

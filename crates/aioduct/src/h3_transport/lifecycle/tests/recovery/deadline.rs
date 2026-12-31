@@ -258,7 +258,7 @@ fn shared_endpoint<R, C>(
     client: &crate::HttpEngine<R, C>,
     addr: std::net::SocketAddr,
 ) -> &crate::quic::QuicEndpoint {
-    let Some(crate::h3_transport::Endpoints::Shared(endpoints)) = &client.h3_endpoint else {
+    let Some(crate::h3_transport::Endpoints::Shared(endpoints)) = &client.inner.h3_endpoint else {
         panic!("expected shared H3 endpoint")
     };
     endpoints.for_addr(addr).unwrap()

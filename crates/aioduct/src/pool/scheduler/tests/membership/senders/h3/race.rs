@@ -73,7 +73,7 @@ impl Pair {
     }
 
     fn endpoints(&self) -> &Endpoints {
-        self.service.client.h3_endpoint.as_ref().unwrap()
+        self.service.client.inner.h3_endpoint.as_ref().unwrap()
     }
 
     async fn connect(

@@ -15,9 +15,7 @@ use crate::body::BoxBodySend;
 use crate::h3_transport::{
     self, DialTarget, Endpoints, H3Acquisition, H3ReplayEvidence, replay_evidence,
 };
-use crate::observer::{
-    AttemptObserver, ConnectionAcquisitionPhase, ConnectionObservationOwner, Observer,
-};
+use crate::observer::{AttemptObserver, ConnectionAcquisitionPhase, ConnectionObservationOwner};
 use crate::pool::{
     ActiveReservation, DialCandidates, PoolKey, PooledConnection, RejectedAlias, RetryPeers,
     TcpAdmission, TcpReuse,
@@ -39,7 +37,7 @@ use super::super::request_replay::ReplayableRequestHead;
 use super::super::service_binding::{ServiceBindingCandidate, should_propagate_candidate_error};
 use super::super::{
     AttemptTimeouts, BodyReplayability, ConnectionDeadline, DispatchDeadline,
-    FreshConnectionRequired, HttpEngineCore, HttpEngineSend, RetryAfterReceipt,
+    FreshConnectionRequired, HttpEngineCore, HttpEngineInnerSend, RetryAfterReceipt,
 };
 use super::{DirectRoute, DispatchOutcome};
 
@@ -196,7 +194,7 @@ pub(super) enum ServiceBindingH3Attempt {
 }
 
 /// Inputs for attempting one `Quic` [`ServiceBindingCandidate`] via
-/// [`HttpEngineSend::try_establish_service_binding_h3_candidate`].
+/// [`HttpEngineInnerSend::try_establish_service_binding_h3_candidate`].
 pub(super) struct ServiceBindingH3Context<'a> {
     pub(super) candidate: &'a ServiceBindingCandidate,
     pub(super) answer: &'a ServiceBindingAnswer,
@@ -212,7 +210,7 @@ pub(super) struct ServiceBindingH3Context<'a> {
 }
 
 /// Inputs for sending a request over an acquired HTTP/3 connection via
-/// [`HttpEngineSend::send_acquired_h3`].
+/// [`HttpEngineInnerSend::send_acquired_h3`].
 pub(super) struct SendAcquiredH3Context<'a> {
     pub(super) pool_key: PoolKey,
     pub(super) alt_svc_match_key: Option<&'a PoolKey>,
@@ -234,8 +232,8 @@ pub(super) struct SendAcquiredH3Context<'a> {
     pub(super) capture_cache_request_time: bool,
 }
 
-struct H3ServiceBindingDialer<'a, R, C, O> {
-    engine: &'a HttpEngineSend<R, C, O>,
+struct H3ServiceBindingDialer<'a, R, C> {
+    engine: &'a HttpEngineInnerSend<R, C>,
     candidate: &'a ServiceBindingCandidate,
     cand_key: &'a PoolKey,
     alt_match_key: Option<&'a PoolKey>,
@@ -247,7 +245,7 @@ struct H3ServiceBindingDialer<'a, R, C, O> {
     pool_miss_recorded: &'a mut bool,
 }
 
-impl<R: RuntimePoll, C: ConnectorSend, O: Observer> H3ServiceBindingDialer<'_, R, C, O> {
+impl<R: RuntimePoll, C: ConnectorSend> H3ServiceBindingDialer<'_, R, C> {
     fn route_is_current(&self) -> bool {
         if self.candidate.is_alt_svc
             && let Some(match_key) = self.alt_match_key
@@ -275,11 +273,10 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> H3ServiceBindingDialer<'_, R
     }
 }
 
-impl<R, C, O> ServiceBindingDialer<R> for H3ServiceBindingDialer<'_, R, C, O>
+impl<R, C> ServiceBindingDialer<R> for H3ServiceBindingDialer<'_, R, C>
 where
     R: RuntimePoll,
     C: ConnectorSend,
-    O: Observer,
 {
     type Outcome = ServiceBindingH3Attempt;
 
@@ -451,7 +448,7 @@ where
     }
 }
 
-impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
+impl<R: RuntimePoll, C: ConnectorSend> HttpEngineInnerSend<R, C> {
     /// Attempt to establish (or reuse) an HTTP/3 connection for one RFC 9460
     /// `Quic` candidate across Additional glue, `A`/`AAAA`, and IP hints.
     pub(super) fn try_establish_service_binding_h3_candidate<'a>(

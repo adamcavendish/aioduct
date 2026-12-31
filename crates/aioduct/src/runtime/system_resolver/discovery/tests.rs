@@ -400,14 +400,17 @@ mod contract {
                                 .unwrap();
                             let uri = "https://localhost/".parse().unwrap();
                             let _active = client
+                                .inner
                                 .discover(&uri, Default::default())
                                 .await
                                 .unwrap()
                                 .unwrap();
                             let release = started.recv().await.unwrap();
                             for _ in 0..100 {
-                                let result =
-                                    client.discover(&uri, Default::default()).now_or_never();
+                                let result = client
+                                    .inner
+                                    .discover(&uri, Default::default())
+                                    .now_or_never();
                                 assert!(matches!(result, Some(Ok(Some(_)))));
                             }
                             assert!(started.is_empty());
@@ -425,7 +428,7 @@ mod contract {
                                 .client_side_load_balancing(Default::default())
                                 .$build()
                                 .unwrap();
-                            stall_pair(client.core.resolver.as_deref().unwrap()).await
+                            stall_pair(client.inner.core.resolver.as_deref().unwrap()).await
                         })
                         .unwrap();
                         check_closed(stalled);
@@ -442,12 +445,14 @@ mod contract {
                         let first = build();
                         let clone = first.clone();
                         let second = build();
-                        let (answers, release) =
-                            block_on(stall(first.core.resolver.as_deref().unwrap(), query()));
+                        let (answers, release) = block_on(stall(
+                            first.inner.core.resolver.as_deref().unwrap(),
+                            query(),
+                        ));
                         drop(answers);
                         drop(first);
-                        let shared = clone.core.resolver.as_ref().unwrap();
-                        let independent = second.core.resolver.as_ref().unwrap();
+                        let shared = clone.inner.core.resolver.as_ref().unwrap();
+                        let independent = second.inner.core.resolver.as_ref().unwrap();
                         assert_waits_for_original(
                             shared
                                 .resolve_endpoints(short_query())
@@ -483,6 +488,7 @@ mod contract {
                         let release = client.drive_for_test(async {
                             let _active = client
                                 .inner()
+                                .inner
                                 .discover(&uri, Default::default())
                                 .await
                                 .unwrap()
@@ -500,7 +506,7 @@ mod contract {
                             .$build()
                             .unwrap();
                         let client = $blocking::new(inner).unwrap();
-                        let resolver = client.inner().core.resolver.as_deref().unwrap();
+                        let resolver = client.inner().inner.core.resolver.as_deref().unwrap();
                         let stalled = client.drive_for_test(stall_pair(resolver));
                         drop(client);
                         check_closed(stalled);

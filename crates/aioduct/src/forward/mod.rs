@@ -718,11 +718,8 @@ enum ForwardH3Policy {
     Enabled,
 }
 
-struct PreparedForwardRequest<'a, R, C, O, M: ExecutionMode>
-where
-    O: crate::observer::Observer,
-{
-    client: &'a HttpEngine<R, C, O, M>,
+struct PreparedForwardRequest<'a, R, C, M: ExecutionMode> {
+    client: &'a crate::client::HttpEngineInner<R, C, M>,
     request: http::Request<M::BoxBody>,
     full_uri: Uri,
     protocol_hint: ProtocolHint,
@@ -733,8 +730,7 @@ where
     first_byte_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
     sign_final_request: bool,
-    observation_disabled: bool,
-    observation_context: Option<O::Context>,
+    observation: Option<crate::observer::RequestObservationHandle>,
 }
 
 struct ForwardResponseFinalizer<M: ExecutionMode> {
@@ -877,7 +873,7 @@ where
         mut self,
         h3_policy: ForwardH3Policy,
         box_body: impl FnOnce(TrailerSanitizedBody<B>) -> M::BoxBody,
-    ) -> Result<PreparedForwardRequest<'a, R, C, O, M>, AioductError>
+    ) -> Result<PreparedForwardRequest<'a, R, C, M>, AioductError>
     where
         M: BoxRuntimeBody<R>,
     {
@@ -955,6 +951,7 @@ where
             // Unix sockets are cleartext even for HTTPS URIs. Check the negotiated
             // preference before HTTPS normalization, but not a fixed egress.
             self.client
+                .inner
                 .core
                 .validate_h2c_transport(self.protocol_hint)?;
         }
@@ -974,16 +971,29 @@ where
         if body_replayability == BodyReplayability::OneShot {
             request.extensions_mut().insert(FreshConnectionRequired);
         }
-        self.client.core.apply_automatic_content_digest(
-            self.client.core.automatic_content_digest,
+        self.client.inner.core.apply_automatic_content_digest(
+            self.client.inner.core.automatic_content_digest,
             request.headers_mut(),
             &crate::digest_fields::ContentDigestBody::Unavailable,
         )?;
 
         let request_method = request.method().clone();
-        let timeout = self.timeout.or(self.client.core.timeout);
+        let timeout = self.timeout.or(self.client.inner.core.timeout);
+        let observation = if self.observation_disabled {
+            None
+        } else {
+            crate::observer::RequestObservationHandle::new_with_precision(
+                &*self.client.observer,
+                self.client.inner.timing_precision,
+                crate::observer::RequestInfo {
+                    method: &request_method,
+                    initial_uri: &full_uri,
+                },
+                self.observation_context,
+            )
+        };
         Ok(PreparedForwardRequest {
-            client: self.client,
+            client: &self.client.inner,
             request,
             full_uri,
             protocol_hint: plan.protocol_hint(),
@@ -1000,12 +1010,11 @@ where
             timeout,
             connect_timeout: self
                 .connect_timeout
-                .or(self.client.default_connect_timeout()),
+                .or(self.client.inner.default_connect_timeout()),
             first_byte_timeout: self.first_byte_timeout,
             write_timeout: self.write_timeout,
             sign_final_request: self.sign_final_request,
-            observation_disabled: self.observation_disabled,
-            observation_context: self.observation_context,
+            observation,
         })
     }
 }

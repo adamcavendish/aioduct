@@ -683,7 +683,7 @@ async fn exact_h2_return_from_a_second_sender_is_terminal() {
         .build()
         .unwrap();
     for connection in connections {
-        engine.core.pool.checkin(key.clone(), connection);
+        engine.inner.core.pool.checkin(key.clone(), connection);
     }
     let error: AioductError = engine
         .post(&url)
@@ -757,7 +757,7 @@ async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
         ProtocolHint::Auto,
         ProxyRoute::DIRECT,
     );
-    engine.core.pool.checkin(pool_key, pooled);
+    engine.inner.core.pool.checkin(pool_key, pooled);
 
     let stream = futures_util::stream::iter([Ok::<_, crate::AioductError>(
         hyper::body::Frame::data(bytes::Bytes::from_static(b"one-shot-upload")),
@@ -780,6 +780,7 @@ async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
     .unwrap();
     let attempt_observer = observation.attempt_observer().unwrap();
     let response = engine
+        .inner
         .execute_single(
             request,
             crate::client::ExecuteSingleContext {
@@ -787,7 +788,7 @@ async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
                 protocol_hint: ProtocolHint::Auto,
                 replay_body: None,
                 timeouts: crate::client::AttemptTimeouts::with_clock(
-                    engine.core.clock.clock_for_runtime::<TokioRuntime>(),
+                    engine.inner.core.clock.clock_for_runtime::<TokioRuntime>(),
                     Some(std::time::Duration::from_secs(5)),
                     None,
                 ),
@@ -840,10 +841,11 @@ async fn version_fallback_redials_with_http11_when_the_borrowed_sender_goes_stal
         format!("h3=\":{}\"", quic.port()).parse().unwrap(),
     );
     engine
+        .inner
         .core
         .cache_alt_svc(&uri, &advertisement, std::time::Duration::ZERO);
     let auto = PoolKey::new(http::uri::Scheme::HTTPS, uri.authority().unwrap().clone());
-    engine.core.pool.checkin(auto, pooled);
+    engine.inner.core.pool.checkin(auto, pooled);
 
     let response = engine.get(&url).unwrap().send().await.unwrap();
     assert_eq!(response.version(), http::Version::HTTP_11);
