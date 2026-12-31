@@ -33,7 +33,7 @@ use crate::runtime::RuntimePoll;
 
 /// Maximum consecutive `EINTR` retries before bubbling up the error.
 #[cfg(all(feature = "http3", feature = "rustls"))]
-const MAX_EINTR_RETRIES: usize = 8;
+pub(super) const MAX_EINTR_RETRIES: usize = 8;
 
 /// Maximum consecutive `WouldBlock` -> immediately-ready retries inside a
 /// single `poll_send` call before yielding to the executor.
@@ -233,6 +233,13 @@ pub fn wrap_h3_udp_socket<R: RuntimePoll>(socket: UdpSocket) -> io::Result<Box<d
     if is_tokio_runtime::<R>() {
         return Ok(Box::new(TokioUdpSocket::from_std(socket)?));
     }
+    wrap_async_io_udp_socket(socket)
+}
+
+/// Wrap a standard OS [`std::net::UdpSocket`] with `async-io` for non-Tokio
+/// poll runtimes and custom non-Compio local runtimes.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) fn wrap_async_io_udp_socket(socket: UdpSocket) -> io::Result<Box<dyn H3UdpSocket>> {
     Ok(Box::new(AsyncIoUdpSocket::from_std(socket)?))
 }
 
