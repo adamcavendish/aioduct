@@ -494,6 +494,8 @@ pub(crate) mod sealed {
             + 'static;
         #[cfg(not(target_arch = "wasm32"))]
         type H1Returns: Clone + Default;
+        #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+        type H3Endpoints: Clone;
         #[cfg(all(feature = "tower", not(target_arch = "wasm32")))]
         type TowerConnectorSlot: Clone;
         #[cfg(not(target_arch = "wasm32"))]
@@ -583,6 +585,12 @@ pub(crate) mod sealed {
             future: crate::runtime::SendServiceBindingFuture,
         ) -> Self::ServiceBindingFuture;
 
+        #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+        fn h3_admission_family(
+            endpoints: &Self::H3Endpoints,
+            preference: crate::AddressFamily,
+        ) -> crate::AddressFamily;
+
         #[cfg(not(target_arch = "wasm32"))]
         async fn upgrade_response(
             response: http::Response<crate::response::ResponseBody<Self>>,
@@ -604,6 +612,8 @@ pub(crate) mod sealed {
         type ServiceBindingFuture = crate::runtime::SendServiceBindingFuture;
         #[cfg(not(target_arch = "wasm32"))]
         type H1Returns = crate::client::SendH1Returns;
+        #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+        type H3Endpoints = crate::h3_transport::Endpoints;
         #[cfg(all(feature = "tower", not(target_arch = "wasm32")))]
         type TowerConnectorSlot = crate::connector::TowerConnectorSendSlot;
         #[cfg(not(target_arch = "wasm32"))]
@@ -736,6 +746,15 @@ pub(crate) mod sealed {
             future
         }
 
+        #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+        #[inline]
+        fn h3_admission_family(
+            endpoints: &Self::H3Endpoints,
+            preference: crate::AddressFamily,
+        ) -> crate::AddressFamily {
+            endpoints.admission_family(preference)
+        }
+
         #[cfg(not(target_arch = "wasm32"))]
         async fn upgrade_response(
             mut response: http::Response<crate::response::ResponseBody<Self>>,
@@ -758,6 +777,8 @@ pub(crate) mod sealed {
         type ServiceBindingFuture = crate::runtime::LocalServiceBindingFuture;
         #[cfg(not(target_arch = "wasm32"))]
         type H1Returns = crate::client::LocalH1Returns;
+        #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+        type H3Endpoints = crate::h3_transport::LocalEndpoints;
         #[cfg(all(feature = "tower", not(target_arch = "wasm32")))]
         type TowerConnectorSlot = crate::connector::TowerConnectorLocalSlot;
         #[cfg(not(target_arch = "wasm32"))]
@@ -892,6 +913,15 @@ pub(crate) mod sealed {
             future: crate::runtime::SendServiceBindingFuture,
         ) -> Self::ServiceBindingFuture {
             future
+        }
+
+        #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+        #[inline]
+        fn h3_admission_family(
+            endpoints: &Self::H3Endpoints,
+            preference: crate::AddressFamily,
+        ) -> crate::AddressFamily {
+            endpoints.admission_family(preference)
         }
 
         #[cfg(not(target_arch = "wasm32"))]

@@ -283,7 +283,7 @@ fn validate_http3_support<B>(
         ))
     }
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    if core.h3_endpoint.is_none() {
+    if !core.h3_enabled {
         Err(AioductError::Unsupported(
             "HTTP/3 requires a client configured with http3(true) or alt_svc_h3(true)".to_owned(),
         ))
@@ -1048,7 +1048,7 @@ pub(crate) mod fuzz_harness {
             #[cfg(feature = "rustls")]
             tls: None,
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            h3_endpoint: None,
+            h3_enabled: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             prefer_h3: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]

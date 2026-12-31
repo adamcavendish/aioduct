@@ -131,7 +131,7 @@ impl Service {
         let TcpAdmission::Dial(mut dials, mut active) = next(self.pool(), &self.key).await else {
             panic!("expected a fresh H3 dial");
         };
-        let endpoints = self.client.core.h3_endpoint.as_ref().unwrap();
+        let endpoints = self.client.h3_endpoint.as_ref().unwrap();
         assert_eq!(
             matches!(endpoints, Endpoints::Exclusive(_)),
             self.pool().has_physical_limit()
@@ -230,7 +230,7 @@ async fn tokio_managed_h3_expired_setup_cannot_claim_the_first_exchange() {
     let (deadline, expire) = dial_deadline();
     let (result, _peer) = join(
         h3_transport::connect_h3_addrs::<TokioRuntime>(
-            service.client.core.h3_endpoint.as_ref().unwrap(),
+            service.client.h3_endpoint.as_ref().unwrap(),
             &mut dials,
             &mut active,
             DialTarget {
@@ -264,7 +264,7 @@ async fn tokio_h3_withdrawal_during_route_check_reselects_before_quic() {
             panic!("expected a fresh H3 dial");
         };
         let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
-            service.client.core.h3_endpoint.as_ref().unwrap(),
+            service.client.h3_endpoint.as_ref().unwrap(),
             &mut dials,
             &mut active,
             DialTarget {
@@ -296,7 +296,7 @@ async fn tokio_h3_dial_cannot_spend_a_reservation_on_another_address() {
     };
     let other = SocketAddr::from(([127, 0, 0, 2], service.a.address.port()));
     let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
-        service.client.core.h3_endpoint.as_ref().unwrap(),
+        service.client.h3_endpoint.as_ref().unwrap(),
         &mut dials,
         &mut active,
         DialTarget {
@@ -645,7 +645,7 @@ async fn tokio_h3_parked_handshake_wakes_on_removal_or_shortened_cutoff() {
             service.a.address.port(),
         ))];
         let dial = h3_transport::connect_h3_addrs::<TokioRuntime>(
-            service.client.core.h3_endpoint.as_ref().unwrap(),
+            service.client.h3_endpoint.as_ref().unwrap(),
             &mut dials,
             &mut active,
             DialTarget {

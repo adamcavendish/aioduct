@@ -1222,6 +1222,12 @@ impl fmt::Debug for LocalQuicConnection {
 
 #[allow(dead_code)] // Consumed by thread-local HTTP/3 transport and local QUIC unit tests.
 impl LocalQuicConnection {
+    /// Borrow the mode-independent [`QuicConnection`] handle backing stream
+    /// operations and protocol state.
+    pub(crate) fn as_quic(&self) -> &QuicConnection {
+        &self.inner
+    }
+
     /// Return the connection driver's lifecycle tracker.
     pub(crate) fn driver(&self) -> &Driver {
         self.inner.driver()

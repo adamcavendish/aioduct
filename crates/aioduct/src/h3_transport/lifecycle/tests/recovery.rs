@@ -306,7 +306,7 @@ async fn partial_headers<R: RuntimePoll>(end: OpeningEnd) {
                 within::<R, _>(peer.closed()).await,
                 ServerConnectionError::TimedOut
             ));
-            within::<R, _>(lifecycle.tasks.drained()).await;
+            within::<R, _>(lifecycle.core.tasks.drained()).await;
         } else {
             peer.close(code, b"connection-wide");
         }
@@ -330,9 +330,9 @@ async fn partial_headers<R: RuntimePoll>(end: OpeningEnd) {
         }
         assert_original(*b_request, &unsent_uri, &b_identity, &b_polls).await;
         assert_eq!(a_polls.load(Ordering::SeqCst), 0);
-        within::<R, _>(lifecycle.tasks.drained()).await;
+        within::<R, _>(lifecycle.core.tasks.drained()).await;
         assert!(!pooled.is_ready());
-        let outcome = within::<R, _>(lifecycle.driver.terminated()).await;
+        let outcome = within::<R, _>(lifecycle.core.driver.terminated()).await;
         let DriverTermination::Finished(Some(exit)) = &*outcome else {
             panic!("unexpected driver outcome: {outcome:?}");
         };

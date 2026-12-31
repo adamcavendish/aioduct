@@ -351,7 +351,7 @@ fn build_empty_core() -> HttpEngineCore<()> {
         #[cfg(feature = "rustls")]
         tls: None,
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        h3_endpoint: None,
+        h3_enabled: false,
         #[cfg(all(feature = "http3", feature = "rustls"))]
         prefer_h3: false,
         #[cfg(all(feature = "http3", feature = "rustls"))]

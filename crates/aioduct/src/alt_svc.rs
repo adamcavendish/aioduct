@@ -47,10 +47,10 @@ impl RequestTime {
         Ok(response)
     }
 
-    pub(crate) fn record(
+    pub(crate) fn record<B>(
         started: Option<Instant>,
         now: fn() -> Instant,
-        response: &mut crate::Response,
+        response: &mut crate::Response<B>,
     ) {
         if let Some(started) = started
             && response.headers().contains_key(http::header::ALT_SVC)

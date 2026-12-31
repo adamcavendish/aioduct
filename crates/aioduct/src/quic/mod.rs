@@ -91,6 +91,8 @@ pub(crate) use stream::{
     FinishRejection, QuicChunk, QuicRecvStream, QuicSendStream, QuicStopped, ReadRejection,
     WriteRejection,
 };
+#[cfg(all(test, feature = "compio", feature = "http3", feature = "rustls"))]
+pub(crate) use udp::wrap_async_io_udp_socket;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub use udp::wrap_h3_udp_socket;
 pub use udp_api::{

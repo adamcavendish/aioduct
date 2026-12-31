@@ -9,6 +9,8 @@ use std::net::{IpAddr, SocketAddr};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use std::pin::pin;
 #[cfg(all(feature = "http3", feature = "rustls"))]
+use std::rc::Rc;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::sync::Arc;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use std::task::Poll;
@@ -16,7 +18,7 @@ use std::task::Poll;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::AddressFamily;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::body::BoxBodySend;
+use crate::body::{BoxBodyLocal, BoxBodySend};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::client::DispatchDeadline;
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -26,17 +28,21 @@ use crate::endpoint_discovery::membership::canonical_address;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::error::{AioductError, NoEndpointsReason};
 #[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::mode::{ExecutionMode, LocalMode, SendMode};
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::observer::{ConnectionObservationOwner, TransportKind};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::pool::{ActiveReservation, BalancedDial, DialCandidates, PooledConnection};
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::quic::{H3UdpSocketFactory, QuicConnection};
-#[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::runtime::RuntimePoll;
+use crate::quic::{H3UdpSocketFactory, LocalQuicConnection, QuicConnection};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::runtime::task_group::TaskGroup;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
 mod admission;
+#[cfg(all(test, feature = "compio", feature = "http3", feature = "rustls"))]
+mod compio_tests;
 mod connection;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 mod control_sync;
@@ -48,9 +54,9 @@ pub(crate) mod error;
 pub(crate) mod fuzz_harness;
 mod handshake;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use endpoint::SharedEndpoints;
-#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) use endpoint::UdpBindOptions;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use endpoint::{LocalSharedEndpoints, SharedEndpoints};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use handshake::finish_connect;
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -74,20 +80,37 @@ pub(crate) mod test_peer;
 
 #[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
 pub(crate) use request::send_on_h3;
+#[cfg(all(test, feature = "compio", feature = "http3", feature = "rustls"))]
+#[allow(unused_imports)] // Consumed by compio HTTP/3 transport tests.
+pub(crate) use request::send_on_h3_local;
 #[cfg(all(feature = "http3", feature = "rustls"))]
+#[allow(unused_imports)] // `send_request*_local` consumed by LocalMode dispatch & tests.
 pub(crate) use request::{
     H3ReplayEvidence, H3SendOutcome, connection_is_unusable, is_endpoint_failure, replay_evidence,
-    send_request, send_request_pooled,
+    send_request, send_request_local, send_request_pooled, send_request_pooled_local,
 };
+#[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
+pub(crate) use transport_impl::connect_h3;
+#[cfg(all(test, feature = "compio", feature = "http3", feature = "rustls"))]
+#[allow(unused_imports)] // Consumed by compio HTTP/3 transport tests.
+pub(crate) use transport_impl::connect_h3_local;
 #[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
 use transport_impl::prepare_h3_with_group;
+#[cfg(all(
+    test,
+    any(feature = "tokio", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
+pub(crate) use transport_impl::quic_client_config;
 #[cfg(all(feature = "http3", feature = "rustls"))]
+#[allow(unused_imports)]
+// `Local*` and `connect_h3_addrs_local` consumed by LocalMode dispatch & tests.
 pub(crate) use transport_impl::{
     DialTarget, Endpoints, ExclusiveConfig, H3Acquisition, H3Connection, H3SendRequest,
-    connect_h3_addrs, permits_tcp_fallback, transport_addr, validate_sni_for_host,
+    LocalEndpoints, LocalExclusiveConfig, connect_h3_addrs, connect_h3_addrs_local,
+    permits_tcp_fallback, transport_addr, validate_sni_for_host,
 };
-#[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
-pub(crate) use transport_impl::{connect_h3, quic_client_config};
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 mod transport_impl {
@@ -95,66 +118,205 @@ mod transport_impl {
 
     pub(crate) type H3SendRequest = connection::H3ClientSender;
 
-    pub(crate) struct H3Connection {
+    pub(crate) struct H3Connection<B = BoxBodySend> {
         pub(super) send_request: ownership::Sender,
         pub(super) admission: admission::Admission,
         pub(super) control_sync: control_sync::ControlSync,
-        pub(super) lifecycle: Arc<lifecycle::Lifecycle>,
-        #[cfg(all(test, feature = "tokio"))]
+        pub(super) lifecycle: lifecycle::LifecycleHandle<B>,
+        #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
         pub(super) active_streams: Arc<std::sync::atomic::AtomicUsize>,
-        #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
+        #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
         peer_settings_ready: Arc<control_sync::SignalEvent>,
     }
 
-    impl H3Connection {
+    impl<B> H3Connection<B> {
         fn new(
             send_request: H3SendRequest,
             admission: admission::Admission,
-            lifecycle: Arc<lifecycle::Lifecycle>,
+            lifecycle: lifecycle::LifecycleHandle<B>,
         ) -> Self {
-            #[cfg(all(test, feature = "tokio"))]
+            #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
             let active_streams = send_request.active_streams_counter();
-            #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
+            #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
             let peer_settings_ready = send_request.peer_settings_ready();
             let control_sync = send_request.control_sync();
             Self {
-                send_request: lifecycle.requests.sender(send_request),
+                send_request: lifecycle.core.requests.sender(send_request),
                 admission,
                 control_sync,
                 lifecycle,
-                #[cfg(all(test, feature = "tokio"))]
+                #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
                 active_streams,
-                #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
+                #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
                 peer_settings_ready,
             }
         }
 
         pub(crate) fn is_ready(&self) -> bool {
-            !self.lifecycle.tasks.is_closing() && self.send_request.is_ready()
+            !self.lifecycle.core.tasks.is_closing() && self.send_request.is_ready()
         }
 
-        pub(crate) fn admission_closed(&self) -> impl std::future::Future<Output = ()> + use<> {
+        pub(crate) fn admission_closed(&self) -> impl std::future::Future<Output = ()> + use<B> {
             self.admission.clone().closed()
         }
 
-        #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
+        #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
         pub(super) async fn wait_peer_settings(&self) {
             self.peer_settings_ready.wait().await;
         }
     }
 
-    impl Clone for H3Connection {
+    impl<B> Clone for H3Connection<B> {
         fn clone(&self) -> Self {
             Self {
                 send_request: self.send_request.clone(),
                 admission: self.admission.clone(),
                 control_sync: self.control_sync.clone(),
                 lifecycle: self.lifecycle.clone(),
-                #[cfg(all(test, feature = "tokio"))]
+                #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
                 active_streams: Arc::clone(&self.active_streams),
-                #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
+                #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
                 peer_settings_ready: Arc::clone(&self.peer_settings_ready),
             }
+        }
+    }
+
+    pub(super) trait H3TransportMode: ExecutionMode {
+        type QuicConn: lifecycle::AsQuicConnection;
+
+        fn attach_activated(
+            connection: &Self::QuicConn,
+            pooled: PooledConnection<Self::BoxBody>,
+            driver: connection::H3ClientDriver,
+            lifecycle: lifecycle::LifecycleHandle<Self::BoxBody>,
+        ) -> Result<Option<PooledConnection<Self::BoxBody>>, AioductError>;
+    }
+
+    fn build_activated_driver<B: 'static>(
+        mut pooled: PooledConnection<B>,
+        driver: connection::H3ClientDriver,
+        lifecycle: lifecycle::LifecycleHandle<B>,
+        driver_conn: QuicConnection,
+    ) -> Result<Option<(PooledConnection<B>, impl Future<Output = ()> + use<B>)>, AioductError>
+    {
+        let quic_driver = lifecycle.core.driver.clone();
+        let driver_task = lifecycle.core.tasks.track_with(|| {
+            // Struct field drop order is declaration order even when the
+            // attached future is dropped while still `Unresumed` before
+            // its first poll: `Drop::drop` runs first (draining any
+            // already-buffered peer `GOAWAY` or protocol error before
+            // finalizing `outcome` and closing QUIC), and THEN `driver`
+            // drops (`ControlSendGuard` and `control_sync.finish()`).
+            struct ActivatedDriver<B> {
+                outcome: Option<lifecycle::DriverOutcome<B>>,
+                driver: connection::H3ClientDriver,
+            }
+
+            impl<B> Drop for ActivatedDriver<B> {
+                fn drop(&mut self) {
+                    if let Some(outcome) = self.outcome.take() {
+                        let fallback = outcome.cancel_cause();
+                        let cause = if std::thread::panicking() {
+                            self.driver.close_admission_without_drain(fallback)
+                        } else {
+                            self.driver.finalize_terminal(fallback)
+                        };
+                        outcome.finish(cause);
+                    }
+                }
+            }
+
+            // Only emit `Established` and arm `DriverOutcome` once the
+            // task slot is reserved in the group; a concurrent retirement
+            // before this point must drop `HandshakeGuard` cleanly with
+            // `H3_NO_ERROR` and zero `Established`/`Closed` callbacks.
+            pooled.observe_established();
+            let metrics = std::sync::Arc::clone(&pooled.metrics);
+            let mut activated = ActivatedDriver {
+                outcome: Some(lifecycle.driver(metrics, driver_conn)),
+                driver,
+            };
+            async move {
+                let result = lifecycle::until_driver_ends(
+                    &quic_driver,
+                    poll_fn(|cx| activated.driver.poll_drive(cx)),
+                )
+                .await
+                .unwrap_or_else(|driver_err| {
+                    // If the QUIC driver reported termination first, run
+                    // one bounded non-blocking drain and drive `Admission`
+                    // to `Terminal` (preserving buffered GOAWAY, protocol
+                    // violations, `local_close`, and any already-decoded
+                    // peer QUIC close reason) before `outcome.finish` and
+                    // `driver` drop wake `ControlSync` waiters.
+                    let close_reason = activated
+                        .outcome
+                        .as_ref()
+                        .and_then(lifecycle::DriverOutcome::connection_close_reason);
+                    activated
+                        .driver
+                        .finalize_terminal(lifecycle::established_driver_cause(
+                            driver_err,
+                            close_reason,
+                        ))
+                });
+                if let Some(outcome) = activated.outcome.take() {
+                    outcome.finish(result);
+                }
+                drop(activated);
+            }
+        });
+        let Some(driver_task) = driver_task else {
+            if lifecycle.core.tasks.retired_by_pool() {
+                return Ok(None);
+            }
+            let error = lifecycle::connection_error(
+                lifecycle.cause().unwrap_or_else(lifecycle::driver_lost),
+            );
+            pooled.metrics.observe_establishment_failed(&error);
+            return Err(error);
+        };
+        pooled.task_group = Some(lifecycle.core.tasks.clone());
+        Ok(Some((pooled, driver_task)))
+    }
+
+    impl H3TransportMode for SendMode {
+        type QuicConn = QuicConnection;
+
+        fn attach_activated(
+            connection: &QuicConnection,
+            pooled: PooledConnection<BoxBodySend>,
+            driver: connection::H3ClientDriver,
+            lifecycle: lifecycle::LifecycleHandle<BoxBodySend>,
+        ) -> Result<Option<PooledConnection<BoxBodySend>>, AioductError> {
+            let Some((pooled, driver_task)) =
+                build_activated_driver(pooled, driver, lifecycle, connection.clone())?
+            else {
+                return Ok(None);
+            };
+            // Attach HTTP/3 supervision directly onto the connection's single
+            // unified QUIC driver task (no second background task per connection).
+            connection.attach_driver_task(Box::pin(driver_task));
+            Ok(Some(pooled))
+        }
+    }
+
+    impl H3TransportMode for LocalMode {
+        type QuicConn = LocalQuicConnection;
+
+        fn attach_activated(
+            connection: &LocalQuicConnection,
+            pooled: PooledConnection<BoxBodyLocal>,
+            driver: connection::H3ClientDriver,
+            lifecycle: lifecycle::LifecycleHandle<BoxBodyLocal>,
+        ) -> Result<Option<PooledConnection<BoxBodyLocal>>, AioductError> {
+            let Some((pooled, driver_task)) =
+                build_activated_driver(pooled, driver, lifecycle, connection.as_quic().clone())?
+            else {
+                return Ok(None);
+            };
+            connection.attach_driver_task(Box::pin(driver_task));
+            Ok(Some(pooled))
         }
     }
 
@@ -166,7 +328,7 @@ mod transport_impl {
     {
         let handshake = lifecycle::HandshakeGuard::new(quic_conn);
         async move {
-            let prepared = prepare_h3_with_group::<R>(
+            let prepared = prepare_h3_with_group::<R, SendMode>(
                 handshake,
                 observation,
                 TaskGroup::default(),
@@ -181,142 +343,82 @@ mod transport_impl {
         }
     }
 
-    pub(super) struct PreparedH3Connection {
+    #[cfg(all(test, feature = "compio"))]
+    pub(crate) fn connect_h3_local<R: RuntimeLocal>(
+        quic_conn: LocalQuicConnection,
+        observation: Option<ConnectionObservationOwner>,
+    ) -> impl std::future::Future<Output = Result<PooledConnection<BoxBodyLocal>, AioductError>>
+    {
+        let handshake = lifecycle::HandshakeGuard::new(quic_conn);
+        async move {
+            let prepared = prepare_h3_with_group::<R, LocalMode>(
+                handshake,
+                observation,
+                TaskGroup::default(),
+                crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+                MonoTime::ZERO,
+            )
+            .await?;
+            match prepared.activate()? {
+                Some(pooled) => Ok(pooled),
+                None => Err(lifecycle::connection_error(lifecycle::pool_retired())),
+            }
+        }
+    }
+
+    pub(super) struct PreparedH3Connection<M: H3TransportMode = SendMode> {
         // Declare `handshake` BEFORE `driver` so dropping an unactivated
         // `PreparedH3Connection` closes QUIC with `H3_NO_ERROR` before the
         // client's outgoing control stream drops (RFC 9114 §6.2.1).
-        handshake: lifecycle::HandshakeGuard,
-        pooled: PooledConnection<BoxBodySend>,
+        handshake: lifecycle::HandshakeGuard<M::QuicConn>,
+        pooled: PooledConnection<M::BoxBody>,
         driver: connection::H3ClientDriver,
-        lifecycle: Arc<lifecycle::Lifecycle>,
-        driver_connection: QuicConnection,
+        lifecycle: lifecycle::LifecycleHandle<M::BoxBody>,
+        driver_connection: M::QuicConn,
     }
 
-    impl PreparedH3Connection {
-        pub(super) fn activate(
-            self,
-        ) -> Result<Option<PooledConnection<BoxBodySend>>, AioductError> {
+    impl<M: H3TransportMode> PreparedH3Connection<M> {
+        pub(super) fn activate(self) -> Result<Option<PooledConnection<M::BoxBody>>, AioductError> {
             let Self {
-                mut pooled,
+                pooled,
                 driver,
                 lifecycle,
                 driver_connection,
                 handshake,
             } = self;
-            let quic_driver = lifecycle.driver.clone();
-            let driver_conn_for_task = driver_connection.clone();
-            let driver_task =
-                lifecycle.tasks.track_with(|| {
-                    // Struct field drop order is declaration order even when the
-                    // attached future is dropped while still `Unresumed` before
-                    // its first poll: `Drop::drop` runs first (draining any
-                    // already-buffered peer `GOAWAY` or protocol error before
-                    // finalizing `outcome` and closing QUIC), and THEN `driver`
-                    // drops (`ControlSendGuard` and `control_sync.finish()`).
-                    struct ActivatedDriver {
-                        outcome: Option<lifecycle::DriverOutcome>,
-                        driver: connection::H3ClientDriver,
-                    }
-
-                    impl Drop for ActivatedDriver {
-                        fn drop(&mut self) {
-                            if let Some(outcome) = self.outcome.take() {
-                                let fallback = outcome.cancel_cause();
-                                let cause = if std::thread::panicking() {
-                                    self.driver.close_admission_without_drain(fallback)
-                                } else {
-                                    self.driver.finalize_terminal(fallback)
-                                };
-                                outcome.finish(cause);
-                            }
-                        }
-                    }
-
-                    // Only emit `Established` and arm `DriverOutcome` once the
-                    // task slot is reserved in the group; a concurrent retirement
-                    // before this point must drop `HandshakeGuard` cleanly with
-                    // `H3_NO_ERROR` and zero `Established`/`Closed` callbacks.
-                    pooled.observe_established();
-                    let metrics = std::sync::Arc::clone(&pooled.metrics);
-                    let mut activated = ActivatedDriver {
-                        outcome: Some(lifecycle.driver(metrics, driver_conn_for_task)),
-                        driver,
-                    };
-                    async move {
-                        let result =
-                            lifecycle::until_driver_ends(
-                                &quic_driver,
-                                poll_fn(|cx| activated.driver.poll_drive(cx)),
-                            )
-                            .await
-                            .unwrap_or_else(|driver_err| {
-                                // If the QUIC driver reported termination first, run
-                                // one bounded non-blocking drain and drive `Admission`
-                                // to `Terminal` (preserving buffered GOAWAY, protocol
-                                // violations, `local_close`, and any already-decoded
-                                // peer QUIC close reason) before `outcome.finish` and
-                                // `driver` drop wake `ControlSync` waiters.
-                                let close_reason = activated
-                                    .outcome
-                                    .as_ref()
-                                    .and_then(lifecycle::DriverOutcome::connection_close_reason);
-                                activated.driver.finalize_terminal(
-                                    lifecycle::established_driver_cause(driver_err, close_reason),
-                                )
-                            });
-                        if let Some(outcome) = activated.outcome.take() {
-                            outcome.finish(result);
-                        }
-                        drop(activated);
-                    }
-                });
-            let Some(driver_task) = driver_task else {
-                // Keep `handshake` armed so dropping it closes QUIC cleanly
-                // with `H3_NO_ERROR` instead of `H3_INTERNAL_ERROR`.
-                if lifecycle.tasks.retired_by_pool() {
-                    return Ok(None);
-                }
-                let error = lifecycle::connection_error(
-                    lifecycle.cause().unwrap_or_else(lifecycle::driver_lost),
-                );
-                pooled.metrics.observe_establishment_failed(&error);
-                return Err(error);
+            // Keep `handshake` armed across `attach_activated` so retirement or
+            // failure closes QUIC cleanly with `H3_NO_ERROR` instead of
+            // `H3_INTERNAL_ERROR`.
+            let Some(pooled) = M::attach_activated(&driver_connection, pooled, driver, lifecycle)?
+            else {
+                return Ok(None);
             };
-            // Attach HTTP/3 supervision directly onto the connection's single
-            // unified QUIC driver task (no second background task per connection).
-            driver_connection.attach_driver_task(Box::pin(driver_task));
-            pooled.task_group = Some(lifecycle.tasks.clone());
             handshake.disarm();
             Ok(Some(pooled))
         }
     }
 
-    pub(super) async fn prepare_h3_with_group<R: RuntimePoll>(
-        handshake: lifecycle::HandshakeGuard,
+    pub(super) async fn prepare_h3_with_group<R: RuntimeCompletion, M: H3TransportMode>(
+        handshake: lifecycle::HandshakeGuard<M::QuicConn>,
         observation: Option<ConnectionObservationOwner>,
         tasks: TaskGroup,
         max_field_section_size: u64,
         created_at: MonoTime,
-    ) -> Result<PreparedH3Connection, AioductError> {
-        let lifecycle = Arc::new(lifecycle::Lifecycle::new(
-            handshake.connection.driver().clone(),
-            tasks,
-        ));
+    ) -> Result<PreparedH3Connection<M>, AioductError> {
         let driver_connection = handshake.connection.clone();
+        let quic = lifecycle::AsQuicConnection::as_quic(&driver_connection);
+        let lifecycle = lifecycle::LifecycleHandle::<M::BoxBody>::new(quic.driver().clone(), tasks);
         let result = lifecycle::until_driver_ends(
-            &lifecycle.driver,
-            connection::H3ClientDriver::new(&driver_connection, max_field_section_size, R::now),
+            &lifecycle.core.driver,
+            connection::H3ClientDriver::new(quic, max_field_section_size, R::now),
         )
         .await;
         let (driver, send_request) = result
             .unwrap_or_else(|outcome| {
-                Err(lifecycle::setup_driver_cause(
-                    outcome,
-                    driver_connection.close_reason(),
-                ))
+                Err(lifecycle::setup_driver_cause(outcome, quic.close_reason()))
             })
             .map_err(|e| {
-                let e = lifecycle::prefer_driver_cause(e, &lifecycle.driver);
+                let e = lifecycle::prefer_driver_cause(e, &lifecycle.core.driver);
                 let error = lifecycle::connection_error(e);
                 if let Some(observation) = observation.as_ref() {
                     observation.establishment_failed(&error);
@@ -340,13 +442,13 @@ mod transport_impl {
     }
 
     #[derive(Clone)]
-    pub(crate) enum Endpoints {
+    pub enum Endpoints {
         Shared(Arc<SharedEndpoints>),
         Exclusive(ExclusiveConfig),
     }
 
     #[derive(Clone)]
-    pub(crate) struct ExclusiveConfig {
+    pub struct ExclusiveConfig {
         pub(super) runtime: Arc<dyn crate::quic::QuicRuntime>,
         pub(super) client: quinn_proto::ClientConfig,
         pub(super) local: Option<IpAddr>,
@@ -355,6 +457,60 @@ mod transport_impl {
         pub(super) socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
         pub(super) max_field_section_size: u64,
         pub(super) sni_enabled: bool,
+    }
+
+    #[derive(Clone)]
+    #[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
+    pub enum LocalEndpoints {
+        Shared(Rc<LocalSharedEndpoints>),
+        Exclusive(LocalExclusiveConfig),
+    }
+
+    #[derive(Clone)]
+    #[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
+    pub struct LocalExclusiveConfig {
+        pub(super) runtime: Rc<dyn crate::quic::LocalQuicRuntime>,
+        pub(super) client: quinn_proto::ClientConfig,
+        pub(super) local: Option<IpAddr>,
+        #[cfg(target_os = "linux")]
+        pub(crate) interface: Option<String>,
+        pub(super) socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
+        pub(super) max_field_section_size: u64,
+        pub(super) sni_enabled: bool,
+    }
+
+    fn validate_udp_bind_options(
+        bind: &UdpBindOptions<'_>,
+        socket_factory: Option<&Arc<dyn H3UdpSocketFactory>>,
+    ) -> Result<(), AioductError> {
+        #[cfg(target_os = "linux")]
+        if let Some(iface) = bind.interface {
+            if iface.is_empty() || iface.as_bytes().contains(&0) {
+                return Err(AioductError::InvalidConfig {
+                    field: "interface",
+                    message:
+                        "network interface name must be non-empty and must not contain NUL bytes"
+                            .to_owned(),
+                });
+            }
+            if socket_factory.is_some() {
+                return Err(AioductError::Unsupported(
+                    "HTTP/3 custom UDP socket factory cannot enforce Linux interface binding (SO_BINDTODEVICE)"
+                        .to_owned(),
+                ));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (bind, socket_factory);
+        Ok(())
+    }
+
+    fn admission_family_for(families: (bool, bool), preference: AddressFamily) -> AddressFamily {
+        match families {
+            (true, false) => AddressFamily::Ipv4Only,
+            (false, true) => AddressFamily::Ipv6Only,
+            _ => preference,
+        }
     }
 
     impl Endpoints {
@@ -385,14 +541,10 @@ mod transport_impl {
         // Discovery already applies strict DNS and bind filters. Shared UDP
         // sockets can impose an additional restriction specific to QUIC.
         pub(crate) fn admission_family(&self, preference: AddressFamily) -> AddressFamily {
-            match self.families() {
-                (true, false) => AddressFamily::Ipv4Only,
-                (false, true) => AddressFamily::Ipv6Only,
-                _ => preference,
-            }
+            admission_family_for(self.families(), preference)
         }
 
-        #[cfg(test)]
+        #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
         pub(crate) fn new<R: RuntimePoll>(
             tls: Arc<rustls::ClientConfig>,
             local: Option<IpAddr>,
@@ -408,23 +560,7 @@ mod transport_impl {
             h3_config: Option<&crate::http3::Http3Config>,
             socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
         ) -> Result<Self, AioductError> {
-            #[cfg(target_os = "linux")]
-            if let Some(iface) = bind.interface {
-                if iface.is_empty() || iface.as_bytes().contains(&0) {
-                    return Err(AioductError::InvalidConfig {
-                        field: "interface",
-                        message:
-                            "network interface name must be non-empty and must not contain NUL bytes"
-                                .to_owned(),
-                    });
-                }
-                if socket_factory.is_some() {
-                    return Err(AioductError::Unsupported(
-                        "HTTP/3 custom UDP socket factory cannot enforce Linux interface binding (SO_BINDTODEVICE)"
-                            .to_owned(),
-                    ));
-                }
-            }
+            validate_udp_bind_options(&bind, socket_factory.as_ref())?;
             let max_field_section_size = h3_config.map_or(
                 crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
                 crate::http3::Http3Config::resolved_max_field_section_size,
@@ -459,6 +595,91 @@ mod transport_impl {
         }
     }
 
+    #[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
+    impl LocalEndpoints {
+        fn max_field_section_size(&self) -> u64 {
+            match self {
+                Self::Shared(shared) => shared.max_field_section_size,
+                Self::Exclusive(config) => config.max_field_section_size,
+            }
+        }
+
+        fn sni_enabled(&self) -> bool {
+            match self {
+                Self::Shared(shared) => shared.sni_enabled,
+                Self::Exclusive(config) => config.sni_enabled,
+            }
+        }
+
+        pub(crate) fn families(&self) -> (bool, bool) {
+            match self {
+                Self::Shared(shared) => (shared.has_ipv4, shared.has_ipv6),
+                Self::Exclusive(config) => (
+                    config.local.is_none_or(|ip| ip.is_ipv4()),
+                    config.local.is_none_or(|ip| ip.is_ipv6()),
+                ),
+            }
+        }
+
+        pub(crate) fn admission_family(&self, preference: AddressFamily) -> AddressFamily {
+            admission_family_for(self.families(), preference)
+        }
+
+        #[cfg(all(test, feature = "compio"))]
+        pub(crate) fn new<R: RuntimeLocal>(
+            tls: Arc<rustls::ClientConfig>,
+            local: Option<IpAddr>,
+            finite: bool,
+        ) -> Result<Self, AioductError> {
+            Self::new_with::<R>(tls, UdpBindOptions::from_local(local), finite, None, None)
+        }
+
+        pub(crate) fn new_with<R: RuntimeLocal>(
+            tls: Arc<rustls::ClientConfig>,
+            mut bind: UdpBindOptions<'_>,
+            finite: bool,
+            h3_config: Option<&crate::http3::Http3Config>,
+            socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
+        ) -> Result<Self, AioductError> {
+            validate_udp_bind_options(&bind, socket_factory.as_ref())?;
+            let max_field_section_size = h3_config.map_or(
+                crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
+                crate::http3::Http3Config::resolved_max_field_section_size,
+            );
+            let sni_enabled = tls.enable_sni;
+            let client = quic_client_config_with(tls, h3_config)?;
+            bind.local = bind.local.map(|ip| ip.to_canonical());
+            let runtime: Rc<dyn crate::quic::LocalQuicRuntime> =
+                Rc::new(crate::quic::RuntimeLocalQuic::<R>::new());
+            if finite {
+                Ok(Self::Exclusive(LocalExclusiveConfig {
+                    runtime,
+                    client,
+                    local: bind.local,
+                    #[cfg(target_os = "linux")]
+                    interface: bind.interface.map(str::to_owned),
+                    socket_factory,
+                    max_field_section_size,
+                    sni_enabled,
+                }))
+            } else {
+                // Eagerly bind and validate OS / factory UDP sockets without
+                // requiring an active `compio` runtime context; socket wrap
+                // and `spawn_local` happen lazily on the first QUIC dial.
+                Ok(Self::Shared(Rc::new(
+                    LocalSharedEndpoints::bind_with_factory(
+                        runtime,
+                        &client,
+                        bind,
+                        socket_factory.as_ref(),
+                        max_field_section_size,
+                        sni_enabled,
+                    )?,
+                )))
+            }
+        }
+    }
+
     pub(crate) struct DialTarget<'a, F> {
         pub(crate) addrs: &'a [SocketAddr],
         pub(crate) server_name: &'a str,
@@ -467,9 +688,9 @@ mod transport_impl {
     }
 
     /// Only a fresh sender still needs publication and an exchange tracker.
-    pub(crate) enum H3Acquisition {
-        Fresh(PooledConnection<BoxBodySend>),
-        Reuse(PooledConnection<BoxBodySend>),
+    pub(crate) enum H3Acquisition<B = BoxBodySend> {
+        Fresh(PooledConnection<B>),
+        Reuse(PooledConnection<B>),
     }
 
     /// A managed or opportunistic alternative can fall back to TCP on
@@ -568,7 +789,7 @@ mod transport_impl {
             dials.release_unstarted();
             return Ok(None);
         }
-        let addrs = match h3_candidate_addrs(endpoints, target.addrs) {
+        let addrs = match h3_candidate_addrs_for_families(endpoints.families(), target.addrs) {
             Ok(addrs) => addrs,
             Err(_) if !route_is_current() => {
                 dials.release_unstarted();
@@ -636,13 +857,6 @@ mod transport_impl {
                 R::spawn_send(observe.run());
                 Ok::<_, io::Error>((candidate, ticket))
             };
-            let classify_quic = |error: AioductError| {
-                if handshake::is_candidate_retryable(&error) {
-                    crate::happy_eyeballs::Attempt::RetryableFailure(error)
-                } else {
-                    crate::happy_eyeballs::Attempt::Fatal(error)
-                }
-            };
             match endpoints {
                 // An older dial can win before the race first polls the next address.
                 // On a shared endpoint, start its record in the dial itself.
@@ -662,7 +876,7 @@ mod transport_impl {
                                 .await?;
                             Ok((connection, candidate))
                         },
-                        classify_quic,
+                        classify_quic_attempt,
                     )
                     .await
                 }
@@ -681,12 +895,241 @@ mod transport_impl {
                                 .await?;
                             Ok((connection, candidate))
                         },
-                        classify_quic,
+                        classify_quic_attempt,
                     )
                     .await
                 }
             }
         };
+        finalize_h3_connection::<R, SendMode>(
+            connected,
+            dials,
+            member.is_some(),
+            route_is_current,
+            target.deadline,
+            endpoints.max_field_section_size(),
+            retain_peer_chain,
+            observation,
+            on_quic_complete,
+        )
+        .await
+    }
+
+    /// Thread-local (`LocalMode`) counterpart to [`connect_h3_addrs`] for
+    /// completion-based runtimes such as `CompioRuntime`.
+    #[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
+    pub(crate) async fn connect_h3_addrs_local<'a, R: RuntimeLocal>(
+        endpoints: &'a LocalEndpoints,
+        dials: &'a mut DialCandidates<PooledConnection<BoxBodyLocal>>,
+        active: &'a mut ActiveReservation<BoxBodyLocal>,
+        target: DialTarget<'a, impl Fn() -> bool + 'a>,
+        retain_peer_chain: bool,
+        observation: Option<ConnectionObservationOwner>,
+        on_quic_complete: impl FnOnce(),
+    ) -> Result<Option<H3Acquisition<BoxBodyLocal>>, AioductError> {
+        let mut on_quic_complete = Some(on_quic_complete);
+        let mut call_on_quic_complete = move || {
+            if let Some(callback) = on_quic_complete.take() {
+                callback();
+            }
+        };
+        let target_erased = DialTarget {
+            addrs: target.addrs,
+            server_name: target.server_name,
+            is_current: &target.is_current as &dyn Fn() -> bool,
+            deadline: target.deadline,
+        };
+        connect_h3_addrs_local_erased::<R>(
+            endpoints,
+            dials,
+            active,
+            target_erased,
+            retain_peer_chain,
+            observation,
+            &mut call_on_quic_complete,
+        )
+        .await
+    }
+
+    #[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
+    async fn connect_h3_addrs_local_erased<'a, 'cb, R: RuntimeLocal>(
+        endpoints: &'a LocalEndpoints,
+        dials: &'a mut DialCandidates<PooledConnection<BoxBodyLocal>>,
+        active: &'a mut ActiveReservation<BoxBodyLocal>,
+        target: DialTarget<'a, &'cb dyn Fn() -> bool>,
+        retain_peer_chain: bool,
+        observation: Option<ConnectionObservationOwner>,
+        on_quic_complete: &'cb mut dyn FnMut(),
+    ) -> Result<Option<H3Acquisition<BoxBodyLocal>>, AioductError> {
+        let route_is_current = target.is_current;
+        if let Err(error) = validate_sni_for_host(endpoints.sni_enabled(), target.server_name) {
+            if let Some(observation) = observation.as_ref() {
+                observation.establishment_failed(&error);
+            }
+            return Err(error);
+        }
+        let member = dials.member_address();
+        if let Some(addr) = member
+            && !target
+                .addrs
+                .iter()
+                .any(|&peer| canonical_address(peer) == addr)
+        {
+            dials.release_unstarted();
+            return Ok(None);
+        }
+        let addrs = match h3_candidate_addrs_for_families(endpoints.families(), target.addrs) {
+            Ok(addrs) => addrs,
+            Err(_) if !route_is_current() => {
+                dials.release_unstarted();
+                return Ok(None);
+            }
+            Err(error) => {
+                if let Some(observation) = observation.as_ref() {
+                    observation.establishment_failed(&error);
+                }
+                return Err(error);
+            }
+        };
+
+        if let Some(observation) = observation.as_ref() {
+            observation.emit_establishment_phase_started(
+                crate::observer::ConnectionEstablishmentPhase::QuicConnect,
+            );
+        }
+        let server_name = target.server_name;
+        let connected = if member.is_some() {
+            let connect = |ticket, addr| async move {
+                target.deadline.check()?;
+                match endpoints {
+                    LocalEndpoints::Shared(shared) => {
+                        shared.connect::<R>(ticket, addr, server_name).await
+                    }
+                    LocalEndpoints::Exclusive(config) => {
+                        config.connect::<R>(ticket, addr, server_name).await
+                    }
+                }
+            };
+            let outcome = {
+                let race = dials.race_quic_local::<R, _, _>(
+                    active,
+                    &addrs,
+                    route_is_current,
+                    observation
+                        .as_ref()
+                        .map(|o| o as &dyn crate::observer::ConnectAttemptObserver),
+                    connect,
+                    target.deadline,
+                );
+                pin!(race).await
+            };
+            match outcome {
+                Ok(BalancedDial::Connected(handshake, candidate, addr)) => {
+                    Ok(Some(((handshake, candidate), addr)))
+                }
+                Ok(BalancedDial::Reuse(sender)) => {
+                    target.deadline.check()?;
+                    return Ok(Some(H3Acquisition::Reuse(*sender)));
+                }
+                Ok(BalancedDial::Reroute) => {
+                    dials.release_unstarted();
+                    return Ok(None);
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            let start = || async {
+                let (candidate, ticket, observe) = dials.start::<R>().await?;
+                R::spawn_local(observe.run());
+                Ok::<_, io::Error>((candidate, ticket))
+            };
+            match endpoints {
+                LocalEndpoints::Shared(shared) => {
+                    crate::happy_eyeballs::race_while_classified::<R, _, _, _, _>(
+                        &addrs,
+                        TransportKind::Quic,
+                        observation
+                            .as_ref()
+                            .map(|o| o as &dyn crate::observer::ConnectAttemptObserver),
+                        || std::future::ready(Ok(())),
+                        route_is_current,
+                        |(), addr, started| async move {
+                            let (candidate, ticket) = start().await?;
+                            let connection = started
+                                .observe(shared.connect::<R>(ticket, addr, server_name))
+                                .await?;
+                            Ok((connection, candidate))
+                        },
+                        classify_quic_attempt,
+                    )
+                    .await
+                }
+                LocalEndpoints::Exclusive(config) => {
+                    crate::happy_eyeballs::race_while_classified::<R, _, _, _, _>(
+                        &addrs,
+                        TransportKind::Quic,
+                        observation
+                            .as_ref()
+                            .map(|o| o as &dyn crate::observer::ConnectAttemptObserver),
+                        start,
+                        route_is_current,
+                        |(candidate, ticket), addr, started| async move {
+                            let connection = started
+                                .observe(config.connect::<R>(ticket, addr, server_name))
+                                .await?;
+                            Ok((connection, candidate))
+                        },
+                        classify_quic_attempt,
+                    )
+                    .await
+                }
+            }
+        };
+        finalize_h3_connection::<R, LocalMode>(
+            connected,
+            dials,
+            member.is_some(),
+            route_is_current,
+            target.deadline,
+            endpoints.max_field_section_size(),
+            retain_peer_chain,
+            observation,
+            on_quic_complete,
+        )
+        .await
+    }
+
+    fn classify_quic_attempt<T>(error: AioductError) -> crate::happy_eyeballs::Attempt<T> {
+        if handshake::is_candidate_retryable(&error) {
+            crate::happy_eyeballs::Attempt::RetryableFailure(error)
+        } else {
+            crate::happy_eyeballs::Attempt::Fatal(error)
+        }
+    }
+
+    type ConnectedQuic<M> = (
+        (
+            lifecycle::HandshakeGuard<<M as H3TransportMode>::QuicConn>,
+            crate::pool::Candidate<PooledConnection<<M as crate::mode::sealed::Sealed>::BoxBody>>,
+        ),
+        SocketAddr,
+    );
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared post-QUIC HTTP/3 setup and publication across SendMode and LocalMode"
+    )]
+    async fn finalize_h3_connection<R: RuntimeCompletion, M: H3TransportMode>(
+        connected: Result<Option<ConnectedQuic<M>>, AioductError>,
+        dials: &mut DialCandidates<PooledConnection<M::BoxBody>>,
+        is_member: bool,
+        route_is_current: impl Fn() -> bool,
+        deadline: DispatchDeadline,
+        max_field_section_size: u64,
+        retain_peer_chain: bool,
+        observation: Option<ConnectionObservationOwner>,
+        on_quic_complete: impl FnOnce(),
+    ) -> Result<Option<H3Acquisition<M::BoxBody>>, AioductError> {
         let ((handshake, candidate), addr) = match connected {
             Ok(Some(connected)) => connected,
             Ok(None) => {
@@ -706,7 +1149,8 @@ mod transport_impl {
                 crate::observer::ConnectionEstablishmentPhase::QuicConnect,
             );
         }
-        let peer_certs = handshake.connection.peer_certificates();
+        let peer_certs =
+            lifecycle::AsQuicConnection::as_quic(&handshake.connection).peer_certificates();
         let leaf_cert = peer_certs
             .as_deref()
             .and_then(|chain| chain.first())
@@ -719,20 +1163,19 @@ mod transport_impl {
         };
         // Ordinary Alt-Svc freshness only governs the start of a dial. A managed
         // route must also survive H3 setup and the final observer callback.
-        let route_lost = || member.is_some() && !route_is_current();
+        let route_lost = || is_member && !route_is_current();
         // As for TCP handshakes, let the membership race borrow the pinned
         // setup future instead of moving its full state through each wrapper.
         let id = candidate.physical_id();
-        let max_field_section_size = endpoints.max_field_section_size();
         let result = {
-            let setup = pin!(prepare_h3_with_group::<R>(
+            let setup = pin!(prepare_h3_with_group::<R, M>(
                 handshake,
                 observation,
                 candidate.group(),
                 max_field_section_size,
                 dials.now(),
             ));
-            let mut setup = pin!(dials.while_current::<R, _>(id, target.deadline, setup));
+            let mut setup = pin!(dials.while_current::<R, _>(id, deadline, setup));
             poll_fn(|cx| {
                 if route_lost() {
                     Poll::Ready(None)
@@ -753,7 +1196,7 @@ mod transport_impl {
             }
             // Setup and observation callbacks may complete in one long poll.
             // Check again before claiming the first exchange or publishing a sender.
-            if let Err(error) = target.deadline.check() {
+            if let Err(error) = deadline.check() {
                 let error = error.with_remote_addr(addr);
                 prepared.pooled.metrics.observe_establishment_failed(&error);
                 drop(prepared);
@@ -780,17 +1223,16 @@ mod transport_impl {
         } else {
             drop(candidate);
         }
-        if member.is_some() && route_is_current() {
+        if is_member && route_is_current() {
             dials.release_withdrawn(id).await;
         }
         Ok(None)
     }
 
-    fn h3_candidate_addrs<'a>(
-        endpoints: &Endpoints,
+    fn h3_candidate_addrs_for_families<'a>(
+        (ipv4, ipv6): (bool, bool),
         addrs: &'a [SocketAddr],
     ) -> Result<Cow<'a, [SocketAddr]>, AioductError> {
-        let (ipv4, ipv6) = endpoints.families();
         // Borrow the route when it needs neither filtering nor normalization.
         if !addrs.is_empty()
             && addrs.iter().all(|&addr| {
@@ -846,7 +1288,7 @@ mod transport_impl {
         Arc::new(config)
     }
 
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     pub(crate) fn quic_client_config(
         tls_config: Arc<rustls::ClientConfig>,
     ) -> Result<quinn_proto::ClientConfig, AioductError> {
@@ -1143,7 +1585,7 @@ mod transport_impl {
                 });
                 let observation = ConnectionObservationOwner::new(&observer);
                 let tasks = TaskGroup::default();
-                let prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime>(
+                let prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime, SendMode>(
                     lifecycle::HandshakeGuard::new(client_conn),
                     observation,
                     tasks.clone(),
@@ -1233,7 +1675,7 @@ mod transport_impl {
                 tokio::join!(super::super::finish_connect(connecting), async {
                     endpoint.accept().await.unwrap().await.unwrap()
                 });
-            let mut prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime>(
+            let mut prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime, SendMode>(
                 lifecycle::HandshakeGuard::new(client_conn.unwrap()),
                 None,
                 group,
@@ -1280,7 +1722,7 @@ mod transport_impl {
             let client_probe = client_conn.clone();
 
             let group = TaskGroup::default();
-            let prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime>(
+            let prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime, SendMode>(
                 lifecycle::HandshakeGuard::new(client_conn),
                 None,
                 group.clone(),
@@ -1328,10 +1770,10 @@ mod transport_impl {
                 stream_id: Some(4),
                 admission: &h3.admission,
                 control_sync: &h3.control_sync,
-                lifecycle: &h3.lifecycle,
+                lifecycle: &h3.lifecycle.core,
             };
             let promoted = ctx4
-                .finish_send_failure(
+                .finish_send_failure::<BoxBodySend>(
                     super::super::request::H3Operation::ReceiveResponse,
                     AioductError::HttpProtocol(lifecycle::pool_retired()),
                     false,
@@ -1365,7 +1807,7 @@ mod transport_impl {
                     endpoint.accept().await.unwrap().await.unwrap()
                 });
             let group = TaskGroup::default();
-            let prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime>(
+            let prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime, SendMode>(
                 lifecycle::HandshakeGuard::new(client_conn.unwrap()),
                 None,
                 group.clone(),
@@ -1422,7 +1864,7 @@ mod transport_impl {
             let quic_driver = client_conn.driver().clone();
 
             let group = TaskGroup::default();
-            let prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime>(
+            let prepared = prepare_h3_with_group::<crate::runtime::TokioRuntime, SendMode>(
                 lifecycle::HandshakeGuard::new(client_conn),
                 None,
                 group.clone(),
@@ -1498,7 +1940,7 @@ mod transport_impl {
                     .await;
                 let mut ctrl = server_conn.open_uni().await.unwrap();
                 ctrl.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
-                let prepared = prepare_h3_with_group::<crate::runtime::SmolRuntime>(
+                let prepared = prepare_h3_with_group::<crate::runtime::SmolRuntime, SendMode>(
                     lifecycle::HandshakeGuard::new(client_conn.unwrap()),
                     None,
                     TaskGroup::default(),

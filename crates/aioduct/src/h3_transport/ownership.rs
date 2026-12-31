@@ -78,6 +78,7 @@ impl RequestOwners {
         OwnerSender(self.register(sender))
     }
 
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(super) fn opening<F: Future + Send + 'static>(&self, future: F) -> Opening<F> {
         Opening(self.register(Box::pin(future)))
     }
@@ -216,17 +217,22 @@ impl Sender {
     }
 }
 
+#[cfg(any(test, feature = "__fuzz"))]
 pub(super) struct Opening<F>(Arc<Record<Pin<Box<F>>>>);
 
 /// The opening registration covers the synchronous handoff into the upload
 /// task and response owner. Destroy its value before returning the registration.
+#[cfg(any(test, feature = "__fuzz"))]
 pub(super) struct Opened<T> {
     pub(super) value: T,
+    #[cfg_attr(not(feature = "__fuzz"), allow(dead_code))]
     pub(super) registration: Option<Registration>,
 }
 
+#[cfg(any(test, feature = "__fuzz"))]
 struct PollGuard<'a, T: Send>(&'a Record<T>, bool);
 
+#[cfg(any(test, feature = "__fuzz"))]
 impl<T: Send> Drop for PollGuard<'_, T> {
     fn drop(&mut self) {
         if self.1 {
@@ -235,6 +241,7 @@ impl<T: Send> Drop for PollGuard<'_, T> {
     }
 }
 
+#[cfg(any(test, feature = "__fuzz"))]
 impl<F: Future + Send> Future for Opening<F> {
     type Output = Result<Opened<F::Output>, AioductError>;
 
@@ -293,6 +300,416 @@ impl<F: Future + Send> Future for Opening<F> {
 
 fn closed_error(cause: Cause) -> AioductError {
     AioductError::HttpProtocol(cause)
+}
+
+/// Mode-polymorphic revocable registry for parked HTTP/3 request openings.
+///
+/// Stores concrete [`OpeningEntry<B>`] records without a `dyn Revoke: Send + Sync`
+/// erasure seam so `OpeningOwners<BoxBodySend>` is automatically `Send + Sync`
+/// while `OpeningOwners<BoxBodyLocal>` is automatically `!Send + !Sync`, with
+/// zero trait bounds on `B` and zero `unsafe`.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) struct OpeningOwners<B>(Arc<Mutex<OpeningRegistry<B>>>);
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B> Default for OpeningOwners<B> {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(OpeningRegistry {
+            next_id: 0,
+            cause: None,
+            owners: HashMap::new(),
+        })))
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B> Clone for OpeningOwners<B> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+struct OpeningRegistry<B> {
+    next_id: u64,
+    cause: Option<Cause>,
+    owners: HashMap<u64, Weak<OpeningRecord<B>>>,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) struct OpeningRegistration<B> {
+    registry: OpeningOwners<B>,
+    id: u64,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B> Drop for OpeningRegistration<B> {
+    fn drop(&mut self) {
+        self.registry
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .owners
+            .remove(&self.id);
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+struct OpeningOwner<B> {
+    entry: Option<OpeningEntry<B>>,
+    registration: Option<OpeningRegistration<B>>,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B> Drop for OpeningOwner<B> {
+    fn drop(&mut self) {
+        drop(self.entry.take());
+        drop(self.registration.take());
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+struct OpeningState<B> {
+    owner: Option<OpeningOwner<B>>,
+    cause: Option<Cause>,
+    waiter: Option<Waker>,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+struct OpeningRecord<B>(Mutex<OpeningState<B>>);
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B> OpeningRecord<B> {
+    fn revoke(&self, cause: Cause) {
+        let (owner, waiter) = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.cause.get_or_insert(cause);
+            (state.owner.take(), state.waiter.take())
+        };
+        drop(owner);
+        if let Some(waiter) = waiter {
+            waiter.wake();
+        }
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) struct OpeningInit {
+    pub(super) sender: Result<super::H3SendRequest, AioductError>,
+    pub(super) driver: crate::quic::driver_state::Driver,
+    pub(super) lease: Option<Arc<crate::pool::H3Lease>>,
+    pub(super) retry: Option<crate::client::RetryDispatch>,
+    pub(super) submitted_stream_id: Arc<std::sync::atomic::AtomicU64>,
+    pub(super) write_progress: super::connection::WriteProgress,
+    pub(super) headers_write_started: Arc<std::sync::atomic::AtomicBool>,
+    pub(super) connection_owner: Sender,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+type OpenStreamFutureResult = Result<
+    (
+        super::connection::OpenedRequest,
+        Sender,
+        Option<Arc<crate::pool::H3Lease>>,
+    ),
+    AioductError,
+>;
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+enum OpeningStage {
+    Init(OpeningInit),
+    Opening(Pin<Box<dyn Future<Output = OpenStreamFutureResult> + Send>>),
+    Done,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+struct OpeningEntry<B> {
+    upload: super::request_open::OpeningBody<B>,
+    stage: OpeningStage,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) type OpenedStream<B> = (
+    super::connection::OpenedRequest,
+    B,
+    Sender,
+    Option<Arc<crate::pool::H3Lease>>,
+);
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B> OpeningEntry<B> {
+    fn poll_open(&mut self, cx: &mut Context<'_>) -> Poll<Result<OpenedStream<B>, AioductError>> {
+        loop {
+            match std::mem::replace(&mut self.stage, OpeningStage::Done) {
+                OpeningStage::Init(init) => {
+                    let sender = match init.sender {
+                        Ok(sender) => sender,
+                        Err(err) => return Poll::Ready(Err(err)),
+                    };
+                    // Encode and validate against the peer's
+                    // SETTINGS_MAX_FIELD_SECTION_SIZE BEFORE opening a QUIC
+                    // stream so oversized headers never consume a QUIC stream
+                    // ID or H3Lease slot (RFC 9114 §4.2.2).
+                    let (wire_frame, method) = {
+                        let Some(head) = self.upload.head() else {
+                            self.upload.discard();
+                            return Poll::Ready(Err(AioductError::HttpProtocol(
+                                HttpProtocolError::Http3Stream {
+                                    code: None,
+                                    message: "HTTP/3 request head already consumed during opening"
+                                        .to_owned(),
+                                },
+                            )));
+                        };
+                        match crate::h3_proto::headers::encode_validated_request_headers(
+                            &head.method,
+                            &head.uri,
+                            &head.headers,
+                            sender.peer_max_field_section_size(),
+                        ) {
+                            Ok(wire_frame) => (wire_frame, head.method.clone()),
+                            Err(err) => {
+                                self.upload.discard();
+                                return Poll::Ready(Err(err));
+                            }
+                        }
+                    };
+                    let driver = init.driver;
+                    let lease = init.lease;
+                    let retry = init.retry;
+                    let submitted_stream_id = init.submitted_stream_id;
+                    let write_progress = init.write_progress;
+                    let headers_write_started = init.headers_write_started;
+                    let connection_owner = init.connection_owner;
+                    let open = Box::pin(async move {
+                        let opened = match super::lifecycle::until_driver_ends(
+                            &driver,
+                            sender.open_request(
+                                wire_frame,
+                                method,
+                                lease.clone(),
+                                retry,
+                                Some(submitted_stream_id),
+                                Some(write_progress),
+                                Some(headers_write_started),
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(opened)) => opened,
+                            Ok(Err(rejection)) => return Err(rejection.into_error()),
+                            Err(outcome) => {
+                                let cause = sender.resolve_driver_termination(outcome);
+                                return Err(AioductError::HttpProtocol(cause));
+                            }
+                        };
+                        Ok((opened, connection_owner, lease))
+                    });
+                    self.stage = OpeningStage::Opening(open);
+                }
+                OpeningStage::Opening(mut open) => match open.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        self.stage = OpeningStage::Opening(open);
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Ok((opened, connection_owner, lease))) => {
+                        let Some(body) = self.upload.take_body() else {
+                            return Poll::Ready(Err(AioductError::HttpProtocol(
+                                HttpProtocolError::Http3Stream {
+                                    code: None,
+                                    message: "HTTP/3 request body already consumed during opening"
+                                        .to_owned(),
+                                },
+                            )));
+                        };
+                        return Poll::Ready(Ok((opened, body, connection_owner, lease)));
+                    }
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                },
+                OpeningStage::Done => {
+                    return Poll::Ready(Err(AioductError::HttpProtocol(
+                        HttpProtocolError::Http3Stream {
+                            code: None,
+                            message: "HTTP/3 request opening polled after completion".to_owned(),
+                        },
+                    )));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) struct OpeningHandle<B>(Arc<OpeningRecord<B>>);
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) struct OpeningOpened<B> {
+    pub(super) value: Result<OpenedStream<B>, AioductError>,
+    pub(super) registration: Option<OpeningRegistration<B>>,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+struct OpeningPollGuard<'a, B>(&'a OpeningRecord<B>, bool);
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B> Drop for OpeningPollGuard<'_, B> {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.revoke(super::lifecycle::driver_lost());
+        }
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B> OpeningHandle<B> {
+    /// Discard the upload body without returning it and dispose any in-flight
+    /// QUIC stream handles when `write_timeout` expires during HEADERS write.
+    pub(super) fn cancel_for_write_timeout(&self) {
+        let (owner, waiter) = {
+            let mut state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+            (state.owner.take(), state.waiter.take())
+        };
+        if let Some(mut owner) = owner {
+            if let Some(entry) = owner.entry.as_mut() {
+                entry.upload.discard();
+            }
+            drop(owner);
+        }
+        drop(waiter);
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B> Future for OpeningHandle<B> {
+    type Output = Result<OpeningOpened<B>, AioductError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let waiter = cx.waker().clone();
+        let (owner, old_waiter) = {
+            let mut state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cause) = &state.cause {
+                return Poll::Ready(Err(closed_error(cause.clone())));
+            }
+            (state.owner.take(), state.waiter.replace(waiter))
+        };
+        drop(old_waiter);
+        let Some(mut owner) = owner else {
+            return Poll::Pending;
+        };
+        let mut guard = OpeningPollGuard(&self.0, true);
+        let result = match owner.entry.as_mut() {
+            Some(entry) => entry.poll_open(cx),
+            None => Poll::Pending,
+        };
+        if let Poll::Ready(value) = result {
+            // Even if close raced this poll, let the handoff preserve any
+            // complete response already buffered by QUIC. It contains no await.
+            drop(owner.entry.take());
+            let registration = owner.registration.take();
+            guard.1 = false;
+            let waiter = self
+                .0
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .waiter
+                .take();
+            drop(waiter);
+            return Poll::Ready(Ok(OpeningOpened {
+                value,
+                registration,
+            }));
+        }
+        let cause = {
+            let mut state = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cause) = state.cause.clone() {
+                cause
+            } else {
+                state.owner = Some(owner);
+                guard.1 = false;
+                return Poll::Pending;
+            }
+        };
+        guard.1 = false;
+        drop(owner);
+        Poll::Ready(Err(closed_error(cause)))
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B> OpeningOwners<B> {
+    pub(super) fn open(
+        &self,
+        upload: super::request_open::OpeningBody<B>,
+        init: OpeningInit,
+    ) -> OpeningHandle<B> {
+        let record = Arc::new(OpeningRecord(Mutex::new(OpeningState {
+            owner: Some(OpeningOwner {
+                entry: Some(OpeningEntry {
+                    upload,
+                    stage: OpeningStage::Init(init),
+                }),
+                registration: None,
+            }),
+            cause: None,
+            waiter: None,
+        })));
+        let cause = {
+            let mut registry = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let id = loop {
+                let id = registry.next_id;
+                registry.next_id = id.wrapping_add(1);
+                if !registry.owners.contains_key(&id) {
+                    break id;
+                }
+            };
+            if let Some(owner) = record
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .owner
+                .as_mut()
+            {
+                owner.registration = Some(OpeningRegistration {
+                    registry: self.clone(),
+                    id,
+                });
+            }
+            registry.owners.insert(id, Arc::downgrade(&record));
+            registry.cause.clone()
+        };
+        if let Some(cause) = cause {
+            record.revoke(cause);
+        }
+        OpeningHandle(record)
+    }
+
+    pub(super) fn close(&self, cause: Cause) {
+        let (owners, cause) = {
+            let mut registry = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let cause = registry.cause.get_or_insert(cause).clone();
+            (
+                registry
+                    .owners
+                    .values()
+                    .filter_map(Weak::upgrade)
+                    .collect::<Vec<_>>(),
+                cause,
+            )
+        };
+        for owner in owners {
+            owner.revoke(cause.clone());
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn active(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .owners
+            .len()
+    }
 }
 
 #[cfg(all(test, feature = "http3", feature = "rustls"))]

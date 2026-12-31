@@ -1793,7 +1793,10 @@ pub fn check_lifecycle_error_handshake_and_request(
         crate::AioductError::WriteTimeout
     ));
 
-    assert_eq!(H3SendOutcome::Failed(ai_err.clone()).into_error(), ai_err);
+    assert_eq!(
+        H3SendOutcome::<crate::body::BoxBodySend>::Failed(ai_err.clone()).into_error(),
+        ai_err
+    );
     let recovered = H3SendOutcome::Recovered {
         error: ai_err.clone(),
         request: Box::new(http::Request::new(crate::body::box_send_body(ScriptBody {

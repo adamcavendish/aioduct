@@ -185,7 +185,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             // RFC 9460 §9.3: reconcile cached `Alt-Svc` with the alt-authority's
             // `HTTPS` service binding before consulting the origin's `HTTPS` RR.
             #[cfg(feature = "http3")]
-            if self.core.h3_endpoint.is_some()
+            if self.core.h3_enabled
                 && opp_h3_allowed
                 && matches!(
                     context.effective_protocol,
@@ -353,7 +353,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
             };
 
             #[cfg(feature = "http3")]
-            let h3_mode = if self.core.h3_endpoint.is_some() && opp_h3_allowed {
+            let h3_mode = if self.core.h3_enabled && opp_h3_allowed {
                 if self.core.prefer_h3 {
                     Http3Mode::Preferred
                 } else {
@@ -654,7 +654,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> HttpEngineSend<R, C, O> {
                 match cand.transport {
                     ServiceBindingTransport::Quic => {
                         #[cfg(feature = "http3")]
-                        if let Some(endpoint) = &self.core.h3_endpoint {
+                        if let Some(endpoint) = &self.h3_endpoint {
                             // Once opportunistic QUIC has already hit a connect
                             // timeout, skip further lower-priority QUIC candidates
                             // so interleaved UDP blackholes cannot multiply

@@ -106,7 +106,7 @@ pub(crate) enum HttpConnection<B> {
     H2(crate::h2_transport::H2Connection<super::H2Body<B>>),
     /// An HTTP/3 connection.
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    H3(crate::h3_transport::H3Connection),
+    H3(crate::h3_transport::H3Connection<B>),
 }
 
 /// A pooled HTTP connection wrapper.
@@ -333,7 +333,7 @@ impl<B> PooledConnection<B> {
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(crate) fn new_h3_with_observation(
-        sender: crate::h3_transport::H3Connection,
+        sender: crate::h3_transport::H3Connection<B>,
         observation: Option<crate::observer::ConnectionObservationOwner>,
         created_at: MonoTime,
     ) -> Self {

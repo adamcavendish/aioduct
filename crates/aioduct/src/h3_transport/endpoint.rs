@@ -1,8 +1,10 @@
 //! Shared endpoints bind once per address family. Each exclusive endpoint
 //! belongs to one outbound candidate until its drivers and socket are disposed.
 
+use std::cell::RefCell;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use futures_channel::oneshot;
@@ -11,10 +13,12 @@ use socket2::{Domain, Protocol, Socket, Type};
 use super::lifecycle::HandshakeGuard;
 use crate::quic::driver_state::Driver;
 use crate::quic::{
-    H3UdpSocket, H3UdpSocketFactory, QuicConnecting, QuicEndpoint, QuicRuntime, spawn_blocking_bind,
+    H3UdpSocket, H3UdpSocketFactory, LocalQuicConnecting, LocalQuicConnection, LocalQuicEndpoint,
+    LocalQuicRuntime, LocalUdpSocket, QuicConnecting, QuicEndpoint, QuicRuntime,
+    spawn_blocking_bind, spawn_blocking_bind_local,
 };
 use crate::runtime::transport::DialTicket;
-use crate::runtime::{RuntimePoll, TransportLifetime};
+use crate::runtime::{RuntimeLocal, RuntimePoll, TransportLifetime};
 
 /// Local address and (on Linux) interface binding options for HTTP/3 UDP sockets.
 #[derive(Clone, Copy, Debug, Default)]
@@ -118,6 +122,14 @@ pub(super) fn is_family_unavailable(kind: io::ErrorKind, raw_os_error: Option<i3
     )
 }
 
+fn map_connect_error(driver: &Driver, error: quinn_proto::ConnectError) -> crate::AioductError {
+    let protocol = driver.outcome().map_or_else(
+        || super::error::from_quic_connect_error(error),
+        |exit| super::error::from_driver_termination(&exit),
+    );
+    crate::AioductError::HttpProtocol(protocol)
+}
+
 /// Initiate an outbound QUIC connection on `endpoint`, translating connect
 /// errors (or any already-recorded endpoint driver failure) into `AioductError`.
 pub(crate) fn connect_endpoint(
@@ -145,16 +157,26 @@ pub(crate) fn connect_endpoint(
     //# identified by a domain name ([DNS-TERMS]), clients MUST send the
     //# Server Name Indication (SNI; [RFC6066]) TLS extension unless an
     //# alternative mechanism to indicate the target host is used.
-    endpoint.connect(addr, name).map_err(|error| {
-        let protocol = endpoint.driver().outcome().map_or_else(
-            || super::error::from_quic_connect_error(error),
-            |exit| super::error::from_driver_termination(&exit),
-        );
-        crate::AioductError::HttpProtocol(protocol)
-    })
+    endpoint
+        .connect(addr, name)
+        .map_err(|error| map_connect_error(endpoint.driver(), error))
 }
 
-pub(crate) struct SharedEndpoints {
+/// Initiate an outbound thread-local QUIC connection on `endpoint`, translating
+/// connect errors (or any already-recorded endpoint driver failure) into
+/// `AioductError`.
+#[allow(dead_code)] // Consumed by LocalMode HTTP/3 endpoints and compio transport tests.
+pub(crate) fn connect_local_endpoint(
+    endpoint: &LocalQuicEndpoint,
+    addr: SocketAddr,
+    name: &str,
+) -> Result<LocalQuicConnecting, crate::AioductError> {
+    endpoint
+        .connect(addr, name)
+        .map_err(|error| map_connect_error(endpoint.driver(), error))
+}
+
+pub struct SharedEndpoints {
     pub(super) ipv4: Option<QuicEndpoint>,
     pub(super) ipv6: Option<QuicEndpoint>,
     pub(super) max_field_section_size: u64,
@@ -391,6 +413,323 @@ impl ExclusiveEndpoint {
         }
         drop(socket);
         Ok(())
+    }
+}
+
+enum LocalSharedSlot {
+    /// Bound OS UDP socket awaiting lazy attachment to the active thread-local
+    /// runtime on first dial so `CompioClient::builder().build()` works outside
+    /// `compio_runtime::Runtime::block_on` and inside `BlockingCompioClient`.
+    PendingStd(UdpSocket),
+    /// Bound custom `H3UdpSocketFactory` socket awaiting lazy endpoint spawn on
+    /// first dial.
+    PendingFactory(Arc<dyn H3UdpSocket>),
+    /// Attached and running thread-local QUIC endpoint.
+    Attached(LocalQuicEndpoint),
+    /// Family unavailable on this host or excluded by local address binding.
+    Unavailable,
+}
+
+/// Thread-local shared HTTP/3 UDP endpoints.
+///
+/// Eagerly binds and validates OS UDP sockets (or custom factory sockets) at
+/// build time so invalid local addresses, Linux `SO_BINDTODEVICE` errors, and
+/// address-family availability fail fast during client construction, while
+/// deferring `compio_net::UdpSocket::from_std` and `spawn_local` until the
+/// first QUIC dial inside an active thread-local runtime.
+#[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
+pub struct LocalSharedEndpoints {
+    pub(super) has_ipv4: bool,
+    pub(super) has_ipv6: bool,
+    ipv4: RefCell<LocalSharedSlot>,
+    ipv6: RefCell<LocalSharedSlot>,
+    runtime: Rc<dyn LocalQuicRuntime>,
+    client: quinn_proto::ClientConfig,
+    pub(super) max_field_section_size: u64,
+    pub(super) sni_enabled: bool,
+}
+
+#[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
+impl LocalSharedEndpoints {
+    pub(super) fn bind_with_factory(
+        runtime: Rc<dyn LocalQuicRuntime>,
+        config: &quinn_proto::ClientConfig,
+        bind: UdpBindOptions<'_>,
+        socket_factory: Option<&Arc<dyn H3UdpSocketFactory>>,
+        max_field_section_size: u64,
+        sni_enabled: bool,
+    ) -> io::Result<Self> {
+        let (ipv4, ipv6) = match socket_factory {
+            Some(factory) => {
+                let (v4, v6) = shared_sockets(bind.local, |ip| factory.bind_shared(ip))?;
+                (
+                    v4.map_or(
+                        LocalSharedSlot::Unavailable,
+                        LocalSharedSlot::PendingFactory,
+                    ),
+                    v6.map_or(
+                        LocalSharedSlot::Unavailable,
+                        LocalSharedSlot::PendingFactory,
+                    ),
+                )
+            }
+            None => {
+                let (v4, v6) = shared_sockets(bind.local, |ip| {
+                    bind_udp(
+                        ip,
+                        #[cfg(target_os = "linux")]
+                        bind.interface,
+                    )
+                })?;
+                (
+                    v4.map_or(LocalSharedSlot::Unavailable, LocalSharedSlot::PendingStd),
+                    v6.map_or(LocalSharedSlot::Unavailable, LocalSharedSlot::PendingStd),
+                )
+            }
+        };
+        Ok(Self {
+            has_ipv4: !matches!(ipv4, LocalSharedSlot::Unavailable),
+            has_ipv6: !matches!(ipv6, LocalSharedSlot::Unavailable),
+            ipv4: RefCell::new(ipv4),
+            ipv6: RefCell::new(ipv6),
+            runtime,
+            client: config.clone(),
+            max_field_section_size,
+            sni_enabled,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_attached(&self, ipv4: bool) -> bool {
+        let slot = if ipv4 { &self.ipv4 } else { &self.ipv6 };
+        matches!(&*slot.borrow(), LocalSharedSlot::Attached(_))
+    }
+
+    /// Return the thread-local [`LocalQuicEndpoint`] for `addr`'s address
+    /// family, lazily attaching the pre-bound socket and spawning its
+    /// background receive shell on first use.
+    pub(crate) fn for_addr(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<LocalQuicEndpoint, crate::AioductError> {
+        let slot = if addr.is_ipv4() {
+            &self.ipv4
+        } else {
+            &self.ipv6
+        };
+        match &*slot.borrow() {
+            LocalSharedSlot::Attached(endpoint) => return Ok(endpoint.clone()),
+            LocalSharedSlot::Unavailable => {
+                return Err(crate::AioductError::Io(crate::error::IoError::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("no compatible HTTP/3 endpoint for {addr}"),
+                )));
+            }
+            LocalSharedSlot::PendingStd(_) | LocalSharedSlot::PendingFactory(_) => {}
+        }
+
+        // Verify the active thread-local runtime context BEFORE taking ownership
+        // of the pre-bound socket so an out-of-runtime dial fails cleanly
+        // without discarding the socket for subsequent in-runtime dials.
+        self.runtime.ensure_spawn_context()?;
+
+        let pending = {
+            let mut guard = slot.borrow_mut();
+            match &*guard {
+                LocalSharedSlot::Attached(endpoint) => return Ok(endpoint.clone()),
+                LocalSharedSlot::Unavailable => {
+                    return Err(crate::AioductError::Io(crate::error::IoError::new(
+                        io::ErrorKind::AddrNotAvailable,
+                        format!("no compatible HTTP/3 endpoint for {addr}"),
+                    )));
+                }
+                LocalSharedSlot::PendingStd(_) | LocalSharedSlot::PendingFactory(_) => {
+                    std::mem::replace(&mut *guard, LocalSharedSlot::Unavailable)
+                }
+            }
+        };
+
+        let socket = match pending {
+            LocalSharedSlot::PendingStd(std_socket) => self.runtime.wrap_udp_socket(std_socket)?,
+            LocalSharedSlot::PendingFactory(sock) => LocalUdpSocket::Poll(sock),
+            LocalSharedSlot::Attached(endpoint) => return Ok(endpoint),
+            LocalSharedSlot::Unavailable => {
+                return Err(crate::AioductError::Io(crate::error::IoError::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("no compatible HTTP/3 endpoint for {addr}"),
+                )));
+            }
+        };
+
+        let mut endpoint = LocalQuicEndpoint::new(
+            quinn_proto::EndpointConfig::default(),
+            socket,
+            Rc::clone(&self.runtime),
+        );
+        endpoint.set_default_client_config(self.client.clone());
+        *slot.borrow_mut() = LocalSharedSlot::Attached(endpoint.clone());
+        Ok(endpoint)
+    }
+
+    pub(super) async fn connect<R: RuntimeLocal>(
+        &self,
+        ticket: DialTicket,
+        addr: SocketAddr,
+        server_name: &str,
+    ) -> Result<HandshakeGuard<LocalQuicConnection>, crate::AioductError> {
+        let endpoint = self.for_addr(addr)?;
+        let (lifetime, returned) = ticket.start()?;
+        let connecting = connect_local_endpoint(&endpoint, addr, server_name);
+        let _ = returned.send(());
+        let connecting = match connecting {
+            Ok(connecting) => connecting,
+            Err(error) => {
+                lifetime.finish(Ok(()));
+                return Err(error);
+            }
+        };
+        lifetime.quic_started();
+        let driver = connecting.driver().clone();
+        R::spawn_local(async move {
+            driver.disposed().await;
+            driver.handles_disposed().await;
+            lifetime.finish(Ok(()));
+        });
+        let connection = super::finish_connect(connecting).await?;
+        Ok(HandshakeGuard::new(connection))
+    }
+}
+
+impl super::LocalExclusiveConfig {
+    #[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
+    pub(super) async fn connect<R: RuntimeLocal>(
+        &self,
+        ticket: DialTicket,
+        addr: SocketAddr,
+        server_name: &str,
+    ) -> Result<HandshakeGuard<LocalQuicConnection>, crate::AioductError> {
+        self.runtime.ensure_spawn_context()?;
+        let receipt = BindReceipt(Some(ticket.start()?));
+        let bind_ip = local_bind_ip(self.local, addr);
+        let (socket, mut receipt) = if let Some(factory) = self.socket_factory.clone() {
+            let (bound, receipt) = spawn_blocking_bind_local::<R, _>(move || {
+                (factory.bind_exclusive(bind_ip, addr), receipt)
+            })
+            .await?;
+            (
+                bound.map(|sock| LocalUdpSocket::Poll(Arc::from(sock))),
+                receipt,
+            )
+        } else {
+            (
+                bind_udp(
+                    bind_ip,
+                    #[cfg(target_os = "linux")]
+                    self.interface.as_deref(),
+                )
+                .and_then(|std_sock| self.runtime.wrap_udp_socket(std_sock)),
+                receipt,
+            )
+        };
+        let endpoint =
+            LocalExclusiveEndpoint::from_socket(Rc::clone(&self.runtime), &self.client, socket?);
+        let (mut lifetime, returned) = receipt
+            .0
+            .take()
+            .ok_or_else(|| io::Error::other("missing HTTP/3 bind receipt"))?;
+        let connecting = connect_local_endpoint(&endpoint.endpoint, addr, server_name);
+        let driver = connecting.as_ref().ok().map(|connecting| {
+            lifetime.quic_started();
+            connecting.driver().clone()
+        });
+        R::spawn_local(async move {
+            if let Some(driver) = &driver {
+                crate::timeout::race_deadline(lifetime.close_requested(), async {
+                    driver.terminated().await;
+                })
+                .await;
+            }
+            lifetime.finish(endpoint.dispose(driver.as_ref()).await);
+        });
+        let _ = returned.send(());
+        Ok(HandshakeGuard::new(
+            super::finish_connect(connecting?).await?,
+        ))
+    }
+}
+
+enum LocalExclusiveBackend {
+    #[cfg(feature = "compio")]
+    Compio(crate::quic::CompioUdpCloseHandle),
+    Poll(Arc<dyn H3UdpSocket>),
+}
+
+#[allow(dead_code)] // Consumed by LocalMode exclusive HTTP/3 endpoints and tests.
+pub(super) struct LocalExclusiveEndpoint {
+    pub(super) endpoint: LocalQuicEndpoint,
+    backend: LocalExclusiveBackend,
+}
+
+#[allow(dead_code)] // Consumed by LocalMode exclusive HTTP/3 endpoints and tests.
+impl LocalExclusiveEndpoint {
+    #[cfg(all(test, feature = "compio"))]
+    pub(super) fn bind(
+        runtime: Rc<dyn LocalQuicRuntime>,
+        config: &quinn_proto::ClientConfig,
+        local: Option<IpAddr>,
+        remote: SocketAddr,
+    ) -> io::Result<Self> {
+        runtime.ensure_spawn_context()?;
+        let socket = runtime.wrap_udp_socket(bind_udp(
+            local_bind_ip(local, remote),
+            #[cfg(target_os = "linux")]
+            None,
+        )?)?;
+        Ok(Self::from_socket(runtime, config, socket))
+    }
+
+    fn from_socket(
+        runtime: Rc<dyn LocalQuicRuntime>,
+        config: &quinn_proto::ClientConfig,
+        socket: LocalUdpSocket,
+    ) -> Self {
+        let backend = match &socket {
+            #[cfg(feature = "compio")]
+            LocalUdpSocket::Compio(sock) => LocalExclusiveBackend::Compio(sock.close_handle()),
+            LocalUdpSocket::Poll(sock) => LocalExclusiveBackend::Poll(Arc::clone(sock)),
+        };
+        let mut endpoint =
+            LocalQuicEndpoint::new(quinn_proto::EndpointConfig::default(), socket, runtime);
+        endpoint.set_default_client_config(config.clone());
+        Self { endpoint, backend }
+    }
+
+    /// Wait for both driver destructors and any surviving stream/sender handles,
+    /// then deterministically close/verify exclusive ownership of the candidate
+    /// UDP socket so its local port can be rebound immediately.
+    pub(super) async fn dispose(self, connection: Option<&Driver>) -> io::Result<()> {
+        let Self { endpoint, backend } = self;
+        let endpoint_driver = endpoint.driver().clone();
+        endpoint.close(0x100u32.into(), b"H3 candidate retired");
+        drop(endpoint);
+        if let Some(driver) = connection {
+            driver.disposed().await;
+            driver.handles_disposed().await;
+        }
+        endpoint_driver.disposed().await;
+        match backend {
+            #[cfg(feature = "compio")]
+            LocalExclusiveBackend::Compio(close_handle) => close_handle.close().await,
+            LocalExclusiveBackend::Poll(mut socket) => {
+                if Arc::get_mut(&mut socket).is_none() {
+                    return Err(io::Error::other(
+                        "HTTP/3 runtime still owns the candidate socket",
+                    ));
+                }
+                drop(socket);
+                Ok(())
+            }
+        }
     }
 }
 

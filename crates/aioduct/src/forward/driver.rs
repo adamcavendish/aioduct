@@ -330,7 +330,7 @@ where
     /// Execute the forwarded request.
     pub async fn send(self) -> Result<Response, AioductError> {
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let h3_policy = if self.client.core.h3_endpoint.is_some() {
+        let h3_policy = if self.client.core.h3_enabled {
             ForwardH3Policy::Enabled
         } else {
             ForwardH3Policy::Disabled

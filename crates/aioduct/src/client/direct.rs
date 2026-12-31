@@ -138,8 +138,8 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
     ) -> Result<TcpAdmission<M::BoxBody>, AioductError> {
         let family = self.core.address_family;
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let family = match (&key.h3_endpoint, &self.core.h3_endpoint) {
-            (Some(_), Some(endpoint)) => endpoint.admission_family(family),
+        let family = match (&key.h3_endpoint, &self.h3_endpoint) {
+            (Some(_), Some(endpoint)) => M::h3_admission_family(endpoint, family),
             _ => family,
         };
         let lookup = TcpReuse::Balanced {
@@ -560,7 +560,7 @@ mod tests {
             #[cfg(feature = "rustls")]
             tls: None,
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            h3_endpoint: None,
+            h3_enabled: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]
             prefer_h3: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]

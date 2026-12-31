@@ -724,12 +724,12 @@ impl Receiving {
         self.saw_interim.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(super) fn finish(
+    pub(super) fn finish<M: crate::mode::ExecutionMode>(
         &mut self,
         response: http::Response<()>,
         started: Option<std::time::Instant>,
         now: fn() -> std::time::Instant,
-    ) -> Result<Response, AioductError> {
+    ) -> Result<Response<crate::response::ResponseBody<M>>, AioductError> {
         let Some(body) = self.body.take() else {
             return Err(AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
                 code: None,
@@ -738,7 +738,7 @@ impl Receiving {
         };
         let (parts, ()) = response.into_parts();
         let mut response = Response::from_boxed(
-            http::Response::from_parts(parts, crate::body::box_send_body(body)),
+            http::Response::from_parts(parts, M::box_send_body(body)),
             self.url.clone(),
         );
         crate::alt_svc::RequestTime::record(started, now, &mut response);
