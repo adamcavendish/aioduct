@@ -132,10 +132,19 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   non-retention, cross-scope `CNAME`/`ServiceBinding` isolation, and split-DNS
   precedence over mDNS).
 - `fuzz_dnssec_validator`: fuzzes internal Sans-IO `aioduct::dns::dnssec`
-  (RFC 4033/4034/4035/4509/5155/5702/6605/6672/6840/8080/8624/9276): base32hex
-  roundtrips, RFC 3110 RSA DNSKEY component parsing, DS digest/algorithm
-  selection, RRSIG validity and KeyTrap budgets, NSEC/NSEC3 denial-of-existence
-  proofs, and multi-hop chain-of-trust validation under arbitrary wire packets.
+  (RFC 4033/4034/4035/4509/5155/5702/6605/6672/6840/8080/8624/9276) across six
+  explicitly dispatched tracks (`data[0] % 6`): (0) base32hex roundtrips,
+  `ct_eq`, RFC 3110 RSA DNSKEY parsing, DS selection, `TrustAnchorStore`
+  lookup, `CanonicalName` ordering, and RFC 1982 RRSIG time windows;
+  (1) raw-wire multi-packet `DnssecValidatorMachine` walks; (2) direct `NSEC`
+  interval, ENT, wildcard, ancestor-delegation, and insecure-delegation proof
+  invariants; (3) direct `NSEC3` hashing, closest-encloser, Opt-Out, RFC 9276
+  iteration caps, and hash work budgets; (4) `RRSIG` verification, wildcard
+  policies, KeyTrap signature budgets, TTL clamping, and `DNSKEY`/`DS`/trust
+  anchor authentication; and (5) structured multi-tier signed zone hierarchies
+  covering positive `A`/`AAAA`/`NSEC`/`ANY`, wildcards, `NXDOMAIN`/`NODATA`,
+  `CNAME` loops/cross-zone chains, `DNAME`/`YXDOMAIN` synthesis, cached
+  `ZoneTrustSnapshot`, clock jumps, subquery failures, and mismatched replies.
 - `parse_multipart`: fuzzes `aioduct::Multipart` / `Part` construction and
   validators (RFC 7578 / RFC 2046 §5.1.1) with raw boundary/token/header inputs
   and structure-aware multi-part generators verifying RFC 2046 `bcharsnospace`
@@ -587,10 +596,9 @@ cargo +nightly fuzz list --fuzz-dir fuzz
   stale/missing workflow path entries). `.github/workflows/fuzz.yml` never
   hardcodes target names.
 - **Dictionaries (`fuzz/dicts/<target>.dict`)**: LibFuzzer keyword
-  dictionaries are provided for 64/65 targets (`fuzz_dnssec_validator` has no
-  dictionary yet), syntax-checked and orphan-checked by `cargo xtask fuzz list`,
-  and automatically passed via `-dict=` during `fuzz check`, `fuzz explore`,
-  and `run-shard`.
+  dictionaries are provided for 65/65 targets, syntax-checked and
+  orphan-checked by `cargo xtask fuzz list`, and automatically passed via
+  `-dict=` during `fuzz check`, `fuzz explore`, and `run-shard`.
 - **Sharded persistent corpus & automatic crash minimization**: Scheduled and
   manual runs execute across 6 shards assigned by stable FNV-1a hash (up to 4
   targets in parallel per runner), restore per-shard minimized corpora from

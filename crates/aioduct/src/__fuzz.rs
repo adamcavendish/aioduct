@@ -181,7 +181,11 @@ pub mod dns_wire {
 }
 
 pub mod dnssec {
-    pub use crate::dns::dnssec::fuzz_harness::{check_dnssec_helpers, check_dnssec_validator_wire};
+    pub use crate::dns::dnssec::fuzz_harness::{
+        check_dnssec_helpers, check_dnssec_nsec_direct, check_dnssec_nsec3_direct,
+        check_dnssec_rrsig_and_dnskey_auth, check_dnssec_validator_structured,
+        check_dnssec_validator_wire,
+    };
 }
 
 pub mod doh_response {
