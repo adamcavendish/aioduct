@@ -12,8 +12,8 @@ use crate::http2::Http2Config;
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 #[cfg(feature = "rustls")]
 use crate::observer::ConnectionEstablishmentPhase;
+use crate::observer::ConnectionObservationOwner;
 use crate::observer::transport::{ObservedIo, TransportObservation};
-use crate::observer::{ConnectionObservationOwner, Observer};
 use crate::pool::{H2Body, PooledConnection, ProtocolHint};
 use crate::runtime::task_group::TaskGroup;
 use crate::runtime::time::MonoClock;
@@ -22,7 +22,7 @@ use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::tls::{RustlsConnector, TlsStream};
 use crate::upgrade::LocalH1Handoff;
 
-use super::super::HttpEngine;
+use super::super::HttpEngineInner;
 use super::super::h2_peer_settings::{CONFIRMATION_TIMEOUT, H2PeerSettingsRequirement};
 #[cfg(not(feature = "rustls"))]
 use super::tls_feature_missing_error;
@@ -346,7 +346,7 @@ where
 }
 
 /// Mode-specific HTTP/1, HTTP/2, and TLS protocol establishment hooks for
-/// [`HttpEngine`].
+/// [`HttpEngineInner`].
 ///
 /// Implemented for [`SendMode`] (`R: RuntimePoll`, `S: Send`) and
 /// [`LocalMode`] (`R: RuntimeLocal`, `!Send` streams allowed).
@@ -487,15 +487,17 @@ where
     }
 }
 
-impl<R, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
+impl<R, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     pub(in crate::client) fn begin_connection_observation(
         &self,
     ) -> Option<ConnectionObservationOwner> {
-        ConnectionObservationOwner::new_with_precision(&*self.observer, self.timing_precision)
+        self.connection_observer
+            .as_deref()
+            .and_then(|factory| factory.begin_connection(self.timing_precision))
     }
 }
 
-impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
+impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     pub(in crate::client) async fn connect_plaintext_with_hint<S>(
         &self,
@@ -1159,7 +1161,7 @@ mod tests {
 
         use hyper::rt::{Read, ReadBufCursor, Write};
 
-        use crate::client::{HttpEngine, HttpEngineBuilder};
+        use crate::client::HttpEngineBuilder;
         use crate::error::{AioductError, HttpProtocolError, HttpProtocolVersion};
         use crate::http2::Http2Config;
         use crate::mode::{EngineMode, LocalMode, SendMode};
@@ -1437,7 +1439,9 @@ mod tests {
             }
         }
 
-        type TestEngine<R, M> = HttpEngine<R, NoopConnector, RecordingObserver, M>;
+        use super::super::HttpEngineInner;
+
+        type TestEngine<R, M> = HttpEngineInner<R, NoopConnector, M>;
         type RecordedEvents = Arc<Mutex<Vec<String>>>;
 
         fn build_engine<R, M>(interest: Interest) -> (TestEngine<R, M>, RecordedEvents)
@@ -1446,7 +1450,7 @@ mod tests {
         {
             let (observer, events) = RecordingObserver::new(interest);
             let builder = HttpEngineBuilder::<R, _, _, M>::new(NoopConnector).observer(observer);
-            (builder.build().unwrap(), events)
+            (builder.build().unwrap().inner, events)
         }
 
         #[test]
@@ -1455,15 +1459,14 @@ mod tests {
             fn assert_future<F: Future>(_fut: F) {}
 
             #[allow(dead_code)]
-            fn check_send_mode<R, C, O, S>(
-                engine: &HttpEngine<R, C, O, SendMode>,
+            fn check_send_mode<R, C, S>(
+                engine: &HttpEngineInner<R, C, SendMode>,
                 streams: [S; 6],
                 obs: Option<ConnectionObservationOwner>,
                 group: TaskGroup,
             ) where
                 R: RuntimePoll,
                 C: ConnectorSend,
-                O: Observer,
                 S: Read + Write + Send + Unpin + 'static,
             {
                 let [s1, s2, s3, s4, s5, s6] = streams;
@@ -1503,15 +1506,14 @@ mod tests {
             }
 
             #[allow(dead_code)]
-            fn check_local_mode<R, C, O, S>(
-                engine: &HttpEngine<R, C, O, LocalMode>,
+            fn check_local_mode<R, C, S>(
+                engine: &HttpEngineInner<R, C, LocalMode>,
                 streams: [LocalStream<S>; 6],
                 obs: Option<ConnectionObservationOwner>,
                 group: TaskGroup,
             ) where
                 R: RuntimeLocal,
                 C: ConnectorLocal + Clone,
-                O: Observer,
                 S: Read + Write + Unpin + 'static,
             {
                 let [s1, s2, s3, s4, s5, s6] = streams;
@@ -1855,15 +1857,17 @@ mod tests {
                 //    and `Closed` when `drive_h2_connection` exits naturally on sender drop.
                 let (client_io, server_io) = MemoryDuplex::pair();
                 spawn_delayed_settings(server_io);
-                let obs = engine.begin_connection_observation();
+                let obs = engine.inner.begin_connection_observation();
                 let group = TaskGroup::default();
                 let pooled = {
                     let mut fut = pin!(
-                        engine.connect_h2_prior_knowledge_confirmed_with_observation(
-                            wrap(client_io),
-                            obs,
-                            group.clone(),
-                        )
+                        engine
+                            .inner
+                            .connect_h2_prior_knowledge_confirmed_with_observation(
+                                wrap(client_io),
+                                obs,
+                                group.clone(),
+                            )
                     );
                     assert!(
                         rt.poll_until_stalled(fut.as_mut()).is_pending(),
@@ -1907,10 +1911,10 @@ mod tests {
                 events.lock().unwrap().clear();
                 let (client_io, server_io) = MemoryDuplex::pair();
                 spawn_silent_peer(server_io);
-                let obs = engine.begin_connection_observation();
+                let obs = engine.inner.begin_connection_observation();
                 let group = TaskGroup::default();
                 let pooled = rt
-                    .block_on(engine.connect_h2_prior_knowledge_with_observation(
+                    .block_on(engine.inner.connect_h2_prior_knowledge_with_observation(
                         wrap(client_io),
                         obs,
                         group.clone(),
@@ -1935,15 +1939,17 @@ mod tests {
                 events.lock().unwrap().clear();
                 let (client_io, server_io) = MemoryDuplex::pair();
                 drop(server_io);
-                let obs = engine.begin_connection_observation();
+                let obs = engine.inner.begin_connection_observation();
                 let group = TaskGroup::default();
                 let err = rt
                     .block_on(
-                        engine.connect_h2_prior_knowledge_confirmed_with_observation(
-                            wrap(client_io),
-                            obs,
-                            group.clone(),
-                        ),
+                        engine
+                            .inner
+                            .connect_h2_prior_knowledge_confirmed_with_observation(
+                                wrap(client_io),
+                                obs,
+                                group.clone(),
+                            ),
                     )
                     .err()
                     .expect("immediate peer drop must fail H2 handshake");
@@ -1977,15 +1983,17 @@ mod tests {
                 events.lock().unwrap().clear();
                 let (client_io, server_io) = MemoryDuplex::pair();
                 spawn_preface_then_close_peer(server_io);
-                let obs = engine.begin_connection_observation();
+                let obs = engine.inner.begin_connection_observation();
                 let group = TaskGroup::default();
                 let err = rt
                     .block_on(
-                        engine.connect_h2_prior_knowledge_confirmed_with_observation(
-                            wrap(client_io),
-                            obs,
-                            group.clone(),
-                        ),
+                        engine
+                            .inner
+                            .connect_h2_prior_knowledge_confirmed_with_observation(
+                                wrap(client_io),
+                                obs,
+                                group.clone(),
+                            ),
                     )
                     .err()
                     .expect("EOF after client preface must fail SETTINGS confirmation");
@@ -2017,11 +2025,13 @@ mod tests {
                     let (client_io, mut server_io) = MemoryDuplex::pair();
                     let group = TaskGroup::default();
                     let mut probe = pin!(
-                        engine.connect_h2_prior_knowledge_confirmed_with_observation(
-                            wrap(client_io),
-                            engine.begin_connection_observation(),
-                            group.clone(),
-                        )
+                        engine
+                            .inner
+                            .connect_h2_prior_knowledge_confirmed_with_observation(
+                                wrap(client_io),
+                                engine.inner.begin_connection_observation(),
+                                group.clone(),
+                            )
                     );
                     assert!(rt.poll_until_stalled(probe.as_mut()).is_pending());
                     respond(&mut server_io);
@@ -2084,15 +2094,17 @@ mod tests {
                 events.lock().unwrap().clear();
                 let (client_io, server_io) = MemoryDuplex::pair();
                 spawn_silent_peer(server_io);
-                let obs = engine.begin_connection_observation();
+                let obs = engine.inner.begin_connection_observation();
                 let group = TaskGroup::default();
                 let err = {
                     let mut fut = pin!(
-                        engine.connect_h2_prior_knowledge_confirmed_with_observation(
-                            wrap(client_io),
-                            obs,
-                            group.clone(),
-                        )
+                        engine
+                            .inner
+                            .connect_h2_prior_knowledge_confirmed_with_observation(
+                                wrap(client_io),
+                                obs,
+                                group.clone(),
+                            )
                     );
                     assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
                     assert_eq!(rt.pending_timers(), 1);
@@ -2127,16 +2139,18 @@ mod tests {
                 events.lock().unwrap().clear();
                 let (client_io, server_io) = MemoryDuplex::pair();
                 spawn_silent_peer(server_io);
-                let obs = engine.begin_connection_observation().unwrap();
+                let obs = engine.inner.begin_connection_observation().unwrap();
                 let scope = obs.establishment_scope().unwrap();
                 let group = TaskGroup::default();
                 {
                     let mut fut = pin!(
-                        engine.connect_h2_prior_knowledge_confirmed_with_observation(
-                            wrap(client_io),
-                            Some(obs),
-                            group.clone(),
-                        )
+                        engine
+                            .inner
+                            .connect_h2_prior_knowledge_confirmed_with_observation(
+                                wrap(client_io),
+                                Some(obs),
+                                group.clone(),
+                            )
                     );
                     assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
                     assert_eq!(rt.pending_timers(), 1);
@@ -2383,20 +2397,20 @@ mod tests {
                     .unwrap();
                 // Force coalescing on in `engine.core` (bypassing `LocalMode`'s builder default)
                 // to prove `LocalMode` skips `peer_chain` via `CAPTURE_PEER_CHAIN`.
-                engine.core.connection_coalescing = true;
-                assert!(engine.core.connection_coalescing);
+                engine.inner.core.connection_coalescing = true;
+                assert!(engine.inner.core.connection_coalescing);
 
                 // 1. Negotiated H2: virtual clock duration, ALPN dispatch, and mode peer_chain policy.
                 let h2_delay = Duration::from_millis(37);
                 let (client_io, server_io) = MemoryDuplex::pair();
                 spawn_tls_peer(server_io, fixture.server_config(&[b"h2"]), h2_delay);
 
-                let obs = engine.begin_connection_observation();
+                let obs = engine.inner.begin_connection_observation();
                 let group = TaskGroup::default();
                 let mut callback_dur = None;
                 let mut callback_alpn = None;
                 let pooled = rt
-                    .block_on(engine.connect_tls_with_hint_observed_with_owner(
+                    .block_on(engine.inner.connect_tls_with_hint_observed_with_owner(
                         wrap(client_io),
                         "localhost",
                         ProtocolHint::Auto,
@@ -2444,12 +2458,12 @@ mod tests {
                 let (client_io, server_io) = MemoryDuplex::pair();
                 spawn_tls_peer(server_io, fixture.server_config(&[b"http/1.1"]), h1_delay);
 
-                let obs = engine.begin_connection_observation();
+                let obs = engine.inner.begin_connection_observation();
                 let group = TaskGroup::default();
                 let mut callback_dur = None;
                 let mut callback_alpn = None;
                 let pooled = rt
-                    .block_on(engine.connect_tls_with_hint_observed_with_owner(
+                    .block_on(engine.inner.connect_tls_with_hint_observed_with_owner(
                         wrap(client_io),
                         "localhost",
                         ProtocolHint::Auto,
@@ -2509,10 +2523,10 @@ mod tests {
                 events.lock().unwrap().clear();
                 let (client_io, server_io) = MemoryDuplex::pair();
                 spawn_raw_peer(server_io, b"not a tls record");
-                let obs = engine.begin_connection_observation();
+                let obs = engine.inner.begin_connection_observation();
                 let mut callback_called = false;
                 let err = rt
-                    .block_on(engine.connect_tls_with_hint_observed_with_owner(
+                    .block_on(engine.inner.connect_tls_with_hint_observed_with_owner(
                         wrap(client_io),
                         "localhost",
                         ProtocolHint::Auto,
@@ -2542,10 +2556,10 @@ mod tests {
                 events.lock().unwrap().clear();
                 let (client_io, server_io) = MemoryDuplex::pair();
                 spawn_tls_peer(server_io, fixture.server_config(&[]), Duration::ZERO);
-                let obs = engine.begin_connection_observation();
+                let obs = engine.inner.begin_connection_observation();
                 let mut callback_called = false;
                 let err = rt
-                    .block_on(engine.connect_tls_with_hint_observed_with_owner(
+                    .block_on(engine.inner.connect_tls_with_hint_observed_with_owner(
                         wrap(client_io),
                         "localhost",
                         ProtocolHint::Http2,
@@ -2580,11 +2594,11 @@ mod tests {
                     fixture.server_config(&[b"http/1.1"]),
                     Duration::from_millis(50),
                 );
-                let obs = engine.begin_connection_observation().unwrap();
+                let obs = engine.inner.begin_connection_observation().unwrap();
                 let scope = obs.establishment_scope().unwrap();
                 let mut callback_called = false;
                 {
-                    let mut fut = pin!(engine.connect_tls_with_hint_observed_with_owner(
+                    let mut fut = pin!(engine.inner.connect_tls_with_hint_observed_with_owner(
                         wrap(client_io),
                         "localhost",
                         ProtocolHint::Auto,
@@ -2617,10 +2631,10 @@ mod tests {
                 let (client_io, server_io) = MemoryDuplex::pair();
                 let close_peer = client_io.close_peer_handle();
                 spawn_tls_peer(server_io, fixture.server_config(&[b"h2"]), Duration::ZERO);
-                let obs = engine.begin_connection_observation();
+                let obs = engine.inner.begin_connection_observation();
                 let group = TaskGroup::default();
                 let pooled = rt
-                    .block_on(engine.connect_tls_with_hint_observed_with_owner(
+                    .block_on(engine.inner.connect_tls_with_hint_observed_with_owner(
                         wrap(client_io),
                         "localhost",
                         ProtocolHint::Auto,
@@ -2665,12 +2679,12 @@ mod tests {
 
                 // 7. Missing TLS connector emits `[started:TlsHandshake, failed:...]` without callback.
                 events.lock().unwrap().clear();
-                engine.core.tls = None;
+                engine.inner.core.tls = None;
                 let (client_io, _server_io) = MemoryDuplex::pair();
-                let obs = engine.begin_connection_observation();
+                let obs = engine.inner.begin_connection_observation();
                 let mut callback_called = false;
                 let err = rt
-                    .block_on(engine.connect_tls_with_hint_observed_with_owner(
+                    .block_on(engine.inner.connect_tls_with_hint_observed_with_owner(
                         wrap(client_io),
                         "localhost",
                         ProtocolHint::Auto,
@@ -3155,11 +3169,13 @@ mod tests {
                 let (client_io, mut peer) = MemoryDuplex::pair();
                 let group = TaskGroup::default();
                 let mut probe = pin!(
-                    engine.connect_h2_prior_knowledge_confirmed_with_observation(
-                        wrap(client_io),
-                        engine.begin_connection_observation(),
-                        group.clone(),
-                    )
+                    engine
+                        .inner
+                        .connect_h2_prior_knowledge_confirmed_with_observation(
+                            wrap(client_io),
+                            engine.inner.begin_connection_observation(),
+                            group.clone(),
+                        )
                 );
                 assert!(rt.poll_until_stalled(probe.as_mut()).is_pending());
                 rt.block_on(peer.write_all_bytes(SERVER_SETTINGS_FRAME))
@@ -3195,11 +3211,13 @@ mod tests {
                 });
                 let group = TaskGroup::default();
                 let mut probe = pin!(
-                    engine.connect_h2_prior_knowledge_confirmed_with_observation(
-                        wrap(client_io),
-                        engine.begin_connection_observation(),
-                        group.clone(),
-                    )
+                    engine
+                        .inner
+                        .connect_h2_prior_knowledge_confirmed_with_observation(
+                            wrap(client_io),
+                            engine.inner.begin_connection_observation(),
+                            group.clone(),
+                        )
                 );
                 assert!(rt.poll_until_stalled(probe.as_mut()).is_pending());
                 rt.block_on(peer.write_all_bytes(SERVER_SETTINGS_FRAME))

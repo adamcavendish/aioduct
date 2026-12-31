@@ -24,22 +24,22 @@ use crate::runtime::time::SleepUntilMono;
 use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::timeout::Timeout;
 
-use super::RequestBuilder;
 use super::retry_machine::{RetryAttempt, RetryBackoff, RetryMachine, RetryStepOutcome};
+use super::{RequestBuilder, RequestParts};
 
-/// Mode-specific dispatch seam for [`RequestBuilder::send_inner`].
+/// Mode-specific dispatch seam for [`RequestParts::send_inner`].
 ///
 /// Boxing the inner dispatch future behind `Self::DispatchFuture<'f>` keeps
 /// the public `RequestBuilder::send()` future small on the stack and, for
 /// `SendMode`, erases the inner state machine behind `dyn Future + Send` so
 /// downstream `Send` proofs stay within the default rustc recursion limit.
-pub(crate) trait RequestMode<R: RuntimeCompletion, C: Clone + 'static, O: Observer>:
-    ExecuteDriverMode<R, C, O>
+pub(crate) trait RequestMode<R: RuntimeCompletion, C: Clone + 'static>:
+    ExecuteDriverMode<R, C>
 {
     type DispatchFuture<'f>: Future<Output = Result<PendingResponse<Self>, AioductError>> + 'f;
 
     fn dispatch<'a, 'b, 'f>(
-        request: RequestBuilder<'a, R, C, O, Self>,
+        request: RequestParts<'a, R, C, Self>,
         effective_retry: Option<RetryConfig>,
         counter: Option<RequestAttemptCounter>,
         attempt_observer: Option<AttemptObserver>,
@@ -50,12 +50,12 @@ pub(crate) trait RequestMode<R: RuntimeCompletion, C: Clone + 'static, O: Observ
         'b: 'f;
 }
 
-impl<R: RuntimePoll, C: ConnectorSend, O: Observer> RequestMode<R, C, O> for SendMode {
+impl<R: RuntimePoll, C: ConnectorSend> RequestMode<R, C> for SendMode {
     type DispatchFuture<'f> =
         Pin<Box<dyn Future<Output = Result<PendingResponse<SendMode>, AioductError>> + Send + 'f>>;
 
     fn dispatch<'a, 'b, 'f>(
-        request: RequestBuilder<'a, R, C, O, Self>,
+        request: RequestParts<'a, R, C, Self>,
         effective_retry: Option<RetryConfig>,
         counter: Option<RequestAttemptCounter>,
         attempt_observer: Option<AttemptObserver>,
@@ -74,12 +74,12 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> RequestMode<R, C, O> for Sen
     }
 }
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> RequestMode<R, C, O> for LocalMode {
+impl<R: RuntimeLocal, C: ConnectorLocal + Clone> RequestMode<R, C> for LocalMode {
     type DispatchFuture<'f> =
         Pin<Box<dyn Future<Output = Result<PendingResponse<LocalMode>, AioductError>> + 'f>>;
 
     fn dispatch<'a, 'b, 'f>(
-        request: RequestBuilder<'a, R, C, O, Self>,
+        request: RequestParts<'a, R, C, Self>,
         effective_retry: Option<RetryConfig>,
         counter: Option<RequestAttemptCounter>,
         attempt_observer: Option<AttemptObserver>,
@@ -108,26 +108,40 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
     ) -> Result<Response<ResponseBody<M>>, AioductError>
     where
         C: Clone + 'static,
-        M: RequestMode<R, C, O>,
+        M: RequestMode<R, C>,
+    {
+        let observation = if self.inner.builder_error.is_some() || self.observation_disabled {
+            None
+        } else {
+            RequestObservationHandle::new_with_precision(
+                &*self.observer,
+                self.inner.client.timing_precision,
+                RequestInfo {
+                    method: &self.inner.method,
+                    initial_uri: &self.inner.uri,
+                },
+                self.observation_context.take(),
+            )
+        };
+        self.inner.send_inner(observation, part_attempt).await
+    }
+}
+
+impl<'a, R: RuntimeCompletion, C, M: ExecutionMode> RequestParts<'a, R, C, M> {
+    async fn send_inner(
+        mut self,
+        mut observation: Option<RequestObservationHandle>,
+        part_attempt: Option<&mut u32>,
+    ) -> Result<Response<ResponseBody<M>>, AioductError>
+    where
+        C: Clone + 'static,
+        M: RequestMode<R, C>,
     {
         let url = self.uri.clone();
         if let Some(error) = self.builder_error.take() {
             return Err(error.with_url(url));
         }
         let client = self.client.try_clone_for_lifetime();
-        let mut observation = if self.observation_disabled {
-            None
-        } else {
-            RequestObservationHandle::new_with_precision(
-                &*client.observer,
-                client.timing_precision,
-                RequestInfo {
-                    method: &self.method,
-                    initial_uri: &self.uri,
-                },
-                self.observation_context.take(),
-            )
-        };
         let max_download_bytes = self.max_download_bytes;
         let effective_retry = self.effective_retry();
 
@@ -210,7 +224,7 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
         attempt_observer: Option<AttemptObserver>,
     ) -> Result<PendingResponse<M>, AioductError>
     where
-        M: ExecuteDriverMode<R, C, O>,
+        M: ExecuteDriverMode<R, C>,
     {
         let clock = self.client.core.clock.clock_for_runtime::<R>();
         let options = self.effective_options();
@@ -258,7 +272,7 @@ impl<'a, R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> RequestBuilder<
         mut part_attempt: Option<&mut u32>,
     ) -> Result<PendingResponse<M>, AioductError>
     where
-        M: ExecuteDriverMode<R, C, O>,
+        M: ExecuteDriverMode<R, C>,
     {
         let clock = self.client.core.clock.clock_for_runtime::<R>();
         let options = self.effective_options();

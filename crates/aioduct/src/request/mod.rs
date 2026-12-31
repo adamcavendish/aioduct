@@ -11,7 +11,7 @@ use http::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
 use http::{Method, Uri, Version};
 
 use crate::body::{RequestBody, StreamingBody};
-use crate::client::HttpEngine;
+use crate::client::{HttpEngine, HttpEngineInner};
 use crate::error::AioductError;
 use crate::mode::{EngineMode, ExecutionMode, SendMode};
 use crate::pool::ProtocolHint;
@@ -22,27 +22,15 @@ use retry_machine::EffectiveRequestOptions;
 
 pub(crate) use driver::RequestMode;
 pub(crate) use engine_ref::EngineRef;
+use engine_ref::ObserverRef;
 
 fn encode_websocket_key(nonce: [u8; 16]) -> String {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD.encode(nonce)
 }
 
-/// Builder for configuring and sending an HTTP request.
-///
-/// Defaults to [`SendMode`] for poll-based runtimes (`tokio`, `smol`), and uses
-/// [`LocalMode`](crate::LocalMode) for completion-based runtimes (`compio`).
-#[must_use = "a RequestBuilder does nothing unless you call `.send()` or `.build()`"]
-pub struct RequestBuilder<
-    'a,
-    R,
-    C,
-    O: crate::observer::Observer = crate::observer::NoopObserver,
-    M: ExecutionMode = SendMode,
-> {
-    pub(super) client: EngineRef<'a, HttpEngine<R, C, O, M>>,
-    pub(super) observation_disabled: bool,
-    pub(super) observation_context: Option<O::Context>,
+pub(super) struct RequestParts<'a, R, C, M: ExecutionMode = SendMode> {
+    pub(super) client: EngineRef<'a, HttpEngineInner<R, C, M>>,
     pub(super) method: Method,
     pub(super) uri: Uri,
     pub(super) headers: HeaderMap,
@@ -59,7 +47,7 @@ pub struct RequestBuilder<
     pub(super) retry: Option<RetryConfig>,
     pub(super) force_addr: Option<std::net::SocketAddr>,
     // None inherits the client preference; Some(Auto) explicitly opts out.
-    protocol_hint: Option<ProtocolHint>,
+    pub(super) protocol_hint: Option<ProtocolHint>,
     pub(super) automatic_content_digest: Option<bool>,
     pub(super) builder_error: Option<AioductError>,
     /// Original URL fragment from the user-provided URL string.
@@ -67,29 +55,15 @@ pub struct RequestBuilder<
     pub(super) fragment: Option<String>,
 }
 
-impl<R, C, O: crate::observer::Observer, M: ExecutionMode> std::fmt::Debug
-    for RequestBuilder<'_, R, C, O, M>
-{
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RequestBuilder")
-            .field("method", &self.method)
-            .field("uri", &self.uri)
-            .field("body", &self.body)
-            .finish()
-    }
-}
-
-impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a, R, C, O, M> {
-    pub(crate) fn new(
-        client: &'a HttpEngine<R, C, O, M>,
+impl<'a, R, C, M: ExecutionMode> RequestParts<'a, R, C, M> {
+    fn new(
+        client: EngineRef<'a, HttpEngineInner<R, C, M>>,
         method: Method,
         uri: Uri,
         fragment: Option<String>,
     ) -> Self {
         Self {
-            client: EngineRef::Borrowed(client),
-            observation_disabled: false,
-            observation_context: None,
+            client,
             method,
             uri,
             headers: HeaderMap::new(),
@@ -112,35 +86,146 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
         }
     }
 
+    fn build(mut self) -> Result<http::Request<RequestBody<M>>, AioductError> {
+        if let Some(error) = self.builder_error.take() {
+            return Err(error);
+        }
+        let body = self
+            .body
+            .take()
+            .unwrap_or(RequestBody::Buffered(Bytes::new()));
+        let mut req = http::Request::new(body);
+        *req.method_mut() = self.method;
+        *req.uri_mut() = self.uri;
+        if let Some(ver) = self.version {
+            *req.version_mut() = ver;
+        }
+        *req.headers_mut() = self.headers;
+        if let Some(hint) = self.protocol_hint
+            && hint != ProtocolHint::Auto
+        {
+            req.extensions_mut().insert(hint);
+        }
+        Ok(req)
+    }
+
+    fn try_clone(&self) -> Option<Self>
+    where
+        C: Clone,
+    {
+        let cloned_body = match &self.body {
+            Some(b) => Some(b.try_clone()?),
+            None => None,
+        };
+        Some(Self {
+            client: self.client.try_clone_for_lifetime(),
+            method: self.method.clone(),
+            uri: self.uri.clone(),
+            headers: self.headers.clone(),
+            body: cloned_body,
+            version: self.version,
+            timeout: self.timeout,
+            connect_timeout: self.connect_timeout,
+            read_timeout: self.read_timeout,
+            write_timeout: self.write_timeout,
+            no_decompression: self.no_decompression,
+            bypass_cache: self.bypass_cache,
+            max_download_bytes: self.max_download_bytes,
+            force_no_timeout: self.force_no_timeout,
+            retry: self.retry.clone(),
+            force_addr: self.force_addr,
+            protocol_hint: self.protocol_hint,
+            automatic_content_digest: self.automatic_content_digest,
+            builder_error: self.builder_error.clone(),
+            fragment: self.fragment.clone(),
+        })
+    }
+
+    pub(in crate::request) fn effective_options(&self) -> EffectiveRequestOptions {
+        EffectiveRequestOptions {
+            timeout: if self.force_no_timeout {
+                None
+            } else {
+                self.timeout.or(self.client.default_timeout())
+            },
+            connect_timeout: self
+                .connect_timeout
+                .or(self.client.default_connect_timeout()),
+            write_timeout: self.write_timeout.or(self.client.default_write_timeout()),
+            read_timeout: self.read_timeout.or(self.client.default_read_timeout()),
+            protocol_hint: match self.protocol_hint {
+                Some(hint) => hint,
+                None if self.client.core.adaptive_h2c => ProtocolHint::AdaptiveH2c,
+                None => ProtocolHint::Auto,
+            },
+            automatic_content_digest: self
+                .automatic_content_digest
+                .unwrap_or(self.client.core.automatic_content_digest),
+        }
+    }
+
+    pub(in crate::request) fn effective_retry(&self) -> Option<RetryConfig> {
+        self.retry.as_ref().or(self.client.default_retry()).cloned()
+    }
+}
+
+/// Builder for configuring and sending an HTTP request.
+///
+/// Defaults to [`SendMode`] for poll-based runtimes (`tokio`, `smol`), and uses
+/// [`LocalMode`](crate::LocalMode) for completion-based runtimes (`compio`).
+#[must_use = "a RequestBuilder does nothing unless you call `.send()` or `.build()`"]
+pub struct RequestBuilder<
+    'a,
+    R,
+    C,
+    O: crate::observer::Observer = crate::observer::NoopObserver,
+    M: ExecutionMode = SendMode,
+> {
+    pub(in crate::request) inner: RequestParts<'a, R, C, M>,
+    pub(in crate::request) observer: ObserverRef<'a, O>,
+    pub(in crate::request) observation_disabled: bool,
+    pub(in crate::request) observation_context: Option<O::Context>,
+}
+
+impl<R, C, O: crate::observer::Observer, M: ExecutionMode> std::fmt::Debug
+    for RequestBuilder<'_, R, C, O, M>
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestBuilder")
+            .field("method", &self.inner.method)
+            .field("uri", &self.inner.uri)
+            .field("body", &self.inner.body)
+            .finish()
+    }
+}
+
+impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a, R, C, O, M> {
+    pub(crate) fn new(
+        client: &'a HttpEngine<R, C, O, M>,
+        method: Method,
+        uri: Uri,
+        fragment: Option<String>,
+    ) -> Self {
+        Self {
+            inner: RequestParts::new(EngineRef::Borrowed(&client.inner), method, uri, fragment),
+            observer: ObserverRef::Borrowed(&client.observer),
+            observation_disabled: false,
+            observation_context: None,
+        }
+    }
+
     pub(crate) fn new_owned(
         client: HttpEngine<R, C, O, M>,
         method: Method,
         uri: Uri,
         fragment: Option<String>,
     ) -> Self {
+        let HttpEngine { inner, observer } = client;
         Self {
-            client: EngineRef::Owned(Box::new(client)),
+            inner: RequestParts::new(EngineRef::Owned(Box::new(inner)), method, uri, fragment),
+            observer: ObserverRef::Owned(observer),
             observation_disabled: false,
             observation_context: None,
-            method,
-            uri,
-            headers: HeaderMap::new(),
-            body: None,
-            version: None,
-            timeout: None,
-            connect_timeout: None,
-            read_timeout: None,
-            write_timeout: None,
-            no_decompression: false,
-            bypass_cache: false,
-            max_download_bytes: None,
-            force_no_timeout: false,
-            retry: None,
-            force_addr: None,
-            protocol_hint: None,
-            automatic_content_digest: None,
-            builder_error: None,
-            fragment,
         }
     }
 
@@ -160,13 +245,13 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
 
     /// Add a typed header to the request.
     pub fn header(mut self, name: HeaderName, value: HeaderValue) -> Self {
-        self.headers.insert(name, value);
+        self.inner.headers.insert(name, value);
         self
     }
 
     /// Add multiple headers to the request.
     pub fn headers(mut self, headers: HeaderMap) -> Self {
-        self.headers.extend(headers);
+        self.inner.headers.extend(headers);
         self
     }
 
@@ -180,7 +265,7 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
             .map_err(|e: http::header::InvalidHeaderValue| {
                 AioductError::InvalidHeader(e.to_string())
             })?;
-        self.headers.insert(name, value);
+        self.inner.headers.insert(name, value);
         Ok(self)
     }
 
@@ -191,12 +276,12 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     pub fn bearer_auth(mut self, token: &str) -> Self {
         let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) else {
             AioductError::set_once(
-                &mut self.builder_error,
+                &mut self.inner.builder_error,
                 AioductError::InvalidHeader("invalid bearer token header value".into()),
             );
             return self;
         };
-        self.headers.insert(AUTHORIZATION, value);
+        self.inner.headers.insert(AUTHORIZATION, value);
         self
     }
 
@@ -213,12 +298,12 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
         let encoded = STANDARD.encode(credentials);
         let Ok(value) = HeaderValue::from_str(&format!("Basic {encoded}")) else {
             AioductError::set_once(
-                &mut self.builder_error,
+                &mut self.inner.builder_error,
                 AioductError::InvalidHeader("invalid basic authorization header value".into()),
             );
             return self;
         };
-        self.headers.insert(AUTHORIZATION, value);
+        self.inner.headers.insert(AUTHORIZATION, value);
         self
     }
 
@@ -236,8 +321,8 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
             .add(b'+')
             .add(b'%');
 
-        let mut uri_str = self.uri.to_string();
-        let has_query = self.uri.query().is_some();
+        let mut uri_str = self.inner.uri.to_string();
+        let has_query = self.inner.uri.query().is_some();
         for (i, (key, val)) in params.iter().enumerate() {
             let sep = if i == 0 && !has_query { '?' } else { '&' };
             let key = utf8_percent_encode(key, QUERY_ENCODE);
@@ -245,9 +330,9 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
             let _ = write!(uri_str, "{sep}{key}={val}");
         }
         match uri_str.parse() {
-            Ok(new_uri) => self.uri = new_uri,
+            Ok(new_uri) => self.inner.uri = new_uri,
             Err(e) => AioductError::set_once(
-                &mut self.builder_error,
+                &mut self.inner.builder_error,
                 AioductError::InvalidUrl(format!("failed to append query parameters: {e}")),
             ),
         }
@@ -263,13 +348,17 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
                 message: e.to_string(),
             })?;
         if !query_string.is_empty() {
-            let mut uri_str = self.uri.to_string();
-            let sep = if self.uri.query().is_some() { '&' } else { '?' };
+            let mut uri_str = self.inner.uri.to_string();
+            let sep = if self.inner.uri.query().is_some() {
+                '&'
+            } else {
+                '?'
+            };
             let _ = write!(uri_str, "{sep}{query_string}");
             let new_uri = uri_str.parse().map_err(|e| {
                 AioductError::InvalidUrl(format!("failed to append query parameters: {e}"))
             })?;
-            self.uri = new_uri;
+            self.inner.uri = new_uri;
         }
         Ok(self)
     }
@@ -279,7 +368,7 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// If another body-setter method (`json()`, `form()`, `multipart()`, etc.)
     /// is called after this, the body will be silently replaced.
     pub fn body(mut self, body: impl Into<Bytes>) -> Self {
-        self.body = Some(RequestBody::Buffered(body.into()));
+        self.inner.body = Some(RequestBody::Buffered(body.into()));
         self
     }
 
@@ -292,7 +381,7 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// If another body-setter method (`body()`, `json()`, `form()`, etc.)
     /// is called after this, the body will be silently replaced.
     pub fn body_stream(mut self, body: impl Into<StreamingBody<M>>) -> Self {
-        self.body = Some(RequestBody::Streaming(body.into()));
+        self.inner.body = Some(RequestBody::Streaming(body.into()));
         self
     }
 
@@ -303,7 +392,7 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// bodies are not buffered; set `Content-Digest`
     /// explicitly for those requests.
     pub fn automatic_content_digest(mut self, enable: bool) -> Self {
-        self.automatic_content_digest = Some(enable);
+        self.inner.automatic_content_digest = Some(enable);
         self
     }
 
@@ -315,10 +404,11 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     pub fn json(mut self, value: &impl serde::Serialize) -> Result<Self, AioductError> {
         let bytes = serde_json::to_vec(value)
             .map_err(|e| AioductError::from_serde_json_encode_error(&e))?;
-        self.headers
+        self.inner
+            .headers
             .entry(http::header::CONTENT_TYPE)
             .or_insert_with(|| HeaderValue::from_static("application/json"));
-        self.body = Some(RequestBody::Buffered(bytes.into()));
+        self.inner.body = Some(RequestBody::Buffered(bytes.into()));
         Ok(self)
     }
 
@@ -349,11 +439,11 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
             let _ = write!(encoded, "{k}={v}");
         }
         let encoded = encoded.replace("%20", "+");
-        self.headers.insert(
+        self.inner.headers.insert(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
-        self.body = Some(RequestBody::Buffered(encoded.into()));
+        self.inner.body = Some(RequestBody::Buffered(encoded.into()));
         self
     }
 
@@ -367,11 +457,11 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
             kind: crate::error::BodyEncodeKind::Form,
             message: e.to_string(),
         })?;
-        self.headers.insert(
+        self.inner.headers.insert(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("application/x-www-form-urlencoded"),
         );
-        self.body = Some(RequestBody::Buffered(encoded.into()));
+        self.inner.body = Some(RequestBody::Buffered(encoded.into()));
         Ok(self)
     }
 
@@ -386,23 +476,23 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     pub fn multipart(mut self, multipart: impl Into<crate::multipart::Multipart<M>>) -> Self {
         let multipart = multipart.into();
         if let Err(err) = multipart.validate() {
-            AioductError::set_once(&mut self.builder_error, err);
+            AioductError::set_once(&mut self.inner.builder_error, err);
             return self;
         }
         let ct = multipart.content_type();
         // Content-type is constructed from valid parts
         let Ok(value) = HeaderValue::from_str(&ct) else {
             AioductError::set_once(
-                &mut self.builder_error,
+                &mut self.inner.builder_error,
                 AioductError::InvalidHeader("invalid multipart content-type header value".into()),
             );
             return self;
         };
-        self.headers.insert(http::header::CONTENT_TYPE, value);
+        self.inner.headers.insert(http::header::CONTENT_TYPE, value);
         if multipart.has_streaming_parts() {
-            self.body = Some(RequestBody::Streaming(multipart.into_streaming_body()));
+            self.inner.body = Some(RequestBody::Streaming(multipart.into_streaming_body()));
         } else {
-            self.body = Some(RequestBody::Buffered(multipart.into_bytes()));
+            self.inner.body = Some(RequestBody::Buffered(multipart.into_bytes()));
         }
         self
     }
@@ -415,18 +505,18 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// direct HTTPS requests for HTTP/3 can use an eligible Alt-Svc endpoint.
     /// DNS and QUIC setup errors propagate to the caller for that attempt.
     pub fn version(mut self, version: Version) -> Self {
-        self.version = Some(version);
+        self.inner.version = Some(version);
         self
     }
 
     /// Returns the request method.
     pub fn method_ref(&self) -> &Method {
-        &self.method
+        &self.inner.method
     }
 
     /// Returns the request URL, after any base-URL resolution.
     pub fn url(&self) -> &Uri {
-        &self.uri
+        &self.inner.uri
     }
 
     /// Returns the headers configured on this builder so far.
@@ -434,19 +524,19 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// This reflects headers added via [`header`](Self::header) and friends, not
     /// the client's default headers (those are merged at send time).
     pub fn headers_ref(&self) -> &HeaderMap {
-        &self.headers
+        &self.inner.headers
     }
 
     /// Returns the request body configured on this builder, if any.
     ///
     /// Returns `None` if no body-setter method has been called.
     pub fn body_ref(&self) -> Option<&RequestBody<M>> {
-        self.body.as_ref()
+        self.inner.body.as_ref()
     }
 
     /// Set a timeout for this request, overriding the client default.
     pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+        self.inner.timeout = Some(timeout);
         self
     }
 
@@ -456,7 +546,7 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// h2c SETTINGS confirmation on a pool hit. The request or client overall
     /// timeout still bounds the whole request.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
-        self.connect_timeout = Some(timeout);
+        self.inner.connect_timeout = Some(timeout);
         self
     }
 
@@ -464,7 +554,7 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     ///
     /// This overrides the client's default write timeout.
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
-        self.write_timeout = Some(timeout);
+        self.inner.write_timeout = Some(timeout);
         self
     }
 
@@ -475,7 +565,7 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// If no body data arrives within this duration the request fails with
     /// [`AioductError::ReadTimeout`].
     pub fn read_timeout(mut self, timeout: Duration) -> Self {
-        self.read_timeout = Some(timeout);
+        self.inner.read_timeout = Some(timeout);
         self
     }
 
@@ -486,17 +576,17 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// brotli / zstd / deflate decoding). Useful for proxying or inspecting raw
     /// compressed bytes.
     pub fn no_decompression(mut self) -> Self {
-        self.no_decompression = true;
+        self.inner.no_decompression = true;
         self
     }
 
     pub(crate) fn max_download_bytes(mut self, limit: u64) -> Self {
-        self.max_download_bytes = Some(limit);
+        self.inner.max_download_bytes = Some(limit);
         self
     }
 
     pub(crate) fn bypass_cache(mut self) -> Self {
-        self.bypass_cache = true;
+        self.inner.bypass_cache = true;
         self
     }
 
@@ -505,7 +595,7 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// Use when the client has a default timeout but this request
     /// (e.g., a long-running upload) should not be bounded.
     pub fn no_timeout(mut self) -> Self {
-        self.force_no_timeout = true;
+        self.inner.force_no_timeout = true;
         self
     }
 
@@ -528,7 +618,7 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     ///     .send().await?;
     /// ```
     pub fn force_addr(mut self, addr: std::net::SocketAddr) -> Self {
-        self.force_addr = Some(addr);
+        self.inner.force_addr = Some(addr);
         self
     }
 
@@ -548,8 +638,8 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// Upgrade and HTTP/1.1 selected by auto-tuning take precedence.
     /// An adaptive probe over a Unix socket returns [`AioductError::Unsupported`].
     pub fn adaptive_h2c(mut self, enabled: bool) -> Self {
-        if self.protocol_hint != Some(ProtocolHint::H2c) {
-            self.protocol_hint = Some(if enabled {
+        if self.inner.protocol_hint != Some(ProtocolHint::H2c) {
+            self.inner.protocol_hint = Some(if enabled {
                 ProtocolHint::AdaptiveH2c
             } else {
                 ProtocolHint::Auto
@@ -560,13 +650,13 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
 
     /// Require HTTP/2 prior knowledge (h2c) without adaptive fallback.
     pub fn h2c_prior_knowledge(mut self) -> Self {
-        self.protocol_hint = Some(ProtocolHint::H2c);
+        self.inner.protocol_hint = Some(ProtocolHint::H2c);
         self
     }
 
     /// Set a retry configuration for this request.
     pub fn retry(mut self, config: RetryConfig) -> Self {
-        self.retry = Some(config);
+        self.inner.retry = Some(config);
         self
     }
 
@@ -613,63 +703,47 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     //#      |Sec-WebSocket-Version|.  The value of this header field MUST be
     //#      13.
     pub fn upgrade(mut self) -> Self {
-        self.headers.insert(
+        self.inner.headers.insert(
             http::header::CONNECTION,
             HeaderValue::from_static("Upgrade"),
         );
-        self.headers
+        self.inner
+            .headers
             .insert(http::header::UPGRADE, HeaderValue::from_static("websocket"));
-        self.headers.insert(
+        self.inner.headers.insert(
             http::header::SEC_WEBSOCKET_VERSION,
             HeaderValue::from_static("13"),
         );
-        if self.builder_error.is_none() {
-            match crate::entropy::fill_array_with::<16>(self.client.core.fill_random) {
+        if self.inner.builder_error.is_none() {
+            match crate::entropy::fill_array_with::<16>(self.inner.client.core.fill_random) {
                 Ok(nonce) => {
                     let key = encode_websocket_key(nonce);
                     match HeaderValue::from_str(&key) {
                         Ok(val) => {
-                            self.headers.insert(http::header::SEC_WEBSOCKET_KEY, val);
+                            self.inner
+                                .headers
+                                .insert(http::header::SEC_WEBSOCKET_KEY, val);
                         }
                         Err(e) => AioductError::set_once(
-                            &mut self.builder_error,
+                            &mut self.inner.builder_error,
                             AioductError::InvalidHeader(format!(
                                 "invalid websocket key header value: {e}"
                             )),
                         ),
                     }
                 }
-                Err(err) => AioductError::set_once(&mut self.builder_error, err),
+                Err(err) => AioductError::set_once(&mut self.inner.builder_error, err),
             }
         }
-        self.version = Some(Version::HTTP_11);
+        self.inner.version = Some(Version::HTTP_11);
         self
     }
 
     /// Build the request without sending it.
     ///
     /// Returns the configured `http::Request` for inspection or manual sending.
-    pub fn build(mut self) -> Result<http::Request<RequestBody<M>>, AioductError> {
-        if let Some(error) = self.builder_error.take() {
-            return Err(error);
-        }
-        let body = self
-            .body
-            .take()
-            .unwrap_or(RequestBody::Buffered(Bytes::new()));
-        let mut req = http::Request::new(body);
-        *req.method_mut() = self.method;
-        *req.uri_mut() = self.uri;
-        if let Some(ver) = self.version {
-            *req.version_mut() = ver;
-        }
-        *req.headers_mut() = self.headers;
-        if let Some(hint) = self.protocol_hint
-            && hint != ProtocolHint::Auto
-        {
-            req.extensions_mut().insert(hint);
-        }
-        Ok(req)
+    pub fn build(self) -> Result<http::Request<RequestBody<M>>, AioductError> {
+        self.inner.build()
     }
 
     /// Clone this request builder if the body is cloneable (buffered).
@@ -679,33 +753,11 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
         C: Clone,
         O::Context: Clone,
     {
-        let cloned_body = match &self.body {
-            Some(b) => Some(b.try_clone()?),
-            None => None,
-        };
         Some(Self {
-            client: self.client.try_clone_for_lifetime(),
+            inner: self.inner.try_clone()?,
+            observer: self.observer.clone(),
             observation_disabled: self.observation_disabled,
             observation_context: self.observation_context.clone(),
-            method: self.method.clone(),
-            uri: self.uri.clone(),
-            headers: self.headers.clone(),
-            body: cloned_body,
-            version: self.version,
-            timeout: self.timeout,
-            connect_timeout: self.connect_timeout,
-            read_timeout: self.read_timeout,
-            write_timeout: self.write_timeout,
-            no_decompression: self.no_decompression,
-            bypass_cache: self.bypass_cache,
-            max_download_bytes: self.max_download_bytes,
-            force_no_timeout: self.force_no_timeout,
-            retry: self.retry.clone(),
-            force_addr: self.force_addr,
-            protocol_hint: self.protocol_hint,
-            automatic_content_digest: self.automatic_content_digest,
-            builder_error: self.builder_error.clone(),
-            fragment: self.fragment.clone(),
         })
     }
 
@@ -723,31 +775,9 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
         M::send_request(self)
     }
 
+    #[cfg(all(test, feature = "tokio"))]
     fn effective_options(&self) -> EffectiveRequestOptions {
-        EffectiveRequestOptions {
-            timeout: if self.force_no_timeout {
-                None
-            } else {
-                self.timeout.or(self.client.default_timeout())
-            },
-            connect_timeout: self
-                .connect_timeout
-                .or(self.client.default_connect_timeout()),
-            write_timeout: self.write_timeout.or(self.client.default_write_timeout()),
-            read_timeout: self.read_timeout.or(self.client.default_read_timeout()),
-            protocol_hint: match self.protocol_hint {
-                Some(hint) => hint,
-                None if self.client.core.adaptive_h2c => ProtocolHint::AdaptiveH2c,
-                None => ProtocolHint::Auto,
-            },
-            automatic_content_digest: self
-                .automatic_content_digest
-                .unwrap_or(self.client.core.automatic_content_digest),
-        }
-    }
-
-    fn effective_retry(&self) -> Option<RetryConfig> {
-        self.retry.as_ref().or(self.client.default_retry()).cloned()
+        self.inner.effective_options()
     }
 }
 

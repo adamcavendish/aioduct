@@ -61,7 +61,7 @@ impl<R: RuntimePoll, C: ConnectorSend + Default> Pair<R, C> {
             .pool_connection_wait_timeout(Duration::from_secs(5))
             .build()
             .unwrap();
-        client.core.pool.publish_members(&key.origin, &[a, b]);
+        client.inner.core.pool.publish_members(&key.origin, &[a, b]);
         Self {
             client,
             key,
@@ -81,7 +81,7 @@ impl<R: RuntimePoll, C: ConnectorSend + Default> Pair<R, C> {
             panic!("expected a reserved dial");
         };
         let mut result = connect_h3_addrs::<R>(
-            self.client.h3_endpoint.as_ref().unwrap(),
+            self.client.inner.h3_endpoint.as_ref().unwrap(),
             &mut dials,
             &mut active,
             DialTarget {
@@ -97,6 +97,7 @@ impl<R: RuntimePoll, C: ConnectorSend + Default> Pair<R, C> {
         .await?;
         if let Some(H3Acquisition::Fresh(conn)) = &mut result {
             self.client
+                .inner
                 .core
                 .pool
                 .attach_active_reservation(conn, &mut active);
@@ -109,7 +110,7 @@ impl<R: RuntimePoll, C: ConnectorSend + Default> Pair<R, C> {
         selected: Member,
         endpoint: &Endpoint,
     ) -> (Connection, ServerQuicConnection) {
-        let pool = &self.client.core.pool;
+        let pool = &self.client.inner.core.pool;
         let admission = acquire::<R, _>(pool, &self.key, selected).await.unwrap();
         let (result, peer) = join(self.connect(admission, &[selected.address]), async {
             // Accepting an Incoming spawns the server-side Quinn driver.
@@ -131,7 +132,7 @@ impl<R: RuntimePoll, C: ConnectorSend + Default> Pair<R, C> {
 
     async fn reuse(&self, selected: Member) -> Connection {
         let TcpAdmission::Reuse(conn) =
-            acquire::<R, _>(&self.client.core.pool, &self.key, selected)
+            acquire::<R, _>(&self.client.inner.core.pool, &self.key, selected)
                 .await
                 .unwrap()
         else {
@@ -145,7 +146,7 @@ impl<R: RuntimePoll, C: ConnectorSend + Default> Pair<R, C> {
         let occupied = self.reuse(self.a).await;
         let peers = previous_quic_peer(&sender, self.b);
         let admission = recover::<R, _>(
-            &self.client.core.pool,
+            &self.client.inner.core.pool,
             &self.key,
             &peers,
             AddressFamily::Any,
@@ -172,7 +173,7 @@ impl<R: RuntimePoll, C: ConnectorSend + Default> Pair<R, C> {
 
     async fn warm_backup_precedes_cold_previous_peer(&self) {
         let (sender, _peer) = self.open(self.a, &self.first).await;
-        let pool = &self.client.core.pool;
+        let pool = &self.client.inner.core.pool;
         let previous = member(3, 3);
         pool.publish_members(&self.key.origin, &[previous, self.b, self.a]);
         let balance = Balance {
@@ -202,7 +203,7 @@ impl<R: RuntimePoll, C: ConnectorSend + Default> Pair<R, C> {
         let mut peers = RecoveryPeers::default();
         peers.record(&first);
         let admission = recover::<R, _>(
-            &self.client.core.pool,
+            &self.client.inner.core.pool,
             &self.key,
             &peers,
             AddressFamily::Any,

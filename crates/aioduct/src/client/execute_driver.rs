@@ -10,8 +10,8 @@ use crate::body::ObserveRequestBodyMode;
 use crate::error::AioductError;
 use crate::mode::{BoxRuntimeBody, ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
-    AttemptObserver, CleanupState, Observer, RequestAttemptCounter, ResponseDisposition,
-    ResponseInfo, ResponseSource,
+    AttemptObserver, CleanupState, RequestAttemptCounter, ResponseDisposition, ResponseInfo,
+    ResponseSource,
 };
 use crate::pool::{ProtocolHint, RetryPeers};
 use crate::response::{Response, ResponseBody};
@@ -26,7 +26,7 @@ use super::execute_machine::{
 use super::replay::StaleReplayBudget;
 use super::request_replay::{ReplayableRequestHead, replay_request};
 use super::{
-    AttemptTimeouts, BodyReplayability, DispatchDeadline, HttpEngine, HttpEngineCore,
+    AttemptTimeouts, BodyReplayability, DispatchDeadline, HttpEngineCore, HttpEngineInner,
     PendingResponse,
 };
 
@@ -151,7 +151,7 @@ fn observe_request_source<M: ObserveRequestBodyMode>(
     }
 }
 
-/// Inputs for a single outer dispatch attempt in [`HttpEngine::execute_single`],
+/// Inputs for a single outer dispatch attempt in [`HttpEngineInner::execute_single`],
 /// including replay body, timeout budgets, and optional observer/retry state.
 pub(crate) struct ExecuteSingleContext<'a> {
     pub(crate) original_uri: &'a Uri,
@@ -169,7 +169,7 @@ pub(crate) struct ExecuteSingleContext<'a> {
     pub(crate) capture_cache_request_time: bool,
 }
 
-/// Per-iteration dispatch inputs passed from [`HttpEngine::execute_single`] into
+/// Per-iteration dispatch inputs passed from [`HttpEngineInner::execute_single`] into
 /// [`ExecuteDriverMode::dispatch_request`], borrowing the active [`FirstByte`]
 /// clock and [`StaleReplayBudget`].
 pub(crate) struct DispatchRequestContext<'a> {
@@ -189,27 +189,27 @@ pub(crate) struct DispatchRequestContext<'a> {
     pub(super) capture_cache_request_time: bool,
 }
 
-/// Mode-specific dispatch seam for [`HttpEngine::execute`] and
-/// [`HttpEngine::execute_single`], keeping `SendMode` auto-`Send` and
+/// Mode-specific dispatch seam for [`HttpEngineInner::execute`] and
+/// [`HttpEngineInner::execute_single`], keeping `SendMode` auto-`Send` and
 /// `LocalMode` `!Send`-compatible.
-pub(crate) trait ExecuteDriverMode<R: RuntimeCompletion, C, O: Observer>:
+pub(crate) trait ExecuteDriverMode<R: RuntimeCompletion, C>:
     BoxRuntimeBody<R> + ObserveRequestBodyMode
 {
     const EXECUTE_MODE: ExecuteMode;
 
     fn dispatch_request<'a>(
-        engine: &'a HttpEngine<R, C, O, Self>,
+        engine: &'a HttpEngineInner<R, C, Self>,
         request: Request<Self::BoxBody>,
         context: DispatchRequestContext<'a>,
     ) -> impl Future<Output = Result<DispatchOutcome<Self::BoxBody, Self>, AioductError>>;
 }
 
-impl<R: RuntimePoll, C: ConnectorSend, O: Observer> ExecuteDriverMode<R, C, O> for SendMode {
+impl<R: RuntimePoll, C: ConnectorSend> ExecuteDriverMode<R, C> for SendMode {
     const EXECUTE_MODE: ExecuteMode = ExecuteMode::Send;
 
     #[inline]
     fn dispatch_request<'a>(
-        engine: &'a HttpEngine<R, C, O, Self>,
+        engine: &'a HttpEngineInner<R, C, Self>,
         request: Request<Self::BoxBody>,
         context: DispatchRequestContext<'a>,
     ) -> impl Future<Output = Result<DispatchOutcome<Self::BoxBody, Self>, AioductError>> {
@@ -217,14 +217,12 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> ExecuteDriverMode<R, C, O> f
     }
 }
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> ExecuteDriverMode<R, C, O>
-    for LocalMode
-{
+impl<R: RuntimeLocal, C: ConnectorLocal + Clone> ExecuteDriverMode<R, C> for LocalMode {
     const EXECUTE_MODE: ExecuteMode = ExecuteMode::Local;
 
     #[inline]
     fn dispatch_request<'a>(
-        engine: &'a HttpEngine<R, C, O, Self>,
+        engine: &'a HttpEngineInner<R, C, Self>,
         request: Request<Self::BoxBody>,
         context: DispatchRequestContext<'a>,
     ) -> impl Future<Output = Result<DispatchOutcome<Self::BoxBody, Self>, AioductError>> {
@@ -232,7 +230,7 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> ExecuteDriverMode<
     }
 }
 
-impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
+impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     pub(super) async fn rebuild_request(
         &self,
         head: ReplayableRequestHead,
@@ -267,7 +265,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         context: ExecuteSingleContext<'_>,
     ) -> Result<Response<ResponseBody<M>>, AioductError>
     where
-        M: ExecuteDriverMode<R, C, O>,
+        M: ExecuteDriverMode<R, C>,
     {
         let ExecuteSingleContext {
             original_uri,
@@ -377,7 +375,7 @@ impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O,
         attempt_observer: Option<&AttemptObserver>,
     ) -> Result<PendingResponse<M>, AioductError>
     where
-        M: ExecuteDriverMode<R, C, O>,
+        M: ExecuteDriverMode<R, C>,
     {
         let timeouts = input.timeouts;
         let capture_retry_after_receipt = input.finalized_request.is_some();

@@ -462,7 +462,7 @@ mod contract {
                                 .build()
                                 .unwrap();
                             let key = key();
-                            let pool = &client.core.pool;
+                            let pool = &client.inner.core.pool;
                             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                             let (a, mut b) = (member(1, 1), member(2, 2));
                             b.address = server.local_addr().unwrap();
@@ -483,6 +483,7 @@ mod contract {
                             .start_connection();
                             let uri = "https://service.test/".parse().unwrap();
                             let result = client
+                                .inner
                                 .dial_balanced(&mut dials, &mut active, budget, &uri, None)
                                 .await
                                 .unwrap();
@@ -506,7 +507,7 @@ mod contract {
                     fn provisional_load_returns_on_cancellation_and_failure() {
                         $runtime::block_on(async {
                             let client = $client::builder().build().unwrap();
-                            provisional::<$runtime, _>(&client.core.pool).await;
+                            provisional::<$runtime, _>(&client.inner.core.pool).await;
                         })
                         .unwrap();
                     }
@@ -518,7 +519,7 @@ mod contract {
                                 .pool_max_connections_per_key(2)
                                 .build()
                                 .unwrap();
-                            cold_queue::<$runtime, _>(&client.core.pool).await;
+                            cold_queue::<$runtime, _>(&client.inner.core.pool).await;
                         })
                         .unwrap();
                     }
@@ -531,7 +532,7 @@ mod contract {
                                 .pool_max_waiters(2)
                                 .build()
                                 .unwrap();
-                            negotiation::<$runtime, _>(&client.core.pool).await;
+                            negotiation::<$runtime, _>(&client.inner.core.pool).await;
                         })
                         .unwrap();
                     }
@@ -543,7 +544,7 @@ mod contract {
                                 .pool_max_connections_per_key(1)
                                 .build()
                                 .unwrap();
-                            disposal::<$runtime, _>(&client.core.pool).await;
+                            disposal::<$runtime, _>(&client.inner.core.pool).await;
                         })
                         .unwrap();
                     }

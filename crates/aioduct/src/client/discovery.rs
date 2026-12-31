@@ -15,7 +15,7 @@ use parking_lot::Mutex;
 
 use self::driver::{Driver, Lookup};
 use super::resolve::check_direct;
-use super::{DispatchDeadline, HttpEngine, HttpEngineCore};
+use super::{DispatchDeadline, HttpEngineCore, HttpEngineInner};
 use crate::clock::LazyMonoClock;
 use crate::core::entropy::SplitMix64;
 use crate::core::time::MonoTime;
@@ -359,7 +359,7 @@ impl<B: 'static> HttpEngineCore<B> {
     }
 }
 
-/// Mode-specific driver spawning seam for [`HttpEngine::discover`].
+/// Mode-specific driver spawning seam for [`HttpEngineInner::discover`].
 pub(crate) trait DiscoverMode<R: RuntimeCompletion>: ExecutionMode {
     fn spawn_driver(
         driver: Driver<Self::BoxBody, Self::DiscoveryAnswers>,
@@ -387,7 +387,7 @@ impl<R: RuntimeLocal> DiscoverMode<R> for LocalMode {
     }
 }
 
-impl<R, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
+impl<R, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     pub(crate) async fn discover(
         &self,
         uri: &Uri,
@@ -415,7 +415,7 @@ mod mode_tests {
 
     use crate::client::HttpEngineBuilder;
     use crate::client::builder::BuildEngineMode;
-    use crate::observer::{NoopObserver, Observer};
+    use crate::observer::NoopObserver;
     use crate::runtime::fake::{FakeHandle, FakeLocalRuntime, FakeRuntime};
 
     use super::*;
@@ -423,10 +423,7 @@ mod mode_tests {
     #[test]
     fn discover_future_is_send_for_generic_send_runtime() {
         fn assert_send<T: Send>(_: T) {}
-        fn check<R: RuntimePoll, C: Sync, O: Observer>(
-            engine: &HttpEngine<R, C, O, SendMode>,
-            uri: &Uri,
-        ) {
+        fn check<R: RuntimePoll, C: Sync>(engine: &HttpEngineInner<R, C, SendMode>, uri: &Uri) {
             assert_send(engine.discover(uri, DispatchDeadline::default()));
         }
 
@@ -434,7 +431,7 @@ mod mode_tests {
             .build_inner()
             .unwrap();
         let uri = Uri::from_static("http://discover-send.test/");
-        check(&engine, &uri);
+        check(&engine.inner, &uri);
     }
 
     #[test]
@@ -454,7 +451,7 @@ mod mode_tests {
                 .build_inner()
                 .unwrap();
             assert!(
-                rt.block_on(disabled.discover(&uri, deadline))
+                rt.block_on(disabled.inner.discover(&uri, deadline))
                     .unwrap()
                     .is_none()
             );
@@ -467,7 +464,7 @@ mod mode_tests {
                 .build_inner()
                 .unwrap();
             let activity = rt
-                .block_on(enabled.discover(&uri, deadline))
+                .block_on(enabled.inner.discover(&uri, deadline))
                 .unwrap()
                 .expect("expected Some(Activity) when client-side load balancing is enabled");
             assert!(rt.elapsed().is_zero());
@@ -496,7 +493,7 @@ mod mode_tests {
             let engine = HttpEngineBuilder::<FakeRuntime, (), NoopObserver, SendMode>::new(())
                 .build_inner()
                 .unwrap();
-            let _ = engine.core.clock.clock_for_runtime::<FakeRuntime>();
+            let _ = engine.inner.core.clock.clock_for_runtime::<FakeRuntime>();
             rt.advance(std::time::Duration::from_millis(1));
             let detached = crate::client::AttemptTimeouts::for_runtime::<FakeRuntime>(
                 None,
@@ -504,7 +501,7 @@ mod mode_tests {
             )
             .request_deadline();
             let uri = Uri::from_static("http://mismatch.test/");
-            let _ = rt.block_on(engine.discover(&uri, detached));
+            let _ = rt.block_on(engine.inner.discover(&uri, detached));
         });
     }
 
@@ -517,8 +514,8 @@ mod mode_tests {
                 .build_inner()
                 .unwrap();
             let uri = Uri::from_static("http://runtime-mismatch.test/");
-            let _ = rt.block_on(engine.core.discover::<FakeLocalRuntime, _>(
-                engine.discovery.as_deref(),
+            let _ = rt.block_on(engine.inner.core.discover::<FakeLocalRuntime, _>(
+                engine.inner.discovery.as_deref(),
                 &uri,
                 DispatchDeadline::none(),
                 |_| {},

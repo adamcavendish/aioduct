@@ -295,7 +295,7 @@ macro_rules! public_client_case {
                             .$build()
                             .unwrap();
                     let test = exercise::<$runtime, _>(
-                        &client.core.pool,
+                        &client.inner.core.pool,
                         limit,
                         &calls,
                         listener,
@@ -380,7 +380,7 @@ async fn check_delayed_h1_disposal(upgrade: bool) {
         .pool_max_connections_per_key(1)
         .build()
         .unwrap();
-        let pool = &client.core.pool;
+        let pool = &client.inner.core.pool;
         let request = client.get(URL).unwrap();
         let retained = if upgrade {
             let response = request.upgrade().send().await.unwrap();

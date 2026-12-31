@@ -394,7 +394,7 @@ macro_rules! peer_credit_case {
                     let (_, mut stream) = peer.events.recv().await.unwrap();
                     assert!(matches!(events.next().await,
                         Some(Ok(crate::SseEvent::Message(m))) if m.data == "ready"));
-                    let physical = client.core.pool.inner.lock().unwrap().physical.clone();
+                    let physical = client.inner.core.pool.inner.lock().unwrap().physical.clone();
                     let group = {
                         let state = physical.0.lock().unwrap();
                         state.physical.values().next().unwrap().group.clone()
@@ -532,7 +532,7 @@ macro_rules! peer_credit_case {
                         .h2c_prior_knowledge().send().await.unwrap();
                     let post = async |body| client.$post(&format!("http://{addr}/events")).unwrap()
                         .h2c_prior_knowledge().body_stream(body).send().await.unwrap();
-                    let work = spare::exercise::<$rt, _, _>(peer, finish_upload, &client.core.pool, get, post);
+                    let work = spare::exercise::<$rt, _, _>(peer, finish_upload, &client.inner.core.pool, get, post);
                     crate::timeout::race_deadline(work, $rt::sleep(Duration::from_secs(5)))
                         .await.expect("H2 spare-capacity handoff or retirement stalled");
                 }).unwrap();
@@ -556,7 +556,7 @@ macro_rules! peer_credit_case {
                     let post = async |body| client.$post(&format!("http://{addr}/events")).unwrap()
                         .h2c_prior_knowledge().body_stream(body).timeout(Duration::from_secs(4))
                         .send().await.unwrap();
-                    let work = spare::drain::<$rt, _, _>(peer, cause, &client.core.pool, get, post);
+                    let work = spare::drain::<$rt, _, _>(peer, cause, &client.inner.core.pool, get, post);
                     crate::timeout::race_deadline(work, $rt::sleep(Duration::from_secs(6)))
                         .await.unwrap_or_else(|| panic!("H2 {cause:?} drain stalled"));
                 }).unwrap();
@@ -643,7 +643,7 @@ macro_rules! peer_credit_case {
                     client.$forward(request).upstream(format!("http://{addr}")).h2c()
                         .first_byte_timeout(Duration::from_millis(180)).observation_context(signal).send().await
                 };
-                let work = late_goaway::<$rt, _, _, _>(peer, &client.core.pool, get, post, expiring);
+                let work = late_goaway::<$rt, _, _, _>(peer, &client.inner.core.pool, get, post, expiring);
                 crate::timeout::race_deadline(work, $rt::sleep(Duration::from_secs(6)))
                     .await.expect("late H2 failure did not complete");
             }).unwrap();
@@ -662,7 +662,7 @@ macro_rules! peer_credit_case {
                 let get = async || client.$get(&url).unwrap().h2c_prior_knowledge().send().await.unwrap();
                 let post = async |body, signal| client.$post(&url).unwrap().h2c_prior_knowledge()
                     .body_stream(body).observation_context(signal).send().await.unwrap();
-                let work = spare::claimed_at_lifetime::<$rt, _, _>(peer, &client.core.pool, get, post);
+                let work = spare::claimed_at_lifetime::<$rt, _, _>(peer, &client.inner.core.pool, get, post);
                 crate::timeout::race_deadline(work, $rt::sleep(Duration::from_secs(6)))
                     .await.expect("H2 lifetime blocked a claimed upload or its replacement");
             }).unwrap();

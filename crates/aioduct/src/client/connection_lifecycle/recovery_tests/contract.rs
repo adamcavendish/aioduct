@@ -86,15 +86,17 @@ macro_rules! recovery {
                         let uri: Uri = url.parse().unwrap();
                         let key = PoolKey::new(Scheme::HTTP, uri.authority().unwrap().clone());
                         let timeouts = AttemptTimeouts::with_clock(
-                            engine.core.clock.clock_for_runtime::<$runtime>(),
+                            engine.inner.core.clock.clock_for_runtime::<$runtime>(),
                             None,
                             None,
                         );
                         let _activity = engine
+                            .inner
                             .discover(&uri, timeouts.request_deadline())
                             .await
                             .unwrap();
-                        cache_sender::<$runtime, _>(&engine.core.pool, key, pooled, previous).await;
+                        cache_sender::<$runtime, _>(&engine.inner.core.pool, key, pooled, previous)
+                            .await;
                         let response = engine
                             .post(url)
                             .unwrap()

@@ -141,7 +141,15 @@ async fn exercise(action: BeforeClaim) {
     assert!(poll(&mut c).is_pending());
     assert!(poll(&mut d).is_pending());
 
-    let physical = client.core.pool.inner.lock().unwrap().physical.clone();
+    let physical = client
+        .inner
+        .core
+        .pool
+        .inner
+        .lock()
+        .unwrap()
+        .physical
+        .clone();
     let (old_id, group) = {
         let state = physical.0.lock().unwrap();
         let (&id, record) = state.physical.iter().next().unwrap();
@@ -217,7 +225,7 @@ async fn exercise(action: BeforeClaim) {
         if action != BeforeClaim::Lifetime {
             h3.shutdown(1).await.unwrap(); // GOAWAY 4 permits the existing SSE on stream 0.
         } else {
-            super::tcp::expire_lifetime_now(&client.core.pool);
+            super::tcp::expire_lifetime_now(&client.inner.core.pool);
         }
         until(|| client.pool_stats().draining_connections == 1).await;
         // Poll D first. Revalidation must return C's old slot and preserve both tickets.
@@ -317,7 +325,7 @@ async fn exercise(action: BeforeClaim) {
                 loop {
                     wake.0.notified().await;
                     assert!(
-                        client.core.pool.now() < younger.1,
+                        client.inner.core.pool.now() < younger.1,
                         "the next upload first woke after its deadline"
                     );
                     if let Some(id) = assigned_dial(younger.0) {
@@ -326,6 +334,7 @@ async fn exercise(action: BeforeClaim) {
                 }
             },
             client
+                .inner
                 .core
                 .pool
                 .clock()
@@ -339,7 +348,7 @@ async fn exercise(action: BeforeClaim) {
         assert_eq!(charged(&physical), 1);
         assert_eq!(c_polls.load(Ordering::SeqCst), 0);
         if let Some(expired) = survivor.take() {
-            assert!(client.core.pool.now() >= oldest.1);
+            assert!(client.inner.core.pool.now() >= oldest.1);
             assert_eq!(Arc::strong_count(&c_polls), 2);
             let expired_error = expired.await.unwrap_err();
             tokio::time::resume();
@@ -483,7 +492,15 @@ async fn claimed_at_lifetime_opens_after_quic_credit_returns() {
             // accepting the handshake, then tighten max_lifetime to 5s after publish.
             until(|| client.pool_stats().connections == 1).await;
             {
-                let physical = client.core.pool.inner.lock().unwrap().physical.clone();
+                let physical = client
+                    .inner
+                    .core
+                    .pool
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .physical
+                    .clone();
                 let mut state = physical.0.lock().unwrap();
                 for record in state.physical.values_mut() {
                     record.created = record.created.minus(Duration::from_secs(5));
@@ -493,7 +510,15 @@ async fn claimed_at_lifetime_opens_after_quic_credit_returns() {
         })
         .await;
         let a = a.unwrap();
-        let physical = client.core.pool.inner.lock().unwrap().physical.clone();
+        let physical = client
+            .inner
+            .core
+            .pool
+            .inner
+            .lock()
+            .unwrap()
+            .physical
+            .clone();
         let (old_id, group) = {
             let state = physical.0.lock().unwrap();
             let (&id, record) = state.physical.iter().next().unwrap();
@@ -517,7 +542,7 @@ async fn claimed_at_lifetime_opens_after_quic_credit_returns() {
         {
             let mut effects = super::Effects::default();
             {
-                let mut inner = client.core.pool.inner.lock().unwrap();
+                let mut inner = client.inner.core.pool.inner.lock().unwrap();
                 let now = inner.now();
                 inner.max_lifetime = Some(Duration::from_secs(5));
                 inner.next_expiry = Some(now);
@@ -568,8 +593,8 @@ async fn claimed_at_lifetime_opens_after_quic_credit_returns() {
         stream_c.finish().await.unwrap();
         assert_eq!(c.bytes().await.unwrap(), "data: first\n\nend C");
         // Shorten the reaper sweep-batching cadence before expiring the replacement.
-        client.core.pool.inner.lock().unwrap().max_lifetime = Some(Duration::from_millis(1));
-        super::tcp::expire_lifetime_now(&client.core.pool);
+        client.inner.core.pool.inner.lock().unwrap().max_lifetime = Some(Duration::from_millis(1));
+        super::tcp::expire_lifetime_now(&client.inner.core.pool);
         new.closed().await;
         until(|| charged(&physical) == 0).await;
     };

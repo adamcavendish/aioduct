@@ -34,7 +34,7 @@ use crate::client::connection_deadline::ProxyStepResult;
 use crate::client::replay::{ReplayReason, StaleReplayBudget};
 use crate::client::request_replay::ReplayableRequestHead;
 use crate::client::{
-    AttemptTimeouts, BodyReplayability, DispatchDeadline, HttpEngine, RetryDispatch,
+    AttemptTimeouts, BodyReplayability, DispatchDeadline, HttpEngineInner, RetryDispatch,
 };
 use crate::core::time::MonoTime;
 use crate::decompress::AcceptEncoding;
@@ -44,8 +44,8 @@ use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
     AttemptEvent, AttemptObserver, ConnectionAcquisitionEvent, ConnectionAcquisitionPhase,
     ConnectionAcquisitionResource, ConnectionAssociation, EndpointIdentity, Interest,
-    NoopConnectionObservation, NoopObserver, Observer, PhaseSkipReason, PoolLookupResult,
-    RequestInfo, RequestObservation, RequestObservationHandle, RetryReason,
+    NoopConnectionObservation, Observer, PhaseSkipReason, PoolLookupResult, RequestInfo,
+    RequestObservation, RequestObservationHandle, RetryReason,
 };
 use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
 use crate::redirect::RedirectPolicy;
@@ -680,15 +680,15 @@ fn empty_core<R: RuntimeCompletion, B: 'static>(no_reuse: bool) -> HttpEngineCor
     }
 }
 
-fn make_send_engine(no_reuse: bool) -> HttpEngine<FuzzSendRuntime, (), NoopObserver, SendMode> {
-    HttpEngine {
+fn make_send_engine(no_reuse: bool) -> HttpEngineInner<FuzzSendRuntime, (), SendMode> {
+    HttpEngineInner {
         core: empty_core::<FuzzSendRuntime, _>(no_reuse),
         discovery: None,
         h1_returns: SendH1Returns::default(),
         #[cfg(all(feature = "http3", feature = "rustls"))]
         h3_endpoint: None,
         connector: (),
-        observer: Arc::new(NoopObserver),
+        connection_observer: None,
         timing_precision: crate::observer::TimingPrecision::Coarse,
         #[cfg(feature = "tower")]
         tower_connector: None,
@@ -696,15 +696,15 @@ fn make_send_engine(no_reuse: bool) -> HttpEngine<FuzzSendRuntime, (), NoopObser
     }
 }
 
-fn make_local_engine(no_reuse: bool) -> HttpEngine<FuzzLocalRuntime, (), NoopObserver, LocalMode> {
-    HttpEngine {
+fn make_local_engine(no_reuse: bool) -> HttpEngineInner<FuzzLocalRuntime, (), LocalMode> {
+    HttpEngineInner {
         core: empty_core::<FuzzLocalRuntime, _>(no_reuse),
         discovery: None,
         h1_returns: LocalH1Returns::default(),
         #[cfg(all(feature = "http3", feature = "rustls"))]
         h3_endpoint: None,
         connector: (),
-        observer: Arc::new(NoopObserver),
+        connection_observer: None,
         timing_precision: crate::observer::TimingPrecision::Coarse,
         #[cfg(feature = "tower")]
         tower_connector: None,

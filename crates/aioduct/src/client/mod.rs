@@ -321,27 +321,27 @@ impl<B: 'static> Clone for HttpEngineCore<B> {
     }
 }
 
-/// HTTP client engine parameterized by runtime, connector, observer, and execution mode.
+/// Observer-erased internal engine backing [`HttpEngine`].
 ///
-/// Defaults to [`SendMode`] for poll-based runtimes (`tokio`, `smol`), keeping
-/// the client and its request futures `Send`. Completion-based runtimes (`compio`)
-/// use [`LocalMode`], which avoids `+ Send` bounds while sharing the same
-/// unified request and builder API.
-pub struct HttpEngine<R, C, O = crate::observer::NoopObserver, M: ExecutionMode = SendMode> {
+/// Keeping `O` off every internal execution, dispatch, protocol-handshake,
+/// proxy, and discovery path collapses monomorphization across distinct
+/// observer implementations into a single `(R, C, M)` instantiation.
+pub(crate) struct HttpEngineInner<R, C, M: ExecutionMode = SendMode> {
     pub(crate) core: HttpEngineCore<M::BoxBody>,
-    discovery: Option<Arc<discovery::Discovery<M::BoxBody, M::DiscoveryAnswers>>>,
-    h1_returns: M::H1Returns,
+    pub(in crate::client) discovery:
+        Option<Arc<discovery::Discovery<M::BoxBody, M::DiscoveryAnswers>>>,
+    pub(in crate::client) h1_returns: M::H1Returns,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(crate) h3_endpoint: Option<M::H3Endpoints>,
     pub(crate) connector: C,
-    pub(crate) observer: Arc<O>,
+    pub(crate) connection_observer: Option<Arc<dyn crate::observer::ConnectionObserverFactory>>,
     pub(crate) timing_precision: crate::observer::TimingPrecision,
     #[cfg(feature = "tower")]
     pub(crate) tower_connector: Option<M::TowerConnectorSlot>,
     pub(crate) _phantom: PhantomData<R>,
 }
 
-impl<R, C: Clone, O, M: ExecutionMode> Clone for HttpEngine<R, C, O, M> {
+impl<R, C: Clone, M: ExecutionMode> Clone for HttpEngineInner<R, C, M> {
     fn clone(&self) -> Self {
         Self {
             core: self.core.clone(),
@@ -350,11 +350,57 @@ impl<R, C: Clone, O, M: ExecutionMode> Clone for HttpEngine<R, C, O, M> {
             #[cfg(all(feature = "http3", feature = "rustls"))]
             h3_endpoint: self.h3_endpoint.clone(),
             connector: self.connector.clone(),
-            observer: self.observer.clone(),
+            connection_observer: self.connection_observer.clone(),
             timing_precision: self.timing_precision,
             #[cfg(feature = "tower")]
             tower_connector: self.tower_connector.clone(),
             _phantom: PhantomData,
+        }
+    }
+}
+
+impl<R, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
+    pub(crate) fn pool_stats(&self) -> crate::pool::PoolStats {
+        self.core.pool_stats()
+    }
+
+    pub(crate) fn default_timeout(&self) -> Option<Duration> {
+        self.core.timeout
+    }
+
+    pub(crate) fn default_connect_timeout(&self) -> Option<Duration> {
+        self.core.connect_timeout
+    }
+
+    pub(crate) fn default_write_timeout(&self) -> Option<Duration> {
+        self.core.write_timeout
+    }
+
+    pub(crate) fn default_read_timeout(&self) -> Option<Duration> {
+        self.core.read_timeout
+    }
+
+    pub(crate) fn default_retry(&self) -> Option<&RetryConfig> {
+        self.core.retry.as_ref()
+    }
+}
+
+/// HTTP client engine parameterized by runtime, connector, observer, and execution mode.
+///
+/// Defaults to [`SendMode`] for poll-based runtimes (`tokio`, `smol`), keeping
+/// the client and its request futures `Send`. Completion-based runtimes (`compio`)
+/// use [`LocalMode`], which avoids `+ Send` bounds while sharing the same
+/// unified request and builder API.
+pub struct HttpEngine<R, C, O = crate::observer::NoopObserver, M: ExecutionMode = SendMode> {
+    pub(crate) inner: HttpEngineInner<R, C, M>,
+    pub(crate) observer: Arc<O>,
+}
+
+impl<R, C: Clone, O, M: ExecutionMode> Clone for HttpEngine<R, C, O, M> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            observer: self.observer.clone(),
         }
     }
 }
@@ -472,27 +518,27 @@ impl<R, C, M: ExecutionMode> HttpEngine<R, C, crate::observer::NoopObserver, M> 
 impl<R, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
     /// Take a snapshot of connection pool statistics.
     pub fn pool_stats(&self) -> crate::pool::PoolStats {
-        self.core.pool_stats()
+        self.inner.pool_stats()
     }
 
     /// Returns the attached HTTP cache, if one was configured.
     pub fn cache(&self) -> Option<&HttpCache<AttachedClock>> {
-        self.core.cache.as_ref()
+        self.inner.core.cache.as_ref()
     }
 
     /// Returns the attached HSTS store, if one was configured.
     pub fn hsts(&self) -> Option<&crate::hsts::HstsStore<AttachedClock>> {
-        self.core.hsts.as_ref()
+        self.inner.core.hsts.as_ref()
     }
 
     /// Returns the attached rate limiter, if one was configured.
     pub fn rate_limiter(&self) -> Option<&crate::throttle::RateLimiter<AttachedClock>> {
-        self.core.rate_limiter.as_ref()
+        self.inner.core.rate_limiter.as_ref()
     }
 
     /// Returns the attached bandwidth limiter, if one was configured.
     pub fn bandwidth_limiter(&self) -> Option<&crate::bandwidth::BandwidthLimiter<AttachedClock>> {
-        self.core.bandwidth_limiter.as_ref()
+        self.inner.core.bandwidth_limiter.as_ref()
     }
 
     /// Start a parallel chunk download for the given URL.
@@ -503,28 +549,8 @@ impl<R, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         crate::chunk_download::ChunkDownload::new(self.clone(), url.to_owned())
     }
 
-    pub(crate) fn default_timeout(&self) -> Option<Duration> {
-        self.core.timeout
-    }
-
-    pub(crate) fn default_connect_timeout(&self) -> Option<Duration> {
-        self.core.connect_timeout
-    }
-
-    pub(crate) fn default_write_timeout(&self) -> Option<Duration> {
-        self.core.write_timeout
-    }
-
-    pub(crate) fn default_read_timeout(&self) -> Option<Duration> {
-        self.core.read_timeout
-    }
-
-    pub(crate) fn default_retry(&self) -> Option<&RetryConfig> {
-        self.core.retry.as_ref()
-    }
-
     fn resolve_url(&self, uri: &str) -> Result<(Uri, Option<String>), AioductError> {
-        resolve_request_url(self.core.base_url.as_deref(), uri)
+        resolve_request_url(self.inner.core.base_url.as_deref(), uri)
     }
 }
 
@@ -544,7 +570,10 @@ impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
         host: &str,
         port: u16,
     ) -> Result<Vec<std::net::SocketAddr>, AioductError> {
-        self.core.resolve_all_authority_raw::<R>(host, port).await
+        self.inner
+            .core
+            .resolve_all_authority_raw::<R>(host, port)
+            .await
     }
 }
 
@@ -752,10 +781,14 @@ impl<R, C, O: crate::observer::Observer> HttpEngine<R, C, O, LocalMode> {
 }
 
 /// Internal type aliases preserving concise signatures across internal Send/Local modules.
+#[cfg(test)]
 pub(crate) type HttpEngineSend<R, C, O = crate::observer::NoopObserver> =
     HttpEngine<R, C, O, SendMode>;
+#[cfg(all(test, feature = "compio"))]
 pub(crate) type HttpEngineLocal<R, C, O = crate::observer::NoopObserver> =
     HttpEngine<R, C, O, LocalMode>;
+pub(in crate::client) type HttpEngineInnerSend<R, C> = HttpEngineInner<R, C, SendMode>;
+pub(in crate::client) type HttpEngineInnerLocal<R, C> = HttpEngineInner<R, C, LocalMode>;
 
 // ── Shared free functions ────────────────────────────────────────────────────
 

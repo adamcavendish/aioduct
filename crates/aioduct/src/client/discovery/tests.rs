@@ -157,7 +157,7 @@ mod contract {
                                 .client_side_load_balancing(config).pool_max_connections_per_key(1)
                                 .$build().unwrap();
                             let uri = uri();
-                            let mut cold = Box::pin(client.discover(&uri, Default::default()));
+                            let mut cold = Box::pin(client.inner.discover(&uri, Default::default()));
                             assert!(cold.as_mut().now_or_never().is_none());
                             let lookup = calls.recv().await.unwrap();
                             let mut answer = positive(1);
@@ -165,10 +165,10 @@ mod contract {
                             lookup.answers.try_send(Ok(answer)).unwrap();
                             let activity = cold.await.unwrap().unwrap();
                             let a = activity.with_members(|members| *members.next().unwrap());
-                            let TcpAdmission::Dial(old, _active) = dial::<$runtime, _>(&client.core, a).await.unwrap() else {
+                            let TcpAdmission::Dial(old, _active) = dial::<$runtime, _>(&client.inner.core, a).await.unwrap() else {
                                 panic!("expected a dial");
                             };
-                            let mut pending = Box::pin(dial::<$runtime, _>(&client.core, a));
+                            let mut pending = Box::pin(dial::<$runtime, _>(&client.inner.core, a));
                             assert!(pending.as_mut().now_or_never().is_none());
                             drop(lookup);
                             let refresh = calls.recv().await.unwrap();
@@ -197,8 +197,8 @@ mod contract {
                                 .client_side_load_balancing(config).$build().unwrap();
                             let uri = uri();
                             let origin = registered(
-                                &client.core,
-                                client.discovery.as_deref().unwrap(),
+                                &client.inner.core,
+                                client.inner.discovery.as_deref().unwrap(),
                                 &uri,
                             );
                             let publication = {
@@ -217,11 +217,11 @@ mod contract {
                             };
                             publication.run();
                             let a = origin.state.lock().table.members()[0];
-                            assert!(matches!(dial::<$runtime, _>(&client.core, a).await,
+                            assert!(matches!(dial::<$runtime, _>(&client.inner.core, a).await,
                                 Err(AioductError::NoAvailableEndpoints {
                                     reason: NoEndpointsReason::MaxStaleExceeded
                                 })));
-                            let mut next = Box::pin(client.discover(&uri, Default::default()));
+                            let mut next = Box::pin(client.inner.discover(&uri, Default::default()));
                             assert!(next.as_mut().now_or_never().is_none());
                             let refresh = calls.recv().await.unwrap();
                             let mut renewed = positive(1);
@@ -229,7 +229,7 @@ mod contract {
                             refresh.answers.try_send(Ok(renewed)).unwrap();
                             let activity = next.await.unwrap().unwrap();
                             assert_eq!(activity.with_members(|members| *members.next().unwrap()), a);
-                            let TcpAdmission::Dial(reserved, _active) = dial::<$runtime, _>(&client.core, a).await.unwrap() else {
+                            let TcpAdmission::Dial(reserved, _active) = dial::<$runtime, _>(&client.inner.core, a).await.unwrap() else {
                                 panic!("expected a dial");
                             };
                             // TTL zero makes the next lookup due while the
@@ -260,8 +260,8 @@ mod contract {
                                 .client_side_load_balancing(config).$build().unwrap();
                             let uri = uri();
                             let origin = registered(
-                                &client.core,
-                                client.discovery.as_deref().unwrap(),
+                                &client.inner.core,
+                                client.inner.discovery.as_deref().unwrap(),
                                 &uri,
                             );
                             let publication = {
@@ -285,7 +285,7 @@ mod contract {
                                 origin.publisher.publish(state.table.admissions(&origin.config))
                             };
                             publication.run();
-                            let activity = client.discover(&uri, Default::default()).await.unwrap().unwrap();
+                            let activity = client.inner.discover(&uri, Default::default()).await.unwrap().unwrap();
                             let refresh = calls.recv().await.unwrap();
                             refresh.answers.try_send(Err(AioductError::Timeout)).unwrap();
                             drop(refresh);
@@ -297,7 +297,7 @@ mod contract {
                             let b = activity.with_members(|members| *members.next().unwrap());
                             assert!(b.address.is_ipv6());
                             // A selection can age out before the pool first sees it.
-                            let TcpAdmission::Dial(dials, _active) = dial::<$runtime, _>(&client.core, a).await.unwrap() else {
+                            let TcpAdmission::Dial(dials, _active) = dial::<$runtime, _>(&client.inner.core, a).await.unwrap() else {
                                 panic!("expected a dial for AAAA");
                             };
                             assert_eq!(dials.member_address(), Some(b.address));
@@ -315,7 +315,7 @@ mod contract {
                             let alternate = "https://INFER.test:443/another".parse().unwrap();
                             let mut waits = (0..100).map(|i| {
                                 let (client, uri) = if i % 2 == 0 { (&client, &uri) } else { (&clone, &alternate) };
-                                let mut wait = Box::pin(client.discover(uri, DispatchDeadline::default()));
+                                let mut wait = Box::pin(client.inner.discover(uri, DispatchDeadline::default()));
                                 assert!(wait.as_mut().now_or_never().is_none());
                                 wait
                             }).collect::<Vec<_>>();
@@ -332,10 +332,10 @@ mod contract {
                                 assert_eq!(addresses(&wait.await.unwrap().unwrap()), [address(1)]);
                             }
                             // Still waiting for AAAA. Warm callers never join this lookup.
-                            let warm = client.discover(&uri, DispatchDeadline::default()).now_or_never().unwrap().unwrap().unwrap();
+                            let warm = client.inner.discover(&uri, DispatchDeadline::default()).now_or_never().unwrap().unwrap().unwrap();
                             assert_eq!(addresses(&warm), [address(1)]);
                             assert_eq!(
-                                origin(client.discovery.as_deref().unwrap())
+                                origin(client.inner.discovery.as_deref().unwrap())
                                     .state
                                     .lock()
                                     .active,
@@ -359,7 +359,7 @@ mod contract {
                                 .client_side_load_balancing(Default::default()).$build().unwrap();
                             let uri = uri();
                             let pending = || {
-                                let mut wait = Box::pin(client.discover(&uri, DispatchDeadline::default()));
+                                let mut wait = Box::pin(client.inner.discover(&uri, DispatchDeadline::default()));
                                 assert!(wait.as_mut().now_or_never().is_none());
                                 wait
                             };
@@ -372,11 +372,11 @@ mod contract {
                             assert_eq!(stats.hosts.len(), 1);
                             assert_eq!(stats.hosts[0].authority, "infer.test:443");
                             assert_eq!(stats.hosts[0].waiters, 2);
-                            assert!(matches!(client.discover(&uri, DispatchDeadline::default()).await,
+                            assert!(matches!(client.inner.discover(&uri, DispatchDeadline::default()).await,
                                 Err(AioductError::PoolLimit { kind: PoolLimitKind::MaxWaiters, limit: Some(2) })));
                             drop(cancelled);
                             assert_eq!(client.pool_stats().waiters, 1);
-                            assert!(matches!(client.discover(&uri, until::<$runtime, _>(&client.core, Duration::from_millis(10))).await, Err(AioductError::Timeout)));
+                            assert!(matches!(client.inner.discover(&uri, until::<$runtime, _>(&client.inner.core, Duration::from_millis(10))).await, Err(AioductError::Timeout)));
                             assert_eq!(client.pool_stats().waiters, 1);
                             let replacement = pending();
                             lookup.answers.try_send(Ok(positive(1))).unwrap();
@@ -396,8 +396,8 @@ mod contract {
                             let client = $client::builder().resolver(resolver)
                                 .client_side_load_balancing(Default::default()).$build().unwrap();
                             let uri = uri();
-                            let mut first = Box::pin(client.discover(&uri, Default::default()));
-                            let mut second = Box::pin(client.discover(&uri, Default::default()));
+                            let mut first = Box::pin(client.inner.discover(&uri, Default::default()));
+                            let mut second = Box::pin(client.inner.discover(&uri, Default::default()));
                             assert!(first.as_mut().now_or_never().is_none());
                             assert!(second.as_mut().now_or_never().is_none());
                             let lookup = calls.recv().await.unwrap();
@@ -426,21 +426,21 @@ mod contract {
                             let client = $client::builder().resolver(resolver).proxy_settings(settings)
                                 .client_side_load_balancing(config).$build().unwrap();
                             let uri = uri();
-                            let mut cold = Box::pin(client.discover(&uri, Default::default()));
+                            let mut cold = Box::pin(client.inner.discover(&uri, Default::default()));
                             assert!(cold.as_mut().now_or_never().is_none());
                             let lookup = calls.recv().await.unwrap();
                             lookup.answers.try_send(Ok(positive(1))).unwrap();
                             drop(lookup);
                             let _active = cold.await.unwrap().unwrap();
-                            let origin = origin(client.discovery.as_deref().unwrap());
+                            let origin = origin(client.inner.discovery.as_deref().unwrap());
                             while origin.state.lock().lookup.is_some() {
                                 $runtime::sleep(Duration::from_millis(1)).await;
                             }
                             proxied.store(true, Ordering::Release);
-                            assert!(matches!(client.discover(&uri, Default::default()).await, Err(AioductError::Unsupported(_))));
+                            assert!(matches!(client.inner.discover(&uri, Default::default()).await, Err(AioductError::Unsupported(_))));
                             let direct = "https://infer.test/direct".parse().unwrap();
                             expire(&origin, EndpointFamilies::Both);
-                            let mut next = Box::pin(client.discover(&direct, Default::default()));
+                            let mut next = Box::pin(client.inner.discover(&direct, Default::default()));
                             assert!(next.as_mut().now_or_never().is_none());
                             origin.idle.notify(usize::MAX);
                             let lookup = calls.recv().await.unwrap();
@@ -461,8 +461,8 @@ mod contract {
                                 .client_side_load_balancing(config).$build().unwrap();
                             let uri = uri();
                             let origin = registered(
-                                &client.core,
-                                client.discovery.as_deref().unwrap(),
+                                &client.inner.core,
+                                client.inner.discovery.as_deref().unwrap(),
                                 &uri,
                             );
                             let clock = origin.clock.clock_for_runtime::<$runtime>();
@@ -479,13 +479,13 @@ mod contract {
                             };
                             // Hold back the new driver until the old stream closes.
                             let driver = Mutex::new(None);
-                            let mut first = Box::pin(client.core.discover::<$runtime, _>(
-                                client.discovery.as_deref(),
+                            let mut first = Box::pin(client.inner.core.discover::<$runtime, _>(
+                                client.inner.discovery.as_deref(),
                                 &uri,
                                 Default::default(),
                                 |d| *driver.lock() = Some(d),
                             ));
-                            let mut second = Box::pin(client.discover(&uri, Default::default()));
+                            let mut second = Box::pin(client.inner.discover(&uri, Default::default()));
                             assert!(first.as_mut().now_or_never().is_none());
                             assert!(second.as_mut().now_or_never().is_none());
                             let mut aaaa = positive(1);
@@ -520,13 +520,13 @@ mod contract {
                                 .client_side_load_balancing(config).$build().unwrap();
                             let uri = uri();
                             let driver = Mutex::new(None);
-                            let mut first = Box::pin(client.core.discover::<$runtime, _>(
-                                client.discovery.as_deref(),
+                            let mut first = Box::pin(client.inner.core.discover::<$runtime, _>(
+                                client.inner.discovery.as_deref(),
                                 &uri,
                                 Default::default(),
                                 |d| *driver.lock() = Some(d),
                             ));
-                            let mut parked = Box::pin(client.discover(&uri, until::<$runtime, _>(&client.core, Duration::from_secs(2))));
+                            let mut parked = Box::pin(client.inner.discover(&uri, until::<$runtime, _>(&client.inner.core, Duration::from_secs(2))));
                             assert!(first.as_mut().now_or_never().is_none());
                             assert!(parked.as_mut().now_or_never().is_none());
                             let driver = driver.lock().take().unwrap();
@@ -538,11 +538,11 @@ mod contract {
                             assert!(task.as_mut().now_or_never().is_none());
                             assert_eq!(addresses(&first.await.unwrap().unwrap()), [address(1)]);
                             expire(
-                                &origin(client.discovery.as_deref().unwrap()),
+                                &origin(client.inner.discovery.as_deref().unwrap()),
                                 EndpointFamilies::Both,
                             );
                             // A new caller leads the refresh before the parked one resumes.
-                            let mut next = Box::pin(client.discover(&uri, Default::default()));
+                            let mut next = Box::pin(client.inner.discover(&uri, Default::default()));
                             assert!(next.as_mut().now_or_never().is_none());
                             assert!(parked.as_mut().now_or_never().is_none());
                             assert_eq!(client.pool_stats().waiters, 1);
@@ -566,8 +566,8 @@ mod contract {
                                 .client_side_load_balancing(Default::default()).$build().unwrap();
                             let uri = uri();
                             let second = "https://infer.test/second".parse().unwrap();
-                            let mut leader = Box::pin(client.discover(&uri, DispatchDeadline::default()));
-                            let mut follower = Box::pin(client.discover(&second, DispatchDeadline::default()));
+                            let mut leader = Box::pin(client.inner.discover(&uri, DispatchDeadline::default()));
+                            let mut follower = Box::pin(client.inner.discover(&second, DispatchDeadline::default()));
                             assert!(leader.as_mut().now_or_never().is_none());
                             assert!(follower.as_mut().now_or_never().is_none());
                             let lookup = calls.recv().await.unwrap();
@@ -603,7 +603,7 @@ mod contract {
                             let client = $client::builder().resolver(resolver).proxy_settings(settings)
                                 .client_side_load_balancing(config).$build().unwrap();
                             let uri = uri();
-                            let mut cold = Box::pin(client.discover(&uri, DispatchDeadline::default()));
+                            let mut cold = Box::pin(client.inner.discover(&uri, DispatchDeadline::default()));
                             assert!(cold.as_mut().now_or_never().is_none());
                             let lookup = calls.recv().await.unwrap();
                             proxied.store(true, Ordering::Release);
@@ -613,7 +613,7 @@ mod contract {
                             drop(lookup);
                             let _warm = cold.await.unwrap().unwrap();
                             checked.recv().await.unwrap();
-                            assert!(matches!(client.discover(&uri, DispatchDeadline::default()).await, Err(AioductError::Unsupported(_))));
+                            assert!(matches!(client.inner.discover(&uri, DispatchDeadline::default()).await, Err(AioductError::Unsupported(_))));
                             assert!(calls.is_empty());
                         }).unwrap();
                     }
@@ -625,22 +625,22 @@ mod contract {
                             let client = $client::builder().resolver(resolver).pool_max_waiters(0)
                                 .client_side_load_balancing(Default::default()).$build().unwrap();
                             let uri = uri();
-                            let mut cold = Box::pin(client.discover(&uri, DispatchDeadline::default()));
+                            let mut cold = Box::pin(client.inner.discover(&uri, DispatchDeadline::default()));
                             assert!(cold.as_mut().now_or_never().is_none());
                             let lookup = calls.recv().await.unwrap();
                             lookup.answers.try_send(Ok(positive(1))).unwrap();
                             drop(lookup);
                             drop(cold.await.unwrap());
-                            let origin = origin(client.discovery.as_deref().unwrap());
+                            let origin = origin(client.inner.discovery.as_deref().unwrap());
                             paused::<$runtime, _, _>(&origin).await;
                             expire(&origin, EndpointFamilies::Ipv4);
                             assert!(calls.is_empty());
-                            let warm = client.discover(&uri, DispatchDeadline::default()).now_or_never().unwrap().unwrap().unwrap();
+                            let warm = client.inner.discover(&uri, DispatchDeadline::default()).now_or_never().unwrap().unwrap().unwrap();
                             let refresh = calls.recv().await.unwrap();
                             assert_eq!(refresh.query.address_family, AddressFamily::Ipv4Only);
                             assert!(matches!(refresh.query.selection, EndpointSelection::Refresh(_)));
                             for _ in 0..100 {
-                                let current = client.discover(&uri, DispatchDeadline::default()).now_or_never().unwrap().unwrap().unwrap();
+                                let current = client.inner.discover(&uri, DispatchDeadline::default()).now_or_never().unwrap().unwrap().unwrap();
                                 assert_eq!(addresses(&current), [address(1)]);
                             }
                             assert!(calls.is_empty());
@@ -664,7 +664,7 @@ mod contract {
                         let second = $blocking::new(client).unwrap();
                         let uri = uri();
                         let lookup = first.drive_for_test(async {
-                            let mut leader = Box::pin(first.inner().discover(&uri, Default::default()));
+                            let mut leader = Box::pin(first.inner().inner.discover(&uri, Default::default()));
                             assert!(leader.as_mut().now_or_never().is_none());
                             let lookup = calls.recv().await.unwrap();
                             drop(leader);
@@ -673,8 +673,8 @@ mod contract {
                         // Keep the first session alive but do not re-enter it.
                         lookup.answers.try_send(Ok(positive(2))).unwrap();
                         drop(lookup);
-                        let activity = second.drive_for_test(second.inner().discover(
-                            &uri, until::<$runtime, _>(&second.inner().core, Duration::from_secs(2)),
+                        let activity = second.drive_for_test(second.inner().inner.discover(
+                            &uri, until::<$runtime, _>(&second.inner().inner.core, Duration::from_secs(2)),
                         )).unwrap().unwrap();
                         assert_eq!(addresses(&activity), [address(2)]);
                         assert!(calls.is_empty());
@@ -689,8 +689,8 @@ mod contract {
                             .client_side_load_balancing(Default::default()).$build().unwrap()).unwrap();
                         let uri = uri();
                         let origin = registered(
-                            &client.inner().core,
-                            client.inner().discovery.as_deref().unwrap(),
+                            &client.inner().inner.core,
+                            client.inner().inner.discovery.as_deref().unwrap(),
                             &uri,
                         );
                         let past = origin.clock.now().minus(Duration::from_secs(10));
@@ -705,8 +705,8 @@ mod contract {
                             assert!(state.table.confirmed_empty());
                         }
                         // Nothing else on this session can advance the executor.
-                        let activity = client.drive_for_test(client.inner().discover(
-                            &uri, until::<$runtime, _>(&client.inner().core, Duration::from_secs(2)),
+                        let activity = client.drive_for_test(client.inner().inner.discover(
+                            &uri, until::<$runtime, _>(&client.inner().inner.core, Duration::from_secs(2)),
                         )).unwrap().unwrap();
                         assert_eq!(addresses(&activity), [address(2)]);
                     }
@@ -718,9 +718,9 @@ mod contract {
                         let client = $blocking::new($client::builder().resolver(resolver)
                             .client_side_load_balancing(config).$build().unwrap()).unwrap();
                         let uri = uri();
-                        let discovery = client.inner().discovery.as_deref().unwrap();
+                        let discovery = client.inner().inner.discovery.as_deref().unwrap();
                         client.drive_for_test(async {
-                            let mut cold = Box::pin(client.inner().discover(&uri, DispatchDeadline::default()));
+                            let mut cold = Box::pin(client.inner().inner.discover(&uri, DispatchDeadline::default()));
                             assert!(cold.as_mut().now_or_never().is_none());
                             let lookup = calls.recv().await.unwrap();
                             lookup.answers.try_send(Ok(positive(1))).unwrap();
@@ -730,8 +730,8 @@ mod contract {
                         });
                         expire(&origin(discovery), EndpointFamilies::Both);
                         client.drive_for_test(async {
-                            let mut first = Box::pin(client.inner().discover(&uri, DispatchDeadline::default()));
-                            let mut second = Box::pin(client.inner().discover(&uri, DispatchDeadline::default()));
+                            let mut first = Box::pin(client.inner().inner.discover(&uri, DispatchDeadline::default()));
+                            let mut second = Box::pin(client.inner().inner.discover(&uri, DispatchDeadline::default()));
                             assert!(first.as_mut().now_or_never().is_none());
                             assert!(second.as_mut().now_or_never().is_none());
                             let lookup = calls.recv().await.unwrap();
@@ -775,7 +775,7 @@ async fn tokio_logical_timeout_drops_a_resolver_that_ignores_its_deadline() {
         .build()
         .unwrap();
     let uri = uri();
-    let mut first = Box::pin(client.discover(&uri, DispatchDeadline::none()));
+    let mut first = Box::pin(client.inner.discover(&uri, DispatchDeadline::none()));
     assert!(first.as_mut().now_or_never().is_none());
     let lookup = calls.recv().await.unwrap();
     tokio::time::advance(Duration::from_secs(6)).await;
@@ -788,7 +788,7 @@ async fn tokio_logical_timeout_drops_a_resolver_that_ignores_its_deadline() {
     ));
     assert!(lookup.answers.is_closed());
     assert!(
-        origin(client.discovery.as_deref().unwrap())
+        origin(client.inner.discovery.as_deref().unwrap())
             .state
             .lock()
             .table
@@ -813,7 +813,10 @@ async fn tokio_refresh_rechecks_the_proxy_before_the_first_resolver_call() {
         .build()
         .unwrap();
     assert!(matches!(
-        client.discover(&uri(), DispatchDeadline::default()).await,
+        client
+            .inner
+            .discover(&uri(), DispatchDeadline::default())
+            .await,
         Err(AioductError::Unsupported(_))
     ));
     assert!(calls.is_empty());
@@ -829,7 +832,7 @@ async fn tokio_pinned_empty_survives_an_idle_refresh_failure() {
         .build()
         .unwrap();
     let uri = uri();
-    let mut first = Box::pin(client.discover(&uri, DispatchDeadline::none()));
+    let mut first = Box::pin(client.inner.discover(&uri, DispatchDeadline::none()));
     assert!(first.as_mut().now_or_never().is_none());
     let lookup = calls.recv().await.unwrap();
     let mut empty = positive(1);
@@ -843,10 +846,10 @@ async fn tokio_pinned_empty_survives_an_idle_refresh_failure() {
             reason: NoEndpointsReason::ConfirmedEmpty
         })
     ));
-    let origin = origin(client.discovery.as_deref().unwrap());
+    let origin = origin(client.inner.discovery.as_deref().unwrap());
     paused::<TokioRuntime, _, _>(&origin).await;
     origin.state.lock().schedule.last_start = None;
-    let mut refresh = Box::pin(client.discover(&uri, DispatchDeadline::default()));
+    let mut refresh = Box::pin(client.inner.discover(&uri, DispatchDeadline::default()));
     assert!(refresh.as_mut().now_or_never().is_none());
     let lookup = calls.recv().await.unwrap();
     assert!(matches!(
@@ -895,8 +898,8 @@ async fn tokio_immediately_due_refresh_yields_before_another_round() {
         .unwrap();
     let uri = uri();
     let driver = Mutex::new(None);
-    let mut first = Box::pin(client.core.discover::<TokioRuntime, _>(
-        client.discovery.as_deref(),
+    let mut first = Box::pin(client.inner.core.discover::<TokioRuntime, _>(
+        client.inner.discovery.as_deref(),
         &uri,
         DispatchDeadline::default(),
         |task| *driver.lock() = Some(task),
@@ -1008,12 +1011,16 @@ fn discovery_seeds_per_origin_jitter_once_schedules_deterministically_and_falls_
                     .client_side_load_balancing(config.clone())
                     .build_inner()
                     .expect("build discovery engine");
-            let discovery = engine.discovery.as_deref().expect("discovery enabled");
+            let discovery = engine
+                .inner
+                .discovery
+                .as_deref()
+                .expect("discovery enabled");
 
             let primary_uri: Uri = "https://deterministic.test/".parse().unwrap();
-            let primary = registered(&engine.core, discovery, &primary_uri);
+            let primary = registered(&engine.inner.core, discovery, &primary_uri);
             // Second lookup hits the cached origin without re-sampling entropy.
-            let primary_cached = registered(&engine.core, discovery, &primary_uri);
+            let primary_cached = registered(&engine.inner.core, discovery, &primary_uri);
             assert!(Arc::ptr_eq(&primary, &primary_cached));
             assert_eq!(rt.entropy_reads(), 1);
 
@@ -1042,7 +1049,7 @@ fn discovery_seeds_per_origin_jitter_once_schedules_deterministically_and_falls_
                 message: "injected discovery entropy failure".to_owned(),
             }));
             let fallback_uri: Uri = "https://fallback.test/".parse().unwrap();
-            let fallback = registered(&engine.core, discovery, &fallback_uri);
+            let fallback = registered(&engine.inner.core, discovery, &fallback_uri);
             assert_eq!(rt.entropy_reads(), 2);
 
             let fb_round = {
@@ -1166,8 +1173,8 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
                     .expect("build discovery engine");
             let uri: Uri = "https://long-sleep.test/".parse().unwrap();
             let driver = Mutex::new(None);
-            let mut cold = pin!(engine.core.discover::<R, _>(
-                engine.discovery.as_deref(),
+            let mut cold = pin!(engine.inner.core.discover::<R, _>(
+                engine.inner.discovery.as_deref(),
                 &uri,
                 DispatchDeadline::default(),
                 |task| *driver.lock() = Some(task),
@@ -1225,8 +1232,8 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
                     .expect("build discovery engine");
             let uri: Uri = "https://timeout-lookup.test/".parse().unwrap();
             let driver = Mutex::new(None);
-            let mut cold = pin!(engine.core.discover::<R, _>(
-                engine.discovery.as_deref(),
+            let mut cold = pin!(engine.inner.core.discover::<R, _>(
+                engine.inner.discovery.as_deref(),
                 &uri,
                 DispatchDeadline::default(),
                 |task| *driver.lock() = Some(task),
@@ -1281,8 +1288,8 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
                     .expect("build discovery engine");
             let uri: Uri = "https://overflow-lookup.test/".parse().unwrap();
             let driver = Mutex::new(None);
-            let mut cold = pin!(engine.core.discover::<R, _>(
-                engine.discovery.as_deref(),
+            let mut cold = pin!(engine.inner.core.discover::<R, _>(
+                engine.inner.discovery.as_deref(),
                 &uri,
                 DispatchDeadline::default(),
                 |task| *driver.lock() = Some(task),
@@ -1328,8 +1335,8 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
                     .expect("build discovery engine");
             let uri: Uri = "https://zero-ttl-stale.test/".parse().unwrap();
             let driver = Mutex::new(None);
-            let mut cold = pin!(engine.core.discover::<R, _>(
-                engine.discovery.as_deref(),
+            let mut cold = pin!(engine.inner.core.discover::<R, _>(
+                engine.inner.discovery.as_deref(),
                 &uri,
                 DispatchDeadline::default(),
                 |task| *driver.lock() = Some(task),
@@ -1401,8 +1408,8 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
                     .expect("build discovery engine");
             let uri: Uri = "https://post-expiry-guard.test/".parse().unwrap();
             let driver = Mutex::new(None);
-            let mut cold = pin!(engine.core.discover::<R, _>(
-                engine.discovery.as_deref(),
+            let mut cold = pin!(engine.inner.core.discover::<R, _>(
+                engine.inner.discovery.as_deref(),
                 &uri,
                 DispatchDeadline::default(),
                 |task| *driver.lock() = Some(task),

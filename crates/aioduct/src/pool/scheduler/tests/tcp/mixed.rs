@@ -260,7 +260,7 @@ macro_rules! mixed {
                     .pool_connection_wait_timeout(Duration::from_secs(3)).build().unwrap();
                 let url = format!("https://localhost:{}/", addr.port());
                 let get = || client.get(&url).unwrap().send();
-                let physical = client.core.pool.inner.lock().unwrap().physical.clone();
+                let physical = client.inner.core.pool.inner.lock().unwrap().physical.clone();
                 let mut a = Box::pin(get());
                 assert!(poll(&mut a).is_pending());
                 assert_eq!(charged(&physical), 1);
@@ -308,7 +308,7 @@ macro_rules! mixed {
                     .pool_connection_wait_timeout(Duration::from_secs(3)).build().unwrap();
                 let url = format!("https://localhost:{}/", addr.port());
                 let get = || client.get(&url).unwrap().send();
-                let physical = client.core.pool.inner.lock().unwrap().physical.clone();
+                let physical = client.inner.core.pool.inner.lock().unwrap().physical.clone();
                 let mut a = Box::pin(get());
                 assert!(poll(&mut a).is_pending());
                 let mut b = Box::pin(get());
@@ -325,7 +325,7 @@ macro_rules! mixed {
                     assert!(waiting.next().unwrap().assignment.is_none());
                     (oldest.key.clone(), state.waiters.iter().map(|(id,w)| (*id,w.deadline)).collect::<Vec<_>>())
                 };
-                client.core.pool.evict(&key);
+                client.inner.core.pool.evict(&key);
                 {
                     // `first` still holds an unread HTTP/2 response body whose
                     // active `H2Lease` (`state.live == 1`) defers
@@ -363,7 +363,7 @@ macro_rules! mixed {
                 let start = async |path: &str| client.get(&url(path)).unwrap().send().await;
                 let mut events = start("events").await.unwrap().into_sse_stream();
                 assert!(matches!(events.next().await, Some(Ok(crate::sse::SseEvent::Message(m))) if m.data == "ready"));
-                let physical = client.core.pool.inner.lock().unwrap().physical.clone();
+                let physical = client.inner.core.pool.inner.lock().unwrap().physical.clone();
                 for n in [2, 4] {
                     let mut request = Box::pin(start("cancel"));
                     assert!(poll(&mut request).is_pending());
@@ -416,7 +416,7 @@ macro_rules! mixed {
                         assert_eq!(response.version(), http::Version::HTTP_2);
                         let extensions = response.extensions().clone();
                         assert!(extensions.get::<::hyper::upgrade::OnUpgrade>().is_none());
-                        let physical = client.core.pool.inner.lock().unwrap().physical.clone();
+                        let physical = client.inner.core.pool.inner.lock().unwrap().physical.clone();
                         let assert_slots_held = || {
                             let mut waiting = Box::pin(client.get(&url).unwrap().send());
                             assert!(poll(&mut waiting).is_pending());
@@ -478,7 +478,7 @@ macro_rules! mixed {
                 assert!(response.bytes().await.unwrap().is_empty());
                 let mut b = Box::pin(get());
                 assert!(poll(&mut b).is_pending());
-                let physical = client.core.pool.inner.lock().unwrap().physical.clone();
+                let physical = client.inner.core.pool.inner.lock().unwrap().physical.clone();
                 assert_eq!(physical.0.lock().unwrap().waiters.len(), 1,
                     "response EOF recycled a slot while the H2 send buffer still owns DATA");
                 peer.resume.send(()).unwrap();

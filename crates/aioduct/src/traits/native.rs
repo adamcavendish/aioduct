@@ -69,7 +69,7 @@ where
 
     fn request(&self, method: Method, uri: &str) -> Result<Self::RequestBuilder, AioductError> {
         let (uri, fragment) =
-            crate::client::resolve_request_url(self.core.base_url.as_deref(), uri)?;
+            crate::client::resolve_request_url(self.inner.core.base_url.as_deref(), uri)?;
         Ok(OwnedRequestBuilder {
             inner: crate::request::RequestBuilder::new_owned(self.clone(), method, uri, fragment),
         })

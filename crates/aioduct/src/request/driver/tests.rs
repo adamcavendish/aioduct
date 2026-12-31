@@ -1275,8 +1275,8 @@ fn unified_request_driver_preserves_send_and_accepts_local_modes() {
         let [attempt1, attempt2, attempt3, attempt4] = attempts;
         assert_send(request.send());
         assert_send(request2.send_inner(Some(attempt1)));
-        assert_send(request3.send_once(counter.clone(), observer.clone()));
-        assert_send(request4.send_with_retry(
+        assert_send(request3.inner.send_once(counter.clone(), observer.clone()));
+        assert_send(request4.inner.send_with_retry(
             config.clone(),
             counter.clone(),
             observer.clone(),
@@ -1285,14 +1285,14 @@ fn unified_request_driver_preserves_send_and_accepts_local_modes() {
         // Pin exact dyn Future + Send type erasure for SendMode (recursion-limit firewall).
         let erased: Pin<
             Box<dyn Future<Output = Result<PendingResponse<SendMode>, AioductError>> + Send + 'f>,
-        > = <SendMode as RequestMode<R, C, O>>::dispatch(
-            request5,
+        > = <SendMode as RequestMode<R, C>>::dispatch(
+            request5.inner,
             Some(config),
             counter,
             observer,
             Some(attempt3),
         );
-        assert_same_type::<<SendMode as RequestMode<R, C, O>>::DispatchFuture<'f>>(erased);
+        assert_same_type::<<SendMode as RequestMode<R, C>>::DispatchFuture<'f>>(erased);
         // Literally exercise `'b: 'local` (local engine borrow outlived by `attempt4`).
         let local_engine = engine.clone();
         let local_request = local_engine.get("http://example.test/").unwrap();
@@ -1315,8 +1315,8 @@ fn unified_request_driver_preserves_send_and_accepts_local_modes() {
         let [attempt1, attempt2, attempt3, attempt4] = attempts;
         assert_future(request.send());
         assert_future(request2.send_inner(Some(attempt1)));
-        assert_future(request3.send_once(counter.clone(), observer.clone()));
-        assert_future(request4.send_with_retry(
+        assert_future(request3.inner.send_once(counter.clone(), observer.clone()));
+        assert_future(request4.inner.send_with_retry(
             config.clone(),
             counter.clone(),
             observer.clone(),
@@ -1324,14 +1324,14 @@ fn unified_request_driver_preserves_send_and_accepts_local_modes() {
         ));
         let erased: Pin<
             Box<dyn Future<Output = Result<PendingResponse<LocalMode>, AioductError>> + 'f>,
-        > = <LocalMode as RequestMode<R, C, O>>::dispatch(
-            request5,
+        > = <LocalMode as RequestMode<R, C>>::dispatch(
+            request5.inner,
             Some(config),
             counter,
             observer,
             Some(attempt3),
         );
-        assert_same_type::<<LocalMode as RequestMode<R, C, O>>::DispatchFuture<'f>>(erased);
+        assert_same_type::<<LocalMode as RequestMode<R, C>>::DispatchFuture<'f>>(erased);
         let local_engine = engine.clone();
         let local_request = local_engine.get("http://example.test/").unwrap();
         assert_future(local_request.send_inner(Some(attempt4)));
@@ -1345,8 +1345,7 @@ fn send_inner_short_circuits_builder_error_without_observing_or_dialing() {
     async fn run<R, M>(url: &str)
     where
         R: RuntimeCompletion,
-        M: RequestMode<R, StubConnector, CountingObserver>
-            + EngineMode<R, StubConnector, CountingObserver>,
+        M: RequestMode<R, StubConnector> + EngineMode<R, StubConnector, CountingObserver>,
     {
         let h = build_stub_engine::<R, M>(StubConnectMode::Refused, None);
         let err = h
@@ -1379,8 +1378,7 @@ fn send_inner_without_retry_applies_virtual_timeout_and_wraps_url_in_both_modes(
     fn run<R, M>(rt: &FakeHandle, url: &str, forced: SocketAddr)
     where
         R: RuntimeCompletion,
-        M: RequestMode<R, StubConnector, CountingObserver>
-            + EngineMode<R, StubConnector, CountingObserver>,
+        M: RequestMode<R, StubConnector> + EngineMode<R, StubConnector, CountingObserver>,
     {
         let h = build_stub_engine::<R, M>(StubConnectMode::Pending, None);
         let err = {
@@ -1437,8 +1435,7 @@ fn send_inner_with_retry_advances_part_attempt_and_backoff_in_both_modes() {
     fn run<R, M>(rt: &FakeHandle, url: &str, forced: SocketAddr, retry: RetryConfig)
     where
         R: RuntimeCompletion,
-        M: RequestMode<R, StubConnector, CountingObserver>
-            + EngineMode<R, StubConnector, CountingObserver>,
+        M: RequestMode<R, StubConnector> + EngineMode<R, StubConnector, CountingObserver>,
     {
         let h = build_stub_engine::<R, M>(StubConnectMode::Refused, None);
         let mut part_attempt = 0_u32;
@@ -1576,8 +1573,7 @@ fn send_inner_serves_fresh_cache_hit_and_finalizes_cached_wire_response_in_both_
         forced: SocketAddr,
     ) where
         R: RuntimeCompletion,
-        M: RequestMode<R, StubConnector, CountingObserver>
-            + EngineMode<R, StubConnector, CountingObserver>,
+        M: RequestMode<R, StubConnector> + EngineMode<R, StubConnector, CountingObserver>,
     {
         // 1. Fresh HttpCache hit (`pending.processing == None`, `buffered == false`):
         // RequestFinish is deferred until the caller consumes the response body.
@@ -1747,8 +1743,7 @@ fn send_inner_reports_failure_on_truncated_cacheable_response_in_both_modes() {
     fn run<R, M>(rt: &FakeHandle, url: &str, forced: SocketAddr)
     where
         R: RuntimeCompletion,
-        M: RequestMode<R, StubConnector, CountingObserver>
-            + EngineMode<R, StubConnector, CountingObserver>,
+        M: RequestMode<R, StubConnector> + EngineMode<R, StubConnector, CountingObserver>,
     {
         let cache = HttpCache::new();
         let h = build_stub_engine::<R, M>(
@@ -1824,8 +1819,7 @@ fn send_inner_drop_mid_backoff_and_mid_dispatch_preserve_cancellation_order_in_b
         retry: RetryConfig,
     ) where
         R: RuntimeCompletion,
-        M: RequestMode<R, StubConnector, CountingObserver>
-            + EngineMode<R, StubConnector, CountingObserver>,
+        M: RequestMode<R, StubConnector> + EngineMode<R, StubConnector, CountingObserver>,
     {
         // 1. Dropping mid-backoff cancels backoff strictly before RequestFinish(ExecutionAbandoned).
         let h = build_stub_engine::<R, M>(StubConnectMode::Refused, None);
@@ -2117,7 +2111,7 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
     ) -> (Vec<Instant>, Vec<Instant>, Vec<RecordedAttemptEvent>)
     where
         R: RuntimeCompletion,
-        M: RequestMode<R, ScriptedSequenceConnector, AdvancingObserver>
+        M: RequestMode<R, ScriptedSequenceConnector>
             + EngineMode<R, ScriptedSequenceConnector, AdvancingObserver>,
     {
         let dial_times = Arc::new(Mutex::new(Vec::new()));
@@ -2200,7 +2194,7 @@ fn send_inner_anchors_retry_after_at_received_at_and_keeps_backoff_after_cleanup
     fn run_all<R, M>(rt: &FakeHandle)
     where
         R: RuntimeCompletion,
-        M: RequestMode<R, ScriptedSequenceConnector, AdvancingObserver>
+        M: RequestMode<R, ScriptedSequenceConnector>
             + EngineMode<R, ScriptedSequenceConnector, AdvancingObserver>,
     {
         let retry_503_ra_5 = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";

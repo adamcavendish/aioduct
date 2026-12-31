@@ -254,10 +254,13 @@ async fn checkin_connection_multiplex_clone_skips_pool() {
     let pool_key = PoolKey::new(http::uri::Scheme::HTTPS, "example.com:443".parse().unwrap());
 
     // A multiplex clone must not add another physical transport to the pool
-    engine.core.checkin_connection(pool_key.clone(), cloned);
+    engine
+        .inner
+        .core
+        .checkin_connection(pool_key.clone(), cloned);
 
     // Pool should be empty since multiplex clones are not checked in
-    assert!(engine.core.pool.checkout(&pool_key).is_none());
+    assert!(engine.inner.core.pool.checkout(&pool_key).is_none());
 }
 
 /// A hyper error whose source is an IO error with ConnectionReset is a stale connection error.

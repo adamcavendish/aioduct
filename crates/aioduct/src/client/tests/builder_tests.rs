@@ -15,7 +15,7 @@ async fn builder_no_default_headers() {
         .no_default_headers()
         .build()
         .unwrap();
-    assert!(client.core.default_headers.is_empty());
+    assert!(client.inner.core.default_headers.is_empty());
 }
 
 #[tokio::test]
@@ -24,7 +24,7 @@ async fn builder_user_agent_sets_valid_value() {
         .user_agent("valid-agent/1.0")
         .build()
         .unwrap();
-    assert!(client.core.default_headers.get(USER_AGENT).is_some());
+    assert!(client.inner.core.default_headers.get(USER_AGENT).is_some());
 }
 
 #[tokio::test]
@@ -55,7 +55,7 @@ async fn builder_tcp_fast_open() {
         .tcp_fast_open(true)
         .build()
         .unwrap();
-    assert!(client.core.tcp_fast_open);
+    assert!(client.inner.core.tcp_fast_open);
 }
 
 #[tokio::test]
@@ -64,7 +64,7 @@ async fn builder_tcp_fast_open_disabled() {
         .tcp_fast_open(false)
         .build()
         .unwrap();
-    assert!(!client.core.tcp_fast_open);
+    assert!(!client.inner.core.tcp_fast_open);
 }
 
 #[tokio::test]
@@ -73,7 +73,7 @@ async fn builder_http2_max_concurrent_reset_streams() {
         .http2_max_concurrent_reset_streams(17)
         .build()
         .unwrap();
-    let config = client.core.http2.as_ref().expect("http2 config");
+    let config = client.inner.core.http2.as_ref().expect("http2 config");
     assert_eq!(config.max_concurrent_reset_streams, Some(17));
 }
 
@@ -106,7 +106,7 @@ async fn builder_cookie_jar() {
         .cookie_jar(jar)
         .build()
         .unwrap();
-    assert!(client.core.cookie_jar.is_some());
+    assert!(client.inner.core.cookie_jar.is_some());
 }
 
 #[tokio::test]
@@ -115,7 +115,7 @@ async fn builder_timeout() {
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
-    assert_eq!(client.core.timeout, Some(Duration::from_secs(10)));
+    assert_eq!(client.inner.core.timeout, Some(Duration::from_secs(10)));
 }
 
 #[tokio::test]
@@ -124,7 +124,10 @@ async fn builder_connect_timeout() {
         .connect_timeout(Duration::from_secs(5))
         .build()
         .unwrap();
-    assert_eq!(client.core.connect_timeout, Some(Duration::from_secs(5)));
+    assert_eq!(
+        client.inner.core.connect_timeout,
+        Some(Duration::from_secs(5))
+    );
 }
 
 #[tokio::test]
@@ -135,7 +138,7 @@ async fn builder_default_headers() {
         .default_headers(headers)
         .build()
         .unwrap();
-    assert!(client.core.default_headers.contains_key("x-custom"));
+    assert!(client.inner.core.default_headers.contains_key("x-custom"));
 }
 
 #[tokio::test]
@@ -144,7 +147,7 @@ async fn builder_retry() {
         .retry(crate::retry::RetryConfig::default())
         .build()
         .unwrap();
-    assert!(client.core.retry.is_some());
+    assert!(client.inner.core.retry.is_some());
 }
 
 #[tokio::test]
@@ -153,7 +156,7 @@ async fn builder_max_download_speed() {
         .max_download_speed(1024 * 1024)
         .build()
         .unwrap();
-    assert!(client.core.bandwidth_limiter.is_some());
+    assert!(client.inner.core.bandwidth_limiter.is_some());
 }
 
 #[tokio::test]
@@ -162,7 +165,7 @@ async fn builder_digest_auth() {
         .digest_auth("user", "pass")
         .build()
         .unwrap();
-    assert!(client.core.digest_auth.is_some());
+    assert!(client.inner.core.digest_auth.is_some());
 }
 
 #[tokio::test]
@@ -178,7 +181,10 @@ async fn builder_pool_idle_timeout() {
         .pool_idle_timeout(Duration::from_secs(30))
         .build()
         .unwrap();
-    assert_eq!(client.core.pool.idle_timeout(), Duration::from_secs(30));
+    assert_eq!(
+        client.inner.core.pool.idle_timeout(),
+        Duration::from_secs(30)
+    );
 }
 
 #[tokio::test]
@@ -188,7 +194,7 @@ async fn builder_pool_max_lifetime() {
         .build()
         .unwrap();
     assert_eq!(
-        client.core.pool.max_lifetime(),
+        client.inner.core.pool.max_lifetime(),
         Some(Duration::from_secs(120))
     );
 }
@@ -216,7 +222,7 @@ async fn builder_pool_max_in_flight_requests_per_connection() {
         .build()
         .unwrap();
     for version in [http::Version::HTTP_2, http::Version::HTTP_3] {
-        assert_eq!(client.core.pool.exchange_limit(version).get(), 4);
+        assert_eq!(client.inner.core.pool.exchange_limit(version).get(), 4);
     }
 }
 
@@ -225,7 +231,7 @@ async fn builder_pool_max_in_flight_requests_per_connection_defaults_by_protocol
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
-    let pool = &client.core.pool;
+    let pool = &client.inner.core.pool;
     assert_eq!(pool.exchange_limit(http::Version::HTTP_2).get(), 256);
     assert_eq!(pool.exchange_limit(http::Version::HTTP_3).get(), 1024);
 }
@@ -238,7 +244,7 @@ async fn builder_proxy_shorthand() {
         .proxy(config)
         .build()
         .unwrap();
-    assert!(client.core.proxy.is_some());
+    assert!(client.inner.core.proxy.is_some());
 }
 
 #[tokio::test]
@@ -258,7 +264,7 @@ async fn builder_tls_explicit_passthrough() {
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 #[cfg(feature = "rustls")]
@@ -269,7 +275,7 @@ async fn builder_tls_version_constraints_only() {
         .min_tls_version(crate::tls::TlsVersion::Tls1_2)
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 #[cfg(feature = "rustls")]
@@ -280,7 +286,7 @@ async fn builder_tls_max_version_only() {
         .max_tls_version(crate::tls::TlsVersion::Tls1_3)
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 #[cfg(feature = "rustls")]
@@ -292,7 +298,7 @@ async fn builder_tls_min_and_max() {
         .max_tls_version(crate::tls::TlsVersion::Tls1_3)
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 #[cfg(feature = "rustls")]
@@ -305,7 +311,7 @@ async fn builder_tls_extra_root_certs() {
         .add_root_certificates(&[cert])
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 #[cfg(feature = "rustls")]
@@ -319,7 +325,7 @@ async fn builder_tls_extra_root_certs_with_version() {
         .min_tls_version(crate::tls::TlsVersion::Tls1_3)
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 #[cfg(feature = "rustls")]
@@ -334,7 +340,7 @@ async fn builder_tls_identity() {
         .identity(id)
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 #[cfg(feature = "rustls")]
@@ -345,7 +351,7 @@ async fn builder_tls_danger_accept_invalid_certs() {
         .danger_accept_invalid_certs()
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 #[cfg(feature = "rustls")]
@@ -356,7 +362,7 @@ async fn builder_tls_danger_accept_invalid_hostnames() {
         .danger_accept_invalid_hostnames(true)
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 #[cfg(feature = "rustls")]
@@ -367,7 +373,7 @@ async fn builder_tls_sni_disabled() {
         .tls_sni(false)
         .build()
         .unwrap();
-    let tls = client.core.tls.as_ref().unwrap();
+    let tls = client.inner.core.tls.as_ref().unwrap();
     assert!(!tls.config().enable_sni);
 }
 
@@ -379,7 +385,7 @@ async fn builder_tls_sni_enabled_is_noop() {
         .tls_sni(true)
         .build()
         .unwrap();
-    let tls = client.core.tls.as_ref().unwrap();
+    let tls = client.inner.core.tls.as_ref().unwrap();
     assert!(tls.config().enable_sni);
 }
 
@@ -392,7 +398,7 @@ async fn builder_tls_explicit_with_sni_disabled() {
         .tls_sni(false)
         .build()
         .unwrap();
-    let tls = client.core.tls.as_ref().unwrap();
+    let tls = client.inner.core.tls.as_ref().unwrap();
     assert!(!tls.config().enable_sni);
 }
 
@@ -412,7 +418,7 @@ fn apply_default_headers_fills_missing() {
 
     let mut test_headers = headers.clone();
     // Simulate what apply_default_headers does
-    for (name, value) in client.core.default_headers.iter() {
+    for (name, value) in client.inner.core.default_headers.iter() {
         if !test_headers.contains_key(name) {
             test_headers.insert(name, value.clone());
         }
@@ -468,13 +474,16 @@ fn default_timeout_accessor() {
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
-    assert_eq!(client.default_timeout(), Some(Duration::from_secs(10)));
+    assert_eq!(
+        client.inner.default_timeout(),
+        Some(Duration::from_secs(10))
+    );
 }
 
 #[test]
 fn default_timeout_accessor_none() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
-    assert_eq!(client.default_timeout(), None);
+    assert_eq!(client.inner.default_timeout(), None);
 }
 
 #[test]
@@ -483,13 +492,13 @@ fn default_retry_accessor() {
         .retry(crate::retry::RetryConfig::default())
         .build()
         .unwrap();
-    assert!(client.default_retry().is_some());
+    assert!(client.inner.default_retry().is_some());
 }
 
 #[test]
 fn default_retry_accessor_none() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
-    assert!(client.default_retry().is_none());
+    assert!(client.inner.default_retry().is_none());
 }
 
 #[tokio::test]
@@ -499,6 +508,7 @@ async fn execute_rejects_http_when_https_only() {
         .build()
         .unwrap();
     let result = client
+        .inner
         .execute(
             crate::client::ExecuteInput {
                 method: Method::GET,
@@ -507,7 +517,7 @@ async fn execute_rejects_http_when_https_only() {
                 body: None,
                 version: None,
                 timeouts: crate::client::AttemptTimeouts::with_clock(
-                    client.core.clock.clock_for_runtime::<TokioRuntime>(),
+                    client.inner.core.clock.clock_for_runtime::<TokioRuntime>(),
                     None,
                     None,
                 ),
@@ -542,6 +552,7 @@ async fn execute_allows_https_when_https_only() {
         .build()
         .unwrap();
     let result = client
+        .inner
         .execute(
             crate::client::ExecuteInput {
                 method: Method::GET,
@@ -550,7 +561,7 @@ async fn execute_allows_https_when_https_only() {
                 body: None,
                 version: None,
                 timeouts: crate::client::AttemptTimeouts::with_clock(
-                    client.core.clock.clock_for_runtime::<TokioRuntime>(),
+                    client.inner.core.clock.clock_for_runtime::<TokioRuntime>(),
                     None,
                     None,
                 ),
@@ -589,7 +600,7 @@ fn builder_tls_identity_with_version_constraints() {
         .min_tls_version(crate::tls::TlsVersion::Tls1_3)
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 #[cfg(feature = "rustls")]
@@ -608,7 +619,7 @@ fn builder_tls_identity_with_extra_roots_and_version() {
         .max_tls_version(crate::tls::TlsVersion::Tls1_3)
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 #[cfg(feature = "rustls")]
@@ -622,7 +633,7 @@ fn builder_tls_danger_invalid_hostnames_with_extra_roots() {
         .danger_accept_invalid_hostnames(true)
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 #[cfg(feature = "rustls")]
@@ -634,7 +645,7 @@ fn builder_tls_danger_invalid_hostnames_with_version_constraints() {
         .min_tls_version(crate::tls::TlsVersion::Tls1_2)
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 #[cfg(feature = "rustls")]
@@ -650,7 +661,7 @@ fn builder_tls_danger_invalid_hostnames_with_identity() {
         .danger_accept_invalid_hostnames(true)
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 #[test]
@@ -660,7 +671,7 @@ fn builder_static_resolver_setup() {
         .resolve("example.com", addr)
         .build()
         .unwrap();
-    assert!(client.core.resolver.is_some());
+    assert!(client.inner.core.resolver.is_some());
 }
 
 #[test]
@@ -674,7 +685,7 @@ fn builder_static_resolver_with_custom_resolver_fallback() {
         .resolve("example.com", addr)
         .build()
         .unwrap();
-    assert!(client.core.resolver.is_some());
+    assert!(client.inner.core.resolver.is_some());
 }
 
 #[test]
@@ -686,7 +697,7 @@ fn builder_static_resolver_multiple_hosts() {
         .resolve("other.com", addr2)
         .build()
         .unwrap();
-    assert!(client.core.resolver.is_some());
+    assert!(client.inner.core.resolver.is_some());
 }
 
 #[cfg(feature = "rustls")]
@@ -699,7 +710,7 @@ fn builder_tls_sni_disabled_without_explicit_tls() {
         .tls_sni(false)
         .build()
         .unwrap();
-    let tls = client.core.tls.as_ref().unwrap();
+    let tls = client.inner.core.tls.as_ref().unwrap();
     assert!(!tls.config().enable_sni);
 }
 
@@ -713,7 +724,7 @@ fn builder_tls_version_only_creates_versioned_connector() {
         .max_tls_version(crate::tls::TlsVersion::Tls1_3)
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 #[cfg(feature = "rustls")]
@@ -725,7 +736,7 @@ fn builder_tls_no_config_uses_default_webpki() {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
-    assert!(client.core.tls.is_some());
+    assert!(client.inner.core.tls.is_some());
 }
 
 // ── is_stale_connection_error via hyper errors ───────────────────────
@@ -802,12 +813,12 @@ fn maybe_upgrade_hsts_upgrades_known_host() {
 
     // No explicit port -> scheme becomes https and no port is added.
     let uri: Uri = "http://upgrade.example.com/path?q=1".parse().unwrap();
-    let upgraded = client.core.maybe_upgrade_hsts(uri);
+    let upgraded = client.inner.core.maybe_upgrade_hsts(uri);
     assert_eq!(upgraded.to_string(), "https://upgrade.example.com/path?q=1");
 
     // Explicit port 80 -> converted to 443.
     let uri_80: Uri = "http://sub.upgrade.example.com:80/path".parse().unwrap();
-    let upgraded_80 = client.core.maybe_upgrade_hsts(uri_80);
+    let upgraded_80 = client.inner.core.maybe_upgrade_hsts(uri_80);
     assert_eq!(
         upgraded_80.to_string(),
         "https://sub.upgrade.example.com:443/path"
@@ -816,12 +827,12 @@ fn maybe_upgrade_hsts_upgrades_known_host() {
     // Explicit non-80 ports (including 443 and 8080) -> preserved verbatim.
     let uri_443: Uri = "http://upgrade.example.com:443/path".parse().unwrap();
     assert_eq!(
-        client.core.maybe_upgrade_hsts(uri_443).to_string(),
+        client.inner.core.maybe_upgrade_hsts(uri_443).to_string(),
         "https://upgrade.example.com:443/path"
     );
     let uri_8080: Uri = "http://upgrade.example.com:8080/path".parse().unwrap();
     assert_eq!(
-        client.core.maybe_upgrade_hsts(uri_8080).to_string(),
+        client.inner.core.maybe_upgrade_hsts(uri_8080).to_string(),
         "https://upgrade.example.com:8080/path"
     );
 }
@@ -834,7 +845,7 @@ fn maybe_upgrade_hsts_does_not_upgrade_unknown_host() {
         .unwrap();
 
     let uri: Uri = "http://unknown.example.com/".parse().unwrap();
-    let result = client.core.maybe_upgrade_hsts(uri.clone());
+    let result = client.inner.core.maybe_upgrade_hsts(uri.clone());
     assert_eq!(result.scheme_str(), Some("http"));
 }
 
@@ -854,7 +865,7 @@ fn maybe_upgrade_hsts_does_not_downgrade_https() {
         .unwrap();
 
     let uri: Uri = "https://secure.example.com/path".parse().unwrap();
-    let result = client.core.maybe_upgrade_hsts(uri.clone());
+    let result = client.inner.core.maybe_upgrade_hsts(uri.clone());
     // Should remain as-is since it's already HTTPS
     assert_eq!(result, uri);
 }
@@ -865,7 +876,7 @@ fn maybe_upgrade_hsts_no_hsts_store_is_noop() {
         .build()
         .unwrap();
     let uri: Uri = "http://example.com/".parse().unwrap();
-    let result = client.core.maybe_upgrade_hsts(uri.clone());
+    let result = client.inner.core.maybe_upgrade_hsts(uri.clone());
     assert_eq!(result, uri);
 }
 
@@ -885,7 +896,7 @@ fn apply_default_headers_does_not_overwrite() {
     let mut headers = http::HeaderMap::new();
     headers.insert("x-custom", "user-value".parse().unwrap());
 
-    client.core.apply_default_headers(&mut headers);
+    client.inner.core.apply_default_headers(&mut headers);
 
     // Existing header should NOT be overwritten
     assert_eq!(headers.get("x-custom").unwrap(), "user-value");
@@ -899,9 +910,9 @@ fn apply_default_headers_adds_accept_encoding() {
         .build()
         .unwrap();
     let mut headers = http::HeaderMap::new();
-    client.core.apply_default_headers(&mut headers);
+    client.inner.core.apply_default_headers(&mut headers);
     // The client by default sets accept-encoding for decompression
-    if client.core.accept_encoding_header.is_some() {
+    if client.inner.core.accept_encoding_header.is_some() {
         assert!(headers.contains_key(http::header::ACCEPT_ENCODING));
     }
 }
@@ -913,7 +924,7 @@ fn apply_default_headers_does_not_overwrite_accept_encoding() {
         .unwrap();
     let mut headers = http::HeaderMap::new();
     headers.insert(http::header::ACCEPT_ENCODING, "identity".parse().unwrap());
-    client.core.apply_default_headers(&mut headers);
+    client.inner.core.apply_default_headers(&mut headers);
     assert_eq!(
         headers.get(http::header::ACCEPT_ENCODING).unwrap(),
         "identity"

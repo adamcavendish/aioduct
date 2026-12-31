@@ -13,7 +13,7 @@ mod tests {
         let mut engine = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
             .build()
             .unwrap();
-        engine.core.resolver = None;
+        engine.inner.core.resolver = None;
         engine
     }
 
@@ -34,6 +34,7 @@ mod tests {
         let engine = engine_no_resolver();
         let authority: http::uri::Authority = "127.0.0.1:8080".parse().unwrap();
         let result = engine
+            .inner
             .core
             .resolve_authority::<TokioRuntime>(&authority, 80)
             .await;
@@ -51,6 +52,7 @@ mod tests {
         let engine = engine_no_resolver();
         let authority: http::uri::Authority = "192.168.1.1".parse().unwrap();
         let result = engine
+            .inner
             .core
             .resolve_authority::<TokioRuntime>(&authority, 443)
             .await;
@@ -68,6 +70,7 @@ mod tests {
         let engine = engine_no_resolver();
         let authority: http::uri::Authority = "example.com:80".parse().unwrap();
         let result = engine
+            .inner
             .core
             .resolve_authority::<TokioRuntime>(&authority, 80)
             .await;
@@ -88,6 +91,7 @@ mod tests {
     async fn resolve_all_authority_raw_no_resolver_returns_error() {
         let engine = engine_no_resolver();
         let result = engine
+            .inner
             .core
             .resolve_all_authority_raw::<TokioRuntime>("hostname.test", 443)
             .await;
@@ -102,6 +106,7 @@ mod tests {
         let engine = engine_with_resolver();
         let authority: http::uri::Authority = "example.com:80".parse().unwrap();
         let result = engine
+            .inner
             .core
             .resolve_authority::<TokioRuntime>(&authority, 80)
             .await;
@@ -114,6 +119,7 @@ mod tests {
     async fn resolve_all_authority_raw_with_ip_literal() {
         let engine = engine_no_resolver();
         let result = engine
+            .inner
             .core
             .resolve_all_authority_raw::<TokioRuntime>("10.20.30.40", 9090)
             .await;
@@ -130,6 +136,7 @@ mod tests {
     async fn resolve_all_authority_raw_with_bare_ipv6_literal() {
         let engine = engine_no_resolver();
         let result = engine
+            .inner
             .core
             .resolve_all_authority_raw::<TokioRuntime>("::1", 9090)
             .await;
@@ -146,6 +153,7 @@ mod tests {
     async fn resolve_all_authority_raw_rejects_bracketed_ipv4_literal() {
         let engine = engine_no_resolver();
         let err = engine
+            .inner
             .core
             .resolve_all_authority_raw::<TokioRuntime>("[127.0.0.1]", 9090)
             .await
@@ -162,6 +170,7 @@ mod tests {
         // IPv6 literal in authority uses brackets
         let authority: http::uri::Authority = "[::1]:8080".parse().unwrap();
         let result = engine
+            .inner
             .core
             .resolve_authority::<TokioRuntime>(&authority, 80)
             .await;
@@ -190,6 +199,7 @@ mod tests {
                 .build()
                 .unwrap();
             let err = engine
+                .inner
                 .core
                 .resolve_all_authority_raw::<TokioRuntime>("timeout.test", 443)
                 .await
@@ -225,6 +235,7 @@ mod tests {
                 .build()
                 .unwrap();
             let err = engine
+                .inner
                 .core
                 .resolve_all_authority_raw::<TokioRuntime>("dns-err.test", 443)
                 .await
@@ -248,12 +259,13 @@ mod tests {
             })
             .build()
             .unwrap();
-        let clock = engine.core.clock.clock_for_runtime::<TokioRuntime>();
+        let clock = engine.inner.core.clock.clock_for_runtime::<TokioRuntime>();
         let deadline =
             crate::client::AttemptTimeouts::with_clock(clock, None, Some(Duration::from_secs(5)))
                 .request_deadline();
         tokio::time::advance(Duration::from_secs(2)).await;
         engine
+            .inner
             .core
             .resolve_all_authority_on::<TokioRuntime>("deadline.test", 443, deadline)
             .await
@@ -272,12 +284,13 @@ mod tests {
             http::HeaderValue::from_static("h3=\":443\"; ma=3600"),
         );
         engine
+            .inner
             .core
             .cache_alt_svc(&uri, &headers, std::time::Duration::ZERO);
         // Verify the entry was cached via lookup
         let origin =
             crate::pool::PoolOrigin::new(http::uri::Scheme::HTTPS, uri.authority().unwrap());
-        let cached = engine.core.alt_svc_cache.lookup_h3(&origin);
+        let cached = engine.inner.core.alt_svc_cache.lookup_h3(&origin);
         assert!(cached.is_some(), "alt-svc entry should be cached");
         let (host, port) = cached.unwrap();
         assert!(host.is_none(), "h3=\":443\" has no explicit host");
@@ -297,7 +310,7 @@ mod tests {
         let http = crate::pool::PoolOrigin::new(Scheme::HTTP, cleartext.authority().unwrap());
         let other_port =
             crate::pool::PoolOrigin::new(Scheme::HTTPS, &"[::1]:8443".parse().unwrap());
-        let cache = &engine.core.alt_svc_cache;
+        let cache = &engine.inner.core.alt_svc_cache;
 
         let mut advertisement = http::HeaderMap::new();
         advertisement.insert(
@@ -310,26 +323,32 @@ mod tests {
             http::HeaderValue::from_static("clear"),
         );
         engine
+            .inner
             .core
             .cache_alt_svc(&expanded, &advertisement, std::time::Duration::ZERO);
         engine
+            .inner
             .core
             .cache_alt_svc(&cleartext, &advertisement, std::time::Duration::ZERO);
         assert!(cache.lookup_h3(&http).is_none());
         engine
+            .inner
             .core
             .cache_alt_svc(&cleartext, &clear, std::time::Duration::ZERO);
         assert!(cache.lookup_h3(&other_port).is_none());
         assert_eq!(cache.lookup_h3(&equivalent), Some((None, 8443)));
         engine
+            .inner
             .core
             .cache_alt_svc(&short, &clear, std::time::Duration::ZERO);
         assert!(cache.lookup_h3(&https).is_none());
         engine
+            .inner
             .core
             .cache_alt_svc(&short, &advertisement, std::time::Duration::ZERO);
         assert_eq!(cache.lookup_h3(&https), Some((None, 8443)));
         engine
+            .inner
             .core
             .cache_alt_svc(&expanded, &clear, std::time::Duration::ZERO);
         assert!(cache.lookup_h3(&equivalent).is_none());
@@ -364,10 +383,11 @@ mod tests {
                 headers.append(ALT_SVC, HeaderValue::from_static(line));
             }
             engine
+                .inner
                 .core
                 .cache_alt_svc(&uri, &headers, std::time::Duration::ZERO);
             assert_eq!(
-                engine.core.alt_svc_cache.lookup_h3(&origin),
+                engine.inner.core.alt_svc_cache.lookup_h3(&origin),
                 expected,
                 "lines={lines:?}"
             );
@@ -381,11 +401,12 @@ mod tests {
         let uri: http::Uri = "https://example.com/path".parse().unwrap();
         let headers = http::HeaderMap::new(); // no ALT_SVC header
         engine
+            .inner
             .core
             .cache_alt_svc(&uri, &headers, std::time::Duration::ZERO);
         let origin =
             crate::pool::PoolOrigin::new(http::uri::Scheme::HTTPS, uri.authority().unwrap());
-        let cached = engine.core.alt_svc_cache.lookup_h3(&origin);
+        let cached = engine.inner.core.alt_svc_cache.lookup_h3(&origin);
         assert!(cached.is_none(), "no entry should be cached without header");
     }
 
@@ -401,6 +422,7 @@ mod tests {
             http::HeaderValue::from_static("h3=\":443\""),
         );
         engine
+            .inner
             .core
             .cache_alt_svc(&uri, &headers, std::time::Duration::ZERO);
         // Nothing to assert on the cache since there's no authority key,

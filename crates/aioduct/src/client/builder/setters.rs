@@ -48,7 +48,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
                 "base_url must include a host".into(),
             ));
         }
-        self.base_url = Some(Arc::new(parsed));
+        self.inner.base_url = Some(Arc::new(parsed));
         Ok(self)
     }
 
@@ -90,14 +90,14 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// # }
     /// ```
     pub fn client_side_load_balancing(mut self, config: ClientSideLoadBalancingConfig) -> Self {
-        self.client_side_load_balancing = Some(config);
+        self.inner.client_side_load_balancing = Some(config);
         self
     }
 
     /// Set the idle connection timeout (default: 90s).
     /// A zero timeout retires a connection as soon as it becomes idle.
     pub fn pool_idle_timeout(mut self, timeout: Duration) -> Self {
-        self.pool_idle_timeout = timeout;
+        self.inner.pool_idle_timeout = timeout;
         self
     }
 
@@ -109,14 +109,14 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// HTTP/3 requests already admitted can finish, even while waiting for
     /// the peer to allow another stream.
     pub fn pool_max_lifetime(mut self, lifetime: Duration) -> Self {
-        self.pool_max_lifetime = Some(lifetime);
+        self.inner.pool_max_lifetime = Some(lifetime);
         self
     }
 
     /// Maximum idle connections kept per lookup key (default 10).
     /// Zero disables idle retention. A ready sender can still pass directly to a waiter.
     pub fn pool_max_idle_connections_per_key(mut self, max: usize) -> Self {
-        self.pool_max_idle_connections_per_key = max;
+        self.inner.pool_max_idle_connections_per_key = max;
         self
     }
 
@@ -124,7 +124,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// Each Happy Eyeballs candidate occupies a slot through disposal. The owner
     /// key is shared across negotiated protocol hints. Zero (the default) is unlimited.
     pub fn pool_max_connections_per_key(mut self, max: usize) -> Self {
-        self.pool_max_connections_per_key = NonZeroUsize::new(max);
+        self.inner.pool_max_connections_per_key = NonZeroUsize::new(max);
         self
     }
 
@@ -142,7 +142,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// `build()` return
     /// [`AioductError::ZeroLimit`](crate::AioductError::ZeroLimit).
     pub fn pool_http2_expand_to(mut self, max: usize) -> Self {
-        self.pool_http2_expand_to = max;
+        self.inner.pool_http2_expand_to = max;
         self
     }
 
@@ -155,7 +155,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// HTTP/1 and HTTP/3 queue only with both a physical cap and a positive wait.
     /// Request and connection deadlines still apply. This timer ends at admission.
     pub fn pool_connection_wait_timeout(mut self, timeout: Duration) -> Self {
-        self.pool_wait_timeout = Some(timeout);
+        self.inner.pool_wait_timeout = Some(timeout);
         self
     }
 
@@ -163,7 +163,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// The default is 256. Zero disables queueing. This bound applies when
     /// pool waiting is enabled.
     pub fn pool_max_waiters(mut self, max: usize) -> Self {
-        self.pool_max_waiters = max;
+        self.inner.pool_max_waiters = max;
         self
     }
 
@@ -179,25 +179,25 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// A final value of zero makes `build()` return
     /// [`AioductError::ZeroLimit`](crate::AioductError::ZeroLimit).
     pub fn pool_max_in_flight_requests_per_connection(mut self, max: usize) -> Self {
-        self.pool_max_in_flight_requests_per_connection = Some(max);
+        self.inner.pool_max_in_flight_requests_per_connection = Some(max);
         self
     }
 
     /// Set the maximum number of redirects to follow (default: 10).
     pub fn max_redirects(mut self, max: usize) -> Self {
-        self.redirect_policy = RedirectPolicy::limited(max);
+        self.inner.redirect_policy = RedirectPolicy::limited(max);
         self
     }
 
     /// Set a custom redirect policy.
     pub fn redirect_policy(mut self, policy: RedirectPolicy) -> Self {
-        self.redirect_policy = policy;
+        self.inner.redirect_policy = policy;
         self
     }
 
     /// Set a default request timeout.
     pub fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+        self.inner.timeout = Some(timeout);
         self
     }
 
@@ -205,7 +205,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// proxy, TLS and protocol setup. This includes adaptive h2c SETTINGS
     /// confirmation on pooled senders. By default there is no connection deadline.
     pub fn connect_timeout(mut self, timeout: Duration) -> Self {
-        self.connect_timeout = Some(timeout);
+        self.inner.connect_timeout = Some(timeout);
         self
     }
 
@@ -222,7 +222,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// `send()` returns, or [`connect_timeout()`](Self::connect_timeout) for
     /// the TCP + TLS handshake phase.
     pub fn read_timeout(mut self, timeout: Duration) -> Self {
-        self.read_timeout = Some(timeout);
+        self.inner.read_timeout = Some(timeout);
         self
     }
 
@@ -238,31 +238,31 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// `send()` returns, or [`read_timeout()`](Self::read_timeout) for the
     /// response body.
     pub fn write_timeout(mut self, timeout: Duration) -> Self {
-        self.write_timeout = Some(timeout);
+        self.inner.write_timeout = Some(timeout);
         self
     }
 
     /// Enable TCP keepalive with the given idle time before first probe.
     pub fn tcp_keepalive(mut self, interval: Duration) -> Self {
-        self.tcp_keepalive = Some(interval);
+        self.inner.tcp_keepalive = Some(interval);
         self
     }
 
     /// Set the interval between TCP keepalive probes (platform-specific).
     pub fn tcp_keepalive_interval(mut self, interval: Duration) -> Self {
-        self.tcp_keepalive_interval = Some(interval);
+        self.inner.tcp_keepalive_interval = Some(interval);
         self
     }
 
     /// Set the number of TCP keepalive probes before dropping (platform-specific).
     pub fn tcp_keepalive_retries(mut self, retries: u32) -> Self {
-        self.tcp_keepalive_retries = Some(retries);
+        self.inner.tcp_keepalive_retries = Some(retries);
         self
     }
 
     /// Bind outgoing connections to a specific local IP address.
     pub fn local_address(mut self, addr: IpAddr) -> Self {
-        self.local_address = Some(addr);
+        self.inner.local_address = Some(addr);
         self
     }
 
@@ -280,7 +280,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// an IPv4-bound endpoint cannot reach IPv6 peers, so `Ipv6Only` over such an
     /// endpoint yields no usable address.
     pub fn address_family(mut self, family: crate::address_family::AddressFamily) -> Self {
-        self.address_family = family;
+        self.inner.address_family = family;
         self
     }
 
@@ -294,13 +294,13 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// HTTP/3 is enabled fails [`build`](Self::build) with
     /// [`crate::error::AioductError::Unsupported`].
     pub fn interface(mut self, name: impl Into<String>) -> Self {
-        self.interface = Some(name.into());
+        self.inner.interface = Some(name.into());
         self
     }
 
     /// Only allow HTTPS URLs; reject plain HTTP requests with an error.
     pub fn https_only(mut self, enable: bool) -> Self {
-        self.https_only = enable;
+        self.inner.https_only = enable;
         self
     }
 
@@ -336,7 +336,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// `force_addr`, and client-side load balancing. Plain `http://` requests
     /// are never implicitly upgraded.
     pub fn https_service_binding(mut self, enable: bool) -> Self {
-        self.https_service_binding = enable;
+        self.inner.https_service_binding = enable;
         self
     }
 
@@ -344,10 +344,10 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     pub fn user_agent(mut self, value: impl AsRef<str>) -> Self {
         match HeaderValue::from_str(value.as_ref()) {
             Ok(val) => {
-                self.default_headers.insert(USER_AGENT, val);
+                self.inner.default_headers.insert(USER_AGENT, val);
             }
             Err(e) => AioductError::set_once(
-                &mut self.builder_error,
+                &mut self.inner.builder_error,
                 AioductError::InvalidHeader(format!("invalid user-agent header value: {e}")),
             ),
         }
@@ -356,13 +356,13 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
 
     /// Automatically set the `Referer` header on redirects (default: false).
     pub fn referer(mut self, enable: bool) -> Self {
-        self.referer = enable;
+        self.inner.referer = enable;
         self
     }
 
     /// Disable connection pooling — each request opens a new connection.
     pub fn no_connection_reuse(mut self) -> Self {
-        self.no_connection_reuse = true;
+        self.inner.no_connection_reuse = true;
         self
     }
 
@@ -371,13 +371,13 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// On Linux, this sets `TCP_FASTOPEN_CONNECT` which allows the kernel to
     /// send data in the SYN packet for subsequent connections to known hosts.
     pub fn tcp_fast_open(mut self, enable: bool) -> Self {
-        self.tcp_fast_open = enable;
+        self.inner.tcp_fast_open = enable;
         self
     }
 
     /// Disable automatic response body decompression.
     pub fn no_decompression(mut self) -> Self {
-        self.accept_encoding = crate::decompress::AcceptEncoding::none();
+        self.inner.accept_encoding = crate::decompress::AcceptEncoding::none();
         self
     }
 
@@ -387,37 +387,37 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// instead of allocating unbounded memory. `None` (the default) means
     /// unlimited.
     pub fn max_decoded_size(mut self, max: impl Into<Option<u64>>) -> Self {
-        self.accept_encoding.max_decoded_size = max.into();
+        self.inner.accept_encoding.max_decoded_size = max.into();
         self
     }
 
     /// Add headers sent with every request.
     pub fn default_headers(mut self, headers: HeaderMap) -> Self {
-        self.default_headers.extend(headers);
+        self.inner.default_headers.extend(headers);
         self
     }
 
     /// Clear all default headers including User-Agent.
     pub fn no_default_headers(mut self) -> Self {
-        self.default_headers.clear();
+        self.inner.default_headers.clear();
         self
     }
 
     /// Set a default retry configuration for all requests.
     pub fn retry(mut self, config: RetryConfig) -> Self {
-        self.retry = Some(config);
+        self.inner.retry = Some(config);
         self
     }
 
     /// Enable cookie storage with the given jar.
     pub fn cookie_jar(mut self, jar: crate::cookie::CookieJar) -> Self {
-        self.cookie_jar = Some(jar);
+        self.inner.cookie_jar = Some(jar);
         self
     }
 
     /// Route requests through an HTTP proxy (used for both HTTP and HTTPS targets).
     pub fn proxy(mut self, config: ProxyConfig) -> Self {
-        self.proxy = Some(ProxySettings::all(config));
+        self.inner.proxy = Some(ProxySettings::all(config));
         self
     }
 
@@ -429,19 +429,19 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// When both a proxy chain and a single proxy are configured, the chain
     /// takes priority.
     pub fn proxy_chain(mut self, chain: crate::proxy::ProxyChain) -> Self {
-        self.proxy_chain = Some(chain);
+        self.inner.proxy_chain = Some(chain);
         self
     }
 
     /// Use proxy settings from environment variables (HTTP_PROXY, HTTPS_PROXY, NO_PROXY).
     pub fn system_proxy(mut self) -> Self {
-        self.proxy = Some(ProxySettings::from_env());
+        self.inner.proxy = Some(ProxySettings::from_env());
         self
     }
 
     /// Set detailed proxy settings with separate HTTP/HTTPS proxies and bypass rules.
     pub fn proxy_settings(mut self, settings: ProxySettings) -> Self {
-        self.proxy = Some(settings);
+        self.inner.proxy = Some(settings);
         self
     }
 
@@ -452,7 +452,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// runtime-bound `DnsResolver<R>` whose cache TTLs, server backoff, and
     /// reload throttle share this client's runtime clock, use `dns_resolver`.
     pub fn resolver(mut self, resolver: impl Resolve) -> Self {
-        self.resolver = Some(ResolverOption::Custom(
+        self.inner.resolver = Some(ResolverOption::Custom(
             Arc::new(resolver),
             std::marker::PhantomData,
         ));
@@ -504,7 +504,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// ```
     #[cfg(feature = "dns")]
     pub fn dns_resolver(mut self, resolver: crate::dns::DnsResolver<R>) -> Self {
-        self.resolver = Some(ResolverOption::DnsRuntime(resolver));
+        self.inner.resolver = Some(ResolverOption::DnsRuntime(resolver));
         self
     }
 
@@ -535,7 +535,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// ```
     #[cfg(feature = "dns")]
     pub fn dns(mut self, config: crate::dns::DnsConfig) -> Self {
-        self.resolver = Some(ResolverOption::DnsConfig(Box::new(config)));
+        self.inner.resolver = Some(ResolverOption::DnsConfig(Box::new(config)));
         self
     }
 
@@ -570,7 +570,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     #[cfg(feature = "dns")]
     pub fn dns_from_system(mut self) -> Result<Self, crate::error::AioductError> {
         let system_config = crate::dns::system_conf::reloader::SystemConfig::from_system()?;
-        self.resolver = Some(ResolverOption::DnsSystem(system_config));
+        self.inner.resolver = Some(ResolverOption::DnsSystem(system_config));
         Ok(self)
     }
 
@@ -600,7 +600,8 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// The client will attempt connections to the provided addresses using Happy
     /// Eyeballs (RFC 8305) ordering. Multiple calls with different domains accumulate.
     pub fn resolve_to_addrs(mut self, domain: &str, addrs: &[std::net::SocketAddr]) -> Self {
-        self.static_resolves
+        self.inner
+            .static_resolves
             .get_or_insert_with(Default::default)
             .insert(domain.to_owned(), addrs.to_vec());
         self
@@ -721,7 +722,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// Invalid values are validated when [`build`](Self::build) is called,
     /// returning [`AioductError::InvalidConfig`] or [`AioductError::ZeroLimit`].
     pub fn http2(mut self, config: Http2Config) -> Self {
-        self.http2 = Some(config);
+        self.inner.http2 = Some(config);
         self
     }
 
@@ -732,13 +733,13 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// automatic protocol selection. Explicit request protocol settings take
     /// precedence.
     pub fn auto_tune(mut self, config: AutoTuneConfig) -> Self {
-        self.auto_tune = Some(config);
+        self.inner.auto_tune = Some(config);
         self
     }
 
     fn update_http2(mut self, f: impl FnOnce(Http2Config) -> Http2Config) -> Self {
-        let config = f(self.http2.take().unwrap_or_default());
-        self.http2 = Some(config);
+        let config = f(self.inner.http2.take().unwrap_or_default());
+        self.inner.http2 = Some(config);
         self
     }
 
@@ -829,14 +830,14 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// [`AioductError::Unsupported`](crate::AioductError::Unsupported).
     /// Override this default with [`RequestBuilder::adaptive_h2c`](crate::RequestBuilder::adaptive_h2c).
     pub fn adaptive_h2c(mut self, enabled: bool) -> Self {
-        self.adaptive_h2c = enabled;
+        self.inner.adaptive_h2c = enabled;
         self
     }
 
     /// Set the TTL for adaptive h2c probe results (default: 5 minutes).
     /// This does not enable probing by itself.
     pub fn h2c_probe_ttl(mut self, ttl: Duration) -> Self {
-        self.h2c_probe_ttl = Some(ttl);
+        self.inner.h2c_probe_ttl = Some(ttl);
         self
     }
 
@@ -845,7 +846,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// The standard headers `Authorization`, `Cookie`, and `Proxy-Authorization`
     /// are always stripped. Use this for custom headers like `X-Api-Key`.
     pub fn sensitive_header(mut self, name: http::header::HeaderName) -> Self {
-        self.sensitive_headers.insert(name);
+        self.inner.sensitive_headers.insert(name);
         self
     }
 
@@ -854,7 +855,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// Existing Authorization fields take precedence. Credentials are only sent
     /// over HTTPS or loopback HTTP. No credential file is loaded automatically.
     pub fn netrc(mut self, netrc: crate::netrc::Netrc) -> Self {
-        self.netrc = Some(netrc);
+        self.inner.netrc = Some(netrc);
         self
     }
 
@@ -882,7 +883,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// # }
     /// ```
     pub fn rate_limiter(mut self, limiter: crate::throttle::RateLimiter<R>) -> Self {
-        self.rate_limiter = Some(RateLimitOption::Runtime(limiter));
+        self.inner.rate_limiter = Some(RateLimitOption::Runtime(limiter));
         self
     }
 
@@ -896,7 +897,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         mut self,
         limiter: crate::throttle::RateLimiter<crate::clock::SystemClock>,
     ) -> Self {
-        self.rate_limiter = Some(RateLimitOption::System(limiter));
+        self.inner.rate_limiter = Some(RateLimitOption::System(limiter));
         self
     }
 
@@ -911,7 +912,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// [`rate_limiter`](Self::rate_limiter) or
     /// [`system_rate_limiter`](Self::system_rate_limiter).
     pub fn max_requests_per_sec(mut self, n: u64) -> Self {
-        self.rate_limiter = Some(RateLimitOption::PerSec(n));
+        self.inner.rate_limiter = Some(RateLimitOption::PerSec(n));
         self
     }
 
@@ -938,7 +939,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// # }
     /// ```
     pub fn bandwidth_limiter(mut self, limiter: crate::bandwidth::BandwidthLimiter<R>) -> Self {
-        self.bandwidth_limiter = Some(BandwidthOption::Runtime(limiter));
+        self.inner.bandwidth_limiter = Some(BandwidthOption::Runtime(limiter));
         self
     }
 
@@ -952,7 +953,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         mut self,
         limiter: crate::bandwidth::BandwidthLimiter<crate::clock::SystemClock>,
     ) -> Self {
-        self.bandwidth_limiter = Some(BandwidthOption::System(limiter));
+        self.inner.bandwidth_limiter = Some(BandwidthOption::System(limiter));
         self
     }
 
@@ -965,7 +966,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// [`bandwidth_limiter`](Self::bandwidth_limiter) or
     /// [`system_bandwidth_limiter`](Self::system_bandwidth_limiter).
     pub fn max_download_speed(mut self, bytes_per_sec: u64) -> Self {
-        self.bandwidth_limiter = Some(BandwidthOption::BytesPerSec(bytes_per_sec));
+        self.inner.bandwidth_limiter = Some(BandwidthOption::BytesPerSec(bytes_per_sec));
         self
     }
 
@@ -974,7 +975,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// When a server responds with `401 Unauthorized` and a `WWW-Authenticate: Digest`
     /// challenge, the client will automatically retry the request with digest credentials.
     pub fn digest_auth(mut self, username: impl Into<String>, password: impl Into<String>) -> Self {
-        self.digest_auth = Some(crate::digest_auth::DigestAuth::new(
+        self.inner.digest_auth = Some(crate::digest_auth::DigestAuth::new(
             username.into(),
             password.into(),
         ));
@@ -992,10 +993,9 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         config: crate::message_signatures::MessageSignatureConfig,
         signer: impl crate::message_signatures::MessageSignatureSigner,
     ) -> Self {
-        self.message_signature = Some(crate::message_signatures::AutomaticMessageSignature::new(
-            config,
-            Arc::new(signer),
-        ));
+        self.inner.message_signature = Some(
+            crate::message_signatures::AutomaticMessageSignature::new(config, Arc::new(signer)),
+        );
         self
     }
 
@@ -1009,7 +1009,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// buffered automatically; set `Content-Digest` explicitly for those
     /// requests.
     pub fn automatic_content_digest(mut self, enable: bool) -> Self {
-        self.automatic_content_digest = enable;
+        self.inner.automatic_content_digest = enable;
         self
     }
 
@@ -1017,14 +1017,14 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// [`HttpCache<R>`](crate::HttpCache) using default settings (256 max
     /// entries, in-memory store).
     pub fn with_default_cache(mut self) -> Self {
-        self.cache = Some(CacheOption::Default);
+        self.inner.cache = Some(CacheOption::Default);
         self
     }
 
     /// Enable HTTP response caching with a client-owned, runtime-bound
     /// [`HttpCache<R>`](crate::HttpCache) using custom [`CacheConfig`](crate::CacheConfig).
     pub fn with_cache_config(mut self, config: crate::cache::CacheConfig) -> Self {
-        self.cache = Some(CacheOption::Config(config));
+        self.inner.cache = Some(CacheOption::Config(config));
         self
     }
 
@@ -1032,7 +1032,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// [`HttpCache<R>`](crate::HttpCache) backed by a custom
     /// [`CacheStore`](crate::CacheStore).
     pub fn with_cache_store(mut self, store: impl crate::cache::CacheStore) -> Self {
-        self.cache = Some(CacheOption::Store(Box::new(store)));
+        self.inner.cache = Some(CacheOption::Store(Box::new(store)));
         self
     }
 
@@ -1076,7 +1076,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// # }
     /// ```
     pub fn cache(mut self, cache: crate::cache::HttpCache<R>) -> Self {
-        self.cache = Some(CacheOption::Runtime(cache));
+        self.inner.cache = Some(CacheOption::Runtime(cache));
         self
     }
 
@@ -1098,14 +1098,14 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         mut self,
         cache: crate::cache::HttpCache<crate::clock::SystemClock>,
     ) -> Self {
-        self.cache = Some(CacheOption::System(cache));
+        self.inner.cache = Some(CacheOption::System(cache));
         self
     }
 
     /// Enable HSTS (HTTP Strict Transport Security) auto-upgrade with a
     /// client-owned, runtime-bound [`HstsStore<R>`](crate::HstsStore).
     pub fn with_hsts(mut self) -> Self {
-        self.hsts = Some(HstsOption::Default);
+        self.inner.hsts = Some(HstsOption::Default);
         self
     }
 
@@ -1131,7 +1131,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// # }
     /// ```
     pub fn hsts(mut self, store: crate::hsts::HstsStore<R>) -> Self {
-        self.hsts = Some(HstsOption::Runtime(store));
+        self.inner.hsts = Some(HstsOption::Runtime(store));
         self
     }
 
@@ -1139,7 +1139,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// cross-runtime [`SystemClock`](crate::SystemClock)
     /// [`HstsStore`](crate::HstsStore).
     pub fn system_hsts(mut self, store: crate::hsts::HstsStore<crate::clock::SystemClock>) -> Self {
-        self.hsts = Some(HstsOption::System(store));
+        self.inner.hsts = Some(HstsOption::System(store));
         self
     }
 
@@ -1157,21 +1157,21 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// discarding the custom connector. [`tls_sni`](Self::tls_sni) updates
     /// `enable_sni` in place on the custom connector.
     pub fn tls(mut self, connector: crate::tls::RustlsConnector) -> Self {
-        self.tls = Some(Arc::new(connector));
+        self.inner.tls = Some(Arc::new(connector));
         self
     }
 
     #[cfg(feature = "rustls")]
     /// Set the minimum TLS version to allow (default: TLS 1.2).
     pub fn min_tls_version(mut self, version: TlsVersion) -> Self {
-        self.min_tls_version = Some(version);
+        self.inner.min_tls_version = Some(version);
         self
     }
 
     #[cfg(feature = "rustls")]
     /// Set the maximum TLS version to allow (default: TLS 1.3).
     pub fn max_tls_version(mut self, version: TlsVersion) -> Self {
-        self.max_tls_version = Some(version);
+        self.inner.max_tls_version = Some(version);
         self
     }
 
@@ -1187,7 +1187,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// `InvalidConfig` before dialing when SNI is disabled (RFC 9114 §3.2),
     /// whereas IP-literal HTTP/3 targets remain permitted.
     pub fn tls_sni(mut self, enable: bool) -> Self {
-        self.tls_sni = Some(enable);
+        self.inner.tls_sni = Some(enable);
         self
     }
 
@@ -1205,7 +1205,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     #[cfg(feature = "rustls")]
     /// Add custom trusted CA certificates alongside the default WebPKI roots.
     pub fn add_root_certificates(mut self, certs: &[crate::tls::Certificate]) -> Self {
-        self.extra_root_certs.extend(
+        self.inner.extra_root_certs.extend(
             certs
                 .iter()
                 .map(|c| crate::tls::Certificate { der: c.der.clone() }),
@@ -1231,7 +1231,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// connection coalescing and use exact-origin pooling (RFC 9001 §4.4,
     /// RFC 9114 §3.3).
     pub fn identity(mut self, identity: crate::tls::Identity) -> Self {
-        self.client_identity = Some(identity);
+        self.inner.client_identity = Some(identity);
         self
     }
 
@@ -1241,7 +1241,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         mut self,
         crls: impl IntoIterator<Item = crate::tls::CertificateRevocationList>,
     ) -> Self {
-        self.crls.extend(crls);
+        self.inner.crls.extend(crls);
         self
     }
 
@@ -1251,7 +1251,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// This is separate from `danger_accept_invalid_certs`: the certificate chain
     /// is still validated, but hostname verification is skipped.
     pub fn danger_accept_invalid_hostnames(mut self, accept: bool) -> Self {
-        self.danger_accept_invalid_hostnames = accept;
+        self.inner.danger_accept_invalid_hostnames = accept;
         self
     }
 }

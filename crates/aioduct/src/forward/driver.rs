@@ -8,7 +8,7 @@ use http::{Request, Uri, request::Parts};
 use http_body::Body;
 
 use crate::client::{
-    AttemptTimeouts, BodyReplayability, ExecuteDriverMode, ExecuteSingleContext, HttpEngine,
+    AttemptTimeouts, BodyReplayability, ExecuteDriverMode, ExecuteSingleContext, HttpEngineInner,
 };
 use crate::error::AioductError;
 use crate::message_signatures::{
@@ -16,9 +16,7 @@ use crate::message_signatures::{
     MessageSignatureLocalAsyncSigner,
 };
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
-use crate::observer::{
-    AttemptObserver, Observer, RequestInfo, RequestObservationHandle, ResponseInfo, ResponseSource,
-};
+use crate::observer::{AttemptObserver, Observer, ResponseInfo, ResponseSource};
 use crate::pool::ProtocolHint;
 use crate::response::{Response, ResponseBody};
 use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll};
@@ -29,11 +27,8 @@ use super::{
     is_forward_awaiting_handoff, sign_final_forward_request,
 };
 
-struct ForwardDispatchTask<'a, R, C, O, M: ExecutionMode>
-where
-    O: Observer,
-{
-    client: &'a HttpEngine<R, C, O, M>,
+struct ForwardDispatchTask<'a, R, C, M: ExecutionMode> {
+    client: &'a HttpEngineInner<R, C, M>,
     request: Request<M::BoxBody>,
     full_uri: Uri,
     protocol_hint: ProtocolHint,
@@ -47,13 +42,12 @@ where
     response_observer: Option<AttemptObserver>,
 }
 
-async fn execute_and_finalize<R, C, O, M>(
-    task: ForwardDispatchTask<'_, R, C, O, M>,
+async fn execute_and_finalize<R, C, M>(
+    task: ForwardDispatchTask<'_, R, C, M>,
 ) -> Result<Response<ResponseBody<M>>, AioductError>
 where
     R: RuntimeCompletion,
-    O: Observer,
-    M: ExecuteDriverMode<R, C, O>,
+    M: ExecuteDriverMode<R, C>,
 {
     let ForwardDispatchTask {
         client,
@@ -122,18 +116,18 @@ where
 /// handler futures compact on the stack and, for [`SendMode`], erases the
 /// inner state machine behind `dyn Future + Send` so downstream `Send` proofs
 /// stay well within the default rustc recursion limit.
-trait ForwardDriverMode<R: RuntimeCompletion, C, O: Observer>: ExecuteDriverMode<R, C, O> {
+trait ForwardDriverMode<R: RuntimeCompletion, C>: ExecuteDriverMode<R, C> {
     type DispatchFuture<'f>: Future<Output = Result<Response<ResponseBody<Self>>, AioductError>>
         + 'f
     where
         C: 'f;
 
-    fn box_dispatch<'a>(task: ForwardDispatchTask<'a, R, C, O, Self>) -> Self::DispatchFuture<'a>
+    fn box_dispatch<'a>(task: ForwardDispatchTask<'a, R, C, Self>) -> Self::DispatchFuture<'a>
     where
         C: 'a;
 }
 
-impl<R: RuntimePoll, C: ConnectorSend, O: Observer> ForwardDriverMode<R, C, O> for SendMode {
+impl<R: RuntimePoll, C: ConnectorSend> ForwardDriverMode<R, C> for SendMode {
     type DispatchFuture<'f>
         = Pin<
         Box<dyn Future<Output = Result<Response<ResponseBody<Self>>, AioductError>> + Send + 'f>,
@@ -141,7 +135,7 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> ForwardDriverMode<R, C, O> f
     where
         C: 'f;
 
-    fn box_dispatch<'a>(task: ForwardDispatchTask<'a, R, C, O, Self>) -> Self::DispatchFuture<'a>
+    fn box_dispatch<'a>(task: ForwardDispatchTask<'a, R, C, Self>) -> Self::DispatchFuture<'a>
     where
         C: 'a,
     {
@@ -149,15 +143,13 @@ impl<R: RuntimePoll, C: ConnectorSend, O: Observer> ForwardDriverMode<R, C, O> f
     }
 }
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> ForwardDriverMode<R, C, O>
-    for LocalMode
-{
+impl<R: RuntimeLocal, C: ConnectorLocal + Clone> ForwardDriverMode<R, C> for LocalMode {
     type DispatchFuture<'f>
         = Pin<Box<dyn Future<Output = Result<Response<ResponseBody<Self>>, AioductError>> + 'f>>
     where
         C: 'f;
 
-    fn box_dispatch<'a>(task: ForwardDispatchTask<'a, R, C, O, Self>) -> Self::DispatchFuture<'a>
+    fn box_dispatch<'a>(task: ForwardDispatchTask<'a, R, C, Self>) -> Self::DispatchFuture<'a>
     where
         C: 'a,
     {
@@ -165,22 +157,21 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> ForwardDriverMode<
     }
 }
 
-/// Unpack a [`PreparedForwardRequest`], start request observation and timeout
+/// Unpack a [`PreparedForwardRequest`], wire request observation and timeout
 /// clocks, box the dispatch+finalization state machine via [`ForwardDriverMode`],
 /// and return the compact outer future.
 ///
-/// Because observation and timeout clocks start synchronously inside this
-/// function (keeping `PreparedForwardRequest` out of the suspended future
-/// state), callers must only invoke it inside an `async` body that immediately
-/// `.await`s the returned future.
-fn send_prepared<'a, R, C, O, M>(
-    prepared: PreparedForwardRequest<'a, R, C, O, M>,
+/// Because timeout clocks start synchronously inside this function (keeping
+/// `PreparedForwardRequest` out of the suspended future state), callers must
+/// only invoke it inside an `async` body that immediately `.await`s the
+/// returned future.
+fn send_prepared<'a, R, C, M>(
+    prepared: PreparedForwardRequest<'a, R, C, M>,
 ) -> impl Future<Output = Result<Response<ResponseBody<M>>, AioductError>>
 where
     R: RuntimeCompletion,
     C: 'a,
-    O: Observer,
-    M: ForwardDriverMode<R, C, O>,
+    M: ForwardDriverMode<R, C>,
 {
     let PreparedForwardRequest {
         client,
@@ -194,25 +185,11 @@ where
         first_byte_timeout,
         write_timeout,
         sign_final_request,
-        observation_disabled,
-        observation_context,
+        mut observation,
     } = prepared;
 
     let read_timeout = finalizer.read_timeout;
     let request_method = finalizer.request_method.clone();
-    let mut observation = if observation_disabled {
-        None
-    } else {
-        RequestObservationHandle::new_with_precision(
-            &*client.observer,
-            client.timing_precision,
-            RequestInfo {
-                method: &request_method,
-                initial_uri: &full_uri,
-            },
-            observation_context,
-        )
-    };
     let attempt_observer = observation
         .as_ref()
         .and_then(|observation| observation.attempt_observer());
@@ -330,7 +307,7 @@ where
     /// Execute the forwarded request.
     pub async fn send(self) -> Result<Response, AioductError> {
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let h3_policy = if self.client.core.h3_enabled {
+        let h3_policy = if self.client.inner.core.h3_enabled {
             ForwardH3Policy::Enabled
         } else {
             ForwardH3Policy::Disabled

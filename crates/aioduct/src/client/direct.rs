@@ -16,13 +16,13 @@ use super::dispatch_machine::{
 };
 use super::proxy_connect::configure_proxy_socket;
 use super::tcp_dial::TcpMode;
-use super::{ConnectionDeadline, DispatchDeadline, HttpEngine, HttpEngineCore};
+use super::{ConnectionDeadline, DispatchDeadline, HttpEngineCore, HttpEngineInner};
 use crate::AioductError;
 use crate::h2c_probe::{H2cProbeKey, H2cProbeToken};
 use crate::mode::ExecutionMode;
 use crate::observer::{
     AcquisitionPhases, AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase,
-    ConnectionObservationOwner, Observer,
+    ConnectionObservationOwner,
 };
 use crate::pool::{
     ActiveReservation, BalancedDial, Candidate, DialCandidates, PoolKey, PooledConnection,
@@ -85,7 +85,7 @@ enum Setup<B> {
     Reroute,
 }
 
-impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
+impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     async fn establish_direct_protocol(
         &self,
         protocol: DirectOriginProtocol<'_>,
@@ -618,14 +618,15 @@ mod tests {
     fn unified_direct_driver_preserves_send_and_accepts_local_modes() {
         use std::future::Future;
 
-        use crate::client::{ConnectionDeadline, DispatchDeadline, HttpEngine};
+        use crate::client::{ConnectionDeadline, DispatchDeadline};
         use crate::mode::{LocalMode, SendMode};
-        use crate::observer::{AcquisitionPhases, ConnectionObservationOwner, Observer};
+        use crate::observer::{AcquisitionPhases, ConnectionObservationOwner};
         use crate::pool::{
             ActiveReservation, Candidate, DialCandidates, PoolKey, PooledConnection, RecoveryPeers,
         };
         use crate::runtime::{ConnectorLocal, ConnectorSend, RuntimeLocal, RuntimePoll};
 
+        use super::super::HttpEngineInner;
         use super::super::dispatch_machine::DirectOriginProtocol;
         use super::DirectRoute;
 
@@ -633,8 +634,8 @@ mod tests {
         fn assert_future<F: Future>(_fut: F) {}
 
         #[allow(dead_code, clippy::too_many_arguments)]
-        fn check_send_mode<R, C, O, F>(
-            engine: &HttpEngine<R, C, O, SendMode>,
+        fn check_send_mode<R, C, F>(
+            engine: &HttpEngineInner<R, C, SendMode>,
             route: &DirectRoute<'_>,
             key: &PoolKey,
             dials: &mut DialCandidates<PooledConnection<crate::body::BoxBodySend>>,
@@ -651,7 +652,6 @@ mod tests {
         ) where
             R: RuntimePoll,
             C: ConnectorSend,
-            O: Observer,
             F: Future<Output = Result<Option<()>, crate::AioductError>> + Send,
         {
             assert_send(engine.balanced_tcp(route, key, true, deadline, peers, discover));
@@ -673,8 +673,8 @@ mod tests {
         }
 
         #[allow(dead_code, clippy::too_many_arguments)]
-        fn check_local_mode<R, C, O, F>(
-            engine: &HttpEngine<R, C, O, LocalMode>,
+        fn check_local_mode<R, C, F>(
+            engine: &HttpEngineInner<R, C, LocalMode>,
             route: &DirectRoute<'_>,
             key: &PoolKey,
             dials: &mut DialCandidates<PooledConnection<crate::body::BoxBodyLocal>>,
@@ -691,7 +691,6 @@ mod tests {
         ) where
             R: RuntimeLocal,
             C: ConnectorLocal + Clone,
-            O: Observer,
             F: Future<Output = Result<Option<()>, crate::AioductError>>,
         {
             assert_future(engine.balanced_tcp(route, key, true, deadline, peers, discover));

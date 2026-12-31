@@ -22,7 +22,7 @@ use crate::body::{BoxBodyLocal, BoxBodySend, RequestBody, StreamingBody, box_sen
 use crate::cache::{CacheReceipt, HttpCache};
 use crate::client::replay::FinalizedRequestState;
 use crate::client::{
-    BodyReplayability, ExecuteInput, HttpEngine, HttpEngineBuilder, RetryAfterReceivedAt,
+    BodyReplayability, ExecuteInput, HttpEngineBuilder, HttpEngineInner, RetryAfterReceivedAt,
 };
 use crate::error::AioductError;
 use crate::message_signatures::{
@@ -903,17 +903,17 @@ impl ConnectorLocal for FailingConnector {
 
 fn build_test_engine<R, C, O: Observer, M>(
     builder: HttpEngineBuilder<R, C, O, M>,
-) -> HttpEngine<R, C, O, M>
+) -> HttpEngineInner<R, C, M>
 where
     M: EngineMode<R, C, O>,
 {
     #[cfg(feature = "rustls")]
     let builder = builder.danger_accept_invalid_certs();
-    builder.build().unwrap()
+    builder.build().unwrap().inner
 }
 
-fn base_execute_input<R: RuntimeCompletion, C, O, M: ExecutionMode>(
-    engine: &HttpEngine<R, C, O, M>,
+fn base_execute_input<R: RuntimeCompletion, C, M: ExecutionMode>(
+    engine: &HttpEngineInner<R, C, M>,
     uri: &str,
     force_addr: Option<SocketAddr>,
 ) -> ExecuteInput<'static, M> {
@@ -946,8 +946,8 @@ fn unified_execute_driver_preserves_send_and_accepts_local_modes() {
     fn assert_future<F: Future>(_fut: F) {}
 
     #[allow(dead_code, clippy::too_many_arguments)]
-    fn check_send_mode<R: RuntimePoll, C: ConnectorSend, O: Observer>(
-        engine: &HttpEngine<R, C, O, SendMode>,
+    fn check_send_mode<R: RuntimePoll, C: ConnectorSend>(
+        engine: &HttpEngineInner<R, C, SendMode>,
         input: ExecuteInput<'_, SendMode>,
         request1: Request<BoxBodySend>,
         request2: Request<BoxBodySend>,
@@ -984,7 +984,7 @@ fn unified_execute_driver_preserves_send_and_accepts_local_modes() {
             true,
             DispatchDeadline::default(),
         ));
-        assert_send(<SendMode as ExecuteDriverMode<R, C, O>>::dispatch_request(
+        assert_send(<SendMode as ExecuteDriverMode<R, C>>::dispatch_request(
             engine,
             request2,
             DispatchRequestContext {
@@ -1007,8 +1007,8 @@ fn unified_execute_driver_preserves_send_and_accepts_local_modes() {
     }
 
     #[allow(dead_code, clippy::too_many_arguments)]
-    fn check_local_mode<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>(
-        engine: &HttpEngine<R, C, O, LocalMode>,
+    fn check_local_mode<R: RuntimeLocal, C: ConnectorLocal + Clone>(
+        engine: &HttpEngineInner<R, C, LocalMode>,
         input: ExecuteInput<'_, LocalMode>,
         request1: Request<BoxBodyLocal>,
         request2: Request<BoxBodyLocal>,
@@ -1045,7 +1045,7 @@ fn unified_execute_driver_preserves_send_and_accepts_local_modes() {
             true,
             DispatchDeadline::default(),
         ));
-        assert_future(<LocalMode as ExecuteDriverMode<R, C, O>>::dispatch_request(
+        assert_future(<LocalMode as ExecuteDriverMode<R, C>>::dispatch_request(
             engine,
             request2,
             DispatchRequestContext {
@@ -1073,8 +1073,7 @@ fn execute_https_only_rejects_http_without_dialing_in_send_and_local_modes() {
     async fn run<R, M>()
     where
         R: RuntimeCompletion,
-        M: ExecuteDriverMode<R, FailingConnector, NoopObserver>
-            + EngineMode<R, FailingConnector, NoopObserver>,
+        M: ExecuteDriverMode<R, FailingConnector> + EngineMode<R, FailingConnector, NoopObserver>,
     {
         let (connector, dials) = FailingConnector::new();
         let engine =
@@ -1279,8 +1278,7 @@ fn execute_recovers_stale_if_error_and_emits_failure_in_send_and_local_modes() {
     async fn run<R, M>(forced: SocketAddr, cache: HttpCache)
     where
         R: RuntimeCompletion,
-        M: ExecuteDriverMode<R, FailingConnector, NoopObserver>
-            + EngineMode<R, FailingConnector, NoopObserver>,
+        M: ExecuteDriverMode<R, FailingConnector> + EngineMode<R, FailingConnector, NoopObserver>,
     {
         let (connector, dials) = FailingConnector::new();
         let engine =
@@ -1402,7 +1400,7 @@ fn execute_cache_clock_controls_stale_if_error_expiry_and_age_in_send_and_local_
         advance: impl Fn(Duration),
     ) where
         R: RuntimeCompletion,
-        M: ExecuteDriverMode<R, DelayedFailingConnector<R>, NoopObserver>
+        M: ExecuteDriverMode<R, DelayedFailingConnector<R>>
             + EngineMode<R, DelayedFailingConnector<R>, NoopObserver>,
     {
         // Diverge virtual clock far ahead before building engine and writing
@@ -1828,7 +1826,7 @@ fn execute_single_first_byte_timeout_fires_for_empty_body_in_both_modes() {
     fn run<R, M>(rt: &FakeHandle)
     where
         R: RuntimeCompletion,
-        M: ExecuteDriverMode<R, ScriptedHttpConnector, NoopObserver>
+        M: ExecuteDriverMode<R, ScriptedHttpConnector>
             + EngineMode<R, ScriptedHttpConnector, NoopObserver>,
     {
         let uri = Uri::from_static("http://192.0.2.71:8080/check");
@@ -1898,7 +1896,7 @@ fn execute_single_first_byte_timeout_waits_for_upload_completion_in_both_modes()
     fn run<R, M>(rt: &FakeHandle, box_delayed: impl Fn(DelayedUploadBody<R>) -> M::BoxBody)
     where
         R: RuntimeCompletion,
-        M: ExecuteDriverMode<R, ScriptedHttpConnector, NoopObserver>
+        M: ExecuteDriverMode<R, ScriptedHttpConnector>
             + EngineMode<R, ScriptedHttpConnector, NoopObserver>,
     {
         let uri = Uri::from_static("http://192.0.2.71:8080/check");
@@ -1984,7 +1982,7 @@ fn execute_single_rate_limits_before_first_byte_and_cancels_in_both_modes() {
     fn run<R, M>(rt: &FakeHandle)
     where
         R: RuntimeCompletion,
-        M: ExecuteDriverMode<R, ScriptedHttpConnector, NoopObserver>
+        M: ExecuteDriverMode<R, ScriptedHttpConnector>
             + EngineMode<R, ScriptedHttpConnector, NoopObserver>,
     {
         let uri = Uri::from_static("http://192.0.2.71:8080/check");
@@ -2129,13 +2127,13 @@ fn rebuild_request_replays_body_observes_source_and_signs_for_both_modes() {
     let uri = Uri::from_static("http://example.test/replay");
 
     async fn verify_mode<R, M>(
-        engine: &HttpEngine<R, FailingConnector, NoopObserver, M>,
+        engine: &HttpEngineInner<R, FailingConnector, M>,
         uri: &Uri,
         sign_calls: &Arc<AtomicUsize>,
         advance: impl Fn(Duration),
     ) where
         R: RuntimeCompletion,
-        M: ExecuteDriverMode<R, FailingConnector, NoopObserver>,
+        M: ExecuteDriverMode<R, FailingConnector>,
     {
         let (handle, events) = make_observation_with(Interest::ATTEMPT | Interest::REQUEST_BODY);
         let counter = handle.attempt_counter().unwrap();
@@ -2300,7 +2298,7 @@ fn h2_method_sign_config() -> MessageSignatureConfig {
 fn build_delayed_signed_send_engine(
     connector: ScriptedHttpConnector,
     sign_calls: Arc<AtomicUsize>,
-) -> HttpEngine<FakeRuntime, ScriptedHttpConnector, NoopObserver, SendMode> {
+) -> HttpEngineInner<FakeRuntime, ScriptedHttpConnector, SendMode> {
     build_test_engine(
         HttpEngineBuilder::<FakeRuntime, _, _, SendMode>::new(connector).message_signature_async(
             h2_method_sign_config(),
@@ -2319,7 +2317,7 @@ fn build_delayed_signed_send_engine(
 fn build_delayed_signed_local_engine(
     connector: ScriptedHttpConnector,
     sign_calls: Arc<AtomicUsize>,
-) -> HttpEngine<FakeLocalRuntime, ScriptedHttpConnector, NoopObserver, LocalMode> {
+) -> HttpEngineInner<FakeLocalRuntime, ScriptedHttpConnector, LocalMode> {
     build_test_engine(
         HttpEngineBuilder::<FakeLocalRuntime, _, _, LocalMode>::new(connector)
             .message_signature_async(
@@ -2403,7 +2401,7 @@ fn execute_single_retries_exact_h2_return_in_both_modes() {
     where
         R: RuntimeCompletion,
         S: Read + Write + Unpin + 'static,
-        M: ExecuteDriverMode<R, ScriptedHttpConnector, NoopObserver>
+        M: ExecuteDriverMode<R, ScriptedHttpConnector>
             + EngineMode<R, ScriptedHttpConnector, NoopObserver>
             + ConnectProtocolMode<R, S>,
     {
@@ -2517,10 +2515,10 @@ fn execute_single_fresh_h2_refused_stream_clears_first_byte_in_both_modes() {
         make_signed_engine: impl Fn(
             ScriptedHttpConnector,
             Arc<AtomicUsize>,
-        ) -> HttpEngine<R, ScriptedHttpConnector, NoopObserver, M>,
+        ) -> HttpEngineInner<R, ScriptedHttpConnector, M>,
     ) where
         R: RuntimeCompletion,
-        M: ExecuteDriverMode<R, ScriptedHttpConnector, NoopObserver>,
+        M: ExecuteDriverMode<R, ScriptedHttpConnector>,
     {
         let uri = Uri::from_static("http://192.0.2.72:8080/h2");
         let forced: SocketAddr = "192.0.2.72:8080".parse().unwrap();
@@ -2611,10 +2609,10 @@ fn execute_single_h2_goaway_keeps_first_byte_during_rebuild_in_both_modes() {
         make_signed_engine: impl Fn(
             ScriptedHttpConnector,
             Arc<AtomicUsize>,
-        ) -> HttpEngine<R, ScriptedHttpConnector, NoopObserver, M>,
+        ) -> HttpEngineInner<R, ScriptedHttpConnector, M>,
     ) where
         R: RuntimeCompletion,
-        M: ExecuteDriverMode<R, ScriptedHttpConnector, NoopObserver>,
+        M: ExecuteDriverMode<R, ScriptedHttpConnector>,
     {
         let uri = Uri::from_static("http://192.0.2.72:8080/h2");
         let forced: SocketAddr = "192.0.2.72:8080".parse().unwrap();
@@ -2699,10 +2697,10 @@ fn execute_single_h2_goaway_unprocessed_clears_first_byte_in_both_modes() {
         make_signed_engine: impl Fn(
             ScriptedHttpConnector,
             Arc<AtomicUsize>,
-        ) -> HttpEngine<R, ScriptedHttpConnector, NoopObserver, M>,
+        ) -> HttpEngineInner<R, ScriptedHttpConnector, M>,
     ) where
         R: RuntimeCompletion,
-        M: ExecuteDriverMode<R, ScriptedHttpConnector, NoopObserver>,
+        M: ExecuteDriverMode<R, ScriptedHttpConnector>,
     {
         let uri = Uri::from_static("http://192.0.2.73:8080/h2");
         let forced: SocketAddr = "192.0.2.73:8080".parse().unwrap();
@@ -2970,7 +2968,7 @@ fn execute_preserves_pre_pending_await_retry_after_receipt_on_fresh_and_pooled_h
     fn run<R, M>(rt: &FakeHandle, wrap_body: impl Fn(ParkH1Body) -> StreamingBody<M>)
     where
         R: RuntimeCompletion,
-        M: ExecuteDriverMode<R, KeepAliveConnector, NoopObserver>
+        M: ExecuteDriverMode<R, KeepAliveConnector>
             + EngineMode<R, KeepAliveConnector, NoopObserver>,
     {
         const RETRY_AFTER_503: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 5\r\nConnection: keep-alive\r\n\r\n";
@@ -3002,7 +3000,7 @@ fn execute_preserves_pre_pending_await_retry_after_receipt_on_fresh_and_pooled_h
                 stream.arm_next(RETRY_AFTER_503);
             }
             let (body, gate) = ParkH1Body::new();
-            let clock = engine.core.clock.clock_for_runtime::<R>();
+            let clock = engine.inner.core.clock.clock_for_runtime::<R>();
             let t_before = clock.now();
             let input = ExecuteInput::<M> {
                 method: Method::POST,
@@ -3021,7 +3019,7 @@ fn execute_preserves_pre_pending_await_retry_after_receipt_on_fresh_and_pooled_h
                 finalized_request: with_finalized.then_some(&finalized),
                 retry_peers: None,
             };
-            let mut exec_fut = pin!(engine.execute(input, None, None, None));
+            let mut exec_fut = pin!(engine.inner.execute(input, None, None, None));
             let poll = rt.poll_until_stalled(exec_fut.as_mut());
             assert!(
                 poll.is_pending(),
@@ -3086,8 +3084,7 @@ fn execute_single_post_after_1xx_refused_stream_is_not_replayed_in_both_modes() 
     fn run<R, M>(rt: &FakeHandle)
     where
         R: RuntimeCompletion<Mode = M>,
-        M: ExecuteDriverMode<R, ScriptedHttpConnector, NoopObserver>
-            + EngineMode<R, ScriptedHttpConnector>,
+        M: ExecuteDriverMode<R, ScriptedHttpConnector> + EngineMode<R, ScriptedHttpConnector>,
     {
         let uri = Uri::from_static("http://192.0.2.73:8080/submit");
         let forced: SocketAddr = "192.0.2.73:8080".parse().unwrap();
@@ -3182,8 +3179,7 @@ fn pooled_goaway_unprocessed_stream_releases_in_flight_charge_during_sibling_dra
     fn run<R, M>(rt: &FakeHandle)
     where
         R: RuntimeCompletion<Mode = M>,
-        M: ExecuteDriverMode<R, ScriptedHttpConnector, NoopObserver>
-            + EngineMode<R, ScriptedHttpConnector>,
+        M: ExecuteDriverMode<R, ScriptedHttpConnector> + EngineMode<R, ScriptedHttpConnector>,
     {
         let uri = Uri::from_static("http://192.0.2.74:8080/stream");
         let forced: SocketAddr = "192.0.2.74:8080".parse().unwrap();
@@ -3482,7 +3478,7 @@ fn cache_request_time_excludes_rate_limit_dial_and_stale_retry_waits_across_send
     where
         R: RuntimeCompletion,
         DelayedDialConnector<R>: Clone,
-        M: ExecuteDriverMode<R, DelayedDialConnector<R>, NoopObserver>
+        M: ExecuteDriverMode<R, DelayedDialConnector<R>>
             + EngineMode<R, DelayedDialConnector<R>, NoopObserver>,
     {
         const OK_200_KA: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nCache-Control: max-age=60\r\nETag: \"v1\"\r\nConnection: keep-alive\r\n\r\nbody";
@@ -3530,7 +3526,7 @@ fn cache_request_time_excludes_rate_limit_dial_and_stale_retry_waits_across_send
             body: None,
             version: None,
             timeouts: AttemptTimeouts::with_clock(
-                engine.core.clock.clock_for_runtime::<R>(),
+                engine.inner.core.clock.clock_for_runtime::<R>(),
                 None,
                 None,
             ),
@@ -3548,7 +3544,7 @@ fn cache_request_time_excludes_rate_limit_dial_and_stale_retry_waits_across_send
         // 1. 200 OK after 8s rate-limit wait + 12s slow dial + 2s wire RTT.
         let t_start = cache.now();
         let pending1 = {
-            let mut fut1 = pin!(engine.execute(make_input(), None, None, None));
+            let mut fut1 = pin!(engine.inner.execute(make_input(), None, None, None));
             assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
             rt.advance_and_drive(Duration::from_secs(8)); // rate limiter admits
             assert!(rt.poll_until_stalled(fut1.as_mut()).is_pending());
@@ -3590,11 +3586,11 @@ fn cache_request_time_excludes_rate_limit_dial_and_stale_retry_waits_across_send
         // stored receipt still anchored at header receipt (`t_wire1 + 2s`).
         rt.advance_and_drive(Duration::from_secs(5));
         let (final_resp, _) = rt
-            .block_on(
-                engine
-                    .core
-                    .finalize_response::<R, M>(pending1.response, *processing1, None),
-            )
+            .block_on(engine.inner.core.finalize_response::<R, M>(
+                pending1.response,
+                *processing1,
+                None,
+            ))
             .unwrap();
         assert_eq!(rt.block_on(final_resp.bytes()).unwrap().as_ref(), b"body");
         // Drive H1 keep-alive return to pool.
@@ -3616,10 +3612,18 @@ fn cache_request_time_excludes_rate_limit_dial_and_stale_retry_waits_across_send
         //    2, NOT 0 or 22!
         rt.advance_and_drive(Duration::from_secs(60));
         // Burn the token that refilled during the 60s sleep so request 2 also waits 8s.
-        rt.block_on(engine.core.rate_limiter.as_ref().unwrap().acquire::<R>());
+        rt.block_on(
+            engine
+                .inner
+                .core
+                .rate_limiter
+                .as_ref()
+                .unwrap()
+                .acquire::<R>(),
+        );
 
         let pending2 = {
-            let mut fut2 = pin!(engine.execute(make_input(), None, None, None));
+            let mut fut2 = pin!(engine.inner.execute(make_input(), None, None, None));
             assert!(rt.poll_until_stalled(fut2.as_mut()).is_pending());
             rt.advance_and_drive(Duration::from_secs(8)); // rate limiter admits, tries pooled conn 1 -> EOF -> starts conn 2 dial
             assert!(rt.poll_until_stalled(fut2.as_mut()).is_pending());
@@ -3650,10 +3654,18 @@ fn cache_request_time_excludes_rate_limit_dial_and_stale_retry_waits_across_send
         //    Conn 2 (`dispatch_pooled_connection`) after 8s rate-limit wait +
         //    2s wire RTT -> Age must reflect only the 2s wire RTT with zero new dials.
         rt.advance_and_drive(Duration::from_secs(65));
-        rt.block_on(engine.core.rate_limiter.as_ref().unwrap().acquire::<R>());
+        rt.block_on(
+            engine
+                .inner
+                .core
+                .rate_limiter
+                .as_ref()
+                .unwrap()
+                .acquire::<R>(),
+        );
 
         let pending3 = {
-            let mut fut3 = pin!(engine.execute(make_input(), None, None, None));
+            let mut fut3 = pin!(engine.inner.execute(make_input(), None, None, None));
             assert!(rt.poll_until_stalled(fut3.as_mut()).is_pending());
             rt.advance_and_drive(Duration::from_secs(8)); // rate limiter admits & dispatches on pooled conn 2
             assert!(rt.poll_until_stalled(fut3.as_mut()).is_pending());

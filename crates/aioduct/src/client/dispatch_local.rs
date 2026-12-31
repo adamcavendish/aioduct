@@ -3,7 +3,6 @@ use http::Request;
 use crate::body::BoxBodyLocal;
 use crate::error::AioductError;
 use crate::mode::LocalMode;
-use crate::observer::Observer;
 use crate::pool::TcpAdmission;
 use crate::runtime::{ConnectorLocal, RuntimeLocal};
 
@@ -24,11 +23,11 @@ use super::execute_driver::DispatchRequestContext;
 use super::resolve::ServiceBindingLookupOutcome;
 #[cfg(feature = "rustls")]
 use super::service_binding::{Http3Mode, client_alpn_support, plan_https_candidates};
-use super::{FreshConnectionRequired, HttpEngineLocal};
+use super::{FreshConnectionRequired, HttpEngineInnerLocal};
 
 // ── Local path (RuntimeLocal + ConnectorLocal) ────────────────────────────────────
 
-impl<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer> HttpEngineLocal<R, C, O> {
+impl<R: RuntimeLocal, C: ConnectorLocal + Clone> HttpEngineInnerLocal<R, C> {
     pub(super) async fn dispatch_request(
         &self,
         mut request: Request<BoxBodyLocal>,

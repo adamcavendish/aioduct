@@ -84,7 +84,7 @@ macro_rules! streaming_case {
                         .pool_idle_timeout(Duration::from_millis(20))
                         .read_timeout(Duration::from_secs(3))
                         .$build().unwrap();
-                    let pool = &client.core.pool;
+                    let pool = &client.inner.core.pool;
                     let url = format!("http://{addr}/");
                     let response = client.$get(&url).unwrap().send().await.unwrap();
                     let mut events = response.into_sse_stream();
@@ -129,7 +129,7 @@ macro_rules! streaming_case {
                     let url = format!("http://{addr}/");
                     let response = client.$get(&url).unwrap().send().await.unwrap();
                     check_retained_timeout::<$runtime, _>(
-                        &client.core.pool, response.into_bytes_stream(), server,
+                        &client.inner.core.pool, response.into_bytes_stream(), server,
                     ).await;
                 };
                 crate::timeout::race_deadline(work, $runtime::sleep(Duration::from_secs(5)))

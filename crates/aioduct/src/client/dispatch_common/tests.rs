@@ -28,7 +28,7 @@ use crate::client::dispatch_machine::{
 };
 use crate::client::proxy_connect::ProxyMode;
 use crate::client::replay::{RequestReplayPolicy, StaleReplayBudget};
-use crate::client::{AttemptTimeouts, BodyReplayability, HttpEngine, HttpEngineBuilder};
+use crate::client::{AttemptTimeouts, BodyReplayability, HttpEngineBuilder, HttpEngineInner};
 use crate::error::{AioductError, HttpProtocolError, HttpProtocolVersion};
 use crate::h2_proto::frame::{self, Reason};
 use crate::h2c_probe::H2cProbeKey;
@@ -476,15 +476,15 @@ impl ConnectionObservation for RecordingObserver {
     }
 }
 
-fn build_engine<R, C, O, M>(builder: HttpEngineBuilder<R, C, O, M>) -> HttpEngine<R, C, O, M>
+fn build_engine<R, C, O, M>(builder: HttpEngineBuilder<R, C, O, M>) -> HttpEngineInner<R, C, M>
 where
     R: RuntimeCompletion,
     M: EngineMode<R, C, O>,
 {
-    builder.build().expect("test engine should build")
+    builder.build().expect("test engine should build").inner
 }
 
-fn engine_timeouts<R, C, O, M>(engine: &HttpEngine<R, C, O, M>) -> AttemptTimeouts
+fn engine_timeouts<R, C, M>(engine: &HttpEngineInner<R, C, M>) -> AttemptTimeouts
 where
     R: RuntimeCompletion,
     M: ExecutionMode,
@@ -582,8 +582,8 @@ fn unified_dispatch_helpers_and_finish_response_preserve_send_and_accept_local_m
     }
 
     #[allow(dead_code)]
-    fn check_send_mode<R: RuntimePoll, C: ConnectorSend, O: Observer>(
-        engine: &HttpEngine<R, C, O, SendMode>,
+    fn check_send_mode<R: RuntimePoll, C: ConnectorSend>(
+        engine: &HttpEngineInner<R, C, SendMode>,
         inputs: ProofInputs<'_, SendMode>,
     ) {
         assert_send(engine.finish_response(
@@ -630,8 +630,8 @@ fn unified_dispatch_helpers_and_finish_response_preserve_send_and_accept_local_m
     }
 
     #[allow(dead_code)]
-    fn check_local_mode<R: RuntimeLocal, C: ConnectorLocal + Clone, O: Observer>(
-        engine: &HttpEngine<R, C, O, LocalMode>,
+    fn check_local_mode<R: RuntimeLocal, C: ConnectorLocal + Clone>(
+        engine: &HttpEngineInner<R, C, LocalMode>,
         inputs: ProofInputs<'_, LocalMode>,
     ) {
         assert_future(engine.finish_response(
@@ -3791,7 +3791,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             let stream = AckFaultStream::failing_settings_ack();
             let group = TaskGroup::default();
             let conn = rt
-                .block_on(engine.connect_h2_prior_knowledge_with_observation(
+                .block_on(engine.inner.connect_h2_prior_knowledge_with_observation(
                     wrap_stream(stream.clone()),
                     None,
                     group.clone(),
@@ -3799,10 +3799,10 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                 .unwrap();
             let uri = Uri::from_static("http://adaptive.test/upload");
             let pool_key = http_pool_key("adaptive.test:80", ProtocolHint::AdaptiveH2c);
-            let conn = M::share_and_spawn_multiplex(&engine.core, &pool_key, conn, true);
+            let conn = M::share_and_spawn_multiplex(&engine.inner.core, &pool_key, conn, true);
 
             let timeouts = AttemptTimeouts::with_clock(
-                engine.core.clock.clock_for_runtime::<R>(),
+                engine.inner.core.clock.clock_for_runtime::<R>(),
                 Some(Duration::from_millis(165)),
                 None,
             );
@@ -3812,7 +3812,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             let mut budget = StaleReplayBudget::default();
 
             let step = {
-                let mut dispatch = pin!(engine.dispatch_pooled_connection(
+                let mut dispatch = pin!(engine.inner.dispatch_pooled_connection(
                     pool_key.clone(),
                     conn,
                     make_one_shot_post::<M>("http://adaptive.test/upload", &box_body),
@@ -3865,7 +3865,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                 !h2_client_sent_stream_headers(&stream.written_snapshot(), 1),
                 "broken sender must never serialize request headers"
             );
-            assert_eq!(engine.core.pool.snapshot().stale_reuse_retries, 0);
+            assert_eq!(engine.inner.core.pool.snapshot().stale_reuse_retries, 0);
             assert_eq!(
                 connection_deadline.acquisition_deadline().end(),
                 original_deadline,
@@ -3895,7 +3895,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
         let stream = AckFaultStream::new();
         let group = TaskGroup::default();
         let conn = rt
-            .block_on(engine.connect_h2_prior_knowledge_with_observation(
+            .block_on(engine.inner.connect_h2_prior_knowledge_with_observation(
                 wrap_stream(stream.clone()),
                 None,
                 group.clone(),
@@ -3908,7 +3908,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             crate::pool::HttpConnection::H2(h2) => Arc::clone(h2.control()),
             _ => panic!("expected H2"),
         };
-        let obs_clock = engine.core.clock.clock_for_runtime::<R>();
+        let obs_clock = engine.inner.core.clock.clock_for_runtime::<R>();
         observer.set_hook(move || {
             control.mark_transport_closing(
                 Some(AioductError::HttpProtocol(HttpProtocolError::Io {
@@ -3922,7 +3922,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
 
         let uri = Uri::from_static("http://adaptive.test/micro-window");
         let pool_key = http_pool_key("adaptive.test:80", ProtocolHint::AdaptiveH2c);
-        let conn = M::share_and_spawn_multiplex(&engine.core, &pool_key, conn, true);
+        let conn = M::share_and_spawn_multiplex(&engine.inner.core, &pool_key, conn, true);
 
         let handle = RequestObservationHandle::new(
             &*engine.observer,
@@ -3937,7 +3937,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             .and_then(RequestObservationHandle::attempt_observer);
 
         let timeouts = AttemptTimeouts::with_clock(
-            engine.core.clock.clock_for_runtime::<R>(),
+            engine.inner.core.clock.clock_for_runtime::<R>(),
             Some(Duration::from_millis(165)),
             None,
         );
@@ -3945,13 +3945,13 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
         let mut connection_deadline = timeouts.start_connection_for(recovery);
         let original_deadline = connection_deadline.acquisition_deadline().end();
         let first_byte = FirstByte::with_clock(
-            engine.core.clock.clock_for_runtime::<R>(),
+            engine.inner.core.clock.clock_for_runtime::<R>(),
             Duration::from_millis(50),
         );
         let mut budget = StaleReplayBudget::default();
 
         let step = rt
-            .block_on(engine.dispatch_pooled_connection(
+            .block_on(engine.inner.dispatch_pooled_connection(
                 pool_key.clone(),
                 conn,
                 make_one_shot_post::<M>("http://adaptive.test/micro-window", &box_body),
@@ -3991,7 +3991,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
         let PooledDispatchStep::Reacquire(_, unsent) = step else {
             panic!("expected Reacquire on pre-submit rejection");
         };
-        assert_eq!(engine.core.pool.snapshot().stale_reuse_retries, 0);
+        assert_eq!(engine.inner.core.pool.snapshot().stale_reuse_retries, 0);
         assert_eq!(
             connection_deadline.acquisition_deadline().end(),
             original_deadline
@@ -4015,7 +4015,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
         let stream_rb = AckFaultStream::new();
         let group_rb = TaskGroup::default();
         let mut conn_rb = rt
-            .block_on(engine_rb.connect_h2_prior_knowledge_with_observation(
+            .block_on(engine_rb.inner.connect_h2_prior_knowledge_with_observation(
                 wrap_stream(stream_rb.clone()),
                 None,
                 group_rb.clone(),
@@ -4028,9 +4028,9 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             crate::pool::HttpConnection::H2(h2) => Arc::clone(h2.control()),
             _ => panic!("expected H2"),
         };
-        let conn_rb = M::share_and_spawn_multiplex(&engine_rb.core, &pool_key, conn_rb, true);
+        let conn_rb = M::share_and_spawn_multiplex(&engine_rb.inner.core, &pool_key, conn_rb, true);
 
-        let rb_clock = engine_rb.core.clock.clock_for_runtime::<R>();
+        let rb_clock = engine_rb.inner.core.clock.clock_for_runtime::<R>();
         let rb_req = Request::builder()
             .method(Method::POST)
             .uri("http://adaptive.test/rollback")
@@ -4049,20 +4049,20 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             )))
             .unwrap();
         let timeouts_rb = AttemptTimeouts::with_clock(
-            engine_rb.core.clock.clock_for_runtime::<R>(),
+            engine_rb.inner.core.clock.clock_for_runtime::<R>(),
             Some(Duration::from_millis(200)),
             None,
         );
         let recovery_rb = timeouts_rb.request_deadline();
         let mut deadline_rb = timeouts_rb.start_connection_for(recovery_rb);
         let first_byte_rb = FirstByte::with_clock(
-            engine_rb.core.clock.clock_for_runtime::<R>(),
+            engine_rb.inner.core.clock.clock_for_runtime::<R>(),
             Duration::from_millis(50),
         );
         let mut retry_peers = RetryPeers::default();
         let mut budget_rb = StaleReplayBudget::for_dispatch(Some(&retry_peers));
         let step_rb = rt
-            .block_on(engine_rb.dispatch_pooled_connection(
+            .block_on(engine_rb.inner.dispatch_pooled_connection(
                 pool_key.clone(),
                 conn_rb,
                 rb_req,
@@ -4104,7 +4104,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             !first_byte_rb.has_active(),
             "FirstByte must be cleared on PreSubmitRejected -> Reacquire"
         );
-        assert_eq!(engine_rb.core.pool.snapshot().stale_reuse_retries, 0);
+        assert_eq!(engine_rb.inner.core.pool.snapshot().stale_reuse_retries, 0);
         assert_eq!(
             rt.block_on(unsent_rb.into_body().collect())
                 .unwrap()
@@ -4122,15 +4122,15 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
         let stream_sg = AckFaultStream::new();
         let group_sg = TaskGroup::default();
         let conn_sg = rt
-            .block_on(engine_sg.connect_h2_prior_knowledge_with_observation(
+            .block_on(engine_sg.inner.connect_h2_prior_knowledge_with_observation(
                 wrap_stream(stream_sg.clone()),
                 None,
                 group_sg.clone(),
             ))
             .unwrap();
-        let conn_sg = M::share_and_spawn_multiplex(&engine_sg.core, &pool_key, conn_sg, true);
+        let conn_sg = M::share_and_spawn_multiplex(&engine_sg.inner.core, &pool_key, conn_sg, true);
         let timeouts_sg = AttemptTimeouts::with_clock(
-            engine_sg.core.clock.clock_for_runtime::<R>(),
+            engine_sg.inner.core.clock.clock_for_runtime::<R>(),
             Some(Duration::from_millis(200)),
             None,
         );
@@ -4138,7 +4138,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
         let mut deadline_sg = timeouts_sg.start_connection_for(recovery_sg);
         let mut budget_sg = StaleReplayBudget::default();
         let step_sg = {
-            let mut dispatch_sg = pin!(engine_sg.dispatch_pooled_connection(
+            let mut dispatch_sg = pin!(engine_sg.inner.dispatch_pooled_connection(
                 pool_key.clone(),
                 conn_sg,
                 make_one_shot_post::<M>("http://adaptive.test/same-read", &box_body),
@@ -4182,7 +4182,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             &stream_sg.written_snapshot(),
             1
         ));
-        assert_eq!(engine_sg.core.pool.snapshot().stale_reuse_retries, 0);
+        assert_eq!(engine_sg.inner.core.pool.snapshot().stale_reuse_retries, 0);
         assert_eq!(
             rt.block_on(unsent_sg.into_body().collect())
                 .unwrap()
@@ -4201,7 +4201,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
         let stream_ka = AckFaultStream::new();
         let group_ka = TaskGroup::default();
         let conn_ka = rt
-            .block_on(engine.connect_h2_prior_knowledge_with_observation(
+            .block_on(engine.inner.connect_h2_prior_knowledge_with_observation(
                 wrap_stream(stream_ka),
                 None,
                 group_ka.clone(),
@@ -4211,17 +4211,17 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             crate::pool::HttpConnection::H2(h2) => Arc::clone(h2.control()),
             _ => panic!("expected H2"),
         };
-        let conn_ka = M::share_and_spawn_multiplex(&engine.core, &pool_key, conn_ka, true);
+        let conn_ka = M::share_and_spawn_multiplex(&engine.inner.core, &pool_key, conn_ka, true);
 
         let timeouts_ka = AttemptTimeouts::with_clock(
-            engine.core.clock.clock_for_runtime::<R>(),
+            engine.inner.core.clock.clock_for_runtime::<R>(),
             Some(Duration::from_millis(200)),
             None,
         );
         let recovery_ka = timeouts_ka.request_deadline();
         let mut deadline_ka = timeouts_ka.start_connection_for(recovery_ka);
         let mut budget_ka = StaleReplayBudget::default();
-        let mut dispatch_ka = pin!(engine.dispatch_pooled_connection(
+        let mut dispatch_ka = pin!(engine.inner.dispatch_pooled_connection(
             pool_key.clone(),
             conn_ka,
             make_one_shot_post::<M>("http://adaptive.test/keepalive", &box_body),
@@ -4255,13 +4255,13 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
                 version: Some(HttpProtocolVersion::Http2),
                 message: "HTTP/2 keep-alive ping timed out".to_owned(),
             })),
-            engine.core.clock.clock_for_runtime::<R>().now(),
+            engine.inner.core.clock.clock_for_runtime::<R>().now(),
         );
         let step_ka = rt
             .block_on(dispatch_ka)
             .expect("shared connection KeepAliveTimeout must trigger Reacquire, not abort caller");
         assert!(matches!(step_ka, PooledDispatchStep::Reacquire(_, _)));
-        assert_eq!(engine.core.pool.snapshot().stale_reuse_retries, 0);
+        assert_eq!(engine.inner.core.pool.snapshot().stale_reuse_retries, 0);
         group_ka.close();
         rt.block_on(group_ka.drained());
 
@@ -4271,7 +4271,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
         let stream = AckFaultStream::new();
         let group = TaskGroup::default();
         let conn = rt
-            .block_on(engine.connect_h2_prior_knowledge_with_observation(
+            .block_on(engine.inner.connect_h2_prior_knowledge_with_observation(
                 wrap_stream(stream.clone()),
                 None,
                 group.clone(),
@@ -4281,17 +4281,20 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
         rt.run_until_stalled();
 
         let uri = Uri::from_static("http://adaptive.test/post-submit");
-        let conn = M::share_and_spawn_multiplex(&engine.core, &pool_key, conn, true);
+        let conn = M::share_and_spawn_multiplex(&engine.inner.core, &pool_key, conn, true);
 
-        let timeouts =
-            AttemptTimeouts::with_clock(engine.core.clock.clock_for_runtime::<R>(), None, None);
+        let timeouts = AttemptTimeouts::with_clock(
+            engine.inner.core.clock.clock_for_runtime::<R>(),
+            None,
+            None,
+        );
         let recovery = timeouts.request_deadline();
         let mut connection_deadline = timeouts.start_connection_for(recovery);
         let mut budget = StaleReplayBudget::default();
 
         // 4a. One-shot POST rejected via REFUSED_STREAM AFTER submission -> fails
         //     (cannot rebuild one-shot body) instead of free Reacquire.
-        let mut dispatch = pin!(engine.dispatch_pooled_connection(
+        let mut dispatch = pin!(engine.inner.dispatch_pooled_connection(
             pool_key.clone(),
             conn,
             make_one_shot_post::<M>("http://adaptive.test/post-submit", &box_body),
@@ -4329,14 +4332,14 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             err.http_protocol()
                 .is_some_and(HttpProtocolError::is_remote_h2_refused_stream)
         );
-        assert_eq!(engine.core.pool.snapshot().stale_reuse_retries, 0);
+        assert_eq!(engine.inner.core.pool.snapshot().stale_reuse_retries, 0);
 
         // 4b. Replayable GET on a post-submit BrokenPipe uses StaleReplayBudget
         //     (increments stale_reuse_retries and restarts connection_deadline).
         let stream2 = AckFaultStream::new();
         let group2 = TaskGroup::default();
         let conn2 = rt
-            .block_on(engine.connect_h2_prior_knowledge_with_observation(
+            .block_on(engine.inner.connect_h2_prior_knowledge_with_observation(
                 wrap_stream(stream2.clone()),
                 None,
                 group2.clone(),
@@ -4344,11 +4347,11 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             .unwrap();
         stream2.push_incoming(&settings_empty());
         rt.run_until_stalled();
-        let conn2 = M::share_and_spawn_multiplex(&engine.core, &pool_key, conn2, true);
+        let conn2 = M::share_and_spawn_multiplex(&engine.inner.core, &pool_key, conn2, true);
 
         let mut budget2 = StaleReplayBudget::default();
         let mut deadline2 = timeouts.start_connection_for(recovery);
-        let mut dispatch2 = pin!(engine.dispatch_pooled_connection(
+        let mut dispatch2 = pin!(engine.inner.dispatch_pooled_connection(
             pool_key,
             conn2,
             make_get_request::<M>("http://adaptive.test/post-submit", "adaptive.test"),
@@ -4389,7 +4392,7 @@ fn adaptive_h2c_reuse_settings_ack_broken_pipe_and_pre_submit_window_keep_deadli
             matches!(step2, PooledDispatchStep::ContinueFresh { .. }),
             "post-submit GET failure must go through stale rebuild/recovery"
         );
-        assert_eq!(engine.core.pool.snapshot().stale_reuse_retries, 1);
+        assert_eq!(engine.inner.core.pool.snapshot().stale_reuse_retries, 1);
 
         group.close();
         group2.close();
@@ -4422,13 +4425,13 @@ fn adaptive_h2c_normalizes_https_route_and_first_byte_clears_on_pre_submit_reacq
         // shares the normal HTTPS pool and never constructs an h2c probe key.
         let https_uri = Uri::from_static("https://secure.example.test/resource");
         let timeouts = AttemptTimeouts::with_clock(
-            engine.core.clock.clock_for_runtime::<FakeRuntime>(),
+            engine.inner.core.clock.clock_for_runtime::<FakeRuntime>(),
             None,
             None,
         );
         let budget = StaleReplayBudget::default();
         let plan = DispatchRoutePlan::resolve(
-            &engine.core,
+            &engine.inner.core,
             DispatchRouteInput {
                 original_uri: &https_uri,
                 request_method: &Method::GET,
@@ -4451,7 +4454,7 @@ fn adaptive_h2c_normalizes_https_route_and_first_byte_clears_on_pre_submit_reacq
 
         // `FirstByte::clear_request` disarms an armed empty-body completion
         // signal so subsequent reacquire does not carry a stale timer.
-        let clock = engine.core.clock.clock_for_runtime::<FakeRuntime>();
+        let clock = engine.inner.core.clock.clock_for_runtime::<FakeRuntime>();
         let first_byte = FirstByte::with_clock(clock, Duration::from_millis(50));
         let req = make_get_request::<SendMode>("http://adaptive.test/empty", "adaptive.test");
         let mut prepared = first_byte.prepare_for_mode::<SendMode>(req);
@@ -4563,7 +4566,7 @@ fn service_binding_tier1_waits_for_disposal_before_tier2_under_cap_one() {
             AttemptTimeouts::for_runtime::<FakeRuntime>(Some(Duration::from_secs(2)), None)
                 .start_connection();
 
-        let mut attempt = pin!(engine.try_establish_service_binding_tcp_candidate(
+        let mut attempt = pin!(engine.inner.try_establish_service_binding_tcp_candidate(
             ServiceBindingTcpContext {
                 candidate,
                 answer: &answer,

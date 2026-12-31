@@ -62,13 +62,13 @@ fn get_invalid_url() {
 #[test]
 fn default_timeout_is_none() {
     let client = test_client();
-    assert!(client.default_timeout().is_none());
+    assert!(client.inner.default_timeout().is_none());
 }
 
 #[test]
 fn default_retry_is_none() {
     let client = test_client();
-    assert!(client.default_retry().is_none());
+    assert!(client.inner.default_retry().is_none());
 }
 
 #[test]

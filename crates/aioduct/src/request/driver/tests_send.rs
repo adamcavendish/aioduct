@@ -419,7 +419,7 @@ async fn connect_timeout_setter() {
         .get("http://example.com")
         .unwrap()
         .connect_timeout(Duration::from_secs(2));
-    assert_eq!(rb.connect_timeout, Some(Duration::from_secs(2)));
+    assert_eq!(rb.inner.connect_timeout, Some(Duration::from_secs(2)));
 }
 
 #[tokio::test]
@@ -886,7 +886,7 @@ async fn force_addr_setter() {
     let client = test_client();
     let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
     let rb = client.get("http://example.com").unwrap().force_addr(addr);
-    assert_eq!(rb.force_addr, Some(addr));
+    assert_eq!(rb.inner.force_addr, Some(addr));
 }
 
 #[tokio::test]
@@ -1004,7 +1004,7 @@ async fn body_stream_sets_streaming_variant() {
         .unwrap()
         .body_stream(stream_body);
     assert!(
-        matches!(rb.body, Some(RequestBody::Streaming(_))),
+        matches!(rb.inner.body, Some(RequestBody::Streaming(_))),
         "expected Streaming variant in builder's body field"
     );
 }

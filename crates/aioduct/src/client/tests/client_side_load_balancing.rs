@@ -22,10 +22,11 @@ fn tokio_validates_only_the_final_load_balancing_settings() {
         !conflicting()
             .build()
             .unwrap()
+            .inner
             .core
             .client_side_load_balancing
     );
-    assert!(conflicting().build().unwrap().discovery.is_none());
+    assert!(conflicting().build().unwrap().inner.discovery.is_none());
     assert!(matches!(
         conflicting()
             .client_side_load_balancing(Default::default())
@@ -113,8 +114,8 @@ async fn tokio_load_balancing_uses_the_current_origin_across_requests_and_clones
         .unwrap();
     let cloned = client.clone();
     assert!(std::sync::Arc::ptr_eq(
-        client.discovery.as_ref().unwrap(),
-        cloned.discovery.as_ref().unwrap()
+        client.inner.discovery.as_ref().unwrap(),
+        cloned.inner.discovery.as_ref().unwrap()
     ));
 
     for url in [
@@ -315,7 +316,7 @@ fn tokio_load_balancing_keeps_ipv6_literals_on_the_ordinary_route() {
             None,
         )
         .unwrap();
-        assert!(!client.core.balanced_route(&route, None).unwrap());
+        assert!(!client.inner.core.balanced_route(&route, None).unwrap());
     }
 }
 
@@ -584,7 +585,7 @@ async fn tokio_withdrawal_before_first_claim_reselects_without_submitting_the_bo
             .build()
             .unwrap();
         let origin = PoolOrigin::new(http::uri::Scheme::HTTP, &"jobs.test".parse().unwrap());
-        *publisher.lock().unwrap() = Some(client.core.pool.member_publisher(&origin));
+        *publisher.lock().unwrap() = Some(client.inner.core.pool.member_publisher(&origin));
         let response = client
             .post("http://jobs.test/")
             .unwrap()

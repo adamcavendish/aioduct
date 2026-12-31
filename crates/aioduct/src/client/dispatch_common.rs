@@ -1,4 +1,4 @@
-//! Shared mode-parameterized dispatch helpers for [`HttpEngine`].
+//! Shared mode-parameterized dispatch helpers for [`HttpEngineInner`].
 //!
 //! Keeps pooled send classification, first-byte/upload timeout wrapping,
 //! direct/proxy TCP establishment, and fresh connection publishing unified
@@ -27,8 +27,8 @@ use crate::h2c_probe::H2cProbeToken;
 use crate::http_field::ALT_USED;
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::observer::{
-    AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase, Observer,
-    PhaseSkipReason, PoolLookupResult,
+    AttemptObserver, ConnectionAcquisitionPhase, ConnectionEstablishmentPhase, PhaseSkipReason,
+    PoolLookupResult,
 };
 #[cfg(feature = "rustls")]
 use crate::pool::RejectedAlias;
@@ -58,7 +58,9 @@ use super::proxy_connect::ProxyMode;
 use super::replay::AltSvcMisdirected;
 use super::replay::{RequestReplayPolicy, StaleReplayBudget};
 use super::request_replay::ReplayableRequestHead;
-use super::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline, HttpEngine, HttpEngineCore};
+use super::{
+    AttemptTimeouts, ConnectionDeadline, DispatchDeadline, HttpEngineCore, HttpEngineInner,
+};
 
 #[cfg(feature = "rustls")]
 pub(super) use service_binding::{
@@ -555,7 +557,7 @@ impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
 }
 
 /// Inputs for sending on a checked-out pooled connection via
-/// [`HttpEngine::dispatch_pooled_connection`].
+/// [`HttpEngineInner::dispatch_pooled_connection`].
 pub(super) struct PooledDispatchContext<'a> {
     pub(super) original_uri: &'a Uri,
     pub(super) host: &'a str,
@@ -597,7 +599,7 @@ pub(super) enum PooledDispatchStep<M: ExecutionMode> {
 }
 
 /// Inputs for establishing a fresh direct or proxied TCP connection via
-/// [`HttpEngine::establish_direct_or_proxy_tcp`].
+/// [`HttpEngineInner::establish_direct_or_proxy_tcp`].
 pub(super) struct EstablishTcpContext<'a> {
     pub(super) direct: &'a DirectRoute<'a>,
     pub(super) proxy_plan: Option<&'a ProxyPlan>,
@@ -607,7 +609,7 @@ pub(super) struct EstablishTcpContext<'a> {
 }
 
 /// Inputs for publishing and sending on a freshly established connection via
-/// [`HttpEngine::publish_and_send_fresh_connection`].
+/// [`HttpEngineInner::publish_and_send_fresh_connection`].
 pub(super) struct FreshSendContext<'a> {
     pub(super) original_uri: &'a Uri,
     pub(super) write_timeout: Option<Duration>,
@@ -622,7 +624,7 @@ pub(super) struct FreshSendContext<'a> {
     pub(super) capture_cache_request_time: bool,
 }
 
-impl<R: RuntimeCompletion, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
+impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     async fn send_on_connection_with_first_byte_timeout(
         &self,
         conn: &mut PooledConnection<M::BoxBody>,
@@ -797,7 +799,7 @@ fn reacquire_retired_h2<M: ExecutionMode>(
     Ok(PooledDispatchStep::Reacquire(pool_key, request))
 }
 
-impl<R: RuntimeCompletion, C, O: Observer, M: ExecutionMode> HttpEngine<R, C, O, M> {
+impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     pub(super) async fn dispatch_pooled_connection(
         &self,
         mut pool_key: PoolKey,

@@ -103,6 +103,7 @@ where
     let (done, peer_done) = oneshot::channel();
     R::spawn_send(peer_with_no_stream_credit(server, done));
     let mut pooled = engine
+        .inner
         .connect_h2_prior_knowledge_confirmed_with_observation(client, None, Default::default())
         .await
         .unwrap();
@@ -152,7 +153,7 @@ where
 {
     let engine = HttpEngineSend::<R, C>::new();
     let (client, _peer, io_disposed) = io_pair();
-    let pooled = engine.connect_h1(client).await.unwrap();
+    let pooled = engine.inner.connect_h1(client).await.unwrap();
     let group = pooled.task_group.as_ref().unwrap();
     group.close();
     assert!(
@@ -188,6 +189,7 @@ fn compio_h1_close_disposes_io_with_a_retained_sender() {
         let engine = HttpEngineLocal::<R, crate::runtime::compio_rt::TcpConnector>::new();
         let (client, _peer, io_disposed) = io_pair();
         let pooled = engine
+            .inner
             .connect_h1_with_observation(client, None, Default::default())
             .await
             .unwrap();
@@ -231,11 +233,13 @@ where
     let (disposed, disposed_rx) = oneshot::channel();
     client.on_dispose = Some(disposed);
     let mut handshake = Box::pin(
-        engine.connect_h2_prior_knowledge_confirmed_with_observation(
-            client,
-            None,
-            Default::default(),
-        ),
+        engine
+            .inner
+            .connect_h2_prior_knowledge_confirmed_with_observation(
+                client,
+                None,
+                Default::default(),
+            ),
     );
     assert!(poll_once(handshake.as_mut()).is_pending());
     drop(handshake);
@@ -274,11 +278,13 @@ fn compio_cancelled_handshake_disposes_hypers_background_io() {
         let (disposed, disposed_rx) = oneshot::channel();
         client.on_dispose = Some(disposed);
         let mut handshake = Box::pin(
-            engine.connect_h2_prior_knowledge_confirmed_with_observation(
-                client,
-                None,
-                Default::default(),
-            ),
+            engine
+                .inner
+                .connect_h2_prior_knowledge_confirmed_with_observation(
+                    client,
+                    None,
+                    Default::default(),
+                ),
         );
         assert!(poll_once(handshake.as_mut()).is_pending());
         drop(handshake);
@@ -303,6 +309,7 @@ fn compio_h2_close_disposes_local_bodies_and_io_with_live_sender_clones() {
         let (done, peer_done) = oneshot::channel();
         R::spawn_local(peer_with_no_stream_credit(server, done));
         let mut pooled = engine
+            .inner
             .connect_h2_prior_knowledge_confirmed_with_observation(client, None, Default::default())
             .await
             .unwrap();

@@ -111,6 +111,7 @@ where
 {
     let client = crate::HttpEngine::<R, C>::new();
     let stream = client
+        .inner
         .dial_tcp(
             &http::Uri::from_static("http://localhost/"),
             address,
@@ -119,6 +120,7 @@ where
         )
         .await?;
     client
+        .inner
         .connect_h1_with_observation(stream, None, group)
         .await
 }
@@ -180,6 +182,7 @@ where
 {
     let client = crate::HttpEngine::<R, C, crate::NoopObserver, crate::LocalMode>::new();
     let stream = client
+        .inner
         .dial_tcp(
             &http::Uri::from_static("http://localhost/"),
             address,
@@ -188,6 +191,7 @@ where
         )
         .await?;
     client
+        .inner
         .connect_h1_with_observation(stream, None, group)
         .await
 }

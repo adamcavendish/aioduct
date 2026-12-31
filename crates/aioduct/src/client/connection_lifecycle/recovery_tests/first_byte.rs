@@ -18,9 +18,9 @@ async fn version_fallback_keeps_the_h1_first_byte_deadline_after_a_stale_checkou
         .build()
         .unwrap();
     let uri: Uri = "https://origin.test/".parse().unwrap();
-    advertise_quic(&engine.core, &uri, quic);
+    advertise_quic(&engine.inner.core, &uri, quic);
     let auto = PoolKey::new(http::uri::Scheme::HTTPS, uri.authority().unwrap().clone());
-    engine.core.pool.checkin(auto, pooled);
+    engine.inner.core.pool.checkin(auto, pooled);
 
     let get = engine
         .forward(empty_forwarded_get())
@@ -77,12 +77,12 @@ async fn check_expired_h1_ticket(assigned: bool) {
         .build()
         .unwrap();
     let origin: Uri = format!("https://{addr}").parse().unwrap();
-    advertise_quic(&engine.core, &origin, quic);
+    advertise_quic(&engine.inner.core, &origin, quic);
     let auto = PoolKey::new(
         http::uri::Scheme::HTTPS,
         origin.authority().unwrap().clone(),
     );
-    let pool = &engine.core.pool;
+    let pool = &engine.inner.core.pool;
     let (dials, mut active) = pool.reserve_tcp(&auto).unwrap();
     let (candidate, ticket, observe) = dials.start::<TokioRuntime>().await.unwrap();
     tokio::spawn(observe.run());
@@ -224,7 +224,7 @@ async fn local_exact_h1_recovery_keeps_the_first_byte_deadline() {
                 .build()
                 .unwrap();
             let uri: Uri = "http://origin.test".parse().unwrap();
-            engine.core.pool.checkin(
+            engine.inner.core.pool.checkin(
                 PoolKey::new(http::uri::Scheme::HTTP, uri.authority().unwrap().clone()),
                 pooled,
             );
@@ -277,7 +277,7 @@ async fn check_send_h1_dns<R: crate::RuntimePoll, C: crate::ConnectorSend + Defa
         .build()
         .unwrap();
     let uri: Uri = "http://origin.test".parse().unwrap();
-    engine.core.pool.checkin(
+    engine.inner.core.pool.checkin(
         PoolKey::new(http::uri::Scheme::HTTP, uri.authority().unwrap().clone()),
         pooled,
     );
@@ -312,7 +312,7 @@ async fn exact_h1_recovery_stops_a_parked_proxy_handshake_at_the_first_byte_dead
         .pool_max_connections_per_key(1)
         .build()
         .unwrap();
-    engine.core.pool.checkin(key, pooled);
+    engine.inner.core.pool.checkin(key, pooled);
     let get = engine
         .forward(empty_forwarded_get())
         .upstream(uri.to_string())

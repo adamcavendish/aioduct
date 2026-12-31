@@ -469,8 +469,17 @@ mod tests {
             .unwrap();
 
         let client = BlockingClient::<_, crate::runtime::TokioRuntime>::new(engine).unwrap();
-        let config = client.inner.core.http2.as_ref().expect("http2 config");
-        assert_eq!(client.inner.core.timeout, Some(Duration::from_secs(5)));
+        let config = client
+            .inner
+            .inner
+            .core
+            .http2
+            .as_ref()
+            .expect("http2 config");
+        assert_eq!(
+            client.inner.inner.core.timeout,
+            Some(Duration::from_secs(5))
+        );
         assert_eq!(config.keep_alive_interval, Some(Duration::from_secs(30)));
         assert_eq!(config.keep_alive_timeout, Some(Duration::from_secs(10)));
         assert_eq!(config.keep_alive_while_idle, Some(true));
@@ -490,8 +499,17 @@ mod tests {
             .unwrap();
 
         let client = BlockingClient::<_, crate::runtime::SmolRuntime>::new(engine).unwrap();
-        let config = client.inner.core.http2.as_ref().expect("http2 config");
-        assert_eq!(client.inner.core.timeout, Some(Duration::from_secs(5)));
+        let config = client
+            .inner
+            .inner
+            .core
+            .http2
+            .as_ref()
+            .expect("http2 config");
+        assert_eq!(
+            client.inner.inner.core.timeout,
+            Some(Duration::from_secs(5))
+        );
         assert_eq!(config.keep_alive_interval, Some(Duration::from_secs(30)));
         assert_eq!(config.keep_alive_timeout, Some(Duration::from_secs(10)));
         assert_eq!(config.keep_alive_while_idle, Some(true));
@@ -509,8 +527,17 @@ mod tests {
             .unwrap();
 
         let client = BlockingClient::<_, crate::runtime::CompioRuntime>::new(engine).unwrap();
-        let config = client.inner.core.http2.as_ref().expect("http2 config");
-        assert_eq!(client.inner.core.timeout, Some(Duration::from_secs(5)));
+        let config = client
+            .inner
+            .inner
+            .core
+            .http2
+            .as_ref()
+            .expect("http2 config");
+        assert_eq!(
+            client.inner.inner.core.timeout,
+            Some(Duration::from_secs(5))
+        );
         assert_eq!(config.keep_alive_interval, Some(Duration::from_secs(30)));
         assert_eq!(config.keep_alive_timeout, Some(Duration::from_secs(10)));
         assert_eq!(config.keep_alive_while_idle, Some(true));

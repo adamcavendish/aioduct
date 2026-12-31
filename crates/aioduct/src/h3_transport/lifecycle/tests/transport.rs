@@ -910,7 +910,7 @@ async fn single_slot_admits_waiter_after_quic_driver_loss() {
             .pool_connection_wait_timeout(Duration::from_secs(3))
             .build()
             .unwrap();
-        let Some(crate::h3_transport::Endpoints::Exclusive(config)) = &mut client.h3_endpoint
+        let Some(crate::h3_transport::Endpoints::Exclusive(config)) = &mut client.inner.h3_endpoint
         else {
             panic!("a finite physical cap requires an exclusive endpoint");
         };
