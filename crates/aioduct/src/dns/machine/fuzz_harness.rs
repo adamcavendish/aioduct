@@ -6182,17 +6182,19 @@ pub fn check_structured_mdns(input: StructuredMdnsInput) -> Result<(), String> {
                 additionals: Vec::new(),
                 edns: None,
             };
+            let expected_effective = effective_ttl(input.ttl_secs).min(MAX_MDNS_CACHE_TTL_SECS);
             let ttl_opt = mdns_nsec_negative_proof_ttl(&msg, &name, RecordType::Aaaa);
             let should_prove = !input.include_nsec_bit && !input.include_cname_bit;
-            if ttl_opt.is_some() != should_prove {
+            if should_prove {
+                if ttl_opt != Some(expected_effective) {
+                    return Err(format!(
+                        "unexpected NSEC proof TTL: got={ttl_opt:?}, expected=Some({expected_effective})"
+                    ));
+                }
+            } else if ttl_opt.is_some() {
                 return Err(format!(
-                    "unexpected NSEC proof result: got={ttl_opt:?}, expected_some={should_prove}"
+                    "unexpected NSEC proof result: got={ttl_opt:?}, expected=None"
                 ));
-            }
-            if let Some(ttl) = ttl_opt
-                && ttl > MAX_MDNS_CACHE_TTL_SECS
-            {
-                return Err(format!("NSEC proof TTL exceeded 10s cap: {ttl}"));
             }
 
             let mut cache = DnsCache::new(
@@ -6200,26 +6202,55 @@ pub fn check_structured_mdns(input: StructuredMdnsInput) -> Result<(), String> {
                     .with_max_entries(8)
                     .with_max_negative_ttl(Duration::from_secs(60)),
             );
-            let ttl_clamped = input.ttl_secs.max(1);
             let out = cache.insert_mdns_nsec_negative(
                 name.clone(),
                 RecordType::Aaaa,
-                ttl_clamped,
+                input.ttl_secs,
                 valid_peer_v4,
                 base_now,
             );
-            if !out.is_cached() {
-                return Err("insert_mdns_nsec_negative failed on positive TTL".to_owned());
-            }
-            let later = base_now.saturating_add(Duration::from_secs(input.advance_secs.min(30)));
             let key = CacheKey::new(name, RecordType::Aaaa, CacheScope::Mdns);
-            let hit = cache.lookup(&key, later);
-            if input.advance_secs >= u64::from(ttl_clamped.min(MAX_MDNS_CACHE_TTL_SECS))
-                && hit.is_some()
-            {
-                return Err(
-                    "CacheScope::Mdns NSEC negative entry stayed fresh past expiry".to_owned(),
-                );
+            if expected_effective == 0 {
+                if !matches!(out, CacheInsertOutcome::NotCachedZeroTtl) {
+                    return Err(format!(
+                        "insert_mdns_nsec_negative did not reject zero/MSB-set TTL: raw={}, got={out:?}",
+                        input.ttl_secs
+                    ));
+                }
+                if cache.lookup(&key, base_now).is_some() {
+                    return Err(
+                        "CacheScope::Mdns NSEC negative entry cached zero/MSB-set TTL".to_owned(),
+                    );
+                }
+            } else {
+                if !out.is_cached() {
+                    return Err(format!(
+                        "insert_mdns_nsec_negative failed on positive effective TTL: raw={}, effective={expected_effective}, got={out:?}",
+                        input.ttl_secs
+                    ));
+                }
+                if cache.lookup(&key, base_now).is_none() {
+                    return Err(
+                        "CacheScope::Mdns NSEC negative entry missing immediately after insert"
+                            .to_owned(),
+                    );
+                }
+                let advance_secs = input.advance_secs.min(30);
+                let later = base_now.saturating_add(Duration::from_secs(advance_secs));
+                let hit = cache.lookup(&key, later);
+                if advance_secs >= u64::from(expected_effective) {
+                    if hit.is_some() {
+                        return Err(
+                            "CacheScope::Mdns NSEC negative entry stayed fresh past expiry"
+                                .to_owned(),
+                        );
+                    }
+                } else if hit.is_none() {
+                    return Err(
+                        "CacheScope::Mdns NSEC negative entry expired before expected TTL"
+                            .to_owned(),
+                    );
+                }
             }
             Ok(())
         }
