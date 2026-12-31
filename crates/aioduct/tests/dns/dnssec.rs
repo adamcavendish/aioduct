@@ -479,7 +479,7 @@ macro_rules! dnssec_contract_suite {
             mod dnssec {
                 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
                 use std::sync::Arc;
-                use std::time::{Duration, Instant};
+                use std::time::Duration;
 
                 use aioduct::dns::{DnsError, DnsResolver, DnssecValidationKind};
                 use aioduct::runtime::$runtime;
@@ -613,7 +613,7 @@ macro_rules! dnssec_contract_suite {
                                 port: 8443,
                                 address_family: AddressFamily::Any,
                                 selection: EndpointSelection::Initial,
-                                deadline: Some(Instant::now() + Duration::from_secs(5)),
+                                timeout: Some(Duration::from_secs(5)),
                             })
                             .drive::<$runtime>();
                         let mut got = Vec::new();
