@@ -456,6 +456,21 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   fail-closed `before_dispatch`, byte-exact data/trailer/size-hint
   preservation, zero dirty checkins, exact observer event sequences, and zero
   leaked pool slots, tasks, or timers.
+- `fuzz_quic_driver`: fuzzes the internal in-house `quinn-proto` async QUIC
+  driver (`aioduct::quic::{driver_state,endpoint,connection,stream,udp,udp_api}`)
+  with zero TLS, zero OS sockets, zero threads, and zero sleeps via a pure-Rust
+  `MockQuicCrypto` (exchanging serialized `TransportParameters` inside real
+  QUIC `CRYPTO` frames), `VirtualUdpSocket`, and `ManualQuicRuntime` across four
+  tracks (`data[0] % 4`): (0) `EcnCodepoint`, `poll_send_loop`,
+  `should_record_io`, and `Driver`/`HandleOwner` `EndpointLost` cascading;
+  (1) `QuicEndpoint` error paths, GRO batching, stateless response backpressure,
+  fatal recv socket release before `disposed()`, early driver drop, and idle
+  drain; (2) full 1-RTT connection handshake and fuzzed
+  `open_bi`/`open_uni`/`accept_bi`/`accept_uni`, `QuicSendStream`
+  (`poll_write`, `finish`, `reset`, `stopped`), `QuicRecvStream`
+  (`poll_read_chunk`, `stop`), `attach`, `close`, GSO/backpressure/`EINTR`,
+  packet loss, virtual clock advances, and disposal; and (3) adversarial raw
+  UDP datagrams with fuzzed `UdpRecvMeta` injected into `QuicEndpoint`.
 - `fuzz_h3_transport_lifecycle`: fuzzes internal zero-TLS `aioduct::h3_transport`
   state machines across eight explicitly dispatched tracks (`data[0] % 8`):
   `ownership`, `response` (including RFC 9114 response head validation),
@@ -596,7 +611,7 @@ cargo +nightly fuzz list --fuzz-dir fuzz
   stale/missing workflow path entries). `.github/workflows/fuzz.yml` never
   hardcodes target names.
 - **Dictionaries (`fuzz/dicts/<target>.dict`)**: LibFuzzer keyword
-  dictionaries are provided for 65/65 targets, syntax-checked and
+  dictionaries are provided for 66/66 targets, syntax-checked and
   orphan-checked by `cargo xtask fuzz list`, and automatically passed via
   `-dict=` during `fuzz check`, `fuzz explore`, and `run-shard`.
 - **Sharded persistent corpus & automatic crash minimization**: Scheduled and

@@ -12,9 +12,16 @@ use std::sync::{Arc, Mutex};
 use quinn_proto::ConnectionError as QuinnConnectionError;
 
 use super::error::{from_driver_termination, from_quic_connection_error};
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
+#[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(unused_imports))]
 use super::handshake::driver_can_explain;
-#[cfg(not(all(feature = "http3", feature = "rustls")))]
+#[cfg(not(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+)))]
 use super::handshake::driver_can_explain_mapped as driver_can_explain;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::pool::connection::ConnectionMetrics;

@@ -3,31 +3,43 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::fmt;
-use std::io::{self, IoSliceMut};
+use std::future::Future;
+use std::io;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use std::io::IoSliceMut;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::net::{SocketAddr, UdpSocket};
 use std::pin::Pin;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::sync::Arc;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "http3", feature = "rustls"))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use quinn_udp::{BATCH_SIZE, UdpSockRef, UdpSocketState};
-#[cfg(windows)]
+#[cfg(all(windows, feature = "http3", feature = "rustls"))]
 use windows_sys::Win32::Networking::WinSock::{WSAEINVAL, WSAENOBUFS};
 
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 use super::runtime::is_tokio_runtime;
-use super::udp_api::{EcnCodepoint, H3UdpSender, H3UdpSocket, UdpRecvMeta, UdpTransmit};
+use super::udp_api::EcnCodepoint;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use super::udp_api::{H3UdpSender, H3UdpSocket, UdpRecvMeta, UdpTransmit};
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::runtime::RuntimePoll;
 
 /// Maximum consecutive `EINTR` retries before bubbling up the error.
+#[cfg(all(feature = "http3", feature = "rustls"))]
 const MAX_EINTR_RETRIES: usize = 8;
 
 /// Maximum consecutive `WouldBlock` -> immediately-ready retries inside a
 /// single `poll_send` call before yielding to the executor.
 pub(super) const MAX_POLL_SEND_RETRIES: usize = 4;
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn ecn_to_udp(ecn: Option<EcnCodepoint>) -> Option<quinn_udp::EcnCodepoint> {
     ecn.map(|code| match code {
         EcnCodepoint::Ect0 => quinn_udp::EcnCodepoint::Ect0,
@@ -36,6 +48,7 @@ fn ecn_to_udp(ecn: Option<EcnCodepoint>) -> Option<quinn_udp::EcnCodepoint> {
     })
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn ecn_from_udp(ecn: Option<quinn_udp::EcnCodepoint>) -> Option<EcnCodepoint> {
     ecn.map(|code| match code {
         quinn_udp::EcnCodepoint::Ect0 => EcnCodepoint::Ect0,
@@ -60,6 +73,7 @@ pub(super) fn ecn_to_proto(ecn: Option<EcnCodepoint>) -> Option<quinn_proto::Ecn
     })
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn to_udp_transmit<'a>(transmit: &UdpTransmit<'a>) -> quinn_udp::Transmit<'a> {
     quinn_udp::Transmit {
         destination: transmit.destination,
@@ -70,6 +84,7 @@ fn to_udp_transmit<'a>(transmit: &UdpTransmit<'a>) -> quinn_udp::Transmit<'a> {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn copy_recv_meta(src: &[quinn_udp::RecvMeta], dst: &mut [UdpRecvMeta], count: usize) {
     for (out, item) in dst.iter_mut().zip(src.iter()).take(count) {
         *out = UdpRecvMeta {
@@ -89,6 +104,7 @@ fn copy_recv_meta(src: &[quinn_udp::RecvMeta], dst: &mut [UdpRecvMeta], count: u
 /// - treat transient BSD/macOS `ENOBUFS` and Linux GSO downgrade `EIO`/`EINVAL`
 ///   as packet loss so QUIC congestion control recovers without stalling
 /// - propagate `WouldBlock` and all real fatal UDP errors immediately.
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn try_send_os<'a>(
     state: &UdpSocketState,
     sock: impl Fn() -> UdpSockRef<'a>,
@@ -150,6 +166,7 @@ fn try_send_os<'a>(
     Err(io::Error::from(io::ErrorKind::Interrupted))
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 fn recv_os<'a>(
     state: &UdpSocketState,
     sock: impl Fn() -> UdpSockRef<'a>,
@@ -210,6 +227,7 @@ fn recv_os<'a>(
 /// Returns [`io::ErrorKind::Unsupported`] if `R` is `TokioRuntime` and no Tokio
 /// runtime is currently entered, or propagates any OS socket configuration or
 /// reactor registration error.
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub fn wrap_h3_udp_socket<R: RuntimePoll>(socket: UdpSocket) -> io::Result<Box<dyn H3UdpSocket>> {
     #[cfg(feature = "tokio")]
     if is_tokio_runtime::<R>() {
@@ -247,7 +265,7 @@ pub(super) fn poll_send_loop<F: Future<Output = io::Result<()>> + Unpin>(
     Poll::Pending
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 #[derive(Debug)]
 struct TokioUdpSocket {
     io: tokio::net::UdpSocket,
@@ -256,7 +274,7 @@ struct TokioUdpSocket {
     uso_disabled: AtomicBool,
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 impl TokioUdpSocket {
     fn from_std(socket: UdpSocket) -> io::Result<Self> {
         if tokio::runtime::Handle::try_current().is_err() {
@@ -288,16 +306,16 @@ impl TokioUdpSocket {
     }
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 type TokioWritableFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 struct TokioUdpSender {
     socket: Arc<TokioUdpSocket>,
     wait_writable: Option<TokioWritableFuture>,
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 impl fmt::Debug for TokioUdpSender {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TokioUdpSender")
@@ -306,7 +324,7 @@ impl fmt::Debug for TokioUdpSender {
     }
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 impl H3UdpSender for TokioUdpSender {
     fn poll_send(
         self: Pin<&mut Self>,
@@ -329,7 +347,7 @@ impl H3UdpSender for TokioUdpSender {
     }
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 impl H3UdpSocket for TokioUdpSocket {
     fn create_sender(self: Arc<Self>) -> Pin<Box<dyn H3UdpSender>> {
         Box::pin(TokioUdpSender {
@@ -377,6 +395,7 @@ impl H3UdpSocket for TokioUdpSocket {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[derive(Debug)]
 struct AsyncIoUdpSocket {
     io: Arc<async_io::Async<UdpSocket>>,
@@ -385,6 +404,7 @@ struct AsyncIoUdpSocket {
     uso_disabled: AtomicBool,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl AsyncIoUdpSocket {
     fn from_std(socket: UdpSocket) -> io::Result<Self> {
         let state = UdpSocketState::new(UdpSockRef::from(&socket))?;
@@ -408,11 +428,13 @@ impl AsyncIoUdpSocket {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 struct AsyncIoUdpSender {
     socket: Arc<AsyncIoUdpSocket>,
     wait_writable: Option<async_io::WritableOwned<UdpSocket>>,
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl fmt::Debug for AsyncIoUdpSender {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AsyncIoUdpSender")
@@ -421,6 +443,7 @@ impl fmt::Debug for AsyncIoUdpSender {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl H3UdpSender for AsyncIoUdpSender {
     fn poll_send(
         self: Pin<&mut Self>,
@@ -443,6 +466,7 @@ impl H3UdpSender for AsyncIoUdpSender {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl H3UdpSocket for AsyncIoUdpSocket {
     fn create_sender(self: Arc<Self>) -> Pin<Box<dyn H3UdpSender>> {
         Box::pin(AsyncIoUdpSender {
@@ -498,4 +522,8 @@ impl H3UdpSocket for AsyncIoUdpSocket {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) const UDP_BATCH_SIZE: usize = BATCH_SIZE;
+
+#[cfg(not(all(feature = "http3", feature = "rustls")))]
+pub(super) const UDP_BATCH_SIZE: usize = 32;

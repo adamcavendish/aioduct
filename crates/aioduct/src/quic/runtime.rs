@@ -7,15 +7,22 @@
 use std::any::TypeId;
 use std::fmt;
 use std::future::Future;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::io;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::marker::PhantomData;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use std::net::UdpSocket;
 use std::pin::Pin;
 use std::time::Instant;
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use super::udp::wrap_h3_udp_socket;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use super::udp_api::H3UdpSocket;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::runtime::RuntimePoll;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::runtime::time::SleepUntil;
 
 /// Returns `true` when `R` is `TokioRuntime`.
@@ -36,6 +43,7 @@ pub(super) fn is_tokio_runtime<R: RuntimePoll>() -> bool {
 /// (never sniffing an ambient Tokio handle under `SmolRuntime` or a custom
 /// [`RuntimePoll`]). Tokio's blocking pool enters the runtime context for custom
 /// factories calling `wrap_h3_udp_socket::<TokioRuntime>`.
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[cfg_attr(not(feature = "tokio"), allow(clippy::extra_unused_type_parameters))]
 pub(crate) async fn spawn_blocking_bind<R: RuntimePoll, T: Send + 'static>(
     bind: impl FnOnce() -> T + Send + 'static,
@@ -82,23 +90,28 @@ pub(crate) trait QuicRuntime: fmt::Debug + Send + Sync + 'static {
 
     /// Verify that spawning a shared endpoint driver in the current thread
     /// context is valid for this runtime.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
     fn ensure_spawn_context(&self) -> io::Result<()> {
         Ok(())
     }
 
     /// Wrap a standard OS [`UdpSocket`] into a runtime-native [`H3UdpSocket`].
+    #[cfg(all(feature = "http3", feature = "rustls"))]
     fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Box<dyn H3UdpSocket>>;
 }
 
 /// Zero-sized [`QuicRuntime`] implementation delegating to any [`RuntimePoll`].
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) struct RuntimePollQuic<R: RuntimePoll>(PhantomData<fn() -> R>);
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl<R: RuntimePoll> RuntimePollQuic<R> {
     pub(crate) const fn new() -> Self {
         Self(PhantomData)
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl<R: RuntimePoll> fmt::Debug for RuntimePollQuic<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("RuntimePollQuic")
@@ -107,6 +120,7 @@ impl<R: RuntimePoll> fmt::Debug for RuntimePollQuic<R> {
     }
 }
 
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl<R: RuntimePoll> QuicRuntime for RuntimePollQuic<R> {
     fn now(&self) -> Instant {
         R::now()

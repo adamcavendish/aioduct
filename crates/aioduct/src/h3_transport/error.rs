@@ -4,10 +4,13 @@
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use std::io;
 
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
+use quinn_proto::ConnectionError as QuinnConnectionError;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use quinn_proto::{
-    ConnectError, ConnectionError as QuinnConnectionError, TransportError as QuinnTransportError,
-};
+use quinn_proto::{ConnectError, TransportError as QuinnTransportError};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use rustls::Error as RustlsError;
 
@@ -98,12 +101,18 @@ pub(super) fn map_connection_error(error: MappedConnectionClose) -> HttpProtocol
     }
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
 pub(super) fn from_quic_connection_error(error: QuinnConnectionError) -> HttpProtocolError {
     map_connection_error(MappedConnectionClose::from(error))
 }
 
-#[cfg(not(all(feature = "http3", feature = "rustls")))]
+#[cfg(not(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+)))]
 pub(super) fn from_quic_connection_error(error: MappedConnectionClose) -> HttpProtocolError {
     map_connection_error(error)
 }
@@ -119,9 +128,15 @@ pub(super) fn from_driver_termination(mut exit: &DriverTermination) -> HttpProto
                 HttpProtocolError::QuicDriver {
                     kind: QuicDriverErrorKind::Protocol,
                     endpoint_lost: true,
-                    #[cfg(all(feature = "http3", feature = "rustls"))]
+                    #[cfg(all(
+                        not(target_arch = "wasm32"),
+                        any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+                    ))]
                     message: format!("QUIC endpoint driver stopped: {reason}"),
-                    #[cfg(not(all(feature = "http3", feature = "rustls")))]
+                    #[cfg(not(all(
+                        not(target_arch = "wasm32"),
+                        any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+                    )))]
                     message: format!("QUIC endpoint driver stopped: {reason:?}"),
                 }
             } else {
