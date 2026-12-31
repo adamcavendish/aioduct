@@ -61,6 +61,7 @@ on:
       - "crates/aioduct/src/problem.rs"
       - "crates/aioduct/src/proxy/**"
       - "crates/aioduct/src/proxy_credential.rs"
+      - "crates/aioduct/src/quic/**"
       - "crates/aioduct/src/redirect.rs"
       - "crates/aioduct/src/request/retry_machine.rs"
       - "crates/aioduct/src/response/body_transforms.rs"

@@ -1,0 +1,37 @@
+# Pure-Rust zero-TLS QUIC driver dictionary
+
+# Track selectors
+"\x00"
+"\x01"
+"\x02"
+"\x03"
+
+# QUIC v1 long-header initial / version bytes
+"\xc0\x00\x00\x00\x01"
+"\x00\x00\x00\x01"
+"\xff\x00\x00\x1d"
+"\x40"
+"\x80"
+
+# Common error / HTTP/3 application codes
+"\x00"
+"\x01"
+"\x02"
+"\x04"
+"\x08"
+"\x0a"
+"\x10"
+"\xfe"
+"\xff"
+
+# ECN codepoints
+"\x01"
+"\x02"
+"\x03"
+
+# Mock QUIC payloads
+"srv-hello"
+"cli-close"
+"srv-close"
+"ack"
+"h3"

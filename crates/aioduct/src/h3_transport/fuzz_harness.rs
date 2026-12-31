@@ -62,11 +62,17 @@ use crate::h3_proto::qpack::{DecoderStreamValidator, EncoderStreamValidator};
 use crate::h3_proto::settings::LocalSettings;
 use crate::h3_proto::stream::{ResponseEvent, ResponseStream};
 
-#[cfg(not(all(feature = "http3", feature = "rustls")))]
+#[cfg(not(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+)))]
 #[derive(Default)]
 struct DriverConnection(Mutex<Option<MappedConnectionClose>>);
 
-#[cfg(not(all(feature = "http3", feature = "rustls")))]
+#[cfg(not(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+)))]
 impl DriverConnection {
     fn close_reason(&self) -> Option<DriverReason> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -558,11 +564,17 @@ fn build_conn_error(spec: &FuzzConnError) -> MappedConnectionClose {
 }
 
 fn to_driver_reason(mapped: &MappedConnectionClose) -> Option<DriverReason> {
-    #[cfg(not(all(feature = "http3", feature = "rustls")))]
+    #[cfg(not(all(
+        not(target_arch = "wasm32"),
+        any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+    )))]
     {
         Some(mapped.clone())
     }
-    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+    ))]
     {
         match mapped {
             MappedConnectionClose::TimedOut => Some(quinn_proto::ConnectionError::TimedOut),
@@ -1167,7 +1179,10 @@ pub fn check_response_head_validation(method_idx: u8, status_code: u16, headers:
 /// Fuzz `quic/driver_state.rs` (`Driver`, `DriverTermination`, `HandleOwner`, `should_record_io`).
 pub fn run_driver_sequence(ops: &[FuzzDriverOp]) {
     let endpoint = Driver::endpoint();
-    #[cfg(not(all(feature = "http3", feature = "rustls")))]
+    #[cfg(not(all(
+        not(target_arch = "wasm32"),
+        any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+    )))]
     let mut conns: Vec<(Driver, Option<Arc<DriverConnection>>, Option<HandleOwner>)> = (0..4)
         .map(|_| {
             let conn_driver = endpoint.connection();
@@ -1178,7 +1193,10 @@ pub fn run_driver_sequence(ops: &[FuzzDriverOp]) {
             (conn_driver, Some(conn), Some(owner))
         })
         .collect();
-    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+    ))]
     let mut conns: Vec<(Driver, (), Option<HandleOwner>)> = (0..4)
         .map(|_| {
             let conn_driver = endpoint.connection();
@@ -1224,7 +1242,10 @@ pub fn run_driver_sequence(ops: &[FuzzDriverOp]) {
                 );
             }
             FuzzDriverOp::SetConnClose { index, reason } => {
-                #[cfg(not(all(feature = "http3", feature = "rustls")))]
+                #[cfg(not(all(
+                    not(target_arch = "wasm32"),
+                    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+                )))]
                 {
                     let idx = (*index as usize) % conns.len();
                     if let Some(conn) = &conns[idx].1 {
@@ -1232,27 +1253,42 @@ pub fn run_driver_sequence(ops: &[FuzzDriverOp]) {
                             reason.as_ref().map(build_conn_error);
                     }
                 }
-                #[cfg(all(feature = "http3", feature = "rustls"))]
+                #[cfg(all(
+                    not(target_arch = "wasm32"),
+                    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+                ))]
                 let _ = (index, reason);
             }
             FuzzDriverOp::DropConnRef { index } => {
-                #[cfg(not(all(feature = "http3", feature = "rustls")))]
+                #[cfg(not(all(
+                    not(target_arch = "wasm32"),
+                    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+                )))]
                 {
                     let idx = (*index as usize) % conns.len();
                     conns[idx].1 = None;
                 }
-                #[cfg(all(feature = "http3", feature = "rustls"))]
+                #[cfg(all(
+                    not(target_arch = "wasm32"),
+                    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+                ))]
                 let _ = index;
             }
             FuzzDriverOp::FinishConn { index } => {
                 let idx = (*index as usize) % conns.len();
                 let before = conns[idx].0.outcome();
-                #[cfg(not(all(feature = "http3", feature = "rustls")))]
+                #[cfg(not(all(
+                    not(target_arch = "wasm32"),
+                    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+                )))]
                 let reason = conns[idx]
                     .1
                     .as_deref()
                     .and_then(DriverConnection::close_reason);
-                #[cfg(all(feature = "http3", feature = "rustls"))]
+                #[cfg(all(
+                    not(target_arch = "wasm32"),
+                    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+                ))]
                 let reason = None;
                 conns[idx].0.record_finished(reason);
                 let Some(after) = conns[idx].0.outcome() else {
@@ -1416,6 +1452,8 @@ pub fn run_lifecycle_sequence(ops: &[FuzzLifecycleOp]) {
                 let had_reason = conn_close
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .and_then(to_driver_reason)
                     .is_some();
                 let resulting = lifecycle.terminate_with(
                     raw_cause,

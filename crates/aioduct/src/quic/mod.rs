@@ -5,30 +5,66 @@
 
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
 pub(crate) mod driver_state;
+#[cfg(all(not(target_arch = "wasm32"), feature = "__fuzz"))]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness;
 pub(crate) mod udp_api;
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
 mod connection;
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
 mod endpoint;
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
 mod runtime;
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
 mod stream;
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
 mod udp;
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
+#[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(unused_imports))]
 pub(crate) use connection::{
     QuicAcceptBi, QuicAcceptUni, QuicClosed, QuicConnecting, QuicConnection,
 };
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
+#[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(unused_imports))]
 pub(crate) use endpoint::QuicEndpoint;
 #[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
 pub(crate) use runtime::BoxUnitFuture;
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
+#[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(unused_imports))]
+pub(crate) use runtime::QuicRuntime;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-pub(crate) use runtime::{QuicRuntime, RuntimePollQuic, spawn_blocking_bind};
-#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(crate) use runtime::{RuntimePollQuic, spawn_blocking_bind};
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
+#[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(unused_imports))]
 pub(crate) use stream::{
     FinishRejection, QuicChunk, QuicRecvStream, QuicSendStream, QuicStopped, ReadRejection,
     WriteRejection,

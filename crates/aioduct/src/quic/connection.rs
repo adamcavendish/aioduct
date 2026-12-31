@@ -22,6 +22,7 @@ use quinn_proto::{
     Connection, ConnectionError, ConnectionEvent, ConnectionHandle, Dir, Event, FinishError,
     ReadError, ReadableError, StreamEvent, StreamId, Transmit, VarInt, WriteError,
 };
+#[cfg(all(feature = "http3", feature = "rustls"))]
 use rustls::pki_types::CertificateDer;
 
 use super::driver_state::{Driver, DriverRole, HandleOwner, SocketOperation, should_record_io};
@@ -848,6 +849,7 @@ impl QuicConnection {
     }
 
     /// Return the negotiated TLS ALPN protocol bytes (for example `b"h3"`).
+    #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(crate) fn alpn_protocol(&self) -> Option<Vec<u8>> {
         let state = self.shared.state.lock();
         state
@@ -862,6 +864,7 @@ impl QuicConnection {
     }
 
     /// Return the peer's TLS certificate chain once the handshake completes.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(crate) fn peer_certificates(&self) -> Option<Vec<CertificateDer<'static>>> {
         let state = self.shared.state.lock();
         state

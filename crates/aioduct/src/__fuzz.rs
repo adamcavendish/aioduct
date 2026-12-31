@@ -403,6 +403,11 @@ pub mod proxy_routing {
     pub use crate::proxy::fuzz_harness::{FuzzProxyProtocolHint, check_proxy_url_and_routing};
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod quic_driver {
+    pub use crate::quic::fuzz_harness::fuzz_quic_driver;
+}
+
 pub mod redirect {
     pub use crate::redirect::fuzz_harness::{
         referer_header_value, resolve_redirect, same_origin, strip_cross_origin_headers,

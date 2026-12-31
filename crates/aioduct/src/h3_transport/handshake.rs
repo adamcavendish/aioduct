@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use futures_util::FutureExt;
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
 use quinn_proto::ConnectionError;
 
 use super::error::{from_driver_termination, map_connection_error};
@@ -101,7 +104,11 @@ pub(super) fn connect_error_mapped(
     AioductError::HttpProtocol(map_connection_error(error))
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
+#[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(dead_code))]
 pub(super) fn driver_can_explain(error: &ConnectionError) -> bool {
     driver_can_explain_mapped(&MappedConnectionClose::from(error))
 }

@@ -39,7 +39,10 @@ pub(crate) enum MappedConnectionClose {
     CidsExhausted,
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
 impl From<quinn_proto::ConnectionError> for MappedConnectionClose {
     fn from(error: quinn_proto::ConnectionError) -> Self {
         match error {
@@ -66,17 +69,26 @@ impl From<quinn_proto::ConnectionError> for MappedConnectionClose {
     }
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
 impl From<&quinn_proto::ConnectionError> for MappedConnectionClose {
     fn from(error: &quinn_proto::ConnectionError) -> Self {
         Self::from(error.clone())
     }
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+))]
 pub(crate) type DriverReason = quinn_proto::ConnectionError;
 
-#[cfg(not(all(feature = "http3", feature = "rustls")))]
+#[cfg(not(all(
+    not(target_arch = "wasm32"),
+    any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+)))]
 pub(crate) type DriverReason = MappedConnectionClose;
 
 /// Terminal outcome recorded when an endpoint or connection driver stops.
@@ -190,19 +202,28 @@ impl Driver {
         let _ = self.0.exit.set(Arc::new(exit));
     }
 
-    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+    ))]
     pub(super) fn set_io_without_notify(&self, error: io::Error) {
         self.record(DriverTermination::Io(error));
     }
 
-    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+    ))]
     pub(super) fn set_stopped_without_notify(&self) {
         if self.outcome().is_none() {
             self.record(DriverTermination::Stopped);
         }
     }
 
-    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+    ))]
     pub(super) fn set_finished_without_notify(&self, close_reason: Option<DriverReason>) {
         if self.outcome().is_none() {
             let reason = close_reason.or_else(|| self.0.close_reason.get().cloned());
@@ -210,13 +231,19 @@ impl Driver {
         }
     }
 
-    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+    ))]
     pub(crate) fn record_io(&self, error: io::Error) {
         self.set_io_without_notify(error);
         self.notify_changed();
     }
 
-    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(all(feature = "http3", feature = "rustls"), feature = "__fuzz")
+    ))]
     pub(crate) fn record_stopped(&self) {
         self.set_stopped_without_notify();
         self.notify_changed();

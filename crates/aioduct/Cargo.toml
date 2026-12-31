@@ -50,7 +50,7 @@ __internal-no-runtime = []
 # Internal: expose pool internals for benchmarking (not part of public API; implies tokio)
 __bench = ["tokio"]
 # Internal: expose private parsers for standalone fuzz targets (not part of public API)
-__fuzz = []
+__fuzz = ["dep:quinn-proto"]
 
 [dependencies]
 base64.workspace = true
