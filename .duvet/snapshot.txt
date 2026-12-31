@@ -3609,6 +3609,10 @@ SPECIFICATION: references/rfc/rfc9114.txt
     TEXT[!MUST,implementation,test]:    connection SHOULD be established for the new origin.
 
   SECTION: [HTTP Message Framing](#section-4.1)
+    TEXT[!MUST,implementation,test]:    Receipt of an invalid sequence of frames MUST be treated as a
+    TEXT[!MUST,implementation,test]:    connection error of type H3_FRAME_UNEXPECTED.  In particular, a DATA
+    TEXT[!MUST,implementation,test]:    frame before any HEADERS frame, or a HEADERS or DATA frame after the
+    TEXT[!MUST,implementation,test]:    trailing HEADERS frame, is considered invalid.
     TEXT[!MAY,implementation,test]:    A response MAY consist of multiple messages when and only when one or
     TEXT[!MAY,implementation,test]:    more interim responses (1xx; see Section 15.2 of [HTTP]) precede a
     TEXT[!MAY,implementation,test]:    final response to the same request.  Interim responses do not contain
@@ -3671,6 +3675,11 @@ SPECIFICATION: references/rfc/rfc9114.txt
     TEXT[!MUST,implementation,test]:    remove connection-specific header fields as discussed in
     TEXT[!MUST,implementation,test]:    Section 7.6.1 of [HTTP], or their messages will be treated by other
     TEXT[!MUST,implementation,test]:    HTTP/3 endpoints as malformed.
+
+  SECTION: [HTTP Control Data](#section-4.3)
+    TEXT[!MUST,implementation,test]: Pseudo-header fields MUST NOT appear in trailer
+    TEXT[!MUST,implementation,test]:    sections.  Endpoints MUST treat a request or response that contains
+    TEXT[!MUST,implementation,test]:    undefined or invalid pseudo-header fields as malformed.
 
   SECTION: [Request Pseudo-Header Fields](#section-4.3.1)
     TEXT[!MUST,implementation,test]: The authority MUST NOT include the

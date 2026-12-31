@@ -211,20 +211,7 @@ pub(crate) fn encode_validated_request_headers(
     }
     encode_field_line(&mut qpack, b":path", path.as_bytes(), Indexing::Default);
 
-    for (name, value) in headers {
-        let name_bytes = name.as_str().as_bytes();
-        let value_bytes = value.as_bytes();
-        //= references/rfc/rfc9204.txt#section-7.1.3
-        //# An encoder might also choose not to index values for fields that are
-        //# considered to be highly valuable or sensitive to recovery, such as
-        //# the Cookie or Authorization header fields.
-        let indexing = if is_sensitive_h2_h3_header(name, value) {
-            Indexing::NeverIndexed
-        } else {
-            Indexing::Default
-        };
-        encode_field_line(&mut qpack, name_bytes, value_bytes, indexing);
-    }
+    encode_regular_fields(&mut qpack, headers);
 
     let wire_frame = encode_headers_frame(&qpack).ok_or_else(|| {
         AioductError::HttpProtocol(HttpProtocolError::HeaderTooLarge {
@@ -237,11 +224,85 @@ pub(crate) fn encode_validated_request_headers(
     Ok(wire_frame)
 }
 
+/// Validate outgoing HTTP/3 request trailers against [`H2H3FieldPolicy`] and
+/// the peer's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §§4.2,
+/// 4.2.2, 4.3; RFC 9110 §6.5).
+pub(crate) fn validate_h3_request_trailers(
+    trailers: &HeaderMap,
+    peer_max_field_section_size: Option<u64>,
+) -> Result<(), AioductError> {
+    H2H3FieldPolicy::new(FieldProtocol::Http3, FieldDirection::Request)
+        .validate_trailers(None, trailers)?;
+
+    if let Some(max_size) = peer_max_field_section_size {
+        let actual_size = compute_field_map_section_size(trailers);
+        if actual_size > max_size {
+            return Err(AioductError::HttpProtocol(
+                HttpProtocolError::HeaderTooLarge {
+                    version: Some(HttpProtocolVersion::Http3),
+                    message: format!("trailer block size {actual_size} exceeds maximum {max_size}"),
+                },
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate and encode outgoing HTTP/3 request trailers into a complete wire
+/// `HEADERS` frame (`0x01` + length + QPACK payload), enforcing
+/// [`H2H3FieldPolicy`] and the peer's advertised
+/// `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §§4.1, 4.2, 4.2.2).
+pub(crate) fn encode_request_trailers(
+    trailers: &HeaderMap,
+    peer_max_field_section_size: Option<u64>,
+) -> Result<Bytes, AioductError> {
+    validate_h3_request_trailers(trailers, peer_max_field_section_size)?;
+
+    let mut qpack = Vec::with_capacity(2 + trailers.len() * 32);
+    encode_empty_prefix(&mut qpack);
+    encode_regular_fields(&mut qpack, trailers);
+
+    encode_headers_frame(&qpack).ok_or_else(|| {
+        AioductError::HttpProtocol(HttpProtocolError::HeaderTooLarge {
+            version: Some(HttpProtocolVersion::Http3),
+            message:
+                "HTTP/3 encoded trailer HEADERS frame exceeds QUIC variable-length integer limit"
+                    .to_owned(),
+        })
+    })
+}
+
+fn encode_regular_fields(qpack: &mut Vec<u8>, fields: &HeaderMap) {
+    for (name, value) in fields {
+        let name_bytes = name.as_str().as_bytes();
+        let value_bytes = value.as_bytes();
+        //= references/rfc/rfc9204.txt#section-7.1.3
+        //# An encoder might also choose not to index values for fields that are
+        //# considered to be highly valuable or sensitive to recovery, such as
+        //# the Cookie or Authorization header fields.
+        let indexing = if is_sensitive_h2_h3_header(name, value) {
+            Indexing::NeverIndexed
+        } else {
+            Indexing::Default
+        };
+        encode_field_line(qpack, name_bytes, value_bytes, indexing);
+    }
+}
+
 #[inline]
 fn field_line_size(name_len: usize, value_len: usize) -> u64 {
     (name_len as u64)
         .saturating_add(value_len as u64)
         .saturating_add(FIELD_LINE_OVERHEAD)
+}
+
+fn compute_field_map_section_size(fields: &HeaderMap) -> u64 {
+    let mut total = 0u64;
+    for (name, value) in fields {
+        total = total.saturating_add(field_line_size(name.as_str().len(), value.len()));
+    }
+    total
 }
 
 fn compute_request_field_section_size(
@@ -257,10 +318,7 @@ fn compute_request_field_section_size(
     if let Some(auth) = authority {
         total = total.saturating_add(field_line_size(b":authority".len(), auth.len()));
     }
-    for (name, value) in headers {
-        total = total.saturating_add(field_line_size(name.as_str().len(), value.len()));
-    }
-    total
+    total.saturating_add(compute_field_map_section_size(headers))
 }
 
 fn parse_optional_single_nonempty_host(
@@ -305,6 +363,11 @@ pub(crate) fn decode_response_headers(
     //= references/rfc/rfc9114.txt#section-4.1.2
     //# Clients MUST NOT
     //# accept a malformed response.
+    //
+    //= references/rfc/rfc9114.txt#section-4.3
+    //# Pseudo-header fields MUST NOT appear in trailer
+    //# sections.  Endpoints MUST treat a request or response that contains
+    //# undefined or invalid pseudo-header fields as malformed.
     decode_field_section(payload, max_field_section_size, |name, value, indexing| {
         if name.starts_with(b":") {
             if saw_regular {
@@ -408,6 +471,11 @@ pub(crate) fn decode_response_trailers(
     //= references/rfc/rfc9114.txt#section-4.1.2
     //# Clients MUST NOT
     //# accept a malformed response.
+    //
+    //= references/rfc/rfc9114.txt#section-4.3
+    //# Pseudo-header fields MUST NOT appear in trailer
+    //# sections.  Endpoints MUST treat a request or response that contains
+    //# undefined or invalid pseudo-header fields as malformed.
     decode_field_section(payload, max_field_section_size, |name, value, indexing| {
         if name.starts_with(b":") {
             return Err(Cow::Borrowed(

@@ -6,13 +6,12 @@ thin multi-runtime QUIC async driver directly over
 [quinn-proto](https://crates.io/crates/quinn-proto) and
 [quinn-udp](https://crates.io/crates/quinn-udp) — with no runtime dependency on
 the upstream `quinn` or `h3` crates. Unsupported higher-level protocol features
-(such as extended CONNECT, 0-RTT, and request/response trailer forwarding) fail
-closed explicitly.
+(such as extended CONNECT and 0-RTT) fail closed explicitly.
 
 The Tokio-only
 [`http3-streaming-upload`](https://github.com/adamcavendish/aioduct/tree/main/examples/tokio/http3-streaming-upload)
 example demonstrates ordered upload chunks, producer write timeouts, and
-fail-closed request trailers against a local HTTP/3 server.
+request trailers against a local HTTP/3 server.
 
 ## Feature Flag
 
@@ -537,22 +536,32 @@ unless a complete final response is already available on the stream.
 [RFC 9114 §4.1](https://www.rfc-editor.org/rfc/rfc9114#section-4.1)
 · [§8](https://www.rfc-editor.org/rfc/rfc9114#section-8)
 
-If `write_timeout` expires while writing the request `HEADERS` frame or body
-chunks before response handoff, `send()` returns `AioductError::WriteTimeout`
-without automatically replaying the request. After response handoff, the response remains available;
-the timeout cancels the detached request send direction but cannot be surfaced
-through the already-completed `send()` future. Dropping the response before its
-body completes also cancels an unfinished upload. A bodyless response (`HEAD`,
+If `write_timeout` expires while writing the request `HEADERS` frame, body
+chunks, or request trailers before response handoff, `send()` returns
+`AioductError::WriteTimeout` without automatically replaying the request. After
+response handoff, the response remains available; the timeout cancels the
+detached request send direction but cannot be surfaced through the
+already-completed `send()` future. Dropping the response before its body
+completes also cancels an unfinished upload. A bodyless response (`HEAD`,
 `204`, `205`, `304`, or `Content-Length: 0`) dropped without polling its body
 still marks the exchange complete so the pooled QUIC connection remains reusable.
 
-Request trailers are not supported. If a trailer is observed before response
-handoff, `send()` returns `AioductError::Unsupported` even when a final response became
-ready on the same poll. If the body emits a trailer only after response handoff,
-the detached upload is failed and its send direction is canceled, but the
-already-completed `send()` future cannot be changed retroactively. Response
-trailers similarly produce `AioductError::Unsupported` when response-body consumption
-reaches them.
+Request and response trailers are supported end-to-end on HTTP/3 (RFC 9114
+§4.1). Outgoing request trailers validate declared `Content-Length`, RFC 9110
+§6.5 / RFC 9114 §4.2 field rules, and the peer's advertised
+`SETTINGS_MAX_FIELD_SECTION_SIZE` before writing the trailing `HEADERS` frame
+and closing the send stream with QUIC `FIN`. If an invalid or oversized request
+trailer is observed before response handoff, `send()` returns the validation
+error (`AioductError::InvalidHeader` or `HttpProtocolError::HeaderTooLarge`)
+even when a final response became ready on the same poll. If an invalid trailer
+is emitted only after response handoff, the detached upload fails and resets
+its send direction (`H3_REQUEST_CANCELLED`), while a valid detached trailer
+completes normally so the pooled connection remains reusable. Incoming response
+trailers are strictly validated by the built-in HTTP/3 protocol engine
+(rejecting malformed trailers or trailers on `HEAD`, `204`, `205`, or `304`
+responses with `H3_MESSAGE_ERROR`) and delivered as
+`http_body::Frame::trailers(...)` through `Response::into_body()`,
+`BodyStream::trailers()`, and `ForwardBuilder`.
 
 ### Recovery during request opening
 
@@ -630,25 +639,18 @@ The code gives no assurance about prior application processing. A buffered
 
 ## Deferred Protocol Capabilities
 
-The built-in HTTP/3 protocol engine enforces RFC 9114 framing, control-stream and
-peer QPACK unidirectional-stream validation (RFC 9204), bounded pre-decode
-header allocation, strict wire-level pseudo-header and trailer validation,
-QPACK `NeverIndexed` (`N=1`) encoding for sensitive headers, and exact `GOAWAY`
-`last_stream_id` visibility (`HttpProtocolError::h3_last_stream_id()`, proving
-streams with `stream_id >= last_stream_id` unprocessed under RFC 9114 §5.2).
+The built-in HTTP/3 protocol engine enforces RFC 9114 framing, control-stream
+and peer QPACK unidirectional-stream validation (RFC 9204), bounded pre-decode
+header allocation, end-to-end request and response trailers (including strict
+field validation and `ForwardBuilder` parity), QPACK `NeverIndexed` (`N=1`)
+encoding for sensitive headers, and exact `GOAWAY` `last_stream_id` visibility
+(`HttpProtocolError::h3_last_stream_id()`, proving streams with
+`stream_id >= last_stream_id` unprocessed under RFC 9114 §5.2).
 
 The following capabilities remain intentionally deferred and fail closed:
 
 - **Authority-free `OPTIONS *` forwarding** — forwarded `OPTIONS *` without
   authority fails closed until forwarding parity work lifts the boundary.
-- **Request and response trailers** — the HTTP/3 protocol engine strictly validates incoming
-  response trailer sections (rejecting malformed trailers and trailers on
-  contentless responses such as `HEAD`, `204`, `205`, or `304` with
-  `H3_MESSAGE_ERROR`), while valid trailers still return
-  `AioductError::Unsupported` until end-to-end trailer forwarding, timeout,
-  and cancellation support is added. A request trailer emitted by a detached
-  upload after response handoff fails the upload and cancels its send
-  direction.
 - **Extended CONNECT** — HTTP/3 CONNECT and forwarded HTTP/3 extended CONNECT
   metadata (RFC 9220) are rejected before opening a request stream.
 - **0-RTT** — `h3_zero_rtt(true)` is retained for API compatibility, but

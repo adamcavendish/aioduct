@@ -926,18 +926,10 @@ async fn forward_h2_rejects_204_and_304_trailers_for_every_downstream_version() 
                 .await
                 .unwrap_err();
 
-            if downstream_version == http::Version::HTTP_3 {
-                assert!(
-                    error.to_string().contains("HTTP/3 response trailers")
-                        || error.to_string().contains("must not contain trailers"),
-                    "unexpected {downstream_version:?} {status} trailer error: {error}"
-                );
-            } else {
-                assert!(
-                    error.to_string().contains("must not contain trailers"),
-                    "unexpected {downstream_version:?} {status} trailer error: {error}"
-                );
-            }
+            assert!(
+                error.to_string().contains("must not contain trailers"),
+                "unexpected {downstream_version:?} {status} trailer error: {error}"
+            );
         }
     }
 }
@@ -1017,22 +1009,12 @@ async fn forward_h2_rejects_te_in_response_trailers_for_every_downstream_version
             .unwrap();
         let error = response.into_body().collect().await.unwrap_err();
 
-        if downstream_version == http::Version::HTTP_3 {
-            assert!(
-                error.to_string().contains("HTTP/3 response trailers")
-                    || error
-                        .to_string()
-                        .contains("trailers contain forbidden field `te`"),
-                "unexpected {downstream_version:?} response trailer error: {error}"
-            );
-        } else {
-            assert!(
-                error
-                    .to_string()
-                    .contains("trailers contain forbidden field `te`"),
-                "unexpected {downstream_version:?} response trailer error: {error}"
-            );
-        }
+        assert!(
+            error
+                .to_string()
+                .contains("trailers contain forbidden field `te`"),
+            "unexpected {downstream_version:?} response trailer error: {error}"
+        );
     }
 }
 
@@ -1403,13 +1385,17 @@ async fn unknown_length_h3_response_is_close_delimited_for_h10() {
 
 #[cfg(all(feature = "rustls", feature = "http3"))]
 #[tokio::test]
-async fn h3_trailers_fail_before_h11_response_handoff() {
+async fn h3_declared_response_trailers_forward_chunked_to_h11_and_undeclared_are_dropped() {
     let (upstream_addr, _, _) =
-        aioduct_test_server::h3::h3_server_streaming(|_request, mut stream| async move {
+        aioduct_test_server::h3::h3_server_streaming(|request, mut stream| async move {
             while matches!(stream.recv_data().await, Ok(Some(_))) {}
             let _ = stream.recv_trailers().await;
+            let mut builder = http::Response::builder().status(200);
+            if request.uri().path() == "/declared" {
+                builder = builder.header(http::header::TRAILER, "x-result-checksum");
+            }
             stream
-                .send_response(http::Response::builder().status(200).body(()).unwrap())
+                .send_response(builder.body(()).unwrap())
                 .await
                 .unwrap();
             stream
@@ -1418,7 +1404,9 @@ async fn h3_trailers_fail_before_h11_response_handoff() {
                 .unwrap();
             let mut trailers = HeaderMap::new();
             trailers.insert("x-result-checksum", http::HeaderValue::from_static("sum"));
+            trailers.insert("x-undeclared", http::HeaderValue::from_static("drop"));
             stream.send_trailers(trailers).await.unwrap();
+            stream.finish().await.unwrap();
         })
         .await;
     let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
@@ -1434,12 +1422,43 @@ async fn h3_trailers_fail_before_h11_response_handoff() {
         ForwardProtocol::Http3,
     )
     .await;
-    let request = format!(
-        "GET /result HTTP/1.1\r\nHost: {broker}\r\nConnection: te, close\r\nTE: trailers\r\n\r\n"
+
+    // 1. Declared H3 trailer forwards over H1.1 chunked encoding while undeclared is dropped.
+    let declared_req = format!(
+        "GET /declared HTTP/1.1\r\nHost: {broker}\r\nConnection: te, close\r\nTE: trailers\r\n\r\n"
     );
-    let response = String::from_utf8(exchange_raw(broker, request.as_bytes()).await).unwrap();
+    let declared_resp =
+        String::from_utf8(exchange_raw(broker, declared_req.as_bytes()).await).unwrap();
+    let declared_lower = declared_resp.to_ascii_lowercase();
+    assert!(declared_resp.starts_with("HTTP/1.1 200"), "{declared_resp}");
     assert!(
-        response.is_empty(),
-        "unsupported H3 trailers leaked a partial H1 response: {response}"
+        declared_lower.contains("transfer-encoding: chunked"),
+        "{declared_resp}"
+    );
+    assert!(
+        declared_lower.contains("x-result-checksum: sum"),
+        "{declared_resp}"
+    );
+    assert!(
+        !declared_lower.contains("x-undeclared"),
+        "undeclared H3 trailer leaked into H1.1 chunked response: {declared_resp}"
+    );
+
+    // 2. Undeclared H3 trailers are stripped cleanly without breaking H1.1 handoff.
+    let undeclared_req = format!(
+        "GET /undeclared HTTP/1.1\r\nHost: {broker}\r\nConnection: te, close\r\nTE: trailers\r\n\r\n"
+    );
+    let undeclared_resp =
+        String::from_utf8(exchange_raw(broker, undeclared_req.as_bytes()).await).unwrap();
+    let undeclared_lower = undeclared_resp.to_ascii_lowercase();
+    assert!(
+        undeclared_resp.starts_with("HTTP/1.1 200"),
+        "{undeclared_resp}"
+    );
+    assert!(undeclared_resp.contains("h3-data"), "{undeclared_resp}");
+    assert!(
+        !undeclared_lower.contains("x-result-checksum")
+            && !undeclared_lower.contains("x-undeclared"),
+        "undeclared H3 trailers leaked into H1.1 response: {undeclared_resp}"
     );
 }

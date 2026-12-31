@@ -249,8 +249,7 @@ pub fn check_forward_request_headers_and_trailers(
         && let Ok(trailers) = frame.into_trailers()
     {
         assert!(
-            selected_egress_version != Version::HTTP_10
-                && selected_egress_version != Version::HTTP_3,
+            selected_egress_version != Version::HTTP_10,
             "trailers must not survive for {selected_egress_version:?}"
         );
         for name in trailers.keys() {
@@ -391,7 +390,7 @@ pub fn check_forward_response_headers_and_body(
                 "bodyless response ({request_method} {status}) must not forward trailers"
             );
             assert!(
-                proto != HeaderProtocol::Http10 && proto != HeaderProtocol::Http3,
+                proto != HeaderProtocol::Http10,
                 "response trailers must not survive for {proto:?}"
             );
             if proto == HeaderProtocol::Http11 {

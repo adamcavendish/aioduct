@@ -204,9 +204,7 @@ impl ResponseHeaderPolicy {
             source_version.unwrap_or_else(|| self.downstream_version()),
             status,
         );
-        if self.protocol == HeaderProtocol::Http3 {
-            trailer_policy.select_for_version(http::Version::HTTP_3);
-        } else if self.protocol == HeaderProtocol::Http2 {
+        if matches!(self.protocol, HeaderProtocol::Http2 | HeaderProtocol::Http3) {
             trailer_policy.require_strict_field_values_for_version(self.downstream_version());
         }
         //= references/rfc/rfc9110.txt#section-15.2

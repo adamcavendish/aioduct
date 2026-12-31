@@ -429,11 +429,12 @@ fn close_kind_from_byte(kind: u8) -> QuicCloseKind {
 }
 
 fn operation_from_byte(op: u8) -> H3Operation {
-    match op % 5 {
+    match op % 6 {
         0 => H3Operation::OpenRequest,
         1 => H3Operation::SendData,
-        2 => H3Operation::FinishUpload,
-        3 => H3Operation::ReceiveResponse,
+        2 => H3Operation::SendTrailers,
+        3 => H3Operation::FinishUpload,
+        4 => H3Operation::ReceiveResponse,
         _ => H3Operation::ReceiveData,
     }
 }

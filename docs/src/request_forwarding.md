@@ -94,8 +94,12 @@ interpretation fields such as `Content-Length`, `Host`, `Authorization`,
 `Set-Cookie`, and `Content-Type` are never forwarded as trailers. Extension
 metadata such as `X-Upload-Checksum` remains eligible.
 
-Actual HTTP/3 request and response trailer frames currently fail closed with
-`AioductError::Unsupported`, even when their fields would otherwise be eligible.
+HTTP/3 request and response trailers follow the same directional validation and
+sanitization rules as HTTP/2: native HTTP/3 trailers containing forbidden or
+connection-specific fields (or trailers on `204`/`304`/`HEAD` responses) fail
+closed with `AioductError::InvalidHeader`, while valid trailers are forwarded
+across HTTP/1.1, HTTP/2, and HTTP/3 hops (honoring `Trailer` declarations and
+`TE: trailers` on HTTP/1.1).
 
 ## WebSocket / HTTP Upgrade Forwarding
 

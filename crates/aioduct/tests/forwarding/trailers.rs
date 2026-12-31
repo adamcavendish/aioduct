@@ -236,22 +236,22 @@ async fn forward_h1_request_drops_undeclared_trailer_frames() {
 }
 
 #[tokio::test]
-async fn forward_h1_response_to_h2_uses_directional_trailer_policy() {
-    let downstream_version = http::Version::HTTP_2;
-    for case in TRAILER_CASES {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let name = case.name;
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 1024];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let read = stream.read(&mut buffer).await.unwrap();
-                assert_ne!(read, 0, "client closed before request headers");
-                request.extend_from_slice(&buffer[..read]);
-            }
-            stream
+async fn forward_h1_response_to_h2_and_h3_uses_directional_trailer_policy() {
+    for downstream_version in [http::Version::HTTP_2, http::Version::HTTP_3] {
+        for case in TRAILER_CASES {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let name = case.name;
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    assert_ne!(read, 0, "client closed before request headers");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                stream
                     .write_all(
                         format!(
                             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: {name}\r\n\r\n4\r\nbody\r\n0\r\n{name}: value\r\n\r\n"
@@ -260,69 +260,33 @@ async fn forward_h1_response_to_h2_uses_directional_trailer_policy() {
                     )
                     .await
                     .unwrap();
-        });
-        let request = Request::builder()
-            .method(http::Method::GET)
-            .uri("/response")
-            .version(downstream_version)
-            .body(http_body_util::Full::new(Bytes::new()))
-            .unwrap();
+            });
+            let request = Request::builder()
+                .method(http::Method::GET)
+                .uri("/response")
+                .version(downstream_version)
+                .body(http_body_util::Full::new(Bytes::new()))
+                .unwrap();
 
-        let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
-            .forward(request)
-            .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
-            .send()
-            .await
-            .unwrap();
-        let collected = response.into_body().collect().await.unwrap();
-        let has_trailer = collected
-            .trailers()
-            .is_some_and(|trailers| trailers.contains_key(case.name));
+            let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
+                .forward(request)
+                .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
+                .send()
+                .await
+                .unwrap();
+            let collected = response.into_body().collect().await.unwrap();
+            let has_trailer = collected
+                .trailers()
+                .is_some_and(|trailers| trailers.contains_key(case.name));
 
-        assert_eq!(collected.to_bytes(), Bytes::from_static(b"body"));
-        assert_eq!(
-            has_trailer, case.response_allowed,
-            "unexpected H1-to-{downstream_version:?} response trailer result for {}",
-            case.name
-        );
-    }
-}
-
-#[tokio::test]
-async fn forward_h1_response_trailers_to_h3_fail_closed() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 1024];
-        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-            let read = stream.read(&mut buffer).await.unwrap();
-            assert_ne!(read, 0, "client closed before request headers");
-            request.extend_from_slice(&buffer[..read]);
+            assert_eq!(collected.to_bytes(), Bytes::from_static(b"body"));
+            assert_eq!(
+                has_trailer, case.response_allowed,
+                "unexpected H1-to-{downstream_version:?} response trailer result for {}",
+                case.name
+            );
         }
-        stream
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: x-checksum\r\n\r\n4\r\nbody\r\n0\r\nx-checksum: value\r\n\r\n",
-            )
-            .await
-            .unwrap();
-    });
-    let request = Request::builder()
-        .method(http::Method::GET)
-        .uri("/response")
-        .version(http::Version::HTTP_3)
-        .body(http_body_util::Full::new(Bytes::new()))
-        .unwrap();
-
-    let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
-        .forward(request)
-        .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
-        .send()
-        .await
-        .unwrap();
-    let error = response.into_body().collect().await.unwrap_err();
-    assert!(error_chain_contains(&error, "HTTP/3 response trailers"));
+    }
 }
 
 #[tokio::test]
@@ -483,122 +447,85 @@ async fn forward_native_h2_and_h3_requests_reject_connection_specific_trailers()
             .await
             .unwrap_err();
 
-        if version == http::Version::HTTP_3 {
-            assert!(
-                error_chain_contains(&error, "HTTP/3 request trailers"),
-                "unexpected native {version:?} trailer error: {error:?}"
-            );
-        } else {
-            assert!(
-                error_chain_contains(&error, "connection-specific field"),
-                "unexpected native {version:?} trailer error: {error:?}"
-            );
-        }
+        assert!(
+            error_chain_contains(&error, "connection-specific field"),
+            "unexpected native {version:?} trailer error: {error:?}"
+        );
     }
 }
 
 #[tokio::test]
-async fn forward_native_h2_request_trailer_policy_is_direction_aware() {
-    let version = http::Version::HTTP_2;
-    for case in TRAILER_CASES {
-        let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
-        let observed_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(observed_tx)));
-        let server_tx = observed_tx.clone();
-        let (addr, _) = aioduct_test_server::h1::h1_server_with(move |request| {
-            let observed_tx = server_tx.clone();
-            async move {
-                let observed = request
-                    .into_body()
-                    .collect()
-                    .await
-                    .ok()
-                    .and_then(|collected| collected.trailers().cloned());
-                if let Some(sender) = observed_tx.lock().unwrap().take() {
-                    let _ = sender.send(observed);
+async fn forward_native_h2_and_h3_request_trailer_policy_is_direction_aware() {
+    for version in [http::Version::HTTP_2, http::Version::HTTP_3] {
+        for case in TRAILER_CASES {
+            let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
+            let observed_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(observed_tx)));
+            let server_tx = observed_tx.clone();
+            let (addr, _) = aioduct_test_server::h1::h1_server_with(move |request| {
+                let observed_tx = server_tx.clone();
+                async move {
+                    let observed = request
+                        .into_body()
+                        .collect()
+                        .await
+                        .ok()
+                        .and_then(|collected| collected.trailers().cloned());
+                    if let Some(sender) = observed_tx.lock().unwrap().take() {
+                        let _ = sender.send(observed);
+                    }
+                    Ok::<_, Infallible>(Response::new(http_body_util::Full::new(
+                        Bytes::from_static(b"upstream-finished"),
+                    )))
                 }
-                Ok::<_, Infallible>(Response::new(http_body_util::Full::new(
-                    Bytes::from_static(b"upstream-finished"),
-                )))
-            }
-        })
-        .await;
-        let request = Request::builder()
-            .method(http::Method::POST)
-            .uri("/upload")
-            .version(version)
-            .header(http::header::TRAILER, case.name)
-            .body(body_with_single_trailer(case.name))
-            .unwrap();
-
-        let result = HttpEngine::<TokioRuntime, TcpConnector>::new()
-            .forward(request)
-            .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
-            .send()
+            })
             .await;
-
-        if case.request_allowed {
-            result.unwrap();
-            let observed = tokio::time::timeout(std::time::Duration::from_secs(1), observed_rx)
-                .await
-                .expect("upstream did not receive the safe forwarded trailer")
+            let request = Request::builder()
+                .method(http::Method::POST)
+                .uri("/upload")
+                .version(version)
+                .header(http::header::TRAILER, case.name)
+                .body(body_with_single_trailer(case.name))
                 .unwrap();
-            assert!(
-                observed
-                    .as_ref()
-                    .is_some_and(|trailers| trailers.contains_key(case.name)),
-                "safe native {version:?} trailer {} did not reach upstream",
-                case.name
-            );
-        } else {
-            let error = result.unwrap_err();
-            assert!(
-                error_chain_contains(&error, case.name),
-                "unexpected native {version:?} trailer error for {}: {error:?}",
-                case.name
-            );
-            if let Ok(Ok(observed)) =
-                tokio::time::timeout(std::time::Duration::from_millis(100), observed_rx).await
-            {
+
+            let result = HttpEngine::<TokioRuntime, TcpConnector>::new()
+                .forward(request)
+                .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
+                .send()
+                .await;
+
+            if case.request_allowed {
+                result.unwrap();
+                let observed = tokio::time::timeout(std::time::Duration::from_secs(1), observed_rx)
+                    .await
+                    .expect("upstream did not receive the safe forwarded trailer")
+                    .unwrap();
                 assert!(
                     observed
                         .as_ref()
-                        .is_none_or(|trailers| !trailers.contains_key(case.name)),
-                    "invalid native {version:?} trailer {} reached upstream",
+                        .is_some_and(|trailers| trailers.contains_key(case.name)),
+                    "safe native {version:?} trailer {} did not reach upstream",
                     case.name
                 );
+            } else {
+                let error = result.unwrap_err();
+                assert!(
+                    error_chain_contains(&error, case.name),
+                    "unexpected native {version:?} trailer error for {}: {error:?}",
+                    case.name
+                );
+                if let Ok(Ok(observed)) =
+                    tokio::time::timeout(std::time::Duration::from_millis(100), observed_rx).await
+                {
+                    assert!(
+                        observed
+                            .as_ref()
+                            .is_none_or(|trailers| !trailers.contains_key(case.name)),
+                        "invalid native {version:?} trailer {} reached upstream",
+                        case.name
+                    );
+                }
             }
         }
-    }
-}
-
-#[tokio::test]
-async fn forward_native_h3_request_trailers_fail_closed() {
-    for name in ["x-safe-extension", "authorization"] {
-        let (addr, _) = aioduct_test_server::h1::h1_server_with(|request| async move {
-            let _ = request.into_body().collect().await;
-            Ok::<_, Infallible>(Response::new(http_body_util::Full::new(
-                Bytes::from_static(b"unexpected"),
-            )))
-        })
-        .await;
-        let request = Request::builder()
-            .method(http::Method::POST)
-            .uri("/upload")
-            .version(http::Version::HTTP_3)
-            .body(body_with_single_trailer(name))
-            .unwrap();
-
-        let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
-            .forward(request)
-            .upstream(format!("http://{addr}").parse::<http::Uri>().unwrap())
-            .send()
-            .await
-            .unwrap_err();
-
-        assert!(
-            error_chain_contains(&error, "HTTP/3 request trailers"),
-            "unexpected native H3 trailer error for {name}: {error:?}"
-        );
     }
 }
 
@@ -671,13 +598,33 @@ async fn forward_h2_request_preserves_safe_undeclared_trailers() {
 
 #[cfg(all(feature = "rustls", feature = "http3"))]
 #[tokio::test]
-async fn forward_request_trailers_to_h3_fail_closed() {
-    let (addr, _, _) =
-        aioduct_test_server::h3::h3_server_streaming(|_request, mut stream| async move {
-            while matches!(stream.recv_data().await, Ok(Some(_))) {}
-            let _ = stream.recv_trailers().await;
-        })
-        .await;
+async fn forward_h1_request_to_h3_strips_forbidden_and_forwards_safe_trailers() {
+    let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
+    let observed_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(observed_tx)));
+    let server_tx = observed_tx.clone();
+    let (addr, _, _) = aioduct_test_server::h3::h3_server_streaming(move |_request, mut stream| {
+        let observed_tx = server_tx.clone();
+        async move {
+            let mut body = Vec::new();
+            while let Some(chunk) = stream.recv_data().await.unwrap() {
+                body.extend_from_slice(&chunk);
+            }
+            let trailers = stream.recv_trailers().await.unwrap();
+            if let Some(sender) = observed_tx.lock().unwrap().take() {
+                let _ = sender.send((body, trailers));
+            }
+            stream
+                .send_response(http::Response::builder().status(200).body(()).unwrap())
+                .await
+                .unwrap();
+            stream
+                .send_data(Bytes::from_static(b"h3-ok"))
+                .await
+                .unwrap();
+            stream.finish().await.unwrap();
+        }
+    })
+    .await;
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
@@ -686,7 +633,10 @@ async fn forward_request_trailers_to_h3_fail_closed() {
     let request = Request::builder()
         .method(http::Method::POST)
         .uri("/upload")
-        .header(http::header::TRAILER, "x-upload-checksum")
+        .header(
+            http::header::TRAILER,
+            "x-upload-checksum, Authorization, Content-Type",
+        )
         .body(body_with_trailers(
             b"forwarded-body",
             "x-upload-checksum",
@@ -694,7 +644,7 @@ async fn forward_request_trailers_to_h3_fail_closed() {
         ))
         .unwrap();
 
-    let error = client
+    let response = client
         .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://127.0.0.1:{}", addr.port())
@@ -704,21 +654,31 @@ async fn forward_request_trailers_to_h3_fail_closed() {
         .on_request(|parts| parts.version = http::Version::HTTP_3)
         .send()
         .await
-        .unwrap_err();
-    assert!(
-        matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("request trailers")),
-        "{error:?}"
-    );
+        .unwrap();
+    assert_eq!(response.text().await.unwrap(), "h3-ok");
+
+    let (body, trailers) = observed_rx.await.unwrap();
+    assert_eq!(body, b"forwarded-body");
+    let trailers = trailers.expect("safe H1 request trailer must reach H3 upstream");
+    assert_eq!(trailers["x-upload-checksum"], "sha256:h3");
+    assert!(!trailers.contains_key(http::header::AUTHORIZATION));
+    assert!(!trailers.contains_key(http::header::CONTENT_TYPE));
+    assert!(!trailers.contains_key(http::header::CONNECTION));
+    assert!(!trailers.contains_key("x-hop-secret"));
 }
 
 #[cfg(all(feature = "rustls", feature = "http3"))]
 #[tokio::test(flavor = "current_thread")]
-async fn forward_request_trailers_to_h3_fail_closed_when_response_races_them() {
+async fn forward_request_trailers_to_h3_complete_when_early_response_races_them() {
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let release_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(release_tx)));
     let server_release = release_tx.clone();
+    let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
+    let observed_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(observed_tx)));
+    let server_observed = observed_tx.clone();
     let (addr, _, _) = aioduct_test_server::h3::h3_server_streaming(move |_request, mut stream| {
         let release_tx = server_release.clone();
+        let observed_tx = server_observed.clone();
         async move {
             stream
                 .send_response(http::Response::builder().status(200).body(()).unwrap())
@@ -728,6 +688,11 @@ async fn forward_request_trailers_to_h3_fail_closed_when_response_races_them() {
                 let _ = sender.send(());
             }
             stream.finish().await.unwrap();
+
+            let trailers = stream.recv_trailers().await.unwrap();
+            if let Some(sender) = observed_tx.lock().unwrap().take() {
+                let _ = sender.send(trailers);
+            }
         }
     })
     .await;
@@ -749,7 +714,7 @@ async fn forward_request_trailers_to_h3_fail_closed_when_response_races_them() {
         .body(body)
         .unwrap();
 
-    let error = client
+    let response = client
         .forward(crate::forwarding::common::valid_forward_request(request))
         .upstream(
             format!("https://127.0.0.1:{}", addr.port())
@@ -759,35 +724,82 @@ async fn forward_request_trailers_to_h3_fail_closed_when_response_races_them() {
         .on_request(|parts| parts.version = http::Version::HTTP_3)
         .send()
         .await
-        .unwrap_err();
-    assert!(
-        matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("request trailers")),
-        "{error:?}"
-    );
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let observed = tokio::time::timeout(std::time::Duration::from_secs(1), observed_rx)
+        .await
+        .expect("server did not receive forwarded H3 trailer after early response")
+        .unwrap()
+        .expect("expected forwarded H3 request trailers");
+    assert_eq!(observed["x-upload-checksum"], "complete");
 }
 
 #[cfg(all(feature = "rustls", feature = "http3"))]
 #[tokio::test]
-async fn forward_forbidden_only_request_trailer_to_h3_fails_closed_before_sanitization() {
-    let (addr, _, _) =
-        aioduct_test_server::h3::h3_server_streaming(|_request, mut stream| async move {
-            while matches!(stream.recv_data().await, Ok(Some(_))) {}
-        })
-        .await;
+async fn forward_h1_forbidden_only_request_trailer_to_h3_is_sanitized_and_native_h3_rejects() {
+    let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
+    let observed_tx = std::sync::Arc::new(std::sync::Mutex::new(Some(observed_tx)));
+    let server_tx = observed_tx.clone();
+    let (addr, _, _) = aioduct_test_server::h3::h3_server_streaming(move |_request, mut stream| {
+        let observed_tx = server_tx.clone();
+        async move {
+            let mut body = Vec::new();
+            while let Some(chunk) = stream.recv_data().await.unwrap() {
+                body.extend_from_slice(&chunk);
+            }
+            let trailers = stream.recv_trailers().await.unwrap();
+            if let Some(sender) = observed_tx.lock().unwrap().take() {
+                let _ = sender.send((body, trailers));
+            }
+            stream
+                .send_response(http::Response::builder().status(200).body(()).unwrap())
+                .await
+                .unwrap();
+            stream.finish().await.unwrap();
+        }
+    })
+    .await;
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .build()
         .unwrap();
-    let request = Request::builder()
+
+    // 1. H1 inbound -> H3 upstream strips forbidden-only `authorization` trailer frame cleanly.
+    let h1_request = Request::builder()
         .method(http::Method::POST)
         .uri("/upload")
         .header(http::header::TRAILER, "authorization")
         .body(body_with_single_trailer("authorization"))
         .unwrap();
+    let resp = client
+        .forward(crate::forwarding::common::valid_forward_request(h1_request))
+        .upstream(
+            format!("https://127.0.0.1:{}", addr.port())
+                .parse::<http::Uri>()
+                .unwrap(),
+        )
+        .on_request(|parts| parts.version = http::Version::HTTP_3)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    let (body, trailers) = observed_rx.await.unwrap();
+    assert_eq!(body, b"body");
+    assert!(
+        trailers.is_none(),
+        "forbidden H1 trailer leaked to H3: {trailers:?}"
+    );
 
+    // 2. Native H3 inbound -> H3 upstream rejects forbidden `authorization` trailer with InvalidHeader.
+    let h3_request = Request::builder()
+        .method(http::Method::POST)
+        .uri("/upload")
+        .version(http::Version::HTTP_3)
+        .body(body_with_single_trailer("authorization"))
+        .unwrap();
     let error = client
-        .forward(crate::forwarding::common::valid_forward_request(request))
+        .forward(h3_request)
         .upstream(
             format!("https://127.0.0.1:{}", addr.port())
                 .parse::<http::Uri>()
@@ -798,14 +810,17 @@ async fn forward_forbidden_only_request_trailer_to_h3_fails_closed_before_saniti
         .await
         .unwrap_err();
     assert!(
-        matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("request trailers")),
+        matches!(
+            error.inner().unwrap_or(&error),
+            aioduct::AioductError::InvalidHeader(message) if message.contains("authorization")
+        ),
         "{error:?}"
     );
 }
 
 #[cfg(all(feature = "rustls", feature = "http3"))]
 #[tokio::test]
-async fn forward_response_trailers_from_h3_fail_closed() {
+async fn forward_response_trailers_from_h3_preserve_safe_fields_for_h2_and_h3() {
     let (addr, _, _) =
         aioduct_test_server::h3::h3_server_streaming(|_request, mut stream| async move {
             while matches!(stream.recv_data().await, Ok(Some(_))) {}
@@ -817,7 +832,12 @@ async fn forward_response_trailers_from_h3_fail_closed() {
             stream.send_data(Bytes::from_static(b"body")).await.unwrap();
             let mut trailers = HeaderMap::new();
             trailers.insert("x-checksum", http::HeaderValue::from_static("value"));
+            trailers.insert(
+                http::header::ETAG,
+                http::HeaderValue::from_static("\"h3-fwd\""),
+            );
             stream.send_trailers(trailers).await.unwrap();
+            stream.finish().await.unwrap();
         })
         .await;
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
@@ -825,27 +845,32 @@ async fn forward_response_trailers_from_h3_fail_closed() {
         .http3(true)
         .build()
         .unwrap();
-    let request = Request::builder()
-        .method(http::Method::GET)
-        .uri("/response")
-        .version(http::Version::HTTP_3)
-        .body(http_body_util::Full::new(Bytes::new()))
-        .unwrap();
+    for downstream_version in [http::Version::HTTP_2, http::Version::HTTP_3] {
+        let request = Request::builder()
+            .method(http::Method::GET)
+            .uri("/response")
+            .version(downstream_version)
+            .body(http_body_util::Full::new(Bytes::new()))
+            .unwrap();
 
-    let response = client
-        .forward(request)
-        .upstream(
-            format!("https://127.0.0.1:{}", addr.port())
-                .parse::<http::Uri>()
-                .unwrap(),
-        )
-        .on_request(|parts| parts.version = http::Version::HTTP_3)
-        .send()
-        .await
-        .unwrap();
-    let error = response.into_body().collect().await.unwrap_err();
-    assert!(
-        error_chain_contains(&error, "response trailers"),
-        "{error:?}"
-    );
+        let response = client
+            .forward(request)
+            .upstream(
+                format!("https://127.0.0.1:{}", addr.port())
+                    .parse::<http::Uri>()
+                    .unwrap(),
+            )
+            .on_request(|parts| parts.version = http::Version::HTTP_3)
+            .send()
+            .await
+            .unwrap();
+        let collected = response.into_body().collect().await.unwrap();
+        let trailers = collected
+            .trailers()
+            .expect("H3 upstream response trailers must be forwarded")
+            .clone();
+        assert_eq!(collected.to_bytes(), Bytes::from_static(b"body"));
+        assert_eq!(trailers["x-checksum"], "value");
+        assert_eq!(trailers[http::header::ETAG], "\"h3-fwd\"");
+    }
 }

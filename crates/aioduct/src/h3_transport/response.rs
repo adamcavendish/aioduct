@@ -222,7 +222,17 @@ where
             loop {
                 match Pin::new(&mut *body).poll_frame(&mut cx) {
                     Poll::Ready(Some(Ok(frame))) => {
-                        let len = frame.data_ref().map_or(0, Bytes::len);
+                        let len = frame.data_ref().map_or_else(
+                            || {
+                                frame.trailers_ref().map_or(0, |trailers| {
+                                    trailers.iter().fold(0usize, |acc, (name, value)| {
+                                        acc.saturating_add(name.as_str().len())
+                                            .saturating_add(value.len())
+                                    })
+                                })
+                            },
+                            Bytes::len,
+                        );
                         let next_bytes = snapshot_bytes.saturating_add(len);
                         if frames.len() >= MAX_SNAPSHOT_FRAMES || next_bytes > MAX_SNAPSHOT_BYTES {
                             error = Some(closed_error(cause));
@@ -478,12 +488,21 @@ impl Body for ReceiveBody {
             Poll::Ready(Ok(Some(ResponseEvent::Data(bytes)))) => {
                 Poll::Ready(Some(Ok(Frame::data(bytes))))
             }
-            Poll::Ready(Ok(Some(ResponseEvent::Trailers(_)))) => {
-                this.stream.stop_sending(H3ErrorCode::H3_REQUEST_CANCELLED);
-                this.complete = true;
-                Poll::Ready(Some(Err(AioductError::Unsupported(
-                    "HTTP/3 response trailers are not supported by aioduct".to_owned(),
-                ))))
+            Poll::Ready(Ok(Some(ResponseEvent::Trailers(trailers)))) => {
+                // RFC 9114 §4.1: trailers are the final frame before FIN.
+                // Opportunistically observe an already-buffered clean FIN so
+                // `is_end_stream()` is immediately accurate and pooled QUIC
+                // connections release promptly if the caller stops polling
+                // after reading the trailer frame.
+                if this.peeked.is_none() {
+                    match this.stream.try_poll_next_event() {
+                        Poll::Ready(Ok(None)) => this.mark_response_complete(true),
+                        Poll::Ready(Ok(Some(event))) => this.peeked = Some(Ok(event)),
+                        Poll::Ready(Err(error)) => this.peeked = Some(Err(error)),
+                        Poll::Pending => {}
+                    }
+                }
+                Poll::Ready(Some(Ok(Frame::trailers(trailers))))
             }
             Poll::Ready(Ok(Some(ResponseEvent::Interim(_) | ResponseEvent::Head(_)))) => {
                 this.complete = true;
@@ -531,6 +550,7 @@ impl Body for ReceiveBody {
                     }
                 }
             }
+            Some(Ok(ResponseEvent::Trailers(_))) => SizeHint::with_exact(0),
             Some(_) => SizeHint::new(),
             None => match self.stream.remaining_body_len() {
                 Some(rem) => SizeHint::with_exact(rem),

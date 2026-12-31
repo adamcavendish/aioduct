@@ -1,24 +1,5 @@
 use super::{AioductError, HttpProtocolError};
 
-#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum UnsupportedCapability {
-    Http3RequestTrailers,
-}
-
-#[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
-impl UnsupportedCapability {
-    pub(crate) fn into_error(self) -> AioductError {
-        AioductError::Unsupported(self.message().to_owned())
-    }
-
-    fn message(self) -> &'static str {
-        match self {
-            Self::Http3RequestTrailers => "HTTP/3 request trailers are not supported by aioduct",
-        }
-    }
-}
-
 /// Request payload format that failed to serialize.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]

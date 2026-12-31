@@ -272,7 +272,7 @@ where
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(Some(Ok(frame))) => {
-                if this.inner.is_end_stream() {
+                if frame.is_trailers() || this.inner.is_end_stream() {
                     this.complete.finish();
                 }
                 Poll::Ready(Some(Ok(frame)))
@@ -2385,6 +2385,57 @@ mod tests {
                 prepared,
                 http::Version::HTTP_11,
                 Some(Duration::from_secs(1)),
+            );
+        });
+    }
+
+    #[test]
+    fn body_completion_finishes_on_trailers_even_when_is_end_stream_is_false() {
+        struct TrailersNeverEndStream {
+            emitted: bool,
+        }
+
+        impl Body for TrailersNeverEndStream {
+            type Data = Bytes;
+            type Error = crate::error::AioductError;
+
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                if !self.emitted {
+                    self.emitted = true;
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("x-checksum", http::HeaderValue::from_static("done"));
+                    Poll::Ready(Some(Ok(Frame::trailers(trailers))))
+                } else {
+                    Poll::Pending
+                }
+            }
+
+            fn is_end_stream(&self) -> bool {
+                false
+            }
+        }
+
+        FakeRuntime::enter(|rt| {
+            let clock = MonoClock::for_runtime::<FakeRuntime>();
+            let fb = FirstByte::with_clock(clock, Duration::from_secs(2));
+            let req = http::Request::new(crate::body::box_send_body(TrailersNeverEndStream {
+                emitted: false,
+            }));
+            let prepared = fb.prepare_for_mode::<crate::mode::SendMode>(req);
+            assert!(fb.deadline().is_none());
+
+            rt.advance(Duration::from_millis(500));
+            let emitted_at = clock.now();
+            let mut body = pin!(prepared.into_body());
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let frame = body.as_mut().poll_frame(&mut cx);
+            assert!(matches!(frame, Poll::Ready(Some(Ok(f))) if f.is_trailers()));
+            assert_eq!(
+                fb.deadline(),
+                Some(emitted_at.saturating_add(Duration::from_secs(2)))
             );
         });
     }

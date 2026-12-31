@@ -520,3 +520,53 @@ fn snapshot_bounds_buffered_frames_and_bytes_on_teardown() {
     assert!(wrapped3.is_end_stream());
     assert!(matches!(poll(&mut wrapped3), Poll::Ready(None)));
 }
+
+#[test]
+fn close_preserves_buffered_data_and_trailers_and_bounds_trailer_snapshot_bytes() {
+    let owners = ResponseOwners::default();
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert(
+        "x-checksum",
+        http::HeaderValue::from_static("sha256:snapshotted"),
+    );
+    let mut frames = VecDeque::from([
+        Frame::data(Bytes::from_static(b"hello")),
+        Frame::trailers(trailers),
+    ]);
+    let (test, dropped) = body(move || Poll::Ready(frames.pop_front().map(Ok)));
+    let mut wrapped = owners.register(test);
+    owners.close(cause());
+    assert!(dropped.load(Ordering::SeqCst));
+    assert!(!wrapped.is_end_stream());
+    // size_hint reflects DATA bytes only, excluding trailer metadata.
+    assert_eq!(wrapped.size_hint().exact(), Some(5));
+
+    let Poll::Ready(Some(Ok(data_frame))) = poll(&mut wrapped) else {
+        panic!("expected snapshotted DATA frame");
+    };
+    assert_eq!(data_frame.into_data().unwrap().as_ref(), b"hello");
+    assert!(!wrapped.is_end_stream());
+    assert_eq!(wrapped.size_hint().exact(), Some(0));
+
+    let Poll::Ready(Some(Ok(trailer_frame))) = poll(&mut wrapped) else {
+        panic!("expected snapshotted Trailers frame");
+    };
+    let received_trailers = trailer_frame.into_trailers().unwrap();
+    assert_eq!(received_trailers["x-checksum"], "sha256:snapshotted");
+    assert!(wrapped.is_end_stream());
+    assert!(matches!(poll(&mut wrapped), Poll::Ready(None)));
+
+    // Oversized trailer snapshot respects MAX_SNAPSHOT_BYTES.
+    let owners_big = ResponseOwners::default();
+    let mut oversized_trailers = http::HeaderMap::new();
+    let chunk_val = http::HeaderValue::from_bytes(&vec![b'a'; 64 * 1024]).unwrap();
+    for _ in 0..((MAX_SNAPSHOT_BYTES / (64 * 1024)) + 1) {
+        oversized_trailers.append("x-big", chunk_val.clone());
+    }
+    let mut big_frames = VecDeque::from([Frame::trailers(oversized_trailers)]);
+    let (test_big, dropped_big) = body(move || Poll::Ready(big_frames.pop_front().map(Ok)));
+    let mut wrapped_big = owners_big.register(test_big);
+    owners_big.close(cause());
+    assert!(dropped_big.load(Ordering::SeqCst));
+    assert_closed(&mut wrapped_big);
+}
