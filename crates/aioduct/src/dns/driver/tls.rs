@@ -2,7 +2,7 @@
 //! DNS-over-TLS (RFC 7858) and DNS-over-HTTPS (RFC 8484).
 //!
 //! Strictly `pub(crate)` / `pub(super)`: callers supply [`RustlsConnector`] on
-//! [`DnsResolver::with_tls`](crate::dns::DnsResolver::with_tls), and this module
+//! [`DnsResolverBuilder::tls`](crate::dns::DnsResolverBuilder::tls), and this module
 //! lazily derives ALPN-isolated `rustls::ClientConfig`s (`dot` for DoT;
 //! `h2`/`http/1.1` for DoH) while keeping plain UDP/TCP lookups free of TLS
 //! initialization cost.

@@ -311,13 +311,42 @@ pub(crate) struct ExchangeResponse {
     pub(crate) failed_server_attempts: Option<Box<[(NameServer, u8)]>>,
 }
 
+/// Dual monotonic timestamps separating per-lookup execution timers from
+/// persistent resolver store timestamps (`DnsCache`, `ServerTracker`).
+///
+/// - `execution` is anchored to the driving runtime/transport clock (`T::now()`)
+///   and governs overall deadlines, per-attempt deadlines, and measured RTTs.
+/// - `store` is anchored to the resolver's persistent clock domain
+///   (`MonoClock::system()` for `DnsResolver<SystemClock>`, or the shared
+///   runtime timeline for `DnsResolver<R>`) and governs `DnsCache` TTLs,
+///   `ServerTracker` backoff/SRTT/EDNS0 cooldowns, and emitted answer TTLs.
+///
+/// When a resolver is bound to a single runtime (`DnsResolver<R>`), both fields
+/// carry the exact same `MonoTime` sampled from one clock read ([`Self::same`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LookupTime {
+    pub(crate) execution: MonoTime,
+    pub(crate) store: MonoTime,
+}
+
+impl LookupTime {
+    /// Constructs a [`LookupTime`] where both execution and persistent store
+    /// share the same monotonic timestamp.
+    pub(crate) const fn same(now: MonoTime) -> Self {
+        Self {
+            execution: now,
+            store: now,
+        }
+    }
+}
+
 /// Action emitted by [`ExchangeMachine::start`] or
 /// [`ExchangeMachine::handle_event`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExchangeAction {
     /// Transmit raw DNS wire `packet` (unframed; stream drivers apply 2-byte
     /// TCP length framing) to `server` via `transport`, waiting until
-    /// `deadline`.
+    /// `deadline` (in the lookup's `execution` clock domain).
     SendQuery {
         server: NameServer,
         transport: QueryTransport,
@@ -337,7 +366,7 @@ pub(crate) enum ExchangeEvent<'a> {
         from: SocketAddr,
         transport: QueryTransportKind,
         packet: &'a [u8],
-        now: MonoTime,
+        now: LookupTime,
     },
     /// A DNS-over-HTTPS wire message arrived from `from` with an HTTP `Age`
     /// header value `age_secs` (RFC 8484 §5.1) at `now`.
@@ -345,7 +374,7 @@ pub(crate) enum ExchangeEvent<'a> {
         from: SocketAddr,
         packet: &'a [u8],
         age_secs: u32,
-        now: MonoTime,
+        now: LookupTime,
     },
     /// A Multicast DNS wire message arrived from `from` with resolved IPv6
     /// link-local interface `scope_id` (`0` if unavailable or ambiguous) at
@@ -354,16 +383,16 @@ pub(crate) enum ExchangeEvent<'a> {
         from: SocketAddr,
         scope_id: u32,
         packet: &'a [u8],
-        now: MonoTime,
+        now: LookupTime,
     },
     /// The active attempt deadline elapsed at `now`.
-    Timeout { now: MonoTime },
+    Timeout { now: LookupTime },
     /// A transport-layer error occurred for `(server, transport)` at `now`.
     TransportError {
         server: SocketAddr,
         transport: QueryTransportKind,
         error: DnsError,
-        now: MonoTime,
+        now: LookupTime,
     },
 }
 
@@ -470,7 +499,7 @@ impl ExchangeMachine {
         &mut self,
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
-        now: MonoTime,
+        now: LookupTime,
     ) -> ExchangeAction {
         if !matches!(self.state, MachineState::Idle) {
             return ExchangeAction::Complete(Err(DnsError::TimedOut));
@@ -478,11 +507,12 @@ impl ExchangeMachine {
         if self.servers.is_empty() {
             return self.finish_err(DnsError::NoNameServers);
         }
-        if self.is_deadline_expired(now) {
+        if self.is_deadline_expired(now.execution) {
             return self.finish_err(DnsError::TimedOut);
         }
 
-        self.server_order = tracker.select_order(&self.servers, self.config.options.rotate, now);
+        self.server_order =
+            tracker.select_order(&self.servers, self.config.options.rotate, now.store);
         self.round = 0;
         self.cursor = 0;
         self.dispatch_next_server(tracker, rng, now)
@@ -507,7 +537,7 @@ impl ExchangeMachine {
             ExchangeEvent::Timeout { now } => {
                 let server_idx = attempt.server_idx;
                 if attempt.transport != QueryTransport::Mdns {
-                    tracker.record_failure(&self.servers[server_idx], now);
+                    tracker.record_failure(&self.servers[server_idx], now.store);
                 }
                 self.record_attempt_failure(server_idx, DnsError::TimedOut);
                 Some(self.dispatch_next_server(tracker, rng, now))
@@ -518,7 +548,7 @@ impl ExchangeMachine {
                 error,
                 now,
             } => {
-                if self.is_deadline_expired(now) {
+                if self.is_deadline_expired(now.execution) {
                     return Some(self.finish_deadline_expired());
                 }
                 let server_idx = attempt.server_idx;
@@ -527,7 +557,7 @@ impl ExchangeMachine {
                     return None;
                 }
                 if attempt.transport != QueryTransport::Mdns {
-                    tracker.record_failure(&self.servers[server_idx], now);
+                    tracker.record_failure(&self.servers[server_idx], now.store);
                 }
                 self.record_attempt_failure(server_idx, error);
                 Some(self.dispatch_next_server(tracker, rng, now))
@@ -587,11 +617,11 @@ impl ExchangeMachine {
         transport: QueryTransportKind,
         packet: &[u8],
         age_secs: u32,
-        now: MonoTime,
+        now: LookupTime,
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
     ) -> Option<ExchangeAction> {
-        if self.is_deadline_expired(now) {
+        if self.is_deadline_expired(now.execution) {
             return Some(self.finish_deadline_expired());
         }
 
@@ -667,7 +697,7 @@ impl ExchangeMachine {
                 if attempt.transport.is_datagram() {
                     return None;
                 }
-                tracker.record_failure(&self.servers[server_idx], now);
+                tracker.record_failure(&self.servers[server_idx], now.store);
                 let failure = match wire_err {
                     DnsError::Wire(kind) => DnsError::MalformedResponse(kind),
                     other => other,
@@ -713,7 +743,7 @@ impl ExchangeMachine {
             if attempt.transport.is_datagram() {
                 return None;
             }
-            tracker.record_failure(&self.servers[server_idx], now);
+            tracker.record_failure(&self.servers[server_idx], now.store);
             self.record_attempt_failure(server_idx, mismatch);
             return Some(self.dispatch_next_server(tracker, rng, now));
         }
@@ -743,7 +773,7 @@ impl ExchangeMachine {
         let rcode = response.rcode();
 
         if is_mdns {
-            let rtt = now.saturating_duration_since(sent_at);
+            let rtt = now.execution.saturating_duration_since(sent_at);
             let negative = is_negative_response(
                 &response,
                 &self.name,
@@ -802,7 +832,7 @@ impl ExchangeMachine {
             //# Extended agents MUST be prepared for handling interactions with
             //# unextended clients in the face of new protocol elements and fall back
             //# gracefully to unextended DNS when needed.
-            tracker.record_edns0_failure(&self.servers[server_idx], now);
+            tracker.record_edns0_failure(&self.servers[server_idx], now.store);
             return Some(self.emit_transmission(
                 TransmissionPlan {
                     server_idx,
@@ -813,7 +843,7 @@ impl ExchangeMachine {
                     attempt_deadline,
                 },
                 rng,
-                now,
+                now.execution,
             ));
         }
 
@@ -823,7 +853,7 @@ impl ExchangeMachine {
         let rcode_allowed = matches!(rcode, Rcode::NoError | Rcode::NxDomain)
             || (self.config.dnssec_validating && rcode == Rcode::YxDomain);
         if !rcode_allowed {
-            tracker.record_failure(&self.servers[server_idx], now);
+            tracker.record_failure(&self.servers[server_idx], now.store);
             self.record_attempt_failure(
                 server_idx,
                 DnsError::ServerRcode {
@@ -848,7 +878,7 @@ impl ExchangeMachine {
                 let next_edns0 = self.config.dnssec_validating
                     || (edns0_used
                         && self.config.options.edns0
-                        && tracker.edns0_allowed(&self.servers[server_idx], now));
+                        && tracker.edns0_allowed(&self.servers[server_idx], now.store));
                 return Some(self.emit_transmission(
                     TransmissionPlan {
                         server_idx,
@@ -859,22 +889,22 @@ impl ExchangeMachine {
                         attempt_deadline,
                     },
                     rng,
-                    now,
+                    now.execution,
                 ));
             }
             if active_transport.is_stream() || tcp_fallback_used {
-                tracker.record_failure(&self.servers[server_idx], now);
+                tracker.record_failure(&self.servers[server_idx], now.store);
                 self.record_attempt_failure(server_idx, DnsError::TruncatedTcpResponse);
                 return Some(self.dispatch_next_server(tracker, rng, now));
             }
         }
 
-        let rtt = now.saturating_duration_since(sent_at);
+        let rtt = now.execution.saturating_duration_since(sent_at);
         // When DNSSEC validation is active, defer `record_success` until
         // `ValidatedExchange` verifies the response so a persistently `Bogus`
         // upstream never resets its exponential backoff or poisons SRTT.
         if !self.config.dnssec_validating {
-            tracker.record_success(&self.servers[server_idx], rtt, now);
+            tracker.record_success(&self.servers[server_idx], rtt, now.store);
         }
 
         let negative = is_negative_response(
@@ -915,9 +945,9 @@ impl ExchangeMachine {
         &mut self,
         tracker: &ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
-        now: MonoTime,
+        now: LookupTime,
     ) -> ExchangeAction {
-        if self.is_deadline_expired(now) {
+        if self.is_deadline_expired(now.execution) {
             return self.finish_deadline_expired();
         }
 
@@ -979,14 +1009,14 @@ impl ExchangeMachine {
         server_idx: usize,
         tracker: &ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
-        now: MonoTime,
+        now: LookupTime,
     ) -> ExchangeAction {
         let server = &self.servers[server_idx];
         let transport =
             QueryTransport::from_server(server, self.config.options.use_vc, self.config.wire_mode);
         let edns0_used = transport != QueryTransport::Mdns
             && (self.config.dnssec_validating
-                || (self.config.options.edns0 && tracker.edns0_allowed(server, now)));
+                || (self.config.options.edns0 && tracker.edns0_allowed(server, now.store)));
         let attempt_timeout = if transport == QueryTransport::Mdns {
             self.config
                 .options
@@ -995,7 +1025,8 @@ impl ExchangeMachine {
         } else {
             self.config.options.timeout
         };
-        let attempt_deadline = clamp_deadline(now.saturating_add(attempt_timeout), self.deadline);
+        let attempt_deadline =
+            clamp_deadline(now.execution.saturating_add(attempt_timeout), self.deadline);
         self.emit_transmission(
             TransmissionPlan {
                 server_idx,
@@ -1006,7 +1037,7 @@ impl ExchangeMachine {
                 attempt_deadline,
             },
             rng,
-            now,
+            now.execution,
         )
     }
 
@@ -1562,7 +1593,7 @@ mod tests {
         );
 
         let (server, transport, packet, deadline) =
-            expect_send(machine.start(&mut tracker, &mut rng, t0));
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(server, s1);
         assert_eq!(transport, QueryTransport::Udp);
         assert_eq!(deadline, t0.plus(Duration::from_secs(5)));
@@ -1596,7 +1627,7 @@ mod tests {
                     from: s1.addr,
                     transport: QueryTransportKind::Udp,
                     packet: &reply,
-                    now: t1,
+                    now: LookupTime::same(t1),
                 },
                 &mut tracker,
                 &mut rng,
@@ -1647,7 +1678,8 @@ mod tests {
             None,
         );
 
-        let (_, transport, packet, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (_, transport, packet, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(transport, QueryTransport::Tcp);
 
         let reply = build_matching_response(
@@ -1665,7 +1697,7 @@ mod tests {
                         from: s_udp.addr,
                         transport: QueryTransportKind::Tcp,
                         packet: &reply,
-                        now: t0.plus(Duration::from_millis(12)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(12))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -1685,7 +1717,8 @@ mod tests {
             ExchangeConfig::default(),
             None,
         );
-        let (_, transport2, _, _) = expect_send(tcp_machine.start(&mut tracker, &mut rng, t0));
+        let (_, transport2, _, _) =
+            expect_send(tcp_machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(transport2, QueryTransport::Tcp);
     }
 
@@ -1716,7 +1749,7 @@ mod tests {
         );
 
         let (_, transport1, pkt1, deadline1) =
-            expect_send(machine.start(&mut tracker, &mut rng, t0));
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(transport1, QueryTransport::Udp);
         assert_eq!(deadline1, t0.plus(Duration::from_secs(3)));
         let q1 = decode_message(&pkt1, WireMode::Unicast).unwrap();
@@ -1738,7 +1771,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &tc_reply,
-                        now: t1,
+                        now: LookupTime::same(t1),
                     },
                     &mut tracker,
                     &mut rng,
@@ -1771,7 +1804,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &late_udp,
-                        now: t1.plus(Duration::from_millis(5)),
+                        now: LookupTime::same(t1.plus(Duration::from_millis(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -1799,7 +1832,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Tcp,
                         packet: &tcp_reply,
-                        now: t2,
+                        now: LookupTime::same(t2),
                     },
                     &mut tracker,
                     &mut rng,
@@ -1833,7 +1866,8 @@ mod tests {
             None,
         );
 
-        let (_, _, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (_, _, pkt1, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let udp_tc =
             build_matching_response(&pkt1, Rcode::NoError, true, Vec::new(), Vec::new(), None);
         let (_, transport2, pkt2, _) = expect_send(
@@ -1843,7 +1877,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &udp_tc,
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -1862,7 +1896,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Tcp,
                         packet: &tcp_tc,
-                        now: t0.plus(Duration::from_millis(20)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(20))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -1883,7 +1917,7 @@ mod tests {
                         from: s2.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &s2_udp_tc,
-                        now: t0.plus(Duration::from_millis(30)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(30))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -1899,7 +1933,7 @@ mod tests {
                         from: s2.addr,
                         transport: QueryTransportKind::Tcp,
                         packet: &s2_tcp_tc,
-                        now: t0.plus(Duration::from_millis(40)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(40))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -1940,7 +1974,8 @@ mod tests {
                 None,
             );
 
-            let (_, _, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+            let (_, _, pkt1, _) =
+                expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
             let q1 = decode_message(&pkt1, WireMode::Unicast).unwrap();
             assert!(q1.edns.is_some());
 
@@ -1966,7 +2001,7 @@ mod tests {
                             from: s1.addr,
                             transport: QueryTransportKind::Udp,
                             packet: &reject_pkt,
-                            now: t1,
+                            now: LookupTime::same(t1),
                         },
                         &mut tracker,
                         &mut rng,
@@ -2001,7 +2036,7 @@ mod tests {
                             from: s1.addr,
                             transport: QueryTransportKind::Udp,
                             packet: &ok_pkt,
-                            now: t1.plus(Duration::from_millis(15)),
+                            now: LookupTime::same(t1.plus(Duration::from_millis(15))),
                         },
                         &mut tracker,
                         &mut rng,
@@ -2020,8 +2055,11 @@ mod tests {
                 ExchangeConfig::default(),
                 None,
             );
-            let (_, _, pkt3, _) =
-                expect_send(m2.start(&mut tracker, &mut rng, t1.plus(Duration::from_secs(60))));
+            let (_, _, pkt3, _) = expect_send(m2.start(
+                &mut tracker,
+                &mut rng,
+                LookupTime::same(t1.plus(Duration::from_secs(60))),
+            ));
             let q3 = decode_message(&pkt3, WireMode::Unicast).unwrap();
             assert!(q3.edns.is_none());
 
@@ -2037,7 +2075,7 @@ mod tests {
             let (_, _, pkt4, _) = expect_send(m3.start(
                 &mut tracker,
                 &mut rng,
-                t1.plus(DEFAULT_EDNS0_DISABLE_DURATION),
+                LookupTime::same(t1.plus(DEFAULT_EDNS0_DISABLE_DURATION)),
             ));
             let q4 = decode_message(&pkt4, WireMode::Unicast).unwrap();
             assert!(q4.edns.is_some());
@@ -2063,7 +2101,8 @@ mod tests {
             None,
         );
 
-        let (_, _, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (_, _, pkt1, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let formerr1 =
             build_matching_response(&pkt1, Rcode::FormErr, false, Vec::new(), Vec::new(), None);
         let (_, _, pkt2, _) = expect_send(
@@ -2073,7 +2112,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &formerr1,
-                        now: t0.plus(Duration::from_millis(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2090,7 +2129,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &formerr2,
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2149,7 +2188,8 @@ mod tests {
             None,
         );
 
-        let (_, _, pkt, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (_, _, pkt, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let query = decode_message(&pkt, WireMode::Unicast).unwrap();
         let genuine_reply = build_matching_response(
             &pkt,
@@ -2174,7 +2214,7 @@ mod tests {
                         from: "8.8.8.8:53".parse().unwrap(),
                         transport: QueryTransportKind::Udp,
                         packet: &genuine_reply,
-                        now: t_spoof,
+                        now: LookupTime::same(t_spoof),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2190,7 +2230,7 @@ mod tests {
                         from: "1.1.1.1:5353".parse().unwrap(),
                         transport: QueryTransportKind::Udp,
                         packet: &genuine_reply,
-                        now: t_spoof,
+                        now: LookupTime::same(t_spoof),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2209,7 +2249,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &bad_id_pkt,
-                        now: t_spoof,
+                        now: LookupTime::same(t_spoof),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2228,7 +2268,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &qr0_pkt,
-                        now: t_spoof,
+                        now: LookupTime::same(t_spoof),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2247,7 +2287,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &bad_opcode_pkt,
-                        now: t_spoof,
+                        now: LookupTime::same(t_spoof),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2266,7 +2306,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &bad_qd_pkt,
-                        now: t_spoof,
+                        now: LookupTime::same(t_spoof),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2285,7 +2325,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &bad_qname_pkt,
-                        now: t_spoof,
+                        now: LookupTime::same(t_spoof),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2306,7 +2346,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &bad_case_pkt,
-                        now: t_spoof,
+                        now: LookupTime::same(t_spoof),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2325,7 +2365,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &bad_qtype_pkt,
-                        now: t_spoof,
+                        now: LookupTime::same(t_spoof),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2344,7 +2384,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &bad_qclass_pkt,
-                        now: t_spoof,
+                        now: LookupTime::same(t_spoof),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2360,7 +2400,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &[0xDE, 0xAD, 0xBE, 0xEF],
-                        now: t_spoof,
+                        now: LookupTime::same(t_spoof),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2379,7 +2419,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &genuine_reply,
-                        now: t0.plus(Duration::from_millis(18)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(18))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2416,7 +2456,8 @@ mod tests {
             None,
         );
 
-        let (server1, transport1, _, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (server1, transport1, _, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(server1, s1);
         assert_eq!(transport1, QueryTransport::Tcp);
 
@@ -2428,7 +2469,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Tcp,
                         packet: &[0x01, 0x02],
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2460,7 +2501,7 @@ mod tests {
                         from: s2.addr,
                         transport: QueryTransportKind::DoT,
                         packet: &bad_reply_pkt,
-                        now: t0.plus(Duration::from_millis(20)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(20))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2508,7 +2549,8 @@ mod tests {
         );
 
         // Round 0, Server 1 -> SERVFAIL.
-        let (srv, _, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (srv, _, pkt1, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(srv, s1);
         let servfail =
             build_matching_response(&pkt1, Rcode::ServFail, false, Vec::new(), Vec::new(), None);
@@ -2519,7 +2561,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &servfail,
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2538,7 +2580,7 @@ mod tests {
                         from: s2.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &refused,
-                        now: t0.plus(Duration::from_millis(20)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(20))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2552,7 +2594,7 @@ mod tests {
             machine
                 .handle_event(
                     ExchangeEvent::Timeout {
-                        now: t0.plus(Duration::from_secs(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_secs(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2573,9 +2615,10 @@ mod tests {
                             os_code: None,
                             message: "stale".to_owned(),
                         },
-                        now: t0
-                            .plus(Duration::from_secs(5))
-                            .plus(Duration::from_millis(5)),
+                        now: LookupTime::same(
+                            t0.plus(Duration::from_secs(5))
+                                .plus(Duration::from_millis(5))
+                        ),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2602,9 +2645,10 @@ mod tests {
                         from: s2.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &ok,
-                        now: t0
-                            .plus(Duration::from_secs(5))
-                            .plus(Duration::from_millis(30)),
+                        now: LookupTime::same(
+                            t0.plus(Duration::from_secs(5))
+                                .plus(Duration::from_millis(30)),
+                        ),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2648,14 +2692,15 @@ mod tests {
             None,
         );
 
-        let (srv, _, _, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (srv, _, _, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(srv, s1);
 
         let err = expect_complete(
             machine
                 .handle_event(
                     ExchangeEvent::Timeout {
-                        now: t0.plus(Duration::from_secs(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_secs(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2687,7 +2732,7 @@ mod tests {
             cfg,
             None,
         );
-        let _ = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let _ = expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
 
         let err = expect_complete(
             machine
@@ -2700,7 +2745,7 @@ mod tests {
                             os_code: None,
                             message: "network unreachable".to_owned(),
                         },
-                        now: t0.plus(Duration::from_millis(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2746,7 +2791,7 @@ mod tests {
             cfg,
             None,
         );
-        let _ = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let _ = expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let err = expect_complete(
             machine
                 .handle_event(
@@ -2758,7 +2803,7 @@ mod tests {
                             os_code: Some(60),
                             message: "connect timed out".to_owned(),
                         },
-                        now: t0.plus(Duration::from_millis(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2794,7 +2839,7 @@ mod tests {
             Some(t0),
         );
         assert!(matches!(
-            expect_complete(expired.start(&mut tracker, &mut rng, t0)),
+            expect_complete(expired.start(&mut tracker, &mut rng, LookupTime::same(t0))),
             Err(DnsError::TimedOut)
         ));
         assert!(expired.is_complete());
@@ -2809,14 +2854,17 @@ mod tests {
             ExchangeConfig::default(),
             Some(overall),
         );
-        let (_, _, _, deadline1) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (_, _, _, deadline1) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(deadline1, overall);
 
         // Timeout at overall deadline completes with TimedOut without starting s2.
         let err = expect_complete(
             machine
                 .handle_event(
-                    ExchangeEvent::Timeout { now: overall },
+                    ExchangeEvent::Timeout {
+                        now: LookupTime::same(overall),
+                    },
                     &mut tracker,
                     &mut rng,
                 )
@@ -2846,7 +2894,8 @@ mod tests {
             None,
         );
 
-        let (srv1, _, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (srv1, _, pkt1, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(srv1, s1);
 
         // s1 returns untrusted NXDOMAIN -> records RTT/success, continues to s2.
@@ -2865,7 +2914,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &nx,
-                        now: t0.plus(Duration::from_millis(8)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(8))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2898,7 +2947,7 @@ mod tests {
                         from: s2.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &positive,
-                        now: t0.plus(Duration::from_millis(25)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(25))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -2931,7 +2980,7 @@ mod tests {
             cfg.clone(),
             None,
         );
-        let (_, _, pkt1, _) = expect_send(m1.start(&mut tracker, &mut rng, t0));
+        let (_, _, pkt1, _) = expect_send(m1.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let nodata_s1 = build_matching_response(
             &pkt1,
             Rcode::NoError,
@@ -2946,7 +2995,7 @@ mod tests {
                     from: s1.addr,
                     transport: QueryTransportKind::Udp,
                     packet: &nodata_s1,
-                    now: t0.plus(Duration::from_millis(5)),
+                    now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                 },
                 &mut tracker,
                 &mut rng,
@@ -2963,7 +3012,7 @@ mod tests {
                     from: s2.addr,
                     transport: QueryTransportKind::Udp,
                     packet: &servfail_s2,
-                    now: t0.plus(Duration::from_millis(12)),
+                    now: LookupTime::same(t0.plus(Duration::from_millis(12))),
                 },
                 &mut tracker,
                 &mut rng,
@@ -2989,7 +3038,7 @@ mod tests {
             cfg2,
             None,
         );
-        let (_, _, pkt_a, _) = expect_send(m2.start(&mut tracker2, &mut rng, t0));
+        let (_, _, pkt_a, _) = expect_send(m2.start(&mut tracker2, &mut rng, LookupTime::same(t0)));
         let nx_s1 =
             build_matching_response(&pkt_a, Rcode::NxDomain, false, Vec::new(), Vec::new(), None);
         let (srv_b, _, pkt_b, _) = expect_send(
@@ -2998,7 +3047,7 @@ mod tests {
                     from: s1.addr,
                     transport: QueryTransportKind::Udp,
                     packet: &nx_s1,
-                    now: t0.plus(Duration::from_millis(6)),
+                    now: LookupTime::same(t0.plus(Duration::from_millis(6))),
                 },
                 &mut tracker2,
                 &mut rng,
@@ -3014,7 +3063,7 @@ mod tests {
                     from: s2.addr,
                     transport: QueryTransportKind::Udp,
                     packet: &nodata_s2,
-                    now: t0.plus(Duration::from_millis(14)),
+                    now: LookupTime::same(t0.plus(Duration::from_millis(14))),
                 },
                 &mut tracker2,
                 &mut rng,
@@ -3044,7 +3093,7 @@ mod tests {
             ExchangeConfig::default(),
             None,
         );
-        let (_, _, pkt1, _) = expect_send(m1.start(&mut tracker, &mut rng, t0));
+        let (_, _, pkt1, _) = expect_send(m1.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let nx =
             build_matching_response(&pkt1, Rcode::NxDomain, false, Vec::new(), Vec::new(), None);
         let resp1 = expect_complete(
@@ -3053,7 +3102,7 @@ mod tests {
                     from: trusted_s1.addr,
                     transport: QueryTransportKind::Udp,
                     packet: &nx,
-                    now: t0.plus(Duration::from_millis(9)),
+                    now: LookupTime::same(t0.plus(Duration::from_millis(9))),
                 },
                 &mut tracker,
                 &mut rng,
@@ -3074,7 +3123,7 @@ mod tests {
             ExchangeConfig::default(),
             None,
         );
-        let (_, _, pkt2, _) = expect_send(m2.start(&mut tracker, &mut rng, t0));
+        let (_, _, pkt2, _) = expect_send(m2.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let cname_reply = build_matching_response(
             &pkt2,
             Rcode::NoError,
@@ -3089,7 +3138,7 @@ mod tests {
                     from: untrusted_s1.addr,
                     transport: QueryTransportKind::Udp,
                     packet: &cname_reply,
-                    now: t0.plus(Duration::from_millis(11)),
+                    now: LookupTime::same(t0.plus(Duration::from_millis(11))),
                 },
                 &mut tracker,
                 &mut rng,
@@ -3140,7 +3189,8 @@ mod tests {
             None,
         );
 
-        let (_, t1, _, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (_, t1, _, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(
             t1,
             QueryTransport::DoT {
@@ -3155,7 +3205,7 @@ mod tests {
                         server: servers[0].addr,
                         transport: QueryTransportKind::DoT,
                         error: DnsError::UnsupportedTransport,
-                        now: t0.plus(Duration::from_millis(1)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(1))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3171,7 +3221,7 @@ mod tests {
                         server: servers[1].addr,
                         transport: QueryTransportKind::DoH,
                         error: DnsError::UnsupportedTransport,
-                        now: t0.plus(Duration::from_millis(2)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(2))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3210,7 +3260,7 @@ mod tests {
                         from: servers[2].addr,
                         transport: QueryTransportKind::DoQ,
                         packet: &doq_reply,
-                        now: t0.plus(Duration::from_millis(15)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(15))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3234,7 +3284,8 @@ mod tests {
             mdns_cfg,
             None,
         );
-        let (_, t_mdns, _, _) = expect_send(mdns_machine.start(&mut tracker, &mut rng, t0));
+        let (_, t_mdns, _, _) =
+            expect_send(mdns_machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(t_mdns, QueryTransport::Mdns);
     }
 
@@ -3253,7 +3304,7 @@ mod tests {
             None,
         );
         assert!(matches!(
-            expect_complete(empty.start(&mut tracker, &mut rng, t0)),
+            expect_complete(empty.start(&mut tracker, &mut rng, LookupTime::same(t0))),
             Err(DnsError::NoNameServers)
         ));
         assert!(empty.is_complete());
@@ -3263,7 +3314,7 @@ mod tests {
             empty
                 .handle_event(
                     ExchangeEvent::Timeout {
-                        now: t0.plus(Duration::from_secs(1)),
+                        now: LookupTime::same(t0.plus(Duration::from_secs(1))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3277,7 +3328,7 @@ mod tests {
                         from: "1.1.1.1:53".parse().unwrap(),
                         transport: QueryTransportKind::Udp,
                         packet: &[0u8; 12],
-                        now: t0.plus(Duration::from_secs(1)),
+                        now: LookupTime::same(t0.plus(Duration::from_secs(1))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3291,7 +3342,7 @@ mod tests {
                         server: "1.1.1.1:53".parse().unwrap(),
                         transport: QueryTransportKind::Udp,
                         error: DnsError::UnexpectedEof,
-                        now: t0.plus(Duration::from_secs(1)),
+                        now: LookupTime::same(t0.plus(Duration::from_secs(1))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3324,7 +3375,8 @@ mod tests {
                 cfg.clone(),
                 None,
             );
-            let (server, _, _, _) = expect_send(m.start(&mut tracker, &mut rng, t0));
+            let (server, _, _, _) =
+                expect_send(m.start(&mut tracker, &mut rng, LookupTime::same(t0)));
             first_servers.push(server.addr);
         }
 
@@ -3356,7 +3408,8 @@ mod tests {
         );
 
         // 1. Initial UDP + EDNS0 -> FORMERR.
-        let (_, tr1, pkt1, d1) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (_, tr1, pkt1, d1) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(tr1, QueryTransport::Udp);
         let q1 = decode_message(&pkt1, WireMode::Unicast).unwrap();
         assert!(q1.edns.is_some());
@@ -3370,7 +3423,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &formerr,
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3393,7 +3446,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &truncated,
-                        now: t0.plus(Duration::from_millis(20)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(20))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3427,7 +3480,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Tcp,
                         packet: &answer,
-                        now: t0.plus(Duration::from_millis(45)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(45))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3465,7 +3518,8 @@ mod tests {
             None,
         );
 
-        let (_, tr1, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (_, tr1, pkt1, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(tr1, QueryTransport::Tcp);
         let q1 = decode_message(&pkt1, WireMode::Unicast).unwrap();
         assert!(q1.edns.is_none());
@@ -3479,7 +3533,7 @@ mod tests {
                         server: s1.addr,
                         transport: QueryTransportKind::Tcp,
                         error: DnsError::Framing(crate::dns::DnsFramingKind::ZeroLengthFrame),
-                        now: t0.plus(Duration::from_millis(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3498,7 +3552,7 @@ mod tests {
                         from: s2.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &formerr,
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3538,7 +3592,8 @@ mod tests {
             None,
         );
 
-        let (_, _, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (_, _, pkt1, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         // s1 returns NOERROR containing only an unrelated-owner A record -> treated as NODATA.
         let unrelated = Record::new(
             Name::from_ascii("other.example.com.").unwrap(),
@@ -3561,7 +3616,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &nodata_unrelated,
-                        now: t0.plus(Duration::from_millis(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3575,7 +3630,7 @@ mod tests {
             machine
                 .handle_event(
                     ExchangeEvent::Timeout {
-                        now: t0.plus(Duration::from_secs(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_secs(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3603,9 +3658,10 @@ mod tests {
                         from: s2.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &positive,
-                        now: t0
-                            .plus(Duration::from_secs(5))
-                            .plus(Duration::from_millis(20)),
+                        now: LookupTime::same(
+                            t0.plus(Duration::from_secs(5))
+                                .plus(Duration::from_millis(20)),
+                        ),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3632,7 +3688,7 @@ mod tests {
             ExchangeConfig::default(),
             Some(overall),
         );
-        let (_, _, pkt, _) = expect_send(m1.start(&mut tracker, &mut rng, t0));
+        let (_, _, pkt, _) = expect_send(m1.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let ok = build_matching_response(
             &pkt,
             Rcode::NoError,
@@ -3647,7 +3703,7 @@ mod tests {
                     from: s1.addr,
                     transport: QueryTransportKind::Udp,
                     packet: &ok,
-                    now: overall,
+                    now: LookupTime::same(overall),
                 },
                 &mut tracker,
                 &mut rng,
@@ -3668,14 +3724,14 @@ mod tests {
             ExchangeConfig::default(),
             Some(overall),
         );
-        let _ = expect_send(m2.start(&mut tracker, &mut rng, t0));
+        let _ = expect_send(m2.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let err2 = expect_complete(
             m2.handle_event(
                 ExchangeEvent::TransportError {
                     server: s1.addr,
                     transport: QueryTransportKind::Udp,
                     error: DnsError::UnexpectedEof,
-                    now: overall,
+                    now: LookupTime::same(overall),
                 },
                 &mut tracker,
                 &mut rng,
@@ -3710,7 +3766,8 @@ mod tests {
             None,
         );
 
-        let (_, _, pkt, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (_, _, pkt, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let base_reply = build_matching_response(
             &pkt,
             Rcode::NoError,
@@ -3731,7 +3788,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &wrong_qname_pkt,
-                        now: t0.plus(Duration::from_millis(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3751,7 +3808,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &wrong_qtype_pkt,
-                        now: t0.plus(Duration::from_millis(6)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(6))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3771,7 +3828,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &wrong_qclass_pkt,
-                        now: t0.plus(Duration::from_millis(7)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(7))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3791,7 +3848,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &lower_qname_pkt,
-                        now: t0.plus(Duration::from_millis(12)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(12))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3821,7 +3878,8 @@ mod tests {
             Some(overall),
         );
 
-        let (_, _, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (_, _, pkt1, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let nx_s1 = build_matching_response(
             &pkt1,
             Rcode::NxDomain,
@@ -3837,7 +3895,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &nx_s1,
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3851,7 +3909,9 @@ mod tests {
         let resp = expect_complete(
             machine
                 .handle_event(
-                    ExchangeEvent::Timeout { now: overall },
+                    ExchangeEvent::Timeout {
+                        now: LookupTime::same(overall),
+                    },
                     &mut tracker,
                     &mut rng,
                 )
@@ -3903,7 +3963,8 @@ mod tests {
             cfg.clone(),
             None,
         );
-        let (_, transport, pkt, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (_, transport, pkt, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert!(matches!(transport, QueryTransport::DoH { .. }));
         let decoded_q = decode_message(&pkt, WireMode::Unicast).unwrap();
         assert_eq!(decoded_q.header.id, 0);
@@ -3928,7 +3989,7 @@ mod tests {
                         from: doh.addr,
                         packet: &reply,
                         age_secs: 250,
-                        now: t0.plus(Duration::from_millis(12)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(12))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3947,7 +4008,8 @@ mod tests {
             cfg,
             None,
         );
-        let (_, _, neg_pkt, _) = expect_send(neg_machine.start(&mut tracker, &mut rng, t0));
+        let (_, _, neg_pkt, _) =
+            expect_send(neg_machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let neg_reply = build_matching_response(
             &neg_pkt,
             Rcode::NxDomain,
@@ -3963,7 +4025,7 @@ mod tests {
                         from: doh.addr,
                         packet: &neg_reply,
                         age_secs: 50,
-                        now: t0.plus(Duration::from_millis(15)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(15))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -3992,7 +4054,8 @@ mod tests {
             case_cfg.clone(),
             None,
         );
-        let (_, _, case_pkt, _) = expect_send(case_machine.start(&mut tracker, &mut rng, t0));
+        let (_, _, case_pkt, _) =
+            expect_send(case_machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let mut case_msg = decode_message(&case_pkt, WireMode::Unicast).unwrap();
         case_msg.header.qr = true;
         case_msg.header.ra = true;
@@ -4011,7 +4074,7 @@ mod tests {
                         from: doh.addr,
                         packet: &case_wire,
                         age_secs: 0,
-                        now: t0.plus(Duration::from_millis(20)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(20))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -4075,7 +4138,8 @@ mod tests {
                 case_cfg.clone(),
                 None,
             );
-            let (_, _, qp, _) = expect_send(m.start(&mut local_tracker, &mut rng, t0));
+            let (_, _, qp, _) =
+                expect_send(m.start(&mut local_tracker, &mut rng, LookupTime::same(t0)));
             let mut bad = decode_message(&qp, WireMode::Unicast).unwrap();
             bad.header.qr = true;
             bad.header.ra = true;
@@ -4087,7 +4151,7 @@ mod tests {
                         from: doh.addr,
                         packet: &bad_wire,
                         age_secs: 0,
-                        now: t0.plus(Duration::from_millis(25)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(25))),
                     },
                     &mut local_tracker,
                     &mut rng,
@@ -4183,7 +4247,8 @@ mod tests {
                 cfg.clone(),
                 None,
             );
-            let (_, _, qp, _) = expect_send(single.start(&mut tracker_single, &mut rng, t0));
+            let (_, _, qp, _) =
+                expect_send(single.start(&mut tracker_single, &mut rng, LookupTime::same(t0)));
             let mut bad = decode_message(&qp, WireMode::Unicast).unwrap();
             bad.header.qr = true;
             bad.header.ra = true;
@@ -4196,7 +4261,7 @@ mod tests {
                             from: dot_primary.addr,
                             transport: QueryTransportKind::DoT,
                             packet: &bad_wire,
-                            now: t0.plus(Duration::from_millis(5)),
+                            now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                         },
                         &mut tracker_single,
                         &mut rng,
@@ -4224,7 +4289,8 @@ mod tests {
                 cfg.clone(),
                 None,
             );
-            let (_, _, qp2, _) = expect_send(multi.start(&mut tracker_failover, &mut rng, t0));
+            let (_, _, qp2, _) =
+                expect_send(multi.start(&mut tracker_failover, &mut rng, LookupTime::same(t0)));
             let mut bad2 = decode_message(&qp2, WireMode::Unicast).unwrap();
             bad2.header.qr = true;
             bad2.header.ra = true;
@@ -4237,7 +4303,7 @@ mod tests {
                             from: dot_primary.addr,
                             transport: QueryTransportKind::DoT,
                             packet: &bad_wire2,
-                            now: t0.plus(Duration::from_millis(5)),
+                            now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                         },
                         &mut tracker_failover,
                         &mut rng,
@@ -4289,7 +4355,8 @@ mod tests {
             None,
         );
 
-        let (s1, t1, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (s1, t1, pkt1, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(s1, dot);
         assert!(matches!(t1, QueryTransport::DoT { .. }));
 
@@ -4303,7 +4370,7 @@ mod tests {
                         from: dot.addr,
                         transport: QueryTransportKind::DoT,
                         packet: &tc_dot,
-                        now: t0.plus(Duration::from_millis(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -4324,7 +4391,7 @@ mod tests {
                         from: doh.addr,
                         packet: &tc_doh,
                         age_secs: 0,
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -4350,7 +4417,7 @@ mod tests {
             cfg,
             None,
         );
-        let _ = expect_send(m2.start(&mut tracker2, &mut rng, t0));
+        let _ = expect_send(m2.start(&mut tracker2, &mut rng, LookupTime::same(t0)));
         let (next_srv, next_tr, _, _) = expect_send(
             m2.handle_event(
                 ExchangeEvent::TransportError {
@@ -4360,7 +4427,7 @@ mod tests {
                         kind: crate::dns::DnsTlsKind::Certificate,
                         message: "certificate verify failed".to_owned(),
                     },
-                    now: t0.plus(Duration::from_millis(4)),
+                    now: LookupTime::same(t0.plus(Duration::from_millis(4))),
                 },
                 &mut tracker2,
                 &mut rng,
@@ -4380,7 +4447,7 @@ mod tests {
                         kind: crate::dns::DnsHttpKind::UnexpectedStatus { status: 503 },
                         message: "upstream unavailable".to_owned(),
                     },
-                    now: t0.plus(Duration::from_millis(9)),
+                    now: LookupTime::same(t0.plus(Duration::from_millis(9))),
                 },
                 &mut tracker2,
                 &mut rng,
@@ -4444,7 +4511,9 @@ mod tests {
             ExchangeConfig::default(),
             None,
         );
-        let err1 = expect_complete(m1.start(&mut tracker, &mut rng_txid_fail, t0)).unwrap_err();
+        let err1 =
+            expect_complete(m1.start(&mut tracker, &mut rng_txid_fail, LookupTime::same(t0)))
+                .unwrap_err();
         assert_eq!(
             err1,
             DnsError::Entropy {
@@ -4464,7 +4533,9 @@ mod tests {
             ExchangeConfig::default(),
             None,
         );
-        let err2 = expect_complete(m2.start(&mut tracker, &mut rng_0x20_fail, t0)).unwrap_err();
+        let err2 =
+            expect_complete(m2.start(&mut tracker, &mut rng_0x20_fail, LookupTime::same(t0)))
+                .unwrap_err();
         assert_eq!(
             err2,
             DnsError::Entropy {
@@ -4493,7 +4564,8 @@ mod tests {
             ExchangeConfig::default(),
             None,
         );
-        let (_, _, pkt, _) = expect_send(m_doq.start(&mut tracker, &mut rng_zero, t0));
+        let (_, _, pkt, _) =
+            expect_send(m_doq.start(&mut tracker, &mut rng_zero, LookupTime::same(t0)));
         let decoded = decode_message(&pkt, WireMode::Unicast).unwrap();
         assert_eq!(decoded.header.id, 0);
         assert!(decoded.questions[0].qname.eq_exact_case(&example_name()));
@@ -4521,7 +4593,8 @@ mod tests {
             cfg.clone(),
             None,
         );
-        let (srv1, transport1, _, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (srv1, transport1, _, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(srv1.addr, encrypted_server.addr);
         assert!(matches!(transport1, QueryTransport::DoQ { .. }));
 
@@ -4536,7 +4609,7 @@ mod tests {
                             kind: crate::dns::DnsTlsKind::Handshake,
                             message: "cert verify failed".to_owned(),
                         },
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -4557,7 +4630,7 @@ mod tests {
                         from: udp_server.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &refused_pkt,
-                        now: t0.plus(Duration::from_millis(20)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(20))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -4581,7 +4654,8 @@ mod tests {
             cfg.clone(),
             None,
         );
-        let (_, _, pkt_edns, _) = expect_send(single_enc.start(&mut tracker2, &mut rng, t0));
+        let (_, _, pkt_edns, _) =
+            expect_send(single_enc.start(&mut tracker2, &mut rng, LookupTime::same(t0)));
         let notimp1 = build_matching_response(
             &pkt_edns,
             Rcode::NotImp,
@@ -4597,7 +4671,7 @@ mod tests {
                         from: encrypted_server.addr,
                         transport: QueryTransportKind::DoQ,
                         packet: &notimp1,
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker2,
                     &mut rng,
@@ -4619,7 +4693,7 @@ mod tests {
                         from: encrypted_server.addr,
                         transport: QueryTransportKind::DoQ,
                         packet: &notimp2,
-                        now: t0.plus(Duration::from_millis(20)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(20))),
                     },
                     &mut tracker2,
                     &mut rng,
@@ -4644,7 +4718,8 @@ mod tests {
             cfg.clone(),
             None,
         );
-        let (srv_u, _, pkt_u, _) = expect_send(mixed_untrusted.start(&mut tracker3, &mut rng, t0));
+        let (srv_u, _, pkt_u, _) =
+            expect_send(mixed_untrusted.start(&mut tracker3, &mut rng, LookupTime::same(t0)));
         assert_eq!(srv_u.addr, untrusted_udp.addr);
         let nxdomain =
             build_matching_response(&pkt_u, Rcode::NxDomain, false, Vec::new(), Vec::new(), None);
@@ -4655,7 +4730,7 @@ mod tests {
                         from: untrusted_udp.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &nxdomain,
-                        now: t0.plus(Duration::from_millis(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                     },
                     &mut tracker3,
                     &mut rng,
@@ -4673,7 +4748,7 @@ mod tests {
                             kind: crate::dns::DnsTlsKind::Handshake,
                             message: "bad cert".to_owned(),
                         },
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker3,
                     &mut rng,
@@ -4698,7 +4773,8 @@ mod tests {
             cfg,
             Some(deadline),
         );
-        let (_, _, pkt_u2, _) = expect_send(deadline_mixed.start(&mut tracker4, &mut rng, t0));
+        let (_, _, pkt_u2, _) =
+            expect_send(deadline_mixed.start(&mut tracker4, &mut rng, LookupTime::same(t0)));
         let nx2 = build_matching_response(
             &pkt_u2,
             Rcode::NxDomain,
@@ -4714,7 +4790,7 @@ mod tests {
                         from: untrusted_udp.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &nx2,
-                        now: t0.plus(Duration::from_millis(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                     },
                     &mut tracker4,
                     &mut rng,
@@ -4732,7 +4808,7 @@ mod tests {
                             kind: crate::dns::DnsTlsKind::Handshake,
                             message: "bad cert at deadline".to_owned(),
                         },
-                        now: deadline,
+                        now: LookupTime::same(deadline),
                     },
                     &mut tracker4,
                     &mut rng,
@@ -4766,7 +4842,8 @@ mod tests {
             ExchangeConfig::default(),
             Some(MonoTime::ZERO.plus(Duration::from_secs(5))),
         );
-        let (_, _, packet, deadline) = expect_send(machine.start(&mut tracker, &mut rng, sent_at));
+        let (_, _, packet, deadline) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(sent_at)));
         assert_eq!(deadline, sent_at.plus(Duration::from_secs(5)));
         let query = decode_message(&packet, WireMode::Unicast).unwrap();
         let reply = build_matching_response(
@@ -4788,7 +4865,7 @@ mod tests {
                         from: server.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &reply,
-                        now: recv_at,
+                        now: LookupTime::same(recv_at),
                     },
                     &mut tracker,
                     &mut rng,
@@ -4813,7 +4890,8 @@ mod tests {
             ExchangeConfig::default(),
             None,
         );
-        let (_, _, _, clamped_dl) = expect_send(m_clamp.start(&mut tracker, &mut rng, near_max));
+        let (_, _, _, clamped_dl) =
+            expect_send(m_clamp.start(&mut tracker, &mut rng, LookupTime::same(near_max)));
         assert_eq!(clamped_dl, MonoTime::MAX);
 
         let mut m_expired = ExchangeMachine::new(
@@ -4824,8 +4902,12 @@ mod tests {
             ExchangeConfig::default(),
             Some(MonoTime::MAX),
         );
-        let err =
-            expect_complete(m_expired.start(&mut tracker, &mut rng, MonoTime::MAX)).unwrap_err();
+        let err = expect_complete(m_expired.start(
+            &mut tracker,
+            &mut rng,
+            LookupTime::same(MonoTime::MAX),
+        ))
+        .unwrap_err();
         assert_eq!(err, DnsError::TimedOut);
 
         // 3. Backward clock step (`recv_at < sent_at`) clamps measured RTT to
@@ -4841,7 +4923,8 @@ mod tests {
             ExchangeConfig::default(),
             None,
         );
-        let (_, _, back_pkt, _) = expect_send(m_back.start(&mut back_tracker, &mut rng, back_sent));
+        let (_, _, back_pkt, _) =
+            expect_send(m_back.start(&mut back_tracker, &mut rng, LookupTime::same(back_sent)));
         let back_q = decode_message(&back_pkt, WireMode::Unicast).unwrap();
         let back_reply = build_matching_response(
             &back_pkt,
@@ -4862,7 +4945,7 @@ mod tests {
                         from: server.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &back_reply,
-                        now: back_recv,
+                        now: LookupTime::same(back_recv),
                     },
                     &mut back_tracker,
                     &mut rng,
@@ -4947,7 +5030,7 @@ mod tests {
             None,
         );
         let (server, transport, packet, dl) =
-            expect_send(machine.start(&mut tracker, &mut rng, t0));
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(server, mdns_server);
         assert_eq!(transport, QueryTransport::Mdns);
         assert_eq!(dl, t0.plus(Duration::from_secs(1)));
@@ -5021,7 +5104,7 @@ mod tests {
                         from: "192.168.1.50:5354".parse().unwrap(),
                         transport: QueryTransportKind::Mdns,
                         packet: &valid_reply,
-                        now: t0.plus(Duration::from_millis(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5038,7 +5121,7 @@ mod tests {
                         from: responder,
                         transport: QueryTransportKind::Mdns,
                         packet: &nxdomain_reply,
-                        now: t0.plus(Duration::from_millis(6)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(6))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5054,7 +5137,7 @@ mod tests {
                         from: responder,
                         transport: QueryTransportKind::Mdns,
                         packet: &bad_opcode,
-                        now: t0.plus(Duration::from_millis(7)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(7))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5079,7 +5162,7 @@ mod tests {
                         from: responder,
                         transport: QueryTransportKind::Mdns,
                         packet: &id_zero,
-                        now: t0.plus(Duration::from_millis(8)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(8))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5098,7 +5181,7 @@ mod tests {
                         from: responder,
                         transport: QueryTransportKind::Mdns,
                         packet: &empty_noerror,
-                        now: t0.plus(Duration::from_millis(9)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(9))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5129,7 +5212,7 @@ mod tests {
                         from: responder,
                         transport: QueryTransportKind::Mdns,
                         packet: &contradictory_a_nsec,
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5166,7 +5249,7 @@ mod tests {
                         from: responder,
                         transport: QueryTransportKind::Mdns,
                         packet: &contradictory_cname_nsec,
-                        now: t0.plus(Duration::from_millis(11)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(11))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5185,7 +5268,7 @@ mod tests {
                         from: responder,
                         transport: QueryTransportKind::Mdns,
                         packet: &valid_reply,
-                        now: t0.plus(Duration::from_millis(12)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(12))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5219,7 +5302,8 @@ mod tests {
             ExchangeConfig::from_options(opts.clone()),
             None,
         );
-        let (_, _, pkt, _) = expect_send(m_nsec.start(&mut tracker, &mut rng, t0));
+        let (_, _, pkt, _) =
+            expect_send(m_nsec.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let req = decode_message(&pkt, WireMode::Multicast).unwrap();
         let nsec = crate::dns::wire::NsecRecord::from_types(qname.clone(), &[RecordType::A]);
         let nsec_reply = encode_message(
@@ -5266,7 +5350,7 @@ mod tests {
                         from: "192.168.1.50:5353".parse().unwrap(),
                         transport: QueryTransportKind::Mdns,
                         packet: &nsec_reply,
-                        now: t0.plus(Duration::from_millis(3)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(3))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5287,7 +5371,8 @@ mod tests {
             ExchangeConfig::from_options(opts.clone()),
             None,
         );
-        let (_, _, pkt1, dl1) = expect_send(m_to.start(&mut tracker, &mut rng, t0));
+        let (_, _, pkt1, dl1) =
+            expect_send(m_to.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(dl1, t0.plus(Duration::from_secs(1)));
         let req1 = decode_message(&pkt1, WireMode::Multicast).unwrap();
         for tc_answers in [
@@ -5328,7 +5413,7 @@ mod tests {
                         from: "192.168.1.77:5353".parse().unwrap(),
                         transport: QueryTransportKind::Mdns,
                         packet: &tc_pkt,
-                        now: t0.plus(Duration::from_millis(20)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(20))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5338,8 +5423,14 @@ mod tests {
             );
         }
         let (_, _, pkt2, dl2) = expect_send(
-            m_to.handle_event(ExchangeEvent::Timeout { now: dl1 }, &mut tracker, &mut rng)
-                .unwrap(),
+            m_to.handle_event(
+                ExchangeEvent::Timeout {
+                    now: LookupTime::same(dl1),
+                },
+                &mut tracker,
+                &mut rng,
+            )
+            .unwrap(),
         );
         assert_eq!(dl2, t0.plus(Duration::from_secs(2)));
         assert_ne!(
@@ -5350,8 +5441,14 @@ mod tests {
                 .id
         );
         let err = expect_complete(
-            m_to.handle_event(ExchangeEvent::Timeout { now: dl2 }, &mut tracker, &mut rng)
-                .unwrap(),
+            m_to.handle_event(
+                ExchangeEvent::Timeout {
+                    now: LookupTime::same(dl2),
+                },
+                &mut tracker,
+                &mut rng,
+            )
+            .unwrap(),
         )
         .unwrap_err();
         assert_eq!(err, DnsError::TimedOut);
@@ -5367,7 +5464,8 @@ mod tests {
             ExchangeConfig::from_options(opts.clone()),
             None,
         );
-        let (_, _, pkt_ca, _) = expect_send(m_cname_a.start(&mut tracker, &mut rng, t0));
+        let (_, _, pkt_ca, _) =
+            expect_send(m_cname_a.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let req_ca = decode_message(&pkt_ca, WireMode::Multicast).unwrap();
         let bad_ca = encode_message(
             &Message {
@@ -5416,7 +5514,7 @@ mod tests {
                         from: "192.168.1.50:5353".parse().unwrap(),
                         transport: QueryTransportKind::Mdns,
                         packet: &bad_ca,
-                        now: t0.plus(Duration::from_millis(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5459,7 +5557,7 @@ mod tests {
                         from: "192.168.1.51:5353".parse().unwrap(),
                         transport: QueryTransportKind::Mdns,
                         packet: &good_a,
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5480,7 +5578,8 @@ mod tests {
             ExchangeConfig::from_options(opts.clone()),
             None,
         );
-        let (_, _, pkt_any, _) = expect_send(m_any.start(&mut tracker, &mut rng, t0));
+        let (_, _, pkt_any, _) =
+            expect_send(m_any.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let req_any = decode_message(&pkt_any, WireMode::Multicast).unwrap();
         let bad_any = encode_message(
             &Message {
@@ -5528,7 +5627,7 @@ mod tests {
                         from: "192.168.1.52:5353".parse().unwrap(),
                         transport: QueryTransportKind::Mdns,
                         packet: &bad_any,
-                        now: t0.plus(Duration::from_millis(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5582,7 +5681,7 @@ mod tests {
                         from: "192.168.1.52:5353".parse().unwrap(),
                         transport: QueryTransportKind::Mdns,
                         packet: &good_any,
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5608,7 +5707,8 @@ mod tests {
             ExchangeConfig::from_options(opts),
             None,
         );
-        let (_, _, pkt_chain, _) = expect_send(m_chain.start(&mut tracker, &mut rng, t0));
+        let (_, _, pkt_chain, _) =
+            expect_send(m_chain.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         let req_chain = decode_message(&pkt_chain, WireMode::Multicast).unwrap();
         let bad_chain = encode_message(
             &Message {
@@ -5657,7 +5757,7 @@ mod tests {
                         from: "192.168.1.60:5353".parse().unwrap(),
                         transport: QueryTransportKind::Mdns,
                         packet: &bad_chain,
-                        now: t0.plus(Duration::from_millis(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5705,7 +5805,7 @@ mod tests {
                         from: "192.168.1.60:5353".parse().unwrap(),
                         transport: QueryTransportKind::Mdns,
                         packet: &conflicting_cnames,
-                        now: t0.plus(Duration::from_millis(6)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(6))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5751,7 +5851,7 @@ mod tests {
                         from: "192.168.1.61:5353".parse().unwrap(),
                         transport: QueryTransportKind::Mdns,
                         packet: &good_chain,
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5790,7 +5890,8 @@ mod tests {
             cfg.clone(),
             None,
         );
-        let (server1, _tr1, pkt1, _) = expect_send(machine.start(&mut tracker, &mut rng, t0));
+        let (server1, _tr1, pkt1, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
         assert_eq!(server1, s1);
         //= references/rfc/rfc4035.txt#section-3.2.2
         //= type=test
@@ -5816,7 +5917,7 @@ mod tests {
                         from: s1.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &formerr_wire,
-                        now: t0.plus(Duration::from_millis(5)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5844,7 +5945,7 @@ mod tests {
                         from: s2.addr,
                         transport: QueryTransportKind::Udp,
                         packet: &yx_wire,
-                        now: t0.plus(Duration::from_millis(10)),
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
                     },
                     &mut tracker,
                     &mut rng,
@@ -5854,5 +5955,148 @@ mod tests {
         .unwrap();
         assert_eq!(resp.server, s2);
         assert_eq!(resp.message.rcode(), Rcode::YxDomain);
+    }
+
+    #[test]
+    fn divergent_execution_and_store_clocks_separate_deadlines_rtt_from_tracker() {
+        let exec_t0 = MonoTime::ZERO;
+        let store_t0 = MonoTime::ZERO.plus(Duration::from_secs(10_000));
+        let s1 = ns_udp("192.0.2.53:53");
+        let s2 = ns_udp("198.51.100.53:53");
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(777);
+
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.timeout = Duration::from_secs(2);
+        cfg.options.attempts = 1;
+        cfg.options.edns0 = true;
+
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone(), s2.clone()],
+            cfg,
+            Some(exec_t0.plus(Duration::from_secs(5))),
+        );
+
+        let (server1, _tr1, pkt1, dl1) = expect_send(machine.start(
+            &mut tracker,
+            &mut rng,
+            LookupTime {
+                execution: exec_t0,
+                store: store_t0,
+            },
+        ));
+        assert_eq!(server1, s1);
+        // Attempt deadline lives strictly on the execution timeline.
+        assert_eq!(dl1, exec_t0.plus(Duration::from_secs(2)));
+
+        // FORMERR downgrades EDNS0 at `store_t0 + 50ms` while retrying on
+        // `exec_t0 + 100ms` (with attempt deadline unchanged on execution clock).
+        let formerr =
+            build_matching_response(&pkt1, Rcode::FormErr, false, Vec::new(), Vec::new(), None);
+        let (server1_retry, _tr1_retry, pkt1_retry, dl1_retry) = expect_send(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &formerr,
+                        now: LookupTime {
+                            execution: exec_t0.plus(Duration::from_millis(100)),
+                            store: store_t0.plus(Duration::from_millis(50)),
+                        },
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(server1_retry, s1);
+        assert_eq!(dl1_retry, exec_t0.plus(Duration::from_secs(2)));
+        // EDNS0 cooldown is tracked on `store` time, not `execution` time.
+        assert!(!tracker.edns0_allowed(&s1, store_t0.plus(Duration::from_millis(50))));
+        assert!(
+            tracker.edns0_allowed(
+                &s1,
+                store_t0
+                    .plus(Duration::from_millis(50))
+                    .plus(DEFAULT_EDNS0_DISABLE_DURATION),
+            )
+        );
+
+        // Successful answer at `exec + 350ms` (250ms after retry send) and `store + 60ms`:
+        // measured RTT must come from `execution` delta, while tracker SRTT updates on `store`.
+        let answer_wire = build_matching_response(
+            &pkt1_retry,
+            Rcode::NoError,
+            false,
+            vec![a_record(&example_name(), Ipv4Addr::new(192, 0, 2, 10), 60)],
+            Vec::new(),
+            None,
+        );
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &answer_wire,
+                        now: LookupTime {
+                            execution: exec_t0.plus(Duration::from_millis(350)),
+                            store: store_t0.plus(Duration::from_millis(60)),
+                        },
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp.rtt, Duration::from_millis(250));
+        assert!(!tracker.is_backed_off(&s1, store_t0.plus(Duration::from_millis(60))));
+
+        // Timeout records server backoff on `store` time while checking deadline on `execution`.
+        let mut timeout_machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s2.clone()],
+            ExchangeConfig {
+                options: LookupOptions {
+                    timeout: Duration::from_secs(2),
+                    attempts: 1,
+                    ..LookupOptions::default()
+                },
+                ..ExchangeConfig::default()
+            },
+            Some(exec_t0.plus(Duration::from_secs(5))),
+        );
+        let _ = expect_send(timeout_machine.start(
+            &mut tracker,
+            &mut rng,
+            LookupTime {
+                execution: exec_t0,
+                store: store_t0,
+            },
+        ));
+        let err = expect_complete(
+            timeout_machine
+                .handle_event(
+                    ExchangeEvent::Timeout {
+                        now: LookupTime {
+                            execution: exec_t0.plus(Duration::from_secs(2)),
+                            store: store_t0.plus(Duration::from_secs(2)),
+                        },
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err, DnsError::TimedOut);
+        assert!(tracker.is_backed_off(&s2, store_t0.plus(Duration::from_secs(2))));
     }
 }

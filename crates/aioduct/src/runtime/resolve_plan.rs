@@ -131,11 +131,12 @@ impl ResolvePlan {
         state: Arc<crate::dns::resolver::DnsResolverState>,
         request: ResolveRequest,
     ) -> Self {
-        let timeout = request.timeout;
+        // `drive_resolve` enforces `request.timeout` natively via the driver's
+        // single monotonic timer; any outer `.with_timeout(...)` narrows
+        // `request.timeout` in `ResolvePlanFuture::poll`.
         Self {
             kind: ResolvePlanKind::SansIo { state, request },
         }
-        .with_timeout(timeout)
     }
 
     pub(super) fn delegate(resolver: Arc<dyn Resolve>, request: ResolveRequest) -> Self {
@@ -583,6 +584,13 @@ impl<R: RuntimeCompletion> Future for ResolvePlanFuture<R> {
                                 *this.state = ResolveState::Plan(next);
                             }
                             ResolvePlanKind::WithTimeout { timeout, inner } => {
+                                if timeout.is_zero() {
+                                    *this.state = ResolveState::Plan(*inner);
+                                    if let Some(outcome) = this.expire_or_fallback() {
+                                        return Poll::Ready(outcome);
+                                    }
+                                    continue;
+                                }
                                 let clock =
                                     *this.clock.get_or_insert_with(MonoClock::for_runtime::<R>);
                                 let inner_end = clock.now().saturating_add(timeout);
@@ -774,6 +782,19 @@ impl ServiceBindingPlan {
             }
         }
 
+        // Fold positive outer timeouts into `SansIo` so `drive_service_binding`
+        // enforces the narrowed budget directly without a redundant outer timer.
+        // Keep `WithTimeout(Duration::ZERO)` so zero-timeout queries fail
+        // immediately without allocating or reading `R::now()`.
+        #[cfg(feature = "dns")]
+        if let ServiceBindingPlanKind::SansIo { query, .. } = &mut kind
+            && let Some(outer) = min_timeout
+            && !outer.is_zero()
+        {
+            query.timeout = Some(query.timeout.map_or(outer, |inner| inner.min(outer)));
+            return Some(Self { kind });
+        }
+
         Some(Self { kind }.with_timeout(min_timeout))
     }
 
@@ -808,11 +829,12 @@ impl ServiceBindingPlan {
         state: Arc<crate::dns::resolver::DnsResolverState>,
         query: ServiceBindingQuery,
     ) -> Self {
-        let timeout = query.timeout;
+        // `drive_service_binding` enforces `query.timeout` natively via the
+        // driver's single monotonic timer; any outer `.with_timeout(...)`
+        // narrows `query.timeout` in `ServiceBindingPlanFuture::poll`.
         Self {
             kind: ServiceBindingPlanKind::SansIo { state, query },
         }
-        .with_timeout(timeout)
     }
 
     pub(super) fn fallback(
@@ -1058,6 +1080,13 @@ impl<R: RuntimeCompletion> Future for ServiceBindingPlanFuture<R> {
                                 *this.state = ServiceBindingState::Plan(next);
                             }
                             ServiceBindingPlanKind::WithTimeout { timeout, inner } => {
+                                if timeout.is_zero() {
+                                    *this.state = ServiceBindingState::Plan(*inner);
+                                    if let Some(outcome) = this.expire_or_fallback() {
+                                        return Poll::Ready(outcome);
+                                    }
+                                    continue;
+                                }
                                 let clock =
                                     *this.clock.get_or_insert_with(MonoClock::for_runtime::<R>);
                                 let inner_end = clock.now().saturating_add(timeout);
@@ -1420,6 +1449,13 @@ impl<R: RuntimeCompletion> EndpointStream<R> {
                     kind = resolver.resolve_endpoints(query).kind;
                 }
                 EndpointPlanKind::WithTimeout { timeout, inner } => {
+                    if timeout.is_zero() {
+                        return EndpointStreamInner::Node(Box::pin(EndpointStreamNode::Stream {
+                            answers: R::Mode::lift_send_answers(Box::pin(stream::once(async {
+                                Err(AioductError::Timeout)
+                            }))),
+                        }));
+                    }
                     let clock = outer_deadline
                         .map(|(clock, _)| clock)
                         .unwrap_or_else(MonoClock::for_runtime::<R>);

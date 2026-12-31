@@ -684,7 +684,9 @@ mod plan_tests {
             ));
 
             // 2. `Some(Duration::ZERO)` fails immediately on first poll even
-            //    for already-ready plans across all three plan types.
+            //    for already-ready plans across all three plan types without
+            //    reading `R::now()`.
+            let reads_before_zero = rt.mono_reads();
             let zero_resolve = ResolvePlan::ready(Ok(vec![addr]))
                 .with_timeout(Some(Duration::ZERO))
                 .drive::<FakeLocalRuntime>();
@@ -715,6 +717,11 @@ mod plan_tests {
                 .with_timeout(Some(Duration::ZERO))
                 .drive::<FakeLocalRuntime>();
             assert!(matches!(rt.block_on(zero_sb), Err(AioductError::Timeout)));
+            assert_eq!(
+                rt.mono_reads(),
+                reads_before_zero,
+                "WithTimeout(Duration::ZERO) must perform zero R::now() reads"
+            );
 
             // 3. `Some(Duration::MAX)` saturates cleanly without panicking or
             //    firing spuriously across all three plan types when virtual

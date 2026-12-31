@@ -35,11 +35,12 @@ use crate::core::time::{MonoTime, Timeline};
 /// **not** pause Tokio time when sharing runtime-bound stores or limiters
 /// (`HttpCache<TokioRuntime>`, `HstsStore<TokioRuntime>`,
 /// `RateLimiter<TokioRuntime>`, `BandwidthLimiter<TokioRuntime>`, or
-/// `DnsResolver`) across multiple independent Tokio runtimes: paused
-/// `current_thread` runtimes own isolated virtual clocks that cannot be
+/// `DnsResolver<TokioRuntime>`) across multiple independent Tokio runtimes:
+/// paused `current_thread` runtimes own isolated virtual clocks that cannot be
 /// compared or synchronized across runtimes. For cross-runtime sharing, use
 /// [`SystemClock`](crate::SystemClock) stores attached via
-/// `HttpEngineBuilder::system_*`.
+/// `HttpEngineBuilder::system_*`, or `DnsResolver<SystemClock>` attached via
+/// `HttpEngineBuilder::resolver`.
 pub struct TokioRuntime;
 
 /// Persistent Tokio runtime used by the blocking client.

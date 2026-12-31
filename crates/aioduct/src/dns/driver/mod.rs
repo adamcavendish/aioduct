@@ -21,6 +21,8 @@ pub(crate) mod pool;
 #[cfg(any(feature = "dot", feature = "doh"))]
 pub(crate) mod tls;
 mod transport;
+#[cfg(test)]
+pub(crate) use transport::LoopbackDnsServer;
 
 #[cfg(all(feature = "dns", feature = "__fuzz"))]
 pub(crate) use engine::fuzz_harness as engine_fuzz_harness;
@@ -292,6 +294,7 @@ pub(crate) fn drive_resolve<R: RuntimeCompletion>(
     request: ResolveRequest,
     protected_dns: Option<Arc<AtomicBool>>,
 ) -> <R::Mode as Sealed>::ResolveFuture {
+    state.assert_drive_runtime::<R>();
     <R::Mode as RuntimeSleepMode<R::Sleep>>::dispatch_resolve::<R, _>(DnsResolveDispatch {
         state,
         request,
@@ -306,6 +309,7 @@ pub(crate) fn drive_endpoints<R: RuntimeCompletion>(
     state: Arc<DnsResolverState>,
     query: EndpointQuery,
 ) -> <R::Mode as Sealed>::DiscoveryAnswers {
+    state.assert_drive_runtime::<R>();
     <R::Mode as RuntimeSleepMode<R::Sleep>>::dispatch_discovery::<R, _>(DnsEndpointsDispatch {
         state,
         query,
@@ -320,6 +324,7 @@ pub(crate) fn drive_service_binding<R: RuntimeCompletion>(
     query: ServiceBindingQuery,
     protected_dns: Option<Arc<AtomicBool>>,
 ) -> <R::Mode as Sealed>::ServiceBindingFuture {
+    state.assert_drive_runtime::<R>();
     <R::Mode as RuntimeSleepMode<R::Sleep>>::dispatch_service_binding::<R, _>(
         DnsServiceBindingDispatch {
             state,
@@ -488,5 +493,111 @@ mod tests {
         assert!(rng.pending_error.is_none());
         assert_eq!(rng.os_refills, 1);
         assert!(rng.next_u16().is_ok());
+    }
+
+    #[cfg(debug_assertions)]
+    fn fake_runtime_resolver_state() -> Arc<DnsResolverState> {
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        use crate::dns::{DnsConfig, DnsResolver, NameServer};
+        use crate::runtime::fake::FakeRuntime;
+
+        let ns = NameServer::udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 5353))).unwrap();
+        DnsResolver::builder()
+            .config(DnsConfig::from_name_servers([ns]))
+            .build_for_runtime::<FakeRuntime>()
+            .unwrap()
+            .state_for_test()
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MonoClock must match the driving RuntimeCompletion")]
+    fn drive_resolve_panics_on_mismatched_runtime_in_debug_builds() {
+        use crate::runtime::fake::FakeLocalRuntime;
+
+        drop(drive_resolve::<FakeLocalRuntime>(
+            fake_runtime_resolver_state(),
+            ResolveRequest::new("127.0.0.1", 443),
+            None,
+        ));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MonoClock must match the driving RuntimeCompletion")]
+    fn drive_endpoints_panics_on_mismatched_runtime_in_debug_builds() {
+        use crate::endpoint_discovery::types::EndpointSelection;
+        use crate::runtime::fake::FakeLocalRuntime;
+
+        let _ = drive_endpoints::<FakeLocalRuntime>(
+            fake_runtime_resolver_state(),
+            EndpointQuery {
+                host: "127.0.0.1".to_owned(),
+                port: 443,
+                address_family: crate::AddressFamily::Ipv4Only,
+                selection: EndpointSelection::Initial,
+                timeout: None,
+            },
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "MonoClock must match the driving RuntimeCompletion")]
+    fn drive_service_binding_panics_on_mismatched_runtime_in_debug_builds() {
+        use crate::runtime::fake::FakeLocalRuntime;
+
+        drop(drive_service_binding::<FakeLocalRuntime>(
+            fake_runtime_resolver_state(),
+            ServiceBindingQuery::https("127.0.0.1", 443),
+            None,
+        ));
+    }
+
+    #[test]
+    fn drive_entry_points_accept_system_clock_resolver_on_any_runtime() {
+        use std::net::{Ipv4Addr, SocketAddr};
+
+        use futures_util::StreamExt;
+
+        use crate::dns::{DnsConfig, DnsResolver, NameServer};
+        use crate::endpoint_discovery::types::EndpointSelection;
+        use crate::runtime::fake::FakeLocalRuntime;
+
+        let ns = NameServer::udp(SocketAddr::from((Ipv4Addr::LOCALHOST, 5353))).unwrap();
+        let state = DnsResolver::from_config(DnsConfig::from_name_servers([ns])).state_for_test();
+
+        FakeLocalRuntime::enter(|rt| {
+            let addrs = rt
+                .block_on(drive_resolve::<FakeLocalRuntime>(
+                    Arc::clone(&state),
+                    ResolveRequest::new("127.0.0.1", 443),
+                    None,
+                ))
+                .unwrap();
+            assert_eq!(addrs, vec!["127.0.0.1:443".parse().unwrap()]);
+
+            let mut stream = drive_endpoints::<FakeLocalRuntime>(
+                Arc::clone(&state),
+                EndpointQuery {
+                    host: "127.0.0.1".to_owned(),
+                    port: 443,
+                    address_family: crate::AddressFamily::Ipv4Only,
+                    selection: EndpointSelection::Initial,
+                    timeout: None,
+                },
+            );
+            assert!(rt.block_on(stream.next()).is_some());
+
+            let sb = rt
+                .block_on(drive_service_binding::<FakeLocalRuntime>(
+                    state,
+                    ServiceBindingQuery::https("127.0.0.1", 443),
+                    None,
+                ))
+                .unwrap();
+            assert!(sb.is_empty());
+        });
     }
 }

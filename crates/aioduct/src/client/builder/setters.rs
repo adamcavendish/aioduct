@@ -17,7 +17,9 @@ use crate::runtime::Resolve;
 #[cfg(feature = "rustls")]
 use crate::tls::TlsVersion;
 
-use super::{BandwidthOption, CacheOption, HstsOption, HttpEngineBuilder, RateLimitOption};
+use super::{
+    BandwidthOption, CacheOption, HstsOption, HttpEngineBuilder, RateLimitOption, ResolverOption,
+};
 
 impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// Set a base URL that relative request URLs resolve against.
@@ -444,18 +446,76 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     }
 
     /// Set a custom DNS resolver, overriding the runtime's default.
+    ///
+    /// Accepts any [`Resolve`] implementation, including (with the `dns`
+    /// feature) a cross-runtime `DnsResolver<SystemClock>`. To attach a
+    /// runtime-bound `DnsResolver<R>` whose cache TTLs, server backoff, and
+    /// reload throttle share this client's runtime clock, use `dns_resolver`.
     pub fn resolver(mut self, resolver: impl Resolve) -> Self {
-        self.resolver = Some(Arc::new(resolver));
+        self.resolver = Some(ResolverOption::Custom(
+            Arc::new(resolver),
+            std::marker::PhantomData,
+        ));
         self
     }
 
-    /// Use the built-in runtime-agnostic [`DnsResolver`](crate::DnsResolver)
+    /// Attach a runtime-bound [`DnsResolver<R>`](crate::DnsResolver) matching
+    /// this client's runtime `R`.
+    ///
+    /// Create a shared runtime-bound resolver with
+    /// [`DnsResolverBuilder::build_for_runtime`](crate::DnsResolverBuilder::build_for_runtime)
+    /// (`R` is inferred automatically). Its DNS cache TTLs, server-health
+    /// backoff, OS config reload throttle, and mDNS interface cache advance
+    /// coherently with runtime `R`'s clock (including `tokio::time::pause()`
+    /// and virtual clocks). To attach a cross-runtime
+    /// [`DnsResolver<SystemClock>`](crate::DnsResolver), use
+    /// [`resolver`](Self::resolver).
+    ///
+    /// Passing a [`SystemClock`](crate::SystemClock) resolver or a resolver
+    /// bound to a different runtime `R2` is rejected at compile time, and
+    /// passing a runtime-bound `DnsResolver<R>` to [`resolver`](Self::resolver)
+    /// is also rejected at compile time:
+    ///
+    /// ```compile_fail,E0308
+    /// use aioduct::dns::{DnsConfig, DnsResolver, NameServer};
+    /// use aioduct::HttpEngineBuilder;
+    ///
+    /// # fn configure<R, C>(builder: HttpEngineBuilder<R, C>) -> Result<(), aioduct::AioductError> {
+    /// let cfg = DnsConfig::from_name_servers([NameServer::udp("1.1.1.1:53".parse().unwrap())?]);
+    /// let _ = builder.dns_resolver(DnsResolver::from_config(cfg));
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail,E0308
+    /// use aioduct::{DnsResolver, HttpEngineBuilder};
+    ///
+    /// # fn cross_runtime<R1, R2, C>(builder: HttpEngineBuilder<R2, C>, resolver: DnsResolver<R1>) {
+    /// let _ = builder.dns_resolver(resolver);
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail,E0277
+    /// use aioduct::{DnsResolver, HttpEngineBuilder, RuntimeCompletion};
+    ///
+    /// # fn wrong_setter<R: RuntimeCompletion, C>(builder: HttpEngineBuilder<R, C>, resolver: DnsResolver<R>) {
+    /// let _ = builder.resolver(resolver);
+    /// # }
+    /// ```
+    #[cfg(feature = "dns")]
+    pub fn dns_resolver(mut self, resolver: crate::dns::DnsResolver<R>) -> Self {
+        self.resolver = Some(ResolverOption::DnsRuntime(resolver));
+        self
+    }
+
+    /// Use a client-owned, runtime-bound [`DnsResolver<R>`](crate::DnsResolver)
     /// configured with `config`.
     ///
     /// Requires the `dns` feature. Works across `TokioClient`, `SmolClient`,
     /// `CompioClient`, and blocking clients without requiring Tokio. Supports
     /// ordinary lookups, [`client_side_load_balancing`](Self::client_side_load_balancing),
-    /// split-DNS routes, and positive/negative caching.
+    /// split-DNS routes, and positive/negative caching bound to this client's
+    /// runtime clock.
     ///
     /// # Example
     ///
@@ -474,11 +534,12 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// # fn main() {}
     /// ```
     #[cfg(feature = "dns")]
-    pub fn dns(self, config: crate::dns::DnsConfig) -> Self {
-        self.resolver(crate::dns::DnsResolver::from_config(config))
+    pub fn dns(mut self, config: crate::dns::DnsConfig) -> Self {
+        self.resolver = Some(ResolverOption::DnsConfig(Box::new(config)));
+        self
     }
 
-    /// Use the built-in runtime-agnostic [`DnsResolver`](crate::DnsResolver)
+    /// Use a client-owned, runtime-bound [`DnsResolver<R>`](crate::DnsResolver)
     /// loaded from the operating system's DNS configuration with automatic lazy
     /// reloading.
     ///
@@ -507,8 +568,10 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// # fn main() {}
     /// ```
     #[cfg(feature = "dns")]
-    pub fn dns_from_system(self) -> Result<Self, crate::error::AioductError> {
-        Ok(self.resolver(crate::dns::DnsResolver::from_system()?))
+    pub fn dns_from_system(mut self) -> Result<Self, crate::error::AioductError> {
+        let system_config = crate::dns::system_conf::reloader::SystemConfig::from_system()?;
+        self.resolver = Some(ResolverOption::DnsSystem(system_config));
+        Ok(self)
     }
 
     /// Override DNS resolution for a specific hostname.
@@ -543,8 +606,8 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         self
     }
 
-    /// Use native runtime-agnostic DNS-over-HTTPS (RFC 8484) with parallel AAAA
-    /// and A queries.
+    /// Use a client-owned, runtime-bound [`DnsResolver<R>`](crate::DnsResolver)
+    /// over native DNS-over-HTTPS (RFC 8484) with parallel AAAA and A queries.
     ///
     /// Requires the `doh` feature (and a `rustls` crypto provider). Works across
     /// `TokioClient`, `SmolClient`, `CompioClient`, and blocking clients without
@@ -553,10 +616,12 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// certificates (independent of origin TLS settings such as
     /// [`danger_accept_invalid_certs`](Self::danger_accept_invalid_certs)).
     ///
-    /// For custom DoH ports, endpoint paths, or trust roots, build a
-    /// [`DnsResolver`](crate::DnsResolver) from [`NameServer::doh`](crate::dns::NameServer::doh)
-    /// with [`DnsResolver::with_tls`](crate::DnsResolver::with_tls) and pass it
-    /// to [`resolver`](Self::resolver).
+    /// For custom DoH ports, endpoint paths, or trust roots, configure a
+    /// [`DnsResolverBuilder`](crate::DnsResolverBuilder) from
+    /// [`NameServer::doh`](crate::dns::NameServer::doh) with
+    /// [`DnsResolverBuilder::tls`](crate::DnsResolverBuilder::tls), then pass a
+    /// cross-runtime resolver via [`resolver`](Self::resolver) or a
+    /// runtime-bound resolver via [`dns_resolver`](Self::dns_resolver).
     ///
     /// # Errors
     ///
@@ -597,11 +662,11 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             endpoint_url,
         )?;
         let config = crate::dns::DnsConfig::from_name_servers([server]);
-        Ok(self.resolver(crate::dns::DnsResolver::from_config(config)))
+        Ok(self.dns(config))
     }
 
-    /// Use native runtime-agnostic DNS-over-TLS (RFC 7858) with parallel AAAA
-    /// and A queries.
+    /// Use a client-owned, runtime-bound [`DnsResolver<R>`](crate::DnsResolver)
+    /// over native DNS-over-TLS (RFC 7858) with parallel AAAA and A queries.
     ///
     /// Requires the `dot` feature (and a `rustls` crypto provider). Works across
     /// `TokioClient`, `SmolClient`, `CompioClient`, and blocking clients without
@@ -610,10 +675,12 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     /// WebPKI root certificates (independent of origin TLS settings such as
     /// [`danger_accept_invalid_certs`](Self::danger_accept_invalid_certs)).
     ///
-    /// For custom DoT ports or trust roots, build a
-    /// [`DnsResolver`](crate::DnsResolver) from [`NameServer::dot`](crate::dns::NameServer::dot)
-    /// with [`DnsResolver::with_tls`](crate::DnsResolver::with_tls) and pass it
-    /// to [`resolver`](Self::resolver).
+    /// For custom DoT ports or trust roots, configure a
+    /// [`DnsResolverBuilder`](crate::DnsResolverBuilder) from
+    /// [`NameServer::dot`](crate::dns::NameServer::dot) with
+    /// [`DnsResolverBuilder::tls`](crate::DnsResolverBuilder::tls), then pass a
+    /// cross-runtime resolver via [`resolver`](Self::resolver) or a
+    /// runtime-bound resolver via [`dns_resolver`](Self::dns_resolver).
     ///
     /// # Errors
     ///
@@ -646,7 +713,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             server_name,
         )?;
         let config = crate::dns::DnsConfig::from_name_servers([server]);
-        Ok(self.resolver(crate::dns::DnsResolver::from_config(config)))
+        Ok(self.dns(config))
     }
 
     /// Configure HTTP/2 connection parameters (window sizes, keepalive, frame size).

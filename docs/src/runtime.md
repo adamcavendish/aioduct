@@ -128,12 +128,16 @@ pub trait Resolve: Send + Sync + 'static {
 
 ### Built-in DNS resolver
 
-Enable the `dns` feature for a runtime-agnostic DNS resolver (`DnsResolver`)
-that implements `Resolve::resolve`, `Resolve::resolve_endpoints`, and
-`Resolve::resolve_service_binding` across `TokioRuntime`, `SmolRuntime`,
-`CompioRuntime`, and custom `RuntimeCompletion` runtimes (including synchronous
-callers via `RuntimeCompletion::block_on` and `blocking` clients for ordinary
-hostname resolution) without pulling in Tokio:
+Enable the `dns` feature for a runtime-agnostic DNS resolver
+(`DnsResolver<D = SystemClock>`, configured via `DnsResolverBuilder`) whose
+default `DnsResolver<SystemClock>` implements `Resolve::resolve`,
+`Resolve::resolve_endpoints`, and `Resolve::resolve_service_binding` across
+`TokioRuntime`, `SmolRuntime`, `CompioRuntime`, and custom `RuntimeCompletion`
+runtimes (including synchronous callers via `RuntimeCompletion::block_on` and
+`blocking` clients for ordinary hostname resolution), and whose runtime-bound
+`DnsResolver<R>` anchors cache TTLs, server backoff, OS config reload
+throttling, and mDNS interface caching to runtime `R`'s clock without pulling
+in Tokio:
 
 - **RFC 9460 SVCB / HTTPS service-binding resolution**: `DnsResolver::resolve_service_binding`
   supports `HTTPS` (`TYPE65`, RFC 9460 §9.1 Port Prefix Naming: bare hostname
@@ -183,8 +187,10 @@ hostname resolution) without pulling in Tokio:
 - Configure a client with `.dns(config)` (using `DnsConfig`, `NameServer`,
   `DomainRoute`, `LookupSource`, `MdnsPolicy`, `AddressSelectionPolicy`, and —
   with the `dnssec` feature — `DnssecPolicy` and `DnssecTrustAnchor` from
-  `aioduct::dns`) or `.dns_from_system()?` to load the host resolver
-  configuration.
+  `aioduct::dns`), `.dns_from_system()?` to load the host resolver
+  configuration, `.dns_resolver(DnsResolver<R>)` to share a runtime-bound
+  resolver created with `DnsResolver::builder()...build_for_runtime::<R>()?`,
+  or `.resolver(DnsResolver<SystemClock>)` for cross-runtime sharing.
 - Opt into end-to-end client-side DNSSEC validation (`dnssec` feature with either
   `rustls-ring` or `rustls-aws-lc-rs`, no `rustls` required for UDP/TCP) via
   `DnsConfig::with_dnssec(DnssecPolicy::Validate)` (defaults to
@@ -196,7 +202,7 @@ hostname resolution) without pulling in Tokio:
   suppresses EDNS0 downgrade retries, runs local RFC 4035/5155/6840 validation
   using `RuntimeCompletion::system_time()` (`wall_now`), caches verified zone
   trust per `(CacheScope, class, zone)` in a bounded LRU (cleared on cache
-  clear, TLS reconfiguration, and topology reload), clamps answer TTLs to RRSIG
+  clear and topology reload), clamps answer TTLs to RRSIG
   remaining lifetimes, fails over across configured servers on `Bogus`
   responses before failing closed with
   `DnsError::DnssecValidation(DnssecValidationKind)` (never serving stale or
@@ -262,10 +268,12 @@ hostname resolution) without pulling in Tokio:
   with either `rustls-ring` or `rustls-aws-lc-rs` for encrypted DNS on every
   native runtime (`TokioClient`, `SmolClient`, `CompioClient`, and blocking
   clients) without pulling in Tokio. Use `HttpEngineBuilder::dns_over_tls` /
-  `dns_over_https` for default WebPKI roots, or construct `NameServer::dot` /
-  `NameServer::doh` with `DnsResolver::with_tls(RustlsConnector)` for custom
-  ports, DoH paths, or trust roots (calling `with_tls` clears the cache,
-  server tracker, and connection pool, and rotates `EndpointView`). DoT uses
+  `dns_over_https` for default WebPKI roots, or configure `NameServer::dot` /
+  `NameServer::doh` with `DnsResolver::builder().config(...).tls(RustlsConnector)`
+  for custom ports, DoH paths, or trust roots (finishing with `.build()?` for a
+  cross-runtime `DnsResolver<SystemClock>` attached via `.resolver(...)`, or
+  `.build_for_runtime::<R>()?` for a runtime-bound `DnsResolver<R>` attached
+  via `.dns_resolver(...)`). DoT uses
   ALPN `"dot"` and forbids port 53; DoH uses `POST` with
   `application/dns-message` over HTTP/2 (with HTTP/1.1 fallback), honors HTTP
   `Age` headers on DNS TTLs, ignores cookies, and never falls back to plaintext
@@ -680,9 +688,10 @@ let client = TokioClient::new();
   `tokio::time::pause()` when sharing runtime-bound stores or limiters
   (`HttpCache<TokioRuntime>`, `HstsStore<TokioRuntime>`,
   `RateLimiter<TokioRuntime>`, `BandwidthLimiter<TokioRuntime>`, or
-  `DnsResolver`) across multiple independent Tokio runtimes**: paused Tokio
+  `DnsResolver<TokioRuntime>`) across multiple independent Tokio runtimes**: paused Tokio
   clocks are supported only for single-runtime tests (use `SystemClock` stores
-  attached via `.system_*` for cross-runtime sharing).
+  attached via `.system_*` or `DnsResolver<SystemClock>` attached via
+  `.resolver(...)` for cross-runtime sharing).
 - `tokio_rt::TcpConnector` implements `ConnectorSend` using `tokio::net::TcpStream`. Sets `TCP_NODELAY` by default.
 - The `TokioIo` adapter bridges tokio's `AsyncRead`/`AsyncWrite` to hyper's `rt::Read`/`rt::Write`.
 
@@ -754,12 +763,12 @@ To add a new poll-based runtime:
 
 For a thread-local runtime, implement `RuntimeCompletion` (with `type Mode = LocalMode`) and `RuntimeLocal` instead, with a `ConnectorLocal` implementation.
 
-> **Clock-domain boundary**: Request/connect/read/write/pool/DNS deadlines, HTTP/2 keep-alive PING and BDP timers, Happy Eyeballs timers, connection pool expiration/reaping, TLS handshake duration tracking, and monotonic protocol caches (`H2cProbeCache`, `AltSvcCache`) all run on precise `RuntimeCompletion::now` / `sleep` / `sleep_until` timing. Observability timestamps (`observer::Instant`) default to low-overhead OS coarse monotonic time via `Observer::timing_precision()` (`TimingPrecision::Coarse`) with per-observer opt-in to `TimingPrecision::Precise`. Shared stores and limiters (`HttpCache<D>`, `HstsStore<D>`, `RateLimiter<D>`, and `BandwidthLimiter<D>`) encode their clock domain in the type parameter `D` (defaulting to `SystemClock`):
+> **Clock-domain boundary**: Request/connect/read/write/pool/DNS deadlines, HTTP/2 keep-alive PING and BDP timers, Happy Eyeballs timers, connection pool expiration/reaping, TLS handshake duration tracking, and monotonic protocol caches (`H2cProbeCache`, `AltSvcCache`) all run on precise `RuntimeCompletion::now` / `sleep` / `sleep_until` timing. Observability timestamps (`observer::Instant`) default to low-overhead OS coarse monotonic time via `Observer::timing_precision()` (`TimingPrecision::Coarse`) with per-observer opt-in to `TimingPrecision::Precise`. Shared stores, limiters, and the built-in DNS resolver (`HttpCache<D>`, `HstsStore<D>`, `RateLimiter<D>`, `BandwidthLimiter<D>`, and `DnsResolver<D>`) encode their clock domain in the type parameter `D` (defaulting to `SystemClock`):
 >
-> - **Runtime-bound (`D = R`)**: Created with `::for_runtime::<R>()` (or `HttpCache::builder().build_for_runtime::<R>()`) or builder shortcuts (`.with_default_cache()`, `.with_cache_config(...)`, `.with_cache_store(...)`, `.with_hsts()`, `.max_requests_per_sec(...)`, `.max_download_speed(...)`), and attached with `.cache(...)`, `.hsts(...)`, `.rate_limiter(...)`, or `.bandwidth_limiter(...)` (where `R` is inferred automatically from the builder). They lazily anchor to `R`'s monotonic clock and drive async limiter waits on `R`'s timer, so paused/virtual clocks such as `tokio::time::pause()` or `FakeRuntime` work end-to-end.
-> - **Cross-runtime system clock (`D = SystemClock`)**: Created with `::new()` (or `HttpCache::builder().build()`) and attached explicitly with `.system_cache(...)`, `.system_hsts(...)`, `.system_rate_limiter(...)`, or `.system_bandwidth_limiter(...)`. They use the process-global OS monotonic clock and OS-monotonic async timers, so one store or limiter can be shared safely across Tokio (including `BlockingTokioClient` and paused runtimes), `smol`, `compio`, and standalone callers without clock conflation or busy-spinning.
+> - **Runtime-bound (`D = R`)**: Created with `::for_runtime::<R>()` (or `HttpCache::builder().build_for_runtime::<R>()`, `DnsResolver::builder()...build_for_runtime::<R>()?`) or builder shortcuts (`.with_default_cache()`, `.with_cache_config(...)`, `.with_cache_store(...)`, `.with_hsts()`, `.max_requests_per_sec(...)`, `.max_download_speed(...)`, `.dns(...)`, `.dns_from_system()?`, `.dns_over_https(...)?`, `.dns_over_tls(...)?`), and attached with `.cache(...)`, `.hsts(...)`, `.rate_limiter(...)`, `.bandwidth_limiter(...)`, or `.dns_resolver(...)` (where `R` is inferred automatically from the builder). They lazily anchor to `R`'s monotonic clock and drive async waits/timers on `R`'s timer, so paused/virtual clocks such as `tokio::time::pause()` or `FakeRuntime` work end-to-end. `DnsResolver<R>` does not implement `Resolve` (preventing accidental cross-runtime sharing) and instead exposes direct `.resolve()`, `.resolve_endpoints()`, and `.resolve_service_binding()` methods on `R`.
+> - **Cross-runtime system clock (`D = SystemClock`)**: Created with `::new()`, `DnsResolver::from_config(...)`, `DnsResolver::from_system()?`, `HttpCache::builder().build()`, or `DnsResolver::builder()...build()?`, and attached explicitly with `.system_cache(...)`, `.system_hsts(...)`, `.system_rate_limiter(...)`, `.system_bandwidth_limiter(...)`, or `.resolver(...)`. They use the process-global OS monotonic clock for persistent store state (with OS-monotonic async timers for limiters and per-lookup driving-runtime timers for DNS execution), so one store, limiter, or `DnsResolver<SystemClock>` can be shared safely across Tokio (including `BlockingTokioClient` and paused runtimes), `smol`, `compio`, `FallbackResolver`, `StaticResolver`, and standalone callers without clock conflation or busy-spinning.
 > - **Attached store handle (`D = AttachedClock`)**: Returned by borrowed getters (`HttpEngine::{cache, hsts, rate_limiter, bandwidth_limiter}`) for runtime inspection or standalone operations without permitting re-attachment (even after cloning) to another builder.
 >
-> Do **not** use `tokio::time::pause()` when sharing a runtime-bound store, limiter, or `DnsResolver` across multiple Tokio runtimes; paused Tokio clocks are only supported for single-runtime tests. Calendar-time HTTP semantics (`Date` / `Expires` comparisons, `Retry-After` HTTP-dates, `Alt-Svc` response age, `Last-Modified` clock-skew validation, and engine-attached `CookieJar` expiration) run on `RuntimeCompletion::system_time`. Standalone `CookieJar` methods and `Response::cookies()` / `WasiResponse::cookies()` sample `std::time::SystemTime::now()` at their public entry points.
+> Do **not** use `tokio::time::pause()` when sharing a runtime-bound store, limiter, or `DnsResolver<TokioRuntime>` across multiple Tokio runtimes; paused Tokio clocks are only supported for single-runtime tests. Calendar-time HTTP semantics (`Date` / `Expires` comparisons, `Retry-After` HTTP-dates, `Alt-Svc` response age, `Last-Modified` clock-skew validation, and engine-attached `CookieJar` expiration) run on `RuntimeCompletion::system_time`. Standalone `CookieJar` methods and `Response::cookies()` / `WasiResponse::cookies()` sample `std::time::SystemTime::now()` at their public entry points.
 
 See `src/runtime/tokio_rt.rs` for a reference `RuntimePoll` + `ConnectorSend` implementation.

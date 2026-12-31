@@ -111,12 +111,13 @@ All methods return `Result<RequestBuilder<'_, R, C, O, M>>` — the URL is parse
 | `bandwidth_limiter(BandwidthLimiter<R>)` / `system_bandwidth_limiter(BandwidthLimiter)` / `max_download_speed(u64)` | None | Token-bucket download bandwidth limiter (runtime-bound or cross-runtime `SystemClock`; zero fails `build()` with `ZeroLimit`) |
 | `with_default_cache()` / `with_cache_config(CacheConfig)` / `with_cache_store(impl CacheStore)` / `cache(HttpCache<R>)` / `system_cache(HttpCache)` | None | Enable HTTP response caching (client-owned/shared runtime-bound or cross-runtime `SystemClock`) |
 | `with_hsts()` / `hsts(HstsStore<R>)` / `system_hsts(HstsStore)` | None | Enable HSTS HTTP-to-HTTPS upgrade (client-owned/shared runtime-bound or cross-runtime `SystemClock`) |
+| `resolver(impl Resolve)` / `dns_resolver(DnsResolver<R>)` / `dns(DnsConfig)` / `dns_from_system()` / `dns_over_https(IpAddr, &str)` / `dns_over_tls(IpAddr, &str)` | Runtime default | Configure DNS resolution: custom or cross-runtime `DnsResolver<SystemClock>` via `resolver(...)`, shared runtime-bound `DnsResolver<R>` via `dns_resolver(...)`, or client-owned runtime-bound DNS shortcuts (`dns` / `doh` / `dot` features) |
 
 Built engines expose borrowed access to configured stores via
 `HttpEngine::{cache, hsts, rate_limiter, bandwidth_limiter}` returning
 `Option<&Store<AttachedClock>>` (preventing re-attachment to another builder),
 alongside crate-root clock-domain markers `SystemClock` and `AttachedClock`,
-and `HttpCacheBuilder`.
+`HttpCacheBuilder`, and (with `dns`) `DnsResolverBuilder`.
 
 `auto_tune(AutoTuneConfig)` is opt-in and deterministic. A request with an
 exact body size at or above `large_body_threshold` (16 MiB by default) uses
@@ -132,10 +133,12 @@ accept HTTP/1.1: a protocol rejection is returned without an auto-tune fallback.
 To change the threshold, use
 `AutoTuneConfig::default().large_body_threshold(64 * 1024 * 1024)`.
 
-> `base_url(&str)` returns `Result` because it validates the URL eagerly; the
-> other setters return `Self`. When a base URL is set, a relative request URL
-> (e.g. `client.get("users")`) resolves against it per RFC 3986, while an
-> absolute request URL overrides it.
+> `base_url(&str)` and the fallible DNS/TLS helpers (`dns_from_system()`,
+> `dns_over_https(...)`, `dns_over_tls(...)`, and
+> `add_root_certificates_pem_bundle(...)`) return `Result` because they validate
+> or load configuration eagerly; the other setters return `Self`. When a base URL
+> is set, a relative request URL (e.g. `client.get("users")`) resolves against it
+> per RFC 3986, while an absolute request URL overrides it.
 
 ### Retry Boundaries
 

@@ -53,4 +53,4 @@ pub use error::{
     DnsSection, DnsTlsKind, DnsWireKind, DnssecValidationKind,
 };
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
-pub use resolver::DnsResolver;
+pub use resolver::{DnsResolver, DnsResolverBuilder};

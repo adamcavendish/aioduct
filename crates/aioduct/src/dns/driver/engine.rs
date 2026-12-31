@@ -36,6 +36,7 @@ use super::pool::DnsConnPool;
 use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, FramedDnsQuery, IpFamily, UDP_RECV_BUF_LEN};
 use crate::AioductError;
+use crate::clock::MonoClock;
 use crate::core::time::{MonoTime, Timeline, UnixTime};
 use crate::dns::DnsError;
 use crate::dns::addr_select::SourceAddressInfo;
@@ -44,7 +45,7 @@ use crate::dns::config::ValidatedDohEndpoint;
 #[cfg(feature = "dot")]
 use crate::dns::config::ValidatedTlsServerName;
 use crate::dns::config::{CurrentSystemConfig, NameServer};
-use crate::dns::machine::exchange::{QueryTransport, QueryTransportKind};
+use crate::dns::machine::exchange::{LookupTime, QueryTransport, QueryTransportKind};
 use crate::dns::machine::lookup::{
     ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupMode, LookupResult, RouteProbeId,
     is_resolve_pre_query_protected, is_service_binding_pre_query_protected,
@@ -52,7 +53,7 @@ use crate::dns::machine::lookup::{
 use crate::dns::mdns::{
     MDNS_IPV4_ADDR, MDNS_IPV6_ADDR, MDNS_MAX_RECV_BUF_LEN, MdnsInterfaceSnapshot, MdnsSourceScope,
 };
-use crate::dns::resolver::DnsResolverState;
+use crate::dns::resolver::{DnsResolverState, ResolverClock};
 use crate::dns::system_conf::mdns_if::enumerate_mdns_interfaces;
 use crate::endpoint_discovery::service_binding::{ServiceBindingAnswer, ServiceBindingQuery};
 use crate::endpoint_discovery::types::{EndpointAnswer, EndpointQuery, ResolveRequest};
@@ -76,6 +77,125 @@ const MDNS_INTERFACE_CACHE_TTL: Duration = Duration::from_secs(2);
 /// Maximum follower retries inside [`MdnsInterfaceCache::get_or_refresh_with`]
 /// if an earlier leader is cancelled before its off-executor work begins.
 const MAX_MDNS_INTERFACE_REFRESH_ATTEMPTS: usize = 3;
+
+/// Persistent-store clock handle (`Copy`, zero `Arc`) carried into
+/// [`MdnsInterfaceCache::get_or_refresh`] and [`LookupClock`].
+#[derive(Clone, Copy)]
+enum StoreClock {
+    Mono(MonoClock),
+    #[cfg(any(test, feature = "__fuzz"))]
+    Transport(Timeline),
+}
+
+impl StoreClock {
+    #[inline]
+    fn now<T: DnsTransport>(self) -> MonoTime {
+        match self {
+            Self::Mono(clock) => clock.now(),
+            #[cfg(any(test, feature = "__fuzz"))]
+            Self::Transport(timeline) => timeline.at(T::now()),
+        }
+    }
+}
+
+/// Paired execution and persistent-store clocks for one lookup driven on
+/// transport `T`.
+///
+/// When `same_timeline` is `true` (`DnsResolver<R>` and test/fuzz
+/// `TransportLazy` harnesses), [`Self::sample`] reads `T::now()` once and
+/// returns `LookupTime::same(...)`. When `false` (`DnsResolver<SystemClock>`),
+/// `execution` deadlines stay on the driving transport's clock while persistent
+/// store state (`DnsCache`, `ServerTracker`, `SystemConfig`, `MdnsInterfaceCache`)
+/// stays coherently anchored on `MonoClock::system()`.
+#[derive(Clone, Copy)]
+struct LookupClock {
+    exec_timeline: Timeline,
+    store: StoreClock,
+    same_timeline: bool,
+}
+
+impl LookupClock {
+    fn init<T: DnsTransport>(resolver_clock: &ResolverClock) -> (Self, MonoTime) {
+        match resolver_clock {
+            ResolverClock::System => {
+                let exec_timeline = Timeline::new(T::now());
+                let store_clock = MonoClock::system();
+                (
+                    Self {
+                        exec_timeline,
+                        store: StoreClock::Mono(store_clock),
+                        same_timeline: false,
+                    },
+                    MonoTime::ZERO,
+                )
+            }
+            ResolverClock::Runtime(once_clock) => {
+                let (store_clock, maybe_timeline, store_now) = once_clock.resolve_with_timeline();
+                if let Some(timeline) = maybe_timeline {
+                    (
+                        Self {
+                            exec_timeline: timeline,
+                            store: StoreClock::Mono(store_clock),
+                            same_timeline: true,
+                        },
+                        store_now,
+                    )
+                } else {
+                    let exec_timeline = Timeline::new(T::now());
+                    (
+                        Self {
+                            exec_timeline,
+                            store: StoreClock::Mono(store_clock),
+                            same_timeline: false,
+                        },
+                        MonoTime::ZERO,
+                    )
+                }
+            }
+            #[cfg(any(test, feature = "__fuzz"))]
+            ResolverClock::TransportLazy(lock) => {
+                let instant = T::now();
+                let timeline = *lock.get_or_init(|| Timeline::new(instant));
+                let now = timeline.at(instant);
+                (
+                    Self {
+                        exec_timeline: timeline,
+                        store: StoreClock::Transport(timeline),
+                        same_timeline: true,
+                    },
+                    now,
+                )
+            }
+        }
+    }
+
+    #[inline]
+    fn execution_now<T: DnsTransport>(self) -> MonoTime {
+        self.exec_timeline.at(T::now())
+    }
+
+    #[inline]
+    fn store_now<T: DnsTransport>(self) -> MonoTime {
+        self.store.now::<T>()
+    }
+
+    #[inline]
+    fn sample<T: DnsTransport>(self) -> LookupTime {
+        if self.same_timeline {
+            LookupTime::same(self.exec_timeline.at(T::now()))
+        } else {
+            LookupTime {
+                execution: self.exec_timeline.at(T::now()),
+                store: self.store.now::<T>(),
+            }
+        }
+    }
+
+    #[inline]
+    const fn deadline(self, end: MonoTime) -> MonoDeadline {
+        MonoDeadline::new(self.exec_timeline, end)
+    }
+}
 
 #[derive(Default)]
 struct MdnsInterfaceCacheState {
@@ -175,14 +295,16 @@ impl MdnsInterfaceCache {
     async fn get_or_refresh<T: DnsTransport>(
         self: &Arc<Self>,
         deadline: MonoDeadline,
+        store_clock: StoreClock,
     ) -> Option<Arc<MdnsInterfaceSnapshot>> {
-        self.get_or_refresh_with::<T>(deadline, enumerate_mdns_interfaces)
+        self.get_or_refresh_with::<T>(deadline, store_clock, enumerate_mdns_interfaces)
             .await
     }
 
     async fn get_or_refresh_with<T: DnsTransport>(
         self: &Arc<Self>,
         deadline: MonoDeadline,
+        store_clock: StoreClock,
         loader: impl Fn() -> MdnsInterfaceSnapshot + Send + Sync + Clone + 'static,
     ) -> Option<Arc<MdnsInterfaceSnapshot>> {
         enum CacheAction {
@@ -192,9 +314,12 @@ impl MdnsInterfaceCache {
         }
 
         for _ in 0..MAX_MDNS_INTERFACE_REFRESH_ATTEMPTS {
-            let started_at = deadline.timeline.at(T::now());
             let action = {
                 let mut state = self.inner.lock();
+                // Sample while holding `self.inner` so a concurrent
+                // `finish_refresh` establishes strict happens-before ordering
+                // for `checked_duration_since`.
+                let started_at = store_clock.now::<T>();
                 if let (Some(snap), Some(refreshed)) = (&state.snapshot, state.last_refreshed)
                     && started_at
                         .checked_duration_since(refreshed)
@@ -256,7 +381,7 @@ impl MdnsInterfaceCache {
                         }
                     };
 
-                    let completed_at = deadline.timeline.at(T::now());
+                    let completed_at = store_clock.now::<T>();
                     return Some(pending.finish(completed_at));
                 }
             }
@@ -634,6 +759,7 @@ enum ExchangeStep<T: DnsTransport> {
         transport: QueryTransport,
         packet: Vec<u8>,
         deadline: MonoDeadline,
+        store_clock: StoreClock,
         pool: Arc<DnsConnPool>,
         mdns_interfaces: Arc<MdnsInterfaceCache>,
         #[cfg(any(feature = "dot", feature = "doh"))]
@@ -775,6 +901,7 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
             transport,
             packet,
             deadline,
+            store_clock,
             pool,
             mdns_interfaces,
             #[cfg(any(feature = "dot", feature = "doh"))]
@@ -816,7 +943,15 @@ async fn run_exchange_step<T: DnsTransport>(step: ExchangeStep<T>) -> ExchangeSt
                 error: DnsError::UnsupportedTransport,
             },
             QueryTransport::Mdns => {
-                run_mdns_start::<T>(id, server.addr, packet, deadline, mdns_interfaces).await
+                run_mdns_start::<T>(
+                    id,
+                    server.addr,
+                    packet,
+                    deadline,
+                    store_clock,
+                    mdns_interfaces,
+                )
+                .await
             }
             QueryTransport::DoQ { .. } => ExchangeStepOutcome::TransportError {
                 id,
@@ -1020,11 +1155,12 @@ async fn send_mdns_to_retrying_eintr<T: DnsTransport>(
 async fn resolve_mdns_interfaces<T: DnsTransport>(
     cache: &Arc<MdnsInterfaceCache>,
     deadline: MonoDeadline,
+    store_clock: StoreClock,
 ) -> Option<Arc<MdnsInterfaceSnapshot>> {
     if let Some(override_snap) = T::mdns_interfaces_override() {
         return Some(Arc::new(override_snap));
     }
-    cache.get_or_refresh::<T>(deadline).await
+    cache.get_or_refresh::<T>(deadline, store_clock).await
 }
 
 async fn run_mdns_start<T: DnsTransport>(
@@ -1032,6 +1168,7 @@ async fn run_mdns_start<T: DnsTransport>(
     server_addr: SocketAddr,
     mut packet: Vec<u8>,
     deadline: MonoDeadline,
+    store_clock: StoreClock,
     mdns_interfaces: Arc<MdnsInterfaceCache>,
 ) -> ExchangeStepOutcome<T> {
     if deadline.is_expired::<T>() {
@@ -1103,7 +1240,9 @@ async fn run_mdns_start<T: DnsTransport>(
         let interfaces = if source_scope == MdnsSourceScope::Loopback {
             Arc::new(MdnsInterfaceSnapshot::default())
         } else {
-            let Some(snap) = resolve_mdns_interfaces::<T>(&mdns_interfaces, deadline).await else {
+            let Some(snap) =
+                resolve_mdns_interfaces::<T>(&mdns_interfaces, deadline, store_clock).await
+            else {
                 return ExchangeStepOutcome::Timeout { id };
             };
             snap
@@ -1127,7 +1266,9 @@ async fn run_mdns_start<T: DnsTransport>(
     //# and should register its name(s) and perform its lookups both using
     //# IPv4 and IPv6.  This enables it to reach, and be reached by, both
     //# IPv4-only and IPv6-only hosts.
-    let Some(interfaces) = resolve_mdns_interfaces::<T>(&mdns_interfaces, deadline).await else {
+    let Some(interfaces) =
+        resolve_mdns_interfaces::<T>(&mdns_interfaces, deadline, store_clock).await
+    else {
         return ExchangeStepOutcome::Timeout { id };
     };
     let mut first_err: Option<io::Error> = None;
@@ -1642,28 +1783,19 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
     let overall_timeout = mode.timeout();
     let kind = mode.kind();
 
-    let (timeline, overall_mono_deadline) = match overall_timeout {
-        Some(timeout) => {
-            if timeout.is_zero() {
-                return finish_error(kind, AioductError::Timeout, &mut answer_sink).await;
-            }
-            let now = T::now();
-            let timeline = state.timeline(|| now);
-            (
-                timeline,
-                Some(MonoDeadline::new(
-                    timeline,
-                    timeline.at(now).saturating_add(timeout),
-                )),
-            )
-        }
-        None => (state.timeline(T::now), None),
-    };
+    if overall_timeout.is_some_and(|timeout| timeout.is_zero()) {
+        return finish_error(kind, AioductError::Timeout, &mut answer_sink).await;
+    }
 
+    let (lookup_clock, init_exec_now) = LookupClock::init::<T>(&state.clock);
+    let overall_mono_deadline =
+        overall_timeout.map(|timeout| lookup_clock.deadline(init_exec_now.saturating_add(timeout)));
+
+    let reload_now = || lookup_clock.store_now::<T>();
     let current = match overall_mono_deadline {
         Some(dl) => {
             match dl
-                .race::<T, _>(state.system_config.reload_if_needed(T::now))
+                .race::<T, _>(state.system_config.reload_if_needed(reload_now))
                 .await
             {
                 Some(current) => current,
@@ -1672,7 +1804,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                 }
             }
         }
-        None => state.system_config.reload_if_needed(T::now).await,
+        None => state.system_config.reload_if_needed(reload_now).await,
     };
 
     latch_snapshot_protection(&current, &mode, protected_dns.as_deref());
@@ -1687,8 +1819,6 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
     // and DoH (`id = 0`) still succeed cleanly.
     rng.prefill();
 
-    let start_mono = timeline.at(T::now());
-    let start_wall = sample_wall_time::<T>(dnssec_validating);
     let mut machine = LookupMachine::new(
         mode.into_lookup_mode(),
         overall_mono_deadline.map(|dl| dl.end),
@@ -1697,7 +1827,9 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
     );
 
     state.with_shared_state(|cache, tracker| {
-        machine.start(cache, tracker, &mut rng, start_mono, start_wall);
+        let start_time = lookup_clock.sample::<T>();
+        let start_wall = sample_wall_time::<T>(dnssec_validating);
+        machine.start(cache, tracker, &mut rng, start_time, start_wall);
     });
 
     let mut in_flight = Vec::new();
@@ -1756,7 +1888,8 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                             server,
                             transport,
                             packet,
-                            deadline: MonoDeadline::new(timeline, deadline),
+                            deadline: lookup_clock.deadline(deadline),
+                            store_clock: lookup_clock.store,
                             pool: Arc::clone(&state.pool),
                             mdns_interfaces: Arc::clone(&state.mdns_interfaces),
                             #[cfg(any(feature = "dot", feature = "doh"))]
@@ -1791,9 +1924,9 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                         return finish_error(kind, AioductError::Timeout, &mut answer_sink).await;
                     }
                     if let Some(sink) = answer_sink.as_mut() {
-                        let emit_now = timeline.at(T::now());
                         emitted_any_endpoint = true;
-                        sink.emit(Ok(answer.into_public(emit_now))).await;
+                        sink.emit(Ok(answer.into_public_lazy(|| lookup_clock.store_now::<T>())))
+                            .await;
                         // Re-check after resuming from consumer backpressure so
                         // subsequent queued `EmitAnswer` / `SendQuery` actions
                         // never run past `overall_mono_deadline`.
@@ -1817,10 +1950,9 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                             return DriverResult::Endpoints;
                         }
                         LookupResult::ServiceBinding(res) => {
-                            let emit_now = timeline.at(T::now());
-                            return DriverResult::ServiceBinding(
-                                res.map(|answer| answer.into_public(emit_now)),
-                            );
+                            return DriverResult::ServiceBinding(res.map(|answer| {
+                                answer.into_public_lazy(|| lookup_clock.store_now::<T>())
+                            }));
                         }
                     }
                 }
@@ -1887,8 +2019,6 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
         })
         .await;
 
-        let event_now = timeline.at(T::now());
-        let event_wall = sample_wall_time::<T>(dnssec_validating);
         if matches!(wake, DriverWake::Exchange(_)) {
             rng.prefill();
         }
@@ -1896,8 +2026,10 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
             DriverWake::OverallDeadline | DriverWake::RouteProbe(RouteProbeOutcome::TimedOut) => {
                 consecutive_udp_continues = 0;
                 state.with_shared_state(|cache, tracker| {
+                    let exec_now = lookup_clock.execution_now::<T>();
+                    let event_wall = sample_wall_time::<T>(dnssec_validating);
                     machine.handle_event(
-                        LookupEvent::DeadlineExpired { now: event_now },
+                        LookupEvent::DeadlineExpired { now: exec_now },
                         cache,
                         tracker,
                         &mut rng,
@@ -1908,6 +2040,8 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
             DriverWake::RouteProbe(RouteProbeOutcome::Completed { id, sources }) => {
                 consecutive_udp_continues = 0;
                 state.with_shared_state(|cache, tracker| {
+                    let event_now = lookup_clock.sample::<T>();
+                    let event_wall = sample_wall_time::<T>(dnssec_validating);
                     machine.handle_event(
                         LookupEvent::RouteProbed {
                             id,
@@ -1934,6 +2068,8 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                 // before this point.
                 let packet_slice = buf.get(..len).unwrap_or(&buf);
                 state.with_shared_state(|cache, tracker| {
+                    let event_now = lookup_clock.sample::<T>();
+                    let event_wall = sample_wall_time::<T>(dnssec_validating);
                     machine.handle_event(
                         LookupEvent::ExchangeResponse {
                             id,
@@ -2006,6 +2142,8 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
             }) => {
                 let packet_slice = slot.buf.get(..len).unwrap_or(&slot.buf);
                 state.with_shared_state(|cache, tracker| {
+                    let event_now = lookup_clock.sample::<T>();
+                    let event_wall = sample_wall_time::<T>(dnssec_validating);
                     machine.handle_event(
                         LookupEvent::ExchangeMdnsResponse {
                             id,
@@ -2051,6 +2189,8 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
             }) => {
                 consecutive_udp_continues = 0;
                 state.with_shared_state(|cache, tracker| {
+                    let event_now = lookup_clock.sample::<T>();
+                    let event_wall = sample_wall_time::<T>(dnssec_validating);
                     machine.handle_event(
                         LookupEvent::ExchangeResponse {
                             id,
@@ -2075,6 +2215,8 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
             }) => {
                 consecutive_udp_continues = 0;
                 state.with_shared_state(|cache, tracker| {
+                    let event_now = lookup_clock.sample::<T>();
+                    let event_wall = sample_wall_time::<T>(dnssec_validating);
                     machine.handle_event(
                         LookupEvent::ExchangeDohResponse {
                             id,
@@ -2096,6 +2238,8 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                 in_flight.retain(|entry| entry.id != id);
                 consecutive_udp_continues = 0;
                 state.with_shared_state(|cache, tracker| {
+                    let event_now = lookup_clock.sample::<T>();
+                    let event_wall = sample_wall_time::<T>(dnssec_validating);
                     machine.handle_event(
                         LookupEvent::ExchangeTimeout { id, now: event_now },
                         cache,
@@ -2121,6 +2265,8 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                 }
                 consecutive_udp_continues = 0;
                 state.with_shared_state(|cache, tracker| {
+                    let event_now = lookup_clock.sample::<T>();
+                    let event_wall = sample_wall_time::<T>(dnssec_validating);
                     machine.handle_event(
                         LookupEvent::ExchangeTransportError {
                             id,
@@ -2672,7 +2818,7 @@ mod tests {
                 cache,
                 tracker,
                 &mut rng,
-                MonoTime::ZERO,
+                LookupTime::same(MonoTime::ZERO),
                 UnixTime::UNIX_EPOCH,
             );
         });
@@ -2789,6 +2935,7 @@ mod tests {
                     transport,
                     packet: vec![0u8; 12],
                     deadline,
+                    store_clock: StoreClock::Transport(timeline),
                     #[cfg(any(feature = "dot", feature = "doh"))]
                     tls: Arc::new(DnsTlsConfig::default_lazy()),
                     pool: Arc::clone(&pool),
@@ -3542,7 +3689,7 @@ mod tests {
             let snapshot = SystemConfigSnapshot { config, hosts };
             let state = DnsResolverState::from_snapshot_for_harness(snapshot, 16);
             let cached_name = Name::from_ascii("cached-hit.test.").unwrap();
-            let timeline = state.timeline(|| start);
+            let timeline = state.anchor_transport_timeline(start);
             state.cache.insert_positive(
                 CacheKey::new(cached_name.clone(), RecordType::A, CacheScope::Global),
                 PositiveEntryInput {
@@ -5840,6 +5987,7 @@ mod tests {
 
         FakeRuntime::enter(|rt| {
             let timeline = Timeline::new(FakeRuntime::now());
+            let store_clock = StoreClock::Transport(timeline);
             let dl = MonoDeadline::new(
                 timeline,
                 MonoTime::ZERO.saturating_add(Duration::from_secs(10)),
@@ -5853,12 +6001,16 @@ mod tests {
             let barrier = Arc::new(std::sync::Barrier::new(2));
             *gate.lock() = Some(Arc::clone(&barrier));
 
-            let mut f1 = Box::pin(
-                cache.get_or_refresh_with::<FakeAsyncIoTransport>(dl, make_loader.clone()),
-            );
-            let mut f2 = Box::pin(
-                cache.get_or_refresh_with::<FakeAsyncIoTransport>(dl, make_loader.clone()),
-            );
+            let mut f1 = Box::pin(cache.get_or_refresh_with::<FakeAsyncIoTransport>(
+                dl,
+                store_clock,
+                make_loader.clone(),
+            ));
+            let mut f2 = Box::pin(cache.get_or_refresh_with::<FakeAsyncIoTransport>(
+                dl,
+                store_clock,
+                make_loader.clone(),
+            ));
             let waker = CountingWaker::new();
             let raw_waker = Waker::from(waker);
             let mut cx = Context::from_waker(&raw_waker);
@@ -5883,18 +6035,22 @@ mod tests {
 
             // 2. Warm hit within 2s TTL performs zero extra loader calls.
             rt.advance(Duration::from_secs(1));
-            let snap_warm = poll_offloaded(
-                cache.get_or_refresh_with::<FakeAsyncIoTransport>(dl, make_loader.clone()),
-            )
+            let snap_warm = poll_offloaded(cache.get_or_refresh_with::<FakeAsyncIoTransport>(
+                dl,
+                store_clock,
+                make_loader.clone(),
+            ))
             .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(snap_warm.ipv4[0].addr, Ipv4Addr::new(192, 168, 1, 1));
 
             // 3. Past 2s TTL triggers a fresh off-executor load.
             rt.advance(Duration::from_secs(2));
-            let snap_fresh = poll_offloaded(
-                cache.get_or_refresh_with::<FakeAsyncIoTransport>(dl, make_loader.clone()),
-            )
+            let snap_fresh = poll_offloaded(cache.get_or_refresh_with::<FakeAsyncIoTransport>(
+                dl,
+                store_clock,
+                make_loader.clone(),
+            ))
             .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 2);
             assert_eq!(snap_fresh.ipv4[0].addr, Ipv4Addr::new(192, 168, 1, 2));
@@ -5905,9 +6061,11 @@ mod tests {
                 let mut inner = cache.inner.lock();
                 inner.last_refreshed = Some(MonoTime::ZERO.saturating_add(Duration::from_secs(60)));
             }
-            let snap_back = poll_offloaded(
-                cache.get_or_refresh_with::<FakeAsyncIoTransport>(dl, make_loader.clone()),
-            )
+            let snap_back = poll_offloaded(cache.get_or_refresh_with::<FakeAsyncIoTransport>(
+                dl,
+                store_clock,
+                make_loader.clone(),
+            ))
             .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 3);
             assert_eq!(snap_back.ipv4[0].addr, Ipv4Addr::new(192, 168, 1, 3));
@@ -5926,14 +6084,134 @@ mod tests {
                     completed: false,
                 }
             };
-            let mut follower =
-                Box::pin(cache2.get_or_refresh_with::<FakeAsyncIoTransport>(dl, make_loader));
+            let mut follower = Box::pin(cache2.get_or_refresh_with::<FakeAsyncIoTransport>(
+                dl,
+                store_clock,
+                make_loader,
+            ));
             assert!(follower.as_mut().poll(&mut cx).is_pending());
             drop(synthetic_guard);
             let snap_promoted =
                 poll_offloaded(follower).expect("follower must promote to leader and succeed");
             assert_eq!(calls.load(Ordering::SeqCst), 4);
             assert_eq!(snap_promoted.ipv4[0].addr, Ipv4Addr::new(192, 168, 1, 4));
+        });
+    }
+
+    #[test]
+    fn mdns_interface_cache_ttl_tracks_store_clock_domain() {
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::clock::OnceMonoClock;
+        use crate::dns::driver::transport::AsyncIoTransport;
+        use crate::dns::mdns::Ipv4Subnet;
+        use crate::runtime::RuntimeCompletion as _;
+        use crate::runtime::fake::{FakeRuntime, poll_external_io};
+
+        type FakeAsyncIoTransport = AsyncIoTransport<FakeRuntime>;
+
+        let rt_calls = Arc::new(AtomicUsize::new(0));
+        let rt_loader = {
+            let calls = Arc::clone(&rt_calls);
+            move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                MdnsInterfaceSnapshot {
+                    ipv4: vec![Ipv4Subnet {
+                        addr: Ipv4Addr::new(10, 0, 0, n as u8),
+                        prefix_len: 24,
+                        if_index: n as u32,
+                        ipv6_scope_id: n as u32,
+                    }],
+                    ipv6: Vec::new(),
+                }
+            }
+        };
+        let sys_calls = Arc::new(AtomicUsize::new(0));
+        let sys_loader = {
+            let calls = Arc::clone(&sys_calls);
+            move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                MdnsInterfaceSnapshot {
+                    ipv4: vec![Ipv4Subnet {
+                        addr: Ipv4Addr::new(10, 1, 0, n as u8),
+                        prefix_len: 24,
+                        if_index: n as u32,
+                        ipv6_scope_id: n as u32,
+                    }],
+                    ipv6: Vec::new(),
+                }
+            }
+        };
+
+        let rt_cache = Arc::new(MdnsInterfaceCache::new());
+        let sys_cache = Arc::new(MdnsInterfaceCache::new());
+        let once_rt_clock = OnceMonoClock::for_runtime::<FakeRuntime>();
+
+        FakeRuntime::enter(|rt| {
+            let timeline = Timeline::new(FakeRuntime::now());
+            let dl = || {
+                MonoDeadline::new(
+                    timeline,
+                    timeline
+                        .at(FakeRuntime::now())
+                        .saturating_add(Duration::from_secs(10)),
+                )
+            };
+
+            let rt_store_clock = StoreClock::Mono(once_rt_clock.resolve());
+            let sys_store_clock = StoreClock::Mono(MonoClock::system());
+
+            // 1. Runtime-bound `StoreClock`: expires after +2s virtual advance.
+            let s1 = poll_external_io(rt_cache.get_or_refresh_with::<FakeAsyncIoTransport>(
+                dl(),
+                rt_store_clock,
+                rt_loader.clone(),
+            ))
+            .unwrap();
+            assert_eq!(rt_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(s1.ipv4[0].addr, Ipv4Addr::new(10, 0, 0, 1));
+
+            rt.advance(Duration::from_secs(1));
+            let s2 = rt
+                .block_on(rt_cache.get_or_refresh_with::<FakeAsyncIoTransport>(
+                    dl(),
+                    rt_store_clock,
+                    rt_loader.clone(),
+                ))
+                .unwrap();
+            assert_eq!(rt_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(s2.ipv4[0].addr, Ipv4Addr::new(10, 0, 0, 1));
+
+            rt.advance(Duration::from_secs(1));
+            let s3 = poll_external_io(rt_cache.get_or_refresh_with::<FakeAsyncIoTransport>(
+                dl(),
+                rt_store_clock,
+                rt_loader,
+            ))
+            .unwrap();
+            assert_eq!(rt_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(s3.ipv4[0].addr, Ipv4Addr::new(10, 0, 0, 2));
+
+            // 2. SystemClock `StoreClock`: stays fresh across +10s virtual jump.
+            let k1 = poll_external_io(sys_cache.get_or_refresh_with::<FakeAsyncIoTransport>(
+                dl(),
+                sys_store_clock,
+                sys_loader.clone(),
+            ))
+            .unwrap();
+            assert_eq!(sys_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(k1.ipv4[0].addr, Ipv4Addr::new(10, 1, 0, 1));
+
+            rt.advance(Duration::from_secs(10));
+            let k2 = rt
+                .block_on(sys_cache.get_or_refresh_with::<FakeAsyncIoTransport>(
+                    dl(),
+                    sys_store_clock,
+                    sys_loader,
+                ))
+                .unwrap();
+            assert_eq!(sys_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(k2.ipv4[0].addr, Ipv4Addr::new(10, 1, 0, 1));
         });
     }
 

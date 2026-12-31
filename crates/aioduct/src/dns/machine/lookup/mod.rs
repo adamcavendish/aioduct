@@ -67,6 +67,7 @@ use crate::dns::config::{CurrentSystemConfig, LookupSource, NameServer};
     all(test, not(target_arch = "wasm32"))
 ))]
 use crate::dns::dnssec::DnssecCrypto;
+pub(crate) use crate::dns::machine::exchange::LookupTime;
 use crate::dns::machine::exchange::{
     DnsRng, ExchangeConfig, ExchangeEvent, QueryTransport, QueryTransportKind,
 };
@@ -244,22 +245,24 @@ impl LookupMachineConfig {
 
 /// Pure `MonoTime`-domain endpoint discovery observation emitted by
 /// [`LookupMachine`], converted at the driver boundary into public
-/// `EndpointAnswer`.
+/// `EndpointAnswer` using the resolver's `store` clock domain.
 #[derive(Debug)]
 pub(crate) struct LookupEndpointAnswer {
     pub(crate) scope: EndpointScope,
     pub(crate) families: EndpointFamilies,
     pub(crate) outcome: EndpointOutcome,
+    /// Expiry timestamp in the resolver's persistent `store` clock domain.
     pub(crate) valid_until: Option<MonoTime>,
 }
 
 impl LookupEndpointAnswer {
     /// Convert this pure `MonoTime` observation into a public `EndpointAnswer`
-    /// by computing remaining `ttl` relative to `now`.
+    /// by computing remaining `ttl` relative to `now` (skipping `now` when
+    /// `valid_until` is `None`).
     #[cfg(any(feature = "dns", test))]
-    pub(crate) fn into_public(
+    pub(crate) fn into_public_lazy(
         self,
-        now: MonoTime,
+        now: impl FnOnce() -> MonoTime,
     ) -> crate::endpoint_discovery::types::EndpointAnswer {
         let Self {
             scope,
@@ -271,19 +274,30 @@ impl LookupEndpointAnswer {
             scope,
             families,
             outcome,
-            ttl: valid_until.map(|vu| vu.saturating_duration_since(now)),
+            ttl: valid_until.map(|vu| vu.saturating_duration_since(now())),
         }
+    }
+
+    /// Convert this pure `MonoTime` observation into a public `EndpointAnswer`
+    /// by computing remaining `ttl` relative to `now`.
+    #[cfg(test)]
+    pub(crate) fn into_public(
+        self,
+        now: MonoTime,
+    ) -> crate::endpoint_discovery::types::EndpointAnswer {
+        self.into_public_lazy(|| now)
     }
 }
 
 /// Pure `MonoTime`-domain RFC 9460 SVCB / HTTPS service-binding answer emitted
 /// by [`LookupMachine`], converted at the driver boundary into public
-/// `ServiceBindingAnswer`.
+/// `ServiceBindingAnswer` using the resolver's `store` clock domain.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LookupServiceBindingAnswer {
     pub(crate) endpoints: Vec<ServiceEndpoint>,
     pub(crate) alias_target: Option<String>,
     pub(crate) service_unavailable: bool,
+    /// Expiry timestamp in the resolver's persistent `store` clock domain.
     pub(crate) valid_until: Option<MonoTime>,
     pub(crate) authenticated_data: bool,
     pub(crate) additional_addresses: BTreeMap<String, Vec<IpAddr>>,
@@ -314,11 +328,12 @@ impl LookupServiceBindingAnswer {
     }
 
     /// Convert this pure `MonoTime` answer into a public `ServiceBindingAnswer`
-    /// by computing remaining `ttl` relative to `now`.
+    /// by computing remaining `ttl` relative to `now` (skipping `now` when
+    /// `valid_until` is `None`).
     #[cfg(any(feature = "dns", test))]
-    pub(crate) fn into_public(
+    pub(crate) fn into_public_lazy(
         self,
-        now: MonoTime,
+        now: impl FnOnce() -> MonoTime,
     ) -> crate::endpoint_discovery::service_binding::ServiceBindingAnswer {
         let Self {
             endpoints,
@@ -332,10 +347,20 @@ impl LookupServiceBindingAnswer {
             endpoints,
             alias_target,
             service_unavailable,
-            ttl: valid_until.map(|vu| vu.saturating_duration_since(now)),
+            ttl: valid_until.map(|vu| vu.saturating_duration_since(now())),
             authenticated_data,
             additional_addresses,
         }
+    }
+
+    /// Convert this pure `MonoTime` answer into a public `ServiceBindingAnswer`
+    /// by computing remaining `ttl` relative to `now`.
+    #[cfg(test)]
+    pub(crate) fn into_public(
+        self,
+        now: MonoTime,
+    ) -> crate::endpoint_discovery::service_binding::ServiceBindingAnswer {
+        self.into_public_lazy(|| now)
     }
 }
 
@@ -398,7 +423,7 @@ pub(crate) enum LookupEvent<'a> {
         from: SocketAddr,
         transport: QueryTransportKind,
         packet: &'a [u8],
-        now: MonoTime,
+        now: LookupTime,
     },
     /// DNS-over-HTTPS wire response arrived for `id` with HTTP `Age` value
     /// `age_secs` (RFC 8484 §5.1).
@@ -407,7 +432,7 @@ pub(crate) enum LookupEvent<'a> {
         from: SocketAddr,
         packet: &'a [u8],
         age_secs: u32,
-        now: MonoTime,
+        now: LookupTime,
     },
     /// Multicast DNS wire response arrived for `id` from `from` with resolved
     /// IPv6 link-local interface `scope_id` (`0` if unavailable or ambiguous).
@@ -416,26 +441,27 @@ pub(crate) enum LookupEvent<'a> {
         from: SocketAddr,
         scope_id: u32,
         packet: &'a [u8],
-        now: MonoTime,
+        now: LookupTime,
     },
     /// Per-attempt timeout elapsed for `id` at `now`.
-    ExchangeTimeout { id: ExchangeId, now: MonoTime },
+    ExchangeTimeout { id: ExchangeId, now: LookupTime },
     /// Transport-layer failure occurred for `id` at `now`.
     ExchangeTransportError {
         id: ExchangeId,
         server: SocketAddr,
         transport: QueryTransportKind,
         error: DnsError,
-        now: MonoTime,
+        now: LookupTime,
     },
     /// Kernel route-probe results corresponding 1:1 with `destinations` from
     /// [`LookupAction::ProbeRoutes`].
     RouteProbed {
         id: RouteProbeId,
         sources: &'a [Option<SourceAddressInfo>],
-        now: MonoTime,
+        now: LookupTime,
     },
-    /// Overall lookup deadline elapsed at `now`.
+    /// Overall lookup deadline elapsed at `now` (in the lookup's `execution`
+    /// clock domain).
     DeadlineExpired { now: MonoTime },
 }
 
@@ -579,10 +605,11 @@ struct RunningState {
     any_answer_emitted: bool,
 }
 
-/// Paired monotonic and wall-clock timestamps for one synchronous state-machine step.
+/// Paired execution/store monotonic and wall-clock timestamps for one
+/// synchronous state-machine step.
 #[derive(Clone, Copy, Debug)]
 struct StepClocks {
-    mono: MonoTime,
+    time: LookupTime,
     wall: UnixTime,
 }
 
@@ -777,7 +804,7 @@ impl LookupMachine {
         cache: &mut DnsCache,
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
-        now: MonoTime,
+        now: LookupTime,
         wall_now: UnixTime,
     ) {
         if !matches!(self.phase, MachinePhase::Idle) {
@@ -787,13 +814,13 @@ impl LookupMachine {
         cache.sync_generation(self.current.generation);
         tracker.sync_generation(self.current.generation);
 
-        if self.deadline.is_some_and(|end| now >= end) {
+        if self.deadline.is_some_and(|end| now.execution >= end) {
             self.finish_err(AioductError::Timeout);
             return;
         }
 
         let clocks = StepClocks {
-            mono: now,
+            time: now,
             wall: wall_now,
         };
         let (host, port, address_family, is_endpoints) = match &self.mode {
@@ -1008,7 +1035,7 @@ impl LookupMachine {
                 }
             }
             LookupEvent::RouteProbed { id, sources, now } => {
-                if self.deadline.is_some_and(|end| now >= end) {
+                if self.deadline.is_some_and(|end| now.execution >= end) {
                     self.expire_deadline();
                     return;
                 }
@@ -1016,7 +1043,7 @@ impl LookupMachine {
                     id,
                     sources,
                     StepClocks {
-                        mono: now,
+                        time: now,
                         wall: wall_now,
                     },
                     cache,
@@ -1031,7 +1058,7 @@ impl LookupMachine {
                 packet,
                 now,
             } => {
-                if self.deadline.is_some_and(|end| now >= end) {
+                if self.deadline.is_some_and(|end| now.execution >= end) {
                     self.expire_deadline();
                     return;
                 }
@@ -1044,7 +1071,7 @@ impl LookupMachine {
                         now,
                     },
                     StepClocks {
-                        mono: now,
+                        time: now,
                         wall: wall_now,
                     },
                     cache,
@@ -1059,7 +1086,7 @@ impl LookupMachine {
                 age_secs,
                 now,
             } => {
-                if self.deadline.is_some_and(|end| now >= end) {
+                if self.deadline.is_some_and(|end| now.execution >= end) {
                     self.expire_deadline();
                     return;
                 }
@@ -1072,7 +1099,7 @@ impl LookupMachine {
                         now,
                     },
                     StepClocks {
-                        mono: now,
+                        time: now,
                         wall: wall_now,
                     },
                     cache,
@@ -1087,7 +1114,7 @@ impl LookupMachine {
                 packet,
                 now,
             } => {
-                if self.deadline.is_some_and(|end| now >= end) {
+                if self.deadline.is_some_and(|end| now.execution >= end) {
                     self.expire_deadline();
                     return;
                 }
@@ -1100,7 +1127,7 @@ impl LookupMachine {
                         now,
                     },
                     StepClocks {
-                        mono: now,
+                        time: now,
                         wall: wall_now,
                     },
                     cache,
@@ -1109,7 +1136,7 @@ impl LookupMachine {
                 );
             }
             LookupEvent::ExchangeTimeout { id, now } => {
-                if self.deadline.is_some_and(|end| now >= end) {
+                if self.deadline.is_some_and(|end| now.execution >= end) {
                     self.expire_deadline();
                     return;
                 }
@@ -1117,7 +1144,7 @@ impl LookupMachine {
                     id,
                     ExchangeEvent::Timeout { now },
                     StepClocks {
-                        mono: now,
+                        time: now,
                         wall: wall_now,
                     },
                     cache,
@@ -1132,7 +1159,7 @@ impl LookupMachine {
                 error,
                 now,
             } => {
-                if self.deadline.is_some_and(|end| now >= end) {
+                if self.deadline.is_some_and(|end| now.execution >= end) {
                     self.expire_deadline();
                     return;
                 }
@@ -1145,7 +1172,7 @@ impl LookupMachine {
                         now,
                     },
                     StepClocks {
-                        mono: now,
+                        time: now,
                         wall: wall_now,
                     },
                     cache,
@@ -1556,7 +1583,7 @@ impl LookupMachine {
                         rng,
                         next_exchange_id: &mut self.next_exchange_id,
                     };
-                    task.handle_exchange_event(event, clocks.mono, &mut ctx)
+                    task.handle_exchange_event(event, clocks.time, &mut ctx)
                 });
             if let Some(progress) = progress
                 && self.handle_service_binding_progress(progress)
@@ -1593,7 +1620,7 @@ impl LookupMachine {
                 next_exchange_id: &mut self.next_exchange_id,
             };
             let progress =
-                candidate.tasks[slot].handle_exchange_event(event, clocks.mono, &mut ctx);
+                candidate.tasks[slot].handle_exchange_event(event, clocks.time, &mut ctx);
             progress.map(|p| (slot, p))
         };
 
@@ -1753,7 +1780,7 @@ impl LookupMachine {
                         rng,
                         next_exchange_id: &mut self.next_exchange_id,
                     };
-                    candidate.tasks[slot].start_or_continue(&mut ctx, clocks.mono)
+                    candidate.tasks[slot].start_or_continue(&mut ctx, clocks.time)
                 };
 
                 match progress {
@@ -2109,7 +2136,7 @@ impl LookupMachine {
                 rng,
                 next_exchange_id: &mut self.next_exchange_id,
             };
-            let progress = task.start_or_continue(&mut ctx, clocks.mono);
+            let progress = task.start_or_continue(&mut ctx, clocks.time);
             if !self.handle_service_binding_progress(progress) {
                 return;
             }

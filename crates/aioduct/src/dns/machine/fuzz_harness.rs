@@ -12,8 +12,8 @@ use super::exchange::{
 };
 use super::lookup::{
     ExchangeId, LookupAction, LookupEndpointAnswer, LookupEvent, LookupMachine,
-    LookupMachineConfig, LookupMode, LookupResult, LookupServiceBindingAnswer, MAX_CNAME_HOPS,
-    MAX_SVCB_CHAIN_HOPS, RouteProbeId,
+    LookupMachineConfig, LookupMode, LookupResult, LookupServiceBindingAnswer, LookupTime,
+    MAX_CNAME_HOPS, MAX_SVCB_CHAIN_HOPS, RouteProbeId,
 };
 use crate::AddressFamily;
 use crate::core::time::{MonoTime, UnixTime};
@@ -384,7 +384,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
         );
 
         let mut now = base_now;
-        let mut action = machine.start(&mut tracker, &mut rng, now);
+        let mut action = machine.start(&mut tracker, &mut rng, LookupTime::same(now));
         let mut step_count = 0usize;
         let mut fed_raw = false;
 
@@ -408,7 +408,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                             from: s1.addr,
                             transport: QueryTransportKind::Udp,
                             packet: data,
-                            now,
+                            now: LookupTime::same(now),
                         },
                         &mut tracker,
                         &mut rng,
@@ -443,7 +443,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                                     from: forged,
                                     transport: transport.kind(),
                                     packet: data,
-                                    now,
+                                    now: LookupTime::same(now),
                                 },
                                 &mut tracker,
                                 &mut rng,
@@ -481,7 +481,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                                 from: server.addr,
                                 transport: transport.kind(),
                                 packet: payload,
-                                now,
+                                now: LookupTime::same(now),
                             },
                             &mut tracker,
                             &mut rng,
@@ -521,7 +521,9 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
 
                     now = deadline.max(now);
                     match machine.handle_event(
-                        ExchangeEvent::Timeout { now },
+                        ExchangeEvent::Timeout {
+                            now: LookupTime::same(now),
+                        },
                         &mut tracker,
                         &mut rng,
                     ) {
@@ -657,7 +659,13 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                 current.clone(),
                 LookupMachineConfig::default(),
             );
-            machine.start(&mut cache, &mut tracker, &mut rng, base_now, FUZZ_WALL_TIME);
+            machine.start(
+                &mut cache,
+                &mut tracker,
+                &mut rng,
+                LookupTime::same(base_now),
+                FUZZ_WALL_TIME,
+            );
 
             let mut now = base_now;
             let mut in_flight: BTreeMap<ExchangeId, (SocketAddr, QueryTransportKind, MonoTime)> =
@@ -755,7 +763,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                             from: addr,
                             transport,
                             packet: data,
-                            now,
+                            now: LookupTime::same(now),
                         },
                         &mut cache,
                         &mut tracker,
@@ -765,7 +773,10 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                     if machine.is_exchange_active(id) {
                         now = q_deadline.max(now);
                         machine.handle_event(
-                            LookupEvent::ExchangeTimeout { id, now },
+                            LookupEvent::ExchangeTimeout {
+                                id,
+                                now: LookupTime::same(now),
+                            },
                             &mut cache,
                             &mut tracker,
                             &mut rng,
@@ -826,7 +837,13 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
             mdns_current,
             LookupMachineConfig::default(),
         );
-        machine.start(&mut cache, &mut tracker, &mut rng, base_now, FUZZ_WALL_TIME);
+        machine.start(
+            &mut cache,
+            &mut tracker,
+            &mut rng,
+            LookupTime::same(base_now),
+            FUZZ_WALL_TIME,
+        );
 
         let mut now = base_now;
         let mut in_flight: BTreeMap<ExchangeId, (QueryTransportKind, MonoTime)> = BTreeMap::new();
@@ -925,7 +942,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                     LookupEvent::RouteProbed {
                         id: probe_id,
                         sources: &sources,
-                        now,
+                        now: LookupTime::same(now),
                     },
                     &mut cache,
                     &mut tracker,
@@ -942,7 +959,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                         from: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 5354),
                         scope_id: 3,
                         packet: data,
-                        now,
+                        now: LookupTime::same(now),
                     },
                     &mut cache,
                     &mut tracker,
@@ -956,7 +973,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                             from: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 5353),
                             scope_id: 3,
                             packet: data,
-                            now,
+                            now: LookupTime::same(now),
                         },
                         &mut cache,
                         &mut tracker,
@@ -967,7 +984,10 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                 if machine.is_exchange_active(id) {
                     now = q_deadline.max(now);
                     machine.handle_event(
-                        LookupEvent::ExchangeTimeout { id, now },
+                        LookupEvent::ExchangeTimeout {
+                            id,
+                            now: LookupTime::same(now),
+                        },
                         &mut cache,
                         &mut tracker,
                         &mut rng,
@@ -1111,7 +1131,13 @@ where
         response_mode,
         label,
     } = ctx;
-    machine.start(cache, tracker, rng, base_now, FUZZ_WALL_TIME);
+    machine.start(
+        cache,
+        tracker,
+        rng,
+        LookupTime::same(base_now),
+        FUZZ_WALL_TIME,
+    );
 
     let mut now = base_now;
     let mut in_flight: BTreeMap<ExchangeId, (SocketAddr, QueryTransportKind, MonoTime, Message)> =
@@ -1182,7 +1208,7 @@ where
                 LookupEvent::RouteProbed {
                     id: probe_id,
                     sources: &sources,
-                    now,
+                    now: LookupTime::same(now),
                 },
                 cache,
                 tracker,
@@ -1207,7 +1233,7 @@ where
                     from: addr,
                     transport,
                     packet: reply_bytes,
-                    now,
+                    now: LookupTime::same(now),
                 },
                 cache,
                 tracker,
@@ -1217,7 +1243,10 @@ where
             if machine.is_exchange_active(id) {
                 now = q_deadline.max(now);
                 machine.handle_event(
-                    LookupEvent::ExchangeTimeout { id, now },
+                    LookupEvent::ExchangeTimeout {
+                        id,
+                        now: LookupTime::same(now),
+                    },
                     cache,
                     tracker,
                     rng,
@@ -1409,7 +1438,13 @@ pub fn check_structured_service_binding(
             current.clone(),
             LookupMachineConfig::default(),
         );
-        machine.start(&mut cache, &mut tracker, &mut rng, base_now, FUZZ_WALL_TIME);
+        machine.start(
+            &mut cache,
+            &mut tracker,
+            &mut rng,
+            LookupTime::same(base_now),
+            FUZZ_WALL_TIME,
+        );
 
         let mut step = 0usize;
         let mut query_count = 0usize;
@@ -1924,7 +1959,7 @@ pub fn check_structured_service_binding(
                     from,
                     transport,
                     packet: &wire,
-                    now: base_now,
+                    now: LookupTime::same(base_now),
                 },
                 &mut cache,
                 &mut tracker,
@@ -2135,7 +2170,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
     );
 
     let mut now = base_now;
-    let first_action = machine.start(&mut tracker, &mut rng, now);
+    let first_action = machine.start(&mut tracker, &mut rng, LookupTime::same(now));
 
     // Check immediate start invariants.
     if servers.is_empty() {
@@ -2208,7 +2243,13 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                     }
                     // Late events after completion must be ignored.
                     if machine
-                        .handle_event(ExchangeEvent::Timeout { now }, &mut tracker, &mut rng)
+                        .handle_event(
+                            ExchangeEvent::Timeout {
+                                now: LookupTime::same(now),
+                            },
+                            &mut tracker,
+                            &mut rng,
+                        )
                         .is_some()
                     {
                         return Err(
@@ -2292,7 +2333,9 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                 FuzzExchangeStepKind::Timeout => {
                     now = cur.deadline.max(now);
                     match machine.handle_event(
-                        ExchangeEvent::Timeout { now },
+                        ExchangeEvent::Timeout {
+                            now: LookupTime::same(now),
+                        },
                         &mut tracker,
                         &mut rng,
                     ) {
@@ -2328,7 +2371,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                             server: err_addr,
                             transport: err_transport,
                             error,
-                            now,
+                            now: LookupTime::same(now),
                         },
                         &mut tracker,
                         &mut rng,
@@ -2383,7 +2426,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                                             error: DnsError::Framing(
                                                 crate::dns::DnsFramingKind::ZeroLengthFrame,
                                             ),
-                                            now,
+                                            now: LookupTime::same(now),
                                         },
                                         &mut tracker,
                                         &mut rng,
@@ -2406,7 +2449,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                             from,
                             transport,
                             packet: wire,
-                            now,
+                            now: LookupTime::same(now),
                         },
                         &mut tracker,
                         &mut rng,
@@ -2534,7 +2577,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                             from,
                             transport,
                             packet: &wire,
-                            now,
+                            now: LookupTime::same(now),
                         },
                         &mut tracker,
                         &mut rng,
@@ -2714,7 +2757,13 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
         } else {
             // Script exhausted: advance to attempt deadline and deliver Timeout.
             now = cur.deadline.max(now);
-            match machine.handle_event(ExchangeEvent::Timeout { now }, &mut tracker, &mut rng) {
+            match machine.handle_event(
+                ExchangeEvent::Timeout {
+                    now: LookupTime::same(now),
+                },
+                &mut tracker,
+                &mut rng,
+            ) {
                 Some(next) => {
                     active = None;
                     pending_action = Some(next);
@@ -3005,7 +3054,7 @@ fn run_single_lookup_pass(
     machine.handle_event(
         LookupEvent::ExchangeTimeout {
             id: ExchangeId(999_999),
-            now: start_now,
+            now: LookupTime::same(start_now),
         },
         cache,
         tracker,
@@ -3016,9 +3065,21 @@ fn run_single_lookup_pass(
         return Err("LookupMachine emitted action before start()".to_owned());
     }
 
-    machine.start(cache, tracker, rng, start_now, FUZZ_WALL_TIME);
+    machine.start(
+        cache,
+        tracker,
+        rng,
+        LookupTime::same(start_now),
+        FUZZ_WALL_TIME,
+    );
     // Duplicate start() must be a safe no-op.
-    machine.start(cache, tracker, rng, start_now, FUZZ_WALL_TIME);
+    machine.start(
+        cache,
+        tracker,
+        rng,
+        LookupTime::same(start_now),
+        FUZZ_WALL_TIME,
+    );
 
     struct InFlightLookupQuery {
         server: NameServer,
@@ -3285,7 +3346,7 @@ fn run_single_lookup_pass(
             machine.handle_event(
                 LookupEvent::ExchangeTimeout {
                     id: ExchangeId(max_id_seen.saturating_add(77)),
-                    now,
+                    now: LookupTime::same(now),
                 },
                 cache,
                 tracker,
@@ -3296,7 +3357,7 @@ fn run_single_lookup_pass(
                 LookupEvent::RouteProbed {
                     id: RouteProbeId(max_probe_id_seen.saturating_add(77)),
                     sources: &[],
-                    now,
+                    now: LookupTime::same(now),
                 },
                 cache,
                 tracker,
@@ -3367,7 +3428,7 @@ fn run_single_lookup_pass(
                     LookupEvent::RouteProbed {
                         id: chosen_probe,
                         sources: &sources,
-                        now,
+                        now: LookupTime::same(now),
                     },
                     cache,
                     tracker,
@@ -3399,7 +3460,10 @@ fn run_single_lookup_pass(
                 None | Some(FuzzLookupReply::Timeout) => {
                     now = active_q.deadline.max(now);
                     machine.handle_event(
-                        LookupEvent::ExchangeTimeout { id: chosen_id, now },
+                        LookupEvent::ExchangeTimeout {
+                            id: chosen_id,
+                            now: LookupTime::same(now),
+                        },
                         cache,
                         tracker,
                         rng,
@@ -3419,7 +3483,10 @@ fn run_single_lookup_pass(
                     } else {
                         now = active_q.deadline.max(now);
                         machine.handle_event(
-                            LookupEvent::ExchangeTimeout { id: chosen_id, now },
+                            LookupEvent::ExchangeTimeout {
+                                id: chosen_id,
+                                now: LookupTime::same(now),
+                            },
                             cache,
                             tracker,
                             rng,
@@ -3435,7 +3502,7 @@ fn run_single_lookup_pass(
                             server: active_q.server.addr,
                             transport: active_q.transport.kind(),
                             error: transport_error_from_u8(*kind),
-                            now,
+                            now: LookupTime::same(now),
                         },
                         cache,
                         tracker,
@@ -3451,7 +3518,7 @@ fn run_single_lookup_pass(
                             from: active_q.server.addr,
                             transport: active_q.transport.kind(),
                             packet,
-                            now,
+                            now: LookupTime::same(now),
                         },
                         cache,
                         tracker,
@@ -3461,7 +3528,10 @@ fn run_single_lookup_pass(
                     if machine.is_exchange_active(chosen_id) {
                         now = active_q.deadline.max(now);
                         machine.handle_event(
-                            LookupEvent::ExchangeTimeout { id: chosen_id, now },
+                            LookupEvent::ExchangeTimeout {
+                                id: chosen_id,
+                                now: LookupTime::same(now),
+                            },
                             cache,
                             tracker,
                             rng,
@@ -3483,7 +3553,7 @@ fn run_single_lookup_pass(
                             from: bad_from,
                             transport: bad_tr,
                             packet: &bad_pkt,
-                            now,
+                            now: LookupTime::same(now),
                         },
                         cache,
                         tracker,
@@ -3493,7 +3563,10 @@ fn run_single_lookup_pass(
                     if machine.is_exchange_active(chosen_id) {
                         now = active_q.deadline.max(now);
                         machine.handle_event(
-                            LookupEvent::ExchangeTimeout { id: chosen_id, now },
+                            LookupEvent::ExchangeTimeout {
+                                id: chosen_id,
+                                now: LookupTime::same(now),
+                            },
                             cache,
                             tracker,
                             rng,
@@ -3515,7 +3588,7 @@ fn run_single_lookup_pass(
                             from: active_q.server.addr,
                             transport: active_q.transport.kind(),
                             packet: &wire,
-                            now,
+                            now: LookupTime::same(now),
                         },
                         cache,
                         tracker,
@@ -3554,7 +3627,10 @@ fn run_single_lookup_pass(
                     if machine.is_exchange_active(chosen_id) {
                         now = active_q.deadline.max(now);
                         machine.handle_event(
-                            LookupEvent::ExchangeTimeout { id: chosen_id, now },
+                            LookupEvent::ExchangeTimeout {
+                                id: chosen_id,
+                                now: LookupTime::same(now),
+                            },
                             cache,
                             tracker,
                             rng,
@@ -5631,7 +5707,7 @@ pub fn check_structured_mdns(input: StructuredMdnsInput) -> Result<(), String> {
                 packet,
                 deadline,
                 ..
-            } = machine.start(&mut tracker, &mut rng, base_now)
+            } = machine.start(&mut tracker, &mut rng, LookupTime::same(base_now))
             else {
                 return Err("mDNS ExchangeMachine did not start with SendQuery".to_owned());
             };
@@ -6011,7 +6087,7 @@ pub fn check_structured_mdns(input: StructuredMdnsInput) -> Result<(), String> {
                             from,
                             scope_id: input.scope_id,
                             packet: &pkt,
-                            now: base_now,
+                            now: LookupTime::same(base_now),
                         },
                         &mut tracker,
                         &mut rng,
@@ -6022,7 +6098,7 @@ pub fn check_structured_mdns(input: StructuredMdnsInput) -> Result<(), String> {
                             from,
                             transport: kind,
                             packet: &pkt,
-                            now: base_now,
+                            now: LookupTime::same(base_now),
                         },
                         &mut tracker,
                         &mut rng,
@@ -6054,7 +6130,7 @@ pub fn check_structured_mdns(input: StructuredMdnsInput) -> Result<(), String> {
                     from: valid_peer_v4,
                     scope_id: input.scope_id,
                     packet: &good_pkt,
-                    now: base_now,
+                    now: LookupTime::same(base_now),
                 },
                 &mut tracker,
                 &mut rng,
@@ -6098,7 +6174,7 @@ pub fn check_structured_mdns(input: StructuredMdnsInput) -> Result<(), String> {
             );
             let ExchangeAction::SendQuery {
                 packet, deadline, ..
-            } = machine.start(&mut tracker, &mut rng, base_now)
+            } = machine.start(&mut tracker, &mut rng, LookupTime::same(base_now))
             else {
                 return Err("mDNS ExchangeMachine did not emit SendQuery".to_owned());
             };
@@ -6128,7 +6204,7 @@ pub fn check_structured_mdns(input: StructuredMdnsInput) -> Result<(), String> {
                     from: valid_peer_v6,
                     scope_id: input.scope_id,
                     packet: &pkt,
-                    now: base_now,
+                    now: LookupTime::same(base_now),
                 },
                 &mut tracker,
                 &mut rng,
@@ -6287,7 +6363,7 @@ pub fn check_structured_mdns(input: StructuredMdnsInput) -> Result<(), String> {
             );
             let mut now = base_now;
             let mut rounds = 0u8;
-            let mut action = machine.start(&mut tracker, &mut rng, now);
+            let mut action = machine.start(&mut tracker, &mut rng, LookupTime::same(now));
             loop {
                 match action {
                     ExchangeAction::SendQuery {
@@ -6308,7 +6384,7 @@ pub fn check_structured_mdns(input: StructuredMdnsInput) -> Result<(), String> {
                                     server: unicast_server.addr,
                                     transport: transport.kind(),
                                     error: DnsError::TimedOut,
-                                    now,
+                                    now: LookupTime::same(now),
                                 },
                                 &mut tracker,
                                 &mut rng,
@@ -6322,7 +6398,9 @@ pub fn check_structured_mdns(input: StructuredMdnsInput) -> Result<(), String> {
                             now = deadline;
                             action = machine
                                 .handle_event(
-                                    ExchangeEvent::Timeout { now },
+                                    ExchangeEvent::Timeout {
+                                        now: LookupTime::same(now),
+                                    },
                                     &mut tracker,
                                     &mut rng,
                                 )
@@ -6338,7 +6416,7 @@ pub fn check_structured_mdns(input: StructuredMdnsInput) -> Result<(), String> {
                                             os_code: None,
                                             message: "fuzz".to_owned(),
                                         },
-                                        now,
+                                        now: LookupTime::same(now),
                                     },
                                     &mut tracker,
                                     &mut rng,
@@ -6494,7 +6572,13 @@ fn run_structured_mdns_lookup_scenario(
         current,
         LookupMachineConfig::default(),
     );
-    machine.start(&mut cache, &mut tracker, &mut rng, base_now, FUZZ_WALL_TIME);
+    machine.start(
+        &mut cache,
+        &mut tracker,
+        &mut rng,
+        LookupTime::same(base_now),
+        FUZZ_WALL_TIME,
+    );
 
     let mut now = base_now;
     let mut in_flight: BTreeMap<ExchangeId, (SocketAddr, QueryTransportKind, Vec<u8>, MonoTime)> =
@@ -6591,7 +6675,7 @@ fn run_structured_mdns_lookup_scenario(
                 LookupEvent::RouteProbed {
                     id: probe_id,
                     sources: &sources,
-                    now,
+                    now: LookupTime::same(now),
                 },
                 &mut cache,
                 &mut tracker,
@@ -6784,7 +6868,7 @@ fn run_structured_mdns_lookup_scenario(
                         from: peer,
                         scope_id: input.scope_id,
                         packet: &pkt,
-                        now,
+                        now: LookupTime::same(now),
                     },
                     &mut cache,
                     &mut tracker,
@@ -6798,7 +6882,7 @@ fn run_structured_mdns_lookup_scenario(
                         from: addr,
                         transport: kind,
                         packet: &pkt,
-                        now,
+                        now: LookupTime::same(now),
                     },
                     &mut cache,
                     &mut tracker,
@@ -6809,7 +6893,10 @@ fn run_structured_mdns_lookup_scenario(
             if machine.is_exchange_active(id) {
                 now = q_deadline.max(now);
                 machine.handle_event(
-                    LookupEvent::ExchangeTimeout { id, now },
+                    LookupEvent::ExchangeTimeout {
+                        id,
+                        now: LookupTime::same(now),
+                    },
                     &mut cache,
                     &mut tracker,
                     &mut rng,

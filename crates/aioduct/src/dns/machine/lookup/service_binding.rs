@@ -37,7 +37,7 @@ use crate::dns::cache::{
     NegativeEntryInput, NegativeKind, PositiveEntryInput, select_negative_soa,
 };
 use crate::dns::config::{DnsConfig, LookupSource, NameServer, SystemConfigSnapshot};
-use crate::dns::machine::exchange::{DnsRng, ExchangeEvent, QueryTransport};
+use crate::dns::machine::exchange::{DnsRng, ExchangeEvent, LookupTime, QueryTransport};
 use crate::dns::mdns::{
     is_ipv6_link_local, mdns_nsec_contradicts_answer, mdns_nsec_negative_proof_ttl,
 };
@@ -370,7 +370,7 @@ impl ServiceBindingTask {
     pub(super) fn start_or_continue<R: DnsRng + ?Sized>(
         &mut self,
         ctx: &mut StepContext<'_, R>,
-        now: MonoTime,
+        now: LookupTime,
     ) -> ServiceBindingProgress {
         loop {
             if is_onion(&self.current_owner) {
@@ -380,8 +380,13 @@ impl ServiceBindingTask {
             }
 
             if is_localhost(&self.current_owner) {
-                let answer =
-                    self.build_terminal_answer(Vec::new(), &[], ctx.dns_config, ctx.cache, now);
+                let answer = self.build_terminal_answer(
+                    Vec::new(),
+                    &[],
+                    ctx.dns_config,
+                    ctx.cache,
+                    now.store,
+                );
                 return ServiceBindingProgress::Settled(ServiceBindingSettlement::Resolved(answer));
             }
 
@@ -390,14 +395,20 @@ impl ServiceBindingTask {
 
             // 1. Check fresh Answer-rank cache for `(current_owner, qtype, scope)`.
             let target_key = CacheKey::new(self.current_owner.clone(), self.qtype, scope.clone());
-            if let Some(entry) = ctx.cache.lookup(&target_key, now).cloned() {
+            if let Some(entry) = ctx.cache.lookup(&target_key, now.store).cloned() {
                 match entry {
                     CacheEntry::Positive(pos) => {
                         self.record_dns_hop_auth(
                             ctx.dns_config.trusts_authenticated_data() && pos.authenticated_data,
                         );
                         self.clamp_valid_until(pos.valid_until);
-                        match self.handle_answer_svcb_rrset(&pos.records, None, &scope, ctx, now) {
+                        match self.handle_answer_svcb_rrset(
+                            &pos.records,
+                            None,
+                            &scope,
+                            ctx,
+                            now.store,
+                        ) {
                             SvcbStepOutcome::Continue => continue,
                             SvcbStepOutcome::Settled(settlement) => {
                                 return ServiceBindingProgress::Settled(settlement);
@@ -420,7 +431,7 @@ impl ServiceBindingTask {
                                 &[],
                                 ctx.dns_config,
                                 ctx.cache,
-                                now,
+                                now.store,
                             )
                         };
                         return ServiceBindingProgress::Settled(
@@ -440,7 +451,9 @@ impl ServiceBindingTask {
             // 2. Check fresh Answer-rank cache for `(current_owner, CNAME, scope)`.
             let cname_key =
                 CacheKey::new(self.current_owner.clone(), RecordType::Cname, scope.clone());
-            if let Some(CacheEntry::Positive(pos)) = ctx.cache.lookup(&cname_key, now).cloned() {
+            if let Some(CacheEntry::Positive(pos)) =
+                ctx.cache.lookup(&cname_key, now.store).cloned()
+            {
                 match extract_cached_cname_target(&pos.records, &self.current_owner) {
                     Ok(Some(target)) => {
                         self.record_dns_hop_auth(
@@ -478,7 +491,7 @@ impl ServiceBindingTask {
             //    RRset; partial/dangling or cross-origin entries leave `self`
             //    untouched and fall through to an authoritative wire query.
             if self.alias_hops > 0 && !ctx.dns_config.dnssec_validates_scope(&scope) {
-                match self.try_staged_cached_additional_chain(ctx, now) {
+                match self.try_staged_cached_additional_chain(ctx, now.store) {
                     Ok(Some(answer)) => {
                         return ServiceBindingProgress::Settled(
                             ServiceBindingSettlement::Resolved(answer),
@@ -523,7 +536,7 @@ impl ServiceBindingTask {
                     };
                 }
                 ValidatedExchangeAction::Complete(Ok(response)) => {
-                    match self.process_exchange_response(response, scope, ctx, now) {
+                    match self.process_exchange_response(response, scope, ctx, now.store) {
                         SvcbStepOutcome::Continue => continue,
                         SvcbStepOutcome::Settled(settlement) => {
                             return ServiceBindingProgress::Settled(settlement);
@@ -544,7 +557,7 @@ impl ServiceBindingTask {
     pub(super) fn handle_exchange_event<R: DnsRng + ?Sized>(
         &mut self,
         event: ExchangeEvent<'_>,
-        now: MonoTime,
+        now: LookupTime,
         ctx: &mut StepContext<'_, R>,
     ) -> Option<ServiceBindingProgress> {
         let active = self.active.as_mut()?;
@@ -568,7 +581,7 @@ impl ServiceBindingTask {
                 let scope = self.active.take()?.into_scope();
                 match result {
                     Ok(response) => {
-                        match self.process_exchange_response(response, scope, ctx, now) {
+                        match self.process_exchange_response(response, scope, ctx, now.store) {
                             SvcbStepOutcome::Continue => Some(self.start_or_continue(ctx, now)),
                             SvcbStepOutcome::Settled(settlement) => {
                                 Some(ServiceBindingProgress::Settled(settlement))
@@ -1957,15 +1970,17 @@ impl ServiceBindingTask {
         &mut self,
         err: DnsError,
         ctx: &mut StepContext<'_, R>,
-        now: MonoTime,
+        now: LookupTime,
     ) -> ServiceBindingProgress {
         if err.is_entropy() || err.dnssec_validation_kind().is_some() {
             return ServiceBindingProgress::Fatal(AioductError::Dns(err));
         }
 
-        let overall_expired = ctx.deadline.is_some_and(|deadline| now >= deadline);
-        if ctx.can_serve_stale(&err, now) {
-            match self.lookup_stale_service_binding(ctx, now) {
+        let overall_expired = ctx
+            .deadline
+            .is_some_and(|deadline| now.execution >= deadline);
+        if ctx.can_serve_stale(&err, now.execution) {
+            match self.lookup_stale_service_binding(ctx, now.store) {
                 Ok(Some(answer)) => {
                     return ServiceBindingProgress::Settled(ServiceBindingSettlement::Resolved(
                         answer,

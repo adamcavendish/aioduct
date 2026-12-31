@@ -25,7 +25,7 @@ use crate::dns::hosts::HostsTable;
 use crate::dns::machine::exchange::{DnsRng, QueryTransport, QueryTransportKind};
 use crate::dns::machine::lookup::{
     ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupMachineConfig, LookupMode,
-    LookupResult, RouteProbeId,
+    LookupResult, LookupTime, RouteProbeId,
 };
 use crate::dns::mdns::is_dot_local;
 use crate::dns::servers::ServerTracker;
@@ -565,7 +565,7 @@ where
     let mut mdns_queries = 0usize;
     let mut subqueries = Vec::new();
 
-    machine.start(cache, tracker, rng, now, wall_now);
+    machine.start(cache, tracker, rng, LookupTime::same(now), wall_now);
 
     for _ in 0..MAX_LOOKUP_STEPS {
         while let Some(action) = machine.poll_action() {
@@ -658,7 +658,7 @@ where
                 LookupEvent::RouteProbed {
                     id: probe_id,
                     sources: &[],
-                    now,
+                    now: LookupTime::same(now),
                 },
                 cache,
                 tracker,
@@ -689,7 +689,7 @@ where
                             from: server.addr,
                             transport: transport.kind(),
                             packet: &bytes,
-                            now,
+                            now: LookupTime::same(now),
                         },
                         cache,
                         tracker,
@@ -704,7 +704,7 @@ where
                             from: server.addr,
                             packet: &packet,
                             age_secs,
-                            now,
+                            now: LookupTime::same(now),
                         },
                         cache,
                         tracker,
@@ -719,7 +719,7 @@ where
                             from: server.addr,
                             scope_id,
                             packet: &packet,
-                            now,
+                            now: LookupTime::same(now),
                         },
                         cache,
                         tracker,
@@ -734,7 +734,7 @@ where
                             server: server.addr,
                             transport: transport.kind(),
                             error,
-                            now,
+                            now: LookupTime::same(now),
                         },
                         cache,
                         tracker,
@@ -745,7 +745,10 @@ where
                 ReplyAction::Timeout => {
                     now = deadline.max(now);
                     machine.handle_event(
-                        LookupEvent::ExchangeTimeout { id, now },
+                        LookupEvent::ExchangeTimeout {
+                            id,
+                            now: LookupTime::same(now),
+                        },
                         cache,
                         tracker,
                         rng,
@@ -758,7 +761,10 @@ where
             if machine.is_exchange_active(id) {
                 now = deadline.max(now);
                 machine.handle_event(
-                    LookupEvent::ExchangeTimeout { id, now },
+                    LookupEvent::ExchangeTimeout {
+                        id,
+                        now: LookupTime::same(now),
+                    },
                     cache,
                     tracker,
                     rng,

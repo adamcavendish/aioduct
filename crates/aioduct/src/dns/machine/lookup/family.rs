@@ -22,7 +22,9 @@ use crate::dns::cache::{
     NegativeEntryInput, NegativeKind, PositiveEntryInput, select_negative_soa,
 };
 use crate::dns::config::{DnsConfig, DnsRouteTarget, NameServer};
-use crate::dns::machine::exchange::{DnsRng, ExchangeEvent, ExchangeResponse, QueryTransport};
+use crate::dns::machine::exchange::{
+    DnsRng, ExchangeEvent, ExchangeResponse, LookupTime, QueryTransport,
+};
 use crate::dns::mdns::{
     DEFAULT_MDNS_ATTEMPT_TIMEOUT, MAX_MDNS_CACHE_TTL_SECS, is_ipv6_link_local,
     mdns_nsec_contradicts_answer, mdns_nsec_negative_proof_ttl, socket_addr_scope_id,
@@ -92,10 +94,13 @@ impl<R: DnsRng + ?Sized> StepContext<'_, R> {
     }
 
     /// Return `true` when RFC 8767 serve-stale fallback is allowed for `err`
-    /// at monotonic timestamp `now` (never when the overall deadline expired,
-    /// on a DNSSEC validation rejection, or while DNSSEC validation is active).
-    pub(super) fn can_serve_stale(&self, err: &DnsError, now: MonoTime) -> bool {
-        let overall_expired = self.deadline.is_some_and(|deadline| now >= deadline);
+    /// at execution timestamp `execution_now` (never when the overall deadline
+    /// expired, on a DNSSEC validation rejection, or while DNSSEC validation is
+    /// active).
+    pub(super) fn can_serve_stale(&self, err: &DnsError, execution_now: MonoTime) -> bool {
+        let overall_expired = self
+            .deadline
+            .is_some_and(|deadline| execution_now >= deadline);
         self.allow_stale_fallback
             && !overall_expired
             && err.dnssec_validation_kind().is_none()
@@ -232,7 +237,7 @@ impl FamilyTask {
     pub(super) fn start_or_continue<R: DnsRng + ?Sized>(
         &mut self,
         ctx: &mut StepContext<'_, R>,
-        now: MonoTime,
+        now: LookupTime,
     ) -> FamilyProgress {
         loop {
             if is_onion(&self.current_owner) {
@@ -257,7 +262,7 @@ impl FamilyTask {
 
             // 1. Check fresh cache for `(current_owner, qtype, scope)`.
             let target_key = CacheKey::new(self.current_owner.clone(), self.qtype, scope.clone());
-            if let Some(entry) = ctx.cache.lookup(&target_key, now).cloned() {
+            if let Some(entry) = ctx.cache.lookup(&target_key, now.store).cloned() {
                 match entry {
                     CacheEntry::Positive(pos) => {
                         let addrs = extract_socket_addrs(
@@ -299,7 +304,9 @@ impl FamilyTask {
             // 2. Check fresh cache for `(current_owner, CNAME, scope)`.
             let cname_key =
                 CacheKey::new(self.current_owner.clone(), RecordType::Cname, scope.clone());
-            if let Some(CacheEntry::Positive(pos)) = ctx.cache.lookup(&cname_key, now).cloned() {
+            if let Some(CacheEntry::Positive(pos)) =
+                ctx.cache.lookup(&cname_key, now.store).cloned()
+            {
                 match extract_cached_cname_target(&pos.records, &self.current_owner) {
                     Ok(Some(target)) => {
                         if let Err(err) = self.advance_cname(target, pos.valid_until) {
@@ -348,7 +355,7 @@ impl FamilyTask {
                     };
                 }
                 ValidatedExchangeAction::Complete(Ok(response)) => {
-                    match self.process_exchange_response(response, scope, ctx, now) {
+                    match self.process_exchange_response(response, scope, ctx, now.store) {
                         ResponseStep::Continue => continue,
                         ResponseStep::Settled(settlement) => {
                             self.settled = true;
@@ -372,7 +379,7 @@ impl FamilyTask {
     pub(super) fn handle_exchange_event<R: DnsRng + ?Sized>(
         &mut self,
         event: ExchangeEvent<'_>,
-        now: MonoTime,
+        now: LookupTime,
         ctx: &mut StepContext<'_, R>,
     ) -> Option<FamilyProgress> {
         let active = self.active.as_mut()?;
@@ -396,7 +403,7 @@ impl FamilyTask {
                 let scope = self.active.take()?.into_scope();
                 match result {
                     Ok(response) => {
-                        match self.process_exchange_response(response, scope, ctx, now) {
+                        match self.process_exchange_response(response, scope, ctx, now.store) {
                             ResponseStep::Continue => Some(self.start_or_continue(ctx, now)),
                             ResponseStep::Settled(settlement) => {
                                 self.settled = true;
@@ -821,15 +828,17 @@ impl FamilyTask {
         &self,
         err: DnsError,
         ctx: &mut StepContext<'_, R>,
-        now: MonoTime,
+        now: LookupTime,
     ) -> FamilyProgress {
         if err.is_entropy() || err.dnssec_validation_kind().is_some() {
             return FamilyProgress::Fatal(AioductError::Dns(err));
         }
 
-        let overall_expired = ctx.deadline.is_some_and(|deadline| now >= deadline);
-        if ctx.can_serve_stale(&err, now)
-            && let Some(addrs) = self.lookup_stale_addresses(ctx, now)
+        let overall_expired = ctx
+            .deadline
+            .is_some_and(|deadline| now.execution >= deadline);
+        if ctx.can_serve_stale(&err, now.execution)
+            && let Some(addrs) = self.lookup_stale_addresses(ctx, now.store)
         {
             return FamilyProgress::Settled(FamilySettlement::Addresses {
                 addrs,

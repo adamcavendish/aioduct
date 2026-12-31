@@ -62,7 +62,7 @@ use crate::dns::dnssec::{
 };
 use crate::dns::machine::exchange::{
     DnsRng, ExchangeAction, ExchangeConfig, ExchangeEvent, ExchangeMachine, ExchangeResponse,
-    QueryTransport,
+    LookupTime, QueryTransport,
 };
 use crate::dns::wire::{DnsClass, Name, RecordType};
 #[cfg(any(
@@ -447,7 +447,7 @@ impl ValidatedExchange {
         servers: Vec<NameServer>,
         route_timeout: Option<Duration>,
         ctx: &mut StepContext<'_, R>,
-        now: MonoTime,
+        now: LookupTime,
     ) -> (Option<Self>, ValidatedExchangeAction) {
         let mut exchange_cfg = ctx.machine_config.exchange.clone();
         exchange_cfg.options = ctx.dns_config.options.clone();
@@ -560,7 +560,7 @@ impl ValidatedExchange {
     pub(super) fn handle_event<R: DnsRng + ?Sized>(
         &mut self,
         event: ExchangeEvent<'_>,
-        now: MonoTime,
+        now: LookupTime,
         ctx: &mut StepContext<'_, R>,
     ) -> Option<ValidatedExchangeAction> {
         match &mut self.phase {
@@ -614,7 +614,7 @@ impl ValidatedExchange {
                             result,
                             &mut validating.subquery_transport_failed,
                             ctx,
-                            now,
+                            now.execution,
                         ) {
                             return Some(ValidatedExchangeAction::Complete(Err(err)));
                         }
@@ -638,7 +638,7 @@ impl ValidatedExchange {
         servers: Vec<NameServer>,
         exchange_cfg: ExchangeConfig,
         ctx: &mut StepContext<'_, R>,
-        now: MonoTime,
+        now: LookupTime,
     ) -> ValidatedExchangeAction {
         let mut machine = ExchangeMachine::new(
             self.qname.clone(),
@@ -669,7 +669,7 @@ impl ValidatedExchange {
         &mut self,
         result: Result<ExchangeResponse, DnsError>,
         ctx: &mut StepContext<'_, R>,
-        now: MonoTime,
+        now: LookupTime,
     ) -> ValidatedExchangeAction {
         match result {
             Ok(response) => {
@@ -687,7 +687,7 @@ impl ValidatedExchange {
                 ))]
                 if self.dnssec.is_some() {
                     let (response_meta, held_message, validator) =
-                        self.start_validator(response, ctx, now);
+                        self.start_validator(response, ctx, now.store);
                     return self.drive_validation(
                         response_meta,
                         held_message,
@@ -716,7 +716,7 @@ impl ValidatedExchange {
                     feature = "__fuzz",
                     all(test, not(target_arch = "wasm32"))
                 ))]
-                if !is_fatal_exchange_error(&err, ctx.deadline, now)
+                if !is_fatal_exchange_error(&err, ctx.deadline, now.execution)
                     && let Some(bogus) = self.dnssec.as_ref().and_then(|state| state.last_bogus)
                 {
                     return ValidatedExchangeAction::Complete(Err(DnsError::DnssecValidation(
@@ -820,7 +820,7 @@ impl ValidatedExchange {
         mut validator: DnssecValidatorMachine,
         mut subquery_transport_failed: bool,
         ctx: &mut StepContext<'_, R>,
-        now: MonoTime,
+        now: LookupTime,
     ) -> ValidatedExchangeAction {
         loop {
             // Unreachable in shipped `dnssec` builds (enforced by compile-time
@@ -889,7 +889,7 @@ impl ValidatedExchange {
                                 result,
                                 &mut subquery_transport_failed,
                                 ctx,
-                                now,
+                                now.execution,
                             ) {
                                 self.phase = ExchangePhase::Done;
                                 return ValidatedExchangeAction::Complete(Err(err));
@@ -901,7 +901,7 @@ impl ValidatedExchange {
                     ctx.cache.insert_zone_trust(
                         &self.scope,
                         &report.learned_zones,
-                        now,
+                        now.store,
                         ctx.wall_now,
                     );
                     match report.status {
@@ -921,7 +921,7 @@ impl ValidatedExchange {
                                     disposition,
                                 },
                                 ctx,
-                                now,
+                                now.store,
                             );
                         }
                         SecurityStatus::Insecure(_) => {
@@ -946,7 +946,7 @@ impl ValidatedExchange {
                                     signed_ttl_cap: report.signed_ttl_cap,
                                 },
                                 ctx,
-                                now,
+                                now.store,
                             );
                         }
                         SecurityStatus::Bogus(reason) => {
@@ -960,7 +960,7 @@ impl ValidatedExchange {
                             // `DS`/`DNSKEY` sub-query already recorded the
                             // server failure inside `ExchangeMachine`.
                             if !subquery_transport_failed {
-                                ctx.tracker.record_failure(&response_meta.server, now);
+                                ctx.tracker.record_failure(&response_meta.server, now.store);
                             }
                             let Some((remaining, next_cfg)) = self.dnssec.as_mut().map(|dnssec| {
                                 dnssec.last_bogus = Some(reason);
@@ -1047,12 +1047,12 @@ impl ValidatedExchange {
                                 }
                                 ExchangeAction::Complete(Ok(next_resp)) => {
                                     (response_meta, held_message, validator) =
-                                        self.start_validator(next_resp, ctx, now);
+                                        self.start_validator(next_resp, ctx, now.store);
                                     subquery_transport_failed = false;
                                 }
                                 ExchangeAction::Complete(Err(err)) => {
                                     self.phase = ExchangePhase::Done;
-                                    if is_fatal_exchange_error(&err, ctx.deadline, now) {
+                                    if is_fatal_exchange_error(&err, ctx.deadline, now.execution) {
                                         return ValidatedExchangeAction::Complete(Err(err));
                                     }
                                     return ValidatedExchangeAction::Complete(Err(
