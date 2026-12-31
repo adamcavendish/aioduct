@@ -2212,7 +2212,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
     let mut total_transmissions = 0usize;
     let mut script_idx = 0usize;
     let mut loop_steps = 0usize;
-    let mut fallback_negative_query: Option<(Message, QueryTransport, bool)> = None;
+    let mut fallback_negative_query: Option<FallbackQueryTrack> = None;
     let mut active: Option<ActiveQueryTrack> = None;
     let mut next_is_same_attempt_retry = false;
 
@@ -2237,7 +2237,7 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                             active
                                 .as_ref()
                                 .map(|a| (&a.query, &a.transport, a.edns0_used)),
-                            fallback_negative_query.as_ref().map(|(q, t, e)| (q, t, *e)),
+                            fallback_negative_query.as_ref(),
                             cfg.use_0x20,
                         )?;
                     }
@@ -2465,7 +2465,8 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                         continue;
                     }
                     if let Some(next) = res {
-                        if !*forged_ip
+                        if !expired_at_now
+                            && !*forged_ip
                             && !*wrong_transport
                             && let Ok(msg) = decode_message_resilient(wire, WireMode::Unicast)
                             && response_matches_for_mode(
@@ -2492,13 +2493,14 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                                 && !msg.header.tc
                                 && matches!(eff_rcode, Rcode::NoError | Rcode::NxDomain)
                                 && is_negative_msg(&msg, &qname, qtype, DnsClass::In)
-                                && fallback_negative_query.is_none()
                             {
-                                fallback_negative_query = Some((
-                                    cur.query.clone(),
-                                    cur.transport.clone(),
+                                maybe_record_fallback_negative(
+                                    &mut fallback_negative_query,
+                                    &cur.server,
+                                    &cur.query,
+                                    &cur.transport,
                                     cur.edns0_used,
-                                ));
+                                );
                             }
                         }
                         pending_action = Some(next);
@@ -2627,17 +2629,11 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                                 );
                             }
                             Some(ExchangeAction::Complete(Ok(ref resp))) => {
-                                let valid_fallback = !resp.server.trust_negative_responses
-                                    && fallback_negative_query.as_ref().is_some_and(
-                                        |(q, tr, edns)| {
-                                            response_matches_for_mode(
-                                                q,
-                                                &resp.message,
-                                                enforce_0x20_for_transport(cfg.use_0x20, tr),
-                                            ) && resp.used_tcp == (*tr == QueryTransport::Tcp)
-                                                && resp.edns0_used == *edns
-                                        },
-                                    );
+                                let valid_fallback = response_matches_fallback(
+                                    resp,
+                                    fallback_negative_query.as_ref(),
+                                    cfg.use_0x20,
+                                );
                                 if !valid_fallback {
                                     return Err("ExchangeMachine accepted spoofed stream response"
                                         .to_owned());
@@ -2728,17 +2724,11 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                                 }
                             }
                         } else if let ExchangeAction::Complete(Ok(ref resp)) = next {
-                            let valid_fallback = !resp.server.trust_negative_responses
-                                && fallback_negative_query
-                                    .as_ref()
-                                    .is_some_and(|(q, tr, edns)| {
-                                        response_matches_for_mode(
-                                            q,
-                                            &resp.message,
-                                            enforce_0x20_for_transport(cfg.use_0x20, tr),
-                                        ) && resp.used_tcp == (*tr == QueryTransport::Tcp)
-                                            && resp.edns0_used == *edns
-                                    });
+                            let valid_fallback = response_matches_fallback(
+                                resp,
+                                fallback_negative_query.as_ref(),
+                                cfg.use_0x20,
+                            );
                             if !valid_fallback {
                                 return Err(
                                     "ExchangeMachine accepted TC=1 response over stream/post-fallback"
@@ -2746,9 +2736,14 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                                 );
                             }
                         }
-                    } else if is_untrusted_negative_candidate && fallback_negative_query.is_none() {
-                        fallback_negative_query =
-                            Some((cur.query.clone(), cur.transport.clone(), cur.edns0_used));
+                    } else if is_untrusted_negative_candidate {
+                        maybe_record_fallback_negative(
+                            &mut fallback_negative_query,
+                            &cur.server,
+                            &cur.query,
+                            &cur.transport,
+                            cur.edns0_used,
+                        );
                     }
 
                     pending_action = Some(next);
@@ -3961,10 +3956,55 @@ fn verify_outbound_query(
     Ok(())
 }
 
+struct FallbackQueryTrack {
+    server: NameServer,
+    query: Message,
+    transport: QueryTransport,
+    edns0_used: bool,
+}
+
+fn maybe_record_fallback_negative(
+    slot: &mut Option<FallbackQueryTrack>,
+    server: &NameServer,
+    query: &Message,
+    transport: &QueryTransport,
+    edns0_used: bool,
+) {
+    let should_store = slot
+        .as_ref()
+        .is_none_or(|existing| !existing.server.is_encrypted() && server.is_encrypted());
+    if should_store {
+        *slot = Some(FallbackQueryTrack {
+            server: server.clone(),
+            query: query.clone(),
+            transport: transport.clone(),
+            edns0_used,
+        });
+    }
+}
+
+fn response_matches_fallback(
+    resp: &super::exchange::ExchangeResponse,
+    fallback: Option<&FallbackQueryTrack>,
+    use_0x20: bool,
+) -> bool {
+    !resp.server.trust_negative_responses
+        && fallback.is_some_and(|fb| {
+            resp.server == fb.server
+                && response_matches_for_mode(
+                    &fb.query,
+                    &resp.message,
+                    enforce_0x20_for_transport(use_0x20, &fb.transport),
+                )
+                && resp.used_tcp == (fb.transport == QueryTransport::Tcp)
+                && resp.edns0_used == fb.edns0_used
+        })
+}
+
 fn verify_completed_exchange_response(
     resp: &super::exchange::ExchangeResponse,
     active: Option<(&Message, &QueryTransport, bool)>,
-    fallback: Option<(&Message, &QueryTransport, bool)>,
+    fallback: Option<&FallbackQueryTrack>,
     use_0x20: bool,
 ) -> Result<(), String> {
     if !resp.message.header.qr {
@@ -3985,12 +4025,7 @@ fn verify_completed_exchange_response(
             && resp.used_tcp == (*tr == QueryTransport::Tcp)
             && resp.edns0_used == edns
     });
-    let matches_fallback = !resp.server.trust_negative_responses
-        && fallback.is_some_and(|(q, tr, edns)| {
-            response_matches_for_mode(q, &resp.message, enforce_0x20_for_transport(use_0x20, tr))
-                && resp.used_tcp == (*tr == QueryTransport::Tcp)
-                && resp.edns0_used == edns
-        });
+    let matches_fallback = response_matches_fallback(resp, fallback, use_0x20);
 
     if !matches_active && !matches_fallback {
         return Err("accepted ExchangeResponse did not match active or fallback query".to_owned());
@@ -4024,8 +4059,14 @@ fn is_negative_msg(message: &Message, qname: &Name, qtype: RecordType, qclass: D
     match message.rcode() {
         Rcode::NxDomain => true,
         Rcode::NoError => !message.answers.iter().any(|record| {
-            (qclass == DnsClass::Any || record.class == qclass)
-                && record.name.eq_ignore_ascii_case(qname)
+            let class_matches = qclass == DnsClass::Any || record.class == qclass;
+            if !class_matches {
+                return false;
+            }
+            if record.rtype() == RecordType::Dname && qname.is_strict_subdomain_of(&record.name) {
+                return true;
+            }
+            record.name.eq_ignore_ascii_case(qname)
                 && (qtype == RecordType::Any
                     || record.rtype() == qtype
                     || record.rtype() == RecordType::Cname)
@@ -4965,6 +5006,236 @@ mod tests {
 
         check_structured_exchange(input)
             .expect("DoH structured exchange should accept case-variant QNAME when use_0x20=true");
+    }
+
+    #[test]
+    fn structured_exchange_tracks_encrypted_fallback_negative_upgrade() {
+        let crafted_nxdomain = |advance_ms: u64, tc: bool, txid_xor: u16| FuzzExchangeStep {
+            advance_ms,
+            kind: FuzzExchangeStepKind::CraftedResponse {
+                rcode: FuzzRcode::NxDomain,
+                tc,
+                ad: false,
+                with_edns: true,
+                answer: FuzzExchangeAnswer::Empty,
+                with_enclosing_soa: false,
+                txid_xor,
+                flip_0x20_case: false,
+                tamper_qname: false,
+                tamper_qtype: false,
+                tamper_qclass: false,
+                qr_false: false,
+                tamper_opcode: false,
+                forged_ip: false,
+                forged_port: false,
+                wrong_transport: false,
+                compress: false,
+            },
+        };
+        let server = |last_octet: u8, port: u16, protocol: FuzzServerProtocol, trust_negative| {
+            FuzzServerSpec {
+                addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, last_octet), port)),
+                protocol,
+                trust_negative_responses: trust_negative,
+                initial_health: FuzzServerHealth::Fresh,
+            }
+        };
+        let base_input =
+            |servers: Vec<FuzzServerSpec>,
+             overall_deadline_ms: Option<u64>,
+             steps: Vec<FuzzExchangeStep>| StructuredExchangeInput {
+                rng_seed: 0x00FA_11BA,
+                qname: "www.example.com.".to_owned(),
+                qtype: 1, // A
+                servers,
+                attempts: 1,
+                timeout_ms: 500,
+                rotate: false,
+                edns0: true,
+                use_vc: false,
+                trust_ad: false,
+                use_0x20: true,
+                dnssec_ok: false,
+                edns_udp_payload_size: 1232,
+                overall_deadline_ms,
+                steps,
+            };
+
+        // Case A: UDP untrusted negative upgraded to DoH untrusted negative,
+        // then server 2 times out.
+        let case_a = base_input(
+            vec![
+                server(50, 53, FuzzServerProtocol::Udp, false),
+                server(51, 443, FuzzServerProtocol::DoH, false),
+                server(52, 53, FuzzServerProtocol::Udp, true),
+            ],
+            Some(3_000),
+            vec![
+                crafted_nxdomain(10, false, 0),
+                crafted_nxdomain(10, false, 0),
+                FuzzExchangeStep {
+                    advance_ms: 10,
+                    kind: FuzzExchangeStepKind::Timeout,
+                },
+            ],
+        );
+        assert_eq!(check_structured_exchange(case_a), Ok(()));
+
+        // Case B1: UDP untrusted negative upgraded to DoT untrusted negative,
+        // then server 2 (DoT) triggers stream wire mismatch.
+        let case_b1 = base_input(
+            vec![
+                server(50, 53, FuzzServerProtocol::Udp, false),
+                server(51, 853, FuzzServerProtocol::DoT, false),
+                server(52, 853, FuzzServerProtocol::DoT, true),
+            ],
+            Some(3_000),
+            vec![
+                crafted_nxdomain(10, false, 0),
+                crafted_nxdomain(10, false, 0),
+                crafted_nxdomain(10, false, 1),
+            ],
+        );
+        assert_eq!(check_structured_exchange(case_b1), Ok(()));
+
+        // Case B2: UDP untrusted negative upgraded to DoT untrusted negative,
+        // then server 2 (DoT) returns TC=1 over stream.
+        let case_b2 = base_input(
+            vec![
+                server(50, 53, FuzzServerProtocol::Udp, false),
+                server(51, 853, FuzzServerProtocol::DoT, false),
+                server(52, 853, FuzzServerProtocol::DoT, true),
+            ],
+            Some(3_000),
+            vec![
+                crafted_nxdomain(10, false, 0),
+                crafted_nxdomain(10, false, 0),
+                crafted_nxdomain(10, true, 0),
+            ],
+        );
+        assert_eq!(check_structured_exchange(case_b2), Ok(()));
+
+        // Case C: Encrypted-first untrusted negative must not downgrade to a
+        // subsequent plaintext untrusted negative.
+        let case_c = base_input(
+            vec![
+                server(50, 443, FuzzServerProtocol::DoH, false),
+                server(51, 53, FuzzServerProtocol::Udp, false),
+                server(52, 53, FuzzServerProtocol::Udp, true),
+            ],
+            Some(3_000),
+            vec![
+                crafted_nxdomain(10, false, 0),
+                crafted_nxdomain(10, false, 0),
+                FuzzExchangeStep {
+                    advance_ms: 10,
+                    kind: FuzzExchangeStepKind::Timeout,
+                },
+            ],
+        );
+        assert_eq!(check_structured_exchange(case_c), Ok(()));
+
+        // Case D: RawResponse delivered after overall deadline expires must not
+        // corrupt fallback tracking.
+        let mut hdr = Header::new_query(0);
+        hdr.qr = true;
+        hdr.rd = true;
+        hdr.opcode = Opcode::Query;
+        hdr.rcode = Rcode::NxDomain;
+        let doh_nx_wire = encode_message(
+            &Message {
+                header: hdr,
+                questions: vec![Question {
+                    qname: Name::from_ascii("www.example.com.").unwrap(),
+                    qtype: RecordType::A,
+                    qclass: DnsClass::In,
+                    unicast_response: false,
+                }],
+                answers: Vec::new(),
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
+            },
+            WireMode::Unicast,
+        )
+        .unwrap();
+        let case_d = base_input(
+            vec![
+                server(50, 53, FuzzServerProtocol::Udp, false),
+                server(51, 443, FuzzServerProtocol::DoH, false),
+            ],
+            Some(100),
+            vec![
+                crafted_nxdomain(10, false, 0),
+                FuzzExchangeStep {
+                    advance_ms: 200,
+                    kind: FuzzExchangeStepKind::RawResponse {
+                        packet: doh_nx_wire,
+                        tcp_framed: false,
+                        forged_ip: false,
+                        wrong_transport: false,
+                    },
+                },
+            ],
+        );
+        assert_eq!(check_structured_exchange(case_d), Ok(()));
+    }
+
+    #[test]
+    fn is_negative_msg_treats_strict_ancestor_dname_as_positive() {
+        let qname = Name::from_ascii("www.example.test.").unwrap();
+        let make_msg = |owner: &str| {
+            let mut hdr = Header::new_query(1);
+            hdr.qr = true;
+            hdr.rd = true;
+            hdr.rcode = Rcode::NoError;
+            Message {
+                header: hdr,
+                questions: vec![Question {
+                    qname: qname.clone(),
+                    qtype: RecordType::A,
+                    qclass: DnsClass::In,
+                    unicast_response: false,
+                }],
+                answers: vec![Record::new(
+                    Name::from_ascii(owner).unwrap(),
+                    DnsClass::In,
+                    60,
+                    Rdata::Dname(Name::from_ascii("target.test.").unwrap()),
+                )],
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
+            }
+        };
+
+        assert!(
+            !is_negative_msg(
+                &make_msg("example.test."),
+                &qname,
+                RecordType::A,
+                DnsClass::In,
+            ),
+            "RFC 6672 strict-ancestor DNAME must be treated as positive"
+        );
+        assert!(
+            is_negative_msg(
+                &make_msg("www.example.test."),
+                &qname,
+                RecordType::A,
+                DnsClass::In,
+            ),
+            "DNAME at the exact qname must remain negative for qtype=A"
+        );
+        assert!(
+            is_negative_msg(
+                &make_msg("other.test."),
+                &qname,
+                RecordType::A,
+                DnsClass::In,
+            ),
+            "unrelated DNAME must remain negative"
+        );
     }
 
     #[test]

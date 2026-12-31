@@ -791,6 +791,98 @@ fn run_named_scenario(tag: &str, tail: &[u8]) {
                 );
             }
         }
+        "encrypted-fallback-upgrade" => {
+            let crafted_nx = |txid_xor: u16| FuzzExchangeStep {
+                advance_ms: 10,
+                kind: FuzzExchangeStepKind::CraftedResponse {
+                    rcode: FuzzRcode::NxDomain,
+                    tc: false,
+                    ad: false,
+                    with_edns: true,
+                    answer: FuzzExchangeAnswer::Empty,
+                    with_enclosing_soa: false,
+                    txid_xor,
+                    flip_0x20_case: false,
+                    tamper_qname: false,
+                    tamper_qtype: false,
+                    tamper_qclass: false,
+                    qr_false: false,
+                    tamper_opcode: false,
+                    forged_ip: false,
+                    forged_port: false,
+                    wrong_transport: false,
+                    compress: false,
+                },
+            };
+            let timeout_step = FuzzExchangeStep {
+                advance_ms: 10,
+                kind: FuzzExchangeStepKind::Timeout,
+            };
+            let server =
+                |last_octet: u8, port: u16, protocol: FuzzServerProtocol, trust_negative| {
+                    FuzzServerSpec {
+                        addr: SocketAddr::new(
+                            IpAddr::V4(Ipv4Addr::new(192, 0, 2, last_octet)),
+                            port,
+                        ),
+                        protocol,
+                        trust_negative_responses: trust_negative,
+                        initial_health: FuzzServerHealth::Fresh,
+                    }
+                };
+            let mk_input = |servers: Vec<FuzzServerSpec>, steps: Vec<FuzzExchangeStep>| {
+                StructuredExchangeInput {
+                    rng_seed: seed,
+                    qname: "www.example.test.".to_owned(),
+                    qtype: 1,
+                    servers,
+                    attempts: 1,
+                    timeout_ms: 500,
+                    rotate: false,
+                    edns0: true,
+                    use_vc: false,
+                    trust_ad: false,
+                    use_0x20: true,
+                    dnssec_ok: false,
+                    edns_udp_payload_size: 1232,
+                    overall_deadline_ms: Some(3_000),
+                    steps,
+                }
+            };
+            assert_eq!(
+                check_structured_exchange(mk_input(
+                    vec![
+                        server(50, 53, FuzzServerProtocol::Udp, false),
+                        server(51, 443, FuzzServerProtocol::DoH, false),
+                        server(52, 53, FuzzServerProtocol::Udp, true),
+                    ],
+                    vec![crafted_nx(0), crafted_nx(0), timeout_step.clone()],
+                )),
+                Ok(())
+            );
+            assert_eq!(
+                check_structured_exchange(mk_input(
+                    vec![
+                        server(50, 53, FuzzServerProtocol::Udp, false),
+                        server(51, 853, FuzzServerProtocol::DoT, false),
+                        server(52, 853, FuzzServerProtocol::DoT, true),
+                    ],
+                    vec![crafted_nx(0), crafted_nx(0), crafted_nx(1)],
+                )),
+                Ok(())
+            );
+            assert_eq!(
+                check_structured_exchange(mk_input(
+                    vec![
+                        server(50, 443, FuzzServerProtocol::DoH, false),
+                        server(51, 53, FuzzServerProtocol::Udp, false),
+                        server(52, 53, FuzzServerProtocol::Udp, true),
+                    ],
+                    vec![crafted_nx(0), crafted_nx(0), timeout_step],
+                )),
+                Ok(())
+            );
+        }
         _ => {}
     }
 }
