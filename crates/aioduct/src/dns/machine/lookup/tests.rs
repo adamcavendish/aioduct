@@ -214,7 +214,7 @@ impl TestEnv {
             LookupEvent::RouteProbed {
                 id,
                 sources,
-                now: self.now,
+                now: LookupTime::same(self.now),
             },
             &mut self.cache,
             &mut self.tracker,
@@ -257,7 +257,7 @@ impl TestEnv {
             &mut self.cache,
             &mut self.tracker,
             &mut self.rng,
-            self.now,
+            LookupTime::same(self.now),
             self.wall_now,
         );
         let actions = drain_actions(&mut machine);
@@ -283,7 +283,7 @@ impl TestEnv {
             &mut self.cache,
             &mut self.tracker,
             &mut self.rng,
-            self.now,
+            LookupTime::same(self.now),
             self.wall_now,
         );
         let actions = drain_actions(&mut machine);
@@ -337,7 +337,7 @@ impl TestEnv {
                 from,
                 transport,
                 packet,
-                now: self.now,
+                now: LookupTime::same(self.now),
             },
             &mut self.cache,
             &mut self.tracker,
@@ -349,7 +349,10 @@ impl TestEnv {
 
     fn timeout(&mut self, machine: &mut LookupMachine, id: ExchangeId) -> Vec<LookupAction> {
         machine.handle_event(
-            LookupEvent::ExchangeTimeout { id, now: self.now },
+            LookupEvent::ExchangeTimeout {
+                id,
+                now: LookupTime::same(self.now),
+            },
             &mut self.cache,
             &mut self.tracker,
             &mut self.rng,
@@ -2450,7 +2453,7 @@ fn post_completion_spoofed_and_stale_exchange_events_are_safe_noops() {
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
-        env.now,
+        LookupTime::same(env.now),
         env.wall_now,
     );
     let udp_query = take_single_query(drain_actions(&mut machine));
@@ -2459,7 +2462,7 @@ fn post_completion_spoofed_and_stale_exchange_events_are_safe_noops() {
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
-        env.now,
+        LookupTime::same(env.now),
         env.wall_now,
     );
     assert!(drain_actions(&mut machine).is_empty());
@@ -2522,7 +2525,7 @@ fn post_completion_spoofed_and_stale_exchange_events_are_safe_noops() {
             server: tcp_query.server.addr,
             transport: QueryTransportKind::Tcp,
             error: DnsError::UnexpectedEof,
-            now: env.now,
+            now: LookupTime::same(env.now),
         },
         &mut env.cache,
         &mut env.tracker,
@@ -2900,7 +2903,7 @@ fn doh_age_header_reduces_positive_and_negative_cache_lifetimes() {
             from: sent1.server.addr,
             packet: &pkt1,
             age_secs: 100,
-            now: env.now,
+            now: LookupTime::same(env.now),
         },
         &mut env.cache,
         &mut env.tracker,
@@ -2940,7 +2943,7 @@ fn doh_age_header_reduces_positive_and_negative_cache_lifetimes() {
             from: sent2.server.addr,
             packet: &pkt2,
             age_secs: 90,
-            now: env.now,
+            now: LookupTime::same(env.now),
         },
         &mut env.cache,
         &mut env.tracker,
@@ -2970,7 +2973,7 @@ fn doh_age_header_reduces_positive_and_negative_cache_lifetimes() {
             from: sent3.server.addr,
             packet: &pkt3,
             age_secs: 40,
-            now: env.now,
+            now: LookupTime::same(env.now),
         },
         &mut env.cache,
         &mut env.tracker,
@@ -3059,7 +3062,7 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
         &mut env.cache,
         &mut env.tracker,
         &mut rng,
-        env.now,
+        LookupTime::same(env.now),
         env.wall_now,
     );
     let actions = drain_actions(&mut m);
@@ -3122,7 +3125,7 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
         &mut env_ep.cache,
         &mut env_ep.tracker,
         &mut fail_rng,
-        env_ep.now,
+        LookupTime::same(env_ep.now),
         env_ep.wall_now,
     );
     let ep_actions = drain_actions(&mut m_ep);
@@ -3155,7 +3158,7 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
         &mut env_step2.cache,
         &mut env_step2.tracker,
         &mut step2_rng,
-        env_step2.now,
+        LookupTime::same(env_step2.now),
         env_step2.wall_now,
     );
     let (a_q, aaaa_q) = take_dual_queries(drain_actions(&mut m_step2), "step2-fatal.test.");
@@ -3175,7 +3178,7 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
             from: aaaa_q.server.addr,
             transport: aaaa_q.transport.kind(),
             packet: &v6_pkt,
-            now: env_step2.now,
+            now: LookupTime::same(env_step2.now),
         },
         &mut env_step2.cache,
         &mut env_step2.tracker,
@@ -3205,7 +3208,7 @@ fn rng_failure_aborts_dual_stack_lookup_without_emitting_queries_or_serving_stal
             from: a_q.server.addr,
             transport: a_q.transport.kind(),
             packet: &cname_pkt,
-            now: env_step2.now,
+            now: LookupTime::same(env_step2.now),
         },
         &mut env_step2.cache,
         &mut env_step2.tracker,
@@ -3812,7 +3815,7 @@ fn route_probe_edge_cases_hosts_fallback_concurrent_probes_and_malformed_sources
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
-        env.now,
+        LookupTime::same(env.now),
         env.wall_now,
     );
     let probe_acts = drain_actions(&mut idle_m);
@@ -4035,7 +4038,7 @@ fn mdns_policy_routing_domain_route_precedence_and_search_list_security() {
     m_mdns.handle_event(
         LookupEvent::ExchangeTimeout {
             id: q_mdns.id,
-            now: env.now,
+            now: LookupTime::same(env.now),
         },
         &mut env.cache,
         &mut env.tracker,
@@ -4048,7 +4051,7 @@ fn mdns_policy_routing_domain_route_precedence_and_search_list_security() {
     m_mdns.handle_event(
         LookupEvent::ExchangeTimeout {
             id: q_retry.id,
-            now: env.now,
+            now: LookupTime::same(env.now),
         },
         &mut env.cache,
         &mut env.tracker,
@@ -4188,7 +4191,7 @@ fn mdns_cache_scope_cname_boundary_ipv6_scope_id_and_protection_isolation() {
             from: link_local_responder,
             transport: QueryTransportKind::Mdns,
             packet: &v6_reply,
-            now: env.now,
+            now: LookupTime::same(env.now),
         },
         &mut env.cache,
         &mut env.tracker,
@@ -4275,7 +4278,7 @@ fn mdns_cache_scope_cname_boundary_ipv6_scope_id_and_protection_isolation() {
             from: "192.168.1.250:5353".parse().unwrap(),
             transport: QueryTransportKind::Mdns,
             packet: &poison_reply,
-            now: env.now,
+            now: LookupTime::same(env.now),
         },
         &mut env.cache,
         &mut env.tracker,
@@ -4370,7 +4373,7 @@ fn mdns_cache_scope_cname_boundary_ipv6_scope_id_and_protection_isolation() {
             from: "192.168.1.40:5353".parse().unwrap(),
             scope_id: 4,
             packet: &nsec_reply,
-            now: env.now,
+            now: LookupTime::same(env.now),
         },
         &mut env.cache,
         &mut env.tracker,
@@ -4433,7 +4436,7 @@ fn mdns_cache_scope_cname_boundary_ipv6_scope_id_and_protection_isolation() {
             from: "192.168.1.55:5353".parse().unwrap(),
             scope_id: 6,
             packet: &v4_v6_reply,
-            now: env.now,
+            now: LookupTime::same(env.now),
         },
         &mut env.cache,
         &mut env.tracker,
@@ -4506,7 +4509,7 @@ fn mdns_cache_scope_cname_boundary_ipv6_scope_id_and_protection_isolation() {
                 from: "192.168.1.88:5353".parse().unwrap(),
                 scope_id: 0,
                 packet: &reply,
-                now: disabled_env.now,
+                now: LookupTime::same(disabled_env.now),
             },
             &mut disabled_env.cache,
             &mut disabled_env.tracker,
@@ -5256,7 +5259,7 @@ fn dnssec_bogus_fail_closed_multi_server_failover_clock_guard_and_bypasses() {
             from: "192.168.1.44:5353".parse().unwrap(),
             scope_id: 0,
             packet: &mdns_reply,
-            now: env_bypass.now,
+            now: LookupTime::same(env_bypass.now),
         },
         &mut env_bypass.cache,
         &mut env_bypass.tracker,
@@ -5951,7 +5954,7 @@ fn dnssec_secure_negative_trust_doh_age_soa_signed_cname_to_insecure_and_dname_o
                     from: doh_srv.addr,
                     packet: &pkt,
                     age_secs: 0,
-                    now: env_doh.now,
+                    now: LookupTime::same(env_doh.now),
                 },
                 &mut env_doh.cache,
                 &mut env_doh.tracker,
@@ -6000,7 +6003,7 @@ fn dnssec_secure_negative_trust_doh_age_soa_signed_cname_to_insecure_and_dname_o
                     from: doh_srv.addr,
                     packet: &pkt,
                     age_secs: 20,
-                    now: env_doh.now,
+                    now: LookupTime::same(env_doh.now),
                 },
                 &mut env_doh.cache,
                 &mut env_doh.tracker,
@@ -6470,7 +6473,7 @@ fn dnssec_untrusted_insecure_servfail_wildcard_split_dns_local_route_and_yxdomai
         &mut env_fatal.cache,
         &mut env_fatal.tracker,
         &mut failing_rng,
-        env_fatal.now,
+        LookupTime::same(env_fatal.now),
         env_fatal.wall_now,
     );
     let fatal_acts = drain_actions(&mut m_fatal);
@@ -7210,7 +7213,7 @@ fn dnssec_secure_soa_less_negative_dname_eviction_and_subquery_tracker_accountin
                         from: sent.server.addr,
                         packet: &pkt,
                         age_secs: 0,
-                        now: env_enc.now,
+                        now: LookupTime::same(env_enc.now),
                     },
                     &mut env_enc.cache,
                     &mut env_enc.tracker,
@@ -7704,7 +7707,7 @@ fn dnssec_split_cname_dname_referrals_parent_delegation_nsec_deadline_and_attemp
             from: "169.254.1.5:5353".parse().unwrap(),
             scope_id: 0,
             packet: &pkt_mdns_a,
-            now: env_mdns.now,
+            now: LookupTime::same(env_mdns.now),
         },
         &mut env_mdns.cache,
         &mut env_mdns.tracker,
@@ -7774,4 +7777,154 @@ fn dnssec_split_cname_dname_referrals_parent_delegation_nsec_deadline_and_attemp
             Some(DnssecValidationKind::MissingRrsig)
         );
     }
+}
+
+#[test]
+fn divergent_execution_and_store_clocks_anchor_cache_ttl_and_deadlines_separately() {
+    let mut env = TestEnv::new(true).with_cache_config(
+        DnsCacheConfig::default()
+            .with_max_entries(16)
+            .with_stale_grace(Duration::from_secs(60)),
+    );
+    let exec_t0 = MonoTime::ZERO;
+    let store_t0 = MonoTime::ZERO.plus(Duration::from_secs(5_000));
+
+    // 1. EndpointQuery: deadlines live on `execution`, cached `valid_until` lives on `store`.
+    let mut ep_machine = LookupMachine::new(
+        endpoints_mode(EndpointQuery {
+            host: "split-clock.example.test".to_owned(),
+            port: 443,
+            address_family: AddressFamily::Ipv4Only,
+            selection: EndpointSelection::Initial,
+            timeout: None,
+        }),
+        Some(exec_t0.plus(Duration::from_secs(3))),
+        env.current(),
+        env.machine_config.clone(),
+    );
+    ep_machine.start(
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+        LookupTime {
+            execution: exec_t0,
+            store: store_t0,
+        },
+        env.wall_now,
+    );
+    let sent = take_single_query(drain_actions(&mut ep_machine));
+    assert_eq!(sent.deadline, exec_t0.plus(Duration::from_secs(3)));
+
+    let reply_pkt = encode_reply(
+        &sent.message,
+        Rcode::NoError,
+        false,
+        vec![a_rr("split-clock.example.test.", 60, "192.0.2.88")],
+        Vec::new(),
+    );
+    let store_t1 = store_t0.plus(Duration::from_millis(200));
+    ep_machine.handle_event(
+        LookupEvent::ExchangeResponse {
+            id: sent.id,
+            from: sent.server.addr,
+            transport: sent.transport.kind(),
+            packet: &reply_pkt,
+            now: LookupTime {
+                execution: exec_t0.plus(Duration::from_millis(200)),
+                store: store_t1,
+            },
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+        env.wall_now,
+    );
+    let actions = drain_actions(&mut ep_machine);
+    let emitted = actions
+        .into_iter()
+        .find_map(|a| match a {
+            LookupAction::EmitAnswer(ans) => Some(ans),
+            _ => None,
+        })
+        .expect("expected EmitAnswer");
+    assert_eq!(
+        emitted.valid_until,
+        Some(store_t1.plus(Duration::from_secs(60)))
+    );
+    assert_eq!(
+        emitted.into_public(store_t1).ttl,
+        Some(Duration::from_secs(60))
+    );
+
+    // 2. Subsequent lookup with wildly diverged execution time (10000s) but fresh store
+    //    time (`store_t1 + 30s`) hits cache with zero wire queries.
+    let mut cached_machine = LookupMachine::new(
+        resolve_mode(
+            ResolveRequest::new("split-clock.example.test", 443)
+                .with_address_family(AddressFamily::Ipv4Only),
+        ),
+        None,
+        env.current(),
+        env.machine_config.clone(),
+    );
+    cached_machine.start(
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+        LookupTime {
+            execution: MonoTime::ZERO.plus(Duration::from_secs(10_000)),
+            store: store_t1.plus(Duration::from_secs(30)),
+        },
+        env.wall_now,
+    );
+    let cached_addrs = expect_finish_addresses(drain_actions(&mut cached_machine)).unwrap();
+    assert_eq!(cached_addrs, vec!["192.0.2.88:443".parse().unwrap()]);
+
+    // 3. Past 60s on `store` time (`store_t1 + 61s`), cache misses; when upstream fails
+    //    before execution deadline, serve-stale returns the stale address from `store` grace.
+    let mut stale_machine = LookupMachine::new(
+        resolve_mode(
+            ResolveRequest::new("split-clock.example.test", 443)
+                .with_address_family(AddressFamily::Ipv4Only),
+        ),
+        Some(exec_t0.plus(Duration::from_secs(3))),
+        env.current(),
+        env.machine_config.clone(),
+    );
+    stale_machine.start(
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+        LookupTime {
+            execution: exec_t0,
+            store: store_t1.plus(Duration::from_secs(61)),
+        },
+        env.wall_now,
+    );
+    let stale_sent = take_single_query(drain_actions(&mut stale_machine));
+    let servfail = encode_reply(
+        &stale_sent.message,
+        Rcode::ServFail,
+        false,
+        Vec::new(),
+        Vec::new(),
+    );
+    stale_machine.handle_event(
+        LookupEvent::ExchangeResponse {
+            id: stale_sent.id,
+            from: stale_sent.server.addr,
+            transport: stale_sent.transport.kind(),
+            packet: &servfail,
+            now: LookupTime {
+                execution: exec_t0.plus(Duration::from_millis(100)),
+                store: store_t1.plus(Duration::from_secs(61)),
+            },
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+        env.wall_now,
+    );
+    let stale_addrs = expect_finish_addresses(drain_actions(&mut stale_machine)).unwrap();
+    assert_eq!(stale_addrs, vec!["192.0.2.88:443".parse().unwrap()]);
 }

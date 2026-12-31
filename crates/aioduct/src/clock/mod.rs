@@ -46,12 +46,14 @@ pub(crate) use test_hook::install_test_clock;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use test_hook::{TestClockGuard, install_test_clock_with_instant};
 
-/// Marker type identifying shared stores bound to the process-global OS
-/// monotonic clock.
+/// Marker type identifying shared stores and resolvers bound to the
+/// process-global OS monotonic clock.
 ///
-/// Stores constructed with `::new()` (defaulting to `Store<SystemClock>`) read
-/// process-global monotonic time and can be shared safely across multiple
-/// clients and runtimes via explicit `.system_*` builder setters.
+/// Stores constructed with `::new()` (defaulting to `Store<SystemClock>`) and
+/// cross-runtime `DnsResolver<SystemClock>` instances read process-global
+/// monotonic time and can be shared safely across multiple clients and
+/// runtimes via explicit `.system_*` builder setters or
+/// `HttpEngineBuilder::resolver`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SystemClock(());
 

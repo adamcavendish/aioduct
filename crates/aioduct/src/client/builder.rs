@@ -207,6 +207,16 @@ pub(super) enum BandwidthOption<R> {
     System(BandwidthLimiter<SystemClock>),
 }
 
+pub(super) enum ResolverOption<R> {
+    Custom(Arc<dyn Resolve>, PhantomData<fn(R) -> R>),
+    #[cfg(feature = "dns")]
+    DnsConfig(Box<crate::dns::DnsConfig>),
+    #[cfg(feature = "dns")]
+    DnsSystem(crate::dns::system_conf::reloader::SystemConfig),
+    #[cfg(feature = "dns")]
+    DnsRuntime(crate::dns::DnsResolver<R>),
+}
+
 /// Builder for configuring an [`HttpEngine`](super::HttpEngine).
 #[must_use = "a HttpEngineBuilder does nothing unless you call `.build()`"]
 pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: ExecutionMode = SendMode> {
@@ -246,7 +256,7 @@ pub struct HttpEngineBuilder<R, C, O = crate::observer::NoopObserver, M: Executi
     proxy: Option<ProxySettings>,
     proxy_chain: Option<ProxyChain>,
     client_side_load_balancing: Option<ClientSideLoadBalancingConfig>,
-    resolver: Option<Arc<dyn Resolve>>,
+    resolver: Option<ResolverOption<R>>,
     static_resolves: Option<std::collections::HashMap<String, Vec<std::net::SocketAddr>>>,
     auto_tune: Option<AutoTuneConfig>,
     http2: Option<Http2Config>,
@@ -408,7 +418,25 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
             config.validate(self.address_family, self.local_address)?;
         }
 
-        let fallback = self.resolver.take().or_else(R::default_resolver);
+        let configured_resolver: Option<Arc<dyn Resolve>> = match self.resolver.take() {
+            None => None,
+            Some(ResolverOption::Custom(resolver, _)) => Some(resolver),
+            #[cfg(feature = "dns")]
+            Some(ResolverOption::DnsConfig(config)) => Some(
+                crate::dns::DnsResolver::<R>::from_config_for_runtime_internal(*config)
+                    .into_attached_resolver(),
+            ),
+            #[cfg(feature = "dns")]
+            Some(ResolverOption::DnsSystem(system_config)) => Some(
+                crate::dns::DnsResolver::<R>::from_system_config_for_runtime_internal(
+                    system_config,
+                )
+                .into_attached_resolver(),
+            ),
+            #[cfg(feature = "dns")]
+            Some(ResolverOption::DnsRuntime(resolver)) => Some(resolver.into_attached_resolver()),
+        };
+        let fallback = configured_resolver.or_else(R::default_resolver);
         let resolver: Option<Arc<dyn Resolve>> =
             if let Some(overrides) = self.static_resolves.take() {
                 let mut resolver = StaticResolver::new(fallback);

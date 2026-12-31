@@ -1152,8 +1152,121 @@ impl<R: crate::runtime::RuntimeCompletion> DnsTransport for AsyncIoTransport<R> 
 pub(super) type TestAsyncIoTransport = AsyncIoTransport<crate::runtime::resolve_plan::TestRuntime>;
 
 #[cfg(test)]
+pub(crate) struct LoopbackDnsServer {
+    addr: SocketAddr,
+    queries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+impl LoopbackDnsServer {
+    pub(crate) fn start(ttl_secs: u32, answer_ip: Ipv4Addr) -> Self {
+        Self::start_with_handler(move |qname, qtype| {
+            use crate::dns::wire::{DnsClass, Rcode, Rdata, Record, RecordType};
+
+            if qtype == RecordType::A {
+                (
+                    Rcode::NoError,
+                    vec![Record::new(
+                        qname,
+                        DnsClass::In,
+                        ttl_secs,
+                        Rdata::A(answer_ip),
+                    )],
+                )
+            } else {
+                (Rcode::NoError, Vec::new())
+            }
+        })
+    }
+
+    pub(crate) fn start_with_handler<F>(handler: F) -> Self
+    where
+        F: Fn(
+                crate::dns::wire::Name,
+                crate::dns::wire::RecordType,
+            ) -> (crate::dns::wire::Rcode, Vec<crate::dns::wire::Record>)
+            + Send
+            + 'static,
+    {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use crate::dns::wire::{Message, WireMode, decode_message, encode_message};
+
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.set_read_timeout(Some(std::time::Duration::from_millis(20)))
+            .unwrap();
+        let addr = sock.local_addr().unwrap();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let queries_bg = Arc::clone(&queries);
+        let stop_bg = Arc::clone(&stop);
+
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            while !stop_bg.load(Ordering::Acquire) {
+                let Ok((len, peer)) = sock.recv_from(&mut buf) else {
+                    continue;
+                };
+                let Ok(query) = decode_message(&buf[..len], WireMode::Unicast) else {
+                    continue;
+                };
+                let Some(question) = query.questions.first() else {
+                    continue;
+                };
+                queries_bg.fetch_add(1, Ordering::SeqCst);
+                let (rcode, answers) = handler(question.qname.clone(), question.qtype);
+                let mut header = query.header;
+                header.qr = true;
+                header.ra = true;
+                header.rcode = rcode;
+                let response = Message {
+                    header,
+                    questions: query.questions,
+                    answers,
+                    authorities: Vec::new(),
+                    additionals: Vec::new(),
+                    edns: None,
+                };
+                if let Ok(wire) = encode_message(&response, WireMode::Unicast) {
+                    let _ = sock.send_to(&wire, peer);
+                }
+            }
+        });
+
+        Self {
+            addr,
+            queries,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) fn query_count(&self) -> usize {
+        self.queries.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+impl Drop for LoopbackDnsServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::pin::pin;
+    use std::sync::Arc;
     use std::task::{Context, Waker};
     use std::time::Duration;
 
@@ -1405,7 +1518,770 @@ mod tests {
             assert!(rt.block_on(stream.as_mut().next()).is_none());
             assert_eq!(FakeRuntime::now(), endpoints_start + Duration::from_secs(5));
             assert_eq!(rt.pending_timers(), 0);
+
+            // 3. Explicit per-request timeouts on `SansIo` plans (`resolve`,
+            //    `resolve_endpoints`, and `resolve_service_binding`) arm only
+            //    the driver's own timers (1 overall deadline + 1 in-flight
+            //    exchange timer = 2), never a duplicate outer `ResolvePlan`
+            //    timer (which would add a 3rd timer, as an explicit outer
+            //    `.with_timeout(...)` does).
+            use crate::endpoint_discovery::service_binding::ServiceBindingQuery;
+
+            {
+                let mut bounded_resolve = pin!(
+                    resolver
+                        .resolve(
+                            ResolveRequest::new("single-timer.example.test", 443)
+                                .with_address_family(crate::AddressFamily::Ipv4Only)
+                                .with_timeout(Some(Duration::from_secs(2))),
+                        )
+                        .drive::<FakeRuntime>()
+                );
+                assert!(bounded_resolve.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(
+                    rt.pending_timers(),
+                    2,
+                    "ResolvePlan::sans_io must arm only driver timers (no duplicate outer timer)"
+                );
+            }
+            assert_eq!(rt.pending_timers(), 0);
+
+            {
+                let mut bounded_ep = pin!(
+                    resolver
+                        .resolve_endpoints(EndpointQuery {
+                            host: "single-timer.example.test".to_owned(),
+                            port: 443,
+                            address_family: crate::AddressFamily::Ipv4Only,
+                            selection: EndpointSelection::Initial,
+                            timeout: Some(Duration::from_secs(2)),
+                        })
+                        .drive::<FakeRuntime>()
+                );
+                assert!(bounded_ep.as_mut().poll_next(&mut cx).is_pending());
+                assert_eq!(
+                    rt.pending_timers(),
+                    2,
+                    "EndpointPlan::sans_io must arm only driver timers"
+                );
+            }
+            assert_eq!(rt.pending_timers(), 0);
+
+            {
+                let mut bounded_sb = pin!(
+                    resolver
+                        .resolve_service_binding(
+                            ServiceBindingQuery::https("single-timer.example.test", 443)
+                                .with_timeout(Some(Duration::from_secs(2))),
+                        )
+                        .drive::<FakeRuntime>()
+                );
+                assert!(bounded_sb.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(
+                    rt.pending_timers(),
+                    2,
+                    "ServiceBindingPlan::sans_io must arm only driver timers (no duplicate outer timer)"
+                );
+            }
+            assert_eq!(rt.pending_timers(), 0);
+
+            #[cfg(feature = "rustls")]
+            {
+                let wrapped = crate::StaticResolver::with_fallback(resolver.clone());
+                let mut client_sb = pin!(
+                    wrapped
+                        .resolve_service_binding(
+                            ServiceBindingQuery::https("single-timer.example.test", 443)
+                                .with_timeout(Some(Duration::from_secs(2))),
+                        )
+                        .into_client_plan()
+                        .expect("delegated DnsResolver supports service bindings")
+                        .drive::<FakeRuntime>()
+                );
+                assert!(client_sb.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(
+                    rt.pending_timers(),
+                    2,
+                    "ServiceBindingPlan::into_client_plan must fold non-zero timeout into SansIo"
+                );
+            }
+            assert_eq!(rt.pending_timers(), 0);
         });
+    }
+
+    #[test]
+    fn runtime_bound_vs_system_clock_dns_resolver_cache_and_direct_methods() {
+        use crate::endpoint_discovery::service_binding::ServiceBindingQuery;
+        use crate::runtime::fake::poll_external_io;
+
+        let server = LoopbackDnsServer::start(10, Ipv4Addr::new(192, 0, 2, 77));
+        let cfg = DnsConfig::from_name_servers([NameServer::udp(server.addr()).unwrap()])
+            .with_lookup_order([LookupSource::Dns])
+            .with_timeout(Duration::from_secs(5))
+            .with_attempts(1)
+            .with_cache_max_entries(16);
+
+        // Part A: `DnsResolver<FakeRuntime>` built OUTSIDE `FakeRuntime::enter`
+        // anchors lazily and advances its cache TTL coherently with FakeRuntime.
+        let rt_resolver: DnsResolver<FakeRuntime> = DnsResolver::builder()
+            .config(cfg.clone())
+            .build_for_runtime()
+            .unwrap();
+
+        FakeRuntime::enter(|rt| {
+            // `Some(Duration::ZERO)` times out immediately with ZERO `R::now()`
+            // reads and without anchoring the resolver's lazy runtime clock
+            // across all three entry points.
+            assert!(rt_resolver.anchored_timeline_for_test().is_none());
+            let reads_before = rt.mono_reads();
+            let zero_err = rt
+                .block_on(
+                    rt_resolver.resolve(
+                        ResolveRequest::new("rt-cache.example.test", 443)
+                            .with_address_family(crate::AddressFamily::Ipv4Only)
+                            .with_timeout(Some(Duration::ZERO)),
+                    ),
+                )
+                .unwrap_err();
+            assert!(matches!(zero_err, crate::AioductError::Timeout));
+            assert_eq!(
+                rt.mono_reads(),
+                reads_before,
+                "zero-timeout resolve must perform zero R::now() reads"
+            );
+
+            let mut zero_ep = pin!(rt_resolver.resolve_endpoints(EndpointQuery {
+                host: "rt-cache.example.test".to_owned(),
+                port: 443,
+                address_family: crate::AddressFamily::Ipv4Only,
+                selection: EndpointSelection::Initial,
+                timeout: Some(Duration::ZERO),
+            }));
+            assert!(matches!(
+                rt.block_on(zero_ep.as_mut().next()),
+                Some(Err(crate::AioductError::Timeout))
+            ));
+            assert!(rt.block_on(zero_ep.as_mut().next()).is_none());
+            assert_eq!(
+                rt.mono_reads(),
+                reads_before,
+                "zero-timeout resolve_endpoints must perform zero R::now() reads"
+            );
+
+            let zero_sb_err = rt
+                .block_on(
+                    rt_resolver.resolve_service_binding(
+                        ServiceBindingQuery::https("rt-cache.example.test", 443)
+                            .with_timeout(Some(Duration::ZERO)),
+                    ),
+                )
+                .unwrap_err();
+            assert!(matches!(zero_sb_err, crate::AioductError::Timeout));
+            assert_eq!(
+                rt.mono_reads(),
+                reads_before,
+                "zero-timeout resolve_service_binding must perform zero R::now() reads"
+            );
+            assert!(
+                rt_resolver.anchored_timeline_for_test().is_none(),
+                "zero-timeout lookups must not anchor DnsResolver<R>'s lazy clock"
+            );
+            assert_eq!(server.query_count(), 0);
+
+            rt.advance(Duration::from_secs(60));
+            let expected_origin = FakeRuntime::now();
+
+            // 1. Cold resolve populates cache for 10s on FakeRuntime's timeline
+            //    and anchors the lazy clock at the post-advance instant.
+            let addrs1 = poll_external_io(
+                rt_resolver.resolve(
+                    ResolveRequest::new("rt-cache.example.test", 443)
+                        .with_address_family(crate::AddressFamily::Ipv4Only),
+                ),
+            )
+            .unwrap();
+            assert_eq!(addrs1, vec!["192.0.2.77:443".parse().unwrap()]);
+            assert_eq!(
+                rt_resolver.anchored_timeline_for_test().map(|t| t.origin()),
+                Some(expected_origin)
+            );
+            assert_eq!(server.query_count(), 1);
+
+            // 2. After +5s virtual time, direct `.resolve()` and `.resolve_endpoints()`
+            //    both hit the cache with remaining TTL == 5s and zero extra wire traffic.
+            rt.advance(Duration::from_secs(5));
+            let addrs2 = rt
+                .block_on(
+                    rt_resolver.resolve(
+                        ResolveRequest::new("rt-cache.example.test", 443)
+                            .with_address_family(crate::AddressFamily::Ipv4Only),
+                    ),
+                )
+                .unwrap();
+            assert_eq!(addrs2, vec!["192.0.2.77:443".parse().unwrap()]);
+            assert_eq!(server.query_count(), 1);
+
+            let mut ep_stream = pin!(rt_resolver.resolve_endpoints(EndpointQuery {
+                host: "rt-cache.example.test".to_owned(),
+                port: 443,
+                address_family: crate::AddressFamily::Ipv4Only,
+                selection: EndpointSelection::Initial,
+                timeout: None,
+            }));
+            let ep = rt
+                .block_on(ep_stream.as_mut().next())
+                .expect("endpoint answer")
+                .unwrap();
+            assert_eq!(ep.ttl, Some(Duration::from_secs(5)));
+            assert!(rt.block_on(ep_stream.as_mut().next()).is_none());
+            assert_eq!(server.query_count(), 1);
+
+            // 3. Past 10s TTL (+6s more = +11s total), cache expires on FakeRuntime
+            //    and hits the upstream responder again.
+            rt.advance(Duration::from_secs(6));
+            let addrs3 = poll_external_io(
+                rt_resolver.resolve(
+                    ResolveRequest::new("rt-cache.example.test", 443)
+                        .with_address_family(crate::AddressFamily::Ipv4Only),
+                ),
+            )
+            .unwrap();
+            assert_eq!(addrs3, vec!["192.0.2.77:443".parse().unwrap()]);
+            assert_eq!(server.query_count(), 2);
+
+            // 4. Direct `.resolve_service_binding()` works on `DnsResolver<R>`.
+            let sb = poll_external_io(
+                rt_resolver.resolve_service_binding(ServiceBindingQuery::https(
+                    "rt-cache.example.test",
+                    443,
+                )),
+            )
+            .unwrap();
+            assert!(sb.is_empty());
+            assert_eq!(server.query_count(), 3);
+        });
+
+        // Part B: `DnsResolver<SystemClock>` keeps persistent cache on OS monotonic
+        // time so FakeRuntime virtual jumps never prematurely expire shared state.
+        let long_server = LoopbackDnsServer::start(60, Ipv4Addr::new(192, 0, 2, 88));
+        let sys_cfg = DnsConfig::from_name_servers([NameServer::udp(long_server.addr()).unwrap()])
+            .with_lookup_order([LookupSource::Dns])
+            .with_timeout(Duration::from_secs(5))
+            .with_attempts(1)
+            .with_cache_max_entries(16);
+        let sys_resolver = DnsResolver::from_config(sys_cfg);
+
+        FakeRuntime::enter(|rt| {
+            let addrs1 = poll_external_io(
+                sys_resolver
+                    .resolve(
+                        ResolveRequest::new("sys-cache.example.test", 443)
+                            .with_address_family(crate::AddressFamily::Ipv4Only),
+                    )
+                    .drive::<FakeRuntime>(),
+            )
+            .unwrap();
+            assert_eq!(addrs1, vec!["192.0.2.88:443".parse().unwrap()]);
+            assert_eq!(long_server.query_count(), 1);
+
+            // Jump FakeRuntime +120s (2x the 60s TTL); SystemClock cache must remain fresh!
+            rt.advance(Duration::from_secs(120));
+            let addrs2 = rt
+                .block_on(
+                    sys_resolver
+                        .resolve(
+                            ResolveRequest::new("sys-cache.example.test", 443)
+                                .with_address_family(crate::AddressFamily::Ipv4Only),
+                        )
+                        .drive::<FakeRuntime>(),
+                )
+                .unwrap();
+            assert_eq!(addrs2, vec!["192.0.2.88:443".parse().unwrap()]);
+            assert_eq!(
+                long_server.query_count(),
+                1,
+                "FakeRuntime clock advance must not expire DnsResolver<SystemClock> cache"
+            );
+        });
+    }
+
+    #[test]
+    fn runtime_bound_vs_system_clock_dynamic_system_config_reload() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::dns::config::SystemConfigSnapshot;
+        use crate::dns::system_conf::reloader::SystemConfig;
+        use crate::dns::system_conf::{ReloadOutcome, ReloadStamp};
+        use crate::runtime::fake::poll_external_io;
+
+        let server_a = LoopbackDnsServer::start(60, Ipv4Addr::new(192, 0, 2, 10));
+        let server_b = LoopbackDnsServer::start(60, Ipv4Addr::new(192, 0, 2, 20));
+        let addr_a = server_a.addr();
+        let addr_b = server_b.addr();
+
+        let make_dynamic_config = |loads: Arc<AtomicUsize>| {
+            SystemConfig::from_fn_loader_for_test(move |_prev| {
+                let n = loads.fetch_add(1, Ordering::SeqCst) + 1;
+                let server = if n == 1 { addr_a } else { addr_b };
+                let config = DnsConfig::from_name_servers([NameServer::udp(server).unwrap()])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(5))
+                    .with_attempts(1)
+                    .with_cache_max_entries(16);
+                Ok(ReloadOutcome::Updated {
+                    snapshot: Box::new(SystemConfigSnapshot {
+                        config,
+                        hosts: Default::default(),
+                    }),
+                    stamp: ReloadStamp::AlwaysRefresh,
+                })
+            })
+            .unwrap()
+        };
+
+        // 1. Runtime-bound `DnsResolver<FakeRuntime>`: reloads after +5s virtual
+        //    advance and rotates `EndpointView` on topology switch.
+        let rt_loads = Arc::new(AtomicUsize::new(0));
+        let rt_resolver: DnsResolver<FakeRuntime> =
+            DnsResolver::from_system_config_for_runtime_internal(make_dynamic_config(Arc::clone(
+                &rt_loads,
+            )));
+        assert_eq!(rt_loads.load(Ordering::SeqCst), 1);
+
+        FakeRuntime::enter(|rt| {
+            let mut ep1 = pin!(rt_resolver.resolve_endpoints(EndpointQuery {
+                host: "reload.example.test".to_owned(),
+                port: 443,
+                address_family: crate::AddressFamily::Ipv4Only,
+                selection: EndpointSelection::Initial,
+                timeout: None,
+            }));
+            let a1 = poll_external_io(ep1.as_mut().next()).unwrap().unwrap();
+            let view1 = a1.scope.view.clone();
+            assert_eq!(
+                a1.outcome,
+                EndpointOutcome::Addresses(vec!["192.0.2.10:443".parse().unwrap()])
+            );
+            assert_eq!(rt_loads.load(Ordering::SeqCst), 1);
+
+            // +4s (< 5s interval): throttled, still serves server A with `view1`.
+            rt.advance(Duration::from_secs(4));
+            let mut ep2 = pin!(rt_resolver.resolve_endpoints(EndpointQuery {
+                host: "reload.example.test".to_owned(),
+                port: 443,
+                address_family: crate::AddressFamily::Ipv4Only,
+                selection: EndpointSelection::Initial,
+                timeout: None,
+            }));
+            let a2 = rt.block_on(ep2.as_mut().next()).unwrap().unwrap();
+            assert_eq!(a2.scope.view, view1);
+            assert_eq!(rt_loads.load(Ordering::SeqCst), 1);
+
+            // +2s more (+6s total >= 5s): triggers off-executor reload, rotates
+            // `EndpointView`, clears stale cache, and switches to server B.
+            rt.advance(Duration::from_secs(2));
+            let mut ep3 = pin!(rt_resolver.resolve_endpoints(EndpointQuery {
+                host: "reload.example.test".to_owned(),
+                port: 443,
+                address_family: crate::AddressFamily::Ipv4Only,
+                selection: EndpointSelection::Initial,
+                timeout: None,
+            }));
+            let a3 = poll_external_io(ep3.as_mut().next()).unwrap().unwrap();
+            assert_eq!(rt_loads.load(Ordering::SeqCst), 2);
+            assert_ne!(a3.scope.view, view1);
+            assert_eq!(
+                a3.outcome,
+                EndpointOutcome::Addresses(vec!["192.0.2.20:443".parse().unwrap()])
+            );
+        });
+
+        // 2. Cross-runtime `DnsResolver<SystemClock>`: +60s virtual FakeRuntime
+        //    advance does NOT trigger a reload.
+        let sys_loads = Arc::new(AtomicUsize::new(0));
+        let sys_resolver =
+            DnsResolver::from_system_config_for_test(make_dynamic_config(Arc::clone(&sys_loads)));
+        assert_eq!(sys_loads.load(Ordering::SeqCst), 1);
+
+        FakeRuntime::enter(|rt| {
+            let mut ep1 = pin!(
+                sys_resolver
+                    .resolve_endpoints(EndpointQuery {
+                        host: "reload-sys.example.test".to_owned(),
+                        port: 443,
+                        address_family: crate::AddressFamily::Ipv4Only,
+                        selection: EndpointSelection::Initial,
+                        timeout: None,
+                    })
+                    .drive::<FakeRuntime>()
+            );
+            let a1 = poll_external_io(ep1.as_mut().next()).unwrap().unwrap();
+            let view1 = a1.scope.view.clone();
+            assert_eq!(
+                a1.outcome,
+                EndpointOutcome::Addresses(vec!["192.0.2.10:443".parse().unwrap()])
+            );
+
+            rt.advance(Duration::from_secs(60));
+            let mut ep2 = pin!(
+                sys_resolver
+                    .resolve_endpoints(EndpointQuery {
+                        host: "reload-sys.example.test".to_owned(),
+                        port: 443,
+                        address_family: crate::AddressFamily::Ipv4Only,
+                        selection: EndpointSelection::Initial,
+                        timeout: None,
+                    })
+                    .drive::<FakeRuntime>()
+            );
+            let a2 = rt.block_on(ep2.as_mut().next()).unwrap().unwrap();
+            assert_eq!(sys_loads.load(Ordering::SeqCst), 1);
+            assert_eq!(a2.scope.view, view1);
+            assert_eq!(
+                a2.outcome,
+                EndpointOutcome::Addresses(vec!["192.0.2.10:443".parse().unwrap()])
+            );
+        });
+    }
+
+    #[test]
+    fn runtime_bound_vs_system_clock_server_tracker_backoff() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::dns::wire::{DnsClass, Rcode, Rdata, Record, RecordType};
+        use crate::runtime::fake::poll_external_io;
+
+        fn run_backoff_scenario(runtime_bound: bool) {
+            let primary_healthy = Arc::new(AtomicBool::new(false));
+            let backup_healthy = Arc::new(AtomicBool::new(false));
+
+            let p_flag = Arc::clone(&primary_healthy);
+            let primary = LoopbackDnsServer::start_with_handler(move |qname, qtype| {
+                if !p_flag.load(Ordering::Acquire) {
+                    (Rcode::ServFail, Vec::new())
+                } else if qtype == RecordType::A {
+                    (
+                        Rcode::NoError,
+                        vec![Record::new(
+                            qname,
+                            DnsClass::In,
+                            0,
+                            Rdata::A(Ipv4Addr::new(192, 0, 2, 11)),
+                        )],
+                    )
+                } else {
+                    (Rcode::NoError, Vec::new())
+                }
+            });
+
+            let b_flag = Arc::clone(&backup_healthy);
+            let backup = LoopbackDnsServer::start_with_handler(move |qname, qtype| {
+                if !b_flag.load(Ordering::Acquire) {
+                    (Rcode::ServFail, Vec::new())
+                } else if qtype == RecordType::A {
+                    (
+                        Rcode::NoError,
+                        vec![Record::new(
+                            qname,
+                            DnsClass::In,
+                            0,
+                            Rdata::A(Ipv4Addr::new(192, 0, 2, 22)),
+                        )],
+                    )
+                } else {
+                    (Rcode::NoError, Vec::new())
+                }
+            });
+
+            let cfg = DnsConfig::from_name_servers([
+                NameServer::udp(primary.addr()).unwrap(),
+                NameServer::udp(backup.addr()).unwrap(),
+            ])
+            .with_lookup_order([LookupSource::Dns])
+            .with_rotate(true)
+            .with_timeout(Duration::from_secs(5))
+            .with_attempts(1)
+            .with_cache_max_entries(0);
+
+            let rt_resolver = runtime_bound.then(|| {
+                DnsResolver::builder()
+                    .config(cfg.clone())
+                    .build_for_runtime::<FakeRuntime>()
+                    .unwrap()
+            });
+            let sys_resolver = (!runtime_bound).then(|| DnsResolver::from_config(cfg));
+
+            let resolve_once = |host: &str| {
+                let req = ResolveRequest::new(host, 443)
+                    .with_address_family(crate::AddressFamily::Ipv4Only);
+                if let Some(r) = &rt_resolver {
+                    poll_external_io(r.resolve(req))
+                } else {
+                    poll_external_io(
+                        sys_resolver
+                            .as_ref()
+                            .unwrap()
+                            .resolve(req)
+                            .drive::<FakeRuntime>(),
+                    )
+                }
+            };
+
+            FakeRuntime::enter(|rt| {
+                // 5 failing lookups against both servers put `primary` into a
+                // 16-second exponential backoff window (1s, 2s, 4s, 8s, 16s).
+                for i in 0..5 {
+                    let err = resolve_once(&format!("fail-{i}.example.test")).unwrap_err();
+                    assert!(err.is_dns(), "expected ServFail DNS error, got {err:?}");
+                }
+                assert_eq!(primary.query_count(), 5);
+
+                // Bring `backup` online: one lookup heals `backup` while
+                // `primary` stays in its 16s backoff window.
+                backup_healthy.store(true, Ordering::Release);
+                let recovered = resolve_once("backup-heal.example.test").unwrap();
+                assert_eq!(recovered, vec!["192.0.2.22:443".parse().unwrap()]);
+                let primary_after_heal = primary.query_count();
+
+                // While `primary` is backed off, two rotated lookups must skip
+                // `primary` completely and use only `backup`.
+                for i in 0..2 {
+                    let addrs = resolve_once(&format!("skip-{i}.example.test")).unwrap();
+                    assert_eq!(addrs, vec!["192.0.2.22:443".parse().unwrap()]);
+                }
+                assert_eq!(
+                    primary.query_count(),
+                    primary_after_heal,
+                    "backed-off primary must be skipped in favor of healthy backup"
+                );
+
+                // Bring `primary` online and jump virtual time past the 16s backoff.
+                primary_healthy.store(true, Ordering::Release);
+                rt.advance(Duration::from_secs(35));
+
+                let mut saw_primary = false;
+                for i in 0..2 {
+                    let addrs = resolve_once(&format!("after-jump-{i}.example.test")).unwrap();
+                    if addrs == vec!["192.0.2.11:443".parse().unwrap()] {
+                        saw_primary = true;
+                    }
+                }
+
+                if runtime_bound {
+                    assert!(
+                        saw_primary && primary.query_count() > primary_after_heal,
+                        "DnsResolver<FakeRuntime> must expire server backoff on virtual advance"
+                    );
+                } else {
+                    assert!(
+                        !saw_primary && primary.query_count() == primary_after_heal,
+                        "DnsResolver<SystemClock> must NOT expire server backoff on FakeRuntime advance"
+                    );
+                }
+            });
+        }
+
+        run_backoff_scenario(true);
+        run_backoff_scenario(false);
+    }
+
+    #[test]
+    fn local_runtime_dns_resolver_direct_methods_and_virtual_cache() {
+        use crate::endpoint_discovery::service_binding::ServiceBindingQuery;
+        use crate::runtime::fake::poll_external_io;
+
+        let server = LoopbackDnsServer::start(10, Ipv4Addr::new(192, 0, 2, 44));
+        let cfg = DnsConfig::from_name_servers([NameServer::udp(server.addr()).unwrap()])
+            .with_lookup_order([LookupSource::Dns])
+            .with_timeout(Duration::from_secs(5))
+            .with_attempts(1)
+            .with_cache_max_entries(16);
+
+        let local_resolver: DnsResolver<FakeLocalRuntime> = DnsResolver::builder()
+            .config(cfg)
+            .build_for_runtime()
+            .unwrap();
+        assert!(local_resolver.anchored_timeline_for_test().is_none());
+
+        FakeLocalRuntime::enter(|rt| {
+            let addrs1 = poll_external_io(
+                local_resolver.resolve(
+                    ResolveRequest::new("local-rt.example.test", 443)
+                        .with_address_family(crate::AddressFamily::Ipv4Only),
+                ),
+            )
+            .unwrap();
+            assert_eq!(addrs1, vec!["192.0.2.44:443".parse().unwrap()]);
+            assert_eq!(server.query_count(), 1);
+
+            rt.advance(Duration::from_secs(4));
+            let mut ep_stream = pin!(local_resolver.resolve_endpoints(EndpointQuery {
+                host: "local-rt.example.test".to_owned(),
+                port: 443,
+                address_family: crate::AddressFamily::Ipv4Only,
+                selection: EndpointSelection::Initial,
+                timeout: None,
+            }));
+            let ep = rt.block_on(ep_stream.as_mut().next()).unwrap().unwrap();
+            assert_eq!(ep.ttl, Some(Duration::from_secs(6)));
+            assert_eq!(server.query_count(), 1);
+
+            rt.advance(Duration::from_secs(7));
+            let addrs2 = poll_external_io(
+                local_resolver.resolve(
+                    ResolveRequest::new("local-rt.example.test", 443)
+                        .with_address_family(crate::AddressFamily::Ipv4Only),
+                ),
+            )
+            .unwrap();
+            assert_eq!(addrs2, vec!["192.0.2.44:443".parse().unwrap()]);
+            assert_eq!(server.query_count(), 2);
+
+            let sb =
+                poll_external_io(local_resolver.resolve_service_binding(
+                    ServiceBindingQuery::https("local-rt.example.test", 443),
+                ))
+                .unwrap();
+            assert!(sb.is_empty());
+            assert_eq!(server.query_count(), 3);
+        });
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test(start_paused = true)]
+    async fn runtime_bound_dns_resolver_advances_cache_under_tokio_time_pause() {
+        use crate::dns::cache::{CacheEntryMeta, CacheKey, CacheScope, PositiveEntryInput};
+        use crate::dns::wire::{DnsClass, Name, Rdata, Record, RecordType};
+        use crate::runtime::TokioRuntime;
+
+        let silent_server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = silent_server.local_addr().unwrap();
+        let cfg = DnsConfig::from_name_servers([NameServer::udp(server_addr).unwrap()])
+            .with_lookup_order([LookupSource::Dns])
+            .with_timeout(Duration::from_secs(2))
+            .with_attempts(1)
+            .with_cache_max_entries(16);
+
+        let resolver: DnsResolver<TokioRuntime> = DnsResolver::builder()
+            .config(cfg)
+            .build_for_runtime()
+            .unwrap();
+
+        // Anchor the resolver clock on Tokio's paused timeline via an instant
+        // IP-literal lookup (zero network I/O), then seed a 10s cache entry.
+        let ip_addrs = resolver
+            .resolve(ResolveRequest::new("192.0.2.1", 443))
+            .await
+            .unwrap();
+        assert_eq!(ip_addrs, vec!["192.0.2.1:443".parse().unwrap()]);
+
+        let qname = Name::from_ascii("paused-tokio.example.test.").unwrap();
+        resolver.seed_positive_cache_for_test(
+            CacheKey::new(qname.clone(), RecordType::A, CacheScope::Global),
+            PositiveEntryInput {
+                records: vec![Record::new(
+                    qname,
+                    DnsClass::In,
+                    10,
+                    Rdata::A(Ipv4Addr::new(192, 0, 2, 91)),
+                )],
+                chain_min_ttl: None,
+                meta: CacheEntryMeta {
+                    responder: server_addr,
+                    trust_negative_responses: true,
+                    authenticated_data: false,
+                },
+            },
+        );
+
+        // At +5s paused Tokio time, cache hit returns immediately with TTL == 5s.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let mut ep_stream = pin!(resolver.resolve_endpoints(EndpointQuery {
+            host: "paused-tokio.example.test".to_owned(),
+            port: 443,
+            address_family: crate::AddressFamily::Ipv4Only,
+            selection: EndpointSelection::Initial,
+            timeout: None,
+        }));
+        let ep = ep_stream.as_mut().next().await.unwrap().unwrap();
+        assert_eq!(ep.ttl, Some(Duration::from_secs(5)));
+        assert!(ep_stream.as_mut().next().await.is_none());
+
+        // At +11s total paused Tokio time, cache entry expires and the lookup
+        // hits the silent UDP server, timing out cleanly after exact 2s of
+        // paused Tokio time.
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let before = tokio::time::Instant::now();
+        let err = resolver
+            .resolve(
+                ResolveRequest::new("paused-tokio.example.test", 443)
+                    .with_address_family(crate::AddressFamily::Ipv4Only),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::AioductError::Dns(DnsError::TimedOut)));
+        assert_eq!(tokio::time::Instant::now(), before + Duration::from_secs(2));
+    }
+
+    #[cfg(feature = "tokio")]
+    #[tokio::test(start_paused = true)]
+    async fn system_clock_dns_resolver_keeps_cache_and_uses_paused_execution_deadlines() {
+        use crate::dns::cache::{CacheEntryMeta, CacheKey, CacheScope, PositiveEntryInput};
+        use crate::dns::wire::{DnsClass, Name, Rdata, Record, RecordType};
+        use crate::runtime::TokioRuntime;
+
+        let silent_server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let server_addr = silent_server.local_addr().unwrap();
+        let cfg = DnsConfig::from_name_servers([NameServer::udp(server_addr).unwrap()])
+            .with_lookup_order([LookupSource::Dns])
+            .with_timeout(Duration::from_secs(2))
+            .with_attempts(1)
+            .with_cache_max_entries(16);
+
+        let resolver = DnsResolver::from_config(cfg);
+        let qname = Name::from_ascii("sys-paused-tokio.example.test.").unwrap();
+        resolver.seed_positive_cache_for_test(
+            CacheKey::new(qname.clone(), RecordType::A, CacheScope::Global),
+            PositiveEntryInput {
+                records: vec![Record::new(
+                    qname,
+                    DnsClass::In,
+                    60,
+                    Rdata::A(Ipv4Addr::new(192, 0, 2, 92)),
+                )],
+                chain_min_ttl: None,
+                meta: CacheEntryMeta {
+                    responder: server_addr,
+                    trust_negative_responses: true,
+                    authenticated_data: false,
+                },
+            },
+        );
+
+        // Advancing paused Tokio time by +120s must NOT expire the OS-clock cache.
+        tokio::time::advance(Duration::from_secs(120)).await;
+        let cached = resolver
+            .resolve(
+                ResolveRequest::new("sys-paused-tokio.example.test", 443)
+                    .with_address_family(crate::AddressFamily::Ipv4Only),
+            )
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap();
+        assert_eq!(cached, vec!["192.0.2.92:443".parse().unwrap()]);
+
+        // Uncached lookups still drive execution deadlines on Tokio's paused clock.
+        let before = tokio::time::Instant::now();
+        let err = resolver
+            .resolve(
+                ResolveRequest::new("sys-paused-miss.example.test", 443)
+                    .with_address_family(crate::AddressFamily::Ipv4Only),
+            )
+            .drive::<TokioRuntime>()
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::AioductError::Dns(DnsError::TimedOut)));
+        assert_eq!(tokio::time::Instant::now(), before + Duration::from_secs(2));
     }
 
     #[test]

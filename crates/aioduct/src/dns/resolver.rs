@@ -1,10 +1,14 @@
-//! Public runtime-agnostic [`DnsResolver`] implementing [`Resolve`].
+//! Public runtime-agnostic [`DnsResolver`] and [`DnsResolverBuilder`].
 
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::marker::PhantomData;
 use std::mem;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+#[cfg(any(test, feature = "__fuzz"))]
+use std::sync::OnceLock;
+#[cfg(test)]
 use std::time::Instant;
 
 use super::cache::{DnsCache, DnsCacheConfig, SharedDnsCache};
@@ -17,11 +21,32 @@ use super::machine::lookup::LookupMachineConfig;
 use super::servers::{ServerTracker, SharedServerTracker};
 use super::system_conf::reloader::SystemConfig;
 use crate::AioductError;
+use crate::clock::{OnceMonoClock, SystemClock};
+#[cfg(any(test, feature = "__fuzz"))]
 use crate::core::time::Timeline;
 use crate::runtime::{
-    EndpointPlan, EndpointQuery, Resolve, ResolvePlan, ResolveRequest, ServiceBindingPlan,
+    EndpointPlan, EndpointPlanStream, EndpointQuery, Resolve, ResolvePlan, ResolvePlanFuture,
+    ResolveRequest, RuntimeCompletion, ServiceBindingPlan, ServiceBindingPlanFuture,
     ServiceBindingQuery,
 };
+
+/// Persistent clock domain for [`DnsResolverState`].
+pub(super) enum ResolverClock {
+    /// Cross-runtime [`SystemClock`] resolver: persistent cache, server-health
+    /// tracker, OS config reloader, and mDNS interface cache use
+    /// `MonoClock::system()`, while per-lookup execution deadlines run on the
+    /// driving transport's own clock.
+    System,
+    /// Runtime-bound resolver (`DnsResolver<R>`): persistent state and
+    /// per-lookup execution deadlines share one inline, lazily-anchored
+    /// [`OnceMonoClock::for_runtime`].
+    Runtime(OnceMonoClock),
+    /// Synthetic test/fuzz `DnsTransport` harness without a
+    /// [`RuntimeCompletion`] type: lazily anchors one transport [`Timeline`]
+    /// shared across execution and store.
+    #[cfg(any(test, feature = "__fuzz"))]
+    TransportLazy(OnceLock<Timeline>),
+}
 
 /// Shared synchronous state owned by [`DnsResolver`] and referenced by
 /// [`ResolvePlan`], [`EndpointPlan`], and [`ServiceBindingPlan`] while a lookup
@@ -37,22 +62,42 @@ pub(crate) struct DnsResolverState {
     pub(crate) machine_config: LookupMachineConfig,
     pub(crate) pool: Arc<DnsConnPool>,
     pub(crate) mdns_interfaces: Arc<MdnsInterfaceCache>,
-    timeline: OnceLock<Timeline>,
+    pub(super) clock: ResolverClock,
     #[cfg(any(feature = "dot", feature = "doh"))]
     pub(crate) tls: Arc<DnsTlsConfig>,
 }
 
 impl DnsResolverState {
-    /// Return this resolver's monotonic [`Timeline`], lazily anchoring it at
-    /// `sample_now()` on first use so construction never reads an ambient
-    /// clock before entering a runtime.
-    pub(super) fn timeline(&self, sample_now: impl FnOnce() -> Instant) -> Timeline {
-        *self.timeline.get_or_init(|| Timeline::new(sample_now()))
+    /// Assert in debug builds that a runtime-bound resolver is driven only on
+    /// its matching [`RuntimeCompletion`] `R`, without forcing lazy clock
+    /// anchoring.
+    pub(crate) fn assert_drive_runtime<R: RuntimeCompletion>(&self) {
+        if let ResolverClock::Runtime(clock) = &self.clock {
+            clock.assert_runtime::<R>();
+        }
     }
 
     #[cfg(test)]
     pub(super) fn anchored_timeline(&self) -> Option<Timeline> {
-        self.timeline.get().copied()
+        match &self.clock {
+            ResolverClock::System => None,
+            ResolverClock::Runtime(clock) => clock.anchored_timeline(),
+            ResolverClock::TransportLazy(lock) => lock.get().copied(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn anchor_transport_timeline(&self, origin: Instant) -> Timeline {
+        match &self.clock {
+            ResolverClock::TransportLazy(lock) => *lock.get_or_init(|| Timeline::new(origin)),
+            ResolverClock::Runtime(clock) => clock
+                .resolve_with_timeline()
+                .1
+                .expect("runtime clock must carry a Timeline"),
+            ResolverClock::System => OnceMonoClock::system()
+                .anchored_timeline()
+                .expect("system clock must carry a Timeline"),
+        }
     }
 
     #[cfg(any(test, feature = "__fuzz"))]
@@ -82,7 +127,7 @@ impl DnsResolverState {
             machine_config,
             pool: Arc::new(DnsConnPool::new()),
             mdns_interfaces: Arc::new(MdnsInterfaceCache::new()),
-            timeline: OnceLock::new(),
+            clock: ResolverClock::TransportLazy(OnceLock::new()),
             #[cfg(any(feature = "dot", feature = "doh"))]
             tls: Arc::new(DnsTlsConfig::default_lazy()),
         })
@@ -142,19 +187,210 @@ impl DnsResolverState {
     }
 }
 
+/// Builder for configuring a [`DnsResolver`].
+///
+/// Defaults to the operating system's DNS configuration with lazy, async-safe
+/// reloading (at most once every 5 seconds). Call [`config`](Self::config) to
+/// supply an explicit static [`DnsConfig`], and (with the `dot` or `doh`
+/// feature) `tls` to supply a custom TLS connector for encrypted DNS
+/// transports.
+///
+/// Finish with [`build`](Self::build) for a portable cross-runtime
+/// `DnsResolver<SystemClock>` (implementing [`Resolve`]), or
+/// [`build_for_runtime`](Self::build_for_runtime) for a runtime-bound
+/// `DnsResolver<R>` whose DNS cache TTLs, server backoff, OS config reloader,
+/// and mDNS interface cache advance coherently with runtime `R`'s clock (such
+/// as `tokio::time::pause()` or a virtual clock).
+#[must_use = "a DnsResolverBuilder does nothing unless you call `.build()` or `.build_for_runtime()`"]
+pub struct DnsResolverBuilder {
+    config: Option<Box<DnsConfig>>,
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    tls: Option<crate::tls::RustlsConnector>,
+}
+
+impl Default for DnsResolverBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for DnsResolverBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut dbg = f.debug_struct("DnsResolverBuilder");
+        match &self.config {
+            None => {
+                dbg.field("source", &"system");
+            }
+            Some(config) => {
+                dbg.field("config", config);
+            }
+        }
+        #[cfg(any(feature = "dot", feature = "doh"))]
+        dbg.field("custom_tls", &self.tls.is_some());
+        dbg.finish()
+    }
+}
+
+impl DnsResolverBuilder {
+    /// Start a new builder defaulting to the operating system's DNS
+    /// configuration.
+    pub fn new() -> Self {
+        Self {
+            config: None,
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            tls: None,
+        }
+    }
+
+    /// Use an explicit, static [`DnsConfig`] instead of loading and lazily
+    /// reloading OS DNS configuration.
+    pub fn config(mut self, config: DnsConfig) -> Self {
+        self.config = Some(Box::new(config));
+        self
+    }
+
+    /// Configure the TLS connector used for encrypted DNS transports
+    /// (DNS-over-TLS and DNS-over-HTTPS).
+    ///
+    /// Requires the `dot` or `doh` feature. By default, encrypted DNS queries
+    /// use standard WebPKI root certificates independently of any origin HTTP
+    /// client TLS settings. Protocol-specific ALPN values (`dot` for DoT;
+    /// `h2`/`http/1.1` for DoH) are derived automatically from `connector`.
+    #[cfg(any(feature = "dot", feature = "doh"))]
+    pub fn tls(mut self, connector: crate::tls::RustlsConnector) -> Self {
+        self.tls = Some(connector);
+        self
+    }
+
+    /// Build a cross-runtime [`DnsResolver<SystemClock>`] implementing
+    /// [`Resolve`].
+    ///
+    /// # Errors
+    ///
+    /// When using the default OS DNS configuration, returns
+    /// [`AioductError::Unsupported`] on operating systems without a native DNS
+    /// configuration reader (such as Android and iOS), or [`AioductError::Io`]
+    /// if reading required OS DNS configuration fails. Static [`Self::config`]
+    /// builds are infallible.
+    pub fn build(self) -> Result<DnsResolver<SystemClock>, AioductError> {
+        self.build_with_clock(ResolverClock::System)
+    }
+
+    /// Build a runtime-bound [`DnsResolver<R>`] lazily anchored to runtime
+    /// `R`'s monotonic clock.
+    ///
+    /// Clock anchoring is lazy: `R::now()` is not called until the first lookup
+    /// executes on `R`, so construction succeeds outside an entered runtime
+    /// context. Attach the returned resolver to a matching client with
+    /// [`HttpEngineBuilder::dns_resolver`](crate::HttpEngineBuilder::dns_resolver)
+    /// or drive lookups directly via [`DnsResolver::resolve`],
+    /// [`DnsResolver::resolve_endpoints`], and
+    /// [`DnsResolver::resolve_service_binding`].
+    ///
+    /// # Errors
+    ///
+    /// When using the default OS DNS configuration, returns
+    /// [`AioductError::Unsupported`] on operating systems without a native DNS
+    /// configuration reader (such as Android and iOS), or [`AioductError::Io`]
+    /// if reading required OS DNS configuration fails. Static [`Self::config`]
+    /// builds are infallible.
+    pub fn build_for_runtime<R: RuntimeCompletion>(self) -> Result<DnsResolver<R>, AioductError> {
+        self.build_with_clock(ResolverClock::Runtime(OnceMonoClock::for_runtime::<R>()))
+    }
+
+    fn build_with_clock<D>(self, clock: ResolverClock) -> Result<DnsResolver<D>, AioductError> {
+        let (system_config, cache_max_entries) = match self.config {
+            None => {
+                let system_config = SystemConfig::from_system()?;
+                let cache_max_entries = system_config.current().snapshot.config.cache_max_entries;
+                (system_config, cache_max_entries)
+            }
+            Some(boxed) => static_system_config(*boxed),
+        };
+
+        #[cfg(any(feature = "dot", feature = "doh"))]
+        let tls = Arc::new(match self.tls {
+            Some(connector) => DnsTlsConfig::from_connector(&connector),
+            None => DnsTlsConfig::default_lazy(),
+        });
+
+        Ok(DnsResolver::from_parts(
+            system_config,
+            cache_max_entries,
+            clock,
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            tls,
+        ))
+    }
+}
+
+fn static_system_config(mut config: DnsConfig) -> (SystemConfig, usize) {
+    let cache_max_entries = config.cache_max_entries;
+    let hosts = mem::take(&mut config.hosts);
+    let snapshot = SystemConfigSnapshot { config, hosts };
+    (SystemConfig::from_snapshot(snapshot), cache_max_entries)
+}
+
 /// Runtime-agnostic DNS stub resolver supporting UDP, automatic TCP
 /// fallback, optional Multicast DNS, optional DNS-over-TLS (`dot`),
 /// DNS-over-HTTPS (`doh`), and client-side DNSSEC validation (`dnssec`),
 /// positive/negative/zone-trust caching, split-DNS routing, streaming endpoint
 /// discovery, and RFC 9460 SVCB / HTTPS service-binding resolution.
 ///
-/// `DnsResolver` holds no runtime handles and is always
+/// `DnsResolver<D>` holds no runtime handles and is always
 /// `Clone + Send + Sync + 'static`. Pooled TCP, DoT, and DoH connections are
 /// managed internally per resolver and calling runtime scope and torn down on
-/// resolver or runtime drop. The same resolver instance can be used on
-/// `TokioClient`, `SmolClient`, `CompioClient`, blocking clients, or driven
-/// directly via [`ResolvePlan::drive`], [`EndpointPlan::drive`], and
-/// [`ServiceBindingPlan::drive`].
+/// resolver or runtime drop.
+///
+/// # Clock Domain
+///
+/// The type parameter `D` marks which monotonic clock domain owns this
+/// resolver's persistent cache TTLs, server-health backoff, OS config reload
+/// throttle, and mDNS interface cache:
+///
+/// - `DnsResolver` (default `D = SystemClock`), created with
+///   [`DnsResolver::from_system`], [`DnsResolver::from_config`], or
+///   [`DnsResolverBuilder::build`], uses the process-global OS monotonic clock
+///   for persistent state while keeping per-lookup execution deadlines on the
+///   driving runtime's clock. It implements [`Resolve`], so it can be shared
+///   across any combination of `TokioClient`, `SmolClient`, `CompioClient`,
+///   blocking clients, [`FallbackResolver`](crate::FallbackResolver), or
+///   [`StaticResolver`](crate::StaticResolver), and attached via
+///   [`HttpEngineBuilder::resolver`](crate::HttpEngineBuilder::resolver).
+/// - `DnsResolver<R>`, created with
+///   [`DnsResolverBuilder::build_for_runtime`], lazily anchors both persistent
+///   store state and execution deadlines to runtime `R`'s monotonic clock so
+///   cache TTLs, backoff, reload throttling, and mDNS interface caching advance
+///   coherently under `tokio::time::pause()` or virtual clocks. `DnsResolver<R>`
+///   does **not** implement [`Resolve`] (preventing accidental cross-runtime
+///   sharing at compile time); attach it to a matching client with
+///   [`HttpEngineBuilder::dns_resolver`](crate::HttpEngineBuilder::dns_resolver),
+///   or drive lookups directly via [`DnsResolver::resolve`],
+///   [`DnsResolver::resolve_endpoints`], and
+///   [`DnsResolver::resolve_service_binding`].
+///
+/// Passing a runtime-bound `DnsResolver<R>` to combinators that require
+/// [`Resolve`] is rejected at compile time:
+///
+/// ```compile_fail,E0277
+/// use aioduct::{DnsResolver, FallbackResolver, Resolve, RuntimeCompletion};
+///
+/// # fn reject_fallback<R: RuntimeCompletion>(
+/// #     resolver: DnsResolver<R>,
+/// #     fallback: impl Resolve,
+/// # ) {
+/// let _ = FallbackResolver::new(resolver, fallback);
+/// # }
+/// ```
+///
+/// ```compile_fail,E0277
+/// use std::sync::Arc;
+/// use aioduct::{DnsResolver, RuntimeCompletion, StaticResolver};
+///
+/// # fn reject_static<R: RuntimeCompletion>(resolver: DnsResolver<R>) {
+/// let _ = StaticResolver::new(Some(Arc::new(resolver)));
+/// # }
+/// ```
 ///
 /// # Runtime Transport Selection and Connection Reuse
 ///
@@ -187,17 +423,33 @@ impl DnsResolverState {
 ///
 /// # Paused Tokio Time Limitation
 ///
-/// Do **not** use `tokio::time::pause()` when sharing a `DnsResolver` across
-/// multiple clients or runtimes; paused Tokio clocks are only supported for
-/// single-client, single-runtime tests.
-#[derive(Clone)]
-pub struct DnsResolver {
+/// Do **not** use `tokio::time::pause()` when sharing a runtime-bound
+/// `DnsResolver<TokioRuntime>` across multiple Tokio runtimes; paused Tokio
+/// clocks are only supported for single-runtime tests.
+pub struct DnsResolver<D = SystemClock> {
     state: Arc<DnsResolverState>,
+    _clock: PhantomData<fn(D) -> D>,
 }
 
-impl DnsResolver {
-    /// Construct a resolver backed by the operating system's DNS configuration
-    /// with lazy, async-safe reloading (at most once every 5 seconds).
+impl<D> Clone for DnsResolver<D> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+            _clock: PhantomData,
+        }
+    }
+}
+
+impl DnsResolver<SystemClock> {
+    /// Start a [`DnsResolverBuilder`] to configure static or OS DNS settings,
+    /// custom encrypted-DNS TLS roots, or a runtime-bound clock domain.
+    pub fn builder() -> DnsResolverBuilder {
+        DnsResolverBuilder::new()
+    }
+
+    /// Construct a cross-runtime resolver backed by the operating system's DNS
+    /// configuration with lazy, async-safe reloading (at most once every 5
+    /// seconds).
     ///
     /// When upstream name servers or split-DNS routes change across a reload
     /// (for example on network or VPN switches), cached entries and server
@@ -210,24 +462,130 @@ impl DnsResolver {
     /// native DNS configuration reader (such as Android and iOS), or
     /// [`AioductError::Io`] if reading required OS DNS configuration fails.
     pub fn from_system() -> Result<Self, AioductError> {
-        let system_config = SystemConfig::from_system()?;
-        let cache_max_entries = system_config.current().snapshot.config.cache_max_entries;
-        Ok(Self::from_parts(system_config, cache_max_entries))
+        Self::builder().build()
     }
 
-    /// Construct a resolver backed by an explicit, static [`DnsConfig`].
+    /// Construct a cross-runtime resolver backed by an explicit, static
+    /// [`DnsConfig`].
     ///
     /// Uses a dedicated stable [`EndpointView`](crate::EndpointView) and
     /// performs no automatic OS configuration reloading.
-    pub fn from_config(mut config: DnsConfig) -> Self {
-        let cache_max_entries = config.cache_max_entries;
-        let hosts = mem::take(&mut config.hosts);
-        let snapshot = SystemConfigSnapshot { config, hosts };
-        let system_config = SystemConfig::from_snapshot(snapshot);
-        Self::from_parts(system_config, cache_max_entries)
+    pub fn from_config(config: DnsConfig) -> Self {
+        let (system_config, cache_max_entries) = static_system_config(config);
+        Self::from_parts(
+            system_config,
+            cache_max_entries,
+            ResolverClock::System,
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            Arc::new(DnsTlsConfig::default_lazy()),
+        )
     }
 
-    fn from_parts(system_config: SystemConfig, cache_max_entries: usize) -> Self {
+    #[cfg(test)]
+    pub(crate) fn from_system_config_for_test(system_config: SystemConfig) -> Self {
+        let cache_max_entries = system_config.current().snapshot.config.cache_max_entries;
+        Self::from_parts(
+            system_config,
+            cache_max_entries,
+            ResolverClock::System,
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            Arc::new(DnsTlsConfig::default_lazy()),
+        )
+    }
+}
+
+impl<R: RuntimeCompletion> DnsResolver<R> {
+    /// Resolve a hostname to socket addresses directly on runtime `R`
+    /// (runtime-bound equivalent of [`Resolve::resolve`]).
+    ///
+    /// The returned [`ResolvePlanFuture<R>`] is `Send` when `R::Mode` is
+    /// [`SendMode`](crate::mode::SendMode) and `R::Sleep: Send`
+    /// (`TokioRuntime`, `SmolRuntime`), and `!Send` when `R::Mode` is
+    /// [`LocalMode`](crate::mode::LocalMode) (`CompioRuntime`).
+    ///
+    /// # Errors
+    ///
+    /// The returned future resolves to [`AioductError::Timeout`] if
+    /// `request.timeout` elapses, [`AioductError::Dns`] if DNS resolution
+    /// fails, or [`AioductError::Io`] if no addresses match
+    /// `request.address_family` or the query is rejected (such as `.onion.`).
+    pub fn resolve(&self, request: ResolveRequest) -> ResolvePlanFuture<R> {
+        ResolvePlan::sans_io(Arc::clone(&self.state), request).drive::<R>()
+    }
+
+    /// Stream per-family endpoint discovery answers directly on runtime `R`
+    /// (runtime-bound equivalent of [`Resolve::resolve_endpoints`]).
+    ///
+    /// The returned [`EndpointPlanStream<R>`] is `Send + Unpin` when `R::Mode`
+    /// is [`SendMode`](crate::mode::SendMode) and `R::Sleep: Send`, and
+    /// `!Send + Unpin` when `R::Mode` is [`LocalMode`](crate::mode::LocalMode).
+    ///
+    /// # Errors
+    ///
+    /// The returned stream yields [`AioductError::Timeout`] if `query.timeout`
+    /// elapses before any answer is delivered, or [`AioductError::Dns`] /
+    /// [`AioductError::Io`] on unscoped lookup errors.
+    pub fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlanStream<R> {
+        EndpointPlan::sans_io(Arc::clone(&self.state), query).drive::<R>()
+    }
+
+    /// Resolve RFC 9460 SVCB / HTTPS service-binding records directly on
+    /// runtime `R` (runtime-bound equivalent of
+    /// [`Resolve::resolve_service_binding`]).
+    ///
+    /// The returned [`ServiceBindingPlanFuture<R>`] is `Send` when `R::Mode`
+    /// is [`SendMode`](crate::mode::SendMode) and `R::Sleep: Send`, and
+    /// `!Send` when `R::Mode` is [`LocalMode`](crate::mode::LocalMode).
+    ///
+    /// # Errors
+    ///
+    /// The returned future resolves to [`AioductError::Timeout`] if
+    /// `query.timeout` elapses, [`AioductError::InvalidConfig`] for invalid
+    /// RFC 9460 §9 `SVCB` schemes, [`AioductError::Dns`] if DNS resolution
+    /// fails, or [`AioductError::Io`] if the query is rejected (such as
+    /// `.onion.`).
+    pub fn resolve_service_binding(
+        &self,
+        query: ServiceBindingQuery,
+    ) -> ServiceBindingPlanFuture<R> {
+        ServiceBindingPlan::sans_io(Arc::clone(&self.state), query).drive::<R>()
+    }
+
+    /// Infallible internal constructor used by `HttpEngineBuilder::dns`,
+    /// `dns_over_https`, and `dns_over_tls` to create a client-owned
+    /// runtime-bound resolver.
+    pub(crate) fn from_config_for_runtime_internal(config: DnsConfig) -> Self {
+        let (system_config, cache_max_entries) = static_system_config(config);
+        Self::from_parts(
+            system_config,
+            cache_max_entries,
+            ResolverClock::Runtime(OnceMonoClock::for_runtime::<R>()),
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            Arc::new(DnsTlsConfig::default_lazy()),
+        )
+    }
+
+    /// Internal constructor used by `HttpEngineBuilder::dns_from_system` after
+    /// eagerly loading the OS [`SystemConfig`].
+    pub(crate) fn from_system_config_for_runtime_internal(system_config: SystemConfig) -> Self {
+        let cache_max_entries = system_config.current().snapshot.config.cache_max_entries;
+        Self::from_parts(
+            system_config,
+            cache_max_entries,
+            ResolverClock::Runtime(OnceMonoClock::for_runtime::<R>()),
+            #[cfg(any(feature = "dot", feature = "doh"))]
+            Arc::new(DnsTlsConfig::default_lazy()),
+        )
+    }
+}
+
+impl<D> DnsResolver<D> {
+    fn from_parts(
+        system_config: SystemConfig,
+        cache_max_entries: usize,
+        clock: ResolverClock,
+        #[cfg(any(feature = "dot", feature = "doh"))] tls: Arc<DnsTlsConfig>,
+    ) -> Self {
         let cache =
             SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(cache_max_entries));
         let tracker = SharedServerTracker::new();
@@ -238,71 +596,48 @@ impl DnsResolver {
             machine_config: LookupMachineConfig::default(),
             pool: Arc::new(DnsConnPool::new()),
             mdns_interfaces: Arc::new(MdnsInterfaceCache::new()),
-            timeline: OnceLock::new(),
+            clock,
             #[cfg(any(feature = "dot", feature = "doh"))]
-            tls: Arc::new(DnsTlsConfig::default_lazy()),
+            tls,
         });
-        Self { state }
+        Self {
+            state,
+            _clock: PhantomData,
+        }
     }
 
-    /// Configure the TLS connector used for encrypted DNS transports
-    /// (DNS-over-TLS and DNS-over-HTTPS).
-    ///
-    /// Requires the `dot` or `doh` feature. By default, encrypted DNS queries
-    /// use standard WebPKI root certificates independently of any origin HTTP
-    /// client TLS settings. Protocol-specific ALPN values (`dot` for DoT;
-    /// `h2`/`http/1.1` for DoH) are derived automatically from `connector`.
-    ///
-    /// Works identically on both [`DnsResolver::from_config`] and
-    /// [`DnsResolver::from_system`]. Always resets the DNS cache,
-    /// server-health tracker, and internal connection pool, rotates
-    /// [`EndpointView`](crate::EndpointView) (and isolates topology
-    /// generation), and allocates independent state if this resolver was
-    /// previously cloned so cached answers, pooled encrypted connections,
-    /// failure penalties, and endpoint discovery views never leak across TLS
-    /// trust configurations.
-    #[cfg(any(feature = "dot", feature = "doh"))]
-    #[must_use = "returns the modified DnsResolver without mutating in place"]
-    pub fn with_tls(self, connector: crate::tls::RustlsConnector) -> Self {
-        let tls = Arc::new(DnsTlsConfig::from_connector(&connector));
-        let state = match Arc::try_unwrap(self.state) {
-            Ok(mut owned) => {
-                owned.system_config = owned.system_config.fork_with_new_view();
-                owned.cache.clear();
-                owned.cache.sync_generation(0);
-                owned.tracker = SharedServerTracker::new();
-                owned.pool = Arc::new(DnsConnPool::new());
-                owned.mdns_interfaces = Arc::new(MdnsInterfaceCache::new());
-                owned.timeline = OnceLock::new();
-                owned.tls = tls;
-                Arc::new(owned)
-            }
-            Err(shared) => {
-                let cache_max_entries = shared
-                    .system_config
-                    .current()
-                    .snapshot
-                    .config
-                    .cache_max_entries;
-                Arc::new(DnsResolverState {
-                    system_config: shared.system_config.fork_with_new_view(),
-                    cache: SharedDnsCache::new(
-                        DnsCacheConfig::default().with_max_entries(cache_max_entries),
-                    ),
-                    tracker: SharedServerTracker::new(),
-                    machine_config: shared.machine_config.clone(),
-                    pool: Arc::new(DnsConnPool::new()),
-                    mdns_interfaces: Arc::new(MdnsInterfaceCache::new()),
-                    timeline: OnceLock::new(),
-                    tls,
-                })
-            }
+    /// Convert a compile-time-verified [`DnsResolver<R>`] into an internal
+    /// [`Resolve`] trait object for storage inside `HttpEngineBuilder`.
+    pub(crate) fn into_attached_resolver(self) -> Arc<dyn Resolve> {
+        Arc::new(AttachedDnsResolver { state: self.state })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state_for_test(&self) -> Arc<DnsResolverState> {
+        Arc::clone(&self.state)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn anchored_timeline_for_test(&self) -> Option<Timeline> {
+        self.state.anchored_timeline()
+    }
+
+    #[cfg(all(test, feature = "tokio"))]
+    pub(crate) fn seed_positive_cache_for_test(
+        &self,
+        key: super::cache::CacheKey,
+        input: super::cache::PositiveEntryInput,
+    ) {
+        let now = match &self.state.clock {
+            ResolverClock::System => crate::clock::MonoClock::system().now(),
+            ResolverClock::Runtime(clock) => clock.now(),
+            ResolverClock::TransportLazy(_) => crate::core::time::MonoTime::ZERO,
         };
-        Self { state }
+        self.state.cache.insert_positive(key, input, now);
     }
 }
 
-impl fmt::Debug for DnsResolver {
+impl<D> fmt::Debug for DnsResolver<D> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let current = self.state.system_config.current();
         let mut dbg = f.debug_struct("DnsResolver");
@@ -322,293 +657,147 @@ impl fmt::Debug for DnsResolver {
     }
 }
 
-impl Resolve for DnsResolver {
-    fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
-        ResolvePlan::sans_io(Arc::clone(&self.state), request)
-    }
-
-    fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
-        EndpointPlan::sans_io(Arc::clone(&self.state), query)
-    }
-
-    fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
-        ServiceBindingPlan::sans_io(Arc::clone(&self.state), query)
-    }
-
-    #[cfg(feature = "rustls")]
-    fn __supports_service_binding(&self, _token: crate::runtime::ResolveInternalToken) -> bool {
-        true
-    }
-
-    #[cfg(feature = "rustls")]
-    fn __is_resolve_pre_query_protected(
-        &self,
-        request: &ResolveRequest,
-        _token: crate::runtime::ResolveInternalToken,
-    ) -> Option<bool> {
-        Some(self.state.is_resolve_pre_query_protected(request))
-    }
-
-    #[cfg(feature = "rustls")]
-    fn __is_service_binding_pre_query_protected(
-        &self,
-        query: &ServiceBindingQuery,
-        _token: crate::runtime::ResolveInternalToken,
-    ) -> Option<bool> {
-        Some(self.state.is_service_binding_pre_query_protected(query))
-    }
-
-    #[cfg(feature = "rustls")]
-    fn __origin_resolves_directly(
-        &self,
-        origin_host: &str,
-        dns_target: &str,
-        _token: crate::runtime::ResolveInternalToken,
-    ) -> bool {
-        self.state.origin_resolves_directly(origin_host, dns_target)
-    }
+/// Internal [`Resolve`] adapter for a [`DnsResolver<R>`] whose clock domain
+/// `R` has already been statically verified by
+/// [`HttpEngineBuilder`](crate::HttpEngineBuilder).
+struct AttachedDnsResolver {
+    state: Arc<DnsResolverState>,
 }
+
+macro_rules! impl_dns_resolve {
+    ($ty:ty) => {
+        impl Resolve for $ty {
+            fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
+                ResolvePlan::sans_io(Arc::clone(&self.state), request)
+            }
+
+            fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
+                EndpointPlan::sans_io(Arc::clone(&self.state), query)
+            }
+
+            fn resolve_service_binding(&self, query: ServiceBindingQuery) -> ServiceBindingPlan {
+                ServiceBindingPlan::sans_io(Arc::clone(&self.state), query)
+            }
+
+            #[cfg(feature = "rustls")]
+            fn __supports_service_binding(
+                &self,
+                _token: crate::runtime::ResolveInternalToken,
+            ) -> bool {
+                true
+            }
+
+            #[cfg(feature = "rustls")]
+            fn __is_resolve_pre_query_protected(
+                &self,
+                request: &ResolveRequest,
+                _token: crate::runtime::ResolveInternalToken,
+            ) -> Option<bool> {
+                Some(self.state.is_resolve_pre_query_protected(request))
+            }
+
+            #[cfg(feature = "rustls")]
+            fn __is_service_binding_pre_query_protected(
+                &self,
+                query: &ServiceBindingQuery,
+                _token: crate::runtime::ResolveInternalToken,
+            ) -> Option<bool> {
+                Some(self.state.is_service_binding_pre_query_protected(query))
+            }
+
+            #[cfg(feature = "rustls")]
+            fn __origin_resolves_directly(
+                &self,
+                origin_host: &str,
+                dns_target: &str,
+                _token: crate::runtime::ResolveInternalToken,
+            ) -> bool {
+                self.state.origin_resolves_directly(origin_host, dns_target)
+            }
+        }
+    };
+}
+
+impl_dns_resolve!(AttachedDnsResolver);
+impl_dns_resolve!(DnsResolver<SystemClock>);
 
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use super::*;
-    #[cfg(any(feature = "dot", feature = "doh"))]
-    use crate::core::time::{MonoTime, UnixTime};
-    #[cfg(any(feature = "dot", feature = "doh"))]
-    use crate::dns::cache::{CacheEntryMeta, CacheKey, CacheScope, PositiveEntryInput};
-    #[cfg(any(feature = "dot", feature = "doh"))]
-    use crate::dns::wire::{DnsClass, Name, Rdata, Record, RecordType};
     use crate::dns::{DnsConfig, NameServer};
+    use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+
+    #[test]
+    fn resolver_and_builder_are_send_sync_unpin_even_for_local_runtime() {
+        fn assert_send_sync_unpin<T: Send + Sync + Unpin + 'static>() {}
+
+        assert_send_sync_unpin::<DnsResolverBuilder>();
+        assert_send_sync_unpin::<DnsResolver>();
+        assert_send_sync_unpin::<DnsResolver<FakeRuntime>>();
+        assert_send_sync_unpin::<DnsResolver<FakeLocalRuntime>>();
+    }
 
     #[test]
     fn from_config_debug_and_clone_reflect_configured_servers() {
         let udp = NameServer::udp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53))).unwrap();
         let config = DnsConfig::from_name_servers([udp]);
         let resolver = DnsResolver::from_config(config);
-        assert!(
-            resolver.state.anchored_timeline().is_none(),
-            "DnsResolver::from_config must not eagerly anchor its timeline"
-        );
+        assert!(matches!(resolver.state.clock, ResolverClock::System));
         let cloned = resolver.clone();
         let debug = format!("{cloned:?}");
         assert!(debug.contains("DnsResolver"));
         assert!(debug.contains("192.0.2.1:53"));
     }
 
+    #[test]
+    fn builder_configures_system_and_runtime_bound_resolvers_lazily() {
+        let udp = NameServer::udp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53))).unwrap();
+        let builder = DnsResolver::builder().config(DnsConfig::from_name_servers([udp.clone()]));
+        assert!(format!("{builder:?}").contains("DnsResolverBuilder"));
+
+        // Building outside an entered FakeRuntime context succeeds and stays unanchored.
+        let rt_resolver: DnsResolver<FakeRuntime> = DnsResolver::builder()
+            .config(DnsConfig::from_name_servers([udp.clone()]))
+            .build_for_runtime()
+            .unwrap();
+        assert!(
+            rt_resolver.state.anchored_timeline().is_none(),
+            "build_for_runtime must not eagerly anchor its runtime clock"
+        );
+        let rt_cloned = rt_resolver.clone();
+        assert!(Arc::ptr_eq(&rt_resolver.state, &rt_cloned.state));
+        assert!(format!("{rt_cloned:?}").contains("192.0.2.1:53"));
+
+        let sys_resolver = DnsResolver::builder()
+            .config(DnsConfig::from_name_servers([udp]))
+            .build()
+            .unwrap();
+        assert!(matches!(sys_resolver.state.clock, ResolverClock::System));
+    }
+
     #[cfg(any(feature = "dot", feature = "doh"))]
     #[test]
-    fn with_tls_resets_cache_tracker_and_rotates_endpoint_view_on_static_and_dynamic() {
+    fn builder_with_tls_configures_system_and_runtime_resolvers() {
         let server = NameServer::udp(SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 53))).unwrap();
-        let now = MonoTime::ZERO;
-        let anchor_origin = Instant::now();
-        let name = Name::from_ascii("cached.example.test.").unwrap();
-        let key = CacheKey::new(name.clone(), RecordType::A, CacheScope::Global);
-        let input = PositiveEntryInput {
-            records: vec![Record::new(
-                name,
-                DnsClass::In,
-                60,
-                Rdata::A(Ipv4Addr::new(192, 0, 2, 10)),
-            )],
-            chain_min_ttl: None,
-            meta: CacheEntryMeta {
-                responder: server.addr,
-                trust_negative_responses: true,
-                authenticated_data: false,
-            },
-        };
-        let is_backed_off = |resolver: &DnsResolver| {
-            resolver
-                .state
-                .tracker
-                .with_tracker(|tracker| tracker.is_backed_off(&server, now))
-        };
+        let builder = DnsResolver::builder()
+            .config(DnsConfig::from_name_servers([server.clone()]))
+            .tls(crate::tls::RustlsConnector::with_webpki_roots());
+        let dbg = format!("{builder:?}");
+        assert!(dbg.contains("custom_tls: true"));
 
-        // 1. Cloned Static path: isolates new resolver with empty cache, clean
-        //    tracker, reset timeline, and distinct EndpointView, leaving original untouched.
-        let base = DnsResolver::from_config(DnsConfig::from_name_servers([server.clone()]));
-        assert!(base.state.anchored_timeline().is_none());
-        let _ = base.state.timeline(|| anchor_origin);
-        assert_eq!(
-            base.state.anchored_timeline().map(Timeline::origin),
-            Some(anchor_origin)
-        );
-        let base_view = base.state.system_config.current().view;
-        base.state
-            .cache
-            .insert_positive(key.clone(), input.clone(), now);
-        base.state.cache.with_cache(|cache| {
-            cache.insert_zone_trust(
-                &CacheScope::Global,
-                &[crate::dns::dnssec::VerifiedZoneUpdate {
-                    zone: Name::root(),
-                    class: DnsClass::In,
-                    trust: crate::dns::dnssec::ZoneTrust::Insecure {
-                        reason: crate::dns::dnssec::InsecureReason::NoTrustAnchor,
-                        ttl: 300,
-                    },
-                }],
-                now,
-                UnixTime::from_secs(1_700_000_000),
-            );
-        });
-        base.state.tracker.record_failure(&server, now);
-        assert_eq!(base.state.cache.len(), 1);
-        assert_eq!(
-            base.state.cache.with_cache(|cache| cache.zone_trust_len()),
-            1
-        );
-        assert!(is_backed_off(&base));
+        let sys = builder.build().unwrap();
+        assert!(matches!(sys.state.clock, ResolverClock::System));
+        assert!(format!("{sys:?}").contains("192.0.2.1:53"));
 
-        let cloned_with_tls = base
-            .clone()
-            .with_tls(crate::tls::RustlsConnector::with_webpki_roots());
-        assert!(!Arc::ptr_eq(&base.state, &cloned_with_tls.state));
-        assert_eq!(cloned_with_tls.state.cache.len(), 0);
-        assert_eq!(
-            cloned_with_tls
-                .state
-                .cache
-                .with_cache(|cache| cache.zone_trust_len()),
-            0
-        );
-        assert!(!is_backed_off(&cloned_with_tls));
-        assert!(
-            cloned_with_tls.state.anchored_timeline().is_none(),
-            "cloned with_tls must reset lazy timeline anchor"
-        );
-        assert_ne!(
-            cloned_with_tls.state.system_config.current().view,
-            base_view
-        );
-        assert_eq!(cloned_with_tls.state.system_config.current().generation, 0);
-        // Original retains prior cache, tracker, pool, timeline, and EndpointView state.
-        assert_eq!(base.state.cache.len(), 1);
-        assert!(is_backed_off(&base));
-        assert_eq!(
-            base.state.anchored_timeline().map(Timeline::origin),
-            Some(anchor_origin)
-        );
-        assert_eq!(base.state.system_config.current().view, base_view);
-        assert!(!Arc::ptr_eq(&cloned_with_tls.state.pool, &base.state.pool));
-        assert!(!Arc::ptr_eq(
-            &cloned_with_tls.state.mdns_interfaces,
-            &base.state.mdns_interfaces
-        ));
-
-        // 2. Unique/owned Static Arc path: also resets cache/tracker/pool/timeline and rotates EndpointView.
-        let unique = DnsResolver::from_config(DnsConfig::from_name_servers([server.clone()]));
-        let _ = unique.state.timeline(|| anchor_origin);
-        assert!(unique.state.anchored_timeline().is_some());
-        let unique_view = unique.state.system_config.current().view;
-        let unique_pool = Arc::clone(&unique.state.pool);
-        let unique_mdns_if = Arc::clone(&unique.state.mdns_interfaces);
-        unique.state.cache.insert_positive(key, input, now);
-        unique.state.cache.with_cache(|cache| {
-            cache.insert_zone_trust(
-                &CacheScope::Global,
-                &[crate::dns::dnssec::VerifiedZoneUpdate {
-                    zone: Name::root(),
-                    class: DnsClass::In,
-                    trust: crate::dns::dnssec::ZoneTrust::Insecure {
-                        reason: crate::dns::dnssec::InsecureReason::NoTrustAnchor,
-                        ttl: 300,
-                    },
-                }],
-                now,
-                UnixTime::from_secs(1_700_000_000),
-            );
-        });
-        unique.state.tracker.record_failure(&server, now);
-        assert_eq!(unique.state.cache.len(), 1);
-        assert_eq!(
-            unique
-                .state
-                .cache
-                .with_cache(|cache| cache.zone_trust_len()),
-            1
-        );
-        assert!(is_backed_off(&unique));
-
-        let updated = unique.with_tls(crate::tls::RustlsConnector::with_webpki_roots());
-        assert_eq!(updated.state.cache.len(), 0);
-        assert_eq!(
-            updated
-                .state
-                .cache
-                .with_cache(|cache| cache.zone_trust_len()),
-            0
-        );
-        assert!(!is_backed_off(&updated));
-        assert!(
-            updated.state.anchored_timeline().is_none(),
-            "owned with_tls must reset lazy timeline anchor"
-        );
-        assert!(!Arc::ptr_eq(&updated.state.pool, &unique_pool));
-        assert!(!Arc::ptr_eq(
-            &updated.state.mdns_interfaces,
-            &unique_mdns_if
-        ));
-        assert_ne!(updated.state.system_config.current().view, unique_view);
-        assert_eq!(updated.state.system_config.current().generation, 0);
-        assert!(format!("{updated:?}").contains("192.0.2.1:53"));
-
-        // 3. Dynamic (`from_system`) path: starts unanchored, and both cloned
-        //    and owned `with_tls` reset timeline, rotate EndpointView, and isolate pool.
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "netbsd",
-            target_os = "dragonfly"
-        ))]
-        {
-            let sys_base = DnsResolver::from_system().unwrap();
-            assert!(sys_base.state.anchored_timeline().is_none());
-            let _ = sys_base.state.timeline(|| anchor_origin);
-            let sys_base_view = sys_base.state.system_config.current().view;
-            let sys_base_pool = Arc::clone(&sys_base.state.pool);
-            let sys_base_mdns_if = Arc::clone(&sys_base.state.mdns_interfaces);
-            let sys_cloned = sys_base
-                .clone()
-                .with_tls(crate::tls::RustlsConnector::with_webpki_roots());
-            assert!(sys_cloned.state.anchored_timeline().is_none());
-            assert_ne!(sys_cloned.state.system_config.current().view, sys_base_view);
-            assert!(!Arc::ptr_eq(&sys_cloned.state.pool, &sys_base_pool));
-            assert!(!Arc::ptr_eq(
-                &sys_cloned.state.mdns_interfaces,
-                &sys_base_mdns_if
-            ));
-            assert_eq!(sys_cloned.state.system_config.current().generation, 0);
-            assert_eq!(sys_base.state.system_config.current().view, sys_base_view);
-            assert_eq!(
-                sys_base.state.anchored_timeline().map(Timeline::origin),
-                Some(anchor_origin)
-            );
-
-            let sys_owned = sys_base.with_tls(crate::tls::RustlsConnector::with_webpki_roots());
-            assert!(sys_owned.state.anchored_timeline().is_none());
-            assert_ne!(sys_owned.state.system_config.current().view, sys_base_view);
-            assert!(!Arc::ptr_eq(&sys_owned.state.pool, &sys_base_pool));
-            assert!(!Arc::ptr_eq(&sys_owned.state.pool, &sys_cloned.state.pool));
-            assert!(!Arc::ptr_eq(
-                &sys_owned.state.mdns_interfaces,
-                &sys_base_mdns_if
-            ));
-            assert!(!Arc::ptr_eq(
-                &sys_owned.state.mdns_interfaces,
-                &sys_cloned.state.mdns_interfaces
-            ));
-            assert_ne!(
-                sys_owned.state.system_config.current().view,
-                sys_cloned.state.system_config.current().view
-            );
-            assert_eq!(sys_owned.state.system_config.current().generation, 0);
-        }
+        let rt: DnsResolver<FakeRuntime> = DnsResolver::builder()
+            .config(DnsConfig::from_name_servers([server]))
+            .tls(crate::tls::RustlsConnector::with_webpki_roots())
+            .build_for_runtime()
+            .unwrap();
+        assert!(rt.state.anchored_timeline().is_none());
+        assert!(format!("{rt:?}").contains("192.0.2.1:53"));
     }
 
     #[test]
@@ -626,6 +815,10 @@ mod tests {
         {
             let resolver = res.expect("system DnsResolver should construct on desktop/server OS");
             assert!(format!("{resolver:?}").contains("DnsResolver"));
+            let rt_resolver = DnsResolver::builder()
+                .build_for_runtime::<FakeRuntime>()
+                .expect("runtime-bound system DnsResolver should construct lazily outside runtime");
+            assert!(rt_resolver.state.anchored_timeline().is_none());
         }
         #[cfg(not(any(
             target_os = "macos",

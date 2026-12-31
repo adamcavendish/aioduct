@@ -960,6 +960,54 @@ fn enter_context<T>(f: impl FnOnce(&FakeHandle) -> T) -> T {
     f(&handle)
 }
 
+/// Poll `future` to completion while waiting on external OS I/O or off-executor
+/// worker threads without auto-advancing the active `FakeRuntime` virtual
+/// clock.
+#[cfg(feature = "dns")]
+pub(crate) fn poll_external_io<F: Future>(future: F) -> F::Output {
+    struct Signal {
+        ready: std::sync::Mutex<bool>,
+        condvar: std::sync::Condvar,
+    }
+    impl Wake for Signal {
+        fn wake(self: Arc<Self>) {
+            *self.ready.lock().unwrap() = true;
+            self.condvar.notify_one();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            *self.ready.lock().unwrap() = true;
+            self.condvar.notify_one();
+        }
+    }
+
+    let signal = Arc::new(Signal {
+        ready: std::sync::Mutex::new(false),
+        condvar: std::sync::Condvar::new(),
+    });
+    let waker = Waker::from(Arc::clone(&signal));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        *signal.ready.lock().unwrap() = false;
+        if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+            return output;
+        }
+        let mut ready = signal.ready.lock().unwrap();
+        while !*ready {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .expect("external I/O future did not complete within 5s");
+            let (guard, timeout) = signal.condvar.wait_timeout(ready, remaining).unwrap();
+            ready = guard;
+            assert!(
+                !timeout.timed_out() || *ready,
+                "external I/O future timed out waiting for external wakeup"
+            );
+        }
+    }
+}
+
 fn block_on_active_or_new<F: Future>(future: F) -> Result<F::Output, AioductError> {
     if let Some(ctx) = try_current_context() {
         if ctx.polling_task.get() {

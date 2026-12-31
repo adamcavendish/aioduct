@@ -4,8 +4,9 @@
 //! Three layers avoid unnecessary reference counting:
 //! - [`MonoClock`]: `Copy` anchored clock paired with its owning timeline.
 //! - [`OnceMonoClock`]: inline lazily-anchored clock with zero internal `Arc`,
-//!   embedded directly inside already-`Arc`-backed store interiors (`HttpCache`,
-//!   `HstsStore`, `RateLimiter`, `BandwidthLimiter`).
+//!   embedded directly inside already-`Arc`-backed store and resolver interiors
+//!   (`HttpCache`, `HstsStore`, `RateLimiter`, `BandwidthLimiter`,
+//!   `DnsResolver`).
 //! - [`LazyMonoClock`]: cheaply cloneable handle sharing one [`OnceMonoClock`]
 //!   across independently cloned client and pool components (`HttpEngineCore`,
 //!   `ConnectionPool`, `Scheduler`, `Discovery`).
@@ -331,9 +332,10 @@ enum OnceMonoClockInner {
 
 /// Inline lazily-anchored monotonic clock with zero internal `Arc`.
 ///
-/// Embed inside already-`Arc`-backed store interiors (`HttpCache`, `HstsStore`,
-/// `RateLimiter`, `BandwidthLimiter`) so builders can construct stores outside
-/// an entered runtime context without paying a second `Arc` allocation.
+/// Embed inside already-`Arc`-backed store and resolver interiors
+/// (`HttpCache`, `HstsStore`, `RateLimiter`, `BandwidthLimiter`,
+/// `DnsResolver`) so builders can construct them outside an entered runtime
+/// context without paying a second `Arc` allocation.
 pub(crate) struct OnceMonoClock {
     inner: OnceMonoClockInner,
 }
@@ -442,6 +444,63 @@ impl OnceMonoClock {
                     },
                 }
             }
+        }
+    }
+
+    /// Resolve (lazily anchoring on first call with a single clock sample) to
+    /// a `Copy` [`MonoClock`], its underlying [`Timeline`] when backed by a
+    /// platform clock, and the initial [`MonoTime`] sampled during resolution.
+    #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn resolve_with_timeline(&self) -> (MonoClock, Option<Timeline>, MonoTime) {
+        match &self.inner {
+            OnceMonoClockInner::Fixed(clock) => {
+                let (timeline, sample) = match clock.inner {
+                    MonoClockInner::System { timeline } => {
+                        (Some(timeline), timeline.at(Instant::now()))
+                    }
+                    MonoClockInner::Runtime { timeline, now, .. } => {
+                        (Some(timeline), timeline.at(now()))
+                    }
+                    #[cfg(any(test, feature = "__fuzz"))]
+                    MonoClockInner::Virtual { now } => (None, now()),
+                };
+                (*clock, timeline, sample)
+            }
+            OnceMonoClockInner::LazyRuntime {
+                timeline,
+                now,
+                #[cfg(debug_assertions)]
+                runtime_type,
+            } => {
+                let instant = (*now)();
+                let timeline = *timeline.get_or_init(|| Timeline::new(instant));
+                let clock = MonoClock {
+                    inner: MonoClockInner::Runtime {
+                        timeline,
+                        now: *now,
+                        #[cfg(debug_assertions)]
+                        runtime_type: *runtime_type,
+                    },
+                };
+                (clock, Some(timeline), timeline.at(instant))
+            }
+        }
+    }
+
+    /// Return the anchored [`Timeline`] if initialized, without forcing lazy
+    /// initialization.
+    #[cfg(all(test, feature = "dns", not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn anchored_timeline(&self) -> Option<Timeline> {
+        match &self.inner {
+            OnceMonoClockInner::Fixed(clock) => match clock.inner {
+                MonoClockInner::System { timeline } | MonoClockInner::Runtime { timeline, .. } => {
+                    Some(timeline)
+                }
+                MonoClockInner::Virtual { .. } => None,
+            },
+            OnceMonoClockInner::LazyRuntime { timeline, .. } => timeline.get().copied(),
         }
     }
 

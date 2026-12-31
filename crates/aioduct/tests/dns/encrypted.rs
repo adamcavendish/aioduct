@@ -304,7 +304,11 @@ macro_rules! dot_contract_mod {
                     .with_timeout(Duration::from_secs(3))
                     .with_attempts(1)
                     .with_cache_max_entries(0);
-                let resolver = DnsResolver::from_config(cfg).with_tls(server.trusted_connector());
+                let resolver = DnsResolver::builder()
+                    .config(cfg)
+                    .tls(server.trusted_connector())
+                    .build()
+                    .unwrap();
 
                 let no_alpn_cfg = DnsConfig::from_name_servers([NameServer::dot(
                     no_alpn_server.addr(),
@@ -315,8 +319,11 @@ macro_rules! dot_contract_mod {
                 .with_timeout(Duration::from_secs(3))
                 .with_attempts(1)
                 .with_cache_max_entries(0);
-                let no_alpn_resolver = DnsResolver::from_config(no_alpn_cfg)
-                    .with_tls(no_alpn_server.trusted_connector());
+                let no_alpn_resolver = DnsResolver::builder()
+                    .config(no_alpn_cfg)
+                    .tls(no_alpn_server.trusted_connector())
+                    .build()
+                    .unwrap();
 
                 $runtime::block_on(async {
                     // Dual-stack A + AAAA (including split-chunk DoT frame).
@@ -493,8 +500,11 @@ macro_rules! dot_contract_mod {
                     .with_timeout(Duration::from_secs(3))
                     .with_attempts(1)
                     .with_cache_max_entries(0);
-                    let wrong_sni = DnsResolver::from_config(wrong_sni_cfg)
-                        .with_tls(server.trusted_connector());
+                    let wrong_sni = DnsResolver::builder()
+                        .config(wrong_sni_cfg)
+                        .tls(server.trusted_connector())
+                        .build()
+                        .unwrap();
                     let wrong_sni_err = wrong_sni
                         .resolve(
                             ResolveRequest::new("secure.dot.test.", 443)
@@ -525,8 +535,11 @@ macro_rules! dot_contract_mod {
                     .with_timeout(Duration::from_secs(3))
                     .with_attempts(1)
                     .with_cache_max_entries(0);
-                    let wrong_alpn_resolver = DnsResolver::from_config(wrong_alpn_cfg)
-                        .with_tls(wrong_alpn.trusted_connector());
+                    let wrong_alpn_resolver = DnsResolver::builder()
+                        .config(wrong_alpn_cfg)
+                        .tls(wrong_alpn.trusted_connector())
+                        .build()
+                        .unwrap();
                     let wrong_alpn_err = wrong_alpn_resolver
                         .resolve(
                             ResolveRequest::new("secure.dot.test.", 443)
@@ -559,7 +572,11 @@ macro_rules! dot_contract_mod {
                         aioduct::tls::Certificate::from_der(tc_dot.cert_der().to_vec()),
                         aioduct::tls::Certificate::from_der(healthy_dot.cert_der().to_vec()),
                     ]);
-                    let failover = DnsResolver::from_config(failover_cfg).with_tls(combined_tls);
+                    let failover = DnsResolver::builder()
+                        .config(failover_cfg)
+                        .tls(combined_tls)
+                        .build()
+                        .unwrap();
                     let addrs = failover
                         .resolve(
                             ResolveRequest::new("tc-failover.dot.test.", 443)
@@ -597,7 +614,7 @@ macro_rules! dot_contract_mod {
 
                 $runtime::block_on(async {
                     // Zero-length frame rejected.
-                    let zero_err = DnsResolver::from_config(
+                    let zero_err = DnsResolver::builder().config(
                         DnsConfig::from_name_servers([NameServer::dot(
                             zero_len.addr(),
                             "bad.dot.test",
@@ -607,8 +624,7 @@ macro_rules! dot_contract_mod {
                         .with_timeout(Duration::from_secs(2))
                         .with_attempts(1)
                         .with_cache_max_entries(0),
-                    )
-                    .with_tls(zero_len.trusted_connector())
+                    ).tls(zero_len.trusted_connector()).build().unwrap()
                     .resolve(
                         ResolveRequest::new("zero.dot.test.", 443)
                             .with_address_family(AddressFamily::Ipv4Only),
@@ -627,7 +643,7 @@ macro_rules! dot_contract_mod {
                     assert_eq!(zero_len.queries().len(), 1);
 
                     // Mid-frame premature EOF rejected.
-                    let eof_err = DnsResolver::from_config(
+                    let eof_err = DnsResolver::builder().config(
                         DnsConfig::from_name_servers([NameServer::dot(
                             mid_eof.addr(),
                             "eof.dot.test",
@@ -637,8 +653,7 @@ macro_rules! dot_contract_mod {
                         .with_timeout(Duration::from_secs(2))
                         .with_attempts(1)
                         .with_cache_max_entries(0),
-                    )
-                    .with_tls(mid_eof.trusted_connector())
+                    ).tls(mid_eof.trusted_connector()).build().unwrap()
                     .resolve(
                         ResolveRequest::new("eof.dot.test.", 443)
                             .with_address_family(AddressFamily::Ipv4Only),
@@ -658,7 +673,7 @@ macro_rules! dot_contract_mod {
 
                     // Stalled TLS handshake bounded by overall deadline.
                     let hs_start = Instant::now();
-                    let hs_err = DnsResolver::from_config(
+                    let hs_err = DnsResolver::builder().config(
                         DnsConfig::from_name_servers([NameServer::dot(
                             stalled_hs.addr(),
                             "slow.dot.test",
@@ -668,8 +683,7 @@ macro_rules! dot_contract_mod {
                         .with_timeout(Duration::from_secs(5))
                         .with_attempts(1)
                         .with_cache_max_entries(0),
-                    )
-                    .with_tls(stalled_hs.trusted_connector())
+                    ).tls(stalled_hs.trusted_connector()).build().unwrap()
                     .resolve(
                         ResolveRequest::new("hang-hs.dot.test.", 443)
                             .with_address_family(AddressFamily::Ipv4Only)
@@ -684,7 +698,7 @@ macro_rules! dot_contract_mod {
                     // Stalled DNS reply after TLS handshake bounded by attempt timeout.
                     let reply_queries_before = stalled_reply.queries().len();
                     let reply_start = Instant::now();
-                    let reply_err = DnsResolver::from_config(
+                    let reply_err = DnsResolver::builder().config(
                         DnsConfig::from_name_servers([NameServer::dot(
                             stalled_reply.addr(),
                             "silent.dot.test",
@@ -694,8 +708,7 @@ macro_rules! dot_contract_mod {
                         .with_timeout(Duration::from_millis(250))
                         .with_attempts(1)
                         .with_cache_max_entries(0),
-                    )
-                    .with_tls(stalled_reply.trusted_connector())
+                    ).tls(stalled_reply.trusted_connector()).build().unwrap()
                     .resolve(
                         ResolveRequest::new("hang-reply.dot.test.", 443)
                             .with_address_family(AddressFamily::Ipv4Only),
@@ -767,7 +780,7 @@ macro_rules! dot_contract_mod {
                         }
                     });
 
-                let resolver = DnsResolver::from_config(
+                let resolver = DnsResolver::builder().config(
                     DnsConfig::from_name_servers([NameServer::dot(
                         dot.addr(),
                         "resolver.dot.test",
@@ -776,8 +789,7 @@ macro_rules! dot_contract_mod {
                     .with_lookup_order([LookupSource::Dns])
                     .with_timeout(Duration::from_secs(3))
                     .with_attempts(1),
-                )
-                .with_tls(dot.trusted_connector());
+                ).tls(dot.trusted_connector()).build().unwrap();
 
                 let client = Client::builder()
                     .resolver(resolver)
@@ -840,7 +852,7 @@ macro_rules! dot_contract_mod {
                         _ => MockReply::nxdomain_with_soa("dot.test.", 30),
                     });
 
-                let resolver = DnsResolver::from_config(
+                let resolver = DnsResolver::builder().config(
                     DnsConfig::from_name_servers([NameServer::dot(
                         server.addr(),
                         "pipe.dot.test",
@@ -850,8 +862,7 @@ macro_rules! dot_contract_mod {
                     .with_timeout(Duration::from_secs(3))
                     .with_attempts(1)
                     .with_cache_max_entries(0),
-                )
-                .with_tls(server.trusted_connector());
+                ).tls(server.trusted_connector()).build().unwrap();
 
                 $runtime::block_on(async {
                     // 1. Out-of-order pipelined dual-stack discovery over 1 TLS connection:
@@ -961,7 +972,7 @@ macro_rules! dot_contract_mod {
                             _ => MockReply::nxdomain_with_soa("oneshot.test.", 30),
                         },
                     );
-                    let one_shot_resolver = DnsResolver::from_config(
+                    let one_shot_resolver = DnsResolver::builder().config(
                         DnsConfig::from_name_servers([NameServer::dot(
                             one_shot.addr(),
                             "oneshot.dot.test",
@@ -971,8 +982,7 @@ macro_rules! dot_contract_mod {
                         .with_timeout(Duration::from_secs(3))
                         .with_attempts(1)
                         .with_cache_max_entries(0),
-                    )
-                    .with_tls(one_shot.trusted_connector());
+                    ).tls(one_shot.trusted_connector()).build().unwrap();
 
                     let dual = one_shot_resolver
                         .resolve(
@@ -1133,16 +1143,15 @@ macro_rules! doh_contract_mod {
                 assert!(h2_ns.is_doh());
                 assert_eq!(h2_ns.doh_endpoint_url(), Some(h2_url));
 
-                let h2_resolver = DnsResolver::from_config(
+                let h2_resolver = DnsResolver::builder().config(
                     DnsConfig::from_name_servers([h2_ns])
                         .with_lookup_order([LookupSource::Dns])
                         .with_timeout(Duration::from_secs(3))
                         .with_attempts(1)
                         .with_cache_max_entries(64),
-                )
-                .with_tls(h2_server.trusted_connector());
+                ).tls(h2_server.trusted_connector()).build().unwrap();
 
-                let h1_resolver = DnsResolver::from_config(
+                let h1_resolver = DnsResolver::builder().config(
                     DnsConfig::from_name_servers([NameServer::doh(
                         h1_server.addr(),
                         "https://doh1.example.test/dns-query",
@@ -1152,10 +1161,9 @@ macro_rules! doh_contract_mod {
                     .with_timeout(Duration::from_secs(3))
                     .with_attempts(1)
                     .with_cache_max_entries(0),
-                )
-                .with_tls(h1_server.trusted_connector());
+                ).tls(h1_server.trusted_connector()).build().unwrap();
 
-                let no_alpn_resolver = DnsResolver::from_config(
+                let no_alpn_resolver = DnsResolver::builder().config(
                     DnsConfig::from_name_servers([NameServer::doh(
                         no_alpn_server.addr(),
                         "https://noalpn.doh.test/dns-query",
@@ -1165,8 +1173,7 @@ macro_rules! doh_contract_mod {
                     .with_timeout(Duration::from_secs(3))
                     .with_attempts(1)
                     .with_cache_max_entries(0),
-                )
-                .with_tls(no_alpn_server.trusted_connector());
+                ).tls(no_alpn_server.trusted_connector()).build().unwrap();
 
                 $runtime::block_on(async {
                     // 1. Streaming endpoint discovery over HTTP/2 verifies Age=40 reduces 100s TTL to ~60s.
@@ -1372,7 +1379,7 @@ macro_rules! doh_contract_mod {
                     assert!(server.requests().is_empty());
 
                     // 2. Wrong SNI hostname rejected.
-                    let wrong_sni = DnsResolver::from_config(
+                    let wrong_sni = DnsResolver::builder().config(
                         DnsConfig::from_name_servers([NameServer::doh(
                             server.addr(),
                             "https://wrong.example.test/dns-query",
@@ -1382,8 +1389,7 @@ macro_rules! doh_contract_mod {
                         .with_timeout(Duration::from_secs(3))
                         .with_attempts(1)
                         .with_cache_max_entries(0),
-                    )
-                    .with_tls(server.trusted_connector());
+                    ).tls(server.trusted_connector()).build().unwrap();
                     let wrong_sni_err = wrong_sni
                         .resolve(
                             ResolveRequest::new("secure.doh.test.", 443)
@@ -1404,7 +1410,7 @@ macro_rules! doh_contract_mod {
                     assert!(server.requests().is_empty());
 
                     // 3. Wrong ALPN (`dot`) rejected.
-                    let bad_alpn = DnsResolver::from_config(
+                    let bad_alpn = DnsResolver::builder().config(
                         DnsConfig::from_name_servers([NameServer::doh(
                             wrong_alpn.addr(),
                             "https://doh.example.test/dns-query",
@@ -1414,8 +1420,7 @@ macro_rules! doh_contract_mod {
                         .with_timeout(Duration::from_secs(3))
                         .with_attempts(1)
                         .with_cache_max_entries(0),
-                    )
-                    .with_tls(wrong_alpn.trusted_connector());
+                    ).tls(wrong_alpn.trusted_connector()).build().unwrap();
                     let bad_alpn_err = bad_alpn
                         .resolve(
                             ResolveRequest::new("secure.doh.test.", 443)
@@ -1436,7 +1441,7 @@ macro_rules! doh_contract_mod {
                     assert!(wrong_alpn.requests().is_empty());
 
                     // 4. 302 redirect rejected without contacting trap URL.
-                    let redir_resolver = DnsResolver::from_config(
+                    let redir_resolver = DnsResolver::builder().config(
                         DnsConfig::from_name_servers([NameServer::doh(
                             redirect_server.addr(),
                             "https://redir.doh.test/dns-query",
@@ -1446,8 +1451,7 @@ macro_rules! doh_contract_mod {
                         .with_timeout(Duration::from_secs(3))
                         .with_attempts(1)
                         .with_cache_max_entries(0),
-                    )
-                    .with_tls(redirect_server.trusted_connector());
+                    ).tls(redirect_server.trusted_connector()).build().unwrap();
                     let redir_err = redir_resolver
                         .resolve(
                             ResolveRequest::new("redir.doh.test.", 443)
@@ -1520,7 +1524,7 @@ macro_rules! doh_contract_mod {
 
                 let stalled_hs = MockDohServer::spawn_stalled_handshake(&["slow.doh.test"]);
 
-                let h1_resolver = DnsResolver::from_config(
+                let h1_resolver = DnsResolver::builder().config(
                     DnsConfig::from_name_servers([NameServer::doh(
                         bad_h1.addr(),
                         "https://hard.doh.test/dns-query",
@@ -1530,10 +1534,9 @@ macro_rules! doh_contract_mod {
                     .with_timeout(Duration::from_secs(3))
                     .with_attempts(1)
                     .with_cache_max_entries(0),
-                )
-                .with_tls(bad_h1.trusted_connector());
+                ).tls(bad_h1.trusted_connector()).build().unwrap();
 
-                let h2_resolver = DnsResolver::from_config(
+                let h2_resolver = DnsResolver::builder().config(
                     DnsConfig::from_name_servers([NameServer::doh(
                         huge_h2.addr(),
                         "https://huge-h2.doh.test/dns-query",
@@ -1543,8 +1546,7 @@ macro_rules! doh_contract_mod {
                     .with_timeout(Duration::from_secs(3))
                     .with_attempts(1)
                     .with_cache_max_entries(0),
-                )
-                .with_tls(huge_h2.trusted_connector());
+                ).tls(huge_h2.trusted_connector()).build().unwrap();
 
                 $runtime::block_on(async {
                     for (host, expected_cause) in [
@@ -1596,7 +1598,7 @@ macro_rules! doh_contract_mod {
                         aioduct::tls::Certificate::from_der(bad_h1.cert_der().to_vec()),
                         aioduct::tls::Certificate::from_der(huge_h2.cert_der().to_vec()),
                     ]);
-                    let failover_resolver = DnsResolver::from_config(
+                    let failover_resolver = DnsResolver::builder().config(
                         DnsConfig::from_name_servers([
                             NameServer::doh(bad_h1.addr(), "https://hard.doh.test/dns-query")
                                 .unwrap(),
@@ -1607,8 +1609,7 @@ macro_rules! doh_contract_mod {
                         .with_timeout(Duration::from_secs(3))
                         .with_attempts(1)
                         .with_cache_max_entries(0),
-                    )
-                    .with_tls(failover_tls);
+                    ).tls(failover_tls).build().unwrap();
                     let failover_addrs = failover_resolver
                         .resolve(
                             ResolveRequest::new("status503.doh.test.", 443)
@@ -1727,7 +1728,7 @@ macro_rules! doh_contract_mod {
 
                     // Stalled TLS handshake bounded by deadline.
                     let hs_start = Instant::now();
-                    let hs_err = DnsResolver::from_config(
+                    let hs_err = DnsResolver::builder().config(
                         DnsConfig::from_name_servers([NameServer::doh(
                             stalled_hs.addr(),
                             "https://slow.doh.test/dns-query",
@@ -1737,8 +1738,7 @@ macro_rules! doh_contract_mod {
                         .with_timeout(Duration::from_secs(5))
                         .with_attempts(1)
                         .with_cache_max_entries(0),
-                    )
-                    .with_tls(stalled_hs.trusted_connector())
+                    ).tls(stalled_hs.trusted_connector()).build().unwrap()
                     .resolve(
                         ResolveRequest::new("hang-hs.doh.test.", 443)
                             .with_address_family(AddressFamily::Ipv4Only)
@@ -1812,7 +1812,7 @@ macro_rules! doh_contract_mod {
                     },
                 );
 
-                let resolver = DnsResolver::from_config(
+                let resolver = DnsResolver::builder().config(
                     DnsConfig::from_name_servers([NameServer::doh(
                         doh.addr(),
                         "https://resolver.doh.test/dns-query",
@@ -1821,8 +1821,7 @@ macro_rules! doh_contract_mod {
                     .with_lookup_order([LookupSource::Dns])
                     .with_timeout(Duration::from_secs(3))
                     .with_attempts(1),
-                )
-                .with_tls(doh.trusted_connector());
+                ).tls(doh.trusted_connector()).build().unwrap();
 
                 let client = Client::builder()
                     .resolver(resolver)
@@ -2004,7 +2003,7 @@ macro_rules! doh_contract_mod {
                 );
 
                 let make_resolver = |server: &MockDohServer, host: &str| {
-                    DnsResolver::from_config(
+                    DnsResolver::builder().config(
                         DnsConfig::from_name_servers([NameServer::doh(
                             server.addr(),
                             format!("https://{host}/dns-query"),
@@ -2014,8 +2013,7 @@ macro_rules! doh_contract_mod {
                         .with_timeout(Duration::from_secs(3))
                         .with_attempts(1)
                         .with_cache_max_entries(0),
-                    )
-                    .with_tls(server.trusted_connector())
+                    ).tls(server.trusted_connector()).build().unwrap()
                 };
 
                 let h2_resolver = make_resolver(&h2_server, "mux.doh.test");
@@ -2311,7 +2309,7 @@ mod blocking_encrypted {
                             ("hang.blocking-dot.test.", _) => MockReply::drop_silently(),
                             _ => MockReply::nxdomain_with_soa("blocking-dot.test.", 60),
                         });
-                    let resolver = DnsResolver::from_config(
+                    let resolver = DnsResolver::builder().config(
                         DnsConfig::from_name_servers([NameServer::dot(
                             dot.addr(),
                             "blocking.dot.test",
@@ -2321,8 +2319,7 @@ mod blocking_encrypted {
                         .with_timeout(Duration::from_secs(3))
                         .with_attempts(1)
                         .with_cache_max_entries(0),
-                    )
-                    .with_tls(dot.trusted_connector());
+                    ).tls(dot.trusted_connector()).build().unwrap();
 
                     // Session 1: resolves cleanly, then cancels a stalled DoT lookup via timeout.
                     let session1 = aioduct::$blocking_client::new(
@@ -2433,7 +2430,7 @@ mod blocking_encrypted {
                             )),
                         },
                     );
-                    let resolver = DnsResolver::from_config(
+                    let resolver = DnsResolver::builder().config(
                         DnsConfig::from_name_servers([NameServer::doh(
                             doh.addr(),
                             "https://blocking.doh.test/dns-query",
@@ -2443,8 +2440,7 @@ mod blocking_encrypted {
                         .with_timeout(Duration::from_secs(3))
                         .with_attempts(1)
                         .with_cache_max_entries(0),
-                    )
-                    .with_tls(doh.trusted_connector());
+                    ).tls(doh.trusted_connector()).build().unwrap();
 
                     // Session 1: resolves over H2, cancels a stalled H2 lookup, then drops.
                     let session1 = aioduct::$blocking_client::new(
@@ -2754,16 +2750,19 @@ mod custom_runtime_encrypted {
                     _ => MockReply::nxdomain_with_soa("custom.test.", 30),
                 }
             });
-            let resolver = DnsResolver::from_config(
-                DnsConfig::from_name_servers([
-                    NameServer::dot(dot.addr(), "custom.dot.test").unwrap()
-                ])
-                .with_lookup_order([LookupSource::Dns])
-                .with_timeout(Duration::from_secs(3))
-                .with_attempts(1)
-                .with_cache_max_entries(0),
-            )
-            .with_tls(dot.trusted_connector());
+            let resolver = DnsResolver::builder()
+                .config(
+                    DnsConfig::from_name_servers([
+                        NameServer::dot(dot.addr(), "custom.dot.test").unwrap()
+                    ])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0),
+                )
+                .tls(dot.trusted_connector())
+                .build()
+                .unwrap();
 
             for _ in 0..2 {
                 let send_addrs = CustomSendRuntime::block_on(
@@ -2853,18 +2852,21 @@ mod custom_runtime_encrypted {
                     _ => MockReply::nxdomain_with_soa("custom.dot.", 30),
                 },
             );
-            let dot_oneshot_resolver = DnsResolver::from_config(
-                DnsConfig::from_name_servers([NameServer::dot(
-                    dot_oneshot.addr(),
-                    "oneshot.custom.dot",
+            let dot_oneshot_resolver = DnsResolver::builder()
+                .config(
+                    DnsConfig::from_name_servers([NameServer::dot(
+                        dot_oneshot.addr(),
+                        "oneshot.custom.dot",
+                    )
+                    .unwrap()])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0),
                 )
-                .unwrap()])
-                .with_lookup_order([LookupSource::Dns])
-                .with_timeout(Duration::from_secs(3))
-                .with_attempts(1)
-                .with_cache_max_entries(0),
-            )
-            .with_tls(dot_oneshot.trusted_connector());
+                .tls(dot_oneshot.trusted_connector())
+                .build()
+                .unwrap();
             for _ in 0..2 {
                 let addrs = CustomSendRuntime::block_on(
                     dot_oneshot_resolver
@@ -2917,18 +2919,21 @@ mod custom_runtime_encrypted {
                         _ => MockDohReply::ok(MockReply::nxdomain_with_soa("custom.test.", 30)),
                     }
                 });
-                let resolver = DnsResolver::from_config(
-                    DnsConfig::from_name_servers([NameServer::doh(
-                        doh.addr(),
-                        "https://custom.doh.test/dns-query",
+                let resolver = DnsResolver::builder()
+                    .config(
+                        DnsConfig::from_name_servers([NameServer::doh(
+                            doh.addr(),
+                            "https://custom.doh.test/dns-query",
+                        )
+                        .unwrap()])
+                        .with_lookup_order([LookupSource::Dns])
+                        .with_timeout(Duration::from_secs(3))
+                        .with_attempts(1)
+                        .with_cache_max_entries(0),
                     )
-                    .unwrap()])
-                    .with_lookup_order([LookupSource::Dns])
-                    .with_timeout(Duration::from_secs(3))
-                    .with_attempts(1)
-                    .with_cache_max_entries(0),
-                )
-                .with_tls(doh.trusted_connector());
+                    .tls(doh.trusted_connector())
+                    .build()
+                    .unwrap();
 
                 for _ in 0..2 {
                     let send_addrs = CustomSendRuntime::block_on(

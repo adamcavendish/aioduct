@@ -978,19 +978,18 @@ where
     last_used: MonoTime,
 }
 
-#[cfg(any(
-    feature = "tokio",
-    feature = "smol",
-    feature = "compio",
-    test,
-    feature = "__fuzz"
-))]
 impl<S> IdleH1Conn<S>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
     pub(super) fn is_expired(&self, now: MonoTime, idle_timeout: Duration) -> bool {
-        now.saturating_duration_since(self.last_used) >= idle_timeout
+        now.checked_duration_since(self.last_used)
+            .is_none_or(|age| age >= idle_timeout)
+    }
+
+    #[cfg(feature = "doh")]
+    pub(super) fn touch(&mut self, now: MonoTime) {
+        self.last_used = now;
     }
 }
 
@@ -1153,7 +1152,15 @@ where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
 {
     pub(super) fn is_usable(&self, now: MonoTime, idle_timeout: Duration) -> bool {
-        !self.sender.is_closed() && now.saturating_duration_since(self.last_used) < idle_timeout
+        !self.sender.is_closed()
+            && now
+                .checked_duration_since(self.last_used)
+                .is_some_and(|age| age < idle_timeout)
+    }
+
+    #[cfg(feature = "doh")]
+    pub(super) fn touch(&mut self, now: MonoTime) {
+        self.last_used = now;
     }
 }
 

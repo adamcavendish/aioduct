@@ -2605,3 +2605,212 @@ fn build_skips_eager_clock_reads_and_shares_one_timeline_across_core_pool_and_h2
         FakeLocalRuntime::enter(f)
     });
 }
+
+#[cfg(feature = "dns")]
+#[test]
+fn build_inner_wires_runtime_bound_dns_resolver_and_shortcuts() {
+    use crate::dns::driver::LoopbackDnsServer;
+    use crate::dns::{DnsConfig, DnsResolver, LookupSource, NameServer};
+    use crate::runtime::fake::poll_external_io;
+
+    // 60s TTL ensures `SystemClock` assertions never race wall-clock execution
+    // on slow CI runners while `FakeRuntime` advances virtual time instantly.
+    let server = LoopbackDnsServer::start(60, Ipv4Addr::new(192, 0, 2, 55));
+    let cfg = DnsConfig::from_name_servers([NameServer::udp(server.addr()).unwrap()])
+        .with_lookup_order([LookupSource::Dns])
+        .with_timeout(Duration::from_secs(5))
+        .with_attempts(1)
+        .with_cache_max_entries(16);
+
+    // 1. `.dns(cfg)` builds a client-owned runtime-bound `DnsResolver<FakeRuntime>`
+    //    lazily without touching `FakeRuntime::now()` during `.build()`.
+    let engine_shortcut =
+        HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .dns(cfg.clone())
+        .build()
+        .expect("builder with .dns() must build outside FakeRuntime");
+
+    // 2. `.dns_resolver(DnsResolver<FakeRuntime>)` attaches a shared runtime-bound
+    //    resolver (type-checked to match `FakeRuntime`).
+    let shared_rt_dns = DnsResolver::builder()
+        .config(cfg.clone())
+        .build_for_runtime::<FakeRuntime>()
+        .unwrap();
+    let engine_attached =
+        HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .dns_resolver(shared_rt_dns.clone())
+        .build()
+        .expect("builder with .dns_resolver() must build outside FakeRuntime");
+
+    // 3. `.resolver(DnsResolver<SystemClock>)` attaches a cross-runtime SystemClock resolver.
+    let sys_dns = DnsResolver::from_config(cfg.clone());
+    let engine_system =
+        HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+            NoopSendConnector,
+        )
+        .resolver(sys_dns)
+        .build()
+        .expect("builder with .resolver(DnsResolver<SystemClock>) must build");
+
+    // 4. `LocalMode` (`FakeLocalRuntime`) builders support `.dns(cfg)` and
+    //    `.dns_resolver(DnsResolver<FakeLocalRuntime>)` outside `enter(...)`.
+    let local_rt_dns = DnsResolver::builder()
+        .config(cfg.clone())
+        .build_for_runtime::<FakeLocalRuntime>()
+        .unwrap();
+    let local_shortcut =
+        HttpEngineBuilder::<FakeLocalRuntime, LocalNoopConnector, NoopObserver, LocalMode>::new(
+            LocalNoopConnector::default(),
+        )
+        .dns(cfg)
+        .build()
+        .expect("LocalMode builder with .dns() must build outside FakeLocalRuntime");
+    let local_attached =
+        HttpEngineBuilder::<FakeLocalRuntime, LocalNoopConnector, NoopObserver, LocalMode>::new(
+            LocalNoopConnector::default(),
+        )
+        .dns_resolver(local_rt_dns.clone())
+        .build()
+        .expect("LocalMode builder with .dns_resolver() must build outside FakeLocalRuntime");
+
+    // 5. `.dns_from_system()`, `.dns_over_tls()`, and `.dns_over_https()` build
+    //    lazily outside `FakeRuntime::enter` without calling `FakeRuntime::now()`.
+    match HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+        NoopSendConnector,
+    )
+    .dns_from_system()
+    {
+        Ok(builder) => {
+            let engine = builder
+                .build()
+                .expect("builder with .dns_from_system() must build outside FakeRuntime");
+            assert!(engine.core.resolver.is_some());
+        }
+        Err(err) => {
+            assert!(
+                matches!(err, AioductError::Unsupported(_)),
+                "unexpected error from dns_from_system: {err:?}"
+            );
+        }
+    }
+    #[cfg(feature = "dot")]
+    {
+        let dot_engine =
+            HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .dns_over_tls(Ipv4Addr::new(1, 1, 1, 1).into(), "one.one.one.one")
+            .unwrap()
+            .build()
+            .expect("builder with .dns_over_tls() must build outside FakeRuntime");
+        assert!(dot_engine.core.resolver.is_some());
+    }
+    #[cfg(feature = "doh")]
+    {
+        let doh_engine =
+            HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .dns_over_https(Ipv4Addr::new(1, 1, 1, 1).into(), "cloudflare-dns.com")
+            .unwrap()
+            .build()
+            .expect("builder with .dns_over_https() must build outside FakeRuntime");
+        assert!(doh_engine.core.resolver.is_some());
+    }
+
+    FakeRuntime::enter(|rt| {
+        // Check `.dns(cfg)` cache expires with FakeRuntime virtual clock.
+        let r1 = engine_shortcut.core.resolver.as_ref().unwrap();
+        let req = ResolveRequest::new("shortcut.example.test", 443)
+            .with_address_family(AddressFamily::Ipv4Only);
+        let addrs = poll_external_io(r1.resolve(req.clone()).drive::<FakeRuntime>()).unwrap();
+        assert_eq!(addrs, vec!["192.0.2.55:443".parse().unwrap()]);
+        assert_eq!(server.query_count(), 1);
+
+        rt.advance(Duration::from_secs(30));
+        let cached = rt
+            .block_on(r1.resolve(req.clone()).drive::<FakeRuntime>())
+            .unwrap();
+        assert_eq!(cached, vec!["192.0.2.55:443".parse().unwrap()]);
+        assert_eq!(server.query_count(), 1);
+
+        rt.advance(Duration::from_secs(31));
+        let refreshed = poll_external_io(r1.resolve(req).drive::<FakeRuntime>()).unwrap();
+        assert_eq!(refreshed, vec!["192.0.2.55:443".parse().unwrap()]);
+        assert_eq!(server.query_count(), 2);
+
+        // Check `.dns_resolver(shared)` shares cache between engine and direct handle.
+        let r2 = engine_attached.core.resolver.as_ref().unwrap();
+        let shared_req = ResolveRequest::new("shared.example.test", 443)
+            .with_address_family(AddressFamily::Ipv4Only);
+        let addrs2 =
+            poll_external_io(r2.resolve(shared_req.clone()).drive::<FakeRuntime>()).unwrap();
+        assert_eq!(addrs2, vec!["192.0.2.55:443".parse().unwrap()]);
+        assert_eq!(server.query_count(), 3);
+
+        // Direct handle reads the same cache entry before 60s TTL expires.
+        rt.advance(Duration::from_secs(25));
+        let hit = rt
+            .block_on(shared_rt_dns.resolve(shared_req.clone()))
+            .unwrap();
+        assert_eq!(hit, vec!["192.0.2.55:443".parse().unwrap()]);
+        assert_eq!(server.query_count(), 3);
+
+        // Advancing past 60s expires it for both.
+        rt.advance(Duration::from_secs(36));
+        let miss = poll_external_io(shared_rt_dns.resolve(shared_req)).unwrap();
+        assert_eq!(miss, vec!["192.0.2.55:443".parse().unwrap()]);
+        assert_eq!(server.query_count(), 4);
+
+        // Check `.resolver(DnsResolver<SystemClock>)` is NOT expired by FakeRuntime jumps.
+        let r3 = engine_system.core.resolver.as_ref().unwrap();
+        let sys_req = ResolveRequest::new("system.example.test", 443)
+            .with_address_family(AddressFamily::Ipv4Only);
+        let addrs3 = poll_external_io(r3.resolve(sys_req.clone()).drive::<FakeRuntime>()).unwrap();
+        assert_eq!(addrs3, vec!["192.0.2.55:443".parse().unwrap()]);
+        assert_eq!(server.query_count(), 5);
+
+        rt.advance(Duration::from_secs(120));
+        let still_cached = rt
+            .block_on(r3.resolve(sys_req).drive::<FakeRuntime>())
+            .unwrap();
+        assert_eq!(still_cached, vec!["192.0.2.55:443".parse().unwrap()]);
+        assert_eq!(server.query_count(), 5);
+    });
+
+    FakeLocalRuntime::enter(|rt| {
+        let lr1 = local_shortcut.core.resolver.as_ref().unwrap();
+        let req1 = ResolveRequest::new("local-shortcut.example.test", 443)
+            .with_address_family(AddressFamily::Ipv4Only);
+        let addrs =
+            poll_external_io(lr1.resolve(req1.clone()).drive::<FakeLocalRuntime>()).unwrap();
+        assert_eq!(addrs, vec!["192.0.2.55:443".parse().unwrap()]);
+        assert_eq!(server.query_count(), 6);
+
+        rt.advance(Duration::from_secs(61));
+        let refreshed = poll_external_io(lr1.resolve(req1).drive::<FakeLocalRuntime>()).unwrap();
+        assert_eq!(refreshed, vec!["192.0.2.55:443".parse().unwrap()]);
+        assert_eq!(server.query_count(), 7);
+
+        let lr2 = local_attached.core.resolver.as_ref().unwrap();
+        let req2 = ResolveRequest::new("local-shared.example.test", 443)
+            .with_address_family(AddressFamily::Ipv4Only);
+        let addrs2 =
+            poll_external_io(lr2.resolve(req2.clone()).drive::<FakeLocalRuntime>()).unwrap();
+        assert_eq!(addrs2, vec!["192.0.2.55:443".parse().unwrap()]);
+        assert_eq!(server.query_count(), 8);
+
+        let cached = rt.block_on(local_rt_dns.resolve(req2.clone())).unwrap();
+        assert_eq!(cached, vec!["192.0.2.55:443".parse().unwrap()]);
+        assert_eq!(server.query_count(), 8);
+
+        rt.advance(Duration::from_secs(61));
+        let miss = poll_external_io(local_rt_dns.resolve(req2)).unwrap();
+        assert_eq!(miss, vec!["192.0.2.55:443".parse().unwrap()]);
+        assert_eq!(server.query_count(), 9);
+    });
+}

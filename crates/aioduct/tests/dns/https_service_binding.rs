@@ -2711,7 +2711,11 @@ macro_rules! https_service_binding_suite {
                         .with_timeout(Duration::from_secs(3))
                         .with_attempts(1)
                         .with_cache_max_entries(0);
-                    let resolver = DnsResolver::from_config(cfg).with_tls(dot.trusted_connector());
+                    let resolver = DnsResolver::builder()
+                        .config(cfg)
+                        .tls(dot.trusted_connector())
+                        .build()
+                        .unwrap();
 
                     $runtime::block_on(async {
                         let client = Client::builder()
@@ -2794,7 +2798,11 @@ macro_rules! https_service_binding_suite {
                     .with_timeout(Duration::from_secs(2))
                     .with_attempts(1)
                     .with_cache_max_entries(0);
-                    let resolver = DnsResolver::from_config(cfg).with_tls(dot.trusted_connector());
+                    let resolver = DnsResolver::builder()
+                        .config(cfg)
+                        .tls(dot.trusted_connector())
+                        .build()
+                        .unwrap();
 
                     $runtime::block_on(async {
                         let client = Client::builder()
@@ -2860,7 +2868,11 @@ macro_rules! https_service_binding_suite {
                     .with_timeout(Duration::from_secs(2))
                     .with_attempts(1)
                     .with_cache_max_entries(0);
-                    let resolver = DnsResolver::from_config(cfg).with_tls(dot.trusted_connector());
+                    let resolver = DnsResolver::builder()
+                        .config(cfg)
+                        .tls(dot.trusted_connector())
+                        .build()
+                        .unwrap();
 
                     $runtime::block_on(async {
                         let client = Client::builder()
@@ -2938,7 +2950,11 @@ macro_rules! https_service_binding_suite {
                     .with_timeout(Duration::from_secs(3))
                     .with_attempts(1)
                     .with_cache_max_entries(0);
-                    let resolver = DnsResolver::from_config(cfg).with_tls(dot.trusted_connector());
+                    let resolver = DnsResolver::builder()
+                        .config(cfg)
+                        .tls(dot.trusted_connector())
+                        .build()
+                        .unwrap();
 
                     $runtime::block_on(async {
                         let client = Client::builder()
@@ -3017,8 +3033,11 @@ macro_rules! https_service_binding_suite {
                     .with_timeout(Duration::from_secs(3))
                     .with_attempts(1)
                     .with_cache_max_entries(0);
-                    let dot_resolver =
-                        DnsResolver::from_config(cfg).with_tls(dot.trusted_connector());
+                    let dot_resolver = DnsResolver::builder()
+                        .config(cfg)
+                        .tls(dot.trusted_connector())
+                        .build()
+                        .unwrap();
                     // Secondary resolver fails both TYPE65 (Unsupported) and A/AAAA
                     // (AddrNotAvailable); FallbackResolver must preserve the primary
                     // protected DoT SERVFAIL so both stages fail closed.
@@ -3114,7 +3133,11 @@ macro_rules! https_service_binding_suite {
                         .with_timeout(Duration::from_millis(200))
                         .with_attempts(1)
                         .with_cache_max_entries(0);
-                    let resolver = DnsResolver::from_config(cfg).with_tls(dot.trusted_connector());
+                    let resolver = DnsResolver::builder()
+                        .config(cfg)
+                        .tls(dot.trusted_connector())
+                        .build()
+                        .unwrap();
 
                     $runtime::block_on(async {
                         let client = Client::builder()
@@ -3200,8 +3223,11 @@ macro_rules! https_service_binding_suite {
                     .with_timeout(Duration::from_secs(3))
                     .with_attempts(1)
                     .with_cache_max_entries(0);
-                    let dot_resolver =
-                        DnsResolver::from_config(dot_cfg).with_tls(dot.trusted_connector());
+                    let dot_resolver = DnsResolver::builder()
+                        .config(dot_cfg)
+                        .tls(dot.trusted_connector())
+                        .build()
+                        .unwrap();
 
                     let udp_cfg = DnsConfig::from_name_servers([
                         NameServer::udp(udp.addr()).unwrap(),
@@ -3294,8 +3320,11 @@ macro_rules! https_service_binding_suite {
                     .with_timeout(Duration::from_secs(3))
                     .with_attempts(1)
                     .with_cache_max_entries(0);
-                    let resolver =
-                        DnsResolver::from_config(cfg).with_tls(route_dot.trusted_connector());
+                    let resolver = DnsResolver::builder()
+                        .config(cfg)
+                        .tls(route_dot.trusted_connector())
+                        .build()
+                        .unwrap();
 
                     $runtime::block_on(async {
                         let client = Client::builder()

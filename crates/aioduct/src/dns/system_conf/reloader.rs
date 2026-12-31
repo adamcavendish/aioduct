@@ -5,12 +5,13 @@
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 
 use super::{ReloadOutcome, ReloadStamp, reload_system_conf_if_changed};
 use crate::AioductError;
+use crate::core::time::MonoTime;
 pub(crate) use crate::dns::config::CurrentSystemConfig;
 use crate::dns::config::SystemConfigSnapshot;
 use crate::runtime::EndpointView;
@@ -45,7 +46,7 @@ struct SystemConfigState {
     snapshot: Arc<SystemConfigSnapshot>,
     view: EndpointView,
     generation: u64,
-    last_checked: Option<Instant>,
+    last_checked: Option<MonoTime>,
     stamp: Option<ReloadStamp>,
     reload_in_flight: bool,
 }
@@ -59,10 +60,11 @@ impl SystemConfigState {
         }
     }
 
-    fn apply_outcome(&mut self, now: Instant, outcome: Result<ReloadOutcome, AioductError>) {
-        if self.last_checked.is_none_or(|prev| now > prev) {
-            self.last_checked = Some(now);
-        }
+    fn apply_outcome(&mut self, now: MonoTime, outcome: Result<ReloadOutcome, AioductError>) {
+        // Reloads are strictly single-flight, so stamping `now` unconditionally
+        // tracks monotonic progress while also allowing a backward virtual-clock
+        // step to re-anchor `last_checked` instead of thrashing on every lookup.
+        self.last_checked = Some(now);
         match outcome {
             #[cfg(any(
                 all(
@@ -108,7 +110,7 @@ impl InFlightGuard {
 
     fn finish_at(
         &mut self,
-        now: Instant,
+        now: MonoTime,
         outcome: Option<Result<ReloadOutcome, AioductError>>,
     ) -> CurrentSystemConfig {
         let mut guard = self.state.lock();
@@ -123,7 +125,7 @@ impl InFlightGuard {
     #[cfg(test)]
     fn finish(
         mut self,
-        now: Instant,
+        now: MonoTime,
         outcome: Result<ReloadOutcome, AioductError>,
     ) -> CurrentSystemConfig {
         self.finish_at(now, Some(outcome))
@@ -150,14 +152,14 @@ impl Drop for InFlightGuard {
 /// OS call has actually exited.
 struct PendingReloadCompletion {
     guard: InFlightGuard,
-    started_at: Instant,
+    started_at: MonoTime,
     outcome: Option<Result<ReloadOutcome, AioductError>>,
 }
 
 impl PendingReloadCompletion {
     const fn new(
         guard: InFlightGuard,
-        started_at: Instant,
+        started_at: MonoTime,
         outcome: Result<ReloadOutcome, AioductError>,
     ) -> Self {
         Self {
@@ -167,7 +169,7 @@ impl PendingReloadCompletion {
         }
     }
 
-    fn finish(mut self, completed_at: Instant) -> CurrentSystemConfig {
+    fn finish(mut self, completed_at: MonoTime) -> CurrentSystemConfig {
         self.guard.finish_at(completed_at, self.outcome.take())
     }
 }
@@ -185,6 +187,7 @@ enum ReloadAction {
     RunReload {
         prev_stamp: Option<ReloadStamp>,
         guard: InFlightGuard,
+        started_at: MonoTime,
     },
 }
 
@@ -200,11 +203,16 @@ impl DynamicSystemConfig {
         self.state.lock().current()
     }
 
-    fn begin_reload(&self, now: Instant) -> ReloadAction {
+    fn begin_reload(&self, now_fn: impl FnOnce() -> MonoTime) -> ReloadAction {
         let mut guard = self.state.lock();
         if guard.snapshot.config.options.no_reload || guard.reload_in_flight {
             return ReloadAction::UseCurrent(guard.current());
         }
+        // Sample the clock while holding `self.state` so concurrent reload
+        // completions establish strict happens-before ordering for
+        // `checked_duration_since` (preventing false double-reloads under
+        // multi-threaded preemption while still reloading on backward clock steps).
+        let now = now_fn();
         let fast_policy_reload = guard
             .stamp
             .as_ref()
@@ -227,6 +235,7 @@ impl DynamicSystemConfig {
             return ReloadAction::RunReload {
                 prev_stamp,
                 guard: InFlightGuard::new(Arc::clone(&self.state)),
+                started_at: now,
             };
         };
         //= references/rfc/rfc6724.txt#section-8
@@ -240,7 +249,10 @@ impl DynamicSystemConfig {
         } else {
             self.reload_interval
         };
-        if now.saturating_duration_since(last_checked) < effective_interval {
+        if now
+            .checked_duration_since(last_checked)
+            .is_some_and(|elapsed| elapsed < effective_interval)
+        {
             return ReloadAction::UseCurrent(guard.current());
         }
         guard.reload_in_flight = true;
@@ -250,6 +262,7 @@ impl DynamicSystemConfig {
         ReloadAction::RunReload {
             prev_stamp,
             guard: InFlightGuard::new(Arc::clone(&self.state)),
+            started_at: now,
         }
     }
 }
@@ -307,48 +320,37 @@ impl SystemConfig {
         })
     }
 
-    /// Forks this configuration onto a fresh [`EndpointView`] and reset
-    /// generation (`0`), isolating future reloads and endpoint discovery views
-    /// from the original configuration (used by `DnsResolver::with_tls`).
-    #[cfg(any(feature = "dot", feature = "doh", test))]
-    pub(crate) fn fork_with_new_view(&self) -> Self {
-        match self {
-            Self::Static(current) => Self::Static(CurrentSystemConfig {
-                snapshot: Arc::clone(&current.snapshot),
-                view: EndpointView::new(),
-                generation: 0,
-            }),
-            Self::Dynamic(dynamic) => {
-                let guard = dynamic.state.lock();
-                let forked = SystemConfigState {
-                    snapshot: Arc::clone(&guard.snapshot),
-                    view: EndpointView::new(),
-                    generation: 0,
-                    // Reset reload throttle alongside the resolver's reset
-                    // timeline so a forked resolver driven on another runtime
-                    // clock never suppresses OS config reloads.
-                    last_checked: None,
-                    stamp: guard.stamp.clone(),
-                    reload_in_flight: false,
-                };
-                drop(guard);
-                Self::Dynamic(Arc::new(DynamicSystemConfig {
-                    state: Arc::new(Mutex::new(forked)),
-                    loader: Arc::clone(&dynamic.loader),
-                    reload_interval: dynamic.reload_interval,
-                }))
-            }
-        }
+    #[cfg(test)]
+    fn from_loader(loader: Arc<dyn SystemConfLoader>, now: MonoTime) -> Result<Self, AioductError> {
+        Self::from_loader_with_initial(loader, Some(now))
     }
 
-    #[cfg(test)]
-    fn from_loader(loader: Arc<dyn SystemConfLoader>, now: Instant) -> Result<Self, AioductError> {
-        Self::from_loader_with_initial(loader, Some(now))
+    #[cfg(all(test, feature = "dns"))]
+    pub(crate) fn from_fn_loader_for_test<F>(loader: F) -> Result<Self, AioductError>
+    where
+        F: Fn(Option<&ReloadStamp>) -> Result<ReloadOutcome, AioductError> + Send + Sync + 'static,
+    {
+        struct FnLoader<F>(F);
+        impl<F> SystemConfLoader for FnLoader<F>
+        where
+            F: Fn(Option<&ReloadStamp>) -> Result<ReloadOutcome, AioductError>
+                + Send
+                + Sync
+                + 'static,
+        {
+            fn reload_if_changed(
+                &self,
+                prev_stamp: Option<&ReloadStamp>,
+            ) -> Result<ReloadOutcome, AioductError> {
+                (self.0)(prev_stamp)
+            }
+        }
+        Self::from_loader_with_initial(Arc::new(FnLoader(loader)), None)
     }
 
     fn from_loader_with_initial(
         loader: Arc<dyn SystemConfLoader>,
-        last_checked: Option<Instant>,
+        last_checked: Option<MonoTime>,
     ) -> Result<Self, AioductError> {
         let (snapshot, stamp) = match loader.reload_if_changed(None)? {
             ReloadOutcome::Updated { snapshot, stamp } => (Arc::from(snapshot), Some(stamp)),
@@ -419,15 +421,19 @@ impl SystemConfig {
     /// executors must call [`Self::reload_if_needed`] instead so filesystem and
     /// OS calls never block an async worker thread.
     #[cfg(test)]
-    pub(crate) fn reload_sync_if_needed(&self, now: Instant) -> CurrentSystemConfig {
+    pub(crate) fn reload_sync_if_needed(&self, now: MonoTime) -> CurrentSystemConfig {
         let Self::Dynamic(dynamic) = self else {
             return self.current();
         };
-        match dynamic.begin_reload(now) {
+        match dynamic.begin_reload(|| now) {
             ReloadAction::UseCurrent(current) => current,
-            ReloadAction::RunReload { prev_stamp, guard } => {
+            ReloadAction::RunReload {
+                prev_stamp,
+                guard,
+                started_at,
+            } => {
                 let outcome = dynamic.loader.reload_if_changed(prev_stamp.as_ref());
-                guard.finish(now, outcome)
+                guard.finish(started_at, outcome)
             }
         }
     }
@@ -450,15 +456,18 @@ impl SystemConfig {
     /// `started_at` before clearing `reload_in_flight`.
     pub(crate) async fn reload_if_needed(
         &self,
-        now_fn: impl Fn() -> Instant,
+        now_fn: impl Fn() -> MonoTime,
     ) -> CurrentSystemConfig {
         let Self::Dynamic(dynamic) = self else {
             return self.current();
         };
-        let started_at = now_fn();
-        match dynamic.begin_reload(started_at) {
+        match dynamic.begin_reload(&now_fn) {
             ReloadAction::UseCurrent(current) => current,
-            ReloadAction::RunReload { prev_stamp, guard } => {
+            ReloadAction::RunReload {
+                prev_stamp,
+                guard,
+                started_at,
+            } => {
                 let loader = Arc::clone(&dynamic.loader);
                 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
                 {
@@ -557,7 +566,7 @@ mod tests {
 
     #[test]
     fn enforces_minimum_reload_interval_and_rate_limits_checks() {
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let loader = SequenceLoader::new(vec![
             updated(snapshot_with_ns("1.1.1.1:53")),
             updated(snapshot_with_ns("8.8.8.8:53")),
@@ -576,13 +585,13 @@ mod tests {
         assert_eq!(initial.generation, 0);
 
         // Before 5s elapses, no reload runs.
-        let before = cfg.reload_sync_if_needed(t0 + Duration::from_secs(4));
+        let before = cfg.reload_sync_if_needed(t0.saturating_add(Duration::from_secs(4)));
         assert_eq!(loader.call_count(), 1);
         assert_eq!(before.generation, 0);
         assert_eq!(before.view, initial.view);
 
         // At 5s, reload runs and rotates EndpointView + increments generation.
-        let after = cfg.reload_sync_if_needed(t0 + Duration::from_secs(5));
+        let after = cfg.reload_sync_if_needed(t0.saturating_add(Duration::from_secs(5)));
         assert_eq!(loader.call_count(), 2);
         assert_eq!(after.generation, 1);
         assert_ne!(after.view, initial.view);
@@ -594,7 +603,7 @@ mod tests {
 
     #[test]
     fn rotates_endpoint_view_on_domain_route_change_only_not_hosts_or_options() {
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let base = snapshot_with_ns("1.1.1.1:53");
 
         let mut hosts_only = base.clone();
@@ -620,7 +629,8 @@ mod tests {
         let initial = cfg.current();
 
         // Hosts + options update refreshes snapshot WITHOUT rotating EndpointView.
-        let after_hosts_update = cfg.reload_sync_if_needed(t0 + Duration::from_secs(5));
+        let after_hosts_update =
+            cfg.reload_sync_if_needed(t0.saturating_add(Duration::from_secs(5)));
         assert_eq!(after_hosts_update.generation, 0);
         assert_eq!(after_hosts_update.view, initial.view);
         assert!(
@@ -633,7 +643,8 @@ mod tests {
         assert_eq!(after_hosts_update.snapshot.config.options.ndots, 5);
 
         // DomainRoute change rotates EndpointView and bumps generation.
-        let after_route_change = cfg.reload_sync_if_needed(t0 + Duration::from_secs(10));
+        let after_route_change =
+            cfg.reload_sync_if_needed(t0.saturating_add(Duration::from_secs(10)));
         assert_eq!(after_route_change.generation, 1);
         assert_ne!(after_route_change.view, initial.view);
         assert_eq!(after_route_change.snapshot.config.domain_routes.len(), 1);
@@ -641,7 +652,7 @@ mod tests {
 
     #[test]
     fn honors_no_reload_and_preserves_snapshot_on_transient_errors() {
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let mut no_reload_snap = snapshot_with_ns("1.1.1.1:53");
         no_reload_snap.config.options.no_reload = true;
 
@@ -651,7 +662,7 @@ mod tests {
         ]);
         let cfg = SystemConfig::from_loader(Arc::clone(&loader) as Arc<dyn SystemConfLoader>, t0)
             .unwrap();
-        let after = cfg.reload_sync_if_needed(t0 + Duration::from_secs(60));
+        let after = cfg.reload_sync_if_needed(t0.saturating_add(Duration::from_secs(60)));
         assert_eq!(loader.call_count(), 1);
         assert_eq!(
             after.snapshot.config.name_servers,
@@ -670,7 +681,7 @@ mod tests {
             SystemConfig::from_loader(Arc::clone(&err_loader) as Arc<dyn SystemConfLoader>, t0)
                 .unwrap();
         let before = err_cfg.current();
-        let after_err = err_cfg.reload_sync_if_needed(t0 + Duration::from_secs(10));
+        let after_err = err_cfg.reload_sync_if_needed(t0.saturating_add(Duration::from_secs(10)));
         assert_eq!(after_err.generation, before.generation);
         assert_eq!(after_err.view, before.view);
         assert_eq!(after_err.snapshot, before.snapshot);
@@ -719,13 +730,13 @@ mod tests {
             hosts: hosts.clone(),
             reads: AtomicUsize::new(0),
         });
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let cfg = SystemConfig::from_loader(Arc::clone(&loader) as Arc<dyn SystemConfLoader>, t0)
             .unwrap();
         assert_eq!(loader.reads.load(Ordering::SeqCst), 1);
 
         // Unchanged metadata skips re-reading the files.
-        let unchanged = cfg.reload_sync_if_needed(t0 + Duration::from_secs(5));
+        let unchanged = cfg.reload_sync_if_needed(t0.saturating_add(Duration::from_secs(5)));
         assert_eq!(loader.reads.load(Ordering::SeqCst), 1);
         assert_eq!(unchanged.generation, 0);
 
@@ -735,7 +746,7 @@ mod tests {
         fs::write(&tmp_resolv, "nameserver 8.8.8.8\n").unwrap();
         fs::rename(&tmp_resolv, &resolv).unwrap();
 
-        let updated = cfg.reload_sync_if_needed(t0 + Duration::from_secs(10));
+        let updated = cfg.reload_sync_if_needed(t0.saturating_add(Duration::from_secs(10)));
         assert_eq!(loader.reads.load(Ordering::SeqCst), 2);
         assert_eq!(updated.generation, 1);
         assert_ne!(updated.view, unchanged.view);
@@ -754,13 +765,13 @@ mod tests {
             },
             ..SystemConfigSnapshot::default()
         };
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let cfg =
             SystemConfig::from_snapshot(snap.clone()).with_reload_interval(Duration::from_secs(1));
         assert!(matches!(cfg, SystemConfig::Static(_)));
         assert_eq!(cfg.reload_interval(), DEFAULT_RELOAD_INTERVAL);
         let initial = cfg.current();
-        let after = cfg.reload_sync_if_needed(t0 + Duration::from_secs(60));
+        let after = cfg.reload_sync_if_needed(t0.saturating_add(Duration::from_secs(60)));
         assert_eq!(after.generation, 0);
         assert_eq!(after.view, initial.view);
         assert_eq!(*after.snapshot, snap);
@@ -780,20 +791,12 @@ mod tests {
             }
             std::task::Poll::Pending => panic!("Static reload_if_needed must complete immediately"),
         }
-
-        // `fork_with_new_view` allocates a distinct EndpointView while sharing the snapshot.
-        let forked = cfg.fork_with_new_view();
-        assert!(matches!(forked, SystemConfig::Static(_)));
-        let forked_cur = forked.current();
-        assert_ne!(forked_cur.view, initial.view);
-        assert_eq!(forked_cur.generation, 0);
-        assert!(Arc::ptr_eq(&forked_cur.snapshot, &initial.snapshot));
     }
 
     #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn async_reload_runs_off_executor_and_rotates_view_on_tokio() {
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let loader = SequenceLoader::new(vec![
             updated(snapshot_with_ns("1.1.1.1:53")),
             updated(snapshot_with_ns("10.0.0.53:53")),
@@ -801,7 +804,9 @@ mod tests {
         let cfg = SystemConfig::from_loader(Arc::clone(&loader) as Arc<dyn SystemConfLoader>, t0)
             .unwrap();
         let before = cfg.current();
-        let after = cfg.reload_if_needed(|| t0 + Duration::from_secs(5)).await;
+        let after = cfg
+            .reload_if_needed(|| t0.saturating_add(Duration::from_secs(5)))
+            .await;
         assert_eq!(after.generation, 1);
         assert_ne!(after.view, before.view);
         assert_eq!(
@@ -814,7 +819,7 @@ mod tests {
     #[test]
     fn async_reload_runs_off_executor_on_smol() {
         smol::block_on(async {
-            let t0 = Instant::now();
+            let t0 = MonoTime::ZERO;
             let loader = SequenceLoader::new(vec![
                 updated(snapshot_with_ns("1.1.1.1:53")),
                 updated(snapshot_with_ns("9.9.9.9:53")),
@@ -823,7 +828,9 @@ mod tests {
                 SystemConfig::from_loader(Arc::clone(&loader) as Arc<dyn SystemConfLoader>, t0)
                     .unwrap();
             let before = cfg.current();
-            let after = cfg.reload_if_needed(|| t0 + Duration::from_secs(5)).await;
+            let after = cfg
+                .reload_if_needed(|| t0.saturating_add(Duration::from_secs(5)))
+                .await;
             assert_eq!(after.generation, 1);
             assert_ne!(after.view, before.view);
         });
@@ -833,7 +840,7 @@ mod tests {
     #[test]
     fn async_reload_runs_off_executor_on_compio() {
         compio_runtime::Runtime::new().unwrap().block_on(async {
-            let t0 = Instant::now();
+            let t0 = MonoTime::ZERO;
             let loader = SequenceLoader::new(vec![
                 updated(snapshot_with_ns("1.1.1.1:53")),
                 updated(snapshot_with_ns("8.8.4.4:53")),
@@ -842,7 +849,9 @@ mod tests {
                 SystemConfig::from_loader(Arc::clone(&loader) as Arc<dyn SystemConfLoader>, t0)
                     .unwrap();
             let before = cfg.current();
-            let after = cfg.reload_if_needed(|| t0 + Duration::from_secs(5)).await;
+            let after = cfg
+                .reload_if_needed(|| t0.saturating_add(Duration::from_secs(5)))
+                .await;
             assert_eq!(after.generation, 1);
             assert_ne!(after.view, before.view);
         });
@@ -850,6 +859,9 @@ mod tests {
 
     #[test]
     fn slow_reload_stamps_completion_time_and_dropping_future_clears_in_flight() {
+        use std::time::Instant;
+
+        use crate::core::time::Timeline;
         use crate::runtime::RuntimeCompletion;
         use crate::runtime::fake::FakeRuntime;
 
@@ -886,7 +898,9 @@ mod tests {
         //    `FakeRuntime` thread (never touching thread-local `FakeRuntime::now`
         //    on the OS reload worker thread).
         FakeRuntime::enter(|rt| {
-            let t0 = FakeRuntime::now();
+            let timeline = Timeline::new(FakeRuntime::now());
+            let now_mono = || timeline.at(FakeRuntime::now());
+            let t0 = now_mono();
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let loader = Arc::new(GatedLoader {
@@ -903,7 +917,7 @@ mod tests {
 
             // Advance 5s to start reload at `t0 + 5s`.
             rt.advance(Duration::from_secs(5));
-            let mut fut = std::pin::pin!(cfg.reload_if_needed(FakeRuntime::now));
+            let mut fut = std::pin::pin!(cfg.reload_if_needed(now_mono));
             let waker = std::task::Waker::noop();
             let mut cx = std::task::Context::from_waker(waker);
             assert!(matches!(
@@ -918,8 +932,8 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .expect("blocking reload worker should start");
             rt.advance(Duration::from_secs(3));
-            let completed_at = FakeRuntime::now();
-            assert_eq!(completed_at, t0 + Duration::from_secs(8));
+            let completed_at = now_mono();
+            assert_eq!(completed_at, t0.saturating_add(Duration::from_secs(8)));
 
             // Release the worker and poll `fut` to completion on the FakeRuntime thread.
             let _ = release_tx.send(());
@@ -949,19 +963,19 @@ mod tests {
             // At `t0 + 10s` (+5s after start, but only +2s after completion),
             // reload MUST NOT run yet.
             rt.advance(Duration::from_secs(2));
-            let still_fresh = cfg.reload_sync_if_needed(FakeRuntime::now());
+            let still_fresh = cfg.reload_sync_if_needed(now_mono());
             assert_eq!(loader.calls.load(Ordering::SeqCst), 2);
             assert_eq!(still_fresh.generation, 1);
 
             // At `t0 + 12s` (+4s after completion), still within reload_interval.
             rt.advance(Duration::from_secs(2));
-            let still_fresh2 = cfg.reload_sync_if_needed(FakeRuntime::now());
+            let still_fresh2 = cfg.reload_sync_if_needed(now_mono());
             assert_eq!(loader.calls.load(Ordering::SeqCst), 2);
             assert_eq!(still_fresh2.generation, 1);
 
             // At `t0 + 13s` (+5s after completion), next reload fires!
             rt.advance(Duration::from_secs(1));
-            let next_reload = cfg.reload_sync_if_needed(FakeRuntime::now());
+            let next_reload = cfg.reload_sync_if_needed(now_mono());
             assert_eq!(loader.calls.load(Ordering::SeqCst), 3);
             assert_eq!(next_reload.generation, 2);
             assert_eq!(
@@ -976,7 +990,9 @@ mod tests {
         //    at `started_at` (never calling `FakeRuntime::now()` off-thread) and
         //    clears `reload_in_flight` once the OS call actually exits.
         FakeRuntime::enter(|rt| {
-            let t0 = FakeRuntime::now();
+            let timeline = Timeline::new(FakeRuntime::now());
+            let now_mono = || timeline.at(FakeRuntime::now());
+            let t0 = now_mono();
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let (release_tx, release_rx) = std::sync::mpsc::channel();
             let loader = Arc::new(GatedLoader {
@@ -992,8 +1008,8 @@ mod tests {
             };
 
             rt.advance(Duration::from_secs(5));
-            let started_at = FakeRuntime::now();
-            let mut fut = Box::pin(cfg.reload_if_needed(FakeRuntime::now));
+            let started_at = now_mono();
+            let mut fut = Box::pin(cfg.reload_if_needed(now_mono));
             let waker = std::task::Waker::noop();
             let mut cx = std::task::Context::from_waker(waker);
             assert!(matches!(
@@ -1015,7 +1031,7 @@ mod tests {
 
             // A second concurrent reload call (async or sync) must NOT spawn a
             // second OS call while the first worker is still blocked.
-            let mut second_fut = std::pin::pin!(cfg.reload_if_needed(FakeRuntime::now));
+            let mut second_fut = std::pin::pin!(cfg.reload_if_needed(now_mono));
             match std::future::Future::poll(second_fut.as_mut(), &mut cx) {
                 std::task::Poll::Ready(current) => assert_eq!(current.generation, 0),
                 std::task::Poll::Pending => {
@@ -1049,12 +1065,13 @@ mod tests {
             assert_eq!(loader.calls.load(Ordering::SeqCst), 2);
 
             // Before `reload_interval` elapses from `started_at`, no new reload runs.
-            let still_fresh = cfg.reload_sync_if_needed(started_at + Duration::from_secs(4));
+            let still_fresh =
+                cfg.reload_sync_if_needed(started_at.saturating_add(Duration::from_secs(4)));
             assert_eq!(still_fresh.generation, 1);
             assert_eq!(loader.calls.load(Ordering::SeqCst), 2);
 
             // Once `reload_interval` elapses from `started_at`, next reload succeeds.
-            let next = cfg.reload_sync_if_needed(started_at + Duration::from_secs(5));
+            let next = cfg.reload_sync_if_needed(started_at.saturating_add(Duration::from_secs(5)));
             assert_eq!(next.generation, 2);
             assert_eq!(
                 next.snapshot.config.name_servers,
@@ -1072,44 +1089,6 @@ mod tests {
     }
 
     #[test]
-    fn fork_with_new_view_isolates_dynamic_view_and_generation() {
-        let t0 = Instant::now();
-        let loader = SequenceLoader::new(vec![
-            updated(snapshot_with_ns("1.1.1.1:53")),
-            updated(snapshot_with_ns("8.8.8.8:53")),
-            updated(snapshot_with_ns("9.9.9.9:53")),
-        ]);
-        let original =
-            SystemConfig::from_loader(Arc::clone(&loader) as Arc<dyn SystemConfLoader>, t0)
-                .unwrap();
-        let reloaded = original.reload_sync_if_needed(t0 + Duration::from_secs(5));
-        assert_eq!(reloaded.generation, 1);
-
-        let forked = original.fork_with_new_view();
-        let forked_cur = forked.current();
-        assert_ne!(forked_cur.view, reloaded.view);
-        assert_eq!(forked_cur.generation, 0);
-        assert_eq!(
-            forked_cur.snapshot.config.name_servers,
-            reloaded.snapshot.config.name_servers
-        );
-
-        // First check on `forked` re-anchors its reload throttle on the new
-        // clock without triggering an immediate reload (even if that clock is
-        // behind `original`'s last check); once `reload_interval` elapses,
-        // `forked` reloads without mutating `original`'s view or generation.
-        let forked_anchored = forked.reload_sync_if_needed(t0);
-        assert_eq!(forked_anchored.generation, 0);
-        assert_eq!(forked_anchored.view, forked_cur.view);
-
-        let forked_reloaded = forked.reload_sync_if_needed(t0 + Duration::from_secs(5));
-        assert_eq!(forked_reloaded.generation, 1);
-        assert_ne!(forked_reloaded.view, forked_cur.view);
-        assert_eq!(original.current().view, reloaded.view);
-        assert_eq!(original.current().generation, 1);
-    }
-
-    #[test]
     fn lazy_initial_check_anchors_without_immediate_reload_then_reloads_after_interval() {
         let loader = SequenceLoader::new(vec![
             updated(snapshot_with_ns("1.1.1.1:53")),
@@ -1123,20 +1102,20 @@ mod tests {
         .unwrap();
         assert_eq!(loader.call_count(), 1);
 
-        // Even if the runtime clock is far ahead of wall-clock construction,
+        // Even if the runtime clock is far ahead of epoch 0,
         // the first check anchors `last_checked` without triggering a reload.
-        let t_first = Instant::now() + Duration::from_secs(60);
+        let t_first = MonoTime::ZERO.saturating_add(Duration::from_secs(60));
         let first = cfg.reload_sync_if_needed(t_first);
         assert_eq!(first.generation, 0);
         assert_eq!(loader.call_count(), 1);
 
         // Before `reload_interval` elapses from `t_first`, still no reload.
-        let before = cfg.reload_sync_if_needed(t_first + Duration::from_secs(4));
+        let before = cfg.reload_sync_if_needed(t_first.saturating_add(Duration::from_secs(4)));
         assert_eq!(before.generation, 0);
         assert_eq!(loader.call_count(), 1);
 
         // Once `reload_interval` (5s) elapses from `t_first`, reload runs.
-        let after = cfg.reload_sync_if_needed(t_first + Duration::from_secs(5));
+        let after = cfg.reload_sync_if_needed(t_first.saturating_add(Duration::from_secs(5)));
         assert_eq!(after.generation, 1);
         assert_eq!(loader.call_count(), 2);
     }
@@ -1183,7 +1162,7 @@ mod tests {
             nsswitch,
             gai_conf: gai_conf.clone(),
         });
-        let t0 = Instant::now();
+        let t0 = MonoTime::ZERO;
         let cfg = SystemConfig::from_loader(loader as Arc<dyn SystemConfLoader>, t0).unwrap();
         let initial = cfg.current();
         assert_eq!(initial.generation, 0);
@@ -1202,7 +1181,7 @@ mod tests {
         fs::write(&gai_tmp, "reload yes\nprecedence ::ffff:0:0/96 15\n").unwrap();
         fs::rename(&gai_tmp, &gai_conf).unwrap();
 
-        let updated = cfg.reload_sync_if_needed(t0 + Duration::from_secs(1));
+        let updated = cfg.reload_sync_if_needed(t0.saturating_add(Duration::from_secs(1)));
         assert_eq!(updated.generation, 0);
         assert_eq!(updated.view, initial.view);
         assert_eq!(
@@ -1223,7 +1202,7 @@ mod tests {
         fs::write(&resolv_tmp, "nameserver 192.0.2.99\n").unwrap();
         fs::rename(&resolv_tmp, &resolv).unwrap();
         if fs::read(&gai_conf).is_err() {
-            let after_err = cfg.reload_sync_if_needed(t0 + Duration::from_secs(2));
+            let after_err = cfg.reload_sync_if_needed(t0.saturating_add(Duration::from_secs(2)));
             assert_eq!(after_err.generation, 1);
             assert_ne!(after_err.view, initial.view);
             assert_eq!(
@@ -1269,7 +1248,8 @@ mod tests {
         fs::write(&gai_idle_tmp, "reload yes\nprecedence ::ffff:0:0/96 42\n").unwrap();
         fs::rename(&gai_idle_tmp, &gai_conf).unwrap();
 
-        let first_lookup = idle_cfg.reload_sync_if_needed(t0 + Duration::from_secs(60));
+        let first_lookup =
+            idle_cfg.reload_sync_if_needed(t0.saturating_add(Duration::from_secs(60)));
         assert_eq!(
             first_lookup
                 .snapshot
@@ -1284,13 +1264,44 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     #[test]
     fn from_system_smoke_loads_live_config() {
-        let now = Instant::now();
+        let now = MonoTime::ZERO;
         let cfg = SystemConfig::from_system().expect("from_system should load live OS config");
         let cur = cfg.current();
         assert_eq!(cur.generation, 0);
         // Immediate check anchors and does not rotate view.
-        let again = cfg.reload_sync_if_needed(now + Duration::from_secs(1));
+        let again = cfg.reload_sync_if_needed(now.saturating_add(Duration::from_secs(1)));
         assert_eq!(again.generation, 0);
         assert_eq!(again.view, cur.view);
+    }
+
+    #[test]
+    fn backward_clock_step_reloads_once_and_reanchors_throttle() {
+        let t_future = MonoTime::ZERO.saturating_add(Duration::from_secs(60));
+        let t_back = MonoTime::ZERO.saturating_add(Duration::from_secs(10));
+        let loader = SequenceLoader::new(vec![
+            updated(snapshot_with_ns("1.1.1.1:53")),
+            updated(snapshot_with_ns("8.8.8.8:53")),
+            updated(snapshot_with_ns("9.9.9.9:53")),
+        ]);
+        let cfg =
+            SystemConfig::from_loader(Arc::clone(&loader) as Arc<dyn SystemConfLoader>, t_future)
+                .unwrap();
+        assert_eq!(loader.call_count(), 1);
+
+        // Stepping backwards below `last_checked` must trigger a reload and
+        // re-anchor `last_checked` at `t_back` (never suppressing reloads or
+        // thrashing on subsequent checks inside the throttle interval).
+        let reloaded = cfg.reload_sync_if_needed(t_back);
+        assert_eq!(loader.call_count(), 2);
+        assert_eq!(reloaded.generation, 1);
+
+        let throttled = cfg.reload_sync_if_needed(t_back.saturating_add(Duration::from_secs(4)));
+        assert_eq!(loader.call_count(), 2);
+        assert_eq!(throttled.generation, 1);
+
+        let after_interval =
+            cfg.reload_sync_if_needed(t_back.saturating_add(Duration::from_secs(5)));
+        assert_eq!(loader.call_count(), 3);
+        assert_eq!(after_interval.generation, 2);
     }
 }
