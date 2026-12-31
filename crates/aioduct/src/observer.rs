@@ -639,7 +639,7 @@ mod host;
 pub(crate) mod transport;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use connection_owner::{
-    ConnectAttemptObserver, ConnectionObservationOwner, EligibilityChange,
+    ConnectAttemptObserver, ConnectAttemptScope, ConnectionObservationOwner, EligibilityChange,
 };
 #[cfg(feature = "wasi-p2")]
 pub(crate) use host::HostRequestObservation;

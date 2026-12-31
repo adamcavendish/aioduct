@@ -789,7 +789,7 @@ fn pool_entry_points_reject_same_runtime_different_timeline_deadlines_in_debug_b
             let _ = pin!(dials.race::<FakeRuntime, (), _>(
                 &mut active,
                 budget,
-                None::<&crate::observer::ConnectionObservationOwner>,
+                None,
                 |_| {},
                 |_, _| std::future::ready(Ok(())),
                 |_, _, _| {},
@@ -1308,7 +1308,7 @@ fn debug_clock_coherence_rejects_system_and_mismatched_runtimes_on_entry() {
             let _ = pin!(dials.race::<FakeLocalRuntime, (), _>(
                 &mut active,
                 budget,
-                None::<&crate::observer::ConnectionObservationOwner>,
+                None,
                 |_| {},
                 |_, _| std::future::ready(Ok(())),
                 |_, _, _| {},
@@ -1326,7 +1326,7 @@ fn debug_clock_coherence_rejects_system_and_mismatched_runtimes_on_entry() {
                 &mut active,
                 &[],
                 || true,
-                None::<&crate::observer::ConnectionObservationOwner>,
+                None,
                 |_, _| std::future::ready(Ok(())),
                 budget,
             ))

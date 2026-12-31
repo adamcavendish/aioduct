@@ -1,12 +1,12 @@
 //! Two real QUIC peers. Holding an Incoming keeps that handshake pending
 //! without relying on packet loss or a particular loopback latency.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
 use tokio::time::timeout;
 
 use super::*;
-use crate::observer::{
-    ConnectAttempt, ConnectAttemptObserver, ConnectionObservationOwner, TransportKind,
-};
+use crate::observer::{ConnectAttempt, ConnectAttemptObserver, TransportKind};
 use crate::pool::BalancedDial;
 
 struct Pair {
@@ -82,8 +82,8 @@ impl Pair {
         endpoints: &Endpoints,
         addrs: &[SocketAddr],
         deadline: DispatchDeadline,
-        is_current: impl Fn() -> bool,
-        on_quic_complete: impl FnOnce(),
+        is_current: impl Fn() -> bool + Send + Sync,
+        on_quic_complete: impl FnOnce() + Send,
     ) -> Result<Option<H3Acquisition>, AioductError> {
         let TcpAdmission::Dial(mut dials, mut active) = admission else {
             panic!("expected a reserved dial")
@@ -155,8 +155,8 @@ impl Pair {
     async fn dial(
         &self,
         endpoints: &Endpoints,
-        is_current: impl Fn() -> bool,
-        on_quic_complete: impl FnOnce(),
+        is_current: impl Fn() -> bool + Send + Sync,
+        on_quic_complete: impl FnOnce() + Send,
     ) -> Result<Option<Connection>, AioductError> {
         let service = &self.service;
         let admission = acquire::<TokioRuntime, _>(service.pool(), &service.key, service.a).await?;
@@ -338,10 +338,10 @@ async fn tokio_h3_route_loss_cancels_active_and_waiting_candidates() {
         let pair = Pair::new(cap);
         let pool = pair.service.pool();
         let physical = scheduler(pool);
-        let current = Cell::new(true);
+        let current = AtomicBool::new(true);
         let mut dial = pin!(pair.dial(
             pair.endpoints(),
-            || current.get(),
+            || current.load(Ordering::Relaxed),
             || panic!("unexpected winner")
         ));
         assert!(poll(&mut dial).is_pending());
@@ -362,7 +362,7 @@ async fn tokio_h3_route_loss_cancels_active_and_waiting_candidates() {
         .await
         .unwrap();
         assert_eq!(pool.snapshot().connections, cap);
-        current.set(false);
+        current.store(false, Ordering::Relaxed);
         assert!(matches!(poll(&mut dial), Poll::Ready(Ok(None))));
         until(|| pool.snapshot().connections == 0).await;
     }
@@ -372,17 +372,21 @@ async fn tokio_h3_route_loss_cancels_active_and_waiting_candidates() {
 async fn tokio_h3_route_loss_after_quic_prevents_the_first_claim() {
     for cap in [0, 1] {
         let pair = Pair::new(cap);
-        let current = Cell::new(true);
+        let current = AtomicBool::new(true);
         let (result, _peer) = timeout(
             Duration::from_secs(5),
             join(
-                pair.dial(pair.endpoints(), || current.get(), || current.set(false)),
+                pair.dial(
+                    pair.endpoints(),
+                    || current.load(Ordering::Relaxed),
+                    || current.store(false, Ordering::Relaxed),
+                ),
                 async { pair.service.peer.accept().await.unwrap().await },
             ),
         )
         .await
         .unwrap();
-        assert!(!current.get());
+        assert!(!current.load(Ordering::Relaxed));
         assert!(result.unwrap().is_none());
         until(|| pair.service.pool().snapshot().connections == 0).await;
     }
@@ -525,13 +529,13 @@ async fn tokio_h3_incompatible_family_releases_the_only_slot_for_a_compatible_me
 async fn tokio_h3_withdrawal_from_attempt_observer_cancels_before_transport_poll() {
     struct Withdraw<'a> {
         pair: &'a Pair,
-        cancelled: Cell<u32>,
+        cancelled: AtomicU32,
     }
     impl ConnectAttemptObserver for Withdraw<'_> {
         fn connect_attempt_started(&self, attempt: ConnectAttempt) {
             let service = &self.pair.service;
             assert_eq!(attempt.kind, TransportKind::Quic);
-            assert_eq!(attempt.sequence, self.cancelled.get());
+            assert_eq!(attempt.sequence, self.cancelled.load(Ordering::Relaxed));
             if attempt.sequence == 0 {
                 assert_eq!(attempt.remote_addr, service.a.address);
                 service
@@ -544,7 +548,8 @@ async fn tokio_h3_withdrawal_from_attempt_observer_cancels_before_transport_poll
         }
 
         fn connect_attempt_cancelled(&self, attempt: ConnectAttempt) {
-            self.cancelled.set(attempt.sequence + 1);
+            self.cancelled
+                .store(attempt.sequence + 1, Ordering::Relaxed);
         }
 
         fn connect_attempt_succeeded(&self, _: ConnectAttempt) {
@@ -568,7 +573,7 @@ async fn tokio_h3_withdrawal_from_attempt_observer_cancels_before_transport_poll
     };
     let observer = Withdraw {
         pair: &pair,
-        cancelled: Cell::new(0),
+        cancelled: AtomicU32::new(0),
     };
     let result = dials
         .race_quic::<TokioRuntime, (), _>(
@@ -582,7 +587,7 @@ async fn tokio_h3_withdrawal_from_attempt_observer_cancels_before_transport_poll
         .await
         .unwrap();
     assert!(matches!(result, BalancedDial::Reroute));
-    assert_eq!(observer.cancelled.get(), 2);
+    assert_eq!(observer.cancelled.load(Ordering::Relaxed), 2);
     until(|| pool.snapshot().connections == 0).await;
 }
 
@@ -751,7 +756,7 @@ async fn tokio_h3_losing_the_warm_alternative_unblocks_a_staggered_cold_backup()
             &mut active,
             &addresses,
             || true,
-            None::<&ConnectionObservationOwner>,
+            None,
             |ticket, addr| async move {
                 let _ticket = ticket;
                 if addr == pair.b.address {

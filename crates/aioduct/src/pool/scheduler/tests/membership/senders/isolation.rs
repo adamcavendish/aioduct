@@ -8,7 +8,6 @@ use tokio::time::advance;
 use super::balance::{next, reused, scheduler};
 use super::*;
 use crate::PoolLimitKind;
-use crate::observer::ConnectionObservationOwner;
 use crate::pool::scheduler::{Failure, FailureSource};
 use crate::pool::{BalancedDial, TcpFailover};
 
@@ -263,10 +262,10 @@ async fn tokio_recovery_racing_a_new_backup_releases_both_negotiations() {
     };
     pool.publish_members(&key.origin, &[a, b]);
     let result = dials
-        .race::<TokioRuntime, _, _>(
+        .race_send::<TokioRuntime, _, _>(
             &mut active,
             AttemptTimeouts::with_clock(pool.clock(), None, None).start_connection(),
-            None::<&ConnectionObservationOwner>,
+            None,
             |observation| {
                 spawn(observation.run());
             },

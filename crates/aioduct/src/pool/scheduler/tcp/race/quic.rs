@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::task::Poll;
 
 use super::Failure;
@@ -24,6 +24,8 @@ use crate::happy_eyeballs::{self, Attempt};
 use crate::observer::{ConnectAttemptObserver, TransportKind};
 use crate::runtime::RuntimePoll;
 use crate::runtime::transport::DialTicket;
+
+type QuicDialFuture<'a, S> = Pin<Box<dyn Future<Output = Result<S, AioductError>> + Send + 'a>>;
 
 impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
     /// Keep the first handshake alive while a warm fallback is available.
@@ -64,16 +66,40 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
     /// Preserve the chosen generation through QUIC and the subsequent H3
     /// setup. A later re-addition of the same IP cannot win this race.
     pub(crate) async fn race_quic<
+        'a,
         R: RuntimePoll,
-        S,
-        Dial: Future<Output = Result<S, AioductError>>,
+        S: Send + 'static,
+        Dial: Future<Output = Result<S, AioductError>> + Send + 'a,
     >(
         &mut self,
         active: &mut ActiveReservation<B>,
         addrs: &[SocketAddr],
-        is_current: impl Fn() -> bool,
-        observer: Option<&impl ConnectAttemptObserver>,
-        connect: impl Fn(DialTicket, SocketAddr) -> Dial,
+        is_current: impl Fn() -> bool + Send + Sync,
+        observer: Option<&dyn ConnectAttemptObserver>,
+        connect: impl Fn(DialTicket, SocketAddr) -> Dial + Send + Sync + 'a,
+        deadline: DispatchDeadline,
+    ) -> Result<BalancedDial<B, S>, AioductError> {
+        let connect_erased = move |ticket: DialTicket, addr: SocketAddr| {
+            Box::pin(connect(ticket, addr)) as QuicDialFuture<'a, S>
+        };
+        self.race_quic_erased::<R, S>(
+            active,
+            addrs,
+            &is_current,
+            observer,
+            &connect_erased,
+            deadline,
+        )
+        .await
+    }
+
+    async fn race_quic_erased<'cb, 'fut: 'cb, R: RuntimePoll, S: Send + 'static>(
+        &mut self,
+        active: &mut ActiveReservation<B>,
+        addrs: &[SocketAddr],
+        is_current: &'cb (dyn Fn() -> bool + Send + Sync),
+        observer: Option<&dyn ConnectAttemptObserver>,
+        connect: &'cb (dyn Fn(DialTicket, SocketAddr) -> QuicDialFuture<'fut, S> + Send + Sync),
         deadline: DispatchDeadline,
     ) -> Result<BalancedDial<B, S>, AioductError> {
         self.pool.assert_runtime::<R>();
@@ -122,15 +148,13 @@ impl<B: Send + 'static> DialCandidates<PooledConnection<B>> {
         let dials = &*self;
         let eligible = &eligible;
         let within = Some(eligible);
-        let connect = &connect;
-        let is_current = &is_current;
         // Keep the single-address path allocation-free. The race can drop
         // several attempts at once when the entire DNS generation changes.
         let mut first_id = None;
         let mut backups = Vec::new();
         let outcome = {
             let mut failure = None;
-            let race = happy_eyeballs::race_candidates::<R, _, _, _, _, _>(
+            let race = happy_eyeballs::race_candidates_send::<R, _, _, _, _, _>(
                 clock,
                 &order,
                 &mut failure,
