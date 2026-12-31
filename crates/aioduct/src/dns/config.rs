@@ -5,13 +5,36 @@
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use super::addr_select::AddressSelectionPolicy;
-use super::cache::DEFAULT_MAX_ENTRIES;
+use super::cache::{CacheScope, DEFAULT_MAX_ENTRIES};
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+use super::dnssec::{
+    DS_DIGEST_SHA1, DS_DIGEST_SHA256, DS_DIGEST_SHA384, TrustAnchor, TrustAnchorKind,
+    TrustAnchorStore, iana_root_anchors,
+};
 use super::hosts::HostsTable;
 use super::mdns::{MDNS_IPV4_ADDR, is_mdns_name};
 use super::wire::Name;
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+use super::wire::{
+    DNSKEY_FLAG_REVOKE, DNSKEY_FLAG_ZONE, DNSKEY_PROTOCOL_DNSSEC, DnskeyRecord, DsRecord,
+};
 use crate::AioductError;
 use crate::endpoint_discovery::types::EndpointView;
 
@@ -483,6 +506,286 @@ pub enum MdnsPolicy {
     Rfc6762,
 }
 
+/// Policy controlling client-side DNSSEC cryptographic validation
+/// (RFC 4033, RFC 4034, RFC 4035, RFC 5155, RFC 6840, RFC 9276).
+///
+/// Available on native targets when the `dnssec` Cargo feature is enabled
+/// alongside a crypto provider (`rustls-ring` or `rustls-aws-lc-rs`).
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DnssecPolicy {
+    /// Do not perform local DNSSEC cryptographic validation (default).
+    ///
+    /// Preserves existing resolver behavior with zero cryptographic overhead;
+    /// upstream `AD` bits are honored only when [`DnsConfig::with_trust_ad`]
+    /// is explicitly enabled.
+    #[default]
+    Disabled,
+    /// Validate unicast and encrypted DNS responses locally against configured
+    /// trust anchors (built-in IANA Root KSK-2017 and KSK-2024 by default).
+    ///
+    /// Sets EDNS0 `DO=1` and `CD=1` (RFC 4035 §3.2.2) on outbound queries,
+    /// accepts `Secure` answers (marking `authenticated_data = true`) and
+    /// provably `Insecure` answers (unsigned delegations, NSEC3 Opt-Out, or
+    /// unsupported-only algorithms, with `authenticated_data = false`), and
+    /// fails closed on `Bogus` responses with
+    /// [`DnsError::DnssecValidation`](super::DnsError::DnssecValidation) after
+    /// attempting any remaining upstream servers. Local `/etc/hosts`, IP
+    /// literals, `.localhost.`, `.onion.`, and link-local mDNS
+    /// (RFC 6762 §18.9) bypass DNSSEC validation.
+    Validate,
+}
+
+/// A configured DNSSEC trust anchor binding an `IN`-class zone apex to either
+/// a Delegation Signer (`DS`) digest (RFC 4034 §5) or a direct `DNSKEY`
+/// (RFC 4035 §5.1).
+///
+/// Used with [`DnsConfig::with_dnssec_trust_anchors`] when
+/// [`DnssecPolicy::Validate`] is active. By default, validation uses
+/// [`DnssecTrustAnchor::iana_root`].
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DnssecTrustAnchor {
+    zone_fqdn: String,
+    anchor: TrustAnchor,
+}
+
+/// Pre-compiled DNSSEC trust anchor list paired with a shared
+/// [`TrustAnchorStore`] so DNSSEC validation never rebuilds or deep-clones the
+/// store on each query.
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+#[derive(Clone, Debug)]
+pub(crate) struct ConfiguredTrustAnchors {
+    anchors: Vec<DnssecTrustAnchor>,
+    store: Arc<TrustAnchorStore>,
+}
+
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+impl ConfiguredTrustAnchors {
+    fn from_iter(anchors: impl IntoIterator<Item = DnssecTrustAnchor>) -> Self {
+        let anchors: Vec<DnssecTrustAnchor> = anchors.into_iter().collect();
+        let mut store = TrustAnchorStore::empty();
+        for anchor in &anchors {
+            store.insert(anchor.anchor.clone());
+        }
+        Self {
+            anchors,
+            store: Arc::new(store),
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+impl PartialEq for ConfiguredTrustAnchors {
+    fn eq(&self, other: &Self) -> bool {
+        self.anchors == other.anchors
+    }
+}
+
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+impl Eq for ConfiguredTrustAnchors {}
+
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+impl DnssecTrustAnchor {
+    /// Maximum wire payload length permitted in a `DS` digest or `DNSKEY`
+    /// public key (`u16::MAX - 4`, RFC 4034 §§2.1, 5.1).
+    const MAX_PAYLOAD_LEN: usize = (u16::MAX as usize) - 4;
+
+    /// Return the built-in `IN`-class IANA Root Zone Trust Anchors
+    /// (KSK-2017 tag `20326` and KSK-2024 tag `38696`).
+    pub fn iana_root() -> Vec<Self> {
+        iana_root_anchors()
+            .into_iter()
+            .map(Self::from_internal)
+            .collect()
+    }
+
+    fn from_internal(anchor: TrustAnchor) -> Self {
+        let zone_fqdn = anchor.zone.to_fqdn();
+        Self { zone_fqdn, anchor }
+    }
+
+    fn parse_zone(raw_zone: &str) -> Result<Name, AioductError> {
+        Name::from_ascii(raw_zone)
+            .map(|name| name.to_lowercase())
+            .map_err(|err| AioductError::InvalidConfig {
+                field: "zone",
+                message: format!("invalid DNSSEC trust anchor zone `{raw_zone}`: {err}"),
+            })
+    }
+
+    /// Construct an `IN`-class `DS`-backed DNSSEC trust anchor for `zone`
+    /// (for example `"."` for the root zone or `"example.com."`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::InvalidConfig`] if `zone` is not a valid DNS
+    /// domain name, if `digest` is empty or exceeds DNS RDATA limits, or if
+    /// `digest_type` is a known RFC digest (`1` = SHA-1, `2` = SHA-256,
+    /// `4` = SHA-384) whose byte length does not match its standard digest
+    /// width (`20`, `32`, or `48` bytes).
+    pub fn from_ds(
+        zone: impl AsRef<str>,
+        key_tag: u16,
+        algorithm: u8,
+        digest_type: u8,
+        digest: impl Into<Vec<u8>>,
+    ) -> Result<Self, AioductError> {
+        let parsed_zone = Self::parse_zone(zone.as_ref())?;
+        let digest = digest.into();
+        if digest.is_empty() || digest.len() > Self::MAX_PAYLOAD_LEN {
+            return Err(AioductError::InvalidConfig {
+                field: "digest",
+                message: format!(
+                    "DNSSEC DS digest length {} must be between 1 and {} bytes",
+                    digest.len(),
+                    Self::MAX_PAYLOAD_LEN
+                ),
+            });
+        }
+        let expected_len = match digest_type {
+            DS_DIGEST_SHA1 => Some(20),
+            DS_DIGEST_SHA256 => Some(32),
+            DS_DIGEST_SHA384 => Some(48),
+            _ => None,
+        };
+        if let Some(expected) = expected_len
+            && digest.len() != expected
+        {
+            return Err(AioductError::InvalidConfig {
+                field: "digest",
+                message: format!(
+                    "DNSSEC DS digest type {digest_type} requires {expected} bytes, got {}",
+                    digest.len()
+                ),
+            });
+        }
+        Ok(Self::from_internal(TrustAnchor::from_ds(
+            parsed_zone,
+            DsRecord {
+                key_tag,
+                algorithm,
+                digest_type,
+                digest,
+            },
+        )))
+    }
+
+    /// Construct an `IN`-class direct `DNSKEY`-backed DNSSEC trust anchor for
+    /// `zone` (RFC 4035 §5.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::InvalidConfig`] if `zone` is not a valid DNS
+    /// domain name, `protocol` is not `3` (RFC 4034 §2.1.2), `flags` lacks the
+    /// `ZONE` bit (`0x0100`) or has the `REVOKE` bit (`0x0080`) set, or
+    /// `public_key` is empty or exceeds DNS RDATA limits.
+    pub fn from_dnskey(
+        zone: impl AsRef<str>,
+        flags: u16,
+        protocol: u8,
+        algorithm: u8,
+        public_key: impl Into<Vec<u8>>,
+    ) -> Result<Self, AioductError> {
+        let parsed_zone = Self::parse_zone(zone.as_ref())?;
+        if protocol != DNSKEY_PROTOCOL_DNSSEC {
+            return Err(AioductError::InvalidConfig {
+                field: "protocol",
+                message: format!(
+                    "DNSSEC DNSKEY trust anchor protocol must be {DNSKEY_PROTOCOL_DNSSEC}, got {protocol}"
+                ),
+            });
+        }
+        if (flags & DNSKEY_FLAG_ZONE) == 0 {
+            return Err(AioductError::InvalidConfig {
+                field: "flags",
+                message: format!(
+                    "DNSSEC DNSKEY trust anchor flags 0x{flags:04x} must set the ZONE bit (0x0100)"
+                ),
+            });
+        }
+        if (flags & DNSKEY_FLAG_REVOKE) != 0 {
+            return Err(AioductError::InvalidConfig {
+                field: "flags",
+                message: format!(
+                    "DNSSEC DNSKEY trust anchor flags 0x{flags:04x} must not set the REVOKE bit (0x0080)"
+                ),
+            });
+        }
+        let public_key = public_key.into();
+        if public_key.is_empty() || public_key.len() > Self::MAX_PAYLOAD_LEN {
+            return Err(AioductError::InvalidConfig {
+                field: "public_key",
+                message: format!(
+                    "DNSSEC DNSKEY public key length {} must be between 1 and {} bytes",
+                    public_key.len(),
+                    Self::MAX_PAYLOAD_LEN
+                ),
+            });
+        }
+        Ok(Self::from_internal(TrustAnchor::from_dnskey(
+            parsed_zone,
+            DnskeyRecord {
+                flags,
+                protocol,
+                algorithm,
+                public_key,
+            },
+        )))
+    }
+
+    /// Return the canonical lowercase FQDN of the anchored zone apex
+    /// (for example `"."` or `"example.com."`).
+    pub fn zone(&self) -> &str {
+        &self.zone_fqdn
+    }
+
+    /// Return the 16-bit DNSSEC Key Tag of this trust anchor.
+    pub fn key_tag(&self) -> u16 {
+        match &self.anchor.kind {
+            TrustAnchorKind::Ds(ds) => ds.key_tag,
+            TrustAnchorKind::Dnskey(key) => key.key_tag(),
+        }
+    }
+
+    /// Return the DNSSEC cryptographic algorithm number of this trust anchor.
+    pub fn algorithm(&self) -> u8 {
+        match &self.anchor.kind {
+            TrustAnchorKind::Ds(ds) => ds.algorithm,
+            TrustAnchorKind::Dnskey(key) => key.algorithm,
+        }
+    }
+}
+
 /// Stub resolver query options parsed from system configuration or supplied
 /// explicitly.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -561,6 +864,21 @@ pub struct DnsConfig {
     /// Multicast DNS (RFC 6762) policy for link-local special-use domains
     /// (default [`MdnsPolicy::Disabled`]).
     pub(crate) mdns_policy: MdnsPolicy,
+    /// Client-side DNSSEC validation policy (default [`DnssecPolicy::Disabled`]).
+    #[cfg(any(
+        feature = "dnssec",
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    pub(crate) dnssec_policy: DnssecPolicy,
+    /// Optional explicit DNSSEC trust anchors replacing the built-in IANA
+    /// Root Trust Anchors (`None` uses [`DnssecTrustAnchor::iana_root`]).
+    #[cfg(any(
+        feature = "dnssec",
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    pub(crate) dnssec_trust_anchors: Option<ConfiguredTrustAnchors>,
     /// Optional static hosts entries attached to this configuration snapshot.
     pub(crate) hosts: HostsTable,
 }
@@ -576,6 +894,18 @@ impl Default for DnsConfig {
             address_selection: true,
             address_selection_policy: AddressSelectionPolicy::default(),
             mdns_policy: MdnsPolicy::Disabled,
+            #[cfg(any(
+                feature = "dnssec",
+                feature = "__fuzz",
+                all(test, not(target_arch = "wasm32"))
+            ))]
+            dnssec_policy: DnssecPolicy::Disabled,
+            #[cfg(any(
+                feature = "dnssec",
+                feature = "__fuzz",
+                all(test, not(target_arch = "wasm32"))
+            ))]
+            dnssec_trust_anchors: None,
             hosts: HostsTable::default(),
         }
     }
@@ -715,7 +1045,12 @@ impl DnsConfig {
     }
 
     /// Enable or disable setting the Authenticated Data (`AD`) bit on outbound
-    /// queries (default `false`).
+    /// queries and trusting the upstream `AD` bit (default `false`).
+    ///
+    /// When client-side DNSSEC validation (`DnssecPolicy::Validate`) is active,
+    /// outbound queries force `AD=0`, `CD=1`, and `DO=1` and derive
+    /// `authenticated_data` strictly from local cryptographic verification,
+    /// superseding `trust_ad`.
     #[must_use = "returns the modified DnsConfig without mutating in place"]
     pub fn with_trust_ad(mut self, trust_ad: bool) -> Self {
         self.options.trust_ad = trust_ad;
@@ -793,6 +1128,68 @@ impl DnsConfig {
     #[must_use = "returns the modified DnsConfig without mutating in place"]
     pub fn with_mdns(mut self, policy: MdnsPolicy) -> Self {
         self.mdns_policy = policy;
+        self
+    }
+
+    /// Configure client-side DNSSEC validation policy (default
+    /// [`DnssecPolicy::Disabled`]).
+    ///
+    /// Requires the `dnssec` feature on native targets (paired with either
+    /// `rustls-ring` or `rustls-aws-lc-rs`). When set to
+    /// [`DnssecPolicy::Validate`], unicast and encrypted DNS lookups advertise
+    /// EDNS0 `DO=1` and `CD=1`, verify cryptographic chains back to configured
+    /// trust anchors (built-in IANA Root KSK-2017 and KSK-2024 by default),
+    /// mark `Secure` answers as `authenticated_data = true`, allow provably
+    /// `Insecure` zones with `authenticated_data = false`, and fail closed on
+    /// `Bogus` responses after trying any remaining upstream servers.
+    #[cfg(all(feature = "dnssec", not(target_arch = "wasm32")))]
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_dnssec(mut self, policy: DnssecPolicy) -> Self {
+        self.dnssec_policy = policy;
+        self
+    }
+
+    /// Internal test/fuzz builder for [`DnssecPolicy`] when `dnssec` is not
+    /// enabled (exercised with `MockDnssecCrypto` under Miri and libFuzzer).
+    #[cfg(all(
+        not(all(feature = "dnssec", not(target_arch = "wasm32"))),
+        any(feature = "__fuzz", all(test, not(target_arch = "wasm32")))
+    ))]
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub(crate) fn with_dnssec(mut self, policy: DnssecPolicy) -> Self {
+        self.dnssec_policy = policy;
+        self
+    }
+
+    /// Override the DNSSEC trust anchors used when [`DnssecPolicy::Validate`]
+    /// is enabled, replacing the default built-in IANA Root Trust Anchors.
+    ///
+    /// Combine custom private-zone anchors with [`DnssecTrustAnchor::iana_root`]
+    /// if both public Internet zones and private islands should be validated.
+    /// Passing an empty iterator replaces the built-in IANA Root Trust Anchors
+    /// with zero anchors, causing every domain to validate as `Insecure`
+    /// (`authenticated_data = false`).
+    #[cfg(all(feature = "dnssec", not(target_arch = "wasm32")))]
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub fn with_dnssec_trust_anchors(
+        mut self,
+        anchors: impl IntoIterator<Item = DnssecTrustAnchor>,
+    ) -> Self {
+        self.dnssec_trust_anchors = Some(ConfiguredTrustAnchors::from_iter(anchors));
+        self
+    }
+
+    /// Internal test/fuzz trust-anchor override when `dnssec` is not enabled.
+    #[cfg(all(
+        not(all(feature = "dnssec", not(target_arch = "wasm32"))),
+        any(feature = "__fuzz", all(test, not(target_arch = "wasm32")))
+    ))]
+    #[must_use = "returns the modified DnsConfig without mutating in place"]
+    pub(crate) fn with_dnssec_trust_anchors(
+        mut self,
+        anchors: impl IntoIterator<Item = DnssecTrustAnchor>,
+    ) -> Self {
+        self.dnssec_trust_anchors = Some(ConfiguredTrustAnchors::from_iter(anchors));
         self
     }
 
@@ -885,6 +1282,94 @@ impl DnsConfig {
         self.mdns_policy
     }
 
+    /// Return the configured client-side DNSSEC validation policy.
+    #[cfg(all(feature = "dnssec", not(target_arch = "wasm32")))]
+    pub fn dnssec_policy(&self) -> DnssecPolicy {
+        self.dnssec_policy
+    }
+
+    /// Internal test getter for [`DnssecPolicy`] when `dnssec` is not enabled.
+    #[cfg(all(
+        not(all(feature = "dnssec", not(target_arch = "wasm32"))),
+        test,
+        not(target_arch = "wasm32")
+    ))]
+    pub(crate) fn dnssec_policy(&self) -> DnssecPolicy {
+        self.dnssec_policy
+    }
+
+    /// Return explicitly configured DNSSEC trust anchors, or `None` when the
+    /// default built-in IANA Root Trust Anchors are active.
+    #[cfg(all(feature = "dnssec", not(target_arch = "wasm32")))]
+    pub fn dnssec_trust_anchors(&self) -> Option<&[DnssecTrustAnchor]> {
+        self.dnssec_trust_anchors
+            .as_ref()
+            .map(|configured| configured.anchors.as_slice())
+    }
+
+    /// Internal test getter for trust anchors when `dnssec` is not enabled.
+    #[cfg(all(
+        not(all(feature = "dnssec", not(target_arch = "wasm32"))),
+        test,
+        not(target_arch = "wasm32")
+    ))]
+    pub(crate) fn dnssec_trust_anchors(&self) -> Option<&[DnssecTrustAnchor]> {
+        self.dnssec_trust_anchors
+            .as_ref()
+            .map(|configured| configured.anchors.as_slice())
+    }
+
+    /// Return `true` when client-side DNSSEC cryptographic validation is active.
+    pub(crate) const fn dnssec_validating(&self) -> bool {
+        #[cfg(any(
+            feature = "dnssec",
+            feature = "__fuzz",
+            all(test, not(target_arch = "wasm32"))
+        ))]
+        {
+            matches!(self.dnssec_policy, DnssecPolicy::Validate)
+        }
+        #[cfg(not(any(
+            feature = "dnssec",
+            feature = "__fuzz",
+            all(test, not(target_arch = "wasm32"))
+        )))]
+        {
+            false
+        }
+    }
+
+    /// Return `true` when client-side DNSSEC cryptographic validation is active
+    /// for cache/routing scope `scope` (all unicast/split-DNS scopes, never mDNS).
+    pub(crate) fn dnssec_validates_scope(&self, scope: &CacheScope) -> bool {
+        self.dnssec_validating() && *scope != CacheScope::Mdns
+    }
+
+    /// Return `true` when `authenticated_data` on Answer-rank cache entries and
+    /// service-binding answers is meaningful (either local DNSSEC validation or
+    /// explicit `trust_ad`).
+    pub(crate) const fn trusts_authenticated_data(&self) -> bool {
+        self.options.trust_ad || self.dnssec_validating()
+    }
+
+    /// Return a shared handle to the effective [`TrustAnchorStore`] for this
+    /// configuration (cached built-in IANA root anchors unless explicitly
+    /// overridden).
+    #[cfg(any(
+        feature = "dnssec",
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    pub(crate) fn trust_anchor_store(&self) -> Arc<TrustAnchorStore> {
+        static IANA_ROOT_STORE: OnceLock<Arc<TrustAnchorStore>> = OnceLock::new();
+        match &self.dnssec_trust_anchors {
+            None => {
+                Arc::clone(IANA_ROOT_STORE.get_or_init(|| Arc::new(TrustAnchorStore::iana_root())))
+            }
+            Some(configured) => Arc::clone(&configured.store),
+        }
+    }
+
     /// Resolve routing precedence for wire domain `name` in a single scan:
     /// explicit [`DomainRoute`] > RFC 6762 Multicast DNS > global servers.
     pub(crate) fn route_target(&self, name: &Name) -> DnsRouteTarget<'_> {
@@ -928,22 +1413,23 @@ impl DnsConfig {
     }
 
     /// Return `true` when DNS queries for wire QNAME `name` use cryptographically
-    /// protected DNS (`trust_ad`, or an encrypted DoT/DoH/DoQ server on the
-    /// matching split-DNS route or fallback global name server list) per
-    /// RFC 9460 §3.1.
+    /// protected DNS (`trust_ad`, client-side DNSSEC validation, or an encrypted
+    /// DoT/DoH/DoQ server on the matching split-DNS route or fallback global
+    /// name server list) per RFC 9460 §3.1.
     ///
     /// Names routed to link-local Multicast DNS (RFC 6762) are never
     /// cryptographically protected because mDNS runs over unencrypted link-local
     /// UDP multicast and forbids relying on the `AD` bit (RFC 6762 §18.9).
     #[cfg(any(feature = "dns", test))]
     pub(crate) fn is_qname_route_protected(&self, name: &Name) -> bool {
+        let protected_policy = self.options.trust_ad || self.dnssec_validating();
         match self.route_target(name) {
             DnsRouteTarget::Domain(route) => {
-                self.options.trust_ad || route.name_servers.iter().any(NameServer::is_encrypted)
+                protected_policy || route.name_servers.iter().any(NameServer::is_encrypted)
             }
             DnsRouteTarget::Mdns => false,
             DnsRouteTarget::Global => {
-                self.options.trust_ad || self.name_servers.iter().any(NameServer::is_encrypted)
+                protected_policy || self.name_servers.iter().any(NameServer::is_encrypted)
             }
         }
     }
@@ -972,15 +1458,36 @@ impl DnsConfig {
     }
 
     /// Returns `true` if `self` and `other` have identical upstream server
-    /// lists, split-DNS domain routes, and Multicast DNS routing policy.
+    /// lists, split-DNS domain routes, Multicast DNS policy, and DNSSEC
+    /// validation configuration.
     pub(crate) fn topology_matches(&self, other: &Self) -> bool {
+        let dnssec_matches = {
+            #[cfg(any(
+                feature = "dnssec",
+                feature = "__fuzz",
+                all(test, not(target_arch = "wasm32"))
+            ))]
+            {
+                self.dnssec_policy == other.dnssec_policy
+                    && self.dnssec_trust_anchors == other.dnssec_trust_anchors
+            }
+            #[cfg(not(any(
+                feature = "dnssec",
+                feature = "__fuzz",
+                all(test, not(target_arch = "wasm32"))
+            )))]
+            {
+                true
+            }
+        };
         self.name_servers == other.name_servers
             && self.domain_routes == other.domain_routes
             && self.mdns_policy == other.mdns_policy
+            && dnssec_matches
     }
 
     /// Computes a deterministic fingerprint over `name_servers`,
-    /// `domain_routes`, and `mdns_policy`.
+    /// `domain_routes`, `mdns_policy`, and DNSSEC policy / trust anchors.
     pub(crate) fn topology_fingerprint(&self) -> TopologyFingerprint {
         let mut hasher = Fnv1a64::new();
         hasher.write_usize(self.name_servers.len());
@@ -1014,6 +1521,27 @@ impl DnsConfig {
             MdnsPolicy::Disabled => 0,
             MdnsPolicy::Rfc6762 => 1,
         });
+        #[cfg(any(
+            feature = "dnssec",
+            feature = "__fuzz",
+            all(test, not(target_arch = "wasm32"))
+        ))]
+        {
+            hasher.write_u8(match self.dnssec_policy {
+                DnssecPolicy::Disabled => 0,
+                DnssecPolicy::Validate => 1,
+            });
+            match &self.dnssec_trust_anchors {
+                None => hasher.write_u8(0),
+                Some(configured) => {
+                    hasher.write_u8(1);
+                    hasher.write_usize(configured.anchors.len());
+                    for anchor in &configured.anchors {
+                        hasher.write_trust_anchor(anchor);
+                    }
+                }
+            }
+        }
         TopologyFingerprint(hasher.finish())
     }
 }
@@ -1491,6 +2019,34 @@ impl Fnv1a64 {
         self.write_u8(u8::from(ns.trust_negative_responses));
     }
 
+    #[cfg(any(
+        feature = "dnssec",
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    fn write_trust_anchor(&mut self, anchor: &DnssecTrustAnchor) {
+        self.write_str(&anchor.zone_fqdn);
+        self.write_u16(anchor.anchor.class.to_u16());
+        match &anchor.anchor.kind {
+            TrustAnchorKind::Ds(ds) => {
+                self.write_u8(0);
+                self.write_u16(ds.key_tag);
+                self.write_u8(ds.algorithm);
+                self.write_u8(ds.digest_type);
+                self.write_usize(ds.digest.len());
+                self.write_bytes(&ds.digest);
+            }
+            TrustAnchorKind::Dnskey(key) => {
+                self.write_u8(1);
+                self.write_u16(key.flags);
+                self.write_u8(key.protocol);
+                self.write_u8(key.algorithm);
+                self.write_usize(key.public_key.len());
+                self.write_bytes(&key.public_key);
+            }
+        }
+    }
+
     fn finish(self) -> u64 {
         self.0
     }
@@ -1533,6 +2089,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     use super::*;
+    use crate::dns::wire::{DNSKEY_FLAG_REVOKE, DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE, DnsClass};
 
     fn ns_udp(addr: &str) -> NameServer {
         NameServer::udp(addr.parse().unwrap()).unwrap()
@@ -2294,5 +2851,158 @@ mod tests {
             cfg_on.with_domain_route(DomainRoute::new("cluster.local", [srv]).unwrap());
         assert!(!cfg_override.is_mdns_routed(&Name::from_ascii("api.svc.cluster.local.").unwrap()));
         assert!(cfg_override.is_mdns_routed(&Name::from_ascii("printer.local.").unwrap()));
+    }
+
+    #[test]
+    fn dnssec_policy_trust_anchors_validation_topology_and_route_protection() {
+        let srv = NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap();
+        let cfg_off = DnsConfig::from_name_servers([srv.clone()]);
+        assert_eq!(cfg_off.dnssec_policy(), DnssecPolicy::Disabled);
+        assert!(cfg_off.dnssec_trust_anchors().is_none());
+        assert!(!cfg_off.dnssec_validating());
+        assert!(!cfg_off.trusts_authenticated_data());
+        assert!(!cfg_off.is_qname_route_protected(&Name::from_ascii("www.example.com.").unwrap()));
+
+        // Built-in IANA root trust anchors (KSK-2017 + KSK-2024).
+        let iana = DnssecTrustAnchor::iana_root();
+        assert_eq!(iana.len(), 2);
+        assert_eq!(iana[0].zone(), ".");
+        assert_eq!(iana[0].key_tag(), 20326);
+        assert_eq!(iana[0].algorithm(), 8);
+        assert_eq!(iana[1].zone(), ".");
+        assert_eq!(iana[1].key_tag(), 38696);
+        assert_eq!(iana[1].algorithm(), 8);
+
+        // `DnssecTrustAnchor::from_ds` validation rules.
+        let ds_sha256 =
+            DnssecTrustAnchor::from_ds("Example.COM", 1234, 13, 2, vec![0xAA; 32]).unwrap();
+        assert_eq!(ds_sha256.zone(), "example.com.");
+        assert_eq!(ds_sha256.key_tag(), 1234);
+        assert_eq!(ds_sha256.algorithm(), 13);
+
+        let ds_sha1 = DnssecTrustAnchor::from_ds(".", 1, 8, 1, vec![0x11; 20]).unwrap();
+        assert_eq!(ds_sha1.zone(), ".");
+        let ds_sha384 = DnssecTrustAnchor::from_ds("corp.test.", 2, 14, 4, vec![0x22; 48]).unwrap();
+        assert_eq!(ds_sha384.zone(), "corp.test.");
+        // Unknown digest type with non-empty digest is accepted (RFC 6840 §5.2).
+        let ds_unknown =
+            DnssecTrustAnchor::from_ds("corp.test.", 3, 15, 99, vec![0x33; 16]).unwrap();
+        assert_eq!(ds_unknown.algorithm(), 15);
+
+        // Invalid DS inputs fail eagerly with AioductError::InvalidConfig.
+        assert!(matches!(
+            DnssecTrustAnchor::from_ds("", 1, 13, 2, vec![0xAA; 32]),
+            Err(AioductError::InvalidConfig { field: "zone", .. })
+        ));
+        assert!(matches!(
+            DnssecTrustAnchor::from_ds("bad..label", 1, 13, 2, vec![0xAA; 32]),
+            Err(AioductError::InvalidConfig { field: "zone", .. })
+        ));
+        assert!(matches!(
+            DnssecTrustAnchor::from_ds(".", 1, 13, 2, Vec::new()),
+            Err(AioductError::InvalidConfig {
+                field: "digest",
+                ..
+            })
+        ));
+        assert!(matches!(
+            DnssecTrustAnchor::from_ds(".", 1, 8, 1, vec![0x11; 19]),
+            Err(AioductError::InvalidConfig {
+                field: "digest",
+                ..
+            })
+        ));
+        assert!(matches!(
+            DnssecTrustAnchor::from_ds(".", 1, 13, 2, vec![0xAA; 31]),
+            Err(AioductError::InvalidConfig {
+                field: "digest",
+                ..
+            })
+        ));
+        assert!(matches!(
+            DnssecTrustAnchor::from_ds(".", 1, 14, 4, vec![0x22; 47]),
+            Err(AioductError::InvalidConfig {
+                field: "digest",
+                ..
+            })
+        ));
+
+        // `DnssecTrustAnchor::from_dnskey` validation rules.
+        let key_anchor = DnssecTrustAnchor::from_dnskey(
+            "TEST.Example",
+            DNSKEY_FLAG_ZONE | DNSKEY_FLAG_SEP,
+            3,
+            15,
+            vec![0x55; 32],
+        )
+        .unwrap();
+        assert_eq!(key_anchor.zone(), "test.example.");
+        assert_eq!(key_anchor.algorithm(), 15);
+        assert_ne!(key_anchor.key_tag(), 0);
+
+        // Reject missing ZONE flag, revoked key, wrong protocol, empty public key.
+        assert!(DnssecTrustAnchor::from_dnskey(".", 0, 3, 15, vec![0x55; 32]).is_err());
+        assert!(
+            DnssecTrustAnchor::from_dnskey(
+                ".",
+                DNSKEY_FLAG_ZONE | DNSKEY_FLAG_REVOKE,
+                3,
+                15,
+                vec![0x55; 32],
+            )
+            .is_err()
+        );
+        assert!(
+            DnssecTrustAnchor::from_dnskey(".", DNSKEY_FLAG_ZONE, 2, 15, vec![0x55; 32]).is_err()
+        );
+        assert!(DnssecTrustAnchor::from_dnskey(".", DNSKEY_FLAG_ZONE, 3, 15, Vec::new()).is_err());
+
+        // `DnsConfig::with_dnssec` + `with_dnssec_trust_anchors` participate in
+        // topology fingerprinting, matching, and RFC 9460 §3.1 route protection.
+        let cfg_val = cfg_off
+            .clone()
+            .with_dnssec(DnssecPolicy::Validate)
+            .with_mdns(MdnsPolicy::Rfc6762);
+        assert_eq!(cfg_val.dnssec_policy(), DnssecPolicy::Validate);
+        assert!(cfg_val.dnssec_validating());
+        assert!(cfg_val.trusts_authenticated_data());
+        assert!(cfg_val.is_qname_route_protected(&Name::from_ascii("www.example.com.").unwrap()));
+        // mDNS bypasses DNSSEC and is never cryptographically protected.
+        assert!(!cfg_val.is_qname_route_protected(&Name::from_ascii("printer.local.").unwrap()));
+
+        let cfg_custom = cfg_val
+            .clone()
+            .with_dnssec_trust_anchors([ds_sha256.clone(), key_anchor.clone()]);
+        assert_eq!(cfg_custom.dnssec_trust_anchors().map(<[_]>::len), Some(2));
+        assert!(!cfg_off.topology_matches(&cfg_val));
+        assert_ne!(
+            cfg_off.topology_fingerprint(),
+            cfg_val.topology_fingerprint()
+        );
+        assert!(!cfg_val.topology_matches(&cfg_custom));
+        assert_ne!(
+            cfg_val.topology_fingerprint(),
+            cfg_custom.topology_fingerprint()
+        );
+
+        let store_default = cfg_val.trust_anchor_store();
+        assert!(
+            store_default
+                .anchors_at(&Name::root(), DnsClass::In)
+                .is_some_and(|anchors| anchors.len() == 2)
+        );
+        let store_custom = cfg_custom.trust_anchor_store();
+        assert!(
+            store_custom
+                .anchors_at(&Name::from_ascii("example.com.").unwrap(), DnsClass::In)
+                .is_some()
+        );
+        let cfg_empty_anchors = cfg_val.clone().with_dnssec_trust_anchors([]);
+        assert!(
+            cfg_empty_anchors
+                .trust_anchor_store()
+                .closest_enclosing(&Name::from_ascii("www.example.com.").unwrap(), DnsClass::In)
+                .is_none()
+        );
     }
 }

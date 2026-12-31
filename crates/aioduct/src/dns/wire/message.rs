@@ -89,6 +89,14 @@ impl Message {
     /// SOA `MINIMUM` fields in this response per RFC 8484 §5.1, normalizing
     /// RFC 2181 §8 MSB-set values first and saturating at zero.
     pub(crate) fn apply_age_secs(&mut self, age_secs: u32) {
+        self.apply_age_secs_ttls_only(age_secs);
+        self.apply_age_secs_soa_minimum(age_secs);
+    }
+
+    /// Subtract an HTTP `Age` header value (in seconds) from RR TTLs only
+    /// without mutating signed `SOA` RDATA bytes (used prior to DNSSEC
+    /// cryptographic verification so RFC 4034 §6.2 canonical RDATA stays intact).
+    pub(crate) fn apply_age_secs_ttls_only(&mut self, age_secs: u32) {
         if age_secs == 0 {
             return;
         }
@@ -102,6 +110,21 @@ impl Message {
             .chain(self.additionals.iter_mut())
         {
             record.raw_ttl = record.ttl().saturating_sub(age_secs);
+        }
+    }
+
+    /// Subtract an HTTP `Age` header value (in seconds) from `SOA` `MINIMUM`
+    /// fields after DNSSEC verification completes.
+    pub(crate) fn apply_age_secs_soa_minimum(&mut self, age_secs: u32) {
+        if age_secs == 0 {
+            return;
+        }
+        for record in self
+            .answers
+            .iter_mut()
+            .chain(self.authorities.iter_mut())
+            .chain(self.additionals.iter_mut())
+        {
             if let Rdata::Soa(soa) = &mut record.rdata {
                 soa.minimum = effective_ttl(soa.minimum).saturating_sub(age_secs);
             }
@@ -1245,4 +1268,104 @@ fn encode_name(name: &Name, compressor: Option<&mut NameCompressor>, out: &mut V
         Some(comp) => comp.encode(name, out),
         None => name.encode_uncompressed(out),
     }
+}
+
+/// Closest strictly enclosing `DNAME` RRset matching an owner name in a DNS
+/// record slice (RFC 6672 §3.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ClosestDname<'a> {
+    /// Canonical lowercase owner name of the closest enclosing `DNAME` RRset.
+    pub(crate) owner: Name,
+    /// Distinct `DNAME` target names present at `owner`.
+    pub(crate) targets: Vec<&'a Name>,
+    /// Minimum TTL across matching `DNAME` records at `owner`.
+    pub(crate) min_ttl: u32,
+}
+
+/// Validate an RFC 6672 §3.2 / §5.3 enclosing `DNAME` redirection for `name`
+/// and check any accompanying synthesized `CNAME` targets against the
+/// synthesized canonical name.
+pub(crate) fn validate_dname_synthesis(
+    name: &Name,
+    dname_owner: &Name,
+    dname_targets: &[&Name],
+    cname_targets: &[&Name],
+) -> Option<Name> {
+    if dname_targets.len() != 1 {
+        return None;
+    }
+    let synthesized = match name.synthesize_dname_target(dname_owner, dname_targets[0]) {
+        Ok(Some(target)) => target.to_lowercase(),
+        _ => return None,
+    };
+    if !cname_targets.is_empty() && (cname_targets.len() != 1 || *cname_targets[0] != synthesized) {
+        return None;
+    }
+    Some(synthesized)
+}
+
+/// Collect all distinct `CNAME` target names for `(owner, class)` from
+/// `records`, failing closed on resilient-decoded opaque `CNAME` RDATA.
+pub(crate) fn collect_distinct_cnames<'a>(
+    records: &'a [Record],
+    owner: &Name,
+    class: DnsClass,
+) -> Result<Vec<&'a Name>, DnsWireKind> {
+    let mut targets = Vec::new();
+    for rr in records {
+        if rr.class == class && rr.name == *owner && rr.rtype() == RecordType::Cname {
+            let Rdata::Cname(target) = &rr.rdata else {
+                return Err(DnsWireKind::OpaqueKnownRdata {
+                    rtype: RecordType::Cname.to_u16(),
+                });
+            };
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    }
+    Ok(targets)
+}
+
+/// Locate the closest strictly enclosing `DNAME` RRset for `(name, class)` in
+/// `records` (RFC 6672 §3.2), failing closed on resilient-decoded opaque
+/// `DNAME` RDATA.
+pub(crate) fn find_closest_dname<'a>(
+    records: &'a [Record],
+    name: &Name,
+    class: DnsClass,
+) -> Result<Option<ClosestDname<'a>>, DnsWireKind> {
+    let mut best: Option<(&'a Name, Vec<&'a Name>, u32)> = None;
+    for rr in records {
+        if rr.class != class
+            || rr.rtype() != RecordType::Dname
+            || !name.is_strict_subdomain_of(&rr.name)
+        {
+            continue;
+        }
+        let Rdata::Dname(target) = &rr.rdata else {
+            return Err(DnsWireKind::OpaqueKnownRdata {
+                rtype: RecordType::Dname.to_u16(),
+            });
+        };
+        match &mut best {
+            Some((best_owner, targets, min_ttl))
+                if rr.name.label_count() == best_owner.label_count() =>
+            {
+                if !targets.contains(&target) {
+                    targets.push(target);
+                }
+                *min_ttl = (*min_ttl).min(rr.ttl());
+            }
+            Some((best_owner, _, _)) if rr.name.label_count() < best_owner.label_count() => {}
+            _ => {
+                best = Some((&rr.name, vec![target], rr.ttl()));
+            }
+        }
+    }
+    Ok(best.map(|(owner, targets, min_ttl)| ClosestDname {
+        owner: owner.to_lowercase(),
+        targets,
+        min_ttl,
+    }))
 }

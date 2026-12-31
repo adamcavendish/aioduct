@@ -9,6 +9,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::slice;
+use std::sync::Arc;
 
 use super::algorithms::{
     DNSSEC_ALG_ECDSAP256SHA256, DNSSEC_ALG_ECDSAP384SHA384, DNSSEC_ALG_ED25519,
@@ -1800,7 +1801,7 @@ pub fn check_dnssec_validator_structured(data: &[u8]) -> Result<(), String> {
             Name::root(),
             DnsClass::In,
             super::ZoneTrust::Secure(super::ValidatedZoneKeys {
-                keys: vec![h.root_ksk.clone(), h.root_zsk.clone()],
+                keys: Arc::from([h.root_ksk.clone(), h.root_zsk.clone()]),
                 ttl: 3600,
                 sig_remaining_secs: 100_000,
             }),

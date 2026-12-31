@@ -1,13 +1,13 @@
 //! Sub-query response handlers (`AnchorDnskey`, `ChildDs`, and `ChildDnskey`)
 //! for [`DnssecValidatorMachine`].
 
+use std::sync::Arc;
+
 use super::denial::{
     DelegationDenialVerdict, DenialAuthScope, DenialVerdict, evaluate_delegation_denial,
     verify_authority_denial_records, verify_wildcard_expansion_proof,
 };
-use super::plan::{
-    ChainTracker, collect_distinct_cnames, find_closest_dname, validate_dname_synthesis,
-};
+use super::plan::ChainTracker;
 use super::{
     DnssecValidatorMachine, EvalCtx, LifetimeBounds, PendingSubquery, SessionZoneStatus,
     SubqueryPurpose, TimedBounds, ZoneTrust, active_secure_zone,
@@ -24,6 +24,7 @@ use crate::dns::dnssec::{
 };
 use crate::dns::wire::{
     DnsClass, DnskeyRecord, DsRecord, Message, Name, Rcode, Rdata, Record, RecordType,
+    collect_distinct_cnames, find_closest_dname, validate_dname_synthesis,
 };
 use crate::dns::{DnsError, DnsWireKind};
 
@@ -276,7 +277,7 @@ impl DnssecValidatorMachine {
                     None => raw_bounds,
                 };
                 let zone_keys = ValidatedZoneKeys {
-                    keys: verified.keys,
+                    keys: Arc::from(verified.keys),
                     ttl: bounds.ttl,
                     sig_remaining_secs: bounds.sig_remaining_secs,
                 };
@@ -367,9 +368,10 @@ fn try_evaluate_child_ds_redirect(
             )));
         }
     };
-    if let Some((dname_owner, dname_targets)) = closest_dname
-        && dname_owner.is_subdomain_of(target.parent_zone)
+    if let Some(dname) = closest_dname
+        && dname.owner.is_subdomain_of(target.parent_zone)
     {
+        let (dname_owner, dname_targets) = (dname.owner, dname.targets);
         let direct_overflow = is_yxdomain
             && dname_targets.len() == 1
             && cname_targets.is_empty()
@@ -593,7 +595,8 @@ fn answer_chain_reaches_yxdomain_overflow(
 
     loop {
         let cname_targets = collect_distinct_cnames(answers, &current, class)?;
-        if let Some((dname_owner, dname_targets)) = find_closest_dname(answers, &current, class)? {
+        if let Some(dname) = find_closest_dname(answers, &current, class)? {
+            let (dname_owner, dname_targets) = (dname.owner, dname.targets);
             if dname_targets.len() != 1 {
                 return Ok(false);
             }

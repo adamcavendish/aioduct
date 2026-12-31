@@ -4,11 +4,14 @@
 
 use std::collections::{BTreeSet, VecDeque};
 
-use super::{DnssecValidatorMachine, PositiveRrsetFilter, ValidatedAnswerKind, ValidationStep};
+use super::{
+    DnssecValidatorMachine, PositiveRrsetFilter, ValidatedAnswerKind, ValidationScope,
+    ValidationStep,
+};
 use crate::dns::dnssec::{BogusReason, CanonicalName, SecurityStatus};
 use crate::dns::wire::{
-    DnsClass, Name, Rcode, Rdata, Record, RecordType, is_pseudo_or_reserved_rtype,
-    is_reserved_or_meta_class,
+    Name, Rcode, Rdata, RecordType, collect_distinct_cnames, find_closest_dname,
+    is_pseudo_or_reserved_rtype, is_reserved_or_meta_class, validate_dname_synthesis,
 };
 use crate::dns::{DnsError, DnsWireKind};
 
@@ -191,7 +194,8 @@ impl DnssecValidatorMachine {
             self.answer_kind = Some(ValidatedAnswerKind::CnameReferral {
                 target: current.clone(),
             });
-            if self.has_authority_denial() {
+            if self.validation_scope == ValidationScope::FullMessage && self.has_authority_denial()
+            {
                 self.pending_steps
                     .push_back(ValidationStep::VerifyNegative {
                         target: current,
@@ -272,17 +276,17 @@ impl DnssecValidatorMachine {
             // is authenticated via its generating `DNAME` RRset rather than
             // rejected for lacking `RRSIG(CNAME)`.
             if self.qtype == RecordType::Cname
-                && let Some((dname_owner, dname_targets)) = closest_dname
+                && let Some(dname) = closest_dname
             {
                 if rcode == Rcode::NxDomain {
                     return Err(BogusReason::InvalidNxdomainProof);
                 }
-                if validate_dname_synthesis(&current, &dname_owner, &dname_targets, &cname_targets)
+                if validate_dname_synthesis(&current, &dname.owner, &dname.targets, &cname_targets)
                     .is_none()
                 {
                     return Err(BogusReason::InvalidDnameSynthesis);
                 }
-                push_non_nsec_step(&mut self.pending_steps, dname_owner, RecordType::Dname);
+                push_non_nsec_step(&mut self.pending_steps, dname.owner, RecordType::Dname);
                 self.answer_kind = Some(ValidatedAnswerKind::Positive {
                     canonical_name: current,
                 });
@@ -309,12 +313,12 @@ impl DnssecValidatorMachine {
             // Check strictly enclosing `DNAME` before `CNAME` (applies to
             // `QTYPE=DNAME` as well because `find_closest_dname` requires a
             // strict ancestor, RFC 6672 §§3.2, 5.3).
-            if let Some((dname_owner, dname_targets)) = closest_dname {
+            if let Some(dname) = closest_dname {
                 current = advance_dname_hop(
                     &mut self.pending_steps,
                     &current,
-                    dname_owner,
-                    &dname_targets,
+                    dname.owner,
+                    &dname.targets,
                     &cname_targets,
                     &mut chain,
                 )?;
@@ -351,7 +355,8 @@ impl DnssecValidatorMachine {
                 find_closest_dname(&self.initial_message.answers, &current, self.qclass)
                     .map_err(BogusReason::CanonicalizationFailed)?;
 
-            if let Some((dname_owner, dname_targets)) = closest_dname {
+            if let Some(dname) = closest_dname {
+                let (dname_owner, dname_targets) = (dname.owner, dname.targets);
                 if dname_targets.len() != 1 {
                     return Err(BogusReason::InvalidDnameSynthesis);
                 }
@@ -445,15 +450,15 @@ impl DnssecValidatorMachine {
             // `current`, authenticate the `DNAME` RRset (and any unexpected
             // non-CNAME RRsets stuffed at `current`) and continue validating
             // the synthesized canonical target.
-            if let Some((dname_owner, dname_targets)) = closest_dname {
+            if let Some(dname) = closest_dname {
                 let cname_targets =
                     collect_distinct_cnames(&self.initial_message.answers, &current, self.qclass)
                         .map_err(BogusReason::CanonicalizationFailed)?;
                 let next = advance_dname_hop(
                     &mut self.pending_steps,
                     &current,
-                    dname_owner,
-                    &dname_targets,
+                    dname.owner,
+                    &dname.targets,
                     &cname_targets,
                     &mut chain,
                 )?;
@@ -537,80 +542,4 @@ impl DnssecValidatorMachine {
                     ))
         })
     }
-}
-
-/// Validate an RFC 6672 §3.2 / §5.3 enclosing `DNAME` redirection for `name`
-/// and check any accompanying synthesized `CNAME` targets against the
-/// synthesized canonical name.
-pub(super) fn validate_dname_synthesis(
-    name: &Name,
-    dname_owner: &Name,
-    dname_targets: &[&Name],
-    cname_targets: &[&Name],
-) -> Option<Name> {
-    if dname_targets.len() != 1 {
-        return None;
-    }
-    let synthesized = match name.synthesize_dname_target(dname_owner, dname_targets[0]) {
-        Ok(Some(target)) => target.to_lowercase(),
-        _ => return None,
-    };
-    if !cname_targets.is_empty() && (cname_targets.len() != 1 || *cname_targets[0] != synthesized) {
-        return None;
-    }
-    Some(synthesized)
-}
-
-pub(super) fn collect_distinct_cnames<'a>(
-    records: &'a [Record],
-    owner: &Name,
-    class: DnsClass,
-) -> Result<Vec<&'a Name>, DnsWireKind> {
-    let mut targets = Vec::new();
-    for rr in records {
-        if rr.class == class && rr.name == *owner && rr.rtype() == RecordType::Cname {
-            let Rdata::Cname(target) = &rr.rdata else {
-                return Err(DnsWireKind::OpaqueKnownRdata {
-                    rtype: RecordType::Cname.to_u16(),
-                });
-            };
-            if !targets.contains(&target) {
-                targets.push(target);
-            }
-        }
-    }
-    Ok(targets)
-}
-
-pub(super) fn find_closest_dname<'a>(
-    records: &'a [Record],
-    name: &Name,
-    class: DnsClass,
-) -> Result<Option<(Name, Vec<&'a Name>)>, DnsWireKind> {
-    let mut best: Option<(&'a Name, Vec<&'a Name>)> = None;
-    for rr in records {
-        if rr.class != class
-            || rr.rtype() != RecordType::Dname
-            || !name.is_strict_subdomain_of(&rr.name)
-        {
-            continue;
-        }
-        let Rdata::Dname(target) = &rr.rdata else {
-            return Err(DnsWireKind::OpaqueKnownRdata {
-                rtype: RecordType::Dname.to_u16(),
-            });
-        };
-        match &mut best {
-            Some((best_owner, targets)) if rr.name.label_count() == best_owner.label_count() => {
-                if !targets.contains(&target) {
-                    targets.push(target);
-                }
-            }
-            Some((best_owner, _)) if rr.name.label_count() < best_owner.label_count() => {}
-            _ => {
-                best = Some((&rr.name, vec![target]));
-            }
-        }
-    }
-    Ok(best.map(|(owner, targets)| (owner.to_lowercase(), targets)))
 }

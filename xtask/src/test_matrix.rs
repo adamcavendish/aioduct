@@ -67,6 +67,8 @@ pub(crate) enum Capability {
     Blocking,
     Http3,
     Dns,
+    Dnssec,
+    DnssecTls,
     DnsTls,
     DnsHttp3,
     Dot,
@@ -81,12 +83,14 @@ pub(crate) enum Capability {
 }
 
 impl Capability {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 18] = [
         Self::Core,
         Self::Tls,
         Self::Blocking,
         Self::Http3,
         Self::Dns,
+        Self::Dnssec,
+        Self::DnssecTls,
         Self::DnsTls,
         Self::DnsHttp3,
         Self::Dot,
@@ -107,6 +111,8 @@ impl Capability {
             Self::Blocking => "blocking",
             Self::Http3 => "http3",
             Self::Dns => "dns",
+            Self::Dnssec => "dnssec",
+            Self::DnssecTls => "dnssec_tls",
             Self::DnsTls => "dns_tls",
             Self::DnsHttp3 => "dns_http3",
             Self::Dot => "dot",
@@ -128,6 +134,8 @@ impl Capability {
             "blocking" => Some(Self::Blocking),
             "http3" => Some(Self::Http3),
             "dns" => Some(Self::Dns),
+            "dnssec" => Some(Self::Dnssec),
+            "dnssec_tls" => Some(Self::DnssecTls),
             "dns_tls" => Some(Self::DnsTls),
             "dns_http3" => Some(Self::DnsHttp3),
             "dot" => Some(Self::Dot),
@@ -150,6 +158,8 @@ impl Capability {
             Self::Blocking => &["blocking"],
             Self::Http3 => &["http3", "rustls"],
             Self::Dns => &["dns"],
+            Self::Dnssec => &["dnssec"],
+            Self::DnssecTls => &["dnssec", "rustls"],
             Self::DnsTls => &["dns", "rustls"],
             Self::DnsHttp3 => &["dns", "http3", "rustls"],
             Self::Dot => &["dot"],
@@ -788,6 +798,22 @@ fn verify_matrix(
                     "{dns_suite_key}: no runnable `contract::{runtime}::dns::*` tests discovered while `dns` is enabled"
                 ));
             }
+            if Capability::Dnssec.is_enabled(&config.features)
+                && has_dns_suite
+                && index.count_for(&dns_suite_key, *runtime, Capability::Dnssec) == 0
+            {
+                violations.push(format!(
+                    "{dns_suite_key}: no runnable `contract::{runtime}::dnssec::*` tests discovered while `dnssec` is enabled"
+                ));
+            }
+            if Capability::DnssecTls.is_enabled(&config.features)
+                && has_dns_suite
+                && index.count_for(&dns_suite_key, *runtime, Capability::DnssecTls) == 0
+            {
+                violations.push(format!(
+                    "{dns_suite_key}: no runnable `contract::{runtime}::dnssec_tls::*` tests discovered while `dnssec+rustls` is enabled"
+                ));
+            }
             if Capability::DnsTls.is_enabled(&config.features)
                 && has_dns_suite
                 && index.count_for(&dns_suite_key, *runtime, Capability::DnsTls) == 0
@@ -1238,6 +1264,8 @@ mod tests {
                 Capability::Core
                     | Capability::Tls
                     | Capability::Dns
+                    | Capability::Dnssec
+                    | Capability::DnssecTls
                     | Capability::DnsTls
                     | Capability::DnsHttp3
                     | Capability::Dot
@@ -1572,6 +1600,36 @@ mod tests {
                 violations.iter().any(|msg| msg.contains("aioduct::dns:")
                     && msg.contains(&format!("contract::{runtime}::doh::*"))),
                 "missing doh violation for `{runtime}` in {violations:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn catches_missing_dnssec_and_dnssec_tls_suite_contract_tests() {
+        let mut config = all_runtimes_config();
+        config.features.insert("dns".to_owned());
+        config.features.insert("dnssec".to_owned());
+
+        let mut dns_only_suite = valid_full_list();
+        dns_only_suite.rust_suites.insert(
+            "aioduct::dns".to_owned(),
+            suite(&[
+                ("multi_runtime::contract::tokio::dns::resolve", false),
+                ("multi_runtime::contract::smol::dns::resolve", false),
+                ("multi_runtime::contract::compio::dns::resolve", false),
+            ]),
+        );
+        let violations = verify_matrix(&dns_only_suite, &config).unwrap_err();
+        for runtime in ["tokio", "smol", "compio"] {
+            assert!(
+                violations.iter().any(|msg| msg.contains("aioduct::dns:")
+                    && msg.contains(&format!("contract::{runtime}::dnssec::*"))),
+                "missing dnssec violation for `{runtime}` in {violations:?}"
+            );
+            assert!(
+                violations.iter().any(|msg| msg.contains("aioduct::dns:")
+                    && msg.contains(&format!("contract::{runtime}::dnssec_tls::*"))),
+                "missing dnssec_tls violation for `{runtime}` in {violations:?}"
             );
         }
     }

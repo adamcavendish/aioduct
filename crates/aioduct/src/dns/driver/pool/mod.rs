@@ -2323,7 +2323,7 @@ pub(crate) mod fuzz_harness {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::task::{Context, Poll, Waker};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use parking_lot::Mutex;
 
@@ -2520,6 +2520,10 @@ pub(crate) mod fuzz_harness {
 
         fn now() -> Instant {
             fuzz_now()
+        }
+
+        fn system_time() -> SystemTime {
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000)
         }
 
         fn sleep_until(deadline: Instant) -> Self::Sleep {

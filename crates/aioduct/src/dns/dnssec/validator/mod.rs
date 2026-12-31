@@ -9,6 +9,7 @@ mod plan;
 mod subquery;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use self::denial::{
     ConsumedAuthorityDenials, DenialAuthScope, DenialVerdict, evaluate_denial,
@@ -182,6 +183,19 @@ impl ZoneTrustSnapshot {
         self.zones
             .insert((class.to_u16(), CanonicalName::new(&zone)), trust);
     }
+
+    /// Insert a cached verified zone trust entry whose `zone` is already
+    /// canonical lowercase, avoiding a redundant lowercasing allocation.
+    pub(crate) fn insert_lowercase(&mut self, zone: Name, class: DnsClass, trust: ZoneTrust) {
+        self.zones
+            .insert((class.to_u16(), CanonicalName::from_lowercase(zone)), trust);
+    }
+
+    /// Look up a cached verified zone trust entry scoped to `(zone, class)`.
+    #[cfg(test)]
+    pub(crate) fn get(&self, zone: &Name, class: DnsClass) -> Option<&ZoneTrust> {
+        self.zones.get(&(class.to_u16(), CanonicalName::new(zone)))
+    }
 }
 
 /// Newly verified zone trust entry emitted in [`ValidationReport`] so callers
@@ -222,7 +236,7 @@ impl RecordedZoneUpdate {
                 .remaining_at(now)
                 .ok()?;
                 ZoneTrust::Secure(ValidatedZoneKeys {
-                    keys: keys.keys.clone(),
+                    keys: Arc::clone(&keys.keys),
                     ttl: adjusted.ttl,
                     sig_remaining_secs: adjusted.sig_remaining_secs,
                 })
@@ -302,6 +316,10 @@ pub(crate) struct ValidatedResponse {
 pub(crate) struct ValidationReport {
     /// Final RFC 4033 §5 DNSSEC security status (`Secure`, `Insecure`, or `Bogus`).
     pub(crate) status: SecurityStatus,
+    /// RFC 4035 §5.3.3 upper bound in seconds from all cryptographically
+    /// verified steps in this response (`Secure` answers, signed `CNAME`/`DNAME`
+    /// hops leading into an `Insecure` zone, or signed `NSEC3` Opt-Out proofs).
+    pub(crate) signed_ttl_cap: Option<u32>,
     /// Newly authenticated zones learned during this validation session whose
     /// lifetimes remain valid at completion time (safe to cache even if a
     /// deeper zone later failed).
@@ -455,6 +473,33 @@ pub(super) struct ActiveStepWalk {
     last_optimistic_failure: Option<(usize, UnixTime, BogusReason)>,
 }
 
+/// Controls whether [`DnssecValidatorMachine`] validates the complete DNS
+/// message or only an in-scope `CNAME`/`DNAME` redirection prefix truncated at
+/// a special-use (`.onion.`, `.localhost.`) or split-DNS / mDNS route boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValidationScope {
+    /// Validate the complete response including any terminal negative/referral
+    /// Authority section proofs.
+    FullMessage,
+    /// Validate only the in-scope `CNAME`/`DNAME` hops (and any wildcard
+    /// expansion proofs for those hops), skipping terminal Authority negative
+    /// validation for the out-of-scope target.
+    BoundaryPrefix,
+}
+
+/// Bundled inputs for starting a [`DnssecValidatorMachine`] session.
+#[derive(Debug)]
+pub(crate) struct ValidationInput {
+    pub(crate) qname: Name,
+    pub(crate) qtype: RecordType,
+    pub(crate) qclass: DnsClass,
+    pub(crate) initial_message: Message,
+    pub(crate) scope: ValidationScope,
+    pub(crate) trust_anchors: Arc<TrustAnchorStore>,
+    pub(crate) cached_zones: ZoneTrustSnapshot,
+    pub(crate) limits: ValidationLimits,
+}
+
 /// Pure Sans-IO DNSSEC response and chain-of-trust validator state machine.
 ///
 /// Operates as a forwarding-mode validator: when walking down from a trust
@@ -469,7 +514,8 @@ pub(crate) struct DnssecValidatorMachine {
     pub(super) qtype: RecordType,
     pub(super) qclass: DnsClass,
     pub(super) initial_message: Message,
-    pub(super) trust_anchors: TrustAnchorStore,
+    pub(super) validation_scope: ValidationScope,
+    pub(super) trust_anchors: Arc<TrustAnchorStore>,
     pub(super) limits: ValidationLimits,
     pub(super) session_start: Option<UnixTime>,
     pub(super) subqueries_issued: usize,
@@ -492,24 +538,50 @@ impl DnssecValidatorMachine {
     /// Start validating `initial_message` received in response to
     /// `(qname, qtype, qclass)` with configured `trust_anchors`, cached
     /// `cached_zones`, and DoS `limits`.
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn start(
         qname: Name,
         qtype: RecordType,
         qclass: DnsClass,
         initial_message: Message,
-        trust_anchors: TrustAnchorStore,
+        trust_anchors: impl Into<Arc<TrustAnchorStore>>,
         cached_zones: &ZoneTrustSnapshot,
         limits: ValidationLimits,
     ) -> Self {
+        Self::start_session(ValidationInput {
+            qname,
+            qtype,
+            qclass,
+            initial_message,
+            scope: ValidationScope::FullMessage,
+            trust_anchors: trust_anchors.into(),
+            cached_zones: cached_zones.clone(),
+            limits,
+        })
+    }
+
+    /// Start a DNSSEC validation session from owned [`ValidationInput`],
+    /// consuming `cached_zones` directly without cloning cached zone keys.
+    pub(crate) fn start_session(input: ValidationInput) -> Self {
+        let ValidationInput {
+            qname,
+            qtype,
+            qclass,
+            initial_message,
+            scope: validation_scope,
+            trust_anchors,
+            cached_zones,
+            limits,
+        } = input;
         let qclass_code = qclass.to_u16();
         let mut known_zones = BTreeMap::new();
-        for ((class_code, name), trust) in &cached_zones.zones {
-            if *class_code != qclass_code {
+        for ((class_code, name), trust) in cached_zones.zones {
+            if class_code != qclass_code {
                 continue;
             }
             let status = match trust {
                 ZoneTrust::Secure(keys) => SessionZoneStatus::Secure {
-                    keys: keys.clone(),
+                    keys,
                     verified_at: None,
                 },
                 // RFC 4035 §5.2: a configured trust anchor at `(zone, class)`
@@ -520,13 +592,13 @@ impl DnssecValidatorMachine {
                         continue;
                     }
                     SessionZoneStatus::Insecure {
-                        reason: *reason,
-                        ttl: *ttl,
+                        reason,
+                        ttl,
                         verified_at: None,
                     }
                 }
             };
-            known_zones.insert(name.clone(), status);
+            known_zones.insert(name, status);
         }
 
         let mut machine = Self {
@@ -534,6 +606,7 @@ impl DnssecValidatorMachine {
             qtype,
             qclass,
             initial_message,
+            validation_scope,
             trust_anchors,
             limits,
             session_start: None,
@@ -555,6 +628,12 @@ impl DnssecValidatorMachine {
 
         machine.plan_initial_steps();
         machine
+    }
+
+    /// Consume this validator and return the original validated [`Message`]
+    /// without cloning.
+    pub(crate) fn into_message(self) -> Message {
+        self.initial_message
     }
 
     /// Advance the state machine until it either needs a `DS`/`DNSKEY`
@@ -693,6 +772,14 @@ impl DnssecValidatorMachine {
     }
 
     fn finish(&mut self, status: SecurityStatus, now: UnixTime) -> DnssecAction {
+        let signed_ttl_cap = match &status {
+            SecurityStatus::Secure(validated) => Some(validated.effective_ttl),
+            SecurityStatus::Insecure(_) => self
+                .min_bounds
+                .and_then(|timed| timed.remaining_at(now).ok())
+                .map(|bounds| bounds.ttl),
+            SecurityStatus::Bogus(_) => None,
+        };
         self.terminal = Some(status.clone());
         self.active_walk = None;
         self.pending_query = None;
@@ -703,6 +790,7 @@ impl DnssecValidatorMachine {
             .collect();
         let report = ValidationReport {
             status,
+            signed_ttl_cap,
             learned_zones,
         };
         self.finished_report = Some(report.clone());
@@ -1213,7 +1301,7 @@ impl DnssecValidatorMachine {
                     &rrset,
                     &self.initial_message.answers,
                     auth_zone,
-                    &zone_keys.keys,
+                    zone_keys.keys.as_ref(),
                     WildcardPolicy::Allow,
                     &mut ctx,
                 ) {

@@ -23,7 +23,7 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `zstd`                | zstd                                        | Stable       | Zstd response decompression                                                                                        |
 | `blocking`            | selected native runtime                     | Stable       | Synchronous wrapper for Tokio, smol, or compio clients                                                             |
 | `dns`                 | socket2 (native)                            | Stable       | Runtime-agnostic Sans-IO DNS resolver (UDP, TCP, and opt-in RFC 6762 mDNS; works across tokio, smol, compio, and blocking) |
-| `dnssec`              | `dns`, `ring` or `aws-lc-rs`                | Experimental | Runtime-agnostic Sans-IO DNSSEC cryptographic validator engine and provider wiring (RFC 4033/4034/4035/5155; requires exactly one of `rustls-ring` or `rustls-aws-lc-rs`; resolver integration not yet exposed) |
+| `dnssec`              | `dns`, `ring` or `aws-lc-rs`                | Experimental | Runtime-agnostic Sans-IO DNSSEC cryptographic validation in `DnsResolver` (RFC 4033/4034/4035/5155/6840; `DnssecPolicy::Validate` + `DnssecTrustAnchor`, requires exactly one of `rustls-ring` or `rustls-aws-lc-rs`) |
 | `doh`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-HTTPS (RFC 8484; requires one rustls provider, works across all native runtimes) |
 | `dot`                 | `dns`, `rustls`                             | Stable       | Runtime-agnostic Sans-IO DNS-over-TLS (RFC 7858; requires one rustls provider, works across all native runtimes)   |
 | `tower`               | tower-service, tower-layer                  | Stable       | Tower Service/Layer integration                                                                                    |
@@ -99,7 +99,7 @@ aioduct = { version = "0.2.6", features = ["tokio", "rustls", "rustls-ring", "to
 # Built-in Sans-IO DNS resolver (works with tokio, smol, or compio; smol shown)
 aioduct = { version = "0.2.6", features = ["smol", "dns"] }
 
-# Built-in DNS with the DNSSEC validator engine over UDP/TCP (no rustls required; resolver integration not yet exposed)
+# Built-in DNS with end-to-end DNSSEC validation over UDP/TCP (no rustls required)
 aioduct = { version = "0.2.6", features = ["tokio", "dnssec", "rustls-ring"] }
 
 # Built-in DNS with both DoT and DoH (tokio + ring)

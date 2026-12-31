@@ -1547,6 +1547,24 @@ mod tests {
             );
             assert_eq!(
                 classify_service_binding_lookup_error(
+                    &AioductError::Dns(crate::dns::DnsError::DnssecValidation(
+                        crate::dns::DnssecValidationKind::SignatureVerificationFailed,
+                    )),
+                    false
+                ),
+                ServiceBindingLookupDisposition::Propagate
+            );
+            assert_eq!(
+                classify_service_binding_lookup_error(
+                    &AioductError::Dns(crate::dns::DnsError::DnssecValidation(
+                        crate::dns::DnssecValidationKind::MissingRrsig,
+                    )),
+                    true
+                ),
+                ServiceBindingLookupDisposition::Propagate
+            );
+            assert_eq!(
+                classify_service_binding_lookup_error(
                     &AioductError::Dns(crate::dns::DnsError::TruncatedTcpResponse),
                     true
                 ),

@@ -13,16 +13,43 @@ mod tests;
 
 use std::hash::{Hash, Hasher};
 use std::net::SocketAddr;
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+use std::sync::Arc;
 use std::time::Duration;
 
 use self::lru::BoundedLru;
 use super::config::{DomainRoute, canonicalize_domain};
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+use super::dnssec::{ValidatedZoneKeys, VerifiedZoneUpdate, ZoneTrust, ZoneTrustSnapshot};
 use super::mdns::{MAX_MDNS_CACHE_TTL_SECS, socket_addr_scope_id};
 use super::wire::{DnsClass, MAX_TTL, Name, Record, RecordType, effective_ttl, negative_ttl};
 use crate::core::time::MonoTime;
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+use crate::core::time::UnixTime;
 
 /// Default maximum number of cached entries (`positive` + `negative`).
 pub(crate) const DEFAULT_MAX_ENTRIES: usize = 1024;
+/// Maximum number of cached DNSSEC zone trust entries (`ValidatedZoneKeys` and
+/// proven `Insecure` delegations) retained across validations (`0` when
+/// `max_entries == 0`).
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+const DEFAULT_MAX_ZONE_TRUST_ENTRIES: usize = 256;
 /// Default minimum TTL applied to positive entries (`0s`, so RFC 1035/2181
 /// `TTL == 0` records are not cached unless explicitly configured).
 pub(crate) const DEFAULT_MIN_POSITIVE_TTL: Duration = Duration::ZERO;
@@ -243,6 +270,48 @@ impl DnsCacheConfig {
         }
     }
 
+    /// Computes the effective positive TTL for `scope` given a raw minimum
+    /// RRset TTL in seconds and an optional hard upper bound `chain_min_ttl`
+    /// (for example a DNSSEC RRSIG remaining lifetime per RFC 4035 §5.3.3).
+    ///
+    /// `min_positive_ttl` never extends a positive entry past `chain_min_ttl`.
+    pub(crate) fn effective_positive_ttl_capped(
+        &self,
+        scope: &CacheScope,
+        min_ttl_secs: u32,
+        chain_min_ttl: Option<u32>,
+    ) -> Duration {
+        let mut clamped = effective_ttl(min_ttl_secs);
+        if let Some(bound) = chain_min_ttl {
+            clamped = clamped.min(effective_ttl(bound));
+        }
+        let mut effective = self.effective_positive_ttl(scope, clamped);
+        if let Some(bound) = chain_min_ttl {
+            effective = effective.min(Duration::from_secs(u64::from(effective_ttl(bound))));
+        }
+        effective
+    }
+
+    /// Computes the effective negative TTL for `scope` given a raw RFC 2308
+    /// `SOA` negative TTL in seconds and an optional hard upper bound
+    /// `chain_min_ttl` (such as a DNSSEC RRSIG remaining lifetime per
+    /// RFC 4035 §5.3.3).
+    pub(crate) fn effective_negative_ttl_capped(
+        &self,
+        scope: &CacheScope,
+        neg_ttl_secs: u32,
+        chain_min_ttl: Option<u32>,
+    ) -> Duration {
+        let mut ttl_secs = neg_ttl_secs;
+        if let Some(bound) = chain_min_ttl {
+            ttl_secs = ttl_secs.min(effective_ttl(bound));
+        }
+        if *scope == CacheScope::Mdns {
+            ttl_secs = ttl_secs.min(MAX_MDNS_CACHE_TTL_SECS);
+        }
+        Duration::from_secs(u64::from(ttl_secs)).min(self.max_negative_ttl)
+    }
+
     fn normalized(mut self) -> Self {
         self.max_positive_ttl = self.max_positive_ttl.min(MAX_DNS_TTL_DURATION);
         self.max_negative_ttl = self.max_negative_ttl.min(MAX_DNS_TTL_DURATION);
@@ -258,8 +327,10 @@ pub(crate) struct CacheEntryMeta {
     /// Whether negative answers from `responder` are trusted to short-circuit
     /// failover and withdraw discovered endpoints.
     pub(crate) trust_negative_responses: bool,
-    /// Whether the upstream response carried the DNSSEC Authenticated Data
-    /// (`AD`) bit.
+    /// Whether this entry is DNSSEC-authenticated: derived from local
+    /// cryptographic verification when `DnssecPolicy::Validate` is active
+    /// (ignoring any upstream `AD` bit), or from the upstream `AD` bit when
+    /// `trust_ad` is enabled without local DNSSEC validation.
     pub(crate) authenticated_data: bool,
 }
 
@@ -410,8 +481,10 @@ pub(crate) struct CachedPositive {
     pub(crate) responder_scope_id: u32,
     /// Whether negative answers from `responder` are trusted.
     pub(crate) trust_negative_responses: bool,
-    /// Whether the upstream response carried the DNSSEC Authenticated Data
-    /// (`AD`) bit.
+    /// Whether this entry is DNSSEC-authenticated: derived from local
+    /// cryptographic verification when `DnssecPolicy::Validate` is active
+    /// (ignoring any upstream `AD` bit), or from the upstream `AD` bit when
+    /// `trust_ad` is enabled without local DNSSEC validation.
     pub(crate) authenticated_data: bool,
     /// RFC 2181 §5.4.1 trustworthiness rank (`Answer` vs `Additional`).
     pub(crate) rank: CacheRank,
@@ -453,8 +526,10 @@ pub(crate) struct CachedNegative {
     /// downstream lookup logic never promotes an untrusted negative response to
     /// trusted endpoint withdrawal).
     pub(crate) trust_negative_responses: bool,
-    /// Whether the upstream response carried the DNSSEC Authenticated Data
-    /// (`AD`) bit.
+    /// Whether this entry is DNSSEC-authenticated: derived from local
+    /// cryptographic verification when `DnssecPolicy::Validate` is active
+    /// (ignoring any upstream `AD` bit), or from the upstream `AD` bit when
+    /// `trust_ad` is enabled without local DNSSEC validation.
     pub(crate) authenticated_data: bool,
     /// Monotonic timestamp when this entry was cached.
     pub(crate) inserted_at: MonoTime,
@@ -592,6 +667,37 @@ pub(crate) fn select_negative_soa<'a>(
         .map(|(_, record)| record)
 }
 
+/// Cache key isolating learned DNSSEC zone trust entries by
+/// `(scope, class, canonical_lowercase_zone)`.
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ZoneTrustCacheKey {
+    scope: CacheScope,
+    class: u16,
+    zone: Name,
+}
+
+/// Cached DNSSEC zone trust entry stored in [`DnsCache`] on the monotonic
+/// timeline so remaining TTL and signature lifetimes decrement accurately
+/// across validations without ambient wall-clock reads.
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedZoneTrust {
+    class: DnsClass,
+    trust: ZoneTrust,
+    inserted_at: MonoTime,
+    verified_wall_at: UnixTime,
+    valid_until: MonoTime,
+}
+
 /// Pure synchronous, deterministic, bounded LRU DNS cache supporting RFC 2181
 /// positive RRsets, RFC 2308 negative caching, split-DNS scope isolation,
 /// topology-generation invalidation, and RFC 8767 serve-stale fallback.
@@ -600,6 +706,15 @@ pub(crate) struct DnsCache {
     config: DnsCacheConfig,
     generation: u64,
     lru: BoundedLru<CacheKey, CacheEntry>,
+    /// Bounded LRU of verified DNSSEC zone keys and proven unsigned
+    /// delegations, isolated per [`CacheScope`] and cleared on topology
+    /// generation changes.
+    #[cfg(any(
+        feature = "dnssec",
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    zone_trust: BoundedLru<ZoneTrustCacheKey, CachedZoneTrust>,
     /// Exact count of currently stored [`CacheRank::Additional`] entries,
     /// enabling O(1) capacity checks and Answer-before-Additional eviction
     /// priority without scanning the LRU when no Additional entries exist.
@@ -643,6 +758,16 @@ impl DnsCache {
             config: normalized,
             generation,
             lru: BoundedLru::new(normalized.max_entries),
+            #[cfg(any(
+                feature = "dnssec",
+                feature = "__fuzz",
+                all(test, not(target_arch = "wasm32"))
+            ))]
+            zone_trust: BoundedLru::new(if normalized.max_entries == 0 {
+                0
+            } else {
+                DEFAULT_MAX_ZONE_TRUST_ENTRIES
+            }),
             additional_entries: 0,
             last_purge_at: None,
         }
@@ -693,8 +818,191 @@ impl DnsCache {
     /// Removes all entries while preserving `config` and `generation`.
     pub(crate) fn clear(&mut self) {
         self.lru.clear();
+        #[cfg(any(
+            feature = "dnssec",
+            feature = "__fuzz",
+            all(test, not(target_arch = "wasm32"))
+        ))]
+        self.zone_trust.clear();
         self.additional_entries = 0;
         self.last_purge_at = None;
+    }
+
+    /// Returns the number of cached DNSSEC zone trust entries.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn zone_trust_len(&self) -> usize {
+        self.zone_trust.len()
+    }
+
+    /// Commit newly verified DNSSEC zone trust updates learned during a
+    /// validation session under `scope` at monotonic timestamp `now`.
+    ///
+    /// Entries with zero remaining lifetime or under [`CacheScope::Mdns`] are
+    /// never cached (evicting any prior entry for that key), and caching is
+    /// skipped completely when `max_entries == 0`.
+    #[cfg(any(
+        feature = "dnssec",
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    pub(crate) fn insert_zone_trust(
+        &mut self,
+        scope: &CacheScope,
+        updates: &[VerifiedZoneUpdate],
+        now: MonoTime,
+        wall_now: UnixTime,
+    ) {
+        if self.config.max_entries == 0 || *scope == CacheScope::Mdns {
+            return;
+        }
+        for update in updates {
+            let key = ZoneTrustCacheKey {
+                scope: scope.clone(),
+                class: update.class.to_u16(),
+                zone: update.zone.to_lowercase(),
+            };
+            let (raw_secs, max_ttl) = match &update.trust {
+                ZoneTrust::Secure(keys) => (
+                    keys.ttl.min(keys.sig_remaining_secs),
+                    self.config.max_positive_ttl,
+                ),
+                // RFC 2308 §5 / RFC 4035 §5.2: provably insecure delegations
+                // rely on negative DS proofs and must respect `max_negative_ttl`
+                // so newly signed domains are not pinned `Insecure` for 24h.
+                ZoneTrust::Insecure { ttl, .. } => (*ttl, self.config.max_negative_ttl),
+            };
+            if raw_secs == 0 {
+                let _ = self.zone_trust.remove(&key);
+                continue;
+            }
+            let effective_dur = Duration::from_secs(u64::from(raw_secs)).min(max_ttl);
+            let effective_secs = u32::try_from(effective_dur.as_secs()).unwrap_or(MAX_TTL);
+            if effective_secs == 0 {
+                let _ = self.zone_trust.remove(&key);
+                continue;
+            }
+            let Some(valid_until) = now.checked_add(Duration::from_secs(u64::from(effective_secs)))
+            else {
+                let _ = self.zone_trust.remove(&key);
+                continue;
+            };
+            // Clamp cached RRset TTL to `effective_secs` while preserving the
+            // real cryptographic `sig_remaining_secs` (RFC 4035 §§5.3.1, 5.3.3)
+            // so normal cache-TTL expiry never triggers spurious
+            // `SignatureTimeInvalid` mid-validation while a sub-query is in flight.
+            let clamped_trust = match &update.trust {
+                ZoneTrust::Secure(keys) => ZoneTrust::Secure(ValidatedZoneKeys {
+                    keys: Arc::clone(&keys.keys),
+                    ttl: keys.ttl.min(effective_secs),
+                    sig_remaining_secs: keys.sig_remaining_secs,
+                }),
+                ZoneTrust::Insecure { reason, ttl } => ZoneTrust::Insecure {
+                    reason: *reason,
+                    ttl: (*ttl).min(effective_secs),
+                },
+            };
+            self.zone_trust.insert(
+                key,
+                CachedZoneTrust {
+                    class: update.class,
+                    trust: clamped_trust,
+                    inserted_at: now,
+                    verified_wall_at: wall_now,
+                    valid_until,
+                },
+            );
+        }
+    }
+
+    /// Build a point-in-time [`ZoneTrustSnapshot`] for `scope` at monotonic
+    /// timestamp `now` and wall-clock timestamp `wall_now`, evicting expired
+    /// entries (including entries expired across OS suspend / forward NTP jumps
+    /// or invalidated by backward wall-clock steps), promoting `qname`'s
+    /// ancestor chain up to `"."` to MRU, and decrementing elapsed seconds
+    /// from each entry's remaining TTL and signature lifetime.
+    #[cfg(any(
+        feature = "dnssec",
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    pub(crate) fn zone_trust_snapshot(
+        &mut self,
+        scope: &CacheScope,
+        qname: &Name,
+        qclass: DnsClass,
+        now: MonoTime,
+        wall_now: UnixTime,
+    ) -> ZoneTrustSnapshot {
+        if self.config.max_entries == 0 || *scope == CacheScope::Mdns || self.zone_trust.is_empty()
+        {
+            return ZoneTrustSnapshot::empty();
+        }
+        self.zone_trust.retain(|_, entry| {
+            if now >= entry.valid_until || wall_now < entry.verified_wall_at {
+                return false;
+            }
+            let wall_elapsed = wall_elapsed_secs(wall_now, entry.verified_wall_at);
+            let max_wall_secs = match &entry.trust {
+                ZoneTrust::Secure(keys) => u64::from(keys.ttl.min(keys.sig_remaining_secs)),
+                ZoneTrust::Insecure { ttl, .. } => u64::from(*ttl),
+            };
+            wall_elapsed < max_wall_secs
+        });
+        if self.zone_trust.is_empty() {
+            return ZoneTrustSnapshot::empty();
+        }
+        // Touch ancestor zones from `qname` up to `"."` so root and hot TLD
+        // trust entries stay near MRU instead of sitting at the LRU tail.
+        let qclass_code = qclass.to_u16();
+        let mut key = ZoneTrustCacheKey {
+            scope: scope.clone(),
+            class: qclass_code,
+            zone: qname.to_lowercase(),
+        };
+        loop {
+            if let Some(idx) = self.zone_trust.index_of(&key) {
+                self.zone_trust.promote(idx);
+            }
+            match key.zone.parent() {
+                Some(parent) => key.zone = parent,
+                None => break,
+            }
+        }
+        let mut snapshot = ZoneTrustSnapshot::empty();
+        self.zone_trust.for_each(|key, entry| {
+            if &key.scope != scope || key.class != qclass_code {
+                return;
+            }
+            let mono_elapsed = now.saturating_duration_since(entry.inserted_at).as_secs();
+            let wall_elapsed = wall_elapsed_secs(wall_now, entry.verified_wall_at);
+            let elapsed_secs = u32::try_from(mono_elapsed.max(wall_elapsed)).unwrap_or(u32::MAX);
+            let adjusted = match &entry.trust {
+                ZoneTrust::Secure(keys) => {
+                    let ttl = keys.ttl.saturating_sub(elapsed_secs);
+                    let sig_remaining_secs = keys.sig_remaining_secs.saturating_sub(elapsed_secs);
+                    if ttl == 0 || sig_remaining_secs == 0 {
+                        return;
+                    }
+                    ZoneTrust::Secure(ValidatedZoneKeys {
+                        keys: Arc::clone(&keys.keys),
+                        ttl,
+                        sig_remaining_secs,
+                    })
+                }
+                ZoneTrust::Insecure { reason, ttl } => {
+                    let remaining = ttl.saturating_sub(elapsed_secs);
+                    if remaining == 0 {
+                        return;
+                    }
+                    ZoneTrust::Insecure {
+                        reason: *reason,
+                        ttl: remaining,
+                    }
+                }
+            };
+            snapshot.insert_lowercase(key.zone.clone(), entry.class, adjusted);
+        });
+        snapshot
     }
 
     fn store_entry(&mut self, key: CacheKey, entry: CacheEntry) {
@@ -784,6 +1092,14 @@ impl DnsCache {
             }
             keep
         });
+        #[cfg(any(
+            feature = "dnssec",
+            feature = "__fuzz",
+            all(test, not(target_arch = "wasm32"))
+        ))]
+        {
+            let _ = self.zone_trust.retain(|_, entry| now < entry.valid_until);
+        }
         self.additional_entries = self.additional_entries.saturating_sub(removed_additional);
         self.last_purge_at = Some(now);
         removed
@@ -1251,18 +1567,16 @@ impl DnsCache {
             //# significant bit set as if the entire value received was zero.
             min_ttl_secs = min_ttl_secs.min(record.ttl());
         }
-        if let Some(bound) = input.chain_min_ttl {
-            min_ttl_secs = min_ttl_secs.min(effective_ttl(bound));
-        }
-
         //= references/rfc/rfc2181.txt#section-8
         //# Implementations are always free to place an upper bound on any TTL
         //# received, and treat any larger values as if they were that upper
         //# bound.  The TTL specifies a maximum time to live, not a mandatory
         //# time to live.
-        let effective = self
-            .config
-            .effective_positive_ttl(key.scope(), min_ttl_secs);
+        let effective = self.config.effective_positive_ttl_capped(
+            key.scope(),
+            min_ttl_secs,
+            input.chain_min_ttl,
+        );
 
         //= references/rfc/rfc8767.txt#section-7
         //# The continuing prohibition against using data with a 0-second TTL
@@ -1378,20 +1692,16 @@ impl DnsCache {
         //= references/rfc/rfc2308.txt#section-5
         //# When the authoritative server creates this record its TTL
         //# is taken from the minimum of the SOA.MINIMUM field and SOA's TTL.
-        let Some(mut neg_ttl_secs) = negative_ttl(soa_record, input.target_name) else {
+        let Some(neg_ttl_secs) = negative_ttl(soa_record, input.target_name) else {
             self.remove_key(&key);
             return CacheInsertOutcome::NotCachedInvalidSoa;
         };
 
-        if let Some(bound) = input.chain_min_ttl {
-            neg_ttl_secs = neg_ttl_secs.min(effective_ttl(bound));
-        }
-        if *key.scope() == CacheScope::Mdns {
-            neg_ttl_secs = neg_ttl_secs.min(MAX_MDNS_CACHE_TTL_SECS);
-        }
-
-        let effective =
-            Duration::from_secs(u64::from(neg_ttl_secs)).min(self.config.max_negative_ttl);
+        let effective = self.config.effective_negative_ttl_capped(
+            key.scope(),
+            neg_ttl_secs,
+            input.chain_min_ttl,
+        );
 
         if effective.is_zero() {
             self.remove_key(&key);
@@ -1577,4 +1887,18 @@ impl SharedDnsCache {
     ) -> CacheInsertOutcome {
         self.inner.lock().insert_negative(key, input, now)
     }
+}
+
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+fn wall_elapsed_secs(wall_now: UnixTime, verified_wall_at: UnixTime) -> u64 {
+    u64::try_from(
+        wall_now
+            .seconds()
+            .saturating_sub(verified_wall_at.seconds()),
+    )
+    .unwrap_or(u64::MAX)
 }

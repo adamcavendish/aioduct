@@ -605,8 +605,8 @@ ALPN, config, and strict PEM parsing), `ProxyError` (proxy configuration, HTTP
 HTTP/2, HTTP/3, and QUIC protocol/transport failures), `ChunkDownloadError`
 (parallel ranged download framing, `Content-Range`, validators, workers, and
 `ChunkSink`), `MessageSignatureError` (RFC 9421), `DnsError` (DNS resolution,
-wire, framing, TLS/DoT, and DoH failures on native targets with the `dns`
-feature), `WasiHostError` (Wasmtime host policy with the `wasmtime` feature),
+wire, framing, DNSSEC validation via `DnssecValidationKind`, TLS/DoT, and DoH
+failures on native targets with the `dns` / `dnssec` features), `WasiHostError` (Wasmtime host policy with the `wasmtime` feature),
 and `WasiError` (WASI Preview 2 guest-side errors with the `wasi-p2` feature)
 are reachable through `AioductError::io()`, `AioductError::tls()`,
 `AioductError::proxy()`, `AioductError::http_protocol()`,
@@ -1025,7 +1025,7 @@ use aioduct::AioductError;
 // AioductError::Io(_)           — value-typed I/O errors (`IoError`: kind, raw_os_error, message)
 // AioductError::Tls(_)          — structured TLS handshake, verification, alert, ALPN, config, and PEM detail (`TlsError`)
 // AioductError::Proxy(_)        — structured proxy configuration, HTTP CONNECT, and SOCKS4/SOCKS5 detail (`ProxyError`)
-// AioductError::Dns(_)          — structured DNS resolution, wire, and transport detail (`dns` feature on native targets)
+// AioductError::Dns(_)          — structured DNS resolution, wire, DNSSEC validation (`DnssecValidationKind`), and transport detail (`dns` / `dnssec` features on native targets)
 // AioductError::ChunkDownload(_) — structured parallel range-download framing, Content-Range, validator, worker, and sink errors (`ChunkDownloadError`)
 // AioductError::MessageSignature(_) — RFC 9421 detail payload (`MessageSignatureError`)
 // AioductError::WasiHost(_)     — WASI HTTP host setup and body/trailer policy detail (`wasmtime` feature on native targets)
@@ -1088,7 +1088,7 @@ use aioduct::AioductError;
 | `proxy()` | Returns the structured `ProxyError` detail payload, if any |
 | `http_protocol()` | Returns the structured `HttpProtocolError` detail payload, if any (`PeerOrigin`, `Http2ErrorScope`, `h2_reason_code()`, `h2_last_stream_id()`, `h3_error_code()`, `h3_last_stream_id()`, `is_remote_h2_goaway()`, `is_remote_h2_refused_stream()`, and RFC 9113 `H2_*` / RFC 9114 `H3_*` / RFC 9204 `QPACK_*` / RFC 9297 `H3_DATAGRAM_ERROR` error code constants) |
 | `chunk_download()` | Returns the structured `ChunkDownloadError` detail payload, if any |
-| `dns()` | Returns the structured `DnsError` detail payload, if any (`dns` feature on native targets) |
+| `dns()` | Returns the structured `DnsError` detail payload, if any (`dns` feature on native targets; includes `DnsError::DnssecValidation(DnssecValidationKind)` when `dnssec` validation rejects a `Bogus` response) |
 | `message_signature()` | Returns the RFC 9421 detail payload, if any |
 | `wasi_host()` | Returns the WASI HTTP host detail payload, if any (`wasmtime` feature on native targets) |
 | `wasi()` | Returns the WASI Preview 2 HTTP detail payload, if any (`wasi-p2` feature) |

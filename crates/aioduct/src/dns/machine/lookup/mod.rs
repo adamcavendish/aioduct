@@ -21,8 +21,8 @@
 //! - Immediate streaming on unambiguous/locked scopes and search-candidate buffering
 //! - RFC 1034 §3.6.2 CNAME chain chasing (`MAX_CNAME_HOPS = 8`), loop & exclusivity checks
 //! - RFC 2308 verified negative evidence (`trust_negative_responses` + enclosing `IN` SOA)
-//! - `DnsCache` positive/negative lookup, insertion, topology sync, and RFC 8767 serve-stale
-//! - Extension seams for future DNSSEC (`DnssecPolicy`) and RFC 6724 sorting (`AddressSorter`)
+//! - `DnsCache` positive/negative/zone-trust lookup, insertion, topology sync, and RFC 8767 serve-stale
+//! - End-to-end Sans-IO DNSSEC validation (`DnssecPolicy`) and RFC 6724 destination sorting (`AddressSorter`)
 
 #![forbid(unsafe_code)]
 
@@ -33,13 +33,14 @@ mod service_binding;
 mod service_binding_tests;
 #[cfg(test)]
 mod tests;
+mod validated_exchange;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use self::family::{FamilyProgress, FamilySettlement, FamilyTask, StepContext};
+use self::family::{FamilyProgress, FamilySettlement, FamilyTask, StepContext, route_scope_for};
 use self::plan::{
     filter_allowed_family, finalize_addresses, incompatible_family_error, is_localhost, is_onion,
     localhost_raw_loopback_addrs, lookup_hosts_raw_candidates, no_addresses_error,
@@ -53,13 +54,19 @@ use self::service_binding::{
     ServiceBindingPlanInit, ServiceBindingProgress, ServiceBindingSettlement, ServiceBindingTask,
     plan_service_binding,
 };
-use crate::core::time::MonoTime;
+use crate::core::time::{MonoTime, UnixTime};
 use crate::dns::DnsError;
 use crate::dns::addr_select::{SourceAddressInfo, sort_destinations};
 use crate::dns::cache::DnsCache;
 #[cfg(any(feature = "dns", test))]
 use crate::dns::config::SystemConfigSnapshot;
 use crate::dns::config::{CurrentSystemConfig, LookupSource, NameServer};
+#[cfg(any(
+    feature = "dnssec",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+use crate::dns::dnssec::DnssecCrypto;
 use crate::dns::machine::exchange::{
     DnsRng, ExchangeConfig, ExchangeEvent, QueryTransport, QueryTransportKind,
 };
@@ -112,17 +119,6 @@ impl RouteProbeId {
     }
 }
 
-/// Extension seam for future Sans-IO DNSSEC validation (RFC 4033/4034/4035).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum DnssecPolicy {
-    /// Do not perform DNSSEC cryptographic verification (default).
-    ///
-    /// Preserves upstream `AD` bits in cache metadata and permits DNSSEC RR
-    /// types (`RRSIG`, `NSEC`, `NSEC3`, `DS`, `DNSKEY`) alongside `CNAME`.
-    #[default]
-    Unchecked,
-}
-
 /// Extension seam for destination address ordering (for example RFC 6724 §6
 /// `ProbeRoutes` source-address selection).
 pub(crate) trait AddressSorter: Send + Sync + 'static {
@@ -144,13 +140,21 @@ pub(crate) struct LookupMachineConfig {
     /// Default exchange wire parameters (`use_0x20`, `dnssec_ok`, `wire_mode`,
     /// `edns_udp_payload_size`). Per-lookup resolver options (`timeout`,
     /// `attempts`, `rotate`, `edns0`, `use_vc`, `trust_ad`, `ndots`, `no_aaaa`,
-    /// `lookup_order`) come from [`CurrentSystemConfig::snapshot`].
+    /// `lookup_order`) and DNSSEC policy/trust anchors come from
+    /// [`CurrentSystemConfig::snapshot`].
     pub(crate) exchange: ExchangeConfig,
-    /// DNSSEC policy seam (default [`DnssecPolicy::Unchecked`]).
-    pub(crate) dnssec_policy: DnssecPolicy,
     /// Optional destination address sorter (default `None`, equivalent to
     /// [`IdentityAddressSorter`]).
     pub(crate) address_sorter: Option<Arc<dyn AddressSorter>>,
+    /// Optional DNSSEC cryptographic backend override (used by Miri and
+    /// deterministic tests; production `dnssec` builds default to
+    /// `DefaultDnssecCrypto` with zero heap allocation).
+    #[cfg(any(
+        feature = "dnssec",
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    pub(crate) dnssec_crypto: Option<Arc<dyn DnssecCrypto>>,
     /// Test override replacing the default RFC 6762 link-local multicast
     /// endpoint(s) with explicit mDNS target server(s).
     #[cfg(all(test, feature = "dns", not(target_arch = "wasm32")))]
@@ -159,11 +163,16 @@ pub(crate) struct LookupMachineConfig {
 
 impl fmt::Debug for LookupMachineConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LookupMachineConfig")
-            .field("exchange", &self.exchange)
-            .field("dnssec_policy", &self.dnssec_policy)
-            .field("has_address_sorter", &self.address_sorter.is_some())
-            .finish()
+        let mut dbg = f.debug_struct("LookupMachineConfig");
+        dbg.field("exchange", &self.exchange)
+            .field("has_address_sorter", &self.address_sorter.is_some());
+        #[cfg(any(
+            feature = "dnssec",
+            feature = "__fuzz",
+            all(test, not(target_arch = "wasm32"))
+        ))]
+        dbg.field("has_dnssec_crypto_override", &self.dnssec_crypto.is_some());
+        dbg.finish()
     }
 }
 
@@ -174,16 +183,54 @@ impl LookupMachineConfig {
         self
     }
 
-    /// Overrides the [`DnssecPolicy`] seam.
-    pub(crate) const fn with_dnssec_policy(mut self, policy: DnssecPolicy) -> Self {
-        self.dnssec_policy = policy;
-        self
-    }
-
     /// Attaches a custom destination [`AddressSorter`].
     pub(crate) fn with_address_sorter(mut self, sorter: Arc<dyn AddressSorter>) -> Self {
         self.address_sorter = Some(sorter);
         self
+    }
+
+    /// Attaches a custom [`DnssecCrypto`] backend (for deterministic Miri and
+    /// unit tests without FFI).
+    #[cfg(any(
+        feature = "dnssec",
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    pub(crate) fn with_dnssec_crypto(mut self, crypto: Arc<dyn DnssecCrypto>) -> Self {
+        self.dnssec_crypto = Some(crypto);
+        self
+    }
+
+    /// Return the active [`DnssecCrypto`] backend: explicit override if set,
+    /// otherwise the zero-allocation static `DefaultDnssecCrypto` when the
+    /// `dnssec` feature is enabled on native targets.
+    #[cfg(any(
+        feature = "dnssec",
+        feature = "__fuzz",
+        all(test, not(target_arch = "wasm32"))
+    ))]
+    pub(crate) fn effective_dnssec_crypto(&self) -> Option<&dyn DnssecCrypto> {
+        if let Some(crypto) = self.dnssec_crypto.as_deref() {
+            return Some(crypto);
+        }
+        #[cfg(all(
+            feature = "dnssec",
+            not(target_arch = "wasm32"),
+            any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+        ))]
+        {
+            static DEFAULT_CRYPTO: crate::dns::dnssec::DefaultDnssecCrypto =
+                crate::dns::dnssec::DefaultDnssecCrypto;
+            Some(&DEFAULT_CRYPTO)
+        }
+        #[cfg(not(all(
+            feature = "dnssec",
+            not(target_arch = "wasm32"),
+            any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+        )))]
+        {
+            None
+        }
     }
 
     /// Overrides the Multicast DNS target server list for deterministic
@@ -435,6 +482,19 @@ impl LookupMode {
     }
 }
 
+/// Controls whether `EndpointQuery` answers stream as each address family
+/// settles or buffer until all sibling families of the active candidate settle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndpointEmissionMode {
+    /// Emit each family's answer as soon as the candidate is locked.
+    Streaming,
+    /// Under `DnssecPolicy::Validate` with multiple sibling families
+    /// (`A` + `AAAA`), hold all answers for the active candidate until every
+    /// sibling settles so a later `Bogus` verdict on the other family fails
+    /// closed with zero partial `EmitAnswer`s leaked.
+    WaitAllFamilies,
+}
+
 #[derive(Debug)]
 enum CandidateMode {
     Ordinary {
@@ -448,8 +508,12 @@ enum CandidateMode {
         /// Whether this candidate's scope is unambiguous or already locked by
         /// a positive `Addresses` answer.
         locked: bool,
-        /// Non-address answers buffered before locking on a multi-candidate
-        /// search or when a `[Dns, Files]` fallback is available.
+        /// Whether settled answers stream immediately or buffer until every
+        /// sibling family on this candidate settles.
+        emission_mode: EndpointEmissionMode,
+        /// Answers buffered before locking on a multi-candidate search /
+        /// `[Dns, Files]` fallback, or while waiting for sibling families to
+        /// finish DNSSEC validation.
         buffered: Vec<LookupEndpointAnswer>,
         /// In-flight RFC 6724 kernel route probes for settled multi-address
         /// family results on this candidate.
@@ -513,6 +577,13 @@ struct RunningState {
     current_candidate: Option<CandidateState>,
     last_error: Option<AioductError>,
     any_answer_emitted: bool,
+}
+
+/// Paired monotonic and wall-clock timestamps for one synchronous state-machine step.
+#[derive(Clone, Copy, Debug)]
+struct StepClocks {
+    mono: MonoTime,
+    wall: UnixTime,
 }
 
 #[derive(Debug)]
@@ -696,8 +767,9 @@ impl LookupMachine {
         self.actions.pop_front()
     }
 
-    /// Starts the lookup at `now`, synchronizing cache and server-health
-    /// topology generations and enqueueing initial actions.
+    /// Starts the lookup at monotonic `now` and UTC wall-clock `wall_now`,
+    /// synchronizing cache and server-health topology generations and
+    /// enqueueing initial actions.
     ///
     /// Calling `start` more than once is a safe no-op.
     pub(crate) fn start(
@@ -706,6 +778,7 @@ impl LookupMachine {
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
         now: MonoTime,
+        wall_now: UnixTime,
     ) {
         if !matches!(self.phase, MachinePhase::Idle) {
             return;
@@ -719,6 +792,10 @@ impl LookupMachine {
             return;
         }
 
+        let clocks = StepClocks {
+            mono: now,
+            wall: wall_now,
+        };
         let (host, port, address_family, is_endpoints) = match &self.mode {
             LookupMode::ServiceBinding { host, port, scheme } => {
                 match plan_service_binding(
@@ -742,7 +819,7 @@ impl LookupMachine {
                                 nxdomain_summary: None,
                             },
                         ));
-                        self.advance_service_binding_candidates(cache, tracker, rng, now);
+                        self.advance_service_binding_candidates(cache, tracker, rng, clocks);
                     }
                 }
                 return;
@@ -899,11 +976,11 @@ impl LookupMachine {
             any_answer_emitted: false,
         }));
 
-        self.advance_candidates(cache, tracker, rng, now);
+        self.advance_candidates(cache, tracker, rng, clocks);
     }
 
-    /// Processes an incoming I/O or timer [`LookupEvent`], queueing any
-    /// resulting [`LookupAction`]s.
+    /// Processes an incoming I/O or timer [`LookupEvent`] at wall-clock
+    /// `wall_now`, queueing any resulting [`LookupAction`]s.
     ///
     /// Events arriving before [`Self::start`], after completion, or for stale /
     /// cancelled [`ExchangeId`]s are safely ignored with zero panics.
@@ -913,6 +990,7 @@ impl LookupMachine {
         cache: &mut DnsCache,
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
+        wall_now: UnixTime,
     ) {
         if !matches!(
             self.phase,
@@ -934,7 +1012,17 @@ impl LookupMachine {
                     self.expire_deadline();
                     return;
                 }
-                self.handle_route_probed(id, sources, now, cache, tracker, rng);
+                self.handle_route_probed(
+                    id,
+                    sources,
+                    StepClocks {
+                        mono: now,
+                        wall: wall_now,
+                    },
+                    cache,
+                    tracker,
+                    rng,
+                );
             }
             LookupEvent::ExchangeResponse {
                 id,
@@ -955,7 +1043,10 @@ impl LookupMachine {
                         packet,
                         now,
                     },
-                    now,
+                    StepClocks {
+                        mono: now,
+                        wall: wall_now,
+                    },
                     cache,
                     tracker,
                     rng,
@@ -980,7 +1071,10 @@ impl LookupMachine {
                         age_secs,
                         now,
                     },
-                    now,
+                    StepClocks {
+                        mono: now,
+                        wall: wall_now,
+                    },
                     cache,
                     tracker,
                     rng,
@@ -1005,7 +1099,10 @@ impl LookupMachine {
                         packet,
                         now,
                     },
-                    now,
+                    StepClocks {
+                        mono: now,
+                        wall: wall_now,
+                    },
                     cache,
                     tracker,
                     rng,
@@ -1019,7 +1116,10 @@ impl LookupMachine {
                 self.dispatch_exchange_event(
                     id,
                     ExchangeEvent::Timeout { now },
-                    now,
+                    StepClocks {
+                        mono: now,
+                        wall: wall_now,
+                    },
                     cache,
                     tracker,
                     rng,
@@ -1044,7 +1144,10 @@ impl LookupMachine {
                         error,
                         now,
                     },
-                    now,
+                    StepClocks {
+                        mono: now,
+                        wall: wall_now,
+                    },
                     cache,
                     tracker,
                     rng,
@@ -1186,11 +1289,12 @@ impl LookupMachine {
     }
 
     fn abort_fatal(&mut self, err: AioductError) {
-        // Strip any unsent queries or route probes queued earlier in the same
-        // synchronous step (for example `AAAA` queued just before `A` hit an
-        // RNG failure) so zero wire packets or probes run on fail-closed
-        // errors, and suppress `CancelExchange` / `CancelRouteProbe` for any
-        // stripped ID the driver never observed.
+        // Strip any unsent queries, route probes, or endpoint answers queued
+        // earlier in the same synchronous step (for example `AAAA` queued just
+        // before `A` hit an RNG or DNSSEC failure) so zero wire packets,
+        // probes, or partial answers leak on fail-closed errors, and suppress
+        // `CancelExchange` / `CancelRouteProbe` for any stripped ID the driver
+        // never observed.
         let mut stripped_exchanges = Vec::new();
         let mut stripped_probes = Vec::new();
         self.actions.retain(|action| match action {
@@ -1202,6 +1306,7 @@ impl LookupMachine {
                 stripped_probes.push(*id);
                 false
             }
+            LookupAction::EmitAnswer(_) => false,
             _ => true,
         });
 
@@ -1241,9 +1346,15 @@ impl LookupMachine {
                         .push_back(LookupAction::CancelRouteProbe { id });
                 }
             }
-            MachinePhase::RunningServiceBinding(_)
-            | MachinePhase::Idle
-            | MachinePhase::Completed => {}
+            MachinePhase::RunningServiceBinding(running) => {
+                if let Some(task) = &mut running.current_task
+                    && let Some(id) = task.cancel_active()
+                    && !stripped_exchanges.contains(&id)
+                {
+                    self.actions.push_back(LookupAction::CancelExchange { id });
+                }
+            }
+            MachinePhase::Idle | MachinePhase::Completed => {}
         }
 
         self.finish_err(err);
@@ -1254,6 +1365,8 @@ impl LookupMachine {
         let any_delivered = match &mut self.phase {
             MachinePhase::Running(running) => {
                 if let Some(candidate) = &mut running.current_candidate {
+                    let any_validating_dnssec =
+                        candidate.tasks.iter().any(FamilyTask::is_validating_dnssec);
                     let mut active_ids = Vec::new();
                     for task in &mut candidate.tasks {
                         if let Some(id) = task.cancel_active() {
@@ -1264,13 +1377,33 @@ impl LookupMachine {
                     for id in active_ids {
                         self.actions.push_back(LookupAction::CancelExchange { id });
                     }
-                    if let CandidateMode::Endpoints { pending_probes, .. } = &mut candidate.mode {
+                    if let CandidateMode::Endpoints {
+                        locked,
+                        buffered,
+                        pending_probes,
+                        ..
+                    } = &mut candidate.mode
+                    {
                         let mut probe_ids: Vec<RouteProbeId> =
                             pending_probes.drain(..).map(|probe| probe.id).collect();
                         probe_ids.sort_unstable();
                         for id in probe_ids {
                             self.actions
                                 .push_back(LookupAction::CancelRouteProbe { id });
+                        }
+                        // If a dual-stack DNSSEC candidate buffered already-validated
+                        // positive answers and no sibling family is actively mid-validation
+                        // (for example, only a kernel route probe or unanswered wire query
+                        // timed out), flush the validated answers instead of dropping them.
+                        let has_validated_positive = *locked
+                            && buffered.iter().any(|ans| {
+                                matches!(&ans.outcome, EndpointOutcome::Addresses(addrs) if !addrs.is_empty())
+                            });
+                        if has_validated_positive && !any_validating_dnssec {
+                            running.any_answer_emitted = true;
+                            for answer in buffered.drain(..) {
+                                self.actions.push_back(LookupAction::EmitAnswer(answer));
+                            }
                         }
                     }
                 }
@@ -1311,7 +1444,7 @@ impl LookupMachine {
         &mut self,
         id: RouteProbeId,
         sources: &[Option<SourceAddressInfo>],
-        now: MonoTime,
+        clocks: StepClocks,
         cache: &mut DnsCache,
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
@@ -1394,14 +1527,14 @@ impl LookupMachine {
             valid_until: completed_probe.valid_until,
         };
         self.deliver_endpoint_answer(answer);
-        self.advance_candidates(cache, tracker, rng, now);
+        self.advance_candidates(cache, tracker, rng, clocks);
     }
 
     fn dispatch_exchange_event(
         &mut self,
         id: ExchangeId,
         event: ExchangeEvent<'_>,
-        now: MonoTime,
+        clocks: StepClocks,
         cache: &mut DnsCache,
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
@@ -1416,18 +1549,19 @@ impl LookupMachine {
                         dns_config: &self.current.snapshot.config,
                         machine_config: &self.config,
                         deadline: self.deadline,
+                        wall_now: clocks.wall,
                         allow_stale_fallback: true,
                         cache,
                         tracker,
                         rng,
                         next_exchange_id: &mut self.next_exchange_id,
                     };
-                    task.handle_exchange_event(event, now, &mut ctx)
+                    task.handle_exchange_event(event, clocks.mono, &mut ctx)
                 });
             if let Some(progress) = progress
                 && self.handle_service_binding_progress(progress)
             {
-                self.advance_service_binding_candidates(cache, tracker, rng, now);
+                self.advance_service_binding_candidates(cache, tracker, rng, clocks);
             }
             return;
         }
@@ -1451,13 +1585,15 @@ impl LookupMachine {
                 dns_config: &self.current.snapshot.config,
                 machine_config: &self.config,
                 deadline: self.deadline,
+                wall_now: clocks.wall,
                 allow_stale_fallback,
                 cache,
                 tracker,
                 rng,
                 next_exchange_id: &mut self.next_exchange_id,
             };
-            let progress = candidate.tasks[slot].handle_exchange_event(event, now, &mut ctx);
+            let progress =
+                candidate.tasks[slot].handle_exchange_event(event, clocks.mono, &mut ctx);
             progress.map(|p| (slot, p))
         };
 
@@ -1483,7 +1619,7 @@ impl LookupMachine {
             }
             FamilyProgress::Settled(settlement) => {
                 self.record_settlement(slot, settlement);
-                self.advance_candidates(cache, tracker, rng, now);
+                self.advance_candidates(cache, tracker, rng, clocks);
             }
             FamilyProgress::Fatal(err) => {
                 self.abort_fatal(err);
@@ -1498,7 +1634,7 @@ impl LookupMachine {
         cache: &mut DnsCache,
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
-        now: MonoTime,
+        clocks: StepClocks,
     ) {
         let is_endpoints = self.mode.is_endpoints();
 
@@ -1554,8 +1690,21 @@ impl LookupMachine {
                         .collect();
                     let unambiguous = running.candidates.len() == 1;
                     let mode = if is_endpoints {
+                        let candidate_scope = route_scope_for(&self.current.snapshot.config, &name);
+                        let emission_mode = if self
+                            .current
+                            .snapshot
+                            .config
+                            .dnssec_validates_scope(&candidate_scope)
+                            && tasks.len() > 1
+                        {
+                            EndpointEmissionMode::WaitAllFamilies
+                        } else {
+                            EndpointEmissionMode::Streaming
+                        };
                         CandidateMode::Endpoints {
                             locked: unambiguous && !running.has_matching_files_fallback,
+                            emission_mode,
                             buffered: Vec::new(),
                             pending_probes: Vec::new(),
                         }
@@ -1597,13 +1746,14 @@ impl LookupMachine {
                         dns_config: &self.current.snapshot.config,
                         machine_config: &self.config,
                         deadline: self.deadline,
+                        wall_now: clocks.wall,
                         allow_stale_fallback: !is_endpoints,
                         cache,
                         tracker,
                         rng,
                         next_exchange_id: &mut self.next_exchange_id,
                     };
-                    candidate.tasks[slot].start_or_continue(&mut ctx, now)
+                    candidate.tasks[slot].start_or_continue(&mut ctx, clocks.mono)
                 };
 
                 match progress {
@@ -1751,7 +1901,10 @@ impl LookupMachine {
             return;
         };
         let CandidateMode::Endpoints {
-            locked, buffered, ..
+            locked,
+            emission_mode,
+            buffered,
+            ..
         } = &mut candidate.mode
         else {
             return;
@@ -1759,7 +1912,12 @@ impl LookupMachine {
 
         let is_positive =
             matches!(&answer.outcome, EndpointOutcome::Addresses(addrs) if !addrs.is_empty());
-        if *locked {
+        if *emission_mode == EndpointEmissionMode::WaitAllFamilies {
+            if is_positive {
+                *locked = true;
+            }
+            buffered.push(answer);
+        } else if *locked {
             running.any_answer_emitted = true;
             self.actions.push_back(LookupAction::EmitAnswer(answer));
         } else if is_positive {
@@ -1841,6 +1999,9 @@ impl LookupMachine {
                 locked, buffered, ..
             } => {
                 if locked {
+                    for answer in buffered {
+                        self.actions.push_back(LookupAction::EmitAnswer(answer));
+                    }
                     self.phase = MachinePhase::Completed;
                     self.actions
                         .push_back(LookupAction::Finish(LookupResult::Endpoints(Ok(()))));
@@ -1867,7 +2028,13 @@ impl LookupMachine {
             let MachinePhase::Running(running) = &mut self.phase else {
                 return;
             };
-            let hit = if running.files_fallback_after_dns {
+            let last_error = running.last_error.take();
+            let dnssec_failed = last_error
+                .as_ref()
+                .and_then(|err| err.dns())
+                .and_then(DnsError::dnssec_validation_kind)
+                .is_some();
+            let hit = if running.files_fallback_after_dns && !dnssec_failed {
                 lookup_hosts_raw_candidates(
                     &self.current.snapshot.hosts,
                     &running.raw_name,
@@ -1887,7 +2054,7 @@ impl LookupMachine {
             } else {
                 None
             };
-            (hit, running.last_error.take())
+            (hit, last_error)
         };
 
         if let Some((fqdn, scope_families, query_families, addrs, address_family)) = fallback_hit {
@@ -1916,7 +2083,7 @@ impl LookupMachine {
         cache: &mut DnsCache,
         tracker: &mut ServerTracker,
         rng: &mut (impl DnsRng + ?Sized),
-        now: MonoTime,
+        clocks: StepClocks,
     ) {
         while let MachinePhase::RunningServiceBinding(running) = &mut self.phase {
             let Some(qname) = running.candidates.pop_front() else {
@@ -1935,13 +2102,14 @@ impl LookupMachine {
                 dns_config: &self.current.snapshot.config,
                 machine_config: &self.config,
                 deadline: self.deadline,
+                wall_now: clocks.wall,
                 allow_stale_fallback: true,
                 cache,
                 tracker,
                 rng,
                 next_exchange_id: &mut self.next_exchange_id,
             };
-            let progress = task.start_or_continue(&mut ctx, now);
+            let progress = task.start_or_continue(&mut ctx, clocks.mono);
             if !self.handle_service_binding_progress(progress) {
                 return;
             }
@@ -2054,8 +2222,8 @@ fn apply_explicit_family_preference(
 }
 
 /// Return `true` when an ordinary hostname lookup (`ResolveRequest`) will
-/// initially target a cryptographically protected DNS route (`trust_ad`, DoT,
-/// DoH, or DoQ) per RFC 9460 §3.1.
+/// initially target a cryptographically protected DNS route
+/// (`DnssecPolicy::Validate`, `trust_ad`, DoT, DoH, or DoQ) per RFC 9460 §3.1.
 ///
 /// Matches the exact route and search-list selection of [`LookupMachine`] so
 /// unrelated split-DNS routes, IP literals, `.localhost.`, `.onion.`, and
@@ -2109,7 +2277,8 @@ pub(crate) fn is_resolve_pre_query_protected(
 
 /// Return `true` when an RFC 9460 SVCB/HTTPS service-binding lookup
 /// (`ServiceBindingQuery`) will initially target a cryptographically protected
-/// DNS route (`trust_ad`, DoT, DoH, or DoQ) per RFC 9460 §3.1.
+/// DNS route (`DnssecPolicy::Validate`, `trust_ad`, DoT, DoH, or DoQ) per
+/// RFC 9460 §3.1.
 #[cfg(any(feature = "dns", test))]
 pub(crate) fn is_service_binding_pre_query_protected(
     query: &ServiceBindingQuery,

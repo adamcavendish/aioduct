@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::Mutex;
 
@@ -321,6 +321,10 @@ impl DnsTransport for FakeDnsTransport {
 
     fn now() -> Instant {
         FakeRuntime::now()
+    }
+
+    fn system_time() -> SystemTime {
+        FakeRuntime::system_time()
     }
 
     fn sleep_until(deadline: Instant) -> Self::Sleep {
@@ -2956,8 +2960,8 @@ fn async_io_tcp_multi_idle_stale_retry_and_txid_mismatch_eviction() {
         fn now() -> Instant {
             Instant::now()
         }
-        fn system_time() -> std::time::SystemTime {
-            std::time::SystemTime::now()
+        fn system_time() -> SystemTime {
+            SystemTime::now()
         }
         fn sleep(_duration: Duration) -> Self::Sleep {
             std::future::ready(())

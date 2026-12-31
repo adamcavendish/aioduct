@@ -16,17 +16,18 @@ use super::lookup::{
     MAX_SVCB_CHAIN_HOPS, RouteProbeId,
 };
 use crate::AddressFamily;
-use crate::core::time::MonoTime;
+use crate::core::time::{MonoTime, UnixTime};
 use crate::dns::addr_select::{AddressSelectionPolicy, SourceAddressInfo, SourceMobility};
 use crate::dns::cache::{
     CacheEntry, CacheEntryMeta, CacheInsertOutcome, CacheKey, CacheScope, DnsCache, DnsCacheConfig,
     MAX_DNS_TTL_DURATION, NegativeEntryInput, NegativeKind, PositiveEntryInput,
 };
 use crate::dns::config::{
-    CurrentSystemConfig, DnsConfig, DomainRoute, LookupOptions, LookupSource, MdnsPolicy,
-    NameServer, NameServerProtocol, SystemConfigSnapshot, canonicalize_domain,
+    CurrentSystemConfig, DnsConfig, DnssecPolicy, DomainRoute, LookupOptions, LookupSource,
+    MdnsPolicy, NameServer, NameServerProtocol, SystemConfigSnapshot, canonicalize_domain,
     parse_doh_endpoint_url, parse_tls_server_name,
 };
+use crate::dns::dnssec::MockDnssecCrypto;
 use crate::dns::hosts::HostsTable;
 use crate::dns::mdns::{
     DEFAULT_MDNS_ATTEMPT_TIMEOUT, DEFAULT_MDNS_MAX_ATTEMPTS, DEFAULT_MDNS_PORT, Ipv4Subnet,
@@ -51,6 +52,7 @@ use crate::endpoint_discovery::types::{
 const MAX_EXCHANGE_STEPS: usize = 256;
 const MAX_LOOKUP_STEPS: usize = 512;
 const MAX_SYNTHETIC_ADVANCE_SECS: u64 = 86_400;
+const FUZZ_WALL_TIME: UnixTime = UnixTime::from_secs(1_700_000_000);
 
 /// Transport protocol selector for structured fuzz server specs.
 #[derive(Clone, Copy, Debug)]
@@ -598,132 +600,29 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                 current.clone(),
                 LookupMachineConfig::default(),
             );
-
-            machine.start(&mut cache, &mut tracker, &mut rng, base_now);
-
-            let mut now = base_now;
-            let mut in_flight: BTreeMap<ExchangeId, (SocketAddr, QueryTransportKind, MonoTime)> =
-                BTreeMap::new();
-            let mut in_flight_probes: BTreeMap<RouteProbeId, Vec<SocketAddr>> = BTreeMap::new();
-            let mut finish_count = 0usize;
-            let mut steps = 0usize;
-
-            loop {
-                steps += 1;
-                if steps > MAX_LOOKUP_STEPS {
-                    return Err("raw LookupMachine exceeded step bound".to_owned());
-                }
-
-                while let Some(action) = machine.poll_action() {
-                    match action {
-                        LookupAction::SendQuery {
-                            id,
-                            server,
-                            transport,
-                            packet,
-                            deadline: q_deadline,
-                        } => {
-                            let query =
-                                decode_message(&packet, WireMode::Unicast).map_err(|err| {
-                                    format!("raw LookupMachine emitted invalid wire query: {err}")
-                                })?;
-                            if let Some(q) = query.questions.first()
-                                && (is_onion_name(&q.qname) || is_localhost_name(&q.qname))
-                            {
-                                return Err(format!(
-                                    "raw LookupMachine leaked special-use name onto wire: {}",
-                                    q.qname.to_fqdn()
-                                ));
-                            }
-                            in_flight.insert(id, (server.addr, transport.kind(), q_deadline));
-                        }
-                        LookupAction::CancelExchange { id } => {
-                            in_flight.remove(&id);
-                        }
-                        LookupAction::ProbeRoutes { id, destinations } => {
-                            in_flight_probes.insert(id, destinations);
-                        }
-                        LookupAction::CancelRouteProbe { id } => {
-                            in_flight_probes.remove(&id);
-                        }
-                        LookupAction::EmitAnswer(_) => {}
-                        LookupAction::Finish(_) => {
-                            if !in_flight.is_empty() || !in_flight_probes.is_empty() {
-                                return Err(format!(
-                                    "raw LookupMachine emitted Finish with uncancelled in-flight work (exchanges={}, probes={})",
-                                    in_flight.len(),
-                                    in_flight_probes.len()
-                                ));
-                            }
-                            finish_count += 1;
-                        }
-                    }
-                }
-
-                if machine.is_complete() {
-                    if finish_count != 1 {
+            drive_raw_lookup_machine(
+                &mut machine,
+                &mut cache,
+                &mut tracker,
+                &mut rng,
+                RawLookupFuzzCtx {
+                    base_now,
+                    data,
+                    response_mode: RawResponseMode::Verbatim,
+                    label: "raw LookupMachine",
+                },
+                |query| {
+                    if let Some(q) = query.questions.first()
+                        && (is_onion_name(&q.qname) || is_localhost_name(&q.qname))
+                    {
                         return Err(format!(
-                            "raw LookupMachine completed with finish_count={finish_count}"
+                            "raw LookupMachine leaked special-use name onto wire: {}",
+                            q.qname.to_fqdn()
                         ));
                     }
-                    break;
-                }
-
-                if let Some((&probe_id, destinations)) = in_flight_probes.iter().next() {
-                    let sources: Vec<Option<SourceAddressInfo>> = destinations
-                        .iter()
-                        .map(|dst| Some(SourceAddressInfo::from_ip(dst.ip())))
-                        .collect();
-                    in_flight_probes.remove(&probe_id);
-                    machine.handle_event(
-                        LookupEvent::RouteProbed {
-                            id: probe_id,
-                            sources: &sources,
-                            now,
-                        },
-                        &mut cache,
-                        &mut tracker,
-                        &mut rng,
-                    );
-                } else if let Some((&id, &(addr, transport, q_deadline))) = in_flight.iter().next()
-                {
-                    // Feed raw bytes first, then advance to timeout if still active.
-                    machine.handle_event(
-                        LookupEvent::ExchangeResponse {
-                            id,
-                            from: addr,
-                            transport,
-                            packet: data,
-                            now,
-                        },
-                        &mut cache,
-                        &mut tracker,
-                        &mut rng,
-                    );
-                    if machine.is_exchange_active(id) {
-                        now = q_deadline.max(now);
-                        machine.handle_event(
-                            LookupEvent::ExchangeTimeout { id, now },
-                            &mut cache,
-                            &mut tracker,
-                            &mut rng,
-                        );
-                    }
-                    in_flight.remove(&id);
-                } else if let Some(next_dl) = machine.next_deadline() {
-                    now = next_dl.max(now);
-                    machine.handle_event(
-                        LookupEvent::DeadlineExpired { now },
-                        &mut cache,
-                        &mut tracker,
-                        &mut rng,
-                    );
-                } else {
-                    return Err(
-                        "raw LookupMachine stalled with no active exchanges or deadline".to_owned(),
-                    );
-                }
-            }
+                    Ok(())
+                },
+            )?;
         }
 
         // 3. Raw ServiceBinding LookupMachine fuzzing (HTTPS + generic SVCB).
@@ -758,7 +657,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                 current.clone(),
                 LookupMachineConfig::default(),
             );
-            machine.start(&mut cache, &mut tracker, &mut rng, base_now);
+            machine.start(&mut cache, &mut tracker, &mut rng, base_now, FUZZ_WALL_TIME);
 
             let mut now = base_now;
             let mut in_flight: BTreeMap<ExchangeId, (SocketAddr, QueryTransportKind, MonoTime)> =
@@ -861,6 +760,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                         &mut cache,
                         &mut tracker,
                         &mut rng,
+                        FUZZ_WALL_TIME,
                     );
                     if machine.is_exchange_active(id) {
                         now = q_deadline.max(now);
@@ -869,6 +769,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                             &mut cache,
                             &mut tracker,
                             &mut rng,
+                            FUZZ_WALL_TIME,
                         );
                     }
                     in_flight.remove(&id);
@@ -879,6 +780,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                         &mut cache,
                         &mut tracker,
                         &mut rng,
+                        FUZZ_WALL_TIME,
                     );
                 } else {
                     return Err(
@@ -924,7 +826,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
             mdns_current,
             LookupMachineConfig::default(),
         );
-        machine.start(&mut cache, &mut tracker, &mut rng, base_now);
+        machine.start(&mut cache, &mut tracker, &mut rng, base_now, FUZZ_WALL_TIME);
 
         let mut now = base_now;
         let mut in_flight: BTreeMap<ExchangeId, (QueryTransportKind, MonoTime)> = BTreeMap::new();
@@ -1028,6 +930,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                     &mut cache,
                     &mut tracker,
                     &mut rng,
+                    FUZZ_WALL_TIME,
                 );
             } else if let Some((&id, &(_, q_deadline))) = in_flight.iter().next() {
                 // Feed raw bytes from both a wrong-port source (must be ignored)
@@ -1044,6 +947,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                     &mut cache,
                     &mut tracker,
                     &mut rng,
+                    FUZZ_WALL_TIME,
                 );
                 if machine.is_exchange_active(id) {
                     machine.handle_event(
@@ -1057,6 +961,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                         &mut cache,
                         &mut tracker,
                         &mut rng,
+                        FUZZ_WALL_TIME,
                     );
                 }
                 if machine.is_exchange_active(id) {
@@ -1066,6 +971,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                         &mut cache,
                         &mut tracker,
                         &mut rng,
+                        FUZZ_WALL_TIME,
                     );
                 }
                 in_flight.remove(&id);
@@ -1076,6 +982,7 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
                     &mut cache,
                     &mut tracker,
                     &mut rng,
+                    FUZZ_WALL_TIME,
                 );
             } else {
                 return Err(
@@ -1086,7 +993,252 @@ pub fn check_raw_exchange_and_lookup(data: &[u8]) -> Result<(), String> {
         }
     }
 
+    // 5. Raw DNSSEC-validating `LookupMachine` fuzzing (`DnssecPolicy::Validate`
+    //    with `MockDnssecCrypto::permissive()` + multi-server failover + TXID/
+    //    Question patching so mutated answers reach `ValidatedExchange`,
+    //    `prepare_boundary_prefix_message`, `DnssecValidatorMachine`, and
+    //    `zone_trust_snapshot`).
+    {
+        let dnssec_cfg = DnsConfig {
+            name_servers: vec![s1, s2],
+            options: LookupOptions {
+                attempts: 1,
+                timeout: Duration::from_millis(200),
+                ..Default::default()
+            },
+            dnssec_policy: DnssecPolicy::Validate,
+            ..Default::default()
+        };
+        let dnssec_current = CurrentSystemConfig {
+            snapshot: Arc::new(SystemConfigSnapshot {
+                config: dnssec_cfg,
+                hosts: HostsTable::default(),
+            }),
+            view: EndpointView::new(),
+            generation: 3,
+        };
+        let mut cache = DnsCache::new(DnsCacheConfig::default().with_max_entries(8));
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(derive_seed(data, 4035));
+        let mut machine = LookupMachine::new(
+            LookupMode::Resolve {
+                host: "app.example.test.".to_owned(),
+                port: 443,
+                address_family: AddressFamily::Ipv4Only,
+            },
+            Some(base_now.saturating_add(Duration::from_secs(3))),
+            dnssec_current,
+            LookupMachineConfig::default()
+                .with_dnssec_crypto(Arc::new(MockDnssecCrypto::permissive())),
+        );
+        drive_raw_lookup_machine(
+            &mut machine,
+            &mut cache,
+            &mut tracker,
+            &mut rng,
+            RawLookupFuzzCtx {
+                base_now,
+                data,
+                response_mode: RawResponseMode::MatchQueryHeader,
+                label: "raw DNSSEC LookupMachine",
+            },
+            |wire_q| {
+                if !wire_q.header.cd
+                    || wire_q.header.ad
+                    || !wire_q.edns.as_ref().is_some_and(|opt| opt.dnssec_ok)
+                {
+                    return Err(
+                        "raw DNSSEC LookupMachine violated DO=1 / CD=1 / AD=0 wire invariants"
+                            .to_owned(),
+                    );
+                }
+                Ok(())
+            },
+        )?;
+    }
+
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum RawResponseMode {
+    Verbatim,
+    MatchQueryHeader,
+}
+
+#[derive(Clone, Copy)]
+struct RawLookupFuzzCtx<'a> {
+    base_now: MonoTime,
+    data: &'a [u8],
+    response_mode: RawResponseMode,
+    label: &'a str,
+}
+
+fn patch_raw_response_for_query(data: &[u8], query: &Message) -> Vec<u8> {
+    if let Ok(mut decoded) = decode_message_resilient(data, WireMode::Unicast) {
+        decoded.header.id = query.header.id;
+        decoded.header.qr = true;
+        decoded.header.opcode = query.header.opcode;
+        decoded.questions = query.questions.clone();
+        if let Ok(encoded) = encode_message(&decoded, WireMode::Unicast) {
+            return encoded;
+        }
+    }
+    let mut patched = data.to_vec();
+    if patched.len() >= 12 {
+        let [hi, lo] = query.header.id.to_be_bytes();
+        patched[0] = hi;
+        patched[1] = lo;
+        patched[2] |= 0x80;
+    }
+    patched
+}
+
+fn drive_raw_lookup_machine<F>(
+    machine: &mut LookupMachine,
+    cache: &mut DnsCache,
+    tracker: &mut ServerTracker,
+    rng: &mut SeededDnsRng,
+    ctx: RawLookupFuzzCtx<'_>,
+    mut check_query: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Message) -> Result<(), String>,
+{
+    let RawLookupFuzzCtx {
+        base_now,
+        data,
+        response_mode,
+        label,
+    } = ctx;
+    machine.start(cache, tracker, rng, base_now, FUZZ_WALL_TIME);
+
+    let mut now = base_now;
+    let mut in_flight: BTreeMap<ExchangeId, (SocketAddr, QueryTransportKind, MonoTime, Message)> =
+        BTreeMap::new();
+    let mut in_flight_probes: BTreeMap<RouteProbeId, Vec<SocketAddr>> = BTreeMap::new();
+    let mut finish_count = 0usize;
+    let mut steps = 0usize;
+
+    loop {
+        steps += 1;
+        if steps > MAX_LOOKUP_STEPS {
+            return Err(format!("{label} exceeded step bound"));
+        }
+
+        while let Some(action) = machine.poll_action() {
+            match action {
+                LookupAction::SendQuery {
+                    id,
+                    server,
+                    transport,
+                    packet,
+                    deadline: q_deadline,
+                } => {
+                    let query = decode_message(&packet, WireMode::Unicast)
+                        .map_err(|err| format!("{label} emitted invalid wire query: {err}"))?;
+                    check_query(&query)?;
+                    in_flight.insert(id, (server.addr, transport.kind(), q_deadline, query));
+                }
+                LookupAction::CancelExchange { id } => {
+                    in_flight.remove(&id);
+                }
+                LookupAction::ProbeRoutes { id, destinations } => {
+                    in_flight_probes.insert(id, destinations);
+                }
+                LookupAction::CancelRouteProbe { id } => {
+                    in_flight_probes.remove(&id);
+                }
+                LookupAction::EmitAnswer(_) => {}
+                LookupAction::Finish(_) => {
+                    if !in_flight.is_empty() || !in_flight_probes.is_empty() {
+                        return Err(format!(
+                            "{label} emitted Finish with uncancelled in-flight work (exchanges={}, probes={})",
+                            in_flight.len(),
+                            in_flight_probes.len()
+                        ));
+                    }
+                    finish_count += 1;
+                }
+            }
+        }
+
+        if machine.is_complete() {
+            if finish_count != 1 {
+                return Err(format!(
+                    "{label} completed with finish_count={finish_count}"
+                ));
+            }
+            return Ok(());
+        }
+
+        if let Some((&probe_id, destinations)) = in_flight_probes.iter().next() {
+            let sources: Vec<Option<SourceAddressInfo>> = destinations
+                .iter()
+                .map(|dst| Some(SourceAddressInfo::from_ip(dst.ip())))
+                .collect();
+            in_flight_probes.remove(&probe_id);
+            machine.handle_event(
+                LookupEvent::RouteProbed {
+                    id: probe_id,
+                    sources: &sources,
+                    now,
+                },
+                cache,
+                tracker,
+                rng,
+                FUZZ_WALL_TIME,
+            );
+        } else if let Some((&id, _)) = in_flight.iter().next() {
+            let Some((addr, transport, q_deadline, query)) = in_flight.remove(&id) else {
+                continue;
+            };
+            let patched_buf;
+            let reply_bytes = match response_mode {
+                RawResponseMode::Verbatim => data,
+                RawResponseMode::MatchQueryHeader => {
+                    patched_buf = patch_raw_response_for_query(data, &query);
+                    patched_buf.as_slice()
+                }
+            };
+            machine.handle_event(
+                LookupEvent::ExchangeResponse {
+                    id,
+                    from: addr,
+                    transport,
+                    packet: reply_bytes,
+                    now,
+                },
+                cache,
+                tracker,
+                rng,
+                FUZZ_WALL_TIME,
+            );
+            if machine.is_exchange_active(id) {
+                now = q_deadline.max(now);
+                machine.handle_event(
+                    LookupEvent::ExchangeTimeout { id, now },
+                    cache,
+                    tracker,
+                    rng,
+                    FUZZ_WALL_TIME,
+                );
+            }
+        } else if let Some(next_dl) = machine.next_deadline() {
+            now = next_dl.max(now);
+            machine.handle_event(
+                LookupEvent::DeadlineExpired { now },
+                cache,
+                tracker,
+                rng,
+                FUZZ_WALL_TIME,
+            );
+        } else {
+            return Err(format!(
+                "{label} stalled with no active exchanges or deadline"
+            ));
+        }
+    }
 }
 
 /// Structured scenario selector for [`check_structured_service_binding`].
@@ -1257,7 +1409,7 @@ pub fn check_structured_service_binding(
             current.clone(),
             LookupMachineConfig::default(),
         );
-        machine.start(&mut cache, &mut tracker, &mut rng, base_now);
+        machine.start(&mut cache, &mut tracker, &mut rng, base_now, FUZZ_WALL_TIME);
 
         let mut step = 0usize;
         let mut query_count = 0usize;
@@ -1777,6 +1929,7 @@ pub fn check_structured_service_binding(
                 &mut cache,
                 &mut tracker,
                 &mut rng,
+                FUZZ_WALL_TIME,
             );
         }
     }
@@ -2857,14 +3010,15 @@ fn run_single_lookup_pass(
         cache,
         tracker,
         rng,
+        FUZZ_WALL_TIME,
     );
     if machine.poll_action().is_some() {
         return Err("LookupMachine emitted action before start()".to_owned());
     }
 
-    machine.start(cache, tracker, rng, start_now);
+    machine.start(cache, tracker, rng, start_now, FUZZ_WALL_TIME);
     // Duplicate start() must be a safe no-op.
-    machine.start(cache, tracker, rng, start_now);
+    machine.start(cache, tracker, rng, start_now, FUZZ_WALL_TIME);
 
     struct InFlightLookupQuery {
         server: NameServer,
@@ -3113,7 +3267,13 @@ fn run_single_lookup_pass(
             )?;
 
             // Late event after completion must be a no-op.
-            machine.handle_event(LookupEvent::DeadlineExpired { now }, cache, tracker, rng);
+            machine.handle_event(
+                LookupEvent::DeadlineExpired { now },
+                cache,
+                tracker,
+                rng,
+                FUZZ_WALL_TIME,
+            );
             if machine.poll_action().is_some() {
                 return Err("LookupMachine emitted action after completion".to_owned());
             }
@@ -3130,6 +3290,7 @@ fn run_single_lookup_pass(
                 cache,
                 tracker,
                 rng,
+                FUZZ_WALL_TIME,
             );
             machine.handle_event(
                 LookupEvent::RouteProbed {
@@ -3140,6 +3301,7 @@ fn run_single_lookup_pass(
                 cache,
                 tracker,
                 rng,
+                FUZZ_WALL_TIME,
             );
         }
 
@@ -3152,7 +3314,13 @@ fn run_single_lookup_pass(
                 && ((input.pick_order_bits >> ((step + 13) % 64)) & 0x3) == 0x3
             {
                 now = dl.max(now);
-                machine.handle_event(LookupEvent::DeadlineExpired { now }, cache, tracker, rng);
+                machine.handle_event(
+                    LookupEvent::DeadlineExpired { now },
+                    cache,
+                    tracker,
+                    rng,
+                    FUZZ_WALL_TIME,
+                );
                 continue;
             }
             let probe_keys: Vec<RouteProbeId> = in_flight_probes.keys().copied().collect();
@@ -3204,6 +3372,7 @@ fn run_single_lookup_pass(
                     cache,
                     tracker,
                     rng,
+                    FUZZ_WALL_TIME,
                 );
                 continue;
             }
@@ -3234,6 +3403,7 @@ fn run_single_lookup_pass(
                         cache,
                         tracker,
                         rng,
+                        FUZZ_WALL_TIME,
                     );
                 }
                 Some(FuzzLookupReply::TriggerOverallDeadline) => {
@@ -3244,6 +3414,7 @@ fn run_single_lookup_pass(
                             cache,
                             tracker,
                             rng,
+                            FUZZ_WALL_TIME,
                         );
                     } else {
                         now = active_q.deadline.max(now);
@@ -3252,6 +3423,7 @@ fn run_single_lookup_pass(
                             cache,
                             tracker,
                             rng,
+                            FUZZ_WALL_TIME,
                         );
                     }
                 }
@@ -3268,6 +3440,7 @@ fn run_single_lookup_pass(
                         cache,
                         tracker,
                         rng,
+                        FUZZ_WALL_TIME,
                     );
                 }
                 Some(FuzzLookupReply::RawBytes { packet }) => {
@@ -3283,6 +3456,7 @@ fn run_single_lookup_pass(
                         cache,
                         tracker,
                         rng,
+                        FUZZ_WALL_TIME,
                     );
                     if machine.is_exchange_active(chosen_id) {
                         now = active_q.deadline.max(now);
@@ -3291,6 +3465,7 @@ fn run_single_lookup_pass(
                             cache,
                             tracker,
                             rng,
+                            FUZZ_WALL_TIME,
                         );
                     }
                 }
@@ -3313,6 +3488,7 @@ fn run_single_lookup_pass(
                         cache,
                         tracker,
                         rng,
+                        FUZZ_WALL_TIME,
                     );
                     if machine.is_exchange_active(chosen_id) {
                         now = active_q.deadline.max(now);
@@ -3321,6 +3497,7 @@ fn run_single_lookup_pass(
                             cache,
                             tracker,
                             rng,
+                            FUZZ_WALL_TIME,
                         );
                     }
                 }
@@ -3343,6 +3520,7 @@ fn run_single_lookup_pass(
                         cache,
                         tracker,
                         rng,
+                        FUZZ_WALL_TIME,
                     );
                     // Immediately verify negative cache safety if this negative response
                     // settled the sub-exchange without emitting a retry.
@@ -3380,13 +3558,20 @@ fn run_single_lookup_pass(
                             cache,
                             tracker,
                             rng,
+                            FUZZ_WALL_TIME,
                         );
                     }
                 }
             }
         } else if let Some(next_dl) = machine.next_deadline() {
             now = next_dl.max(now);
-            machine.handle_event(LookupEvent::DeadlineExpired { now }, cache, tracker, rng);
+            machine.handle_event(
+                LookupEvent::DeadlineExpired { now },
+                cache,
+                tracker,
+                rng,
+                FUZZ_WALL_TIME,
+            );
         } else {
             return Err("LookupMachine stalled with no active exchanges or deadline".to_owned());
         }
@@ -6278,7 +6463,7 @@ fn run_structured_mdns_lookup_scenario(
         current,
         LookupMachineConfig::default(),
     );
-    machine.start(&mut cache, &mut tracker, &mut rng, base_now);
+    machine.start(&mut cache, &mut tracker, &mut rng, base_now, FUZZ_WALL_TIME);
 
     let mut now = base_now;
     let mut in_flight: BTreeMap<ExchangeId, (SocketAddr, QueryTransportKind, Vec<u8>, MonoTime)> =
@@ -6380,6 +6565,7 @@ fn run_structured_mdns_lookup_scenario(
                 &mut cache,
                 &mut tracker,
                 &mut rng,
+                FUZZ_WALL_TIME,
             );
         } else if let Some((&id, &(addr, kind, ref q_pkt, q_deadline))) = in_flight.iter().next() {
             let q_pkt = q_pkt.clone();
@@ -6572,6 +6758,7 @@ fn run_structured_mdns_lookup_scenario(
                     &mut cache,
                     &mut tracker,
                     &mut rng,
+                    FUZZ_WALL_TIME,
                 );
             } else {
                 machine.handle_event(
@@ -6585,6 +6772,7 @@ fn run_structured_mdns_lookup_scenario(
                     &mut cache,
                     &mut tracker,
                     &mut rng,
+                    FUZZ_WALL_TIME,
                 );
             }
             if machine.is_exchange_active(id) {
@@ -6594,6 +6782,7 @@ fn run_structured_mdns_lookup_scenario(
                     &mut cache,
                     &mut tracker,
                     &mut rng,
+                    FUZZ_WALL_TIME,
                 );
             }
         } else if let Some(dl) = machine.next_deadline() {
@@ -6603,6 +6792,7 @@ fn run_structured_mdns_lookup_scenario(
                 &mut cache,
                 &mut tracker,
                 &mut rng,
+                FUZZ_WALL_TIME,
             );
         } else {
             return Err("structured mDNS LookupMachine stalled".to_owned());

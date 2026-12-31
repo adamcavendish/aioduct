@@ -507,6 +507,11 @@ SPECIFICATION: references/rfc/rfc4034.txt
     TEXT[!MUST,implementation,test]:    checksum.
 
 SPECIFICATION: references/rfc/rfc4035.txt
+  SECTION: [The CD Bit](#section-3.2.2)
+    TEXT[implementation,test]:    The CD bit exists in order to allow a security-aware resolver to
+    TEXT[implementation,test]:    disable signature validation in a security-aware name server's
+    TEXT[implementation,test]:    processing of a particular query.
+
   SECTION: [Checking the RRSIG RR Validity](#section-5.3.1)
     TEXT[!MUST,implementation,test]:    o  The validator's notion of the current time MUST be less than or
     TEXT[!MUST,implementation,test]:       equal to the time listed in the RRSIG RR's Expiration field.

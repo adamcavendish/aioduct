@@ -45,7 +45,7 @@ use super::pool::DnsConnPool;
 use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, FramedDnsQuery, IpFamily, UDP_RECV_BUF_LEN};
 use crate::AioductError;
-use crate::core::time::{MonoTime, Timeline};
+use crate::core::time::{MonoTime, Timeline, UnixTime};
 use crate::dns::DnsError;
 use crate::dns::addr_select::SourceAddressInfo;
 #[cfg(feature = "doh")]
@@ -1744,7 +1744,8 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
     };
 
     latch_snapshot_protection(&current, &mode, protected_dns.as_deref());
-    let trust_ad = current.snapshot.config.trust_ad();
+    let dnssec_validating = current.snapshot.config.dnssec_validating();
+    let protected_policy = current.snapshot.config.trust_ad() || dnssec_validating;
     let route_snapshot = Arc::clone(&current.snapshot);
 
     // Refill OS entropy OUTSIDE `state.with_shared_state` so `getrandom::fill`
@@ -1755,6 +1756,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
     rng.prefill();
 
     let start_mono = timeline.at(T::now());
+    let start_wall = sample_wall_time::<T>(dnssec_validating);
     let mut machine = LookupMachine::new(
         mode.into_lookup_mode(),
         overall_mono_deadline.map(|dl| dl.end),
@@ -1763,7 +1765,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
     );
 
     state.with_shared_state(|cache, tracker| {
-        machine.start(cache, tracker, &mut rng, start_mono);
+        machine.start(cache, tracker, &mut rng, start_mono, start_wall);
     });
 
     let mut in_flight = Vec::new();
@@ -1801,7 +1803,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                                 | QueryTransport::DoQ { .. }
                         );
                         let route_protected = !is_mdns
-                            && !trust_ad
+                            && !protected_policy
                             && !encrypted
                             && crate::dns::wire::Name::decode_wire_uncompressed(
                                 &packet,
@@ -1811,7 +1813,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                             .is_ok_and(|(qname, _)| {
                                 route_snapshot.config.is_qname_route_protected(&qname)
                             });
-                        if !is_mdns && (trust_ad || encrypted || route_protected) {
+                        if !is_mdns && (protected_policy || encrypted || route_protected) {
                             flag.store(true, Ordering::Release);
                         }
                     }
@@ -1954,6 +1956,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
         .await;
 
         let event_now = timeline.at(T::now());
+        let event_wall = sample_wall_time::<T>(dnssec_validating);
         if matches!(wake, DriverWake::Exchange(_)) {
             rng.prefill();
         }
@@ -1966,6 +1969,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                         cache,
                         tracker,
                         &mut rng,
+                        event_wall,
                     );
                 });
             }
@@ -1981,6 +1985,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                         cache,
                         tracker,
                         &mut rng,
+                        event_wall,
                     );
                 });
             }
@@ -2008,6 +2013,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                         cache,
                         tracker,
                         &mut rng,
+                        event_wall,
                     );
                 });
 
@@ -2079,6 +2085,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                         cache,
                         tracker,
                         &mut rng,
+                        event_wall,
                     );
                 });
 
@@ -2123,6 +2130,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                         cache,
                         tracker,
                         &mut rng,
+                        event_wall,
                     );
                 });
             }
@@ -2146,6 +2154,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                         cache,
                         tracker,
                         &mut rng,
+                        event_wall,
                     );
                 });
             }
@@ -2160,6 +2169,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                         cache,
                         tracker,
                         &mut rng,
+                        event_wall,
                     );
                 });
             }
@@ -2190,10 +2200,19 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                         cache,
                         tracker,
                         &mut rng,
+                        event_wall,
                     );
                 });
             }
         }
+    }
+}
+
+fn sample_wall_time<T: DnsTransport>(dnssec_validating: bool) -> UnixTime {
+    if dnssec_validating {
+        UnixTime::from_system_time_saturating(T::system_time())
+    } else {
+        UnixTime::UNIX_EPOCH
     }
 }
 
@@ -2205,21 +2224,26 @@ mod tests {
     use std::pin::pin;
     use std::sync::atomic::AtomicUsize;
     use std::task::{Wake, Waker};
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use futures_util::StreamExt;
 
     use super::*;
+    use crate::dns::DnssecValidationKind;
     use crate::dns::cache::{CacheEntryMeta, CacheKey, CacheScope, PositiveEntryInput};
     use crate::dns::config::{
-        DnsConfig, LookupSource, MdnsPolicy, NameServerProtocol, SystemConfigSnapshot,
+        DnsConfig, DnssecPolicy, DnssecTrustAnchor, LookupSource, MdnsPolicy, NameServerProtocol,
+        SystemConfigSnapshot,
     };
+    use crate::dns::dnssec::MockDnssecCrypto;
     use crate::dns::driver::transport::{AsyncIoTcpStream, AsyncIoTransport, TestAsyncIoTransport};
     use crate::dns::hosts::HostsTable;
+    use crate::dns::machine::lookup::LookupMachineConfig;
     use crate::dns::mdns::{Ipv4Subnet, Ipv6Prefix};
     use crate::dns::wire::{
-        DnsClass, Header, Message, Name, NsecRecord, Opcode, Rcode, Rdata, Record, RecordType,
-        SvcParam, SvcbRecord, WireMode, decode_message, encode_message,
+        DNSKEY_FLAG_SEP, DNSKEY_FLAG_ZONE, DNSKEY_PROTOCOL_DNSSEC, DnsClass, DnskeyRecord, Header,
+        Message, Name, NsecRecord, Opcode, Rcode, Rdata, Record, RecordType, RrsigRecord, SvcParam,
+        SvcbRecord, WireMode, decode_message, encode_message, encode_rrsig_signed_data,
     };
     use crate::endpoint_discovery::types::{EndpointOutcome, EndpointSelection};
     use crate::runtime::RuntimeCompletion;
@@ -2601,6 +2625,10 @@ mod tests {
             FakeRuntime::now()
         }
 
+        fn system_time() -> SystemTime {
+            FakeRuntime::system_time()
+        }
+
         fn sleep_until(deadline: Instant) -> Self::Sleep {
             match SCRIPTED_CFG.with(std::cell::Cell::get).sleep {
                 ScriptedSleepMode::FakeClock => {
@@ -2708,7 +2736,13 @@ mod tests {
         );
         let mut rng = GetrandomDnsRng::new();
         state.with_shared_state(|cache, tracker| {
-            machine.start(cache, tracker, &mut rng, MonoTime::ZERO);
+            machine.start(
+                cache,
+                tracker,
+                &mut rng,
+                MonoTime::ZERO,
+                UnixTime::UNIX_EPOCH,
+            );
         });
         let Some(LookupAction::SendQuery { id, .. }) = machine.poll_action() else {
             unreachable!("first action is SendQuery")
@@ -3474,6 +3508,10 @@ mod tests {
                 FakeRuntime::now()
             }
 
+            fn system_time() -> SystemTime {
+                FakeRuntime::system_time()
+            }
+
             fn sleep_until(deadline: Instant) -> Self::Sleep {
                 FakeRuntime::sleep_until(deadline)
             }
@@ -3755,6 +3793,244 @@ mod tests {
     }
 
     #[test]
+    fn fake_runtime_dnssec_wall_clock_and_zero_wall_reads_when_disabled() {
+        let root_key = DnskeyRecord {
+            flags: DNSKEY_FLAG_ZONE | DNSKEY_FLAG_SEP,
+            protocol: DNSKEY_PROTOCOL_DNSSEC,
+            algorithm: 15,
+            public_key: vec![0x77; 32],
+        };
+        let root_digest = crate::sha256::compute(&root_key.ds_digest_input(&Name::root())).to_vec();
+        let anchor =
+            DnssecTrustAnchor::from_ds(".", root_key.key_tag(), root_key.algorithm, 2, root_digest)
+                .unwrap();
+
+        const BASE_SECS: u32 = 1_700_000_000;
+        const EXPIRY_SECS: u32 = BASE_SECS + 100;
+
+        thread_local! {
+            static DNSSEC_KEY: RefCell<Option<DnskeyRecord>> = const { RefCell::new(None) };
+        }
+
+        struct DnssecMockSocket {
+            reply: Mutex<Option<Vec<u8>>>,
+        }
+
+        struct DnssecMockTransport;
+
+        impl DnsTransport for DnssecMockTransport {
+            type UdpSocket = DnssecMockSocket;
+            type Sleep = FakeSleep;
+            type TcpStream = AsyncIoTcpStream;
+
+            fn now() -> Instant {
+                FakeRuntime::now()
+            }
+
+            fn system_time() -> SystemTime {
+                FakeRuntime::system_time()
+            }
+
+            fn sleep_until(deadline: Instant) -> Self::Sleep {
+                FakeRuntime::sleep_until(deadline)
+            }
+
+            async fn udp_connect(_server: SocketAddr) -> io::Result<Self::UdpSocket> {
+                Ok(DnssecMockSocket {
+                    reply: Mutex::new(None),
+                })
+            }
+
+            async fn udp_send(
+                sock: &Self::UdpSocket,
+                packet: Vec<u8>,
+            ) -> (io::Result<usize>, Vec<u8>) {
+                let query = decode_message(&packet, WireMode::Unicast).unwrap();
+                let q = &query.questions[0];
+                let key = DNSSEC_KEY.with(|cell| cell.borrow().clone().unwrap());
+                let sign = |rrset: &[Record]| -> Record {
+                    let owner = &rrset[0].name;
+                    let ttl = rrset[0].raw_ttl;
+                    let mut rrsig = RrsigRecord {
+                        type_covered: rrset[0].rtype(),
+                        algorithm: key.algorithm,
+                        labels: owner.label_count() as u8,
+                        orig_ttl: ttl,
+                        expiration: EXPIRY_SECS,
+                        inception: BASE_SECS - 100,
+                        key_tag: key.key_tag(),
+                        signer_name: Name::root(),
+                        signature: Vec::new(),
+                    };
+                    let refs: Vec<&Record> = rrset.iter().collect();
+                    let signed =
+                        encode_rrsig_signed_data(owner, DnsClass::In, &rrsig, &refs).unwrap();
+                    rrsig.signature =
+                        MockDnssecCrypto::sign(key.algorithm, &key.public_key, &signed);
+                    Record::new(owner.clone(), DnsClass::In, ttl, Rdata::Rrsig(rrsig))
+                };
+                let answers = if q.qtype == RecordType::Dnskey && q.qname.is_root() {
+                    let rr =
+                        Record::new(Name::root(), DnsClass::In, 300, Rdata::Dnskey(key.clone()));
+                    let sig = sign(std::slice::from_ref(&rr));
+                    vec![rr, sig]
+                } else {
+                    let rr = Record::new(
+                        q.qname.clone(),
+                        DnsClass::In,
+                        300,
+                        Rdata::A(Ipv4Addr::new(192, 0, 2, 123)),
+                    );
+                    let sig = sign(std::slice::from_ref(&rr));
+                    vec![rr, sig]
+                };
+                let mut hdr = Header::new_query(query.header.id);
+                hdr.qr = true;
+                hdr.rd = true;
+                hdr.ra = true;
+                hdr.opcode = Opcode::Query;
+                hdr.rcode = Rcode::NoError;
+                let wire = encode_message(
+                    &Message {
+                        header: hdr,
+                        questions: query.questions,
+                        answers,
+                        authorities: Vec::new(),
+                        additionals: Vec::new(),
+                        edns: None,
+                    },
+                    WireMode::Unicast,
+                )
+                .unwrap();
+                *sock.reply.lock() = Some(wire);
+                let len = packet.len();
+                (Ok(len), packet)
+            }
+
+            async fn udp_recv(
+                sock: &Self::UdpSocket,
+                mut buf: Vec<u8>,
+            ) -> (io::Result<usize>, Vec<u8>) {
+                let reply = sock.reply.lock().take().unwrap();
+                buf.clear();
+                buf.extend_from_slice(&reply);
+                (Ok(reply.len()), buf)
+            }
+
+            async fn tcp_exchange(
+                _server: SocketAddr,
+                _query: FramedDnsQuery,
+            ) -> Result<Vec<u8>, DnsError> {
+                Err(DnsError::UnsupportedTransport)
+            }
+
+            async fn tcp_connect(_server: SocketAddr) -> io::Result<Self::TcpStream> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "unused"))
+            }
+        }
+
+        struct ClearKey;
+        impl Drop for ClearKey {
+            fn drop(&mut self) {
+                DNSSEC_KEY.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+        DNSSEC_KEY.with(|cell| *cell.borrow_mut() = Some(root_key));
+        let _clear = ClearKey;
+
+        FakeRuntime::enter(|rt| {
+            rt.set_system_time(UNIX_EPOCH + Duration::from_secs(u64::from(BASE_SECS)));
+            let server = NameServer::udp("192.0.2.53:53".parse().unwrap()).unwrap();
+
+            // 1. With `DnssecPolicy::Disabled`, zero wall-clock reads occur!
+            let disabled_cfg = DnsConfig::from_name_servers([server.clone()])
+                .with_lookup_order([LookupSource::Dns]);
+            let disabled_state = DnsResolverState::from_snapshot_with_machine_config(
+                SystemConfigSnapshot {
+                    config: disabled_cfg,
+                    hosts: HostsTable::default(),
+                },
+                0,
+                LookupMachineConfig::default()
+                    .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict())),
+            );
+            let res_disabled = rt.block_on(drive_lookup_machine::<DnssecMockTransport>(
+                Arc::clone(&disabled_state),
+                DriverMode::Resolve(
+                    ResolveRequest::new("app.", 443).with_address_family(AddressFamily::Ipv4Only),
+                ),
+                None,
+            ));
+            assert!(matches!(
+                res_disabled,
+                DriverResult::Addresses(Ok(ref addrs))
+                    if addrs == &["192.0.2.123:443".parse().unwrap()]
+            ));
+            assert_eq!(
+                rt.wall_reads(),
+                0,
+                "DnssecPolicy::Disabled must not sample RuntimeCompletion::system_time()"
+            );
+
+            // 2. With `DnssecPolicy::Validate`, wall clock is sampled from
+            //    FakeRuntime: succeeds inside [inception, expiration], and
+            //    fails closed with `SignatureTimeInvalid` once virtual wall
+            //    time advances past `EXPIRY_SECS`!
+            let val_cfg = DnsConfig::from_name_servers([server])
+                .with_lookup_order([LookupSource::Dns])
+                .with_dnssec(DnssecPolicy::Validate)
+                .with_dnssec_trust_anchors([anchor]);
+            let val_state = DnsResolverState::from_snapshot_with_machine_config(
+                SystemConfigSnapshot {
+                    config: val_cfg,
+                    hosts: HostsTable::default(),
+                },
+                0,
+                LookupMachineConfig::default()
+                    .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict())),
+            );
+            let res_valid = rt.block_on(drive_lookup_machine::<DnssecMockTransport>(
+                Arc::clone(&val_state),
+                DriverMode::Resolve(
+                    ResolveRequest::new("app.", 443).with_address_family(AddressFamily::Ipv4Only),
+                ),
+                None,
+            ));
+            assert!(matches!(
+                res_valid,
+                DriverResult::Addresses(Ok(ref addrs))
+                    if addrs == &["192.0.2.123:443".parse().unwrap()]
+            ));
+            assert!(
+                rt.wall_reads() > 0,
+                "DnssecPolicy::Validate must sample FakeRuntime::system_time()"
+            );
+
+            // Advance FakeRuntime wall clock past RRSIG expiration!
+            rt.set_system_time(UNIX_EPOCH + Duration::from_secs(u64::from(EXPIRY_SECS) + 10));
+            let res_expired = rt.block_on(drive_lookup_machine::<DnssecMockTransport>(
+                Arc::clone(&val_state),
+                DriverMode::Resolve(
+                    ResolveRequest::new("app.", 443).with_address_family(AddressFamily::Ipv4Only),
+                ),
+                None,
+            ));
+            match res_expired {
+                DriverResult::Addresses(Err(err)) => {
+                    assert_eq!(
+                        err.dns().and_then(DnsError::dnssec_validation_kind),
+                        Some(DnssecValidationKind::SignatureTimeInvalid)
+                    );
+                }
+                other => panic!(
+                    "expected DNSSEC SignatureTimeInvalid after wall clock advance, got {other:?}"
+                ),
+            }
+            assert_eq!(rt.pending_timers(), 0);
+        });
+    }
+
+    #[test]
     fn fake_runtime_route_probing_enforces_rfc6724_freshness_deadline_and_disabled_skip() {
         //= references/rfc/rfc6724.txt#section-8
         //= type=test
@@ -3788,6 +4064,10 @@ mod tests {
 
             fn now() -> Instant {
                 FakeRuntime::now()
+            }
+
+            fn system_time() -> SystemTime {
+                FakeRuntime::system_time()
             }
 
             fn sleep_until(deadline: Instant) -> Self::Sleep {
@@ -4312,6 +4592,10 @@ mod tests {
                 FakeRuntime::now()
             }
 
+            fn system_time() -> SystemTime {
+                FakeRuntime::system_time()
+            }
+
             fn sleep_until(deadline: Instant) -> Self::Sleep {
                 FakeRuntime::sleep_until(deadline)
             }
@@ -4753,6 +5037,10 @@ mod tests {
 
             fn now() -> Instant {
                 FakeRuntime::now()
+            }
+
+            fn system_time() -> SystemTime {
+                FakeRuntime::system_time()
             }
 
             fn sleep_until(deadline: Instant) -> Self::Sleep {
@@ -6015,7 +6303,7 @@ pub(crate) mod fuzz_harness {
     use std::pin::Pin;
     use std::sync::Arc;
     use std::task::{Context, Poll, Waker};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use futures_core::Stream;
 
@@ -6477,6 +6765,10 @@ pub(crate) mod fuzz_harness {
 
         fn now() -> Instant {
             sim_now()
+        }
+
+        fn system_time() -> SystemTime {
+            UNIX_EPOCH + Duration::from_secs(1_700_000_000)
         }
 
         fn sleep_until(deadline: Instant) -> Self::Sleep {

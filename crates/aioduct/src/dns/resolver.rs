@@ -60,13 +60,26 @@ impl DnsResolverState {
         snapshot: SystemConfigSnapshot,
         cache_max_entries: usize,
     ) -> Arc<Self> {
+        Self::from_snapshot_with_machine_config(
+            snapshot,
+            cache_max_entries,
+            LookupMachineConfig::default(),
+        )
+    }
+
+    #[cfg(any(test, feature = "__fuzz"))]
+    pub(super) fn from_snapshot_with_machine_config(
+        snapshot: SystemConfigSnapshot,
+        cache_max_entries: usize,
+        machine_config: LookupMachineConfig,
+    ) -> Arc<Self> {
         Arc::new(Self {
             system_config: SystemConfig::from_snapshot(snapshot),
             cache: SharedDnsCache::new(
                 DnsCacheConfig::default().with_max_entries(cache_max_entries),
             ),
             tracker: SharedServerTracker::new(),
-            machine_config: LookupMachineConfig::default(),
+            machine_config,
             pool: Arc::new(DnsConnPool::new()),
             mdns_interfaces: Arc::new(MdnsInterfaceCache::new()),
             timeline: OnceLock::new(),
@@ -87,7 +100,8 @@ impl DnsResolverState {
     }
 
     /// Return `true` when `request` will initially route over cryptographically
-    /// protected DNS (`trust_ad`, DoT, DoH, or DoQ) per RFC 9460 §3.1.
+    /// protected DNS (`DnssecPolicy::Validate`, `trust_ad`, DoT, DoH, or DoQ)
+    /// per RFC 9460 §3.1.
     #[cfg(feature = "rustls")]
     pub(crate) fn is_resolve_pre_query_protected(&self, request: &ResolveRequest) -> bool {
         let current = self.system_config.current();
@@ -99,7 +113,8 @@ impl DnsResolverState {
     }
 
     /// Return `true` when `query` will initially route over cryptographically
-    /// protected DNS (`trust_ad`, DoT, DoH, or DoQ) per RFC 9460 §3.1.
+    /// protected DNS (`DnssecPolicy::Validate`, `trust_ad`, DoT, DoH, or DoQ)
+    /// per RFC 9460 §3.1.
     #[cfg(feature = "rustls")]
     pub(crate) fn is_service_binding_pre_query_protected(
         &self,
@@ -128,9 +143,10 @@ impl DnsResolverState {
 }
 
 /// Runtime-agnostic Sans-IO DNS stub resolver supporting UDP, automatic TCP
-/// fallback, optional DNS-over-TLS (`dot`) and DNS-over-HTTPS (`doh`),
-/// positive/negative caching, split-DNS routing, streaming endpoint discovery,
-/// and RFC 9460 SVCB / HTTPS service-binding resolution.
+/// fallback, optional Multicast DNS, optional DNS-over-TLS (`dot`),
+/// DNS-over-HTTPS (`doh`), and client-side DNSSEC validation (`dnssec`),
+/// positive/negative/zone-trust caching, split-DNS routing, streaming endpoint
+/// discovery, and RFC 9460 SVCB / HTTPS service-binding resolution.
 ///
 /// `DnsResolver` holds no runtime handles and is always
 /// `Clone + Send + Sync + 'static`. Pooled TCP, DoT, and DoH connections are
@@ -289,12 +305,18 @@ impl DnsResolver {
 impl fmt::Debug for DnsResolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let current = self.state.system_config.current();
-        f.debug_struct("DnsResolver")
-            .field("name_servers", &current.snapshot.config.name_servers)
+        let mut dbg = f.debug_struct("DnsResolver");
+        dbg.field("name_servers", &current.snapshot.config.name_servers)
             .field("search", &current.snapshot.config.search)
             .field("domain_routes", &current.snapshot.config.domain_routes)
-            .field("mdns_policy", &current.snapshot.config.mdns_policy)
-            .field("generation", &current.generation)
+            .field("mdns_policy", &current.snapshot.config.mdns_policy);
+        #[cfg(any(
+            feature = "dnssec",
+            feature = "__fuzz",
+            all(test, not(target_arch = "wasm32"))
+        ))]
+        dbg.field("dnssec_policy", &current.snapshot.config.dnssec_policy);
+        dbg.field("generation", &current.generation)
             .field("cached_entries", &self.state.cache.len())
             .finish()
     }
@@ -353,7 +375,7 @@ mod tests {
 
     use super::*;
     #[cfg(any(feature = "dot", feature = "doh"))]
-    use crate::core::time::MonoTime;
+    use crate::core::time::{MonoTime, UnixTime};
     #[cfg(any(feature = "dot", feature = "doh"))]
     use crate::dns::cache::{CacheEntryMeta, CacheKey, CacheScope, PositiveEntryInput};
     #[cfg(any(feature = "dot", feature = "doh"))]
@@ -417,8 +439,27 @@ mod tests {
         base.state
             .cache
             .insert_positive(key.clone(), input.clone(), now);
+        base.state.cache.with_cache(|cache| {
+            cache.insert_zone_trust(
+                &CacheScope::Global,
+                &[crate::dns::dnssec::VerifiedZoneUpdate {
+                    zone: Name::root(),
+                    class: DnsClass::In,
+                    trust: crate::dns::dnssec::ZoneTrust::Insecure {
+                        reason: crate::dns::dnssec::InsecureReason::NoTrustAnchor,
+                        ttl: 300,
+                    },
+                }],
+                now,
+                UnixTime::from_secs(1_700_000_000),
+            );
+        });
         base.state.tracker.record_failure(&server, now);
         assert_eq!(base.state.cache.len(), 1);
+        assert_eq!(
+            base.state.cache.with_cache(|cache| cache.zone_trust_len()),
+            1
+        );
         assert!(is_backed_off(&base));
 
         let cloned_with_tls = base
@@ -426,6 +467,13 @@ mod tests {
             .with_tls(crate::tls::RustlsConnector::with_webpki_roots());
         assert!(!Arc::ptr_eq(&base.state, &cloned_with_tls.state));
         assert_eq!(cloned_with_tls.state.cache.len(), 0);
+        assert_eq!(
+            cloned_with_tls
+                .state
+                .cache
+                .with_cache(|cache| cache.zone_trust_len()),
+            0
+        );
         assert!(!is_backed_off(&cloned_with_tls));
         assert!(
             cloned_with_tls.state.anchored_timeline().is_none(),
@@ -458,12 +506,41 @@ mod tests {
         let unique_pool = Arc::clone(&unique.state.pool);
         let unique_mdns_if = Arc::clone(&unique.state.mdns_interfaces);
         unique.state.cache.insert_positive(key, input, now);
+        unique.state.cache.with_cache(|cache| {
+            cache.insert_zone_trust(
+                &CacheScope::Global,
+                &[crate::dns::dnssec::VerifiedZoneUpdate {
+                    zone: Name::root(),
+                    class: DnsClass::In,
+                    trust: crate::dns::dnssec::ZoneTrust::Insecure {
+                        reason: crate::dns::dnssec::InsecureReason::NoTrustAnchor,
+                        ttl: 300,
+                    },
+                }],
+                now,
+                UnixTime::from_secs(1_700_000_000),
+            );
+        });
         unique.state.tracker.record_failure(&server, now);
         assert_eq!(unique.state.cache.len(), 1);
+        assert_eq!(
+            unique
+                .state
+                .cache
+                .with_cache(|cache| cache.zone_trust_len()),
+            1
+        );
         assert!(is_backed_off(&unique));
 
         let updated = unique.with_tls(crate::tls::RustlsConnector::with_webpki_roots());
         assert_eq!(updated.state.cache.len(), 0);
+        assert_eq!(
+            updated
+                .state
+                .cache
+                .with_cache(|cache| cache.zone_trust_len()),
+            0
+        );
         assert!(!is_backed_off(&updated));
         assert!(
             updated.state.anchored_timeline().is_none(),

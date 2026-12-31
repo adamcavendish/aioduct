@@ -1,5 +1,10 @@
 #[cfg(all(
     any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "dnssec"
+))]
+mod dnssec;
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
     any(feature = "dot", feature = "doh")
 ))]
 mod encrypted;

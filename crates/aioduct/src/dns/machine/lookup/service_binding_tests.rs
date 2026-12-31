@@ -7,19 +7,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::service_binding::MAX_ADDITIONAL_TARGETS_PER_RESPONSE;
-use super::tests::resolve_mode;
+use super::tests::{MockSignedHierarchy, resolve_mode};
 use super::*;
 use crate::AioductError;
-use crate::core::time::MonoTime;
-use crate::dns::DnsError;
+use crate::core::time::{MonoTime, UnixTime};
 use crate::dns::cache::{
     CacheEntry, CacheEntryMeta, CacheKey, CacheScope, DnsCache, DnsCacheConfig, NegativeEntryInput,
     NegativeKind, PositiveEntryInput,
 };
 use crate::dns::config::{
-    CurrentSystemConfig, DnsConfig, DomainRoute, LookupSource, MdnsPolicy, NameServer,
-    NameServerProtocol, SystemConfigSnapshot, parse_doh_endpoint_url,
+    CurrentSystemConfig, DnsConfig, DnssecPolicy, DomainRoute, LookupSource, MdnsPolicy,
+    NameServer, NameServerProtocol, SystemConfigSnapshot, parse_doh_endpoint_url,
 };
+use crate::dns::dnssec::MockDnssecCrypto;
 use crate::dns::hosts::HostsTable;
 use crate::dns::machine::exchange::{DnsRng, QueryTransport, SeededDnsRng};
 use crate::dns::servers::ServerTracker;
@@ -27,6 +27,7 @@ use crate::dns::wire::{
     DnsClass, Header, Message, Name, NsecRecord, Opcode, Rcode, Rdata, Record, RecordType,
     SoaRecord, SvcParam, SvcParamKey, SvcbRecord, WireMode, decode_message, encode_message,
 };
+use crate::dns::{DnsError, DnssecValidationKind};
 use crate::endpoint_discovery::service_binding::{
     ServiceBindingAnswer, ServiceBindingQuery, ServiceEndpoint,
 };
@@ -150,6 +151,7 @@ struct SbEnv {
     tracker: ServerTracker,
     rng: SeededDnsRng,
     now: MonoTime,
+    wall_now: UnixTime,
     snapshot: SystemConfigSnapshot,
     view: EndpointView,
     generation: u64,
@@ -172,6 +174,7 @@ impl SbEnv {
             tracker: ServerTracker::new(),
             rng: SeededDnsRng::new(0x9460_cafe_0000_0001),
             now: MonoTime::ZERO,
+            wall_now: UnixTime::from_secs(1_700_000_000),
             snapshot,
             view: EndpointView::new(),
             generation: 0,
@@ -181,6 +184,7 @@ impl SbEnv {
 
     fn advance(&mut self, delta: Duration) {
         self.now = self.now.plus(delta);
+        self.wall_now = self.wall_now.checked_add(delta).unwrap_or(UnixTime::MAX);
     }
 
     fn current(&self) -> CurrentSystemConfig {
@@ -206,7 +210,13 @@ impl SbEnv {
             self.current(),
             self.machine_config.clone(),
         );
-        machine.start(&mut self.cache, &mut self.tracker, &mut self.rng, self.now);
+        machine.start(
+            &mut self.cache,
+            &mut self.tracker,
+            &mut self.rng,
+            self.now,
+            self.wall_now,
+        );
         let actions = drain_actions(&mut machine);
         (machine, actions)
     }
@@ -234,6 +244,7 @@ impl SbEnv {
             &mut self.cache,
             &mut self.tracker,
             &mut self.rng,
+            self.wall_now,
         );
         drain_actions(machine)
     }
@@ -974,7 +985,13 @@ fn additional_section_one_rtt_rfc9460_example_and_rfc2181_isolation() {
         env.current(),
         env.machine_config.clone(),
     );
-    ord.start(&mut env.cache, &mut env.tracker, &mut env.rng, env.now);
+    ord.start(
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+        env.now,
+        env.wall_now,
+    );
     let ord_acts = drain_actions(&mut ord);
     assert!(
         ord_acts
@@ -1277,7 +1294,13 @@ fn negative_caching_serve_stale_rng_failure_and_deadline_cancellation() {
         env.current(),
         env.machine_config.clone(),
     );
-    ord.start(&mut env.cache, &mut env.tracker, &mut env.rng, env.now);
+    ord.start(
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+        env.now,
+        env.wall_now,
+    );
     let q_ord = expect_single_query(drain_actions(&mut ord));
     let _ = env.respond(
         &mut ord,
@@ -1311,6 +1334,7 @@ fn negative_caching_serve_stale_rng_failure_and_deadline_cancellation() {
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
+        env.wall_now,
     );
     let exp_acts = drain_actions(&mut m_dl);
     assert!(m_dl.is_complete());
@@ -1344,7 +1368,13 @@ fn negative_caching_serve_stale_rng_failure_and_deadline_cancellation() {
         env.current(),
         env.machine_config.clone(),
     );
-    m_rng.start(&mut env.cache, &mut env.tracker, &mut FailingRng, env.now);
+    m_rng.start(
+        &mut env.cache,
+        &mut env.tracker,
+        &mut FailingRng,
+        env.now,
+        env.wall_now,
+    );
     let rng_acts = drain_actions(&mut m_rng);
     assert!(m_rng.is_complete());
     assert!(matches!(
@@ -1633,6 +1663,7 @@ fn svcb_ad_propagation_search_errors_rank_isolation_malformed_additional_and_doh
         &mut env_mal.cache,
         &mut env_mal.tracker,
         &mut env_mal.rng,
+        env_mal.wall_now,
     );
     let done_mal = drain_actions(&mut mmal);
     assert!(
@@ -1679,6 +1710,7 @@ fn svcb_ad_propagation_search_errors_rank_isolation_malformed_additional_and_doh
         &mut env_mal.cache,
         &mut env_mal.tracker,
         &mut env_mal.rng,
+        env_mal.wall_now,
     );
     let ans_mal2 = expect_finish(drain_actions(&mut mmal2)).unwrap();
     assert_eq!(ans_mal2.endpoints.len(), 1);
@@ -1883,6 +1915,7 @@ fn svcb_ad_propagation_search_errors_rank_isolation_malformed_additional_and_doh
         &mut env_doh.cache,
         &mut env_doh.tracker,
         &mut env_doh.rng,
+        env_doh.wall_now,
     );
     let ans_doh = expect_finish(drain_actions(&mut mdoh)).unwrap();
     assert_eq!(ans_doh.endpoints.len(), 1);
@@ -2109,6 +2142,7 @@ fn svcb_staged_additional_rank_nxdomain_malformed_ad_and_search_provenance_invar
         &mut env_mal.cache,
         &mut env_mal.tracker,
         &mut env_mal.rng,
+        env_mal.wall_now,
     );
     let ans_mal = expect_finish(drain_actions(&mut mm)).unwrap();
     assert!(ans_mal.is_empty());
@@ -2389,7 +2423,13 @@ fn svcb_cross_family_nxdomain_trust_ad_reload_root_cname_no_aaaa_and_alias_cname
         env.current(),
         env.machine_config.clone(),
     );
-    ord.start(&mut env.cache, &mut env.tracker, &mut env.rng, env.now);
+    ord.start(
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+        env.now,
+        env.wall_now,
+    );
     let q_ord = expect_single_query(drain_actions(&mut ord));
     let _ = env.respond(
         &mut ord,
@@ -2765,6 +2805,7 @@ fn svcb_cross_family_nxdomain_trust_ad_reload_root_cname_no_aaaa_and_alias_cname
         &mut env_fam_root.tracker,
         &mut env_fam_root.rng,
         env_fam_root.now,
+        env_fam_root.wall_now,
     );
     let q_fam_root = expect_single_query(drain_actions(&mut fam_root));
     let done_fam_root = env_fam_root.respond(
@@ -3066,6 +3107,7 @@ fn svcb_plan_errors_cached_chains_inconsistent_replies_retries_and_stale_branche
         &mut env_add.cache,
         &mut env_add.tracker,
         &mut env_add.rng,
+        env_add.wall_now,
     );
     assert!(drain_actions(&mut madd).is_empty());
     let done_add = env_add.respond(
@@ -3132,6 +3174,7 @@ fn svcb_plan_errors_cached_chains_inconsistent_replies_retries_and_stale_branche
         &mut env_retry.cache,
         &mut env_retry.tracker,
         &mut env_retry.rng,
+        env_retry.wall_now,
     );
     let qr2 = expect_single_query(drain_actions(&mut mr));
     assert_eq!(qr2.server.addr, s2.addr);
@@ -3487,6 +3530,7 @@ fn svcb_boundary_guard_stale_and_error_paths() {
         &mut env_err.cache,
         &mut env_err.tracker,
         &mut env_err.rng,
+        env_err.wall_now,
     );
     assert!(matches!(
         expect_finish(drain_actions(&mut m_mal_nx)),
@@ -3683,6 +3727,7 @@ fn svcb_boundary_guard_stale_and_error_paths() {
         &mut env_dl.cache,
         &mut env_dl.tracker,
         &mut env_dl.rng,
+        env_dl.wall_now,
     );
     let dl_acts = drain_actions(&mut m_dl);
     assert!(dl_acts.iter().any(|a| matches!(
@@ -3799,6 +3844,7 @@ fn svcb_boundary_guard_stale_and_error_paths() {
         &mut env_rng.cache,
         &mut env_rng.tracker,
         &mut bad_rng,
+        env_rng.wall_now,
     );
     assert!(matches!(
         expect_finish(drain_actions(&mut m_r1)),
@@ -3838,6 +3884,7 @@ fn svcb_boundary_guard_stale_and_error_paths() {
         &mut env_rng.cache,
         &mut env_rng.tracker,
         &mut bad_rng,
+        env_rng.wall_now,
     );
     assert!(matches!(
         expect_finish(drain_actions(&mut m_r2)),
@@ -3882,6 +3929,7 @@ fn svcb_boundary_guard_stale_and_error_paths() {
         &mut env_rng.cache,
         &mut env_rng.tracker,
         &mut bad_rng,
+        env_rng.wall_now,
     );
     assert!(matches!(
         expect_finish(drain_actions(&mut m_r3)),
@@ -3932,6 +3980,7 @@ fn svcb_boundary_guard_stale_and_error_paths() {
         &mut env_rng.cache,
         &mut env_rng.tracker,
         &mut bad_rng,
+        env_rng.wall_now,
     );
     assert!(matches!(
         expect_finish(drain_actions(&mut m_r4)),
@@ -5353,6 +5402,7 @@ fn mdns_service_binding_routing_ttl_clamp_nsec_fast_settle_and_scope_isolation()
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
+        env.wall_now,
     );
     let ans = expect_finish(drain_actions(&mut m)).unwrap();
     assert_eq!(ans.endpoints.len(), 1);
@@ -5436,6 +5486,7 @@ fn mdns_service_binding_routing_ttl_clamp_nsec_fast_settle_and_scope_isolation()
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
+        env.wall_now,
     );
     let ans_nsec = expect_finish(drain_actions(&mut m_nsec)).unwrap();
     assert!(ans_nsec.is_empty());
@@ -5518,6 +5569,7 @@ fn mdns_service_binding_routing_ttl_clamp_nsec_fast_settle_and_scope_isolation()
         &mut env.cache,
         &mut env.tracker,
         &mut env.rng,
+        env.wall_now,
     );
     let follow = expect_single_query(drain_actions(&mut m_alias));
     assert_eq!(follow.qname(), &name("bank.example.com."));
@@ -5602,6 +5654,7 @@ fn mdns_service_binding_routing_ttl_clamp_nsec_fast_settle_and_scope_isolation()
         &mut min_ttl_env.cache,
         &mut min_ttl_env.tracker,
         &mut min_ttl_env.rng,
+        min_ttl_env.wall_now,
     );
     let ans_goodbye = expect_finish(drain_actions(&mut m_goodbye)).unwrap();
     assert_eq!(
@@ -5619,4 +5672,586 @@ fn mdns_service_binding_routing_ttl_clamp_nsec_fast_settle_and_scope_isolation()
             .is_none(),
         "TTL=0 Additional terminal A must prevent caching a dangling Additional CNAME"
     );
+}
+
+#[test]
+fn dnssec_service_binding_ad_provenance_bogus_fail_closed_and_additional_glue_isolation() {
+    let hierarchy = MockSignedHierarchy::new();
+    let mut env = SbEnv::new(true);
+    env.snapshot.config = env
+        .snapshot
+        .config
+        .clone()
+        .with_trust_ad(false)
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env.machine_config = env
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    // 1. Signed `HTTPS` record over plain UDP sets `authenticated_data = true`
+    //    even with `trust_ad = false`, clamps `valid_until` to RRSIG remaining
+    //    lifetime (50s < 300s), and IGNORES unvalidated Additional-section A glue!
+    let (mut m, mut acts) = env.start(ServiceBindingQuery::https("svc.example.com.", 443));
+    let ans = loop {
+        if acts.len() == 1 && matches!(acts[0], LookupAction::Finish(_)) {
+            break expect_finish(acts).unwrap();
+        }
+        let sent = expect_single_query(acts);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts = env.respond(
+                &mut m,
+                &sent,
+                rcode,
+                false,
+                answers,
+                authorities,
+                Vec::new(),
+            );
+        } else {
+            assert_eq!(sent.qname().to_lowercase(), name("svc.example.com."));
+            assert_eq!(sent.qtype(), RecordType::Https);
+            let rec = https_rr(
+                "svc.example.com.",
+                300,
+                service_rec(1, ".", vec![SvcParam::Alpn(vec![b"h2".to_vec()])]),
+            );
+            let sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&rec),
+                hierarchy.wall_now_secs + 50,
+            );
+            // Forged Additional A glue MUST be ignored under DnssecPolicy::Validate!
+            let forged_glue = a_rr("svc.example.com.", 300, Ipv4Addr::new(203, 0, 113, 66));
+            acts = env.respond(
+                &mut m,
+                &sent,
+                Rcode::NoError,
+                false,
+                vec![rec, sig],
+                Vec::new(),
+                vec![forged_glue],
+            );
+        }
+    };
+    assert!(
+        ans.authenticated_data,
+        "DNSSEC-Secure HTTPS over UDP must set authenticated_data=true"
+    );
+    assert_eq!(
+        ans.valid_until,
+        Some(env.now.plus(Duration::from_secs(50))),
+        "HTTPS valid_until must clamp to RRSIG remaining lifetime"
+    );
+    assert!(
+        ans.additional_addresses.is_empty(),
+        "unvalidated Additional A glue must be ignored under DnssecPolicy::Validate: {:?}",
+        ans.additional_addresses
+    );
+
+    // 2. Signed AliasMode `alias.example.com.` -> `target.example.com.` WITH
+    //    forged Additional `HTTPS` + `A` for `target.example.com.` MUST ignore
+    //    the Additional records and issue a real validated Answer query for
+    //    `target.example.com.`!
+    let (mut m_alias, mut acts_alias) =
+        env.start(ServiceBindingQuery::https("alias.example.com.", 443));
+    let mut saw_target_query = false;
+    let ans_alias = loop {
+        if acts_alias.len() == 1 && matches!(acts_alias[0], LookupAction::Finish(_)) {
+            break expect_finish(acts_alias).unwrap();
+        }
+        let sent = expect_single_query(acts_alias);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_alias = env.respond(
+                &mut m_alias,
+                &sent,
+                rcode,
+                false,
+                answers,
+                authorities,
+                Vec::new(),
+            );
+        } else if sent.qname().to_lowercase() == name("alias.example.com.") {
+            let alias = https_rr(
+                "alias.example.com.",
+                120,
+                SvcbRecord::alias(name("target.example.com.")),
+            );
+            let alias_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&alias),
+                hierarchy.expiration,
+            );
+            // Forged Additional ServiceMode (port 9999) + A must be ignored!
+            let forged_svc = https_rr(
+                "target.example.com.",
+                120,
+                service_rec(1, ".", vec![SvcParam::Port(9999)]),
+            );
+            let forged_a = a_rr("target.example.com.", 120, Ipv4Addr::new(203, 0, 113, 99));
+            acts_alias = env.respond(
+                &mut m_alias,
+                &sent,
+                Rcode::NoError,
+                false,
+                vec![alias, alias_sig],
+                Vec::new(),
+                vec![forged_svc, forged_a],
+            );
+        } else {
+            assert_eq!(sent.qname().to_lowercase(), name("target.example.com."));
+            saw_target_query = true;
+            let real_svc = https_rr(
+                "target.example.com.",
+                120,
+                service_rec(1, ".", vec![SvcParam::Port(8443)]),
+            );
+            let real_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&real_svc),
+                hierarchy.expiration,
+            );
+            acts_alias = env.respond(
+                &mut m_alias,
+                &sent,
+                Rcode::NoError,
+                false,
+                vec![real_svc, real_sig],
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+    };
+    assert!(
+        saw_target_query,
+        "DNSSEC must follow AliasMode via validated Answer query, never unvalidated Additional"
+    );
+    assert!(ans_alias.authenticated_data);
+    assert_eq!(ans_alias.endpoints.len(), 1);
+    assert_eq!(ans_alias.endpoints[0].port, Some(8443));
+    assert!(ans_alias.additional_addresses.is_empty());
+
+    // 3. Provably Insecure unsigned HTTPS forces `authenticated_data = false`
+    //    even if `trust_ad = true` and upstream sets `AD = 1`.
+    env.snapshot.config.options.trust_ad = true;
+    let (mut m_ins, mut acts_ins) =
+        env.start(ServiceBindingQuery::https("svc.unsigned.example.com.", 443));
+    let ans_ins = loop {
+        if acts_ins.len() == 1 && matches!(acts_ins[0], LookupAction::Finish(_)) {
+            break expect_finish(acts_ins).unwrap();
+        }
+        let sent = expect_single_query(acts_ins);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_ins = env.respond(
+                &mut m_ins,
+                &sent,
+                rcode,
+                false,
+                answers,
+                authorities,
+                Vec::new(),
+            );
+        } else {
+            let rec = https_rr(
+                "svc.unsigned.example.com.",
+                60,
+                service_rec(1, ".", vec![SvcParam::Alpn(vec![b"h2".to_vec()])]),
+            );
+            acts_ins = env.respond(
+                &mut m_ins,
+                &sent,
+                Rcode::NoError,
+                true, // upstream lies AD=1
+                vec![rec],
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+    };
+    assert_eq!(ans_ins.endpoints.len(), 1);
+    assert!(
+        !ans_ins.authenticated_data,
+        "local Insecure verdict must clear authenticated_data despite upstream AD=1"
+    );
+
+    // 4. Bogus HTTPS fails closed with `DnsError::DnssecValidation` and never
+    //    falls back to empty or RFC 8767 serve-stale.
+    env.cache = DnsCache::new(
+        DnsCacheConfig::default()
+            .with_max_entries(64)
+            .with_stale_grace(Duration::from_secs(300)),
+    );
+    env.cache.insert_positive(
+        CacheKey::global(name("bogus-svc.example.com."), RecordType::Https),
+        PositiveEntryInput {
+            records: vec![https_rr(
+                "bogus-svc.example.com.",
+                10,
+                service_rec(1, ".", vec![]),
+            )],
+            chain_min_ttl: None,
+            meta: CacheEntryMeta {
+                responder: "192.0.2.53:53".parse().unwrap(),
+                trust_negative_responses: true,
+                authenticated_data: true,
+            },
+        },
+        env.now,
+    );
+    env.advance(Duration::from_secs(20));
+
+    let (mut m_bogus, mut acts_bogus) =
+        env.start(ServiceBindingQuery::https("bogus-svc.example.com.", 443));
+    let bogus_err = loop {
+        if acts_bogus.len() == 1 && matches!(acts_bogus[0], LookupAction::Finish(_)) {
+            break expect_finish(acts_bogus).unwrap_err();
+        }
+        let sent = expect_single_query(acts_bogus);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_bogus = env.respond(
+                &mut m_bogus,
+                &sent,
+                rcode,
+                false,
+                answers,
+                authorities,
+                Vec::new(),
+            );
+        } else {
+            // Strip RRSIG from signed zone -> Bogus(MissingSignature).
+            let rec = https_rr("bogus-svc.example.com.", 60, service_rec(1, ".", vec![]));
+            acts_bogus = env.respond(
+                &mut m_bogus,
+                &sent,
+                Rcode::NoError,
+                false,
+                vec![rec],
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+    };
+    assert_eq!(
+        bogus_err.dns().and_then(DnsError::dnssec_validation_kind),
+        Some(DnssecValidationKind::MissingRrsig)
+    );
+
+    // 5. RFC 6672 `DNAME`-only synthesis (no synthesized CNAME) under DNSSEC
+    //    resolves `svc.old.example.com.` -> `svc.new.example.com.` cleanly
+    //    without inserting a synthetic CNAME into DnsCache.
+    let (mut m_dn, mut acts_dn) =
+        env.start(ServiceBindingQuery::https("svc.old.example.com.", 443));
+    let ans_dn = loop {
+        if acts_dn.len() == 1 && matches!(acts_dn[0], LookupAction::Finish(_)) {
+            break expect_finish(acts_dn).unwrap();
+        }
+        let sent = expect_single_query(acts_dn);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_dn = env.respond(
+                &mut m_dn,
+                &sent,
+                rcode,
+                false,
+                answers,
+                authorities,
+                Vec::new(),
+            );
+        } else {
+            let dname = Record::new(
+                name("old.example.com."),
+                DnsClass::In,
+                120,
+                Rdata::Dname(name("new.example.com.")),
+            );
+            let dname_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&dname),
+                hierarchy.expiration,
+            );
+            let target_https = https_rr("svc.new.example.com.", 120, service_rec(1, ".", vec![]));
+            let target_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&target_https),
+                hierarchy.expiration,
+            );
+            acts_dn = env.respond(
+                &mut m_dn,
+                &sent,
+                Rcode::NoError,
+                false,
+                vec![dname, dname_sig, target_https, target_sig],
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+    };
+    assert!(ans_dn.authenticated_data);
+    assert_eq!(ans_dn.endpoints.len(), 1);
+    assert_eq!(ans_dn.endpoints[0].target, "svc.new.example.com.");
+    assert!(
+        env.cache
+            .lookup(
+                &CacheKey::global(name("svc.old.example.com."), RecordType::Cname),
+                env.now
+            )
+            .is_none(),
+        "RFC 6672 DNAME-only synthesis must not insert a synthetic CNAME into DnsCache"
+    );
+}
+
+#[test]
+fn dnssec_svcb_secure_soa_less_negative_and_dname_cname_eviction() {
+    let hierarchy = MockSignedHierarchy::new();
+    let mut env = SbEnv::new(true);
+    env.snapshot.config = env
+        .snapshot
+        .config
+        .clone()
+        .with_dnssec(DnssecPolicy::Validate)
+        .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+    env.machine_config = env
+        .machine_config
+        .with_dnssec_crypto(Arc::new(MockDnssecCrypto::strict()));
+
+    // 1. Cryptographically `Secure` SOA-less `NSEC` `NXDOMAIN` MUST preserve
+    //    `authenticated_data == true` while remaining uncached (`valid_until == None`).
+    let (mut m_nx, mut acts_nx) = env.start(ServiceBindingQuery::https(
+        "missing-no-soa.example.com.",
+        443,
+    ));
+    let ans_nx = loop {
+        if acts_nx.len() == 1 && matches!(acts_nx[0], LookupAction::Finish(_)) {
+            break expect_finish(acts_nx).unwrap();
+        }
+        let sent = expect_single_query(acts_nx);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_nx = env.respond(
+                &mut m_nx,
+                &sent,
+                rcode,
+                false,
+                answers,
+                authorities,
+                Vec::new(),
+            );
+        } else {
+            let nsec = Record::new(
+                name("example.com."),
+                DnsClass::In,
+                120,
+                Rdata::Nsec(NsecRecord::from_types(
+                    name("example.com."),
+                    &[
+                        RecordType::Soa,
+                        RecordType::Ns,
+                        RecordType::Nsec,
+                        RecordType::Rrsig,
+                    ],
+                )),
+            );
+            let nsec_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&nsec),
+                hierarchy.expiration,
+            );
+            acts_nx = env.respond(
+                &mut m_nx,
+                &sent,
+                Rcode::NxDomain,
+                false,
+                Vec::new(),
+                vec![nsec, nsec_sig],
+                Vec::new(),
+            );
+        }
+    };
+    assert!(
+        ans_nx.authenticated_data,
+        "locally Secure SOA-less NSEC NXDOMAIN must preserve authenticated_data"
+    );
+    assert_eq!(
+        ans_nx.valid_until, None,
+        "SOA-less Secure NXDOMAIN must remain uncached per RFC 2308 §3"
+    );
+
+    // 2. `StagedAliasHop::Dname` (including RFC 6672 §3.1 `DNAME (TTL=300)` +
+    //    synthesized `CNAME (TTL=0)`) MUST evict any pre-existing cached CNAME
+    //    at `owner` and derive `valid_until` from `DNAME` TTL without caching
+    //    a synthetic CNAME.
+    env.cache.insert_positive(
+        CacheKey::global(name("sub.old.example.com."), RecordType::Cname),
+        PositiveEntryInput {
+            records: vec![cname_rr("sub.old.example.com.", 300, "stale.example.com.")],
+            chain_min_ttl: None,
+            meta: CacheEntryMeta {
+                responder: "192.0.2.53:53".parse().unwrap(),
+                trust_negative_responses: true,
+                authenticated_data: true,
+            },
+        },
+        env.now,
+    );
+    let (mut m_dn, mut acts_dn) =
+        env.start(ServiceBindingQuery::https("alias-dn.example.com.", 443));
+    let ans_dn = loop {
+        if acts_dn.len() == 1 && matches!(acts_dn[0], LookupAction::Finish(_)) {
+            break expect_finish(acts_dn).unwrap();
+        }
+        let sent = expect_single_query(acts_dn);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_dn = env.respond(
+                &mut m_dn,
+                &sent,
+                rcode,
+                false,
+                answers,
+                authorities,
+                Vec::new(),
+            );
+        } else {
+            let cname = cname_rr("alias-dn.example.com.", 300, "sub.old.example.com.");
+            let cname_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&cname),
+                hierarchy.expiration,
+            );
+            let dname = Record::new(
+                name("old.example.com."),
+                DnsClass::In,
+                300,
+                Rdata::Dname(name("new.example.com.")),
+            );
+            let dname_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&dname),
+                hierarchy.expiration,
+            );
+            let synth_cname_zero = cname_rr("sub.old.example.com.", 0, "sub.new.example.com.");
+            let target_https = https_rr("sub.new.example.com.", 300, service_rec(1, ".", vec![]));
+            let target_sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&target_https),
+                hierarchy.expiration,
+            );
+            acts_dn = env.respond(
+                &mut m_dn,
+                &sent,
+                Rcode::NoError,
+                false,
+                vec![
+                    cname,
+                    cname_sig,
+                    dname,
+                    dname_sig,
+                    synth_cname_zero,
+                    target_https,
+                    target_sig,
+                ],
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+    };
+    assert!(ans_dn.authenticated_data);
+    assert_eq!(ans_dn.endpoints.len(), 1);
+    assert_eq!(ans_dn.endpoints[0].target, "sub.new.example.com.");
+    assert_eq!(
+        ans_dn.valid_until,
+        Some(env.now.plus(Duration::from_secs(300))),
+        "TTL=0 synthesized CNAME must derive chain valid_until from governing DNAME TTL"
+    );
+    assert!(
+        env.cache
+            .lookup(
+                &CacheKey::global(name("sub.old.example.com."), RecordType::Cname),
+                env.now
+            )
+            .is_none(),
+        "DNAME hop must evict pre-existing cached CNAME at the redirected owner"
+    );
+
+    // 3. Signed split `CNAME` referral (`NOERROR`, signed `CNAME`, empty
+    //    Authority -> `ValidatedAnswerKind::CnameReferral`) MUST chase `target`
+    //    and resolve its signed `HTTPS` ServiceMode RRset instead of settling
+    //    as empty `authenticated_data: true` `NODATA`.
+    let (mut m_ref, mut acts_ref) =
+        env.start(ServiceBindingQuery::https("split-svc.example.com.", 443));
+    let mut saw_target_https = false;
+    let ans_ref = loop {
+        if acts_ref.len() == 1 && matches!(acts_ref[0], LookupAction::Finish(_)) {
+            break expect_finish(acts_ref).unwrap();
+        }
+        let sent = expect_single_query(acts_ref);
+        if let Some((rcode, answers, authorities)) = hierarchy.answer_chain_subquery(&sent.message)
+        {
+            acts_ref = env.respond(
+                &mut m_ref,
+                &sent,
+                rcode,
+                false,
+                answers,
+                authorities,
+                Vec::new(),
+            );
+        } else if sent.qname().to_lowercase() == name("split-svc.example.com.") {
+            let cname = cname_rr("split-svc.example.com.", 120, "real-svc.example.com.");
+            let sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&cname),
+                hierarchy.expiration,
+            );
+            acts_ref = env.respond(
+                &mut m_ref,
+                &sent,
+                Rcode::NoError,
+                false,
+                vec![cname, sig],
+                Vec::new(),
+                Vec::new(),
+            );
+        } else {
+            assert_eq!(sent.qname().to_lowercase(), name("real-svc.example.com."));
+            saw_target_https = true;
+            let rec = https_rr("real-svc.example.com.", 120, service_rec(1, ".", vec![]));
+            let sig = hierarchy.sign_rrset(
+                &name("example.com."),
+                &hierarchy.example_key,
+                std::slice::from_ref(&rec),
+                hierarchy.expiration,
+            );
+            acts_ref = env.respond(
+                &mut m_ref,
+                &sent,
+                Rcode::NoError,
+                false,
+                vec![rec, sig],
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+    };
+    assert!(
+        saw_target_https,
+        "signed split CNAME referral must chase HTTPS target"
+    );
+    assert!(ans_ref.authenticated_data);
+    assert_eq!(ans_ref.endpoints.len(), 1);
+    assert_eq!(ans_ref.endpoints[0].target, "real-svc.example.com.");
 }

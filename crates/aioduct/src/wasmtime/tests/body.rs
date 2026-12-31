@@ -811,6 +811,17 @@ fn aioduct_error_mapping_uses_wasi_error_codes() {
         })),
         ErrorCode::InternalError(Some(ref detail)) if detail == "dns entropy"
     ));
+    match map_aioduct_error(crate::AioductError::Dns(
+        crate::dns::DnsError::DnssecValidation(
+            crate::dns::DnssecValidationKind::SignatureVerificationFailed,
+        ),
+    )) {
+        ErrorCode::DnsError { rcode, info_code } => {
+            assert_eq!(rcode.as_deref(), Some("SERVFAIL"));
+            assert_eq!(info_code, Some(6));
+        }
+        other => panic!("expected DnsError SERVFAIL + EDE 6 for DNSSEC failure, got {other:?}"),
+    }
     assert!(matches!(
         map_aioduct_error(
             crate::AioductError::EndpointDiscovery {

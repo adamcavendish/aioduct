@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::*;
 
 #[test]
@@ -1135,7 +1137,7 @@ fn validator_enforces_ancestor_expiration_backward_clock_jump_and_multi_step_min
         Name::root(),
         DnsClass::In,
         ZoneTrust::Secure(ValidatedZoneKeys {
-            keys: vec![h.root_ksk.clone(), h.root_zsk.clone()],
+            keys: Arc::from([h.root_ksk.clone(), h.root_zsk.clone()]),
             ttl: 10,
             sig_remaining_secs: 10,
         }),
@@ -1144,7 +1146,7 @@ fn validator_enforces_ancestor_expiration_backward_clock_jump_and_multi_step_min
         com.clone(),
         DnsClass::In,
         ZoneTrust::Secure(ValidatedZoneKeys {
-            keys: vec![h.com_ksk.clone(), h.com_zsk.clone()],
+            keys: Arc::from([h.com_ksk.clone(), h.com_zsk.clone()]),
             ttl: 300,
             sig_remaining_secs: 300,
         }),
@@ -2173,7 +2175,7 @@ fn validator_clamps_child_zone_to_ancestor_chain_and_reprobes_expired_cached_ins
         Name::root(),
         DnsClass::In,
         ZoneTrust::Secure(ValidatedZoneKeys {
-            keys: vec![h.root_ksk.clone(), h.root_zsk.clone()],
+            keys: Arc::from([h.root_ksk.clone(), h.root_zsk.clone()]),
             ttl: 10,
             sig_remaining_secs: 10,
         }),
@@ -2182,7 +2184,7 @@ fn validator_clamps_child_zone_to_ancestor_chain_and_reprobes_expired_cached_ins
         com.clone(),
         DnsClass::In,
         ZoneTrust::Secure(ValidatedZoneKeys {
-            keys: vec![h.com_ksk.clone(), h.com_zsk.clone()],
+            keys: Arc::from([h.com_ksk.clone(), h.com_zsk.clone()]),
             ttl: 300,
             sig_remaining_secs: 300,
         }),
