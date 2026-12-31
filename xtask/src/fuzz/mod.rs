@@ -94,7 +94,7 @@ Usage:
                             [--fuzz-dir <PATH>]
 
 Manage standalone nightly cargo-fuzz targets without inline shell glue:
-  list           Discover and verify all fuzz targets and committed seed directories
+  list           Discover and verify all fuzz targets, committed seeds, and dictionaries
   check          Build target(s) and replay committed seeds (`-runs=0`, validating dicts)
   explore        Run bounded exploration with guardrails and optional persistent corpus
   run-shard      Build, replay, explore, minimize crashes (`tmin`), and merge corpora
@@ -571,12 +571,13 @@ fn run_explore(args: impl Iterator<Item = String>) -> Result<(), String> {
         copy_corpus_files(persistent_dir, temp_corpus.path())?;
     }
 
-    let dict = find_dictionary(&cli.fuzz_dir, &cli.target);
+    let dict = require_dictionary(&cli.fuzz_dir, &cli.target)?;
+    validate_dictionary_file(&dict)?;
     let fuzz_flags = build_explore_libfuzzer_flags(
         cli.max_total_time,
         cli.timeout_secs,
         cli.rss_limit_mb,
-        dict.as_deref(),
+        Some(dict.as_path()),
     )?;
 
     let corpus_arg = path_to_str(temp_corpus.path())?;
@@ -594,7 +595,7 @@ fn run_explore(args: impl Iterator<Item = String>) -> Result<(), String> {
             cli.timeout_secs,
             cli.rss_limit_mb,
             cli.max_corpus_bytes,
-            dict.as_deref(),
+            Some(dict.as_path()),
         );
     }
 
@@ -778,8 +779,15 @@ fn failed_target_report(
 
 fn execute_shard_target(cli: &RunShardArgs, target: &str) -> FuzzTargetReport {
     let started = Instant::now();
-    let dict = find_dictionary(&cli.fuzz_dir, target);
-    let used_dictionary = dict.is_some();
+    let dict = match require_dictionary(&cli.fuzz_dir, target)
+        .and_then(|path| validate_dictionary_file(&path).map(|()| path))
+    {
+        Ok(path) => path,
+        Err(err) => {
+            return failed_target_report(target, started, false, Vec::new(), Vec::new(), err);
+        }
+    };
+    let used_dictionary = true;
     let existing_artifacts: BTreeSet<String> = list_target_artifacts(&cli.fuzz_dir, target)
         .into_iter()
         .collect();
@@ -799,7 +807,8 @@ fn execute_shard_target(cli: &RunShardArgs, target: &str) -> FuzzTargetReport {
     };
 
     // Replay committed seeds first so seed regressions fail fast with a clear signal.
-    if let Err(err) = replay_seeds_captured(&cli.fuzz_dir, target, &seeds_dir, dict.as_deref()) {
+    if let Err(err) = replay_seeds_captured(&cli.fuzz_dir, target, &seeds_dir, Some(dict.as_path()))
+    {
         minimize_new_crash_artifacts(
             &cli.fuzz_dir,
             target,
@@ -863,7 +872,7 @@ fn execute_shard_target(cli: &RunShardArgs, target: &str) -> FuzzTargetReport {
         cli.max_total_time,
         cli.timeout_secs,
         cli.rss_limit_mb,
-        dict.as_deref(),
+        Some(dict.as_path()),
     ) {
         Ok(flags) => flags,
         Err(err) => {
@@ -926,7 +935,7 @@ fn execute_shard_target(cli: &RunShardArgs, target: &str) -> FuzzTargetReport {
             cli.timeout_secs,
             cli.rss_limit_mb,
             cli.max_corpus_bytes,
-            dict.as_deref(),
+            Some(dict.as_path()),
         ) {
             Ok((files, bytes)) => (Some(files), Some(bytes)),
             Err(err) => {
@@ -998,8 +1007,9 @@ fn run_summarize(args: impl Iterator<Item = String>) -> Result<(), String> {
 }
 
 /// Discovers all fuzz targets from `<fuzz_dir>/Cargo.toml`, verifies every
-/// `fuzz_targets/*.rs` file is registered (no orphans), and ensures every
-/// target has a non-empty `seeds/<target>/` directory.
+/// `fuzz_targets/*.rs` file is registered (no orphans), ensures every target
+/// has a non-empty `seeds/<target>/` directory and a valid, non-empty
+/// `dicts/<target>.dict` file, and rejects orphaned dictionaries.
 pub(crate) fn discover_targets(fuzz_dir: &Path) -> Result<Vec<String>, String> {
     let manifest_path = fuzz_dir.join("Cargo.toml");
     let manifest = fs::read_to_string(&manifest_path)
@@ -1094,13 +1104,12 @@ pub(crate) fn discover_targets(fuzz_dir: &Path) -> Result<Vec<String>, String> {
         }
     }
 
-    // Verify source file + non-empty seeds directory + optional dict syntax for every registered target.
+    // Verify source file + non-empty seeds directory + required non-empty dict for every registered target.
     let targets: Vec<String> = manifest_targets.iter().cloned().collect();
     for target in &targets {
         verify_target_and_seeds(fuzz_dir, target)?;
-        if let Some(dict_path) = find_dictionary(fuzz_dir, target) {
-            validate_dictionary_file(&dict_path)?;
-        }
+        let dict_path = require_dictionary(fuzz_dir, target)?;
+        validate_dictionary_file(&dict_path)?;
     }
 
     // Reject orphaned `dicts/*.dict` files whose target is not registered.
@@ -1182,14 +1191,22 @@ fn prune_stale_shard_corpora(corpus_root: &Path, assigned: &[String]) -> Result<
     Ok(removed)
 }
 
-fn find_dictionary(fuzz_dir: &Path, target: &str) -> Option<PathBuf> {
+fn require_dictionary(fuzz_dir: &Path, target: &str) -> Result<PathBuf, String> {
     let path = fuzz_dir.join("dicts").join(format!("{target}.dict"));
-    path.is_file().then_some(path)
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!(
+            "missing fuzz dictionary `{}` for target `{target}`",
+            path.display()
+        ))
+    }
 }
 
 fn validate_dictionary_file(path: &Path) -> Result<(), String> {
     let content = fs::read_to_string(path)
         .map_err(|err| format!("failed to read dictionary `{}`: {err}", path.display()))?;
+    let mut entry_count = 0usize;
     for (idx, raw_line) in content.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -1225,6 +1242,13 @@ fn validate_dictionary_file(path: &Path) -> Result<(), String> {
                 idx + 1
             ));
         }
+        entry_count += 1;
+    }
+    if entry_count == 0 {
+        return Err(format!(
+            "fuzz dictionary `{}` contains no entries",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -1284,25 +1308,21 @@ fn build_explore_libfuzzer_flags(
 
 fn replay_seeds(fuzz_dir: &Path, target: &str, seeds_dir: &Path) -> Result<(), String> {
     let seeds_arg = path_to_str(seeds_dir)?;
-    let dict = find_dictionary(fuzz_dir, target);
-    let dict_flag = dict
-        .as_deref()
-        .map(|path| path_to_str(path).map(|s| format!("-dict={s}")))
-        .transpose()?;
+    let dict = require_dictionary(fuzz_dir, target)?;
+    validate_dictionary_file(&dict)?;
+    let dict_flag = format!("-dict={}", path_to_str(&dict)?);
     let timeout_flag = format!("-timeout={DEFAULT_TIMEOUT_SECS}");
     let rss_flag = format!("-rss_limit_mb={DEFAULT_RSS_LIMIT_MB}");
 
-    let mut suffix = vec![
+    let suffix = vec![
         target,
         seeds_arg,
         "--",
         "-runs=0",
         timeout_flag.as_str(),
         rss_flag.as_str(),
+        dict_flag.as_str(),
     ];
-    if let Some(ref flag) = dict_flag {
-        suffix.push(flag.as_str());
-    }
     run_cargo_fuzz_status(fuzz_dir, &["run", "--fuzz-dir"], &suffix)
 }
 
@@ -1869,6 +1889,7 @@ path = "fuzz_targets/beta.rs"
 "#,
         )
         .unwrap();
+        fs::create_dir_all(fuzz_dir.join("dicts")).unwrap();
         for name in ["alpha", "beta", "gamma"] {
             fs::write(
                 fuzz_dir.join(format!("fuzz_targets/{name}.rs")),
@@ -1876,6 +1897,7 @@ path = "fuzz_targets/beta.rs"
             )
             .unwrap();
             fs::write(fuzz_dir.join(format!("seeds/{name}/01.txt")), "seed").unwrap();
+            fs::write(fuzz_dir.join(format!("dicts/{name}.dict")), "\"seed\"\n").unwrap();
         }
 
         let targets = discover_targets(fuzz_dir).unwrap();
@@ -1916,6 +1938,25 @@ path = "fuzz_targets/beta.rs"
             assert_eq!(before, after, "target `{existing}` changed shard");
         }
 
+        // Missing dictionary must fail discovery.
+        let beta_dict = fuzz_dir.join("dicts/beta.dict");
+        fs::remove_file(&beta_dict).unwrap();
+        let err = discover_targets(fuzz_dir).unwrap_err();
+        assert!(err.contains("missing fuzz dictionary"));
+
+        // Comment-only/empty dictionary must fail discovery.
+        fs::write(&beta_dict, "# comment only\n   \n").unwrap();
+        let err = discover_targets(fuzz_dir).unwrap_err();
+        assert!(err.contains("contains no entries"));
+
+        // Orphaned dictionary must fail discovery.
+        fs::write(&beta_dict, "\"seed\"\n").unwrap();
+        let orphan_dict = fuzz_dir.join("dicts/orphan.dict");
+        fs::write(&orphan_dict, "\"orphan\"\n").unwrap();
+        let err = discover_targets(fuzz_dir).unwrap_err();
+        assert!(err.contains("orphaned fuzz dictionary"));
+        fs::remove_file(&orphan_dict).unwrap();
+
         // An unregistered target `.rs` file must fail discovery.
         fs::write(fuzz_dir.join("fuzz_targets/orphan.rs"), "// orphan").unwrap();
         let err = discover_targets(fuzz_dir).unwrap_err();
@@ -1938,6 +1979,8 @@ path = "fuzz_targets/beta.rs"
         validate_dictionary_file(&dict).unwrap();
 
         for bad in [
+            "",
+            "# comment only\n   \n",
             "unquoted\n",
             "\"unterminated\n",
             "\"bad\\z\"\n",
@@ -1968,17 +2011,18 @@ path = "fuzz_targets/beta.rs"
     }
 
     #[test]
-    fn detects_optional_dictionary_and_adds_flag() {
+    fn requires_dictionary_and_adds_flag() {
         let guard = TempDirGuard::create("dict-test").unwrap();
         let fuzz_dir = guard.path();
-        assert!(find_dictionary(fuzz_dir, "parse_sse").is_none());
+        let err = require_dictionary(fuzz_dir, "parse_sse").unwrap_err();
+        assert!(err.contains("missing fuzz dictionary"));
 
         fs::create_dir_all(fuzz_dir.join("dicts")).unwrap();
         let dict_path = fuzz_dir.join("dicts/parse_sse.dict");
         fs::write(&dict_path, "\"data:\"\n").unwrap();
         assert_eq!(
-            find_dictionary(fuzz_dir, "parse_sse"),
-            Some(dict_path.clone())
+            require_dictionary(fuzz_dir, "parse_sse").unwrap(),
+            dict_path
         );
 
         let flags = build_explore_libfuzzer_flags(300, 10, 2048, Some(&dict_path)).unwrap();
@@ -1987,6 +2031,13 @@ path = "fuzz_targets/beta.rs"
         assert!(flags.contains(&"-rss_limit_mb=2048".to_owned()));
         assert!(flags.contains(&"-print_final_stats=1".to_owned()));
         assert!(flags.iter().any(|f| f.starts_with("-dict=")));
+    }
+
+    #[test]
+    fn real_repo_fuzz_targets_and_dictionaries_pass_discovery() {
+        let fuzz_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fuzz");
+        let targets = discover_targets(&fuzz_dir).unwrap();
+        assert!(!targets.is_empty());
     }
 
     #[test]

@@ -122,7 +122,7 @@ check-gates:
     cargo xtask check-feature-docs
     cargo xtask fuzz list > /dev/null
 
-# List and validate all registered fuzz targets and committed seed directories
+# List and validate all registered fuzz targets, committed seed directories, and dictionaries
 fuzz-list:
     cargo xtask fuzz list
 
