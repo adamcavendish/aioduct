@@ -1,15 +1,16 @@
 //! Refresh attempts can move a retry deadline, never a confirmation's expiry.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use super::{Confirmation, Member, Membership, RoundResult};
 use crate::EndpointFamilies::{Both, Ipv4, Ipv6};
+use crate::core::time::MonoTime;
 use crate::{ClientSideLoadBalancingConfig, EndpointFamilies};
 
 impl Confirmation {
-    fn due(self, config: &ClientSideLoadBalancingConfig) -> Option<Instant> {
+    fn due(self, config: &ClientSideLoadBalancingConfig) -> MonoTime {
         self.valid_until
-            .or_else(|| self.received_at.checked_add(config.refresh_interval))
+            .unwrap_or_else(|| self.received_at.saturating_add(config.refresh_interval))
     }
 }
 
@@ -20,7 +21,7 @@ impl Membership {
 
     pub(crate) fn eligible<'a>(
         &'a self,
-        now: Instant,
+        now: MonoTime,
         config: &ClientSideLoadBalancingConfig,
     ) -> impl Iterator<Item = &'a Member> + use<'a> {
         self.admissions(config)
@@ -32,11 +33,11 @@ impl Membership {
     pub(crate) fn admissions<'a>(
         &'a self,
         config: &ClientSideLoadBalancingConfig,
-    ) -> impl Iterator<Item = (&'a Member, Option<Instant>)> + use<'a> {
+    ) -> impl Iterator<Item = (&'a Member, Option<MonoTime>)> + use<'a> {
         let cutoff = |answer: Confirmation| {
             config
                 .max_stale
-                .and_then(|max| answer.due(config)?.checked_add(max))
+                .map(|max| answer.due(config).saturating_add(max))
         };
         let v4 = self.view.ipv4.map(cutoff);
         let v6 = self.view.ipv6.map(cutoff);
@@ -59,7 +60,7 @@ impl Membership {
 #[derive(Default)]
 struct Retry {
     failures: u32,
-    next: Option<Instant>,
+    next: Option<MonoTime>,
 }
 
 impl Retry {
@@ -67,7 +68,7 @@ impl Retry {
         &mut self,
         family: EndpointFamilies,
         result: &RoundResult,
-        now: Instant,
+        now: MonoTime,
         mut next_u64: impl FnMut() -> u64,
     ) {
         if result.retry.is_some_and(|retry| retry.contains(family)) {
@@ -75,9 +76,9 @@ impl Retry {
             // minimum. Subsequent ceilings double up to 30 seconds.
             let ceiling_ms = (2000_u64 << self.failures.min(4)).min(30_000);
             let random = next_u64();
-            self.next = now.checked_add(Duration::from_millis(
+            self.next = Some(now.saturating_add(Duration::from_millis(
                 ceiling_ms / 2 + random % (ceiling_ms / 2),
-            ));
+            )));
             self.failures = self.failures.saturating_add(1);
         } else if result.requested.contains(family) {
             *self = Self::default();
@@ -87,7 +88,7 @@ impl Retry {
 
 #[derive(Default)]
 pub(crate) struct Schedule {
-    pub(crate) last_start: Option<Instant>,
+    pub(crate) last_start: Option<MonoTime>,
     ipv4: Retry,
     ipv6: Retry,
 }
@@ -96,15 +97,13 @@ pub(crate) struct Schedule {
 pub(crate) enum NextRefresh {
     Start(EndpointFamilies),
     Sleep(Duration),
-    // A user-supplied duration can exceed the platform clock's range.
-    Never,
 }
 
 impl Schedule {
     pub(crate) fn finish(
         &mut self,
         result: &RoundResult,
-        now: Instant,
+        now: MonoTime,
         mut next_u64: impl FnMut() -> u64,
     ) {
         self.ipv4.update(Ipv4, result, now, &mut next_u64);
@@ -122,7 +121,7 @@ impl Schedule {
         &self,
         table: &Membership,
         config: &ClientSideLoadBalancingConfig,
-        now: Instant,
+        now: MonoTime,
     ) -> NextRefresh {
         let minimum = self.last_start.map_or(Duration::ZERO, |start| {
             config
@@ -133,26 +132,32 @@ impl Schedule {
             .view
             .eligible_families(table.policy)
             .unwrap_or(table.policy);
-        let delay = |family, confirmation: Option<Confirmation>, retry: &Retry| {
-            if !target.contains(family) {
-                return None;
-            }
+        let delay = |confirmation: Option<Confirmation>, retry: &Retry| {
             let due = match (retry.next, confirmation) {
                 (Some(at), _) => at,
-                (None, Some(answer)) => answer.due(config)?,
+                (None, Some(answer)) => answer.due(config),
                 (None, None) => now,
             };
-            Some(minimum.max(due.saturating_duration_since(now)))
+            minimum.max(due.saturating_duration_since(now))
         };
-        let v4 = delay(Ipv4, table.view.ipv4, &self.ipv4);
-        let v6 = delay(Ipv6, table.view.ipv6, &self.ipv6);
-        match (v4, v6) {
-            (Some(Duration::ZERO), Some(Duration::ZERO)) => NextRefresh::Start(Both),
-            (Some(Duration::ZERO), _) => NextRefresh::Start(Ipv4),
-            (_, Some(Duration::ZERO)) => NextRefresh::Start(Ipv6),
-            (Some(a), Some(b)) => NextRefresh::Sleep(a.min(b)),
-            (Some(delay), None) | (None, Some(delay)) => NextRefresh::Sleep(delay),
-            (None, None) => NextRefresh::Never,
+        match target {
+            Ipv4 => match delay(table.view.ipv4, &self.ipv4) {
+                Duration::ZERO => NextRefresh::Start(Ipv4),
+                wait => NextRefresh::Sleep(wait),
+            },
+            Ipv6 => match delay(table.view.ipv6, &self.ipv6) {
+                Duration::ZERO => NextRefresh::Start(Ipv6),
+                wait => NextRefresh::Sleep(wait),
+            },
+            Both => match (
+                delay(table.view.ipv4, &self.ipv4),
+                delay(table.view.ipv6, &self.ipv6),
+            ) {
+                (Duration::ZERO, Duration::ZERO) => NextRefresh::Start(Both),
+                (Duration::ZERO, _) => NextRefresh::Start(Ipv4),
+                (_, Duration::ZERO) => NextRefresh::Start(Ipv6),
+                (a, b) => NextRefresh::Sleep(a.min(b)),
+            },
         }
     }
 }

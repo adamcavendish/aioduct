@@ -21,7 +21,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(any(
+    feature = "doh",
+    feature = "tokio",
+    feature = "smol",
+    feature = "compio",
+    test,
+    feature = "__fuzz"
+))]
+use std::time::Instant;
 
 use event_listener::{Event, EventListener};
 #[cfg(not(any(feature = "tokio", feature = "smol", feature = "compio")))]
@@ -364,11 +373,11 @@ enum DriverResult {
 }
 
 impl DriverMode {
-    const fn deadline(&self) -> Option<Instant> {
+    const fn timeout(&self) -> Option<Duration> {
         match self {
-            Self::Resolve(req) => req.deadline,
-            Self::Endpoints(query) => query.deadline,
-            Self::ServiceBinding(query) => query.deadline,
+            Self::Resolve(req) => req.timeout,
+            Self::Endpoints(query) => query.timeout,
+            Self::ServiceBinding(query) => query.timeout,
         }
     }
 
@@ -386,7 +395,7 @@ impl DriverMode {
                 host,
                 port,
                 address_family,
-                deadline: _,
+                timeout: _,
             }) => LookupMode::Resolve {
                 host,
                 port,
@@ -397,7 +406,7 @@ impl DriverMode {
                 port,
                 address_family,
                 selection,
-                deadline: _,
+                timeout: _,
             }) => LookupMode::Endpoints {
                 host,
                 port,
@@ -408,7 +417,7 @@ impl DriverMode {
                 host,
                 port,
                 scheme,
-                deadline: _,
+                timeout: _,
             }) => LookupMode::ServiceBinding { host, port, scheme },
         }
     }
@@ -1698,19 +1707,22 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
     latch_snapshot_protection(&initial, &mode, protected_dns.as_deref());
     drop(initial);
 
-    let overall_deadline = mode.deadline();
+    let overall_timeout = mode.timeout();
     let kind = mode.kind();
 
-    let (timeline, overall_mono_deadline) = match overall_deadline {
-        Some(end) => {
-            let now = T::now();
-            if now >= end {
+    let (timeline, overall_mono_deadline) = match overall_timeout {
+        Some(timeout) => {
+            if timeout.is_zero() {
                 return finish_error(kind, AioductError::Timeout, &mut answer_sink).await;
             }
+            let now = T::now();
             let timeline = state.timeline(|| now);
             (
                 timeline,
-                Some(MonoDeadline::new(timeline, timeline.at(end))),
+                Some(MonoDeadline::new(
+                    timeline,
+                    timeline.at(now).saturating_add(timeout),
+                )),
             )
         }
         None => (state.timeline(T::now), None),
@@ -1760,6 +1772,7 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
     let mut poll_cursor: usize = 0;
     let mut consecutive_udp_continues: u8 = 0;
     let mut last_candidate_epoch: u64 = 0;
+    let mut emitted_any_endpoint = false;
 
     loop {
         if let Some(flag) = &protected_dns {
@@ -1835,8 +1848,26 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                 }
                 LookupAction::EmitAnswer(answer) => {
                     consecutive_udp_continues = 0;
+                    if overall_mono_deadline.is_some_and(MonoDeadline::is_expired::<T>) {
+                        in_flight.clear();
+                        in_flight_probes.clear();
+                        if emitted_any_endpoint {
+                            return DriverResult::Endpoints;
+                        }
+                        return finish_error(kind, AioductError::Timeout, &mut answer_sink).await;
+                    }
                     if let Some(sink) = answer_sink.as_mut() {
-                        sink.emit(Ok(answer.into_public(timeline))).await;
+                        let emit_now = timeline.at(T::now());
+                        emitted_any_endpoint = true;
+                        sink.emit(Ok(answer.into_public(emit_now))).await;
+                        // Re-check after resuming from consumer backpressure so
+                        // subsequent queued `EmitAnswer` / `SendQuery` actions
+                        // never run past `overall_mono_deadline`.
+                        if overall_mono_deadline.is_some_and(MonoDeadline::is_expired::<T>) {
+                            in_flight.clear();
+                            in_flight_probes.clear();
+                            return DriverResult::Endpoints;
+                        }
                     }
                 }
                 LookupAction::Finish(result) => {
@@ -1852,8 +1883,9 @@ async fn drive_lookup_machine_inner<T: DnsTransport>(
                             return DriverResult::Endpoints;
                         }
                         LookupResult::ServiceBinding(res) => {
+                            let emit_now = timeline.at(T::now());
                             return DriverResult::ServiceBinding(
-                                res.map(|answer| answer.into_public(timeline)),
+                                res.map(|answer| answer.into_public(emit_now)),
                             );
                         }
                     }
@@ -2282,7 +2314,7 @@ mod tests {
             port: 443,
             address_family: AddressFamily::Ipv4Only,
             selection: EndpointSelection::Initial,
-            deadline: Some(Instant::now() + Duration::from_secs(2)),
+            timeout: Some(Duration::from_secs(2)),
         };
         let mut stream = InlineStream {
             output,
@@ -3175,14 +3207,13 @@ mod tests {
         let state = test_state(silent.local_addr().unwrap());
 
         smol::block_on(async {
-            // 1. Already-expired overall deadline on both Resolve and Endpoints.
-            let past = Instant::now() - Duration::from_millis(5);
+            // 1. Zero overall timeout on both Resolve and Endpoints fails immediately.
             let expired_resolve = drive_lookup_machine::<TestAsyncIoTransport>(
                 Arc::clone(&state),
                 DriverMode::Resolve(
                     ResolveRequest::new("expired.test.", 443)
                         .with_address_family(AddressFamily::Ipv4Only)
-                        .with_deadline(Some(past)),
+                        .with_timeout(Some(Duration::ZERO)),
                 ),
                 None,
             )
@@ -3199,7 +3230,7 @@ mod tests {
                     port: 443,
                     address_family: AddressFamily::Ipv4Only,
                     selection: EndpointSelection::Initial,
-                    deadline: Some(past),
+                    timeout: Some(Duration::ZERO),
                 },
             );
             assert!(matches!(
@@ -3217,7 +3248,7 @@ mod tests {
                     port: 443,
                     address_family: AddressFamily::Ipv4Only,
                     selection: EndpointSelection::Initial,
-                    deadline: Some(Instant::now() + Duration::from_millis(25)),
+                    timeout: Some(Duration::from_millis(25)),
                 },
             );
             assert!(matches!(
@@ -3332,7 +3363,7 @@ mod tests {
                         port: 443,
                         address_family: AddressFamily::Any,
                         selection: EndpointSelection::Initial,
-                        deadline: Some(start + Duration::from_secs(5)),
+                        timeout: Some(Duration::from_secs(5)),
                     };
                     let mut stream = InlineStream {
                         output,
@@ -3941,13 +3972,13 @@ mod tests {
                 "cached lookup must re-probe fresh kernel routes per RFC 6724 §8"
             );
 
-            // 3. Stalled route probe is bounded by overall deadline and cancels cleanly.
+            // 3. Stalled route probe is bounded by overall timeout and cancels cleanly.
             probe_state.hang_probe.store(true, Ordering::SeqCst);
-            let deadline = FakeRuntime::now() + Duration::from_millis(50);
             let mut timed_fut = std::pin::pin!(drive_lookup_machine::<RouteProbeMockTransport>(
                 Arc::clone(&state),
                 DriverMode::Resolve(
-                    ResolveRequest::new("fresh.example.", 443).with_deadline(Some(deadline)),
+                    ResolveRequest::new("fresh.example.", 443)
+                        .with_timeout(Some(Duration::from_millis(50))),
                 ),
                 None,
             ));
@@ -4029,12 +4060,12 @@ mod tests {
                 20
             );
 
-            // Mid-batch deadline expiry after the cooperative yield cancels remaining probes.
-            let mid_deadline = FakeRuntime::now() + Duration::from_millis(10);
+            // Mid-batch timeout expiry after the cooperative yield cancels remaining probes.
             let mut mid_fut = std::pin::pin!(drive_lookup_machine::<RouteProbeMockTransport>(
                 Arc::clone(&big_state),
                 DriverMode::Resolve(
-                    ResolveRequest::new("many.example", 443).with_deadline(Some(mid_deadline)),
+                    ResolveRequest::new("many.example", 443)
+                        .with_timeout(Some(Duration::from_millis(10))),
                 ),
                 None,
             ));
@@ -4130,7 +4161,7 @@ mod tests {
             DriverMode::Resolve(
                 ResolveRequest::new("paused-tokio.test.", 443)
                     .with_address_family(AddressFamily::Ipv4Only)
-                    .with_deadline(Some(resolve_deadline)),
+                    .with_timeout(Some(Duration::from_secs(5))),
             ),
             None,
         )
@@ -4149,7 +4180,7 @@ mod tests {
                 port: 443,
                 address_family: AddressFamily::Ipv4Only,
                 selection: EndpointSelection::Initial,
-                deadline: Some(ep_deadline),
+                timeout: Some(Duration::from_secs(5)),
             },
         );
         assert!(matches!(
@@ -4163,7 +4194,7 @@ mod tests {
         let sb_res = run_service_binding::<TokioTransport>(
             state,
             ServiceBindingQuery::https("paused-tokio-sb.test.", 443)
-                .with_deadline(Some(sb_deadline)),
+                .with_timeout(Some(Duration::from_secs(5))),
             None,
         )
         .await;
@@ -4263,7 +4294,7 @@ mod tests {
     }
 
     #[test]
-    fn lazy_timeline_anchors_inside_fake_runtime_and_materializes_valid_until() {
+    fn lazy_timeline_anchors_inside_fake_runtime_and_materializes_ttl() {
         static UDP_SENDS: AtomicUsize = AtomicUsize::new(0);
 
         struct TimedMockSocket {
@@ -4304,6 +4335,12 @@ mod tests {
                         DnsClass::In,
                         45,
                         Rdata::A(Ipv4Addr::new(192, 0, 2, 77)),
+                    ),
+                    RecordType::Aaaa => Record::new(
+                        q.qname.clone(),
+                        DnsClass::In,
+                        60,
+                        Rdata::Aaaa(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x77)),
                     ),
                     RecordType::Https => Record::new(
                         q.qname.clone(),
@@ -4385,18 +4422,18 @@ mod tests {
 
         FakeRuntime::enter(|rt| {
             // Advance virtual clock far ahead of wall clock so any ambient-clock
-            // leak would fail exact `valid_until` assertions immediately.
+            // leak would fail exact remaining-`ttl` assertions immediately.
             rt.advance(Duration::from_secs(120));
             let t_ep = FakeRuntime::now();
 
-            // 0. An already-expired deadline short-circuits with `Timeout`
-            //    without anchoring `state.timeline`.
+            // 0. A zero timeout short-circuits with `Timeout` without anchoring
+            //    `state.timeline`.
             let expired = rt.block_on(drive_lookup_machine::<TimedMockTransport>(
                 Arc::clone(&state),
                 DriverMode::Resolve(
                     ResolveRequest::new("already-expired.test.", 443)
                         .with_address_family(AddressFamily::Ipv4Only)
-                        .with_deadline(Some(t_ep - Duration::from_secs(1))),
+                        .with_timeout(Some(Duration::ZERO)),
                 ),
                 None,
             ));
@@ -4406,12 +4443,12 @@ mod tests {
             ));
             assert!(
                 state.anchored_timeline().is_none(),
-                "pre-expired deadline must not anchor DnsResolverState::timeline"
+                "zero timeout must not anchor DnsResolverState::timeline"
             );
             assert_eq!(UDP_SENDS.load(Ordering::SeqCst), 0);
 
             // 1. Streaming endpoint lookup anchors `state.timeline` at `t_ep`
-            //    and materializes exact virtual `valid_until == t_ep + 45s`.
+            //    and materializes exact remaining `ttl == 45s`.
             let mut stream = drive_endpoints::<TimedMockTransport>(
                 Arc::clone(&state),
                 EndpointQuery {
@@ -4419,7 +4456,7 @@ mod tests {
                     port: 443,
                     address_family: AddressFamily::Ipv4Only,
                     selection: EndpointSelection::Initial,
-                    deadline: Some(t_ep + Duration::from_secs(10)),
+                    timeout: Some(Duration::from_secs(10)),
                 },
             );
             let first = rt.block_on(stream.next()).unwrap().unwrap();
@@ -4430,27 +4467,27 @@ mod tests {
                 EndpointOutcome::Addresses(ref addrs)
                     if addrs == &["192.0.2.77:443".parse::<SocketAddr>().unwrap()]
             ));
-            assert_eq!(first.valid_until, Some(t_ep + Duration::from_secs(45)));
+            assert_eq!(first.ttl, Some(Duration::from_secs(45)));
             assert_eq!(UDP_SENDS.load(Ordering::SeqCst), 1);
 
             // 2. Advance 10s -> ServiceBinding lookup reuses the same anchored
-            //    timeline and materializes exact virtual `valid_until == t_sb + 75s`.
+            //    timeline and materializes exact remaining `ttl == 75s`.
             rt.advance(Duration::from_secs(10));
-            let t_sb = FakeRuntime::now();
             let sb_ans = rt
                 .block_on(run_service_binding::<TimedMockTransport>(
                     Arc::clone(&state),
                     ServiceBindingQuery::https("timeline-sb.test.", 443)
-                        .with_deadline(Some(t_sb + Duration::from_secs(10))),
+                        .with_timeout(Some(Duration::from_secs(10))),
                     None,
                 ))
                 .unwrap();
             assert_eq!(sb_ans.endpoints.len(), 1);
-            assert_eq!(sb_ans.valid_until, Some(t_sb + Duration::from_secs(75)));
+            assert_eq!(sb_ans.ttl, Some(Duration::from_secs(75)));
             assert_eq!(UDP_SENDS.load(Ordering::SeqCst), 2);
 
             // 3. Cached repeat of both lookups after another 10s sends zero
-            //    additional packets and preserves the exact original `valid_until`.
+            //    additional packets and ages remaining `ttl` accurately:
+            //    endpoint: 45s - 20s = 25s; service binding: 75s - 10s = 65s.
             rt.advance(Duration::from_secs(10));
             let mut cached_stream = drive_endpoints::<TimedMockTransport>(
                 Arc::clone(&state),
@@ -4459,12 +4496,12 @@ mod tests {
                     port: 443,
                     address_family: AddressFamily::Ipv4Only,
                     selection: EndpointSelection::Initial,
-                    deadline: None,
+                    timeout: None,
                 },
             );
             let cached_ep = rt.block_on(cached_stream.next()).unwrap().unwrap();
             assert!(rt.block_on(cached_stream.next()).is_none());
-            assert_eq!(cached_ep.valid_until, Some(t_ep + Duration::from_secs(45)));
+            assert_eq!(cached_ep.ttl, Some(Duration::from_secs(25)));
 
             let cached_sb = rt
                 .block_on(run_service_binding::<TimedMockTransport>(
@@ -4473,14 +4510,142 @@ mod tests {
                     None,
                 ))
                 .unwrap();
-            assert_eq!(cached_sb.valid_until, Some(t_sb + Duration::from_secs(75)));
+            assert_eq!(cached_sb.ttl, Some(Duration::from_secs(65)));
             assert_eq!(UDP_SENDS.load(Ordering::SeqCst), 2);
             assert_eq!(rt.pending_timers(), 0);
 
+            // 3b. Dual-family streaming lookup emits queued items lazily
+            //     through `InlineSink`: advancing the clock between consumer
+            //     pulls ages the second answer's `ttl` at emit time and
+            //     saturates at `Duration::ZERO` once past expiry.
+            // First populate the cache with both A (45s) and AAAA (60s) at `t_dual`.
+            let mut warm_dual = drive_endpoints::<TimedMockTransport>(
+                Arc::clone(&state),
+                EndpointQuery {
+                    host: "dual-family-ep.test.".to_owned(),
+                    port: 443,
+                    address_family: AddressFamily::Any,
+                    selection: EndpointSelection::Initial,
+                    timeout: None,
+                },
+            );
+            let warm_1 = rt.block_on(warm_dual.next()).unwrap().unwrap();
+            let warm_2 = rt.block_on(warm_dual.next()).unwrap().unwrap();
+            assert!(rt.block_on(warm_dual.next()).is_none());
+            assert_ne!(warm_1.families, warm_2.families);
+            assert!(matches!(warm_1.outcome, EndpointOutcome::Addresses(_)));
+            assert!(matches!(warm_2.outcome, EndpointOutcome::Addresses(_)));
+
+            // Cached dual-family stream queues both `EmitAnswer` actions in one
+            // `LookupMachine::start` step; pausing 10s between pulls must age
+            // the second emitted answer at emission time.
+            let mut dual_stream = drive_endpoints::<TimedMockTransport>(
+                Arc::clone(&state),
+                EndpointQuery {
+                    host: "dual-family-ep.test.".to_owned(),
+                    port: 443,
+                    address_family: AddressFamily::Any,
+                    selection: EndpointSelection::Initial,
+                    timeout: None,
+                },
+            );
+            let first_family = rt.block_on(dual_stream.next()).unwrap().unwrap();
+            assert!(matches!(
+                first_family.outcome,
+                EndpointOutcome::Addresses(_)
+            ));
+            let first_expected = if first_family.families == crate::EndpointFamilies::Ipv4 {
+                Duration::from_secs(45)
+            } else {
+                Duration::from_secs(60)
+            };
+            assert_eq!(first_family.ttl, Some(first_expected));
+
+            rt.advance(Duration::from_secs(10));
+            let second_family = rt.block_on(dual_stream.next()).unwrap().unwrap();
+            assert_ne!(second_family.families, first_family.families);
+            assert!(matches!(
+                second_family.outcome,
+                EndpointOutcome::Addresses(_)
+            ));
+            let second_base = if second_family.families == crate::EndpointFamilies::Ipv4 {
+                Duration::from_secs(45)
+            } else {
+                Duration::from_secs(60)
+            };
+            assert_eq!(
+                second_family.ttl,
+                Some(second_base - Duration::from_secs(10)),
+                "second streamed family answer must age by elapsed time before emission"
+            );
+            assert!(rt.block_on(dual_stream.next()).is_none());
+
+            // Advancing past the cached answer's remaining TTL between pulls
+            // saturates the second emitted answer's `ttl` at `Duration::ZERO`.
+            let mut dual_saturate = drive_endpoints::<TimedMockTransport>(
+                Arc::clone(&state),
+                EndpointQuery {
+                    host: "dual-family-ep.test.".to_owned(),
+                    port: 443,
+                    address_family: AddressFamily::Any,
+                    selection: EndpointSelection::Initial,
+                    timeout: None,
+                },
+            );
+            let sat_first = rt.block_on(dual_saturate.next()).unwrap().unwrap();
+            assert!(matches!(sat_first.outcome, EndpointOutcome::Addresses(_)));
+            rt.advance(Duration::from_secs(120));
+            let saturated_second = rt.block_on(dual_saturate.next()).unwrap().unwrap();
+            assert_ne!(saturated_second.families, sat_first.families);
+            assert!(matches!(
+                saturated_second.outcome,
+                EndpointOutcome::Addresses(_)
+            ));
+            assert_eq!(saturated_second.ttl, Some(Duration::ZERO));
+            assert!(rt.block_on(dual_saturate.next()).is_none());
+
+            // 3c. Direct `drive_endpoints` with a finite `query.timeout` stops
+            //     cleanly (`None`) instead of emitting a second queued answer
+            //     after the consumer lets the timeout expire between pulls.
+            let mut warm_bounded = drive_endpoints::<TimedMockTransport>(
+                Arc::clone(&state),
+                EndpointQuery {
+                    host: "dual-timeout-ep.test.".to_owned(),
+                    port: 443,
+                    address_family: AddressFamily::Any,
+                    selection: EndpointSelection::Initial,
+                    timeout: None,
+                },
+            );
+            assert!(rt.block_on(warm_bounded.next()).is_some());
+            assert!(rt.block_on(warm_bounded.next()).is_some());
+            assert!(rt.block_on(warm_bounded.next()).is_none());
+
+            let mut bounded_dual = drive_endpoints::<TimedMockTransport>(
+                Arc::clone(&state),
+                EndpointQuery {
+                    host: "dual-timeout-ep.test.".to_owned(),
+                    port: 443,
+                    address_family: AddressFamily::Any,
+                    selection: EndpointSelection::Initial,
+                    timeout: Some(Duration::from_secs(2)),
+                },
+            );
+            let first_bounded = rt.block_on(bounded_dual.next()).unwrap().unwrap();
+            assert!(matches!(
+                first_bounded.outcome,
+                EndpointOutcome::Addresses(_)
+            ));
+            rt.advance(Duration::from_secs(5));
+            assert!(
+                rt.block_on(bounded_dual.next()).is_none(),
+                "queued EmitAnswer must not be delivered after query.timeout elapsed"
+            );
+            assert_eq!(rt.pending_timers(), 0);
+
             // 4. Advance virtual clock within 5s of host `Instant::MAX`:
-            //    TTL = 45s / 75s overflow host `Instant` and must clamp
-            //    monotonically to `host_max` via `to_instant_clamped` without
-            //    panicking; at `host_max`, a hanging query parks cleanly with
+            //    relative `ttl` still reports exact 45s / 75s without overflowing
+            //    host `Instant`; at `host_max`, a hanging query parks cleanly with
             //    zero timers and zero self-wakes.
             let anchored = state.anchored_timeline().unwrap();
             let host_max = anchored.to_instant_clamped(MonoTime::MAX);
@@ -4495,21 +4660,21 @@ mod tests {
                     port: 443,
                     address_family: AddressFamily::Ipv4Only,
                     selection: EndpointSelection::Initial,
-                    deadline: None,
+                    timeout: None,
                 },
             );
-            let clamped_ep = rt.block_on(max_stream.next()).unwrap().unwrap();
+            let near_max_ep = rt.block_on(max_stream.next()).unwrap().unwrap();
             assert!(rt.block_on(max_stream.next()).is_none());
-            assert_eq!(clamped_ep.valid_until, Some(host_max));
+            assert_eq!(near_max_ep.ttl, Some(Duration::from_secs(45)));
 
-            let clamped_sb = rt
+            let near_max_sb = rt
                 .block_on(run_service_binding::<TimedMockTransport>(
                     Arc::clone(&state),
                     ServiceBindingQuery::https("near-max-sb.test.", 443),
                     None,
                 ))
                 .unwrap();
-            assert_eq!(clamped_sb.valid_until, Some(host_max));
+            assert_eq!(near_max_sb.ttl, Some(Duration::from_secs(75)));
 
             rt.advance(Duration::from_secs(5));
             assert_eq!(FakeRuntime::now(), host_max);
@@ -6904,14 +7069,14 @@ pub(crate) mod fuzz_harness {
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
 
-        let deadline = scenario
+        let timeout = scenario
             .overall_deadline_ms
-            .map(|ms| base + Duration::from_millis(ms.clamp(0, 10_000)));
+            .map(|ms| Duration::from_millis(ms.clamp(0, 10_000)));
 
         if !scenario.drive_stream {
             let req = ResolveRequest::new("fuzz-target.test.", port)
                 .with_address_family(family)
-                .with_deadline(deadline);
+                .with_timeout(timeout);
             let mut fut = Box::pin(run_resolve::<FuzzDnsTransport>(state, req, None));
             let mut outcome = None;
             for _ in 0..MAX_POLL_STEPS {
@@ -6944,7 +7109,7 @@ pub(crate) mod fuzz_harness {
                 port,
                 address_family: family,
                 selection: EndpointSelection::Initial,
-                deadline,
+                timeout,
             };
             let mut stream = drive_endpoints::<FuzzDnsTransport>(state, query);
             let mut finished = false;
@@ -7558,9 +7723,9 @@ pub(crate) mod fuzz_harness {
         );
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
-        let deadline = scenario
+        let timeout = scenario
             .overall_deadline_ms
-            .map(|ms| base + Duration::from_millis(ms.clamp(0, 3_000)));
+            .map(|ms| Duration::from_millis(ms.clamp(0, 3_000)));
 
         let rounds = if scenario.second_lookup_refresh_if {
             2
@@ -7582,16 +7747,16 @@ pub(crate) mod fuzz_harness {
                     }
                 });
             }
-            let round_deadline = if round == 1 {
-                deadline.map(|_| sim_now() + Duration::from_millis(1_500))
+            let round_timeout = if round == 1 {
+                timeout.map(|_| Duration::from_millis(1_500))
             } else {
-                deadline
+                timeout
             };
 
             if !scenario.drive_stream {
                 let req = ResolveRequest::new(host, port)
                     .with_address_family(family)
-                    .with_deadline(round_deadline);
+                    .with_timeout(round_timeout);
                 let mut fut = Box::pin(run_resolve::<FuzzDnsTransport>(
                     Arc::clone(&state),
                     req,
@@ -7639,7 +7804,7 @@ pub(crate) mod fuzz_harness {
                     port,
                     address_family: family,
                     selection: EndpointSelection::Initial,
-                    deadline: round_deadline,
+                    timeout: round_timeout,
                 };
                 let mut stream = drive_endpoints::<FuzzDnsTransport>(Arc::clone(&state), query);
                 let mut finished = false;

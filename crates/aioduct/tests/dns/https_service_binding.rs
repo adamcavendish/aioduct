@@ -2372,7 +2372,7 @@ macro_rules! https_service_binding_suite {
                             _query: ServiceBindingQuery,
                         ) -> ServiceBindingPlan {
                             ServiceBindingPlan::from_future(futures_util::future::pending())
-                                .with_deadline(Some(Instant::now() + Duration::from_millis(30)))
+                                .with_timeout(Some(Duration::from_millis(30)))
                         }
                     }
 
@@ -2414,8 +2414,8 @@ macro_rules! https_service_binding_suite {
                         fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
                             match request.address_family {
                                 AddressFamily::Ipv4Only => ResolvePlan::ready(Ok(Vec::new())),
-                                // Deliberately ignores `request.deadline` to verify
-                                // `resolve_service_binding_target` attaches `.with_deadline(probe_end)`.
+                                // Deliberately ignores `request.timeout` to verify
+                                // `resolve_service_binding_target` attaches `.with_timeout(probe_timeout)`.
                                 AddressFamily::Ipv6Only => {
                                     ResolvePlan::from_future(futures_util::future::pending())
                                 }

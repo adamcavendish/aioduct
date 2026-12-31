@@ -605,8 +605,9 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
                 bump_gen_mask,
                 until_ms,
             } => {
-                let until = until_ms.and_then(|ms| {
-                    FuzzRuntime::now().checked_add(Duration::from_millis(ms.min(10_000)))
+                let until = until_ms.map(|ms| {
+                    pool.now()
+                        .saturating_add(Duration::from_millis(ms.min(10_000)))
                 });
                 let mut members = Vec::new();
                 for slot in 0..4usize {

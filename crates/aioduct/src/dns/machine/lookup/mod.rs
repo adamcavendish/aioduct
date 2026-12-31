@@ -208,11 +208,11 @@ pub(crate) struct LookupEndpointAnswer {
 
 impl LookupEndpointAnswer {
     /// Convert this pure `MonoTime` observation into a public `EndpointAnswer`
-    /// by clamping `valid_until` monotonically onto `timeline`.
-    #[cfg(all(any(feature = "dns", test), not(target_arch = "wasm32")))]
+    /// by computing remaining `ttl` relative to `now`.
+    #[cfg(any(feature = "dns", test))]
     pub(crate) fn into_public(
         self,
-        timeline: crate::core::time::Timeline,
+        now: MonoTime,
     ) -> crate::endpoint_discovery::types::EndpointAnswer {
         let Self {
             scope,
@@ -224,7 +224,7 @@ impl LookupEndpointAnswer {
             scope,
             families,
             outcome,
-            valid_until: valid_until.map(|vu| timeline.to_instant_clamped(vu)),
+            ttl: valid_until.map(|vu| vu.saturating_duration_since(now)),
         }
     }
 }
@@ -267,11 +267,11 @@ impl LookupServiceBindingAnswer {
     }
 
     /// Convert this pure `MonoTime` answer into a public `ServiceBindingAnswer`
-    /// by clamping `valid_until` monotonically onto `timeline`.
-    #[cfg(all(any(feature = "dns", test), not(target_arch = "wasm32")))]
+    /// by computing remaining `ttl` relative to `now`.
+    #[cfg(any(feature = "dns", test))]
     pub(crate) fn into_public(
         self,
-        timeline: crate::core::time::Timeline,
+        now: MonoTime,
     ) -> crate::endpoint_discovery::service_binding::ServiceBindingAnswer {
         let Self {
             endpoints,
@@ -285,7 +285,7 @@ impl LookupServiceBindingAnswer {
             endpoints,
             alias_target,
             service_unavailable,
-            valid_until: valid_until.map(|vu| timeline.to_instant_clamped(vu)),
+            ttl: valid_until.map(|vu| vu.saturating_duration_since(now)),
             authenticated_data,
             additional_addresses,
         }
@@ -393,7 +393,7 @@ pub(crate) enum LookupEvent<'a> {
 }
 
 /// Pure `MonoTime`-domain lookup target passed to [`LookupMachine::new`],
-/// keeping caller platform `Instant` deadlines strictly at the driver boundary.
+/// keeping caller relative `timeout` anchoring strictly at the driver boundary.
 #[derive(Debug)]
 pub(crate) enum LookupMode {
     /// Ordinary hostname resolution (`ResolveRequest` -> `Vec<SocketAddr>`).

@@ -94,7 +94,7 @@ webpki-roots = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# Endpoint discovery deadlines use a timer independent of the resolver's runtime.
+# Backs runtime-independent monotonic timers, SmolRuntime I/O, CompioRuntime timers, and DNS fallback transport.
 async-io.workspace = true
 atomic-waker.workspace = true
 aws-lc-rs = { workspace = true, optional = true }

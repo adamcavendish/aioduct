@@ -355,10 +355,9 @@ impl Timeline {
     /// clamping monotonically to the host's nearest representable bound if
     /// `point` lies outside the platform [`Instant`] range.
     ///
-    /// Intended for public expiry metadata (such as DNS `valid_until`) where
-    /// the boundary type requires a concrete [`Instant`]; never use this to
-    /// arm timers (use segmented [`MonoTime`] timers instead).
-    #[allow(dead_code)]
+    /// Test and fuzz helper for legacy `Instant`-taking harnesses; never use
+    /// this to arm timers (use segmented [`MonoTime`] timers instead).
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) fn to_instant_clamped(self, point: MonoTime) -> Instant {
         if let Some(exact) = self.to_instant(point) {
             return exact;
@@ -376,6 +375,7 @@ impl Timeline {
 /// Binary-search the largest `d <= duration` for which `step(&base, d)` returns
 /// `Some(inst)`, probing the full `Duration::new(secs, nanos)` in a single
 /// step so platforms with non-integer-nanosecond ticks do not double-truncate.
+#[cfg(any(test, feature = "__fuzz"))]
 fn saturating_step_instant(
     base: Instant,
     duration: Duration,

@@ -759,7 +759,7 @@ struct ScriptedResolver {
     seen_host: Arc<Mutex<Option<String>>>,
     seen_port: Arc<Mutex<Option<u16>>>,
     seen_family: Arc<Mutex<Option<AddressFamily>>>,
-    seen_deadline: Arc<Mutex<Option<Option<Instant>>>>,
+    seen_timeout: Arc<Mutex<Option<Option<Duration>>>>,
     sleep_before_answer: Duration,
     result: Result<Vec<SocketAddr>, AioductError>,
 }
@@ -776,8 +776,8 @@ impl Resolve for ScriptedResolver {
         if let Ok(mut slot) = self.seen_family.lock() {
             *slot = Some(request.address_family);
         }
-        if let Ok(mut slot) = self.seen_deadline.lock() {
-            *slot = Some(request.deadline);
+        if let Ok(mut slot) = self.seen_timeout.lock() {
+            *slot = Some(request.timeout);
         }
         let result = self.result.clone();
         let delay = self.sleep_before_answer;
@@ -810,7 +810,7 @@ pub fn check_resolve_invariants(input: FuzzResolveInput) {
     let seen_host = Arc::new(Mutex::new(None));
     let seen_port = Arc::new(Mutex::new(None));
     let seen_family = Arc::new(Mutex::new(None));
-    let seen_deadline = Arc::new(Mutex::new(None));
+    let seen_timeout = Arc::new(Mutex::new(None));
 
     let scripted_addrs: Vec<SocketAddr> = input
         .resolve_addrs
@@ -841,7 +841,7 @@ pub fn check_resolve_invariants(input: FuzzResolveInput) {
             seen_host: seen_host.clone(),
             seen_port: seen_port.clone(),
             seen_family: seen_family.clone(),
-            seen_deadline: seen_deadline.clone(),
+            seen_timeout: seen_timeout.clone(),
             sleep_before_answer: Duration::from_millis(u64::from(input.sleep_before_answer_ms)),
             result: resolver_result,
         }));
@@ -851,7 +851,6 @@ pub fn check_resolve_invariants(input: FuzzResolveInput) {
     let offset = input
         .has_deadline
         .then(|| Duration::from_millis(u64::from(input.deadline_offset_ms)));
-    let expected_deadline = offset.map(|d| virtual_now() + d);
     let dispatch_deadline =
         crate::client::AttemptTimeouts::with_clock(mono_clock, None, offset).request_deadline();
 
@@ -878,10 +877,7 @@ pub fn check_resolve_invariants(input: FuzzResolveInput) {
         );
         assert_eq!(seen_port.lock().ok().and_then(|g| *g), Some(input.port));
         assert_eq!(seen_family.lock().ok().and_then(|g| *g), Some(af));
-        assert_eq!(
-            seen_deadline.lock().ok().and_then(|g| *g),
-            Some(expected_deadline)
-        );
+        assert_eq!(seen_timeout.lock().ok().and_then(|g| *g), Some(offset));
 
         match input.resolve_error {
             FuzzResolveErrorKind::None => {

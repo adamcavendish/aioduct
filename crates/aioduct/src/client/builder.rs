@@ -763,7 +763,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
 
         let discovery = self
             .client_side_load_balancing
-            .map(|config| Discovery::new::<R>(config, M::drive_endpoint_plan))
+            .map(|config| Discovery::new(clock.clone(), config, M::drive_endpoint_plan))
             .map(Arc::new);
         let has_discovery = discovery.is_some();
         let timing_precision = self.observer.timing_precision();

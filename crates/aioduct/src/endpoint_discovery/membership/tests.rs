@@ -32,7 +32,7 @@ fn answer(
         scope: scope.clone(),
         families,
         outcome,
-        valid_until: None,
+        ttl: None,
     }
 }
 
@@ -52,13 +52,13 @@ fn addresses(table: &Membership) -> Vec<SocketAddr> {
         .collect()
 }
 
-fn publish(table: &mut Membership, now: Instant, answer: EndpointAnswer) {
+fn publish(table: &mut Membership, now: MonoTime, answer: EndpointAnswer) {
     let id = table.begin(Both, None);
     assert_eq!(table.observe(id, now, Ok(answer)), Publication::Published);
     table.finish(id).unwrap();
 }
 
-fn dual(now: Instant) -> Membership {
+fn dual(now: MonoTime) -> Membership {
     let mut table = table();
     publish(
         &mut table,
@@ -71,7 +71,7 @@ fn dual(now: Instant) -> Membership {
 #[test]
 fn reorder_and_duplicates_preserve_position_but_readding_an_address_changes_generation() {
     let mut table = table();
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let update = |addrs| answer(&scope(Ipv4), Ipv4, Addresses(addrs));
     publish(&mut table, now, update(vec![v4(1), v4(2), v4(1)]));
     let first = table.members().to_vec();
@@ -88,7 +88,7 @@ fn reorder_and_duplicates_preserve_position_but_readding_an_address_changes_gene
 
 #[test]
 fn normalization_preserves_scope_and_port_and_coalesces_mapped_addresses() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let mut table = table();
     let link = |flow, zone| {
         SocketAddr::V6(SocketAddrV6::new(
@@ -127,7 +127,7 @@ fn normalization_preserves_scope_and_port_and_coalesces_mapped_addresses() {
 
 #[test]
 fn a_partial_a_refresh_does_not_turn_a_mapped_aaaa_into_an_a_record() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let mut table = table();
     let mapped = "[::ffff:192.0.2.1]:443".parse().unwrap();
     let joint = || answer(&scope(Both), Both, Addresses(vec![mapped, v4(2)]));
@@ -143,7 +143,7 @@ fn a_partial_a_refresh_does_not_turn_a_mapped_aaaa_into_an_a_record() {
 
 #[test]
 fn bound_family_filters_before_publication_without_fabricating_empty_evidence() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let local = Some(v4(3).ip());
     assert!(matches!(
         Membership::new(AddressFamily::Ipv6Only, local),
@@ -170,7 +170,7 @@ fn bound_family_filters_before_publication_without_fabricating_empty_evidence() 
 
 #[test]
 fn unscoped_errors_and_omitted_families_never_renew_or_remove_addresses() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let mut table = dual(now);
     let first = table.members().to_vec();
     for error in [
@@ -181,7 +181,7 @@ fn unscoped_errors_and_omitted_families_never_renew_or_remove_addresses() {
         let id = table.begin(Both, None);
         let failed = error.is_some();
         if let Some(error) = error {
-            table.observe(id, now + Duration::from_secs(300), Err(error));
+            table.observe(id, now.plus(Duration::from_secs(300)), Err(error));
         }
         let result = table.finish(id).unwrap();
         assert_eq!(result.failure.is_some(), failed);
@@ -196,7 +196,7 @@ fn unscoped_errors_and_omitted_families_never_renew_or_remove_addresses() {
 fn name_errors_with_missing_failed_or_positive_siblings_never_revoke_the_name() {
     for reverse in [false, true] {
         for positive in [true, false] {
-            let now = Instant::now();
+            let now = MonoTime::ZERO;
             let mut table = dual(now);
             let original = table.members().to_vec();
             let id = table.begin(Both, None);
@@ -213,7 +213,7 @@ fn name_errors_with_missing_failed_or_positive_siblings_never_revoke_the_name() 
                 replies.reverse();
             }
             for reply in replies {
-                table.observe(id, now + Duration::from_secs(60), Ok(reply));
+                table.observe(id, now.plus(Duration::from_secs(60)), Ok(reply));
                 assert!(table.members().contains(&original[1]));
                 assert_eq!(table.members().len(), 2);
             }
@@ -230,7 +230,7 @@ fn name_errors_with_missing_failed_or_positive_siblings_never_revoke_the_name() 
             }
         }
     }
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let mut table = dual(now);
     let id = table.begin(Ipv4, None);
     table.observe(id, now, Ok(answer(&scope(Both), Ipv4, NxDomain)));
@@ -240,7 +240,7 @@ fn name_errors_with_missing_failed_or_positive_siblings_never_revoke_the_name() 
 
 #[test]
 fn name_wide_withdrawal_requires_negative_coverage_in_one_round() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     for reverse in [false, true] {
         let mut table = dual(now);
         for family in [Ipv4, Ipv6] {
@@ -268,14 +268,14 @@ fn name_wide_withdrawal_requires_negative_coverage_in_one_round() {
 
 #[test]
 fn nodata_and_zero_ttl_are_family_local_and_do_not_reset_unanswered_expiry() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let mut table = dual(now);
     let id = table.begin(Both, None);
     let mut reply = answer(&scope(Both), Ipv4, Addresses(vec![v4(2)]));
-    reply.valid_until = Some(now);
+    reply.ttl = Some(Duration::ZERO);
     assert_eq!(table.observe(id, now, Ok(reply)), Publication::Published);
     assert_eq!(table.finish(id).unwrap().retry, Some(Ipv6));
-    let later = now + Duration::from_secs(10);
+    let later = now.plus(Duration::from_secs(10));
     publish(&mut table, later, answer(&scope(Both), Ipv6, NoData));
     assert_eq!(addresses(&table), [v4(2)]);
     assert_eq!(
@@ -290,7 +290,7 @@ fn nodata_and_zero_ttl_are_family_local_and_do_not_reset_unanswered_expiry() {
 
 #[test]
 fn a_confirmed_empty_view_is_pinned_until_that_scope_recovers() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let mut table = dual(now);
     let original = table.members()[0];
     let current = scope(Both);
@@ -337,7 +337,7 @@ fn a_confirmed_empty_view_is_pinned_until_that_scope_recovers() {
 
 #[test]
 fn a_complete_replacement_is_atomic_and_old_scope_cannot_return_in_that_round() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let current = scope(Both);
     let mut other = current.clone();
     other.view = EndpointView::new();
@@ -346,7 +346,7 @@ fn a_complete_replacement_is_atomic_and_old_scope_cannot_return_in_that_round() 
     let first = answer(&other, Ipv4, Addresses(vec![v4(2)]));
     assert_eq!(table.observe(id, now, Ok(first)), Publication::Pending);
     assert_eq!(addresses(&table), [v4(1), v6(1)]);
-    let later = now + Duration::from_secs(2);
+    let later = now.plus(Duration::from_secs(2));
     assert_eq!(
         table.observe(id, later, Ok(answer(&other, Ipv6, NoData))),
         Publication::Published
@@ -366,7 +366,7 @@ fn a_complete_replacement_is_atomic_and_old_scope_cannot_return_in_that_round() 
 
 #[test]
 fn a_partial_refresh_allows_a_complete_single_stack_replacement_on_the_other_family() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let mut table = dual(now);
     let id = table.begin(Ipv4, None);
     let mut other = scope(Ipv6);
@@ -384,7 +384,7 @@ fn a_partial_refresh_allows_a_complete_single_stack_replacement_on_the_other_fam
 
 #[test]
 fn foreign_negatives_incomplete_candidates_and_conflicts_never_mix_scopes() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let mut table = dual(now);
     let original = table.members().to_vec();
     let mut one = scope(Both);
@@ -415,7 +415,7 @@ fn foreign_negatives_incomplete_candidates_and_conflicts_never_mix_scopes() {
 
 #[test]
 fn expired_finished_and_superseded_rounds_cannot_publish_or_finish_the_current_round() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let mut table = dual(now);
     let late = || Ok(answer(&scope(Both), Both, Addresses(vec![v4(2)])));
     let first = table.begin(Both, None);
@@ -430,7 +430,7 @@ fn expired_finished_and_superseded_rounds_cannot_publish_or_finish_the_current_r
 
 #[test]
 fn empty_current_view_pins_only_the_families_the_client_can_use() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let current = scope(Both);
     for (family, local, allowed, addr) in [
         (AddressFamily::Ipv4Only, None, Ipv4, v4(1)),
@@ -475,7 +475,7 @@ fn empty_current_view_pins_only_the_families_the_client_can_use() {
 
 #[test]
 fn a_single_stack_client_accepts_empty_data_but_needs_full_scope_for_nxdomain() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let current = scope(Both);
     let mut table = Membership::new(AddressFamily::Ipv4Only, None).unwrap();
     let nx = || answer(&current, Ipv4, NxDomain);
@@ -501,7 +501,7 @@ fn a_single_stack_client_accepts_empty_data_but_needs_full_scope_for_nxdomain() 
 
 #[test]
 fn an_a_only_refresh_cannot_pin_an_unconfirmed_aaaa_family() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let current = scope(Both);
     let mut table = table();
     publish(
@@ -520,7 +520,7 @@ fn an_a_only_refresh_cannot_pin_an_unconfirmed_aaaa_family() {
 fn fallback_resolver_cannot_revive_a_view_after_the_current_source_confirmed_empty() {
     block_on(async {
         let mut table = table();
-        let now = Instant::now();
+        let now = MonoTime::ZERO;
         let source = |addresses| {
             let mut resolver = StaticResolver::new(None);
             resolver.add("infer.test".into(), addresses);
@@ -532,7 +532,7 @@ fn fallback_resolver_cannot_revive_a_view_after_the_current_source_confirmed_emp
             port: 80,
             address_family: AddressFamily::Any,
             selection,
-            deadline: None,
+            timeout: None,
         };
         let answer = initial
             .resolve_endpoints(query(table.selection()))
@@ -565,7 +565,7 @@ fn fallback_resolver_cannot_revive_a_view_after_the_current_source_confirmed_emp
 #[test]
 fn a_pinned_round_cannot_switch_until_the_next_lookup() {
     let mut table = table();
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let current = scope(Ipv4);
     publish(&mut table, now, answer(&current, Ipv4, NxDomain));
     assert_eq!(
@@ -592,7 +592,7 @@ fn a_mapped_address_in_a_joint_answer_obeys_the_effective_ipv4_policy() {
     let addr = "[::ffff:192.0.2.1]:443".parse().unwrap();
     publish(
         &mut table,
-        Instant::now(),
+        MonoTime::ZERO,
         answer(&scope(Both), Both, Addresses(vec![addr])),
     );
     assert_eq!(addresses(&table), [v4(1)]);
@@ -600,14 +600,14 @@ fn a_mapped_address_in_a_joint_answer_obeys_the_effective_ipv4_policy() {
 
 #[test]
 fn failure_before_first_positive_preserves_the_error_without_confirming_that_family() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     for first in [Failed(AioductError::Timeout), NxDomain] {
         let failed = matches!(first, Failed(_));
         let mut table = table();
         let id = table.begin(Both, None);
         table.observe(id, now, Ok(answer(&scope(Both), Ipv6, first)));
         assert_eq!(table.selection(), EndpointSelection::Initial);
-        let later = now + Duration::from_secs(1);
+        let later = now.plus(Duration::from_secs(1));
         table.observe(
             id,
             later,
@@ -625,7 +625,7 @@ fn failure_before_first_positive_preserves_the_error_without_confirming_that_fam
 #[test]
 fn an_unscoped_failure_cannot_outlive_a_complete_address_set() {
     let mut table = table();
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let id = table.begin(Both, None);
     table.observe(id, now, Err(AioductError::Timeout));
     table.observe(
@@ -641,7 +641,7 @@ fn an_unscoped_failure_cannot_outlive_a_complete_address_set() {
 
 #[test]
 fn a_late_oversized_scope_cannot_reopen_a_retired_source() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let mut table = table();
     let a = scope(Ipv4);
     publish(&mut table, now, answer(&a, Ipv4, Addresses(vec![v4(1)])));
@@ -676,12 +676,12 @@ fn static_and_fallback_sources_apply_the_transport_family_to_mapped_addresses() 
                     port: 80,
                     address_family: family,
                     selection: table.selection(),
-                    deadline: None,
+                    timeout: None,
                 })
                 .drive::<TestRuntime>();
             let id = table.begin(Both, None);
             while let Some(item) = answers.next().await {
-                table.observe(id, Instant::now(), item);
+                table.observe(id, MonoTime::ZERO, item);
             }
             assert_eq!(addresses(&table), [expected]);
         }
@@ -690,7 +690,7 @@ fn static_and_fallback_sources_apply_the_transport_family_to_mapped_addresses() 
 
 #[test]
 fn expiry_before_any_usable_answer_retains_the_cold_lookup_timeout() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let mut table = table();
     let id = table.begin(Both, Some(now));
     assert_eq!(
@@ -705,29 +705,29 @@ fn expiry_before_any_usable_answer_retains_the_cold_lookup_timeout() {
 
 #[test]
 fn zero_ttl_and_backoff_do_not_move_the_stale_cutoff() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let config = crate::ClientSideLoadBalancingConfig::default()
         .min_refresh_interval(Duration::from_secs(2))
         .max_stale(Duration::from_millis(500));
     let mut schedule = Schedule::default();
     let mut table = table();
     let mut a = answer(&scope(Ipv4), Ipv4, Addresses(vec![v4(1)]));
-    a.valid_until = Some(now);
+    a.ttl = Some(Duration::ZERO);
     publish(&mut table, now, a);
     schedule.last_start = Some(now);
     assert_eq!(
         schedule.next(&table, &config, now),
         NextRefresh::Sleep(Duration::from_secs(2))
     );
-    let cutoff = now + Duration::from_millis(500);
+    let cutoff = now.plus(Duration::from_millis(500));
     assert_eq!(
         table
-            .eligible(cutoff - Duration::from_nanos(1), &config)
+            .eligible(cutoff.minus(Duration::from_nanos(1)), &config)
             .count(),
         1
     );
     assert_eq!(table.eligible(cutoff, &config).count(), 0);
-    let start = now + Duration::from_secs(2);
+    let start = now.plus(Duration::from_secs(2));
     assert_eq!(
         schedule.next(&table, &config, start),
         NextRefresh::Start(Ipv4)
@@ -743,13 +743,13 @@ fn zero_ttl_and_backoff_do_not_move_the_stale_cutoff() {
 
 #[test]
 fn schedules_and_expires_sources_independently_including_mapped_addresses() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let mut table = table();
     let config = crate::ClientSideLoadBalancingConfig::default().max_stale(Duration::ZERO);
     let id = table.begin(Both, None);
     let mut a = answer(&scope(Both), Ipv4, Addresses(vec![v4(1), v4(2)]));
-    let due = now + Duration::from_secs(2);
-    a.valid_until = Some(due);
+    let due = now.plus(Duration::from_secs(2));
+    a.ttl = Some(Duration::from_secs(2));
     table.observe(id, now, Ok(a));
     let mapped = "[::ffff:192.0.2.1]:443".parse().unwrap();
     table.observe(
@@ -771,7 +771,7 @@ fn schedules_and_expires_sources_independently_including_mapped_addresses() {
             .collect::<Vec<_>>(),
         [v4(1), v6(1)]
     );
-    let later = now + Duration::from_secs(5);
+    let later = now.plus(Duration::from_secs(5));
     assert_eq!(
         schedule.next(&table, &config, later),
         NextRefresh::Start(Both)
@@ -781,7 +781,7 @@ fn schedules_and_expires_sources_independently_including_mapped_addresses() {
 
 #[test]
 fn scoped_negative_conflicts_retry_together_with_bounded_backoff() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let mut table = dual(now);
     let config = Default::default();
     let mut schedule = Schedule::default();
@@ -796,7 +796,7 @@ fn scoped_negative_conflicts_retry_together_with_bounded_backoff() {
         };
         let ceiling = Duration::from_secs((2 << round).min(30));
         assert!((ceiling / 2..=ceiling).contains(&delay));
-        start += delay;
+        start = start.plus(delay);
         assert_eq!(
             schedule.next(&table, &config, start),
             NextRefresh::Start(Both)
@@ -814,7 +814,7 @@ fn scoped_negative_conflicts_retry_together_with_bounded_backoff() {
 
 #[test]
 fn retry_backoff_uses_explicit_jitter_deterministically() {
-    let now = Instant::now();
+    let now = MonoTime::ZERO;
     let config = Default::default();
 
     // Jitter == 0 pins delay at exact half-ceiling (1000 ms on first failure).
@@ -851,5 +851,98 @@ fn retry_backoff_uses_explicit_jitter_deterministically() {
     assert_eq!(
         schedule_both.next(&table_both, &config, now),
         NextRefresh::Sleep(Duration::from_millis(1750))
+    );
+}
+
+#[test]
+fn buffered_replacement_anchors_ttl_at_each_answers_receipt_time() {
+    let t0 = MonoTime::ZERO;
+    let mut table = dual(t0);
+    let mut other = scope(Both);
+    other.view = EndpointView::new();
+
+    let id = table.begin(Both, None);
+    let mut a = answer(&other, Ipv4, Addresses(vec![v4(9)]));
+    a.ttl = Some(Duration::from_secs(10));
+    assert_eq!(table.observe(id, t0, Ok(a)), Publication::Pending);
+
+    let t1 = t0.plus(Duration::from_secs(4));
+    let mut aaaa = answer(&other, Ipv6, NoData);
+    aaaa.ttl = Some(Duration::from_secs(20));
+    assert_eq!(table.observe(id, t1, Ok(aaaa)), Publication::Published);
+
+    assert_eq!(
+        table.view.ipv4,
+        Some(Confirmation {
+            received_at: t0,
+            valid_until: Some(t0.plus(Duration::from_secs(10))),
+        })
+    );
+    assert_eq!(
+        table.view.ipv6,
+        Some(Confirmation {
+            received_at: t1,
+            valid_until: Some(t1.plus(Duration::from_secs(20))),
+        })
+    );
+}
+
+#[test]
+fn duration_max_refresh_interval_and_max_stale_saturate_without_dropping_members() {
+    let now = MonoTime::ZERO;
+    let config = crate::ClientSideLoadBalancingConfig::default()
+        .refresh_interval(Duration::MAX)
+        .max_stale(Duration::MAX);
+    let mut table = table();
+    // Answer with `ttl: None` exercises `config.refresh_interval == Duration::MAX`
+    // directly without `min_refresh_interval` masking it.
+    let no_ttl = answer(&scope(Ipv4), Ipv4, Addresses(vec![v4(1)]));
+    publish(&mut table, now, no_ttl);
+
+    // 1. From `MonoTime::ZERO`, `refresh_interval = Duration::MAX` and
+    //    `max_stale = Duration::MAX` stay representable on 96-bit `MonoTime`
+    //    instead of overflowing and dropping members.
+    let far_later = now.plus(Duration::from_secs(86_400 * 365));
+    assert_eq!(table.eligible(far_later, &config).count(), 1);
+    let expected_due = now.saturating_add(Duration::MAX);
+    let expected_cutoff = expected_due.saturating_add(Duration::MAX);
+    assert_eq!(
+        table.admissions(&config).collect::<Vec<_>>(),
+        vec![(&table.members()[0], Some(expected_cutoff))]
+    );
+
+    let mut schedule = Schedule::default();
+    schedule.last_start = Some(now);
+    assert_eq!(
+        schedule.next(&table, &config, now),
+        NextRefresh::Sleep(Duration::MAX)
+    );
+
+    // 2. Near `MonoTime::MAX`, `refresh_interval` and `max_stale` both saturate
+    //    cleanly to `MonoTime::MAX` without panicking or dropping members.
+    let near_max = MonoTime::MAX.minus(Duration::from_secs(1));
+    let mut max_table = table;
+    let near_no_ttl = answer(&scope(Ipv4), Ipv4, Addresses(vec![v4(1)]));
+    publish(&mut max_table, near_max, near_no_ttl);
+    assert_eq!(max_table.eligible(near_max, &config).count(), 1);
+    assert_eq!(
+        max_table.admissions(&config).collect::<Vec<_>>(),
+        vec![(&max_table.members()[0], Some(MonoTime::MAX))]
+    );
+
+    // 3. `min_refresh_interval(Duration::MAX)` also saturates cleanly without
+    //    dropping members or panicking.
+    let min_max_config = crate::ClientSideLoadBalancingConfig::default()
+        .min_refresh_interval(Duration::MAX)
+        .max_stale(Duration::MAX);
+    let mut min_table = self::table();
+    let mut short_ttl = answer(&scope(Ipv4), Ipv4, Addresses(vec![v4(1)]));
+    short_ttl.ttl = Some(Duration::from_secs(5));
+    publish(&mut min_table, now, short_ttl);
+    let mut min_schedule = Schedule::default();
+    min_schedule.last_start = Some(now);
+    assert_eq!(
+        min_schedule.next(&min_table, &min_max_config, now),
+        NextRefresh::Sleep(Duration::MAX)
     );
 }

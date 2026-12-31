@@ -1323,7 +1323,7 @@ fn build_inner_wires_endpoint_discovery_and_static_resolver_in_both_modes() {
                 port: 80,
                 address_family: AddressFamily::Any,
                 selection: EndpointSelection::Initial,
-                deadline: None,
+                timeout: None,
             });
             let mut answers = M::drive_endpoint_plan(plan);
             let mut next = pin!(answers.next());

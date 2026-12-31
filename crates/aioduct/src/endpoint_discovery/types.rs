@@ -7,7 +7,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::Duration;
 
 use crate::{AddressFamily, AioductError};
 
@@ -15,7 +15,7 @@ use crate::{AddressFamily, AioductError};
 ///
 /// Construct a request with [`ResolveRequest::new`] and optionally refine its
 /// [`address_family`](Self::with_address_family) or
-/// [`deadline`](Self::with_deadline).
+/// [`timeout`](Self::with_timeout).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ResolveRequest {
@@ -25,18 +25,21 @@ pub struct ResolveRequest {
     pub port: u16,
     /// Requested address-family policy.
     pub address_family: AddressFamily,
-    /// Optional absolute monotonic deadline for the lookup.
-    pub deadline: Option<Instant>,
+    /// Optional relative timeout for the lookup, anchored when driven on a runtime.
+    ///
+    /// `None` leaves the lookup unbounded; `Some(Duration::ZERO)` expires
+    /// immediately on first poll.
+    pub timeout: Option<Duration>,
 }
 
 impl ResolveRequest {
-    /// Create a resolution request with [`AddressFamily::Any`] and no deadline.
+    /// Create a resolution request with [`AddressFamily::Any`] and no timeout.
     pub fn new(host: impl Into<String>, port: u16) -> Self {
         Self {
             host: host.into(),
             port,
             address_family: AddressFamily::Any,
-            deadline: None,
+            timeout: None,
         }
     }
 
@@ -47,16 +50,16 @@ impl ResolveRequest {
         self
     }
 
-    /// Set an absolute monotonic deadline for this request.
+    /// Set a relative timeout for this request.
     #[must_use = "returns the modified ResolveRequest without mutating in place"]
-    pub fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
-        self.deadline = deadline;
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
         self
     }
 }
 
 /// The origin and known DNS scope for one endpoint discovery query.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointQuery {
     /// The original service hostname, which may use a resolver search list.
     pub host: String,
@@ -67,14 +70,25 @@ pub struct EndpointQuery {
     pub address_family: AddressFamily,
     /// How the resolver may use the current scope.
     pub selection: EndpointSelection,
-    /// Absolute monotonic deadline shared by every branch of this lookup.
-    /// `None` leaves the lookup unbounded. Switching views never restarts it.
+    /// Relative timeout shared by every branch of this lookup, anchored once
+    /// when driven on a runtime. `None` leaves the lookup unbounded;
+    /// `Some(Duration::ZERO)` expires immediately on first poll. Switching
+    /// views or starting a fallback branch never restarts the timeout.
     ///
-    /// If the deadline elapses before any answer is delivered, the stream yields
+    /// If the timeout elapses before any answer is delivered, the stream yields
     /// [`AioductError::Timeout`] and terminates. If at least one answer has
     /// already been delivered, expiry terminates the stream without an error so
     /// already-delivered answers remain valid and omitted families stay unknown.
-    pub deadline: Option<Instant>,
+    pub timeout: Option<Duration>,
+}
+
+impl EndpointQuery {
+    /// Set a relative timeout for this query.
+    #[must_use = "returns the modified EndpointQuery without mutating in place"]
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
+    }
 }
 
 /// Which DNS views may supply answers when a lookup starts.
@@ -273,7 +287,7 @@ impl EndpointFamilies {
 }
 
 /// One scoped observation about the requested endpoints.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndpointAnswer {
     /// The name and view to which the outcome applies.
     pub scope: EndpointScope,
@@ -281,13 +295,13 @@ pub struct EndpointAnswer {
     pub families: EndpointFamilies,
     /// The observed result for this scope and coverage.
     pub outcome: EndpointOutcome,
-    /// Absolute monotonic expiry if known. A zero TTL expires on receipt.
-    pub valid_until: Option<Instant>,
+    /// Remaining lifetime if known. A zero TTL expires on receipt.
+    pub ttl: Option<Duration>,
 }
 
 /// Endpoint discovery evidence. Errors and omitted results leave the last
 /// confirmed address set eligible for the caller's stale-data policy.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EndpointOutcome {
     /// A complete address set for the indicated families. A resolver may

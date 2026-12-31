@@ -2,7 +2,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::task::{Context, Poll, ready};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::future::{AbortHandle, AbortRegistration, Abortable, Shared};
 use futures_util::{FutureExt, StreamExt};
@@ -10,10 +10,12 @@ use futures_util::{FutureExt, StreamExt};
 use super::{
     AnswerStream, Batch, Origin, Outcome, PoolOrigin, State, check_direct, discovery_route,
 };
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
 use crate::endpoint_discovery::membership::{NextRefresh, Publication, RoundId};
 use crate::runtime::RuntimeCompletion;
 use crate::runtime::executor::{Session, yield_once};
-use crate::runtime::time::DeadlineSleep;
+use crate::runtime::time::RaceDeadline;
 use crate::timeout::race_deadline;
 use crate::{
     AddressFamily, AioductError, EndpointDiscoveryErrorKind, EndpointFamilies, EndpointQuery,
@@ -34,7 +36,8 @@ pub(crate) struct Driver<B, S: AnswerStream> {
 // A local pool never crosses executors. Send clients can drive a lookup from
 // any session.
 pub(super) struct Lookup<B, S: AnswerStream> {
-    start: Instant,
+    clock: MonoClock,
+    end: MonoTime,
     work: Shared<Resolution<B, S>>,
     cancel: AbortHandle,
 }
@@ -42,7 +45,8 @@ pub(super) struct Lookup<B, S: AnswerStream> {
 impl<B, S: AnswerStream> Clone for Lookup<B, S> {
     fn clone(&self) -> Self {
         Self {
-            start: self.start,
+            clock: self.clock,
+            end: self.end,
             work: self.work.clone(),
             cancel: self.cancel.clone(),
         }
@@ -51,45 +55,40 @@ impl<B, S: AnswerStream> Clone for Lookup<B, S> {
 
 struct Resolution<B, S: AnswerStream> {
     origin: Weak<Origin<B, S>>,
+    clock: MonoClock,
     id: RoundId,
-    started_at: Instant,
-    end: Option<Instant>,
+    end: MonoTime,
     start: Option<(EndpointFamilies, EndpointSelection, AbortRegistration)>,
     answers: Option<Abortable<S>>,
-}
-
-fn lookup_expired(started_at: Instant, end: Option<Instant>, now: Instant) -> bool {
-    end.map_or_else(
-        || now.saturating_duration_since(started_at) >= LOOKUP_TIMEOUT,
-        |end| now >= end,
-    )
 }
 
 impl<B, S: AnswerStream> Lookup<B, S> {
     fn start(
         origin: &Arc<Origin<B, S>>,
+        clock: MonoClock,
+        start: MonoTime,
         state: &mut State<B, S>,
         families: EndpointFamilies,
     ) -> Self {
-        let start = (origin.now)();
-        let end = start.checked_add(LOOKUP_TIMEOUT);
+        let end = start.saturating_add(LOOKUP_TIMEOUT);
         state.schedule.last_start = Some(start);
-        let id = state.table.begin(families, end);
+        let id = state.table.begin(families, Some(end));
         if let Some(batch) = &mut state.waiting {
             batch.round = state.table.refreshing_members();
         }
         let (cancel, registration) = AbortHandle::new_pair();
         let work = Resolution {
             origin: Arc::downgrade(origin),
+            clock,
             id,
-            started_at: start,
             end,
             start: Some((families, state.table.selection(), registration)),
             answers: None,
         }
         .shared();
         Self {
-            start,
+            clock,
+            end,
             work,
             cancel,
         }
@@ -103,8 +102,9 @@ impl<B, S: AnswerStream> Lookup<B, S> {
     }
 
     async fn drive<R: RuntimeCompletion>(mut self) {
-        if let Some(timer) = DeadlineSleep::<R>::for_elapsed(self.start, LOOKUP_TIMEOUT)
-            && race_deadline(&mut self.work, timer).await.is_some()
+        if RaceDeadline::<R, _>::new(self.clock, self.end, &mut self.work)
+            .await
+            .is_some()
         {
             return;
         }
@@ -122,25 +122,30 @@ impl<B, S: AnswerStream> Future for Resolution<B, S> {
             return Poll::Ready(());
         };
         if let Some((families, selection, registration)) = this.start.take() {
-            match origin.resolve(families, selection, this.started_at, this.end) {
+            match origin.resolve(families, selection, this.clock, this.end) {
                 Ok(stream) => this.answers = Some(Abortable::new(stream, registration)),
                 Err(error) => {
-                    origin.finish(this.id, Some(error));
+                    origin.finish(this.id, this.clock, Some(error));
                     return Poll::Ready(());
                 }
             }
         }
-        let answers = this
-            .answers
-            .as_mut()
-            .unwrap_or_else(|| unreachable!("initialized above"));
-        while let Some(item) = ready!(answers.poll_next_unpin(cx)) {
+        let Some(answers) = this.answers.as_mut() else {
+            return Poll::Ready(());
+        };
+        loop {
+            if this.clock.now() >= this.end {
+                break;
+            }
+            let Some(item) = ready!(answers.poll_next_unpin(cx)) else {
+                break;
+            };
             let mut state = origin.state.lock();
             if state.closed {
                 return Poll::Ready(());
             }
-            let now = (origin.now)();
-            if lookup_expired(this.started_at, this.end, now) {
+            let now = this.clock.now();
+            if now >= this.end {
                 break;
             }
             if state.table.observe(this.id, now, item) != Publication::Published {
@@ -161,9 +166,12 @@ impl<B, S: AnswerStream> Future for Resolution<B, S> {
             }
         }
         // The runtime timer can fire independently of the platform clock.
-        let timed_out =
-            answers.is_aborted() || lookup_expired(this.started_at, this.end, (origin.now)());
-        origin.finish(this.id, timed_out.then_some(AioductError::Timeout));
+        let timed_out = answers.is_aborted() || this.clock.now() >= this.end;
+        origin.finish(
+            this.id,
+            this.clock,
+            timed_out.then_some(AioductError::Timeout),
+        );
         Poll::Ready(())
     }
 }
@@ -179,27 +187,34 @@ impl<B, S: AnswerStream> Driver<B, S> {
 
     pub(super) async fn run<R: RuntimeCompletion>(
         mut self,
-        cached: impl Fn(&PoolOrigin, Instant) -> bool,
+        cached: impl Fn(&PoolOrigin, MonoTime) -> bool,
     ) {
         let shutdown = self.origin.shutdown.listen();
         race_deadline(shutdown, self.drive::<R>(cached)).await;
     }
 
-    async fn drive<R: RuntimeCompletion>(&mut self, cached: impl Fn(&PoolOrigin, Instant) -> bool) {
+    async fn drive<R: RuntimeCompletion>(
+        &mut self,
+        cached: impl Fn(&PoolOrigin, MonoTime) -> bool,
+    ) {
+        enum DriverStep<B, S: AnswerStream> {
+            Lookup(Lookup<B, S>),
+            Sleep(MonoTime),
+        }
+
+        let clock = self.origin.clock.clock_for_runtime::<R>();
         let mut first = true;
         loop {
             let idle = self.origin.idle.listen();
             let inactive = self.origin.state.lock().active == 0;
-            let pause = inactive && !cached(self.origin.publisher.origin(), (self.origin.now)());
-            let (lookup, next) = {
+            let pause = inactive && !cached(self.origin.publisher.origin(), clock.now());
+            let step = {
                 let mut state = self.origin.state.lock();
                 if state.closed {
                     return;
                 }
-                let next =
-                    state
-                        .schedule
-                        .next(&state.table, &self.origin.config, (self.origin.now)());
+                let now = clock.now();
+                let next = state.schedule.next(&state.table, &self.origin.config, now);
                 // Even a short warm request can trigger a due refresh on resume.
                 if pause
                     && state.active == 0
@@ -212,22 +227,30 @@ impl<B, S: AnswerStream> Driver<B, S> {
                     drop(pending);
                     return;
                 }
-                if state.lookup.is_none()
-                    && let NextRefresh::Start(families) = next
-                {
-                    state.lookup = Some(Lookup::start(&self.origin, &mut state, families));
+                if let Some(lookup) = state.lookup.clone() {
+                    DriverStep::Lookup(lookup)
+                } else {
+                    match next {
+                        NextRefresh::Start(families) => {
+                            let lookup =
+                                Lookup::start(&self.origin, clock, now, &mut state, families);
+                            state.lookup = Some(lookup.clone());
+                            DriverStep::Lookup(lookup)
+                        }
+                        NextRefresh::Sleep(delay) => DriverStep::Sleep(now.saturating_add(delay)),
+                    }
                 }
-                (state.lookup.clone(), next)
             };
             first = false;
-            if let Some(lookup) = lookup {
-                lookup.drive::<R>().await;
-                // A ready resolver with zero TTL must not monopolize the executor.
-                yield_once().await;
-            } else if let NextRefresh::Sleep(delay) = next {
-                race_deadline(DeadlineSleep::<R>::after(delay), idle).await;
-            } else {
-                idle.await;
+            match step {
+                DriverStep::Lookup(lookup) => {
+                    lookup.drive::<R>().await;
+                    // A ready resolver with zero TTL must not monopolize the executor.
+                    yield_once().await;
+                }
+                DriverStep::Sleep(wake_at) => {
+                    race_deadline(clock.sleep_until::<R>(wake_at), idle).await;
+                }
             }
         }
     }
@@ -238,8 +261,8 @@ impl<B, S: AnswerStream> Origin<B, S> {
         &self,
         families: EndpointFamilies,
         selection: EndpointSelection,
-        started_at: Instant,
-        end: Option<Instant>,
+        clock: MonoClock,
+        end: MonoTime,
     ) -> Result<S, AioductError> {
         // Recheck the requesting URI at launch. Paths on the same origin can
         // have different proxy rules. A proxy chain never passes admission.
@@ -259,7 +282,8 @@ impl<B, S: AnswerStream> Origin<B, S> {
         let route = discovery_route(&uri, None, self.proxy.as_ref())?;
         check_direct(&route)?;
         let destination = route.destination();
-        if lookup_expired(started_at, end, (self.now)()) {
+        let now = clock.now();
+        if now >= end {
             return Err(AioductError::Timeout);
         }
         let resolver = self
@@ -275,23 +299,23 @@ impl<B, S: AnswerStream> Origin<B, S> {
                 EndpointFamilies::Both => self.family,
             },
             selection,
-            deadline: end,
+            timeout: Some(end.saturating_duration_since(now)),
         })))
     }
 
-    pub(super) fn finish(&self, id: RoundId, error: Option<AioductError>) {
+    pub(super) fn finish(&self, id: RoundId, clock: MonoClock, error: Option<AioductError>) {
         let mut state = self.state.lock();
         if state.closed {
             return;
         }
         if let Some(error) = error {
-            state.table.observe(id, (self.now)(), Err(error));
+            state.table.observe(id, clock.now(), Err(error));
         }
         let Some(result) = state.table.finish(id) else {
             return;
         };
         state.lookup = None;
-        let now = (self.now)();
+        let now = clock.now();
         let State {
             schedule,
             jitter_rng,
@@ -302,10 +326,7 @@ impl<B, S: AnswerStream> Origin<B, S> {
             return;
         };
         let current = state.current(&self.config, now);
-        let failure = result
-            .failure
-            .as_ref()
-            .map(|error| error.inner().unwrap_or(error));
+        let failure = result.failure.as_ref().map(AioductError::unwrap_context);
         if batch.round != Some(id)
             && current.is_none()
             && !matches!(failure, Some(AioductError::Unsupported(_)))

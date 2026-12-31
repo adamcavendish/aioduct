@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use aioduct::dns::{DnsConfig, LookupSource, NameServer};
 use aioduct::{
@@ -54,7 +54,7 @@ fn endpoint_query(host: &str) -> EndpointQuery {
         port: 8443,
         address_family: AddressFamily::Any,
         selection: EndpointSelection::Initial,
-        deadline: Some(Instant::now() + Duration::from_secs(5)),
+        timeout: Some(Duration::from_secs(5)),
     }
 }
 
@@ -493,7 +493,7 @@ macro_rules! dns_contract_suite {
                         assert_eq!(ipv4.families, EndpointFamilies::Ipv4);
                         assert_eq!(ipv4.scope.families, EndpointFamilies::Both);
                         assert_eq!(ipv4.scope.fqdn.as_deref(), Some("infer.first.test."));
-                        assert!(ipv4.valid_until.unwrap() > Instant::now());
+                        assert!(ipv4.ttl.unwrap() > Duration::ZERO);
                         assert!(
                             matches!(ipv4.outcome, EndpointOutcome::Addresses(ref a) if a == &["192.0.2.80:8443".parse::<SocketAddr>().unwrap()])
                         );
@@ -711,7 +711,7 @@ macro_rules! dns_contract_suite {
                         assert!(
                             matches!(ans.outcome, EndpointOutcome::Addresses(ref a) if a == &["192.0.2.99:8443".parse::<SocketAddr>().unwrap()])
                         );
-                        assert!(ans.valid_until.unwrap() <= Instant::now() + Duration::from_secs(5));
+                        assert!(ans.ttl.unwrap() <= Duration::from_secs(5));
 
                         // 8-hop split CNAME chain succeeds with verified NxDomain.
                         let mut q8 = endpoint_query("okhop0.test.");
@@ -875,17 +875,17 @@ macro_rules! dns_contract_suite {
                     );
 
                     $runtime::block_on(async {
-                        // 1. Deadline expires before any answer -> Err(Timeout) then None.
+                        // 1. Timeout expires before any answer -> Err(Timeout) then None.
                         let mut q = endpoint_query("stall.test.");
-                        q.deadline = Some(Instant::now() + Duration::from_millis(80));
+                        q.timeout = Some(Duration::from_millis(80));
                         let mut stream = resolver.resolve_endpoints(q).drive::<$runtime>();
                         let err = stream.next().await.unwrap().unwrap_err();
                         assert!(matches!(err, AioductError::Timeout), "got {err:?}");
                         assert!(stream.next().await.is_none());
 
-                        // 2. Deadline expires after A arrives -> clean EOF with no error.
+                        // 2. Timeout expires after A arrives -> clean EOF with no error.
                         let mut q = endpoint_query("partial.test.");
-                        q.deadline = Some(Instant::now() + Duration::from_millis(120));
+                        q.timeout = Some(Duration::from_millis(120));
                         let mut stream = resolver.resolve_endpoints(q).drive::<$runtime>();
                         let first = stream.next().await.unwrap().unwrap();
                         assert_eq!(first.families, EndpointFamilies::Ipv4);
@@ -1329,7 +1329,7 @@ macro_rules! dns_contract_suite {
                             self.calls.fetch_add(1, Ordering::SeqCst);
                             let redirected = ResolveRequest::new("localhost", request.port)
                                 .with_address_family(request.address_family)
-                                .with_deadline(request.deadline);
+                                .with_timeout(request.timeout);
                             SystemResolver.resolve(redirected)
                         }
                     }
@@ -1435,20 +1435,20 @@ macro_rules! dns_contract_suite {
                                 if a == &["198.51.100.89:8443".parse::<SocketAddr>().unwrap()]
                         ));
 
-                        // Outer `.with_deadline(...)` propagates into `SansIo`, `StaticResolver`
+                        // Outer `.with_timeout(...)` propagates into `SansIo`, `StaticResolver`
                         // (`Delegate`), and `FallbackResolver` (`Fallback`) even when
-                        // `query.deadline` is `None`.
+                        // `query.timeout` is `None`.
                         let stalling = DnsResolver::from_config(
                             dns_config(stall_dns.addr())
                                 .with_timeout(Duration::from_secs(5))
                                 .with_cache_max_entries(0),
                         );
                         let mut unbounded_q = endpoint_query("outer-deadline.test.");
-                        unbounded_q.deadline = None;
+                        unbounded_q.timeout = None;
 
                         let direct_err = stalling
                             .resolve_endpoints(unbounded_q.clone())
-                            .with_deadline(Some(Instant::now() + Duration::from_millis(60)))
+                            .with_timeout(Some(Duration::from_millis(60)))
                             .drive::<$runtime>()
                             .next()
                             .await
@@ -1459,7 +1459,7 @@ macro_rules! dns_contract_suite {
                         let delegated = StaticResolver::new(Some(Arc::new(stalling.clone())));
                         let delegate_err = delegated
                             .resolve_endpoints(unbounded_q.clone())
-                            .with_deadline(Some(Instant::now() + Duration::from_millis(60)))
+                            .with_timeout(Some(Duration::from_millis(60)))
                             .drive::<$runtime>()
                             .next()
                             .await
@@ -1476,7 +1476,7 @@ macro_rules! dns_contract_suite {
                         let started = Instant::now();
                         let fb_ans = fallback_plan
                             .resolve_endpoints(unbounded_q)
-                            .with_deadline(Some(Instant::now() + Duration::from_millis(160)))
+                            .with_timeout(Some(Duration::from_millis(160)))
                             .drive::<$runtime>()
                             .next()
                             .await
@@ -1484,7 +1484,7 @@ macro_rules! dns_contract_suite {
                             .unwrap();
                         assert!(
                             matches!(fb_ans.outcome, EndpointOutcome::Addresses(ref a) if a == &["198.51.100.77:8443".parse::<SocketAddr>().unwrap()]),
-                            "outer `.with_deadline` must propagate half-deadline into FallbackStream"
+                            "outer `.with_timeout` must propagate half-budget into FallbackResolver"
                         );
                         assert!(
                             started.elapsed() < Duration::from_secs(2),
@@ -2090,12 +2090,12 @@ macro_rules! dns_contract_suite {
                             .unwrap();
                         assert!(pinned.is_empty());
 
-                        // 8. Already-expired deadline and upstream SERVFAIL on
+                        // 8. Zero timeout and upstream SERVFAIL on
                         //    DnsResolver::resolve_service_binding fail cleanly.
                         let timed_out = resolver
                             .resolve_service_binding(
                                 ServiceBindingQuery::https("apex.example.", 443)
-                                    .with_deadline(Some(Instant::now())),
+                                    .with_timeout(Some(Duration::ZERO)),
                             )
                             .drive::<$runtime>()
                             .await
@@ -2233,9 +2233,7 @@ macro_rules! dns_contract_suite {
                                 .resolve(
                                     ResolveRequest::new(name, 80)
                                         .with_address_family(AddressFamily::Ipv4Only)
-                                        .with_deadline(Some(
-                                            $runtime::now() + Duration::from_millis(25),
-                                        )),
+                                        .with_timeout(Some(Duration::from_millis(25))),
                                 )
                                 .drive::<$runtime>()
                                 .await;
@@ -2247,7 +2245,7 @@ macro_rules! dns_contract_suite {
                         // to unicast.
                         let mut ep_q = endpoint_query("api.svc.cluster.local.");
                         ep_q.address_family = AddressFamily::Ipv4Only;
-                        ep_q.deadline = Some($runtime::now() + Duration::from_secs(2));
+                        ep_q.timeout = Some(Duration::from_secs(2));
                         let ep_items: Vec<_> = mdns_resolver
                             .resolve_endpoints(ep_q)
                             .drive::<$runtime>()
@@ -2261,9 +2259,7 @@ macro_rules! dns_contract_suite {
                         let sb_res = mdns_resolver
                             .resolve_service_binding(
                                 ServiceBindingQuery::https("no-such-sb-aioduct.local", 443)
-                                    .with_deadline(Some(
-                                        $runtime::now() + Duration::from_millis(25),
-                                    )),
+                                    .with_timeout(Some(Duration::from_millis(25))),
                             )
                             .drive::<$runtime>()
                             .await;

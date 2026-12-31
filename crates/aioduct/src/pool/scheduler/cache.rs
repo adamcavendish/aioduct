@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use http::Version;
 
@@ -226,9 +226,8 @@ impl<B> Scheduler<PooledConnection<B>> {
 
     pub(in crate::pool) fn discovery_activity(
         &self,
-    ) -> impl Fn(&PoolOrigin, Instant) -> bool + use<B> {
+    ) -> impl Fn(&PoolOrigin, MonoTime) -> bool + use<B> {
         let pool = Arc::downgrade(&self.0);
-        let clock = self.1.clone();
         move |origin, now| {
             let Some(pool) = pool.upgrade() else {
                 return false;
@@ -237,20 +236,6 @@ impl<B> Scheduler<PooledConnection<B>> {
             if state.cached.is_empty() {
                 return false;
             }
-            Self::origin_active_locked(&state, origin, clock.at(now))
-        }
-    }
-
-    #[cfg(feature = "__fuzz")]
-    pub(super) fn discovery_activity_mono(
-        &self,
-    ) -> impl Fn(&PoolOrigin, MonoTime) -> bool + use<B> {
-        let pool = Arc::downgrade(&self.0);
-        move |origin, now| {
-            let Some(pool) = pool.upgrade() else {
-                return false;
-            };
-            let state = pool.lock().unwrap_or_else(|e| e.into_inner());
             Self::origin_active_locked(&state, origin, now)
         }
     }

@@ -341,7 +341,7 @@ impl Resolve for ScriptedResolver {
                 format!("dns: {msg}"),
             ))
         });
-        ResolvePlan::from_future(async move { res }).with_deadline(request.deadline)
+        ResolvePlan::from_future(async move { res }).with_timeout(request.timeout)
     }
 }
 
@@ -376,7 +376,7 @@ struct PendingResolver;
 
 impl Resolve for PendingResolver {
     fn resolve(&self, request: ResolveRequest) -> ResolvePlan {
-        ResolvePlan::from_future(std::future::pending()).with_deadline(request.deadline)
+        ResolvePlan::from_future(std::future::pending()).with_timeout(request.timeout)
     }
 }
 

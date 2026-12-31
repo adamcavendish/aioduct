@@ -5,7 +5,6 @@ mod driver;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
-use std::time::Instant;
 
 use event_listener::Event;
 use futures_channel::oneshot;
@@ -17,7 +16,9 @@ use parking_lot::Mutex;
 use self::driver::{Driver, Lookup};
 use super::resolve::check_direct;
 use super::{DispatchDeadline, HttpEngine, HttpEngineCore};
+use crate::clock::LazyMonoClock;
 use crate::core::entropy::SplitMix64;
+use crate::core::time::MonoTime;
 #[cfg(any(test, all(feature = "http3", feature = "rustls")))]
 use crate::endpoint_discovery::membership::Member;
 use crate::endpoint_discovery::membership::{Membership, NextRefresh, RoundId, Schedule};
@@ -42,7 +43,7 @@ pub(crate) trait AnswerStream:
 impl<S> AnswerStream for S where S: Stream<Item = Result<EndpointAnswer, AioductError>> + Unpin {}
 
 pub(super) struct Discovery<B, S: AnswerStream> {
-    now: fn() -> Instant,
+    clock: LazyMonoClock,
     jitter_seed: fn() -> u64,
     config: ClientSideLoadBalancingConfig,
     drive: fn(EndpointPlan) -> S,
@@ -50,12 +51,13 @@ pub(super) struct Discovery<B, S: AnswerStream> {
 }
 
 impl<B, S: AnswerStream> Discovery<B, S> {
-    pub(super) fn new<R: RuntimeCompletion>(
+    pub(super) fn new(
+        clock: LazyMonoClock,
         config: ClientSideLoadBalancingConfig,
         drive: fn(EndpointPlan) -> S,
     ) -> Self {
         Self {
-            now: R::now,
+            clock,
             jitter_seed: crate::entropy::non_crypto_jitter_u64,
             config,
             drive,
@@ -79,7 +81,7 @@ impl<B, S: AnswerStream> Discovery<B, S> {
             return Ok(origin.clone());
         }
         let origin = Arc::new(Origin {
-            now: self.now,
+            clock: self.clock.clone(),
             publisher: core.pool.member_publisher(key),
             config: self.config.clone(),
             family: core.address_family,
@@ -124,7 +126,7 @@ impl<B, S: AnswerStream> Drop for Discovery<B, S> {
 }
 
 struct Origin<B, S: AnswerStream> {
-    now: fn() -> Instant,
+    clock: LazyMonoClock,
     publisher: MemberPublisher<B>,
     config: ClientSideLoadBalancingConfig,
     family: AddressFamily,
@@ -183,7 +185,7 @@ impl<B, S: AnswerStream> State<B, S> {
         &mut self,
         uri: &Uri,
         config: &ClientSideLoadBalancingConfig,
-        now: Instant,
+        now: MonoTime,
     ) -> Admission {
         self.uri = Some(uri.clone());
         // A blocking session stops on return. Join a due pinned recheck so
@@ -218,7 +220,7 @@ impl<B, S: AnswerStream> State<B, S> {
         }
     }
 
-    fn current(&self, config: &ClientSideLoadBalancingConfig, now: Instant) -> Option<Outcome> {
+    fn current(&self, config: &ClientSideLoadBalancingConfig, now: MonoTime) -> Option<Outcome> {
         if self.table.confirmed_empty() {
             Some(Outcome::Unavailable(NoEndpointsReason::ConfirmedEmpty))
         } else if self.table.eligible(now, config).next().is_some() {
@@ -240,7 +242,7 @@ impl<B, S: AnswerStream> Activity<B, S> {
         select: impl FnOnce(&mut dyn Iterator<Item = &Member>) -> T,
     ) -> T {
         let state = self.0.state.lock();
-        select(&mut state.table.eligible((self.0.now)(), &self.0.config))
+        select(&mut state.table.eligible(self.0.clock.now(), &self.0.config))
     }
 }
 
@@ -297,6 +299,7 @@ impl<B: 'static> HttpEngineCore<B> {
             destination.authority().clone(),
         );
         let origin = discovery.origin(&key.origin, self)?;
+        let clock = origin.clock.clock_for_runtime::<R>();
         let session = Session::current();
         let (start, mut admission) = {
             let mut state = origin.state.lock();
@@ -306,7 +309,7 @@ impl<B: 'static> HttpEngineCore<B> {
                 state.drivers.push(session);
             }
             state.active += 1;
-            (start, state.admit(uri, &origin.config, (origin.now)()))
+            (start, state.admit(uri, &origin.config, clock.now()))
         };
         let activity = Activity(origin);
         if start {
@@ -337,12 +340,11 @@ impl<B: 'static> HttpEngineCore<B> {
                     }
                     // An answer may expire before a parked caller resumes. Rejoin
                     // discovery under the original deadline and waiter budget.
-                    admission =
-                        activity
-                            .0
-                            .state
-                            .lock()
-                            .admit(uri, &activity.0.config, (activity.0.now)());
+                    admission = activity
+                        .0
+                        .state
+                        .lock()
+                        .admit(uri, &activity.0.config, clock.now());
                 }
             }
         };

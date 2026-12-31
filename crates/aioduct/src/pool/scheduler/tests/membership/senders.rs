@@ -467,7 +467,7 @@ async fn tokio_stale_h1_stops_checkout_and_reconfirmation_preserves_the_sender()
     assert_eq!(pool.snapshot().reusable_connections, 1);
     let publisher = pool.member_publisher(&key.origin);
     publisher
-        .publish([(&a, Some(TokioRuntime::now()))].into_iter())
+        .publish([(&a, Some(pool.now()))].into_iter())
         .run();
     assert_eq!(pool.snapshot().reusable_connections, 0);
     assert!(matches!(
@@ -493,7 +493,7 @@ async fn tokio_stale_initial_selection_reuses_the_replacements_cached_h1() {
     tokio::task::yield_now().await;
     pool.checkin(key.clone(), conn);
     pool.member_publisher(&key.origin)
-        .publish([(&a, Some(TokioRuntime::now())), (&b, None)].into_iter())
+        .publish([(&a, Some(pool.now())), (&b, None)].into_iter())
         .run();
     let mut request = Box::pin(acquire::<TokioRuntime, _>(&pool, &key, a));
     let Poll::Ready(Ok(TcpAdmission::Reuse(conn))) = poll(&mut request) else {
@@ -518,12 +518,12 @@ async fn tokio_h1_expiry_before_claim_finds_an_already_cached_replacement() {
     tokio::task::yield_now().await;
     pool.checkin(key.clone(), first);
     pool.checkin(key.clone(), second);
-    let until = TokioRuntime::now() + Duration::from_millis(10);
+    let until = pool.now().plus(Duration::from_millis(10));
     pool.member_publisher(&key.origin)
         .publish([(&a, Some(until)), (&b, None)].into_iter())
         .run();
     // No new publication, capacity notification or sender return after expiry.
-    TokioRuntime::sleep_until(until).await;
+    pool.clock().sleep_until::<TokioRuntime>(until).await;
     let Poll::Ready(Ok(TcpAdmission::Reuse(conn))) = poll(&mut waiting) else {
         panic!("the original ticket must claim the cached replacement");
     };
@@ -557,7 +557,7 @@ async fn tokio_expired_h2_offer_keeps_ticket_and_skips_another_stale_address() {
             .assignment,
         Some(Assignment::Stream(..))
     ));
-    let expired = Some(TokioRuntime::now());
+    let expired = Some(pool.now());
     pool.member_publisher(&key.origin)
         .publish([(&c, expired), (&b, expired), (&a, None)].into_iter())
         .run();
@@ -587,7 +587,7 @@ async fn tokio_stale_dial_rejects_start_and_first_exchange_after_handshake() {
         };
         let expire = || {
             pool.member_publisher(&key.origin)
-                .publish([(&a, Some(TokioRuntime::now()))].into_iter())
+                .publish([(&a, Some(pool.now()))].into_iter())
                 .run()
         };
         if started {

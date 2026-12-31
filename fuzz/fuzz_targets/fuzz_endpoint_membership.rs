@@ -96,7 +96,7 @@ fuzz_target!(|data: &[u8]| {
                     scope_idx: u.int_in_range(0..=2).unwrap_or(0),
                     scope_families: pick_endpoint_families(&mut u),
                     answer_families: pick_endpoint_families(&mut u),
-                    valid_until_ms: u
+                    ttl_ms: u
                         .arbitrary::<bool>()
                         .unwrap_or(false)
                         .then(|| u.int_in_range(0..=10_000).unwrap_or(1_000)),

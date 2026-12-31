@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::Instant;
+use std::time::Duration;
 
 use crate::AioductError;
 
@@ -97,7 +97,7 @@ impl ServiceBindingScheme {
 /// Construct a query with [`ServiceBindingQuery::https`] or
 /// [`ServiceBindingQuery::svcb`] and optionally refine its
 /// [`port`](Self::with_port), [`default_port`](Self::with_default_port), or
-/// [`deadline`](Self::with_deadline).
+/// [`timeout`](Self::with_timeout).
 ///
 /// When a resolver uses search-list expansion for unqualified names, Port
 /// Prefix Naming labels (`_<port>._<scheme>`) are prepended to each expanded
@@ -115,8 +115,11 @@ pub struct ServiceBindingQuery {
     pub port: Option<u16>,
     /// Target RR type and Port Prefix Naming scheme.
     pub scheme: ServiceBindingScheme,
-    /// Optional absolute monotonic deadline for the lookup.
-    pub deadline: Option<Instant>,
+    /// Optional relative timeout for the lookup, anchored when driven on a runtime.
+    ///
+    /// `None` leaves the lookup unbounded; `Some(Duration::ZERO)` expires
+    /// immediately on first poll.
+    pub timeout: Option<Duration>,
 }
 
 impl ServiceBindingQuery {
@@ -127,7 +130,7 @@ impl ServiceBindingQuery {
             host: host.into(),
             port: Some(port),
             scheme: ServiceBindingScheme::Https,
-            deadline: None,
+            timeout: None,
         }
     }
 
@@ -146,7 +149,7 @@ impl ServiceBindingQuery {
                 scheme: scheme.into(),
                 default_port: None,
             },
-            deadline: None,
+            timeout: None,
         }
     }
 
@@ -173,10 +176,10 @@ impl ServiceBindingQuery {
         self
     }
 
-    /// Set an absolute monotonic deadline for this query.
+    /// Set a relative timeout for this query.
     #[must_use = "returns the modified ServiceBindingQuery without mutating in place"]
-    pub fn with_deadline(mut self, deadline: Option<Instant>) -> Self {
-        self.deadline = deadline;
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
         self
     }
 }
@@ -367,9 +370,9 @@ pub struct ServiceBindingAnswer {
     /// `TargetName = "."` (RFC 9460 §2.5.1 advisory service-unavailable
     /// signal).
     pub service_unavailable: bool,
-    /// Earliest absolute monotonic expiry across all DNS records in the
-    /// resolved chain, if known.
-    pub valid_until: Option<Instant>,
+    /// Earliest remaining lifetime across all DNS records in the resolved
+    /// chain, if known. A zero TTL expires on receipt.
+    pub ttl: Option<Duration>,
     /// `true` when at least one DNS response contributed to this answer,
     /// DNSSEC `AD` trust was explicitly enabled (`trust_ad`), and every
     /// contributing Answer/Authority hop carried the DNSSEC Authenticated Data

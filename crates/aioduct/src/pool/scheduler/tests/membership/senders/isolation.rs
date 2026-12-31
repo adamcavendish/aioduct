@@ -103,7 +103,7 @@ async fn tokio_isolation_survives_renewal_but_not_generation_change() {
     let first = attach(&pool, &key, next(&pool, &key).await, make_h2_conn().await).await;
     fail(&pool, &key, a);
     assert_eq!(reused(&pool, &key).await.physical_id, first.physical_id);
-    let end = TokioRuntime::now() + Duration::from_secs(10);
+    let end = pool.now().plus(Duration::from_secs(10));
     pool.member_publisher(&key.origin)
         .publish([(&a, Some(end))].into_iter())
         .run();

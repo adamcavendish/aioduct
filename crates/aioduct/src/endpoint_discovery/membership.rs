@@ -6,10 +6,10 @@ pub(crate) use schedule::{NextRefresh, Schedule};
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::time::Instant;
 
+use crate::core::time::MonoTime;
 use crate::runtime::endpoint_resolution::evidence::{
-    FamilyCoverage, ScopeEvidence, has_address, project_answer,
+    BufferedAnswer, FamilyCoverage, ScopeEvidence, has_address, project_answer,
 };
 use crate::{
     AddressFamily, AioductError, EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointScope,
@@ -27,8 +27,8 @@ pub(crate) struct Member {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Confirmation {
-    pub(crate) received_at: Instant,
-    pub(crate) valid_until: Option<Instant>,
+    pub(crate) received_at: MonoTime,
+    pub(crate) valid_until: Option<MonoTime>,
 }
 
 #[derive(Default)]
@@ -55,7 +55,7 @@ impl View {
 
     // Replace just the confirmed families. Reconcile the union once, so even a
     // switch between views cannot transiently retire and re-add an address.
-    fn publish(&mut self, evidence: &Evidence, now: Instant) -> FamilyCoverage {
+    fn publish(&mut self, evidence: &Evidence) -> FamilyCoverage {
         let scope = &evidence.answers.scope;
         let switching = self.scope.as_ref() != Some(scope);
         if switching {
@@ -65,8 +65,8 @@ impl View {
         }
 
         let mut confirmed = FamilyCoverage::default();
-        for (_, answer) in evidence.confirmed() {
-            confirmed.record(answer.families);
+        for item in evidence.confirmed() {
+            confirmed.record(item.answer.families);
         }
         let mut positions = HashMap::with_capacity(self.members.len());
         for (index, member) in self.members.iter_mut().enumerate() {
@@ -78,14 +78,11 @@ impl View {
             }
         }
 
-        for (index, answer) in evidence.confirmed() {
+        for item in evidence.confirmed() {
+            let answer = &item.answer;
             let confirmation = Some(Confirmation {
-                received_at: if index == 0 {
-                    evidence.first_received.unwrap_or(now)
-                } else {
-                    now
-                },
-                valid_until: answer.valid_until,
+                received_at: item.received_at,
+                valid_until: item.valid_until,
             });
             if answer.families.contains(EndpointFamilies::Ipv4) {
                 self.ipv4 = confirmation;
@@ -137,28 +134,25 @@ pub(crate) fn canonical_address(mut address: SocketAddr) -> SocketAddr {
 
 struct Evidence {
     answers: ScopeEvidence,
-    first_received: Option<Instant>,
 }
 
 impl Evidence {
     fn new(scope: EndpointScope) -> Self {
         Self {
             answers: ScopeEvidence::new(scope),
-            first_received: None,
         }
     }
 
-    fn observe(&mut self, now: Instant, answer: EndpointAnswer, role: Role) -> Publication {
+    fn observe(&mut self, now: MonoTime, answer: EndpointAnswer, role: Role) -> Publication {
         if !self.answers.record(&answer) {
             return Publication::Ignored;
         }
-        self.first_received.get_or_insert(now);
         let positive = has_address(&answer);
         let family_answer = matches!(
             answer.outcome,
             EndpointOutcome::Addresses(_) | EndpointOutcome::NoData
         );
-        self.answers.pending.push(answer);
+        self.answers.pending.push(BufferedAnswer::new(answer, now));
 
         // RFC 2308 distinguishes name-wide NXDOMAIN from per-type NODATA.
         // The initial and current views can publish useful families early.
@@ -175,14 +169,14 @@ impl Evidence {
     }
 
     // Each scope has at most two disjoint observations. Keep the original
-    // receipt time of a buffered family when the other one arrives later.
-    fn confirmed(&self) -> impl Iterator<Item = (usize, &EndpointAnswer)> {
+    // receipt time and anchored expiry of a buffered family when the other one
+    // arrives later.
+    fn confirmed(&self) -> impl Iterator<Item = &BufferedAnswer> {
         let negative = self.answers.complete_negative();
         self.answers
             .pending
             .iter()
-            .enumerate()
-            .filter(move |(_, a)| match a.outcome {
+            .filter(move |item| match item.answer.outcome {
                 EndpointOutcome::NxDomain => negative,
                 EndpointOutcome::Failed(_) => false,
                 EndpointOutcome::Addresses(_) | EndpointOutcome::NoData => true,
@@ -203,7 +197,7 @@ struct Round {
     requested: EndpointFamilies,
     pinned: bool,
     confirmed: FamilyCoverage,
-    deadline: Option<Instant>,
+    deadline: Option<MonoTime>,
     scopes: Vec<Evidence>,
     current: Option<usize>,
     error: Option<AioductError>,
@@ -275,7 +269,7 @@ impl Membership {
     pub(crate) fn begin(
         &mut self,
         requested: EndpointFamilies,
-        deadline: Option<Instant>,
+        deadline: Option<MonoTime>,
     ) -> RoundId {
         let RoundId(previous) = self.id;
         self.id = RoundId(
@@ -311,7 +305,7 @@ impl Membership {
     pub(crate) fn observe(
         &mut self,
         id: RoundId,
-        now: Instant,
+        now: MonoTime,
         item: Result<EndpointAnswer, AioductError>,
     ) -> Publication {
         let Some(round) = &mut self.round else {
@@ -380,7 +374,7 @@ impl Membership {
             return publication;
         }
 
-        round.confirmed = self.view.publish(evidence, now);
+        round.confirmed = self.view.publish(evidence);
         if let Some(old) = round.current.replace(index)
             && old != index
         {
@@ -398,10 +392,10 @@ impl Membership {
         let mut failure = round.error;
         let mut conflict = false;
         if let Some(evidence) = round.scopes.into_iter().nth(round.current.unwrap_or(0)) {
-            for answer in evidence.answers.pending {
-                match answer.outcome {
+            for item in evidence.answers.pending {
+                match item.answer.outcome {
                     EndpointOutcome::Failed(error) => failure = Some(error),
-                    EndpointOutcome::NxDomain if !round.confirmed.covers(answer.families) => {
+                    EndpointOutcome::NxDomain if !round.confirmed.covers(item.answer.families) => {
                         conflict = true;
                     }
                     _ => {}
@@ -438,41 +432,16 @@ impl Membership {
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
 pub(crate) mod fuzz_harness {
-    use std::cell::Cell;
     use std::collections::{HashMap, HashSet};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use super::{Membership, NextRefresh, Publication, RoundId, Schedule, canonical_address};
+    use crate::core::time::MonoTime;
     use crate::{
         AddressFamily, AioductError, ClientSideLoadBalancingConfig, EndpointAnswer,
         EndpointFamilies, EndpointOutcome, EndpointScope, EndpointSelection, EndpointView,
     };
-
-    thread_local! {
-        static MEMBERSHIP_CLOCK: Cell<Option<Instant>> = const { Cell::new(None) };
-    }
-
-    fn fuzz_now() -> Instant {
-        MEMBERSHIP_CLOCK.with(|cell| {
-            let current = cell.get().unwrap_or_else(Instant::now);
-            cell.set(Some(current));
-            current
-        })
-    }
-
-    fn reset_clock() {
-        MEMBERSHIP_CLOCK.with(|cell| cell.set(Some(Instant::now())));
-    }
-
-    fn advance_clock(delta: Duration) {
-        MEMBERSHIP_CLOCK.with(|cell| {
-            let base = cell.get().unwrap_or_else(Instant::now);
-            if let Some(next) = base.checked_add(delta) {
-                cell.set(Some(next));
-            }
-        });
-    }
 
     #[derive(Clone, Copy, Debug)]
     pub enum FuzzAddrSpec {
@@ -523,7 +492,7 @@ pub(crate) mod fuzz_harness {
             scope_idx: u8,
             scope_families: EndpointFamilies,
             answer_families: EndpointFamilies,
-            valid_until_ms: Option<u64>,
+            ttl_ms: Option<u64>,
             outcome: FuzzOutcomeSpec,
         },
         FinishRound {
@@ -540,7 +509,7 @@ pub(crate) mod fuzz_harness {
         schedule: &Schedule,
         config: &ClientSideLoadBalancingConfig,
         prev_generations: &HashMap<SocketAddr, u64>,
-        now: Instant,
+        now: MonoTime,
     ) {
         let mut seen_addrs = HashSet::new();
         let mut seen_gens = HashSet::new();
@@ -621,7 +590,7 @@ pub(crate) mod fuzz_harness {
         max_stale_ms: Option<u64>,
         ops: &[FuzzMembershipOp],
     ) {
-        reset_clock();
+        let mut now = MonoTime::ZERO;
         let Ok(mut membership) = Membership::new(family, local_ip) else {
             return;
         };
@@ -666,9 +635,8 @@ pub(crate) mod fuzz_harness {
                     if let Some(prev) = active_round {
                         stale_round = Some(prev);
                     }
-                    let now = fuzz_now();
                     let deadline = deadline_ms
-                        .and_then(|ms| now.checked_add(Duration::from_millis(ms.min(60_000))));
+                        .map(|ms| now.saturating_add(Duration::from_millis(ms.min(60_000))));
                     let id = membership.begin(*requested, deadline);
                     schedule.last_start = Some(now);
                     active_round = Some(id);
@@ -678,7 +646,7 @@ pub(crate) mod fuzz_harness {
                     scope_idx,
                     scope_families,
                     answer_families,
-                    valid_until_ms,
+                    ttl_ms,
                     outcome,
                 } => {
                     let target_id = if *use_stale_round {
@@ -686,7 +654,6 @@ pub(crate) mod fuzz_harness {
                     } else {
                         active_round.unwrap_or(RoundId(0))
                     };
-                    let now = fuzz_now();
                     let item = match outcome {
                         FuzzOutcomeSpec::StreamErrorTimeout => Err(AioductError::Timeout),
                         other => {
@@ -696,9 +663,7 @@ pub(crate) mod fuzz_harness {
                                 view: views[idx].clone(),
                                 families: *scope_families,
                             };
-                            let valid_until = valid_until_ms.and_then(|ms| {
-                                now.checked_add(Duration::from_millis(ms.min(60_000)))
-                            });
+                            let ttl = ttl_ms.map(|ms| Duration::from_millis(ms.min(60_000)));
                             let ep_outcome = match other {
                                 FuzzOutcomeSpec::Addresses(specs) => EndpointOutcome::Addresses(
                                     specs.iter().take(6).map(|s| s.into_socket_addr()).collect(),
@@ -714,7 +679,7 @@ pub(crate) mod fuzz_harness {
                                 scope,
                                 families: *answer_families,
                                 outcome: ep_outcome,
-                                valid_until,
+                                ttl,
                             })
                         }
                     };
@@ -738,17 +703,17 @@ pub(crate) mod fuzz_harness {
                     if *use_stale_round && stale_round != active_round {
                         assert!(res.is_none(), "finishing a stale round must return None");
                     } else if let Some(round_result) = res {
-                        schedule.finish(&round_result, fuzz_now(), || jitter_rng.next_u64());
+                        schedule.finish(&round_result, now, || jitter_rng.next_u64());
                         stale_round = active_round.take();
                     }
                 }
                 FuzzMembershipOp::QueryState => {}
                 FuzzMembershipOp::AdvanceClock { ms } => {
-                    advance_clock(Duration::from_millis((*ms).min(120_000)));
+                    now = now.saturating_add(Duration::from_millis((*ms).min(120_000)));
                 }
             }
 
-            assert_membership_invariants(&membership, &schedule, &config, &prev_gens, fuzz_now());
+            assert_membership_invariants(&membership, &schedule, &config, &prev_gens, now);
         }
     }
 }

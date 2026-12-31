@@ -5,6 +5,7 @@ use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::task::{Context, Poll, Wake, Waker};
+use std::time::Instant;
 
 use super::*;
 use crate::body::{BoxBodyLocal, BoxBodySend};
@@ -424,7 +425,7 @@ fn scheduler_limits_reaper_single_clock_and_inventory_expiry_semantics() {
         assert_eq!(snap.connections, 1);
         assert_eq!(snap.reusable_connections, 1);
         assert_eq!(snap.draining_connections, 0);
-        assert!(discovery_active(&key.origin, FakeRuntime::now()));
+        assert!(discovery_active(&key.origin, pool.now()));
 
         // At 9s idle: still reusable and active under `Scheduler::limits`.
         rt.advance(Duration::from_secs(9));
@@ -432,7 +433,7 @@ fn scheduler_limits_reaper_single_clock_and_inventory_expiry_semantics() {
         assert_eq!(snap.reusable_connections, 1);
         assert_eq!(snap.draining_connections, 0);
         assert!(
-            discovery_active(&key.origin, FakeRuntime::now()),
+            discovery_active(&key.origin, pool.now()),
             "Scheduler::limits.idle_timeout (10s) should keep origin active at 9s"
         );
 
@@ -445,7 +446,7 @@ fn scheduler_limits_reaper_single_clock_and_inventory_expiry_semantics() {
         assert_eq!(snap.reusable_connections, 0);
         assert_eq!(snap.draining_connections, 1);
         assert!(
-            !discovery_active(&key.origin, FakeRuntime::now()),
+            !discovery_active(&key.origin, pool.now()),
             "Scheduler::limits.idle_timeout (10s) must expire origin at 10s without with_tcp_wait"
         );
 
@@ -468,12 +469,12 @@ fn scheduler_limits_reaper_single_clock_and_inventory_expiry_semantics() {
 
         rt.advance(Duration::from_secs(4)); // lifetime = 24s (< 25s), idle = 4s (< 10s)
         assert!(
-            discovery_active(&key.origin, FakeRuntime::now()),
+            discovery_active(&key.origin, pool.now()),
             "Scheduler::limits.lifetime (25s) should remain active at 24s"
         );
         rt.advance(Duration::from_secs(1)); // lifetime = 25s (== 25s), idle = 5s (< 10s)
         assert!(
-            !discovery_active(&key.origin, FakeRuntime::now()),
+            !discovery_active(&key.origin, pool.now()),
             "Scheduler::limits.lifetime (25s) must expire origin at 25s without with_tcp_wait"
         );
         drop(pool);
@@ -1377,14 +1378,14 @@ fn for_runtime_pool_constructs_outside_fake_runtime_and_anchors_lazily() {
     let dropped_activity = dropped_pool.discovery_activity();
     let dropped_pub = dropped_pool.member_publisher(&key.origin);
     drop(dropped_pool);
-    assert!(!dropped_activity(&key.origin, Instant::now()));
+    assert!(!dropped_activity(&key.origin, MonoTime::ZERO));
     let dummy_member = crate::endpoint_discovery::membership::Member {
         address: "127.0.0.1:80".parse().unwrap(),
         generation: 1,
         sources: Default::default(),
     };
     dropped_pub
-        .publish([(&dummy_member, Some(Instant::now()))].into_iter())
+        .publish([(&dummy_member, Some(MonoTime::ZERO))].into_iter())
         .run();
 
     FakeRuntime::enter(|rt| {
@@ -1405,10 +1406,10 @@ fn for_runtime_pool_constructs_outside_fake_runtime_and_anchors_lazily() {
             PooledConnection::new_h1(sender).with_created_at(send_clone.now()),
         );
         rt.run_until_stalled();
-        assert!(send_activity(&key.origin, FakeRuntime::now()));
+        assert!(send_activity(&key.origin, send_pool.now()));
 
         rt.advance_and_drive(Duration::from_secs(10));
-        assert!(!send_activity(&key.origin, FakeRuntime::now()));
+        assert!(!send_activity(&key.origin, send_pool.now()));
         assert_eq!(send_clone.snapshot().idle_timeout_evictions, 1);
         drop(send_clone);
         drop(send_pool);

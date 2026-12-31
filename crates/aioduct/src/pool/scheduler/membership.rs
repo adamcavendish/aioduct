@@ -7,7 +7,6 @@ mod isolation;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Instant;
 
 use http::Version;
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -24,7 +23,6 @@ use crate::pool::{
     ConnectionPool, PoolInner, PoolKey, PoolOrigin, PooledConnection, ProtocolHint, ProxyRoute,
     RetiredIdle,
 };
-use crate::runtime::time::LazyMonoClock;
 pub(super) use balance::Candidates;
 use balance::Slot;
 use isolation::Health;
@@ -487,7 +485,6 @@ impl<T> State<T> {
 /// A parked resolver must not keep the client's transports alive.
 pub(crate) struct MemberPublisher<B> {
     pool: Weak<Mutex<PoolInner<B>>>,
-    clock: LazyMonoClock,
     origin: PoolOrigin,
 }
 
@@ -495,7 +492,6 @@ impl<B> ConnectionPool<B> {
     pub(crate) fn member_publisher(&self, origin: &PoolOrigin) -> MemberPublisher<B> {
         MemberPublisher {
             pool: Arc::downgrade(&self.inner),
-            clock: self.clock.clone(),
             origin: origin.clone(),
         }
     }
@@ -503,7 +499,7 @@ impl<B> ConnectionPool<B> {
     #[cfg(test)]
     pub(crate) fn publish_members(&self, origin: &PoolOrigin, members: &[Member]) {
         self.member_publisher(origin)
-            .publish_mono(members.iter().map(|member| (member, None)))
+            .publish(members.iter().map(|member| (member, None)))
             .run();
     }
 }
@@ -517,21 +513,11 @@ impl<B> MemberPublisher<B> {
     /// after releasing the discovery lock, including any final pool drop.
     pub(crate) fn publish<'a>(
         &self,
-        members: impl Iterator<Item = (&'a Member, Option<Instant>)>,
+        members: impl Iterator<Item = (&'a Member, Option<MonoTime>)>,
     ) -> Publication<B> {
         if self.pool.strong_count() == 0 {
             return Publication::empty();
         }
-        let clock = &self.clock;
-        self.publish_mono(members.map(|(member, until)| (member, until.map(|end| clock.at(end)))))
-    }
-
-    /// Serialize publication using [`MonoTime`] cutoffs already anchored on
-    /// this pool's [`MonoClock`].
-    pub(in crate::pool) fn publish_mono<'a>(
-        &self,
-        members: impl Iterator<Item = (&'a Member, Option<MonoTime>)>,
-    ) -> Publication<B> {
         let mut current = HashMap::with_capacity(members.size_hint().0);
         for (member, until) in members {
             let position = current.len();

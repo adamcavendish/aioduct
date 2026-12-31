@@ -58,7 +58,7 @@ fn positive(n: u8) -> EndpointAnswer {
         },
         families: EndpointFamilies::Both,
         outcome: EndpointOutcome::Addresses(vec![address(n)]),
-        valid_until: None,
+        ttl: None,
     }
 }
 
@@ -128,11 +128,11 @@ async fn paused<R: RuntimeCompletion, B, S: AnswerStream>(origin: &Origin<B, S>)
 fn expire<B, S: AnswerStream>(origin: &Origin<B, S>, families: EndpointFamilies) {
     let mut state = origin.state.lock();
     assert!(state.lookup.is_none());
-    let past = Instant::now() - Duration::from_secs(2);
+    let past = origin.clock.now().minus(Duration::from_secs(2));
     state.schedule.last_start = Some(past);
     let mut a = positive(1);
     a.families = families;
-    a.valid_until = Some(past);
+    a.ttl = Some(Duration::ZERO);
     let id = state.table.begin(families, None);
     state.table.observe(id, past, Ok(a));
     state.table.finish(id).unwrap();
@@ -161,7 +161,7 @@ mod contract {
                             assert!(cold.as_mut().now_or_never().is_none());
                             let lookup = calls.recv().await.unwrap();
                             let mut answer = positive(1);
-                            answer.valid_until = Some(Instant::now());
+                            answer.ttl = Some(Duration::ZERO);
                             lookup.answers.try_send(Ok(answer)).unwrap();
                             let activity = cold.await.unwrap().unwrap();
                             let a = activity.with_members(|members| *members.next().unwrap());
@@ -196,17 +196,26 @@ mod contract {
                             let client = $client::builder().resolver(resolver)
                                 .client_side_load_balancing(config).$build().unwrap();
                             let uri = uri();
-                            let mut cold = Box::pin(client.discover(&uri, Default::default()));
-                            assert!(cold.as_mut().now_or_never().is_none());
-                            let lookup = calls.recv().await.unwrap();
-                            let mut expired = positive(1);
-                            expired.valid_until = Some(Instant::now() - max_stale);
-                            lookup.answers.try_send(Ok(expired)).unwrap();
-                            drop(lookup);
-                            assert!(matches!(cold.await, Err(AioductError::NoAvailableEndpoints {
-                                reason: NoEndpointsReason::MaxStaleExceeded
-                            })));
-                            let origin = origin(client.discovery.as_deref().unwrap());
+                            let origin = registered(
+                                &client.core,
+                                client.discovery.as_deref().unwrap(),
+                                &uri,
+                            );
+                            let publication = {
+                                let mut state = origin.state.lock();
+                                let past = origin
+                                    .clock
+                                    .now()
+                                    .minus(max_stale + Duration::from_secs(2));
+                                state.schedule.last_start = Some(past);
+                                let mut expired = positive(1);
+                                expired.ttl = Some(Duration::ZERO);
+                                let id = state.table.begin(EndpointFamilies::Both, None);
+                                state.table.observe(id, past, Ok(expired));
+                                state.table.finish(id).unwrap();
+                                origin.publisher.publish(state.table.admissions(&origin.config))
+                            };
+                            publication.run();
                             let a = origin.state.lock().table.members()[0];
                             assert!(matches!(dial::<$runtime, _>(&client.core, a).await,
                                 Err(AioductError::NoAvailableEndpoints {
@@ -216,7 +225,7 @@ mod contract {
                             assert!(next.as_mut().now_or_never().is_none());
                             let refresh = calls.recv().await.unwrap();
                             let mut renewed = positive(1);
-                            renewed.valid_until = Some(Instant::now());
+                            renewed.ttl = Some(Duration::ZERO);
                             refresh.answers.try_send(Ok(renewed)).unwrap();
                             let activity = next.await.unwrap().unwrap();
                             assert_eq!(activity.with_members(|members| *members.next().unwrap()), a);
@@ -250,24 +259,36 @@ mod contract {
                             let client = $client::builder().resolver(resolver)
                                 .client_side_load_balancing(config).$build().unwrap();
                             let uri = uri();
-                            let mut cold = Box::pin(client.discover(&uri, Default::default()));
-                            assert!(cold.as_mut().now_or_never().is_none());
-                            let lookup = calls.recv().await.unwrap();
-                            let mut a = positive(1);
-                            a.families = EndpointFamilies::Ipv4;
-                            a.valid_until = Some(Instant::now() - max_stale);
-                            lookup.answers.try_send(Ok(a)).unwrap();
-                            let mut aaaa = positive(2);
-                            aaaa.families = EndpointFamilies::Ipv6;
-                            aaaa.outcome = EndpointOutcome::Addresses(vec!["[2001:db8::2]:443".parse().unwrap()]);
-                            aaaa.valid_until = Some(Instant::now());
-                            lookup.answers.try_send(Ok(aaaa)).unwrap();
-                            drop(lookup);
-                            let activity = cold.await.unwrap().unwrap();
+                            let origin = registered(
+                                &client.core,
+                                client.discovery.as_deref().unwrap(),
+                                &uri,
+                            );
+                            let publication = {
+                                let mut state = origin.state.lock();
+                                let now = origin.clock.now();
+                                let past = now.minus(max_stale + Duration::from_secs(2));
+                                state.schedule.last_start = Some(past);
+                                let id = state.table.begin(EndpointFamilies::Both, None);
+                                let mut a = positive(1);
+                                a.families = EndpointFamilies::Ipv4;
+                                a.ttl = Some(Duration::ZERO);
+                                state.table.observe(id, past, Ok(a));
+                                let mut aaaa = positive(2);
+                                aaaa.families = EndpointFamilies::Ipv6;
+                                aaaa.outcome = EndpointOutcome::Addresses(vec![
+                                    "[2001:db8::2]:443".parse().unwrap(),
+                                ]);
+                                aaaa.ttl = Some(Duration::ZERO);
+                                state.table.observe(id, now, Ok(aaaa));
+                                state.table.finish(id).unwrap();
+                                origin.publisher.publish(state.table.admissions(&origin.config))
+                            };
+                            publication.run();
+                            let activity = client.discover(&uri, Default::default()).await.unwrap().unwrap();
                             let refresh = calls.recv().await.unwrap();
                             refresh.answers.try_send(Err(AioductError::Timeout)).unwrap();
                             drop(refresh);
-                            let origin = origin(client.discovery.as_deref().unwrap());
                             while origin.state.lock().lookup.is_some() {
                                 $runtime::sleep(Duration::from_millis(1)).await;
                             }
@@ -301,7 +322,7 @@ mod contract {
                             let lookup = calls.recv().await.unwrap();
                             assert_eq!(lookup.query.host, "infer.test");
                             assert_eq!(lookup.query.port, 443);
-                            assert!(lookup.query.deadline.is_some());
+                            assert!(lookup.query.timeout.is_some());
                             assert_eq!(lookup.query.selection, EndpointSelection::Initial);
                             drop(waits.drain(..20));
                             let mut a = positive(1);
@@ -444,14 +465,15 @@ mod contract {
                                 client.discovery.as_deref().unwrap(),
                                 &uri,
                             );
-                            let past = Instant::now() - Duration::from_secs(2);
+                            let clock = origin.clock.clock_for_runtime::<$runtime>();
+                            let past = clock.now().minus(Duration::from_secs(2));
                             let id = {
                                 let mut state = origin.state.lock();
                                 state.schedule.last_start = Some(past);
                                 let id = state.table.begin(EndpointFamilies::Both, None);
                                 let mut a = positive(1);
                                 a.families = EndpointFamilies::Ipv4;
-                                a.valid_until = Some(past + Duration::from_secs(1));
+                                a.ttl = Some(Duration::from_secs(1));
                                 state.table.observe(id, past, Ok(a));
                                 id
                             };
@@ -469,8 +491,8 @@ mod contract {
                             let mut aaaa = positive(1);
                             aaaa.families = EndpointFamilies::Ipv6;
                             aaaa.outcome = EndpointOutcome::NoData;
-                            origin.state.lock().table.observe(id, Instant::now(), Ok(aaaa));
-                            origin.finish(id, None);
+                            origin.state.lock().table.observe(id, clock.now(), Ok(aaaa));
+                            origin.finish(id, clock, None);
                             assert!(first.as_mut().now_or_never().is_none());
                             assert_eq!(client.pool_stats().waiters, 1);
                             let driver = driver.lock().take().unwrap();
@@ -586,7 +608,7 @@ mod contract {
                             let lookup = calls.recv().await.unwrap();
                             proxied.store(true, Ordering::Release);
                             let mut a = positive(1);
-                            a.valid_until = Some(Instant::now());
+                            a.ttl = Some(Duration::ZERO);
                             lookup.answers.try_send(Ok(a)).unwrap();
                             drop(lookup);
                             let _warm = cold.await.unwrap().unwrap();
@@ -671,7 +693,7 @@ mod contract {
                             client.inner().discovery.as_deref().unwrap(),
                             &uri,
                         );
-                        let past = Instant::now() - Duration::from_secs(10);
+                        let past = origin.clock.now().minus(Duration::from_secs(10));
                         let mut empty = positive(1);
                         empty.outcome = EndpointOutcome::NoData;
                         {
@@ -812,7 +834,7 @@ async fn tokio_pinned_empty_survives_an_idle_refresh_failure() {
     let lookup = calls.recv().await.unwrap();
     let mut empty = positive(1);
     empty.outcome = EndpointOutcome::NoData;
-    empty.valid_until = Some(Instant::now());
+    empty.ttl = Some(Duration::ZERO);
     lookup.answers.try_send(Ok(empty)).unwrap();
     drop(lookup);
     assert!(matches!(
@@ -858,7 +880,7 @@ async fn tokio_immediately_due_refresh_yields_before_another_round() {
                 return EndpointPlan::from_stream(futures_util::stream::pending());
             }
             let mut answer = positive(1);
-            answer.valid_until = Some(Instant::now());
+            answer.ttl = Some(Duration::ZERO);
             EndpointPlan::from_stream(futures_util::stream::iter([Ok(answer)]))
         }
     }
@@ -997,12 +1019,13 @@ fn discovery_seeds_per_origin_jitter_once_schedules_deterministically_and_falls_
 
             // Failed dual-family round uses the origin's SplitMix64 stream
             // deterministically without calling OS entropy inside the lock.
-            let now = rt.now();
+            let clock = primary.clock.clock_for_runtime::<R>();
+            let now = clock.now();
             let round_id = {
                 let mut state = primary.state.lock();
                 state.table.begin(EndpointFamilies::Both, None)
             };
-            primary.finish(round_id, Some(AioductError::Timeout));
+            primary.finish(round_id, clock, Some(AioductError::Timeout));
             assert_eq!(rt.entropy_reads(), 1);
 
             let expected_delay = Duration::from_millis(1000 + expected_j4.max(expected_j6));
@@ -1026,7 +1049,7 @@ fn discovery_seeds_per_origin_jitter_once_schedules_deterministically_and_falls_
                 let mut state = fallback.state.lock();
                 state.table.begin(EndpointFamilies::Both, None)
             };
-            fallback.finish(fb_round, Some(AioductError::Timeout));
+            fallback.finish(fb_round, clock, Some(AioductError::Timeout));
             assert_eq!(rt.entropy_reads(), 2);
             let NextRefresh::Sleep(fb_delay) = ({
                 let state = fallback.state.lock();
@@ -1128,7 +1151,7 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
             + crate::client::builder::BuildEngineMode<R>,
     {
         // 1. Long refresh sleep (> MAX_SLEEP_SEGMENT) is segmented via
-        //    DeadlineSleep instead of arming a single 30-day OS timer, and
+        //    SleepUntilMono instead of arming a single 30-day OS timer, and
         //    fires at the full 30-day refresh point.
         enter(Box::new(|rt| {
             let (resolver, calls) = script();
@@ -1158,7 +1181,7 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
             let lookup = calls.try_recv().expect("initial lookup started");
             let t0 = rt.now();
             let mut answer = positive(1);
-            answer.valid_until = Some(t0 + long_sleep);
+            answer.ttl = Some(long_sleep);
             lookup.answers.try_send(Ok(answer)).unwrap();
             drop(lookup);
 
@@ -1239,8 +1262,9 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
         }));
 
         // 3. Starting a lookup when `now + LOOKUP_TIMEOUT` overflows host
-        //    `Instant` does not panic, passes `deadline: None`, and still
-        //    publishes resolver answers cleanly.
+        //    `Instant` does not panic, still passes the relative `timeout`
+        //    (5s) without dropping it, parks the timer cleanly, and publishes
+        //    resolver answers cleanly.
         enter(Box::new(|rt| {
             rt.advance(Duration::MAX);
             assert!(
@@ -1270,7 +1294,7 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
             assert!(rt.poll_until_stalled(task.as_mut()).is_pending());
 
             let lookup = calls.try_recv().expect("overflow lookup started");
-            assert_eq!(lookup.query.deadline, None);
+            assert_eq!(lookup.query.timeout, Some(Duration::from_secs(5)));
             lookup.answers.try_send(Ok(positive(7))).unwrap();
             drop(lookup);
 
@@ -1288,6 +1312,127 @@ fn discovery_driver_handles_instant_overflow_and_segments_long_refresh_sleeps() 
                 }
             };
             assert_eq!(addresses(&active), [address(7)]);
+        }));
+
+        // 4. Cold discovery with `max_stale(Duration::ZERO)` and an answer
+        //    whose `ttl` is `Some(Duration::ZERO)` immediately exceeds
+        //    `max_stale` and returns `NoEndpointsReason::MaxStaleExceeded`.
+        enter(Box::new(|rt| {
+            let (resolver, calls) = script();
+            let config = ClientSideLoadBalancingConfig::default().max_stale(Duration::ZERO);
+            let engine =
+                HttpEngineBuilder::<R, UnusedConnector, NoopObserver, M>::new(UnusedConnector)
+                    .resolver(resolver)
+                    .client_side_load_balancing(config)
+                    .build_inner()
+                    .expect("build discovery engine");
+            let uri: Uri = "https://zero-ttl-stale.test/".parse().unwrap();
+            let driver = Mutex::new(None);
+            let mut cold = pin!(engine.core.discover::<R, _>(
+                engine.discovery.as_deref(),
+                &uri,
+                DispatchDeadline::default(),
+                |task| *driver.lock() = Some(task),
+            ));
+            assert!(rt.poll_until_stalled(cold.as_mut()).is_pending());
+
+            let task = driver.lock().take().expect("driver task spawned");
+            let mut task = pin!(task.run::<R>(|_, _| false));
+            assert!(rt.poll_until_stalled(task.as_mut()).is_pending());
+
+            let lookup = calls.try_recv().expect("cold lookup started");
+            let mut expired = positive(3);
+            expired.ttl = Some(Duration::ZERO);
+            lookup.answers.try_send(Ok(expired)).unwrap();
+            drop(lookup);
+
+            assert!(rt.poll_until_stalled(task.as_mut()).is_pending());
+            let err = match rt.poll_until_stalled(cold.as_mut()) {
+                Poll::Ready(Err(err)) => err,
+                Poll::Ready(Ok(_)) => panic!("expected MaxStaleExceeded error, got Ok"),
+                Poll::Pending => panic!("expected MaxStaleExceeded error, got Pending"),
+            };
+            assert!(matches!(
+                err,
+                AioductError::NoAvailableEndpoints {
+                    reason: NoEndpointsReason::MaxStaleExceeded
+                }
+            ));
+        }));
+
+        // 5. Once `LOOKUP_TIMEOUT` elapses, `Lookup::drive` aborts via
+        //    `RaceDeadline` without polling the inner resolver stream again
+        //    post-expiry (even if a ready answer would have been produced).
+        enter(Box::new(|rt| {
+            struct PostExpiryGuardResolver {
+                clock: crate::runtime::fake::FakeClock,
+                polled_after_expiry: Arc<AtomicBool>,
+            }
+
+            impl Resolve for PostExpiryGuardResolver {
+                fn resolve(&self, _: ResolveRequest) -> ResolvePlan {
+                    panic!("unexpected ordinary resolve")
+                }
+
+                fn resolve_endpoints(&self, query: EndpointQuery) -> EndpointPlan {
+                    let clock = self.clock.clone();
+                    let dl = clock.now() + query.timeout.expect("driver sets 5s lookup timeout");
+                    let polled_after_expiry = Arc::clone(&self.polled_after_expiry);
+                    EndpointPlan::from_stream(futures_util::stream::poll_fn(move |_cx| {
+                        if clock.now() >= dl {
+                            polled_after_expiry.store(true, Ordering::SeqCst);
+                            return Poll::Ready(Some(Ok(positive(9))));
+                        }
+                        Poll::Pending
+                    }))
+                }
+            }
+
+            let polled_after_expiry = Arc::new(AtomicBool::new(false));
+            let resolver = PostExpiryGuardResolver {
+                clock: rt.clock(),
+                polled_after_expiry: Arc::clone(&polled_after_expiry),
+            };
+            let engine =
+                HttpEngineBuilder::<R, UnusedConnector, NoopObserver, M>::new(UnusedConnector)
+                    .resolver(resolver)
+                    .client_side_load_balancing(Default::default())
+                    .build_inner()
+                    .expect("build discovery engine");
+            let uri: Uri = "https://post-expiry-guard.test/".parse().unwrap();
+            let driver = Mutex::new(None);
+            let mut cold = pin!(engine.core.discover::<R, _>(
+                engine.discovery.as_deref(),
+                &uri,
+                DispatchDeadline::default(),
+                |task| *driver.lock() = Some(task),
+            ));
+            assert!(rt.poll_until_stalled(cold.as_mut()).is_pending());
+
+            let task = driver.lock().take().expect("driver task spawned");
+            let mut task = pin!(task.run::<R>(|_, _| false));
+            assert!(rt.poll_until_stalled(task.as_mut()).is_pending());
+
+            // Jump past the 5s LOOKUP_TIMEOUT; RaceDeadline must cancel the
+            // lookup without polling the inner resolver stream post-expiry.
+            rt.advance(Duration::from_secs(6));
+            assert!(rt.poll_until_stalled(task.as_mut()).is_pending());
+            let err = match rt.poll_until_stalled(cold.as_mut()) {
+                Poll::Ready(Err(err)) => err,
+                Poll::Ready(Ok(_)) => panic!("expected lookup timeout error, got Ok"),
+                Poll::Pending => panic!("expected lookup timeout error, got Pending"),
+            };
+            assert!(matches!(
+                err,
+                AioductError::EndpointDiscovery {
+                    kind: EndpointDiscoveryErrorKind::Timeout,
+                    ..
+                }
+            ));
+            assert!(
+                !polled_after_expiry.load(Ordering::SeqCst),
+                "inner resolver stream must not be polled after LOOKUP_TIMEOUT"
+            );
         }));
     }
 
