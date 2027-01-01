@@ -548,6 +548,7 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
         // reject enabled=true without TLS.
         let err =
             <SendMode as BuildEngineMode<FakeRuntime>>::build_h3_endpoint(super::H3BuildInputs {
+                clock: crate::clock::LazyMonoClock::for_runtime::<FakeRuntime>(),
                 enabled: true,
                 tls: None,
                 local_address: None,
@@ -568,6 +569,7 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
         );
         let local_err = <LocalMode as BuildEngineMode<FakeLocalRuntime>>::build_h3_endpoint(
             super::H3BuildInputs {
+                clock: crate::clock::LazyMonoClock::for_runtime::<FakeLocalRuntime>(),
                 enabled: true,
                 tls: None,
                 local_address: None,
@@ -1151,7 +1153,7 @@ fn build_inner_assembles_shared_core_and_binds_virtual_clocks_in_both_modes() {
                     host: None,
                     port: 443,
                     max_age: Duration::from_secs(5),
-                    recorded_at: R::now(),
+                    recorded_at: engine.inner.core.alt_svc_cache.now(),
                 });
                 engine
                     .inner

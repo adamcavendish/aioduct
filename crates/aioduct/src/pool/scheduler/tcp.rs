@@ -24,6 +24,8 @@ use super::{
     Scheduler, State,
 };
 use crate::AioductError;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
 use crate::error::PoolLimitKind;
 use crate::pool::{ActiveReservation, PoolKey, PooledConnection, ProtocolHint};
@@ -507,6 +509,13 @@ impl<T> DialCandidates<T> {
     #[inline]
     pub(crate) fn now(&self) -> MonoTime {
         self.pool.now()
+    }
+
+    /// Resolve this pool's shared [`MonoClock`] for runtime `R`.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[inline]
+    pub(crate) fn clock_for_runtime<R: RuntimeCompletion>(&self) -> MonoClock {
+        self.pool.clock_for_runtime::<R>()
     }
 
     pub(in crate::pool) fn set_balance(&mut self, balance: Option<Balance>, reuse: bool) {

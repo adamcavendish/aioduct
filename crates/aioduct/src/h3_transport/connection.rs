@@ -3,7 +3,9 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+
+use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
 
 /// Tracks per-request wire bytes accepted by QUIC and the monotonic timestamp
 /// of the first accepted `HEADERS` byte (for zero-write recovery, upload
@@ -13,15 +15,15 @@ pub(super) struct WriteProgress(Arc<RequestWrites>);
 
 struct RequestWrites {
     bytes: AtomicU64,
-    now: fn() -> Instant,
-    first_headers: OnceLock<Instant>,
+    clock: MonoClock,
+    first_headers: OnceLock<MonoTime>,
 }
 
 impl WriteProgress {
-    pub(super) fn with_clock(now: fn() -> Instant) -> Self {
+    pub(super) fn with_clock(clock: MonoClock) -> Self {
         Self(Arc::new(RequestWrites {
             bytes: AtomicU64::new(0),
-            now,
+            clock,
             first_headers: OnceLock::new(),
         }))
     }
@@ -30,11 +32,11 @@ impl WriteProgress {
         self.0.bytes.fetch_add(written as u64, Ordering::Release);
     }
 
-    pub(super) fn record_first_headers(&self) -> Instant {
-        *self.0.first_headers.get_or_init(self.0.now)
+    pub(super) fn record_first_headers(&self) -> MonoTime {
+        *self.0.first_headers.get_or_init(|| self.0.clock.now())
     }
 
-    pub(super) fn first_headers(&self) -> Option<Instant> {
+    pub(super) fn first_headers(&self) -> Option<MonoTime> {
         self.0.first_headers.get().copied()
     }
 
@@ -46,7 +48,7 @@ impl WriteProgress {
 #[cfg(all(test, feature = "http3", feature = "rustls"))]
 impl Default for WriteProgress {
     fn default() -> Self {
-        Self::with_clock(Instant::now)
+        Self::with_clock(MonoClock::system())
     }
 }
 
@@ -142,13 +144,14 @@ mod native {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, OnceLock};
     use std::task::{Context, Poll, Waker};
-    use std::time::Instant;
 
     use bytes::Bytes;
     use futures_util::ready;
     use http::Method;
     use quinn_proto::{ConnectionError, VarInt};
 
+    use crate::clock::MonoClock;
+    use crate::core::time::MonoTime;
     use crate::error::AioductError;
     use crate::h3_proto::control::{
         ControlEvent, ControlStreamState, MAX_IGNORED_UNI_STREAMS, PeerUniStreams,
@@ -253,7 +256,7 @@ mod native {
         goaway_id: AtomicU64,
         opened_request_streams: AtomicU64,
         local_close: OnceLock<HttpProtocolError>,
-        now: fn() -> Instant,
+        clock: MonoClock,
         #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
         active_streams: Arc<AtomicUsize>,
         #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
@@ -370,7 +373,7 @@ mod native {
         pub(in crate::h3_transport) stopped: StoppedWatcher,
         pub(in crate::h3_transport) recv: H3RequestRecvStream,
         pub(in crate::h3_transport) stream_id: u64,
-        pub(in crate::h3_transport) first_headers: Option<Instant>,
+        pub(in crate::h3_transport) first_headers: Option<MonoTime>,
     }
 
     /// Cloneable HTTP/3 client sender handle backed directly by
@@ -382,6 +385,10 @@ mod native {
     }
 
     impl H3ClientSender {
+        pub(in crate::h3_transport) fn clock(&self) -> MonoClock {
+            self.shared.clock
+        }
+
         pub(in crate::h3_transport) fn is_ready(&self) -> bool {
             self.shared.is_ready()
         }
@@ -496,7 +503,7 @@ mod native {
             // causes (such as `H3_VERSION_FALLBACK` or a local protocol error)
             // ahead of `GOAWAY` without racing `H3ClientDriver::poll_drive`.
             let write_progress =
-                write_progress.unwrap_or_else(|| WriteProgress::with_clock(self.shared.now));
+                write_progress.unwrap_or_else(|| WriteProgress::with_clock(self.shared.clock));
             if let Some(parts) = guard.parts.as_mut() {
                 self.write_request_headers_frame(
                     &mut parts.send,
@@ -1012,7 +1019,7 @@ mod native {
         pub(in crate::h3_transport) async fn new(
             connection: &QuicConnection,
             max_field_section_size: u64,
-            now: fn() -> Instant,
+            clock: MonoClock,
         ) -> Result<(Self, H3ClientSender), HttpProtocolError> {
             let connection = connection.clone();
 
@@ -1073,7 +1080,7 @@ mod native {
                 goaway_id: AtomicU64::new(NO_GOAWAY_ID),
                 opened_request_streams: AtomicU64::new(0),
                 local_close: OnceLock::new(),
-                now,
+                clock,
                 #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
                 active_streams: Arc::new(AtomicUsize::new(0)),
                 #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
@@ -1653,6 +1660,36 @@ mod native {
                 super::ConnectionError::LocallyClosed,
             ));
             assert!(lost.is_h3_connection_unusable());
+        }
+
+        #[test]
+        fn write_progress_latches_first_headers_on_virtual_monoclock_across_huge_jumps() {
+            use std::cell::Cell;
+            use std::time::Duration;
+
+            use crate::clock::MonoClock;
+            use crate::core::time::MonoTime;
+
+            thread_local! {
+                static NOW: Cell<MonoTime> = const { Cell::new(MonoTime::ZERO) };
+            }
+            fn read_now() -> MonoTime {
+                NOW.with(Cell::get)
+            }
+
+            NOW.with(|t| t.set(MonoTime::ZERO.plus(Duration::from_secs(7))));
+            let progress =
+                super::super::WriteProgress::with_clock(MonoClock::from_mono_fn(read_now));
+            assert_eq!(progress.first_headers(), None);
+
+            let first = progress.record_first_headers();
+            assert_eq!(first, MonoTime::ZERO.plus(Duration::from_secs(7)));
+
+            // Even a `Duration::MAX` jump never panics and keeps the latched
+            // first-headers timestamp unchanged.
+            NOW.with(|t| t.set(MonoTime::ZERO.saturating_add(Duration::MAX)));
+            assert_eq!(progress.record_first_headers(), first);
+            assert_eq!(progress.first_headers(), Some(first));
         }
     }
 }

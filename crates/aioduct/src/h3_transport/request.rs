@@ -470,7 +470,7 @@ where
         return opening.await;
     };
     let mut observed_progress = 0u64;
-    let mut sleep: Option<Pin<Box<crate::runtime::time::DeadlineSleep<R>>>> = None;
+    let mut sleep = std::pin::pin!(None::<crate::runtime::time::SleepUntilMono<R>>);
     futures_util::future::poll_fn(|cx| {
         if let Poll::Ready(result) = Pin::new(&mut opening).poll(cx) {
             return Poll::Ready(result);
@@ -479,12 +479,14 @@ where
             let current_progress = write_progress.load();
             if sleep.is_none() || current_progress != observed_progress {
                 observed_progress = current_progress;
-                sleep = Some(Box::pin(crate::runtime::time::DeadlineSleep::<R>::after(
-                    duration,
-                )));
+                sleep
+                    .as_mut()
+                    .set(Some(crate::runtime::time::SleepUntilMono::<R>::after(
+                        duration,
+                    )));
             }
-            if let Some(timer) = sleep.as_mut()
-                && timer.as_mut().poll(cx).is_ready()
+            if let Some(timer) = sleep.as_mut().as_pin_mut()
+                && timer.poll(cx).is_ready()
             {
                 opening.cancel_for_write_timeout();
                 return Poll::Ready(Err(
@@ -539,10 +541,12 @@ where
             (None, None)
         };
         let upload = super::request_open::OpeningBody::prepare(request, return_to);
+        let clock = connection.clock;
+        clock.assert_runtime::<R>();
         let sender = connection_owner.clone_raw();
         let driver = lifecycle.driver.clone();
         let submitted_stream_id = Arc::new(AtomicU64::new(NO_SUBMITTED_STREAM));
-        let write_progress = WriteProgress::with_clock(R::now);
+        let write_progress = WriteProgress::with_clock(clock);
         let headers_write_started = Arc::new(AtomicBool::new(false));
         // Register before returning a future. A caller that never polls it must
         // not keep the body, opener or raw sender alive after terminal cleanup.
@@ -570,6 +574,7 @@ where
             admission,
             control_sync,
             expected_length,
+            clock,
         )
     });
     async move {
@@ -584,6 +589,7 @@ where
             admission,
             control_sync,
             expected_length,
+            clock,
         ) = prepared.map_err(H3SendOutcome::Failed)?;
         let opened = match recovery
             .before_dispatch(await_opening_with_write_timeout::<R, M::BoxBody>(
@@ -818,7 +824,7 @@ where
 
         match outcome {
             ExchangeOutcome::Response(response) => receive_response
-                .finish::<M>(response, started, R::now)
+                .finish::<M>(response, started, clock)
                 .map_err(H3SendOutcome::Failed),
             ExchangeOutcome::Failure { operation, error } => {
                 let saw_interim = receive_response.saw_interim();
@@ -1408,7 +1414,7 @@ where
     let mut future = std::pin::pin!(future);
     let result = if let Some(duration) = write_timeout {
         let mut observed_progress = write_progress.load();
-        let mut sleep = Box::pin(crate::runtime::time::DeadlineSleep::<R>::after(duration));
+        let mut sleep = std::pin::pin!(crate::runtime::time::SleepUntilMono::<R>::after(duration));
         futures_util::future::poll_fn(|context| {
             if let Poll::Ready(result) = future.as_mut().poll(context) {
                 return Poll::Ready(Ok(result));
@@ -1417,7 +1423,9 @@ where
             let current_progress = write_progress.load();
             if current_progress != observed_progress {
                 observed_progress = current_progress;
-                sleep = Box::pin(crate::runtime::time::DeadlineSleep::<R>::after(duration));
+                sleep
+                    .as_mut()
+                    .set(crate::runtime::time::SleepUntilMono::<R>::after(duration));
             }
             if sleep.as_mut().poll(context).is_ready() {
                 return Poll::Ready(Err(AioductError::WriteTimeout));

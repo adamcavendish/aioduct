@@ -47,9 +47,10 @@ use quinn_proto::{
 use windows_sys::Win32::Networking::WinSock::{WSAEMSGSIZE, WSAENOBUFS};
 
 use super::transport::{DnsTransport, UDP_RECV_BUF_LEN, map_connect_error, map_io_error};
+use crate::core::time::{MonoTime, Timeline};
 use crate::dns::{DnsError, DnsQuicKind, DnsTlsKind};
 use crate::error::HttpProtocolError;
-use crate::runtime::time::poll_until_deadline;
+use crate::runtime::time::poll_until_mono_deadline;
 
 /// Maximum consecutive active I/O / event passes inside one `poll_fn` turn
 /// before cooperatively yielding to single-threaded executors (`CompioRuntime`,
@@ -998,7 +999,7 @@ pub(super) async fn drive_dns_quic<T: DnsTransport, H: QuicSessionHandler>(
 pin_project! {
     /// Pinned monotonic timer state paired with its target absolute deadline
     /// so QUIC driver loops re-arm only when `poll_timeout()` changes, while
-    /// routing sleeps through [`poll_until_deadline`] (bounded by
+    /// routing sleeps through [`poll_until_mono_deadline`] (bounded by
     /// `MAX_SLEEP_SEGMENT` with early-wake protection, zero `unsafe`, and zero
     /// heap allocation).
     struct ArmedTimer<S> {
@@ -1036,7 +1037,14 @@ impl<S: Future> ArmedTimer<S> {
             *this.deadline = Some(deadline);
             this.sleep.set(None);
         }
-        let ready = poll_until_deadline(now, arm, deadline, this.sleep.as_mut(), cx);
+        let ready = poll_until_mono_deadline(
+            now,
+            arm,
+            Timeline::new(deadline),
+            MonoTime::ZERO,
+            this.sleep.as_mut(),
+            cx,
+        );
         if ready.is_ready() {
             *this.deadline = None;
         }
@@ -1978,7 +1986,7 @@ mod tests {
             assert_eq!(
                 arm_count.load(Ordering::SeqCst),
                 2,
-                "poll_until_deadline must re-arm once then yield cooperatively"
+                "poll_until_mono_deadline must re-arm once then yield cooperatively"
             );
 
             rt.advance(Duration::from_secs(5));

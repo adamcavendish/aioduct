@@ -20,7 +20,7 @@ use std::net::UdpSocket;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use super::endpoint::LocalUdpSocket;
@@ -29,9 +29,74 @@ use super::udp::{wrap_async_io_udp_socket, wrap_h3_udp_socket};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use super::udp_api::H3UdpSocket;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::runtime::time::SleepUntil;
+use crate::clock::LazyMonoClock;
+use crate::core::time::MonoTime;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use crate::runtime::{RuntimeLocal, RuntimePoll};
+
+/// Private bridge quarantining `quinn-proto`'s `std::time::Instant`
+/// timestamps strictly to the `quinn-proto` FFI boundary while `crate::quic`
+/// operates exclusively on [`MonoTime`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct QuinnInstantBridge {
+    base: Instant,
+    origin: MonoTime,
+}
+
+impl QuinnInstantBridge {
+    /// Anchor a new bridge pairing `origin` with the current host monotonic
+    /// [`Instant`].
+    #[inline]
+    pub(super) fn new(origin: MonoTime) -> Self {
+        Self {
+            base: Instant::now(),
+            origin,
+        }
+    }
+
+    /// Map a [`MonoTime`] onto `quinn-proto`'s host [`Instant`] coordinate
+    /// system, preserving relative offsets and saturating monotonically on
+    /// multi-century synthetic jumps without stepping backwards.
+    #[inline]
+    pub(super) fn to_quinn(self, now: MonoTime) -> Instant {
+        let delta = now.saturating_duration_since(self.origin);
+        saturating_add_instant(self.base, delta)
+    }
+
+    /// Map a `quinn-proto` deadline [`Instant`] back onto the caller's
+    /// [`MonoTime`] timeline.
+    #[inline]
+    pub(super) fn to_mono(self, instant: Instant) -> MonoTime {
+        self.origin
+            .saturating_add(instant.saturating_duration_since(self.base))
+    }
+}
+
+#[inline]
+fn saturating_add_instant(base: Instant, delta: Duration) -> Instant {
+    if let Some(target) = base.checked_add(delta) {
+        return target;
+    }
+    // Only reached on synthetic multi-century jumps: saturate monotonically at
+    // the largest representable host `Instant` rather than stepping back to
+    // `base`.
+    let mut lo = Duration::ZERO;
+    let mut hi = delta;
+    let mut best = base;
+    for _ in 0..96 {
+        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+        if mid == lo {
+            break;
+        }
+        if let Some(candidate) = base.checked_add(mid) {
+            best = candidate;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    best
+}
 
 /// Returns `true` when `R` is `TokioRuntime`.
 ///
@@ -143,19 +208,19 @@ pub(crate) type LocalBoxUnitFuture = Pin<Box<dyn Future<Output = ()>>>;
 /// shell to work with both `Arc<dyn QuicRuntime>` (`Send`) and
 /// `Rc<dyn LocalQuicRuntime>` (`!Send`) without duplicating driver loops.
 pub(super) trait QuicNow: Unpin {
-    fn now(&self) -> Instant;
+    fn now(&self) -> MonoTime;
 }
 
 impl QuicNow for Arc<dyn QuicRuntime> {
     #[inline]
-    fn now(&self) -> Instant {
+    fn now(&self) -> MonoTime {
         QuicRuntime::now(self.as_ref())
     }
 }
 
 impl QuicNow for Rc<dyn LocalQuicRuntime> {
     #[inline]
-    fn now(&self) -> Instant {
+    fn now(&self) -> MonoTime {
         LocalQuicRuntime::now(self.as_ref())
     }
 }
@@ -164,11 +229,11 @@ impl QuicNow for Rc<dyn LocalQuicRuntime> {
 /// and `SendMode` per-connection QUIC I/O shells so `HttpEngineCore` stays
 /// non-generic over `R`.
 pub(crate) trait QuicRuntime: fmt::Debug + Send + Sync + 'static {
-    /// Return the current monotonic instant for QUIC timers and loss detection.
-    fn now(&self) -> Instant;
+    /// Return the current monotonic time for QUIC timers and loss detection.
+    fn now(&self) -> MonoTime;
 
     /// Create a future completing at or after `deadline`.
-    fn sleep_until(&self, deadline: Instant) -> BoxUnitFuture;
+    fn sleep_until(&self, deadline: MonoTime) -> BoxUnitFuture;
 
     /// Spawn a background QUIC driver task onto the executor.
     fn spawn(&self, future: BoxUnitFuture);
@@ -189,11 +254,11 @@ pub(crate) trait QuicRuntime: fmt::Debug + Send + Sync + 'static {
 /// [`LocalQuicEndpoint`](super::LocalQuicEndpoint) and `LocalMode` QUIC I/O shells.
 #[allow(dead_code)] // Consumed by `LocalQuicEndpoint` and thread-local HTTP/3 endpoints.
 pub(crate) trait LocalQuicRuntime: fmt::Debug + 'static {
-    /// Return the current monotonic instant for QUIC timers and loss detection.
-    fn now(&self) -> Instant;
+    /// Return the current monotonic time for QUIC timers and loss detection.
+    fn now(&self) -> MonoTime;
 
     /// Create a `!Send` future completing at or after `deadline`.
-    fn sleep_until(&self, deadline: Instant) -> LocalBoxUnitFuture;
+    fn sleep_until(&self, deadline: MonoTime) -> LocalBoxUnitFuture;
 
     /// Spawn a `!Send` background QUIC driver task onto the thread-local executor.
     fn spawn_local(&self, future: LocalBoxUnitFuture);
@@ -210,14 +275,27 @@ pub(crate) trait LocalQuicRuntime: fmt::Debug + 'static {
     fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<LocalUdpSocket>;
 }
 
-/// Zero-sized [`QuicRuntime`] implementation delegating to any [`RuntimePoll`].
+/// [`QuicRuntime`] implementation delegating to any [`RuntimePoll`] and a
+/// shared [`LazyMonoClock`].
 #[cfg(all(feature = "http3", feature = "rustls"))]
-pub(crate) struct RuntimePollQuic<R: RuntimePoll>(PhantomData<fn() -> R>);
+pub(crate) struct RuntimePollQuic<R: RuntimePoll> {
+    clock: LazyMonoClock,
+    _runtime: PhantomData<fn() -> R>,
+}
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl<R: RuntimePoll> RuntimePollQuic<R> {
-    pub(crate) const fn new() -> Self {
-        Self(PhantomData)
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::with_clock(LazyMonoClock::for_runtime::<R>())
+    }
+
+    pub(crate) fn with_clock(clock: LazyMonoClock) -> Self {
+        clock.assert_runtime::<R>();
+        Self {
+            clock,
+            _runtime: PhantomData,
+        }
     }
 }
 
@@ -232,12 +310,12 @@ impl<R: RuntimePoll> fmt::Debug for RuntimePollQuic<R> {
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl<R: RuntimePoll> QuicRuntime for RuntimePollQuic<R> {
-    fn now(&self) -> Instant {
-        R::now()
+    fn now(&self) -> MonoTime {
+        self.clock.now()
     }
 
-    fn sleep_until(&self, deadline: Instant) -> BoxUnitFuture {
-        Box::pin(SleepUntil::<R>::new(deadline))
+    fn sleep_until(&self, deadline: MonoTime) -> BoxUnitFuture {
+        Box::pin(self.clock.sleep_until::<R>(deadline))
     }
 
     fn spawn(&self, future: BoxUnitFuture) {
@@ -260,14 +338,27 @@ impl<R: RuntimePoll> QuicRuntime for RuntimePollQuic<R> {
     }
 }
 
-/// Zero-sized [`LocalQuicRuntime`] implementation delegating to any [`RuntimeLocal`].
+/// [`LocalQuicRuntime`] implementation delegating to any [`RuntimeLocal`] and
+/// a shared [`LazyMonoClock`].
 #[cfg(all(feature = "http3", feature = "rustls"))]
-pub(crate) struct RuntimeLocalQuic<R: RuntimeLocal>(PhantomData<fn() -> R>);
+pub(crate) struct RuntimeLocalQuic<R: RuntimeLocal> {
+    clock: LazyMonoClock,
+    _runtime: PhantomData<fn() -> R>,
+}
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl<R: RuntimeLocal> RuntimeLocalQuic<R> {
-    pub(crate) const fn new() -> Self {
-        Self(PhantomData)
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::with_clock(LazyMonoClock::for_runtime::<R>())
+    }
+
+    pub(crate) fn with_clock(clock: LazyMonoClock) -> Self {
+        clock.assert_runtime::<R>();
+        Self {
+            clock,
+            _runtime: PhantomData,
+        }
     }
 }
 
@@ -282,12 +373,12 @@ impl<R: RuntimeLocal> fmt::Debug for RuntimeLocalQuic<R> {
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl<R: RuntimeLocal> LocalQuicRuntime for RuntimeLocalQuic<R> {
-    fn now(&self) -> Instant {
-        R::now()
+    fn now(&self) -> MonoTime {
+        self.clock.now()
     }
 
-    fn sleep_until(&self, deadline: Instant) -> LocalBoxUnitFuture {
-        Box::pin(SleepUntil::<R>::new(deadline))
+    fn sleep_until(&self, deadline: MonoTime) -> LocalBoxUnitFuture {
+        Box::pin(self.clock.sleep_until::<R>(deadline))
     }
 
     fn spawn_local(&self, future: LocalBoxUnitFuture) {

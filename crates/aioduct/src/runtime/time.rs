@@ -28,54 +28,6 @@ use crate::core::time::{MonoTime, Timeline};
 /// - Tokio timer wheel (`2^36` ms ~795 days) and `safe_delay` (30 years)
 pub(crate) const MAX_SLEEP_SEGMENT: Duration = Duration::from_secs(24 * 86_400);
 
-/// Poll an optional timer future until `now()` reaches `end`.
-///
-/// If the underlying timer wakes early before `end`, this re-arms once per poll
-/// and cooperatively yields via `cx.waker().wake_by_ref()` if a second
-/// immediate wake still precedes `end`, preventing busy-spin loops on faulty
-/// or mock timers.
-pub(crate) fn poll_until_deadline<S: Future>(
-    mut now: impl FnMut() -> Instant,
-    mut arm: impl FnMut(Instant) -> S,
-    end: Instant,
-    mut timer: Pin<&mut Option<S>>,
-    cx: &mut Context<'_>,
-) -> Poll<()> {
-    let mut rearmed = false;
-    loop {
-        let now_instant = now();
-        if now_instant >= end {
-            timer.set(None);
-            return Poll::Ready(());
-        }
-        if timer.is_none() {
-            // Segment far-future deadlines at `MAX_SLEEP_SEGMENT` so custom
-            // `RuntimeCompletion` implementations also stay below OS reactor
-            // timeout ceilings.
-            let target = if end.saturating_duration_since(now_instant) <= MAX_SLEEP_SEGMENT {
-                end
-            } else {
-                now_instant.checked_add(MAX_SLEEP_SEGMENT).unwrap_or(end)
-            };
-            timer.set(Some(arm(target)));
-        }
-        if let Some(sleep) = timer.as_mut().as_pin_mut() {
-            if sleep.poll(cx).is_pending() {
-                return Poll::Pending;
-            }
-            timer.set(None);
-            if rearmed {
-                if now() >= end {
-                    return Poll::Ready(());
-                }
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-            rearmed = true;
-        }
-    }
-}
-
 /// Poll an optional timer future until `timeline.at(now())` reaches `end`,
 /// arming bounded segments of at most [`MAX_SLEEP_SEGMENT`] so far-future
 /// [`MonoTime`] deadlines never overflow platform `Instant` or hit OS reactor
@@ -263,39 +215,6 @@ impl<R: RuntimeCompletion> Future for LimiterSleep<R> {
 }
 
 pin_project! {
-    /// Sleep until an absolute monotonic `end` on runtime `R`, re-arming if
-    /// `R::sleep_until` wakes early before `end`.
-    #[must_use = "futures do nothing unless you `.await` or poll them"]
-    pub(crate) struct SleepUntil<R: RuntimeCompletion> {
-        end: Instant,
-        #[pin]
-        sleep: Option<R::Sleep>,
-    }
-}
-
-impl<R: RuntimeCompletion> SleepUntil<R> {
-    /// Create a timer that resolves once `R::now() >= end`.
-    pub(crate) const fn new(end: Instant) -> Self {
-        Self { end, sleep: None }
-    }
-
-    /// Return the absolute monotonic deadline of this timer.
-    #[cfg(test)]
-    pub(crate) const fn deadline(&self) -> Instant {
-        self.end
-    }
-}
-
-impl<R: RuntimeCompletion> Future for SleepUntil<R> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-        poll_until_deadline(R::now, R::sleep_until, *this.end, this.sleep, cx)
-    }
-}
-
-pin_project! {
     /// Sleep until a [`MonoTime`] deadline anchored to `timeline` on runtime
     /// `R`, waiting in bounded segments of at most [`MAX_SLEEP_SEGMENT`] when
     /// the target lies beyond the segment cap or outside host `Instant` range.
@@ -364,55 +283,6 @@ impl<R: RuntimeCompletion> Future for SleepUntilMono<R> {
 }
 
 pin_project! {
-    /// Sleep until an optional absolute monotonic deadline via [`SleepUntil`],
-    /// falling back to bounded-segment [`SleepUntilMono`] when deadline
-    /// arithmetic overflowed or exceeds [`MAX_SLEEP_SEGMENT`].
-    #[project = DeadlineSleepProj]
-    #[must_use = "futures do nothing unless you `.await` or poll them"]
-    pub(crate) enum DeadlineSleep<R: RuntimeCompletion> {
-        Until {
-            #[pin]
-            sleep: SleepUntil<R>,
-        },
-        Mono {
-            #[pin]
-            sleep: SleepUntilMono<R>,
-        },
-    }
-}
-
-impl<R: RuntimeCompletion> DeadlineSleep<R> {
-    /// Arm an absolute deadline timer for `R::now() + duration`, switching to
-    /// segmented [`SleepUntilMono`] when `duration > MAX_SLEEP_SEGMENT` or
-    /// `checked_add` overflows.
-    pub(crate) fn after(duration: Duration) -> Self {
-        let now = R::now();
-        if duration <= MAX_SLEEP_SEGMENT
-            && let Some(end) = now.checked_add(duration)
-        {
-            Self::Until {
-                sleep: SleepUntil::new(end),
-            }
-        } else {
-            Self::Mono {
-                sleep: SleepUntilMono::after_from(now, duration),
-            }
-        }
-    }
-}
-
-impl<R: RuntimeCompletion> Future for DeadlineSleep<R> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.project() {
-            DeadlineSleepProj::Until { sleep } => sleep.poll(cx),
-            DeadlineSleepProj::Mono { sleep } => sleep.poll(cx),
-        }
-    }
-}
-
-pin_project! {
     /// Race a future `F` against a [`MonoTime`] deadline anchored to a
     /// [`MonoClock`] on runtime `R`, returning `None` if `end` has already
     /// elapsed or elapses before `F` completes.
@@ -470,10 +340,11 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        DeadlineSleep, LazyMonoClock, MonoClock, RaceDeadline, SleepUntil, poll_until_deadline,
+        LazyMonoClock, MAX_SLEEP_SEGMENT, MonoClock, RaceDeadline, SleepUntilMono,
+        poll_until_mono_deadline,
     };
     use crate::AioductError;
-    use crate::core::time::MonoTime;
+    use crate::core::time::{MonoTime, Timeline};
     use crate::mode::SendMode;
     use crate::runtime::RuntimeCompletion;
     use crate::runtime::fake::{FakeClock, FakeLocalRuntime, FakeRuntime};
@@ -492,12 +363,12 @@ mod tests {
     }
 
     #[test]
-    fn sleep_until_tracks_fake_runtime_and_fake_local_runtime_deterministically() {
+    fn sleep_until_mono_tracks_fake_runtime_and_fake_local_runtime_deterministically() {
         fn check<R: RuntimeCompletion>() {
             FakeRuntime::enter(|rt| {
-                let start = R::now();
-                let end = start + Duration::from_secs(5);
-                let mut timer = pin!(SleepUntil::<R>::new(end));
+                let timeline = Timeline::new(R::now());
+                let end = MonoTime::ZERO.plus(Duration::from_secs(5));
+                let mut timer = pin!(SleepUntilMono::<R>::new(timeline, end));
                 assert_eq!(timer.deadline(), end);
 
                 let wake_count = Arc::new(CountingWaker::default());
@@ -515,10 +386,10 @@ mod tests {
                 assert_eq!(wake_count.0.load(Ordering::SeqCst), 1);
                 assert!(timer.as_mut().poll(&mut cx).is_ready());
                 assert_eq!(rt.pending_timers(), 0);
-                assert_eq!(R::now(), end);
+                assert_eq!(timeline.at(R::now()), end);
 
                 // Past deadline resolves immediately without registering a timer.
-                let mut past = pin!(SleepUntil::<R>::new(start));
+                let mut past = pin!(SleepUntilMono::<R>::new(timeline, MonoTime::ZERO));
                 assert!(past.as_mut().poll(&mut cx).is_ready());
                 assert_eq!(rt.pending_timers(), 0);
             });
@@ -584,7 +455,7 @@ mod tests {
                     std::future::pending::<u32>(),
                 ));
                 assert!(far_race.as_mut().poll(&mut cx).is_pending());
-                rt.advance(super::MAX_SLEEP_SEGMENT);
+                rt.advance(MAX_SLEEP_SEGMENT);
                 assert!(far_race.as_mut().poll(&mut cx).is_pending());
             }
             assert_eq!(rt.pending_timers(), 0);
@@ -594,7 +465,8 @@ mod tests {
     #[test]
     fn early_wake_rearms_once_then_cooperatively_yields_without_busy_spin() {
         let clock = FakeClock::new();
-        let end = clock.now() + Duration::from_secs(5);
+        let timeline = Timeline::new(clock.now());
+        let end = MonoTime::ZERO.plus(Duration::from_secs(5));
         let arm_calls = Cell::new(0usize);
         let timer: Option<std::future::Ready<()>> = None;
         let wake_count = Arc::new(CountingWaker::default());
@@ -607,18 +479,24 @@ mod tests {
 
         let mut slot = pin!(timer);
         // First poll arms twice (initial + one re-arm), then cooperatively yields.
-        assert!(poll_until_deadline(|| clock.now(), arm, end, slot.as_mut(), &mut cx).is_pending());
+        assert!(
+            poll_until_mono_deadline(|| clock.now(), arm, timeline, end, slot.as_mut(), &mut cx)
+                .is_pending()
+        );
         assert_eq!(arm_calls.get(), 2);
         assert_eq!(wake_count.0.load(Ordering::SeqCst), 1);
 
         // Once the clock catches up, the next poll completes immediately without re-arming.
         clock.advance(Duration::from_secs(5));
-        assert!(poll_until_deadline(|| clock.now(), arm, end, slot.as_mut(), &mut cx).is_ready());
+        assert!(
+            poll_until_mono_deadline(|| clock.now(), arm, timeline, end, slot.as_mut(), &mut cx)
+                .is_ready()
+        );
         assert_eq!(arm_calls.get(), 2);
     }
 
     #[test]
-    fn sleep_until_with_early_waking_runtime_completes_when_clock_advances() {
+    fn sleep_until_mono_with_early_waking_runtime_completes_when_clock_advances() {
         thread_local! {
             static CLOCK: std::cell::RefCell<Option<FakeClock>> = const { std::cell::RefCell::new(None) };
         }
@@ -659,8 +537,9 @@ mod tests {
         let clock = FakeClock::new();
         CLOCK.with(|slot| *slot.borrow_mut() = Some(clock.clone()));
         let _clear = ClearClockGuard;
-        let end = clock.now() + Duration::from_secs(2);
-        let mut fut = pin!(SleepUntil::<EarlyRuntime>::new(end));
+        let timeline = Timeline::new(clock.now());
+        let end = MonoTime::ZERO.plus(Duration::from_secs(2));
+        let mut fut = pin!(SleepUntilMono::<EarlyRuntime>::new(timeline, end));
         let wake_count = Arc::new(CountingWaker::default());
         let waker = Waker::from(Arc::clone(&wake_count));
         let mut cx = Context::from_waker(&waker);
@@ -679,15 +558,16 @@ mod tests {
     }
 
     #[test]
-    fn poll_until_deadline_and_race_deadline_handle_clock_advance_during_poll() {
+    fn poll_until_mono_deadline_and_race_deadline_handle_clock_advance_during_poll() {
         // When the underlying sleep advances the clock to `end` during `poll`,
-        // `poll_until_deadline` completes immediately without re-arming.
+        // `poll_until_mono_deadline` completes immediately without re-arming.
         let clock = FakeClock::new();
-        let end = clock.now() + Duration::from_secs(3);
+        let timeline = Timeline::new(clock.now());
+        let end = MonoTime::ZERO.plus(Duration::from_secs(3));
         let timer = None;
         let mut slot = pin!(timer);
         let mut cx = Context::from_waker(Waker::noop());
-        let outcome = poll_until_deadline(
+        let outcome = poll_until_mono_deadline(
             || clock.now(),
             |_| {
                 let clock = clock.clone();
@@ -696,12 +576,13 @@ mod tests {
                     Poll::Ready(())
                 })
             },
+            timeline,
             end,
             slot.as_mut(),
             &mut cx,
         );
         assert!(outcome.is_ready());
-        assert_eq!(clock.now(), end);
+        assert_eq!(timeline.at(clock.now()), end);
 
         // When polling the raced future advances the clock past `deadline` and
         // still returns `Pending`, `RaceDeadline` observes the elapsed timer on
@@ -725,10 +606,10 @@ mod tests {
     }
 
     #[test]
-    fn deadline_sleep_after_tracks_virtual_clock_and_handles_overflow() {
+    fn sleep_until_mono_after_tracks_virtual_clock_and_handles_overflow() {
         FakeRuntime::enter(|rt| {
             let start = FakeRuntime::now();
-            let mut timer = pin!(DeadlineSleep::<FakeRuntime>::after(Duration::from_secs(3)));
+            let mut timer = pin!(SleepUntilMono::<FakeRuntime>::after(Duration::from_secs(3)));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(timer.as_mut().poll(&mut cx).is_pending());
             assert_eq!(rt.pending_timers(), 1);
@@ -741,18 +622,19 @@ mod tests {
             assert_eq!(FakeRuntime::now(), start + Duration::from_secs(3));
             assert_eq!(rt.pending_timers(), 0);
 
-            // Overflowing duration falls back cleanly to segmented `SleepUntilMono`.
+            // Overflowing duration segments cleanly and parks without spinning
+            // if the host clock clamps at `Instant::MAX`.
             {
                 let wake_hits = Arc::new(CountingWaker::default());
                 let waker = Waker::from(Arc::clone(&wake_hits));
                 let mut wake_cx = Context::from_waker(&waker);
-                let mut overflowing = pin!(DeadlineSleep::<FakeRuntime>::after(Duration::MAX));
+                let mut overflowing = pin!(SleepUntilMono::<FakeRuntime>::after(Duration::MAX));
                 assert!(overflowing.as_mut().poll(&mut wake_cx).is_pending());
                 // Advancing multiple `MAX_SLEEP_SEGMENT` chunks re-arms cleanly
                 // without completing early.
-                rt.advance(super::MAX_SLEEP_SEGMENT);
+                rt.advance(MAX_SLEEP_SEGMENT);
                 assert!(overflowing.as_mut().poll(&mut wake_cx).is_pending());
-                rt.advance(super::MAX_SLEEP_SEGMENT);
+                rt.advance(MAX_SLEEP_SEGMENT);
                 assert!(overflowing.as_mut().poll(&mut wake_cx).is_pending());
                 // Even if virtual clock clamps at host `Instant::MAX`, polling
                 // parks cleanly with zero spurious wakes and zero busy-spin.
@@ -767,9 +649,6 @@ mod tests {
 
     #[test]
     fn sleep_until_mono_handles_reachable_past_segmented_and_early_wake() {
-        use super::{MAX_SLEEP_SEGMENT, SleepUntilMono, poll_until_mono_deadline};
-        use crate::core::time::{MonoTime, Timeline};
-
         FakeRuntime::enter(|rt| {
             let mut cx = Context::from_waker(Waker::noop());
             let timeline = Timeline::new(FakeRuntime::now());
@@ -817,19 +696,22 @@ mod tests {
             assert_eq!(armed_count.get(), 2);
             assert_eq!(waker_hits.0.load(Ordering::SeqCst), 1);
 
-            // `poll_until_deadline` also segments deadlines > `MAX_SLEEP_SEGMENT`.
+            // Verify exact segment arming targets for deadlines > `MAX_SLEEP_SEGMENT`.
             let seg_start = FakeRuntime::now();
+            let seg_timeline = Timeline::new(seg_start);
+            let seg_end_mono = MonoTime::ZERO.plus(MAX_SLEEP_SEGMENT + Duration::from_secs(17));
             let seg_end = seg_start + MAX_SLEEP_SEGMENT + Duration::from_secs(17);
             let armed_targets = std::cell::RefCell::new(Vec::new());
             let mut seg_timer_pin = pin!(None);
             assert!(
-                poll_until_deadline(
+                poll_until_mono_deadline(
                     FakeRuntime::now,
                     |target| {
                         armed_targets.borrow_mut().push(target);
                         FakeRuntime::sleep_until(target)
                     },
-                    seg_end,
+                    seg_timeline,
+                    seg_end_mono,
                     seg_timer_pin.as_mut(),
                     &mut cx,
                 )
@@ -838,13 +720,14 @@ mod tests {
             assert_eq!(*armed_targets.borrow(), vec![seg_start + MAX_SLEEP_SEGMENT]);
             rt.advance(MAX_SLEEP_SEGMENT);
             assert!(
-                poll_until_deadline(
+                poll_until_mono_deadline(
                     FakeRuntime::now,
                     |target| {
                         armed_targets.borrow_mut().push(target);
                         FakeRuntime::sleep_until(target)
                     },
-                    seg_end,
+                    seg_timeline,
+                    seg_end_mono,
                     seg_timer_pin.as_mut(),
                     &mut cx,
                 )
@@ -856,13 +739,14 @@ mod tests {
             );
             rt.advance(Duration::from_secs(17));
             assert!(
-                poll_until_deadline(
+                poll_until_mono_deadline(
                     FakeRuntime::now,
                     |target| {
                         armed_targets.borrow_mut().push(target);
                         FakeRuntime::sleep_until(target)
                     },
-                    seg_end,
+                    seg_timeline,
+                    seg_end_mono,
                     seg_timer_pin.as_mut(),
                     &mut cx,
                 )
@@ -873,22 +757,23 @@ mod tests {
 
     #[cfg(all(feature = "tokio", not(miri)))]
     #[tokio::test(start_paused = true)]
-    async fn tokio_paused_time_advances_sleep_until_and_race_deadline_without_busy_spin() {
+    async fn tokio_paused_time_advances_sleep_until_mono_and_race_deadline_without_busy_spin() {
         use crate::runtime::TokioRuntime;
 
         let start = TokioRuntime::now();
-        let end = start + Duration::from_secs(60);
+        let timeline = Timeline::new(start);
+        let end = MonoTime::ZERO.plus(Duration::from_secs(60));
 
         let polls = Arc::new(AtomicUsize::new(0));
         let polls_check = Arc::clone(&polls);
-        let mut timer = pin!(SleepUntil::<TokioRuntime>::new(end));
+        let mut timer = pin!(SleepUntilMono::<TokioRuntime>::new(timeline, end));
         std::future::poll_fn(|cx| {
             polls_check.fetch_add(1, Ordering::SeqCst);
             timer.as_mut().poll(cx)
         })
         .await;
 
-        assert_eq!(TokioRuntime::now(), end);
+        assert_eq!(TokioRuntime::now(), start + Duration::from_secs(60));
         assert!(polls.load(Ordering::SeqCst) <= 2);
 
         let mono_clock = MonoClock::for_runtime::<TokioRuntime>();
@@ -903,10 +788,10 @@ mod tests {
         assert_eq!(outcome, None);
         assert_eq!(TokioRuntime::now(), race_start + Duration::from_secs(30));
 
-        // `DeadlineSleep::after(Duration::MAX)` must NOT complete early after
+        // `SleepUntilMono::after(Duration::MAX)` must NOT complete early after
         // Tokio's internal 30-year `safe_delay` cap (advance 31 years).
         let mut cx = Context::from_waker(Waker::noop());
-        let mut max_sleep = pin!(DeadlineSleep::<TokioRuntime>::after(Duration::MAX));
+        let mut max_sleep = pin!(SleepUntilMono::<TokioRuntime>::after(Duration::MAX));
         assert!(max_sleep.as_mut().poll(&mut cx).is_pending());
         tokio::time::advance(Duration::from_secs(31 * 365 * 86_400)).await;
         assert!(max_sleep.as_mut().poll(&mut cx).is_pending());

@@ -21,6 +21,7 @@ use http::{Request, Uri, Version};
 use http_body::Body as _;
 
 use crate::body::ObserveRequestBodyMode;
+use crate::clock::MonoClock;
 use crate::error::AioductError;
 use crate::h2c_probe::H2cProbeToken;
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -418,6 +419,7 @@ pub(super) trait DispatchTransportMode<R: RuntimeCompletion>:
         original_uri: Uri,
         write_timeout: Option<Duration>,
         measure_tcp: bool,
+        clock: MonoClock,
     ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, AioductError>>;
 
     fn try_send_pooled_prepared(
@@ -426,6 +428,7 @@ pub(super) trait DispatchTransportMode<R: RuntimeCompletion>:
         original_uri: Uri,
         write_timeout: Option<Duration>,
         measure_tcp: bool,
+        clock: MonoClock,
     ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, PooledSendOutcome<Self::BoxBody>>>;
 }
 
@@ -669,6 +672,7 @@ impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
         original_uri: Uri,
         write_timeout: Option<Duration>,
         measure_tcp: bool,
+        clock: MonoClock,
     ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, AioductError>> {
         #[cfg(all(feature = "http3", feature = "rustls"))]
         {
@@ -678,11 +682,11 @@ impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
                 original_uri,
                 write_timeout,
             );
-            crate::alt_svc::RequestTime::measure(measure_tcp, R::now, fut)
+            crate::alt_svc::RequestTime::measure(measure_tcp, clock, fut)
         }
         #[cfg(not(all(feature = "http3", feature = "rustls")))]
         {
-            let _ = (write_timeout, measure_tcp);
+            let _ = (write_timeout, measure_tcp, clock);
             HttpEngineCore::send_on_connection::<Self>(conn, request, original_uri)
         }
     }
@@ -694,6 +698,7 @@ impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
         original_uri: Uri,
         write_timeout: Option<Duration>,
         measure_tcp: bool,
+        clock: MonoClock,
     ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, PooledSendOutcome<Self::BoxBody>>>
     {
         #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -704,11 +709,11 @@ impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
                 original_uri,
                 write_timeout,
             );
-            crate::alt_svc::RequestTime::measure(measure_tcp, R::now, fut)
+            crate::alt_svc::RequestTime::measure(measure_tcp, clock, fut)
         }
         #[cfg(not(all(feature = "http3", feature = "rustls")))]
         {
-            let _ = (write_timeout, measure_tcp);
+            let _ = (write_timeout, measure_tcp, clock);
             HttpEngineCore::try_send_on_pooled_connection::<Self>(conn, request, original_uri)
         }
     }
@@ -846,6 +851,7 @@ impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
         original_uri: Uri,
         write_timeout: Option<Duration>,
         measure_tcp: bool,
+        clock: MonoClock,
     ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, AioductError>> {
         #[cfg(all(feature = "http3", feature = "rustls"))]
         {
@@ -855,11 +861,11 @@ impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
                 original_uri,
                 write_timeout,
             );
-            crate::alt_svc::RequestTime::measure(measure_tcp, R::now, fut)
+            crate::alt_svc::RequestTime::measure(measure_tcp, clock, fut)
         }
         #[cfg(not(all(feature = "http3", feature = "rustls")))]
         {
-            let _ = (write_timeout, measure_tcp);
+            let _ = (write_timeout, measure_tcp, clock);
             HttpEngineCore::send_on_connection::<Self>(conn, request, original_uri)
         }
     }
@@ -871,6 +877,7 @@ impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
         original_uri: Uri,
         write_timeout: Option<Duration>,
         measure_tcp: bool,
+        clock: MonoClock,
     ) -> impl Future<Output = Result<Response<ResponseBody<Self>>, PooledSendOutcome<Self::BoxBody>>>
     {
         #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -881,11 +888,11 @@ impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
                 original_uri,
                 write_timeout,
             );
-            crate::alt_svc::RequestTime::measure(measure_tcp, R::now, fut)
+            crate::alt_svc::RequestTime::measure(measure_tcp, clock, fut)
         }
         #[cfg(not(all(feature = "http3", feature = "rustls")))]
         {
-            let _ = (write_timeout, measure_tcp);
+            let _ = (write_timeout, measure_tcp, clock);
             HttpEngineCore::try_send_on_pooled_connection::<Self>(conn, request, original_uri)
         }
     }
@@ -980,7 +987,14 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             None => request,
         };
         let measure_tcp = should_measure_tcp_for_conn(&self.core, conn);
-        let send = M::send_prepared(conn, request, original_uri, write_timeout, measure_tcp);
+        let send = M::send_prepared(
+            conn,
+            request,
+            original_uri,
+            write_timeout,
+            measure_tcp,
+            clock,
+        );
         let result = UploadProgress::watch::<R, _, _>(upload, send).await;
         if result.is_ok() {
             M::finish_send_ok(&mut send_guard);
@@ -1008,8 +1022,14 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             None => request,
         };
         let measure_tcp = should_measure_tcp_for_conn(&self.core, conn);
-        let send =
-            M::try_send_pooled_prepared(conn, request, original_uri, write_timeout, measure_tcp);
+        let send = M::try_send_pooled_prepared(
+            conn,
+            request,
+            original_uri,
+            write_timeout,
+            measure_tcp,
+            clock,
+        );
         let result = UploadProgress::watch::<R, _, _>(upload, send).await;
         if result.is_ok() {
             M::finish_send_ok(&mut send_guard);

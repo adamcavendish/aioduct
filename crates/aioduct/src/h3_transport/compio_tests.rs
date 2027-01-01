@@ -202,6 +202,7 @@ fn compio_shared_endpoints_bind_eagerly_and_attach_lazily_without_ambient_runtim
     #[cfg(target_os = "linux")]
     {
         let invalid_if = LocalEndpoints::new_with::<CompioRuntime>(
+            crate::clock::LazyMonoClock::for_runtime::<CompioRuntime>(),
             Arc::clone(&tls),
             UdpBindOptions::from_local(Some(Ipv4Addr::LOCALHOST.into())).with_interface(Some("")),
             false,
@@ -861,6 +862,7 @@ fn compio_custom_udp_socket_factory_supports_shared_and_exclusive_endpoints() {
     #[cfg(target_os = "linux")]
     {
         let rejected = LocalEndpoints::new_with::<CompioRuntime>(
+            crate::clock::LazyMonoClock::for_runtime::<CompioRuntime>(),
             danger_tls_config(),
             UdpBindOptions::from_local(Some(Ipv4Addr::LOCALHOST.into())).with_interface(Some("lo")),
             false,
@@ -905,6 +907,7 @@ fn compio_custom_udp_socket_factory_supports_shared_and_exclusive_endpoints() {
 
     // Shared factory endpoint binds eagerly outside compio runtime.
     let shared_ep = LocalEndpoints::new_with::<CompioRuntime>(
+        crate::clock::LazyMonoClock::for_runtime::<CompioRuntime>(),
         danger_tls_config(),
         UdpBindOptions::from_local(Some(Ipv4Addr::LOCALHOST.into())),
         false,
@@ -915,6 +918,7 @@ fn compio_custom_udp_socket_factory_supports_shared_and_exclusive_endpoints() {
     assert_eq!(factory.shared_binds.load(Ordering::SeqCst), 1);
 
     let exclusive_ep = LocalEndpoints::new_with::<CompioRuntime>(
+        crate::clock::LazyMonoClock::for_runtime::<CompioRuntime>(),
         danger_tls_config(),
         UdpBindOptions::from_local(Some(Ipv4Addr::LOCALHOST.into())),
         true,

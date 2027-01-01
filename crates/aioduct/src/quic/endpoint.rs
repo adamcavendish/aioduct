@@ -31,9 +31,10 @@ use super::connection::{
     spawn_local_connection_driver,
 };
 use super::driver_state::{Driver, DriverRole, SocketOperation, should_record_io};
-use super::runtime::{LocalQuicRuntime, QuicNow, QuicRuntime};
+use super::runtime::{LocalQuicRuntime, QuicNow, QuicRuntime, QuinnInstantBridge};
 use super::udp::{UDP_BATCH_SIZE, ecn_from_proto, ecn_to_proto};
 use super::udp_api::{EcnCodepoint, H3UdpSender, H3UdpSocket, UdpRecvMeta, UdpTransmit};
+use crate::core::time::MonoTime;
 
 /// Maximum `poll_recv` / `recv_msg` iterations processed per endpoint driver
 /// poll before cooperatively yielding to the executor.
@@ -115,6 +116,7 @@ impl fmt::Debug for EndpointCore {
 
 struct EndpointInner {
     endpoint: Endpoint,
+    bridge: Option<QuinnInstantBridge>,
     default_client_config: Option<ClientConfig>,
     connections: HashMap<ConnectionHandle, Arc<ConnectionShared>>,
     events: VecDeque<(ConnectionHandle, EndpointEvent)>,
@@ -128,9 +130,17 @@ struct EndpointInner {
 }
 
 impl EndpointInner {
+    #[inline]
+    fn quinn_now(&mut self, now: MonoTime) -> (QuinnInstantBridge, Instant) {
+        let bridge = *self
+            .bridge
+            .get_or_insert_with(|| QuinnInstantBridge::new(now));
+        (bridge, bridge.to_quinn(now))
+    }
+
     fn handle_datagram_slice(
         &mut self,
-        now: Instant,
+        now: MonoTime,
         meta: UdpRecvMeta,
         payload: &[u8],
         response_buf: &mut Vec<u8>,
@@ -141,6 +151,7 @@ impl EndpointInner {
         if total_len == 0 {
             return;
         }
+        let (_, quinn_now) = self.quinn_now(now);
         let stride = if meta.stride == 0 {
             total_len
         } else {
@@ -154,7 +165,7 @@ impl EndpointInner {
             response_buf.clear();
             match self
                 .endpoint
-                .handle(now, meta.addr, meta.dst_ip, ecn, data, response_buf)
+                .handle(quinn_now, meta.addr, meta.dst_ip, ecn, data, response_buf)
             {
                 Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                     if let Some(conn) = self.connections.get(&handle) {
@@ -195,6 +206,7 @@ impl EndpointCore {
         Arc::new(Self {
             inner: Mutex::new(EndpointInner {
                 endpoint,
+                bridge: None,
                 default_client_config: None,
                 connections: HashMap::new(),
                 events: VecDeque::new(),
@@ -255,7 +267,7 @@ impl EndpointCore {
 
     pub(super) fn connect_core(
         self: &Arc<Self>,
-        now: Instant,
+        now: MonoTime,
         config: ClientConfig,
         addr: SocketAddr,
         server_name: &str,
@@ -270,14 +282,17 @@ impl EndpointCore {
         if inner.closing || !inner.driver_alive {
             return Err(ConnectError::EndpointStopping);
         }
-        let (handle, conn) = inner.endpoint.connect(now, config, addr, server_name)?;
+        let (bridge, quinn_now) = inner.quinn_now(now);
+        let (handle, conn) = inner
+            .endpoint
+            .connect(quinn_now, config, addr, server_name)?;
         #[cfg(test)]
         {
             inner.stats.outgoing_handshakes = inner.stats.outgoing_handshakes.saturating_add(1);
         }
         let conn_driver = self.driver.connection();
         let (connecting, conn_shared) =
-            QuicConnecting::new(handle, conn, Arc::downgrade(self), conn_driver);
+            QuicConnecting::new(handle, conn, bridge, Arc::downgrade(self), conn_driver);
         inner.connections.insert(handle, Arc::clone(&conn_shared));
         Ok((connecting, conn_shared))
     }
@@ -340,7 +355,7 @@ impl EndpointCore {
     #[cfg(any(all(feature = "compio", feature = "http3", feature = "rustls"), test))]
     pub(super) fn ingest_datagram(
         &self,
-        now: Instant,
+        now: MonoTime,
         meta: UdpRecvMeta,
         payload: &[u8],
         response_buf: &mut Vec<u8>,
@@ -367,7 +382,7 @@ impl EndpointCore {
     /// lock once across an entire `poll_recv` batch.
     fn ingest_datagram_batch(
         &self,
-        now: Instant,
+        now: MonoTime,
         metas: &[UdpRecvMeta],
         recv_buf: &[u8],
         slot_len: usize,

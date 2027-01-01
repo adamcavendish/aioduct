@@ -1,7 +1,6 @@
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::sync::Mutex;
-use std::time::Instant;
 
 use futures_util::task::AtomicWaker;
 
@@ -156,10 +155,10 @@ impl ControlledRuntime {
 }
 
 impl QuicRuntime for ControlledRuntime {
-    fn sleep_until(&self, deadline: Instant) -> crate::quic::BoxUnitFuture {
+    fn sleep_until(&self, deadline: crate::core::time::MonoTime) -> crate::quic::BoxUnitFuture {
         self.inner.sleep_until(deadline)
     }
-    fn now(&self) -> Instant {
+    fn now(&self) -> crate::core::time::MonoTime {
         self.inner.now()
     }
     fn wrap_udp_socket(&self, socket: UdpSocket) -> io::Result<Box<dyn H3UdpSocket>> {
@@ -1022,7 +1021,7 @@ async fn candidate_handle_disposal<R: RuntimePoll>(exclusive: bool) {
         let (h3_driver, sender) = H3ClientDriver::new(
             &handshake.connection,
             crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
-            R::now,
+            crate::clock::MonoClock::for_runtime::<R>(),
         )
         .await
         .unwrap();

@@ -29,7 +29,7 @@ use quinn_proto::{
 use super::connection::should_discard_pending_tx;
 use super::driver_state::{DriverRole, DriverTermination, SocketOperation, should_record_io};
 use super::endpoint::{EndpointCore, MAX_RECV_LOOPS_PER_POLL};
-use super::runtime::{BoxUnitFuture, LocalBoxUnitFuture};
+use super::runtime::{BoxUnitFuture, LocalBoxUnitFuture, QuinnInstantBridge};
 use super::udp::{MAX_POLL_SEND_RETRIES, poll_send_loop};
 use super::{
     EcnCodepoint, H3UdpSender, H3UdpSocket, LocalQuicEndpoint, LocalQuicRuntime, LocalUdpSocket,
@@ -37,6 +37,7 @@ use super::{
 };
 #[cfg(feature = "compio")]
 use super::{RuntimeLocalQuic, spawn_blocking_bind_local};
+use crate::core::time::MonoTime;
 #[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::runtime::RuntimePoll;
 
@@ -250,9 +251,10 @@ impl H3UdpSocket for VirtualUdpSocket {
 /// Pure in-process manual executor + virtual clock implementing [`QuicRuntime`]
 /// for deterministic, wall-clock-free QUIC driver testing.
 struct ManualQuicRuntime {
-    now: Mutex<Instant>,
+    now: Mutex<MonoTime>,
+    server_bridge: QuinnInstantBridge,
     tasks: Mutex<Vec<Option<BoxUnitFuture>>>,
-    timer_wakers: Mutex<Vec<(Instant, Waker)>>,
+    timer_wakers: Mutex<Vec<(MonoTime, Waker)>>,
 }
 
 impl fmt::Debug for ManualQuicRuntime {
@@ -266,16 +268,21 @@ impl fmt::Debug for ManualQuicRuntime {
 impl ManualQuicRuntime {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            now: Mutex::new(Instant::now()),
+            now: Mutex::new(MonoTime::ZERO),
+            server_bridge: QuinnInstantBridge::new(MonoTime::ZERO),
             tasks: Mutex::new(Vec::new()),
             timer_wakers: Mutex::new(Vec::new()),
         })
     }
 
+    fn server_now(&self) -> Instant {
+        self.server_bridge.to_quinn(*self.now.lock())
+    }
+
     fn advance(&self, delta: Duration) {
         let now = {
             let mut guard = self.now.lock();
-            *guard += delta;
+            *guard = guard.saturating_add(delta);
             *guard
         };
         let due: Vec<Waker> = {
@@ -320,7 +327,7 @@ impl ManualQuicRuntime {
 
 struct ManualSleep {
     rt: Arc<ManualQuicRuntime>,
-    deadline: Instant,
+    deadline: MonoTime,
 }
 
 impl Future for ManualSleep {
@@ -343,11 +350,11 @@ impl Future for ManualSleep {
 struct ArcManualRuntime(Arc<ManualQuicRuntime>);
 
 impl QuicRuntime for ArcManualRuntime {
-    fn now(&self) -> Instant {
+    fn now(&self) -> MonoTime {
         *self.0.now.lock()
     }
 
-    fn sleep_until(&self, deadline: Instant) -> BoxUnitFuture {
+    fn sleep_until(&self, deadline: MonoTime) -> BoxUnitFuture {
         Box::pin(ManualSleep {
             rt: Arc::clone(&self.0),
             deadline,
@@ -413,7 +420,7 @@ fn pump_client_and_proto_server(
     let mut buf = Vec::new();
     for _ in 0..16 {
         rt.poll_all();
-        let now = *rt.now.lock();
+        let now = rt.server_now();
         let mut moved = false;
 
         while let Some((_dst, pkt, ecn)) = client_sock.pop_tx() {
@@ -732,7 +739,7 @@ fn deterministic_in_memory_handshake_stream_flow_control_and_stopped_cleanup() {
     let close_code = VarInt::from_u32(0x102);
     if let Some((_, sc)) = server_conn.as_mut() {
         sc.close(
-            *rt_inner.now.lock(),
+            rt_inner.server_now(),
             close_code,
             bytes::Bytes::from_static(b"bye"),
         );
@@ -1424,7 +1431,7 @@ fn draining_connection_discards_cached_pending_transmit() {
     // Have the server close the connection and feed its CONNECTION_CLOSE
     // packet directly to the client while client TX is still blocked.
     let close_code = VarInt::from_u32(0x102);
-    let now = *rt_inner.now.lock();
+    let now = rt_inner.server_now();
     let (_, sc) = server_conn.as_mut().unwrap();
     sc.close(now, close_code, bytes::Bytes::from_static(b"drain"));
     let mut buf = Vec::new();
@@ -1525,7 +1532,7 @@ fn closing_to_draining_discards_cached_close_packet() {
 
     // While client TX is still blocked, the server also closes and its
     // `CONNECTION_CLOSE` transitions the client from `Closed` -> `Draining`.
-    let now = *rt_inner.now.lock();
+    let now = rt_inner.server_now();
     let (_, sc) = server_conn.as_mut().unwrap();
     sc.close(
         now,
@@ -1722,7 +1729,8 @@ fn pure_sans_io_endpoint_and_connection_handshake_pending_close_and_draining_dis
     let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 42101).into();
     let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 42143).into();
 
-    let mut now = Instant::now();
+    let mut now = MonoTime::ZERO;
+    let server_bridge = QuinnInstantBridge::new(MonoTime::ZERO);
     let client_core =
         EndpointCore::new(EndpointConfig::default(), true, Some(true), Some([71; 32]));
     let (_connecting, conn_shared) = client_core
@@ -1744,6 +1752,7 @@ fn pure_sans_io_endpoint_and_connection_handshake_pending_close_and_draining_dis
     // Pump pure synchronous Sans-IO steps until the client finishes handshake.
     let mut established = false;
     for _ in 0..32 {
+        let server_now = server_bridge.to_quinn(now);
         let step = conn_shared.step_protocol(now, false);
         assert!(!step.endpoint_lost && !step.drained);
         if !step.ep_events.is_empty() {
@@ -1755,7 +1764,7 @@ fn pure_sans_io_endpoint_and_connection_handshake_pending_close_and_draining_dis
             server_buf.clear();
             let proto_ecn = super::udp::ecn_to_proto(dgram.ecn);
             match server_ep.handle(
-                now,
+                server_now,
                 client_addr,
                 Some(server_addr.ip()),
                 proto_ecn,
@@ -1765,7 +1774,7 @@ fn pure_sans_io_endpoint_and_connection_handshake_pending_close_and_draining_dis
                 Some(DatagramEvent::NewConnection(incoming)) => {
                     server_buf.clear();
                     let (ch, conn) = server_ep
-                        .accept(incoming, now, &mut server_buf, None)
+                        .accept(incoming, server_now, &mut server_buf, None)
                         .unwrap();
                     if !server_buf.is_empty() {
                         client_core.ingest_datagram(
@@ -1822,7 +1831,7 @@ fn pure_sans_io_endpoint_and_connection_handshake_pending_close_and_draining_dis
             }
             loop {
                 server_buf.clear();
-                let Some(tx) = sc.poll_transmit(now, 1, &mut server_buf) else {
+                let Some(tx) = sc.poll_transmit(server_now, 1, &mut server_buf) else {
                     break;
                 };
                 client_core.ingest_datagram(
@@ -1845,7 +1854,7 @@ fn pure_sans_io_endpoint_and_connection_handshake_pending_close_and_draining_dis
             let _ = conn_shared.step_protocol(now, false);
             break;
         }
-        now += Duration::from_millis(5);
+        now = now.plus(Duration::from_millis(5));
     }
     assert!(
         established,
@@ -1880,9 +1889,10 @@ fn pure_sans_io_endpoint_and_connection_handshake_pending_close_and_draining_dis
 /// Strictly `!Send` in-process manual executor + virtual clock implementing
 /// [`LocalQuicRuntime`] for deterministic `LocalMode` QUIC driver tests.
 struct ManualLocalRuntime {
-    now: RefCell<Instant>,
+    now: RefCell<MonoTime>,
+    server_bridge: QuinnInstantBridge,
     tasks: RefCell<Vec<Option<LocalBoxUnitFuture>>>,
-    timer_wakers: RefCell<Vec<(Instant, Waker)>>,
+    timer_wakers: RefCell<Vec<(MonoTime, Waker)>>,
 }
 
 impl fmt::Debug for ManualLocalRuntime {
@@ -1896,16 +1906,21 @@ impl fmt::Debug for ManualLocalRuntime {
 impl ManualLocalRuntime {
     fn new() -> Rc<Self> {
         Rc::new(Self {
-            now: RefCell::new(Instant::now()),
+            now: RefCell::new(MonoTime::ZERO),
+            server_bridge: QuinnInstantBridge::new(MonoTime::ZERO),
             tasks: RefCell::new(Vec::new()),
             timer_wakers: RefCell::new(Vec::new()),
         })
     }
 
+    fn server_now(&self) -> Instant {
+        self.server_bridge.to_quinn(*self.now.borrow())
+    }
+
     fn advance(&self, delta: Duration) {
         let now = {
             let mut guard = self.now.borrow_mut();
-            *guard += delta;
+            *guard = guard.saturating_add(delta);
             *guard
         };
         let due: Vec<Waker> = {
@@ -1945,7 +1960,7 @@ impl ManualLocalRuntime {
 
 struct ManualLocalSleep {
     rt: Rc<ManualLocalRuntime>,
-    deadline: Instant,
+    deadline: MonoTime,
 }
 
 impl Future for ManualLocalSleep {
@@ -1968,11 +1983,11 @@ impl Future for ManualLocalSleep {
 struct RcManualLocalRuntime(Rc<ManualLocalRuntime>);
 
 impl LocalQuicRuntime for RcManualLocalRuntime {
-    fn now(&self) -> Instant {
+    fn now(&self) -> MonoTime {
         *self.0.now.borrow()
     }
 
-    fn sleep_until(&self, deadline: Instant) -> LocalBoxUnitFuture {
+    fn sleep_until(&self, deadline: MonoTime) -> LocalBoxUnitFuture {
         Box::pin(ManualLocalSleep {
             rt: Rc::clone(&self.0),
             deadline,
@@ -2001,7 +2016,7 @@ fn pump_local_client_and_proto_server(
     let mut buf = Vec::new();
     for _ in 0..16 {
         rt.poll_all();
-        let now = *rt.now.borrow();
+        let now = rt.server_now();
         let mut moved = false;
 
         while let Some((_dst, pkt, ecn)) = client_sock.pop_tx() {
@@ -2628,4 +2643,161 @@ fn compio_quic_idle_timeout_cancellation_and_blocking_bind_guard() {
     });
 
     drop(blackhole);
+}
+
+#[test]
+fn quinn_instant_bridge_preserves_offsets_and_saturates_monotonically() {
+    // Anchoring at a far-future `MonoTime` (e.g. 500 years past epoch) maps
+    // relative deltas cleanly onto host `Instant` and round-trips losslessly.
+    let origin = MonoTime::ZERO.plus(Duration::from_secs(500 * 365 * 86_400));
+    let bridge = QuinnInstantBridge::new(origin);
+
+    let t0 = bridge.to_quinn(origin);
+    let step = Duration::from_millis(137);
+    let t1 = bridge.to_quinn(origin.plus(step));
+    assert_eq!(t1.duration_since(t0), step);
+    assert_eq!(bridge.to_mono(t0), origin);
+    assert_eq!(bridge.to_mono(t1), origin.plus(step));
+
+    // Samples slightly before `origin` clamp monotonically to `t0` without
+    // underflowing host `Instant`.
+    let before = bridge.to_quinn(origin.minus(Duration::from_secs(10)));
+    assert_eq!(before, t0);
+
+    // Multi-century synthetic jumps saturate monotonically without stepping
+    // backwards to `t0`.
+    let huge = bridge.to_quinn(MonoTime::MAX);
+    assert!(huge >= t1);
+    let larger = bridge.to_quinn(origin.saturating_add(Duration::MAX));
+    assert!(larger >= t1);
+    assert!(huge >= larger);
+}
+
+#[test]
+fn manual_quic_handshake_succeeds_from_far_future_mono_time_origin() {
+    let (client_cfg, server_cfg) = make_tls_pair();
+    let rt_inner = ManualQuicRuntime::new();
+    // Advance virtual clock by 500 years before creating the endpoint so
+    // `EndpointInner` anchors `QuinnInstantBridge` at a far-future `MonoTime`.
+    rt_inner.advance(Duration::from_secs(500 * 365 * 86_400));
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43101).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43143).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+
+    let mut client_ep = QuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([91u8; 32]),
+    );
+    client_ep.set_default_client_config(client_cfg);
+
+    // Anchor a separate server bridge at the same far-future starting point.
+    let server_bridge = QuinnInstantBridge::new(*rt_inner.now.lock());
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(server_cfg)),
+        false,
+        Some([93u8; 32]),
+    );
+    let mut server_conn = None;
+
+    let mut connecting = std::pin::pin!(client_ep.connect(server_addr, "localhost").unwrap());
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut buf = Vec::new();
+    let client_conn = loop {
+        for _ in 0..16 {
+            rt_inner.poll_all();
+            let now = server_bridge.to_quinn(*rt_inner.now.lock());
+            let mut moved = false;
+            while let Some((_dst, pkt, ecn)) = client_sock.pop_tx() {
+                moved = true;
+                buf.clear();
+                let proto_ecn = super::udp::ecn_to_proto(ecn);
+                match server_ep.handle(
+                    now,
+                    client_sock.local,
+                    Some(server_addr.ip()),
+                    proto_ecn,
+                    BytesMut::from(pkt.as_slice()),
+                    &mut buf,
+                ) {
+                    Some(DatagramEvent::NewConnection(incoming)) => {
+                        buf.clear();
+                        let (ch, conn) = server_ep.accept(incoming, now, &mut buf, None).unwrap();
+                        if !buf.is_empty() {
+                            client_sock.push_rx(server_addr, buf.clone(), None);
+                        }
+                        server_conn = Some((ch, conn));
+                    }
+                    Some(DatagramEvent::ConnectionEvent(_ch, ev)) => {
+                        if let Some((_, conn)) = server_conn.as_mut() {
+                            conn.handle_event(ev);
+                        }
+                    }
+                    Some(DatagramEvent::Response(tx)) => {
+                        client_sock.push_rx(
+                            server_addr,
+                            buf[..tx.size].to_vec(),
+                            super::udp::ecn_from_proto(tx.ecn),
+                        );
+                    }
+                    None => {}
+                }
+            }
+            if let Some((ch, conn)) = server_conn.as_mut() {
+                while let Some(ep_ev) = conn.poll_endpoint_events() {
+                    if let Some(ev) = server_ep.handle_event(*ch, ep_ev) {
+                        conn.handle_event(ev);
+                    }
+                }
+                while let Some(_ev) = conn.poll() {}
+                loop {
+                    buf.clear();
+                    let Some(tx) = conn.poll_transmit(now, 1, &mut buf) else {
+                        break;
+                    };
+                    moved = true;
+                    client_sock.push_rx(
+                        server_addr,
+                        buf[..tx.size].to_vec(),
+                        super::udp::ecn_from_proto(tx.ecn),
+                    );
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+        rt_inner.poll_all();
+        if let Poll::Ready(res) = connecting.as_mut().poll(&mut cx) {
+            break res.unwrap();
+        }
+        rt_inner.advance(Duration::from_millis(5));
+    };
+    assert!(client_conn.close_reason().is_none());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "MonoClock must match the driving RuntimeCompletion")]
+fn runtime_poll_quic_with_clock_rejects_mismatched_runtime_in_debug() {
+    use crate::clock::LazyMonoClock;
+    use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+
+    let mismatched = LazyMonoClock::for_runtime::<FakeLocalRuntime>();
+    let _ = super::RuntimePollQuic::<FakeRuntime>::with_clock(mismatched);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "MonoClock must match the driving RuntimeCompletion")]
+fn runtime_local_quic_with_clock_rejects_mismatched_runtime_in_debug() {
+    use crate::clock::LazyMonoClock;
+    use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+
+    let mismatched = LazyMonoClock::for_runtime::<FakeRuntime>();
+    let _ = super::RuntimeLocalQuic::<FakeLocalRuntime>::with_clock(mismatched);
 }

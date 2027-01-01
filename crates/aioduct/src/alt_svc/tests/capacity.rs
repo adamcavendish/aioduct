@@ -12,7 +12,8 @@ fn alternatives(protocol: &str, count: u16) -> String {
 }
 
 fn advertise(cache: &AltSvcCache, origin: &PoolOrigin, field: &str) {
-    cache.insert(origin.clone(), parse_fresh(field).unwrap());
+    let entries = parse_alt_svc_headers_at([field], Duration::ZERO, cache.now()).unwrap();
+    cache.insert(origin.clone(), entries);
 }
 
 #[test]
@@ -40,8 +41,13 @@ fn dial_validation_uses_the_first_fresh_service_and_its_effective_authority() {
         advertise(&cache, &key.origin, field);
         assert_eq!(cache.still_selects(&key, true), expected, "{field}");
     }
-    let mut entries = parse_fresh(r#"h3=":8443"; ma=10, h3=":443""#).unwrap();
-    entries[0].recorded_at -= Duration::from_secs(11);
+    let mut entries = parse_alt_svc_headers_at(
+        [r#"h3=":8443"; ma=10, h3=":443""#],
+        Duration::ZERO,
+        cache.now(),
+    )
+    .unwrap();
+    entries[0].recorded_at = entries[0].recorded_at.minus(Duration::from_secs(11));
     cache.insert(key.origin.clone(), entries);
     assert!(!cache.still_selects(&key, true));
     key.select_h3_endpoint(&authority, Some(&(None, 443)));
@@ -135,7 +141,8 @@ fn replacement_moves_to_the_tail_and_clear_returns_capacity() {
 fn a_single_oversized_field_keeps_its_first_5000_preferred_alternatives_in_order() {
     let cache = AltSvcCache::new();
     let a = https_origin("a.example");
-    let entries = parse_fresh(&alternatives("h3", 5002)).unwrap();
+    let field = alternatives("h3", 5002);
+    let entries = parse_alt_svc_headers_at([field.as_str()], Duration::ZERO, cache.now()).unwrap();
     assert_eq!(entries.len(), 5000);
     assert_eq!(entries.front().unwrap().port, 1);
     assert_eq!(entries.back().unwrap().port, 5000);
@@ -154,7 +161,7 @@ fn a_single_oversized_field_keeps_its_first_5000_preferred_alternatives_in_order
 #[test]
 fn one_visit_origins_retain_at_most_5000_advertisements() {
     let cache = AltSvcCache::new();
-    let entries = parse_fresh(r#"h3=":443""#).unwrap();
+    let entries = parse_alt_svc_headers_at([r#"h3=":443""#], Duration::ZERO, cache.now()).unwrap();
     for index in 0..10_000 {
         cache.insert(
             https_origin(&format!("host{index}.example")),
@@ -175,8 +182,13 @@ fn lookup_returns_expired_capacity_without_moving_the_remaining_services() {
     let cache = AltSvcCache::new();
     let a = https_origin("a.example");
     let b = https_origin("b.example");
-    let mut entries = parse_fresh(r#"h3=":101"; ma=1, h3=":102""#).unwrap();
-    entries[0].recorded_at -= Duration::from_secs(2);
+    let mut entries = parse_alt_svc_headers_at(
+        [r#"h3=":101"; ma=1, h3=":102""#],
+        Duration::ZERO,
+        cache.now(),
+    )
+    .unwrap();
+    entries[0].recorded_at = entries[0].recorded_at.minus(Duration::from_secs(2));
     cache.insert(a.clone(), entries);
     advertise(&cache, &b, &alternatives("h2", 4998));
     assert_eq!(cache.lookup_h3(&a), Some((None, 102)));
@@ -189,7 +201,8 @@ fn lookup_returns_expired_capacity_without_moving_the_remaining_services() {
 #[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_managed_h3_watch_survives_renewal_and_wakes_on_partial_eviction() {
-    let cache = AltSvcCache::new();
+    let cache =
+        AltSvcCache::new_with_clock(LazyMonoClock::for_runtime::<crate::runtime::TokioRuntime>());
     let a = https_origin("a.example");
     advertise(&cache, &a, r#"h3=":443""#);
     let mut lost = std::pin::pin!(cache.origin_h3_withdrawn::<crate::runtime::TokioRuntime>(&a));
@@ -217,7 +230,9 @@ fn managed_lookup_returns_expired_capacity_before_another_origin_is_evicted() {
     let cache = AltSvcCache::new();
     let (a, b) = (https_origin("a.example"), https_origin("b.example"));
     advertise(&cache, &a, r#"h3=":443""#);
-    let mut entries = parse_fresh(&alternatives("h3", 4999)).unwrap();
+    let field = alternatives("h3", 4999);
+    let mut entries =
+        parse_alt_svc_headers_at([field.as_str()], Duration::ZERO, cache.now()).unwrap();
     for entry in &mut entries {
         entry.max_age = Duration::ZERO;
     }
@@ -234,10 +249,12 @@ fn managed_lookup_returns_expired_capacity_before_another_origin_is_evicted() {
 fn expiry_frees_the_storage_of_a_mostly_empty_origin() {
     let cache = AltSvcCache::new();
     let a = https_origin("a.example");
-    let mut entries = parse_fresh(&alternatives("h3", 5000)).unwrap();
+    let field = alternatives("h3", 5000);
+    let mut entries =
+        parse_alt_svc_headers_at([field.as_str()], Duration::ZERO, cache.now()).unwrap();
     for entry in entries.iter_mut().skip(1) {
         entry.max_age = Duration::from_secs(1);
-        entry.recorded_at -= Duration::from_secs(2);
+        entry.recorded_at = entry.recorded_at.minus(Duration::from_secs(2));
     }
     cache.insert(a.clone(), entries);
     assert_eq!(cache.lookup_h3(&a), Some((None, 1)));
