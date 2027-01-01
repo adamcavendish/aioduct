@@ -14,7 +14,7 @@ use super::{
 
 const DEFAULT_OUTPUT_DIR: &str = "fuzz-coverage";
 const DEFAULT_MAX_HISTORY_ENTRIES: usize = 240;
-const IGNORE_FILENAME_REGEX: &str = r"(^|/)(\.cargo|rustc|fuzz)/|(^|/)(__fuzz|__bench|fuzz_harness|tests)\.rs$|_(fuzz_harness|tests)\.rs$|/tests/";
+const IGNORE_FILENAME_REGEX: &str = r"(^|/)(\.cargo|rustc|fuzz)/|(^|/)(__fuzz|__bench|fuzz_harness|tests)\.rs$|_(fuzz_harness|tests)\.rs$|/(tests|__fuzz|fuzz_harness)/|_fuzz_harness/";
 
 #[derive(Debug, Clone)]
 pub(crate) struct CoverageArgs {
@@ -600,6 +600,9 @@ fn normalize_workspace_source_path(filename: &str) -> Option<String> {
     let idx = normalized.find("crates/")?;
     let rel = &normalized[idx..];
     if rel.contains("/tests/")
+        || rel.contains("/__fuzz/")
+        || rel.contains("/fuzz_harness/")
+        || rel.contains("_fuzz_harness/")
         || rel.ends_with("/tests.rs")
         || rel.ends_with("_tests.rs")
         || rel.ends_with("/__fuzz.rs")
@@ -903,8 +906,11 @@ release: 1.98.0-nightly
         // Harness, bench, and test scaffolding files are excluded from production summaries.
         for excluded in [
             "/repo/crates/aioduct/src/__fuzz.rs",
+            "/repo/crates/aioduct/src/__fuzz/support.rs",
             "/repo/crates/aioduct/src/__bench.rs",
             "/repo/crates/aioduct/src/h2_transport/fuzz_harness.rs",
+            "/repo/crates/aioduct/src/dns/machine/fuzz_harness/exchange.rs",
+            "/repo/crates/aioduct/src/dns/machine/dnssec_fuzz_harness/sub.rs",
             "/repo/crates/aioduct/src/client/flow_fuzz_harness.rs",
             "/repo/crates/aioduct/src/h2_transport/tests.rs",
             "/repo/crates/aioduct/src/client/foo_tests.rs",

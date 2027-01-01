@@ -148,6 +148,10 @@ check-ci-symmetry:
 check-sans-io-boundaries:
     cargo xtask check-sans-io-boundaries
 
+# Enforce fuzz harness placement boundaries and ratchet line budgets
+check-fuzz-layout:
+    cargo xtask fuzz check-layout
+
 # Run xtask unit tests and fast workspace documentation/feature/boundary gates
 check-gates:
     cargo test -p xtask
@@ -155,6 +159,7 @@ check-gates:
     cargo xtask check-docs-links
     cargo xtask check-feature-docs
     cargo xtask check-sans-io-boundaries
+    cargo xtask fuzz check-layout
     cargo xtask fuzz list > /dev/null
 
 # List and validate all registered fuzz targets, committed seed directories, and dictionaries

@@ -1,5 +1,6 @@
 mod coverage;
 mod issue;
+mod layout;
 mod report;
 mod workflow_paths;
 
@@ -28,7 +29,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
     let Some(subcommand) = args.next() else {
         print_help();
         return Err(
-            "missing fuzz subcommand (`list`, `check`, `explore`, `run-shard`, `summarize`, `publish-issue`, or `coverage`)"
+            "missing fuzz subcommand (`list`, `check`, `check-layout`, `explore`, `run-shard`, `summarize`, `publish-issue`, or `coverage`)"
                 .to_owned(),
         );
     };
@@ -40,6 +41,14 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
         }
         "list" => run_list(args),
         "check" => run_check(args),
+        "check-layout" => {
+            let cli = layout::parse_check_layout_args(args)?;
+            if cli.show_help {
+                print_help();
+                return Ok(());
+            }
+            layout::run_check_layout(cli)
+        }
         "explore" => run_explore(args),
         "run-shard" => run_shard(args),
         "summarize" => run_summarize(args),
@@ -60,7 +69,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
             coverage::run_coverage(cli)
         }
         other => Err(format!(
-            "unknown fuzz subcommand `{other}` (expected `list`, `check`, `explore`, `run-shard`, `summarize`, `publish-issue`, or `coverage`)"
+            "unknown fuzz subcommand `{other}` (expected `list`, `check`, `check-layout`, `explore`, `run-shard`, `summarize`, `publish-issue`, or `coverage`)"
         )),
     }
 }
@@ -71,6 +80,7 @@ fn print_help() {
 Usage:
   cargo xtask fuzz list [--fuzz-dir <PATH>]
   cargo xtask fuzz check (--target <NAME> | --all) [--dev] [--fuzz-dir <PATH>]
+  cargo xtask fuzz check-layout [--fuzz-dir <PATH>] [--print-budget]
   cargo xtask fuzz explore --target <NAME> --max-total-time <SECS>
                            [--corpus-dir <PATH>] [--timeout <SECS>]
                            [--rss-limit-mb <MB>] [--max-corpus-bytes <BYTES>]
@@ -96,6 +106,7 @@ Usage:
 Manage standalone nightly cargo-fuzz targets without inline shell glue:
   list           Discover and verify all fuzz targets, committed seeds, and dictionaries
   check          Build target(s) and replay committed seeds (`-runs=0`, validating dicts)
+  check-layout   Enforce fuzz harness placement boundaries and ratchet line budgets
   explore        Run bounded exploration with guardrails and optional persistent corpus
   run-shard      Build, replay, explore, minimize crashes (`tmin`), and merge corpora
   summarize      Aggregate shard JSON reports into Markdown summary and failure issue body
@@ -1037,12 +1048,14 @@ pub(crate) fn discover_targets(fuzz_dir: &Path) -> Result<Vec<String>, String> {
      -> Result<(), String> {
         if let Some(bin_name) = name.take() {
             validate_target_name(&bin_name)?;
-            let expected_path = format!("fuzz_targets/{bin_name}.rs");
+            let expected_file = format!("fuzz_targets/{bin_name}.rs");
+            let expected_dir = format!("fuzz_targets/{bin_name}/main.rs");
             if let Some(actual_path) = path.take()
-                && actual_path != expected_path
+                && actual_path != expected_file
+                && actual_path != expected_dir
             {
                 return Err(format!(
-                    "fuzz target `{bin_name}` has path `{actual_path}` (expected `{expected_path}`)"
+                    "fuzz target `{bin_name}` has path `{actual_path}` (expected `{expected_file}` or `{expected_dir}`)"
                 ));
             }
             if !out.insert(bin_name.clone()) {
@@ -1093,7 +1106,7 @@ pub(crate) fn discover_targets(fuzz_dir: &Path) -> Result<Vec<String>, String> {
         ));
     }
 
-    // Verify no orphaned `fuzz_targets/*.rs` files exist outside `fuzz/Cargo.toml`.
+    // Verify no orphaned `fuzz_targets/*.rs` files or `fuzz_targets/*/` directories exist outside `fuzz/Cargo.toml`.
     let targets_dir = fuzz_dir.join("fuzz_targets");
     let entries = fs::read_dir(&targets_dir)
         .map_err(|err| format!("failed to read `{}`: {err}", targets_dir.display()))?;
@@ -1108,6 +1121,17 @@ pub(crate) fn discover_targets(fuzz_dir: &Path) -> Result<Vec<String>, String> {
             if !manifest_targets.contains(stem) {
                 return Err(format!(
                     "orphaned fuzz target source `{}` is not registered in `{}`",
+                    path.display(),
+                    manifest_path.display()
+                ));
+            }
+        } else if path.is_dir() {
+            let Some(dir_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !manifest_targets.contains(dir_name) {
+                return Err(format!(
+                    "orphaned fuzz target directory `{}` is not registered in `{}`",
                     path.display(),
                     manifest_path.display()
                 ));
@@ -1579,12 +1603,34 @@ pub(crate) fn write_or_append_markdown(path: &Path, content: &str) -> Result<(),
 }
 
 pub(crate) fn verify_target_and_seeds(fuzz_dir: &Path, target: &str) -> Result<PathBuf, String> {
-    let target_src = fuzz_dir.join("fuzz_targets").join(format!("{target}.rs"));
-    if !target_src.is_file() {
-        return Err(format!(
-            "missing fuzz target source `{}`",
-            target_src.display()
-        ));
+    let target_file = fuzz_dir.join("fuzz_targets").join(format!("{target}.rs"));
+    let target_dir = fuzz_dir.join("fuzz_targets").join(target);
+    let target_main = target_dir.join("main.rs");
+
+    match (target_file.is_file(), target_dir.exists()) {
+        (true, true) => {
+            return Err(format!(
+                "ambiguous fuzz target `{target}`: both `{}` and `{}` exist",
+                target_file.display(),
+                target_dir.display()
+            ));
+        }
+        (true, false) => {}
+        (false, true) => {
+            if !target_main.is_file() {
+                return Err(format!(
+                    "missing fuzz target entrypoint `{}`",
+                    target_main.display()
+                ));
+            }
+        }
+        (false, false) => {
+            return Err(format!(
+                "missing fuzz target source `{}` (or `{}`)",
+                target_file.display(),
+                target_main.display()
+            ));
+        }
     }
 
     let seeds_dir = fuzz_dir.join("seeds").join(target);
@@ -2009,6 +2055,74 @@ path = "fuzz_targets/beta.rs"
         fs::write(fuzz_dir.join("fuzz_targets/orphan.rs"), "// orphan").unwrap();
         let err = discover_targets(fuzz_dir).unwrap_err();
         assert!(err.contains("orphaned fuzz target source"));
+        fs::remove_file(fuzz_dir.join("fuzz_targets/orphan.rs")).unwrap();
+
+        // An unregistered target subdirectory must fail discovery.
+        fs::create_dir_all(fuzz_dir.join("fuzz_targets/orphan_dir")).unwrap();
+        let err = discover_targets(fuzz_dir).unwrap_err();
+        assert!(err.contains("orphaned fuzz target directory"));
+        fs::remove_dir_all(fuzz_dir.join("fuzz_targets/orphan_dir")).unwrap();
+    }
+
+    #[test]
+    fn discovers_multifile_targets_and_rejects_ambiguous_or_invalid_paths() {
+        let guard = TempDirGuard::create("discover-multifile").unwrap();
+        let fuzz_dir = guard.path();
+        fs::create_dir_all(fuzz_dir.join("fuzz_targets/multi")).unwrap();
+        fs::create_dir_all(fuzz_dir.join("seeds/multi")).unwrap();
+        fs::create_dir_all(fuzz_dir.join("dicts")).unwrap();
+        fs::write(
+            fuzz_dir.join("Cargo.toml"),
+            r#"
+[package]
+name = "demo-fuzz"
+version = "0.0.0"
+
+[[bin]]
+name = "multi"
+path = "fuzz_targets/multi/main.rs"
+"#,
+        )
+        .unwrap();
+        fs::write(fuzz_dir.join("fuzz_targets/multi/main.rs"), "// main").unwrap();
+        fs::write(fuzz_dir.join("fuzz_targets/multi/helper.rs"), "// helper").unwrap();
+        fs::write(fuzz_dir.join("seeds/multi/01.bin"), "seed").unwrap();
+        fs::write(fuzz_dir.join("dicts/multi.dict"), "\"seed\"\n").unwrap();
+
+        let targets = discover_targets(fuzz_dir).unwrap();
+        assert_eq!(targets, vec!["multi"]);
+
+        // Having both `<target>.rs` and `<target>/` is ambiguous and must fail.
+        fs::write(fuzz_dir.join("fuzz_targets/multi.rs"), "// dup").unwrap();
+        let err = discover_targets(fuzz_dir).unwrap_err();
+        assert!(err.contains("ambiguous fuzz target"), "{err}");
+        fs::remove_file(fuzz_dir.join("fuzz_targets/multi.rs")).unwrap();
+
+        // Missing `main.rs` inside target directory must fail.
+        fs::remove_file(fuzz_dir.join("fuzz_targets/multi/main.rs")).unwrap();
+        let err = discover_targets(fuzz_dir).unwrap_err();
+        assert!(err.contains("missing fuzz target entrypoint"), "{err}");
+        fs::write(fuzz_dir.join("fuzz_targets/multi/main.rs"), "// main").unwrap();
+
+        // Invalid `path` in Cargo.toml must fail.
+        fs::write(
+            fuzz_dir.join("Cargo.toml"),
+            r#"
+[package]
+name = "demo-fuzz"
+version = "0.0.0"
+
+[[bin]]
+name = "multi"
+path = "fuzz_targets/multi/wrong.rs"
+"#,
+        )
+        .unwrap();
+        let err = discover_targets(fuzz_dir).unwrap_err();
+        assert!(
+            err.contains("expected `fuzz_targets/multi.rs` or `fuzz_targets/multi/main.rs`"),
+            "{err}"
+        );
     }
 
     #[test]
