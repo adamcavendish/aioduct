@@ -1812,7 +1812,10 @@ impl<B: 'static> ConnectionPool<B> {
         }
     }
 
-    #[cfg(any(all(test, feature = "tokio"), feature = "__fuzz"))]
+    #[cfg(any(
+        all(test, any(feature = "tokio", feature = "smol", feature = "compio")),
+        feature = "__fuzz"
+    ))]
     fn prune_expired(
         inner: &mut PoolInner<B>,
         counters: &PoolCounters,
@@ -2070,7 +2073,7 @@ pub(super) mod fuzz_mock {
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
 mod tests_tokio;
 
 #[cfg(all(test, feature = "smol"))]

@@ -24,7 +24,7 @@ impl Pair {
 
     fn with_first_member(cap: usize) -> Self {
         let (a, b) = peer_sockets().unwrap();
-        let peer = |socket| endpoint_on::<TokioRuntime>(socket, 16, 2, None);
+        let peer = |socket| endpoint_on::<DevPollRuntime>(socket, 16, 2, None);
         let service = Service::with_peer(cap, 2, peer(a));
         let backup = peer(b);
         let b = Member {
@@ -58,7 +58,7 @@ impl Pair {
     ) -> Result<Option<H3Acquisition>, AioductError> {
         let service = &self.service;
         let admission =
-            balanced::<TokioRuntime, _>(service.pool(), &service.key, AddressFamily::Any, reuse)
+            balanced::<DevPollRuntime, _>(service.pool(), &service.key, AddressFamily::Any, reuse)
                 .await?;
         assert_eq!(address(&admission), self.b.address);
         self.connect(
@@ -88,7 +88,7 @@ impl Pair {
         let TcpAdmission::Dial(mut dials, mut active) = admission else {
             panic!("expected a reserved dial")
         };
-        let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
+        let result = h3_transport::connect_h3_addrs::<DevPollRuntime>(
             endpoints,
             &mut dials,
             &mut active,
@@ -161,7 +161,8 @@ impl Pair {
         on_quic_complete: impl FnOnce() + Send,
     ) -> Result<Option<Connection>, AioductError> {
         let service = &self.service;
-        let admission = acquire::<TokioRuntime, _>(service.pool(), &service.key, service.a).await?;
+        let admission =
+            acquire::<DevPollRuntime, _>(service.pool(), &service.key, service.a).await?;
         // The selected member leads, independently of resolver order.
         let addresses = [self.b.address, service.a.address];
         Ok(self
@@ -297,7 +298,7 @@ async fn tokio_h3_cancelled_fifo_waiter_leaves_the_backup_eligible_at_cap_one() 
     };
     pair.publish_both();
     let addresses = [service.a.address, pair.b.address];
-    let dial = h3_transport::connect_h3_addrs::<TokioRuntime>(
+    let dial = h3_transport::connect_h3_addrs::<DevPollRuntime>(
         pair.endpoints(),
         &mut dials,
         &mut active,
@@ -404,8 +405,8 @@ async fn tokio_h3_crypto_error_aborts_the_race_with_another_peer_pending() {
         // Use the normal verifier against the self-signed test peer.
         let tls = RustlsConnector::with_webpki_roots();
         let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
-        let endpoints = Endpoints::new_with::<TokioRuntime>(
-            crate::clock::LazyMonoClock::for_runtime::<TokioRuntime>(),
+        let endpoints = Endpoints::new_with::<DevPollRuntime>(
+            crate::clock::LazyMonoClock::for_runtime::<DevPollRuntime>(),
             tls.config().clone(),
             crate::h3_transport::UdpBindOptions::from_local(None),
             cap != 0,
@@ -494,8 +495,8 @@ async fn tokio_h3_incompatible_family_releases_the_only_slot_for_a_compatible_me
     pool.publish_members(&key.origin, &[v6, service.a]);
     let tls = RustlsConnector::danger_accept_invalid_certs();
     let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
-    let endpoints = Endpoints::new_with::<TokioRuntime>(
-        crate::clock::LazyMonoClock::for_runtime::<TokioRuntime>(),
+    let endpoints = Endpoints::new_with::<DevPollRuntime>(
+        crate::clock::LazyMonoClock::for_runtime::<DevPollRuntime>(),
         tls.config().clone(),
         crate::h3_transport::UdpBindOptions::from_local(Some(Ipv4Addr::LOCALHOST.into())),
         /* finite */ true,
@@ -505,7 +506,7 @@ async fn tokio_h3_incompatible_family_releases_the_only_slot_for_a_compatible_me
     )
     .unwrap();
     let addrs = [v6.address, service.a.address];
-    let dial = h3_transport::connect_h3_addrs::<TokioRuntime>(
+    let dial = h3_transport::connect_h3_addrs::<DevPollRuntime>(
         &endpoints,
         &mut dials,
         &mut active,
@@ -575,7 +576,7 @@ async fn tokio_h3_withdrawal_from_attempt_observer_cancels_before_transport_poll
     let service = &pair.service;
     let pool = service.pool();
     let TcpAdmission::Dial(mut dials, mut active) =
-        acquire::<TokioRuntime, _>(pool, &service.key, service.a)
+        acquire::<DevPollRuntime, _>(pool, &service.key, service.a)
             .await
             .unwrap()
     else {
@@ -586,7 +587,7 @@ async fn tokio_h3_withdrawal_from_attempt_observer_cancels_before_transport_poll
         cancelled: AtomicU32::new(0),
     };
     let result = dials
-        .race_quic::<TokioRuntime, (), _>(
+        .race_quic::<DevPollRuntime, (), _>(
             &mut active,
             &[service.a.address, pair.b.address],
             || true,
@@ -673,7 +674,7 @@ async fn tokio_h3_cold_refusal_claims_an_existing_warm_sender() {
 async fn tokio_managed_h3_expired_dial_cannot_start_a_backup() {
     let pair = Pair::new(2);
     let service = &pair.service;
-    let admission = acquire::<TokioRuntime, _>(service.pool(), &service.key, service.a)
+    let admission = acquire::<DevPollRuntime, _>(service.pool(), &service.key, service.a)
         .await
         .unwrap();
     let (deadline, expire) = dial_deadline();
@@ -762,7 +763,7 @@ async fn tokio_h3_losing_the_warm_alternative_unblocks_a_staggered_cold_backup()
         };
         pool.publish_members(&service.key.origin, &[service.a, pair.b, c]);
         let addresses = [service.a.address, pair.b.address, c.address];
-        let race = dials.race_quic::<TokioRuntime, (), _>(
+        let race = dials.race_quic::<DevPollRuntime, (), _>(
             &mut active,
             &addresses,
             || true,
@@ -959,8 +960,8 @@ async fn tokio_h3_certificate_failure_never_falls_back_to_a_warm_sender() {
     let (pair, _warm, _peer) = Pair::with_warm_first(2).await;
     let tls = RustlsConnector::with_webpki_roots();
     let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
-    let endpoints = Endpoints::new_with::<TokioRuntime>(
-        crate::clock::LazyMonoClock::for_runtime::<TokioRuntime>(),
+    let endpoints = Endpoints::new_with::<DevPollRuntime>(
+        crate::clock::LazyMonoClock::for_runtime::<DevPollRuntime>(),
         tls.config().clone(),
         crate::h3_transport::UdpBindOptions::from_local(None),
         /* finite */ true,
@@ -1038,8 +1039,8 @@ async fn tokio_h3_incompatible_first_family_can_still_claim_the_only_warm_sender
     assert_eq!(dials.member_address(), Some(v6.address));
     let tls = RustlsConnector::danger_accept_invalid_certs();
     let config = Http3Config::new().initial_rtt(Duration::from_millis(10));
-    let endpoints = Endpoints::new_with::<TokioRuntime>(
-        crate::clock::LazyMonoClock::for_runtime::<TokioRuntime>(),
+    let endpoints = Endpoints::new_with::<DevPollRuntime>(
+        crate::clock::LazyMonoClock::for_runtime::<DevPollRuntime>(),
         tls.config().clone(),
         crate::h3_transport::UdpBindOptions::from_local(Some(Ipv4Addr::LOCALHOST.into())),
         /* finite */ true,
@@ -1048,7 +1049,7 @@ async fn tokio_h3_incompatible_first_family_can_still_claim_the_only_warm_sender
         false,
     )
     .unwrap();
-    let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
+    let result = h3_transport::connect_h3_addrs::<DevPollRuntime>(
         &endpoints,
         &mut dials,
         &mut active,

@@ -170,7 +170,6 @@ pub(super) fn expire_lifetime_now<B: 'static>(pool: &ConnectionPool<B>) {
 
 /// Backdate H1 physical/cached `idle_since` timestamps past `pool_idle_timeout`
 /// and wake the real reaper so idle eviction runs immediately.
-#[cfg(feature = "tokio")]
 pub(super) fn expire_idle_now<B: 'static>(pool: &ConnectionPool<B>) {
     let mut effects = super::Effects::default();
     {
@@ -341,16 +340,14 @@ public_client_case!(
     get
 );
 
-#[cfg(feature = "tokio")]
 async fn check_delayed_h1_disposal(upgrade: bool) {
-    use crate::runtime::TokioRuntime;
-    use crate::runtime::tokio_rt::TokioIo;
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpStream};
 
     #[derive(Clone)]
     struct RetainSocket(Arc<Mutex<Option<oneshot::Sender<Cleanup>>>>);
 
     impl ConnectorSend for RetainSocket {
-        type Stream = TokioIo<tokio::net::TcpStream>;
+        type Stream = DevTcpStream;
 
         async fn connect(
             &self,
@@ -362,7 +359,7 @@ async fn check_delayed_h1_disposal(upgrade: bool) {
             let stream = tokio::net::TcpStream::from_std(socket)?;
             let send = self.0.lock().unwrap().take().expect("only one dial");
             assert!(send.send((retained, lifetime)).is_ok());
-            Ok(TokioIo::new(stream))
+            Ok(DevTcpStream::new(stream))
         }
     }
 
@@ -373,7 +370,7 @@ async fn check_delayed_h1_disposal(upgrade: bool) {
             &[hyper::OK]
         });
         let (send, cleanup) = oneshot::channel();
-        let client = crate::HttpEngine::<TokioRuntime, _>::builder_with_connector(RetainSocket(
+        let client = crate::HttpEngine::<DevPollRuntime, _>::builder_with_connector(RetainSocket(
             Arc::new(Mutex::new(Some(send))),
         ))
         .resolve_to_addrs("pool.test", &[address])
@@ -387,8 +384,10 @@ async fn check_delayed_h1_disposal(upgrade: bool) {
             Some(response.upgrade().await.unwrap().into_inner())
         } else {
             assert_eq!(request.send().await.unwrap().text().await.unwrap(), "ok");
-            until::<TokioRuntime>(|| !pool.inner.lock().unwrap().physical.lock().cached.is_empty())
-                .await;
+            until::<DevPollRuntime>(|| {
+                !pool.inner.lock().unwrap().physical.lock().cached.is_empty()
+            })
+            .await;
             None
         };
         let (socket, mut lifetime) = cleanup.await.unwrap();
@@ -416,7 +415,7 @@ async fn check_delayed_h1_disposal(upgrade: bool) {
         server.join().unwrap(); // The peer observed EOF, but the receipt is still outstanding.
         assert_eq!(charged(&physical), 1);
         lifetime.finish(Ok(()));
-        until::<TokioRuntime>(|| charged(&physical) == 0).await;
+        until::<DevPollRuntime>(|| charged(&physical) == 0).await;
         assert!(pool.reserve_tcp(&key).is_ok());
         drop(retained);
     })
@@ -424,13 +423,11 @@ async fn check_delayed_h1_disposal(upgrade: bool) {
     .expect("H1 retirement stalled");
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn idle_eviction_keeps_the_slot_until_the_connector_confirms_disposal() {
     check_delayed_h1_disposal(false).await;
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn retained_h1_upgrade_waits_for_connector_disposal_after_peer_eof() {
     check_delayed_h1_disposal(true).await;

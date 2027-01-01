@@ -719,11 +719,12 @@ peer_credit_case!(
     forward
 );
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn waiting_for_peer_credit_alone_never_expands_the_pool() {
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+
     let mut peer = peer(1).await;
-    let client = crate::TokioClient::builder()
+    let client = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
         .pool_http2_expand_to(4)
         .timeout(Duration::from_secs(4))
         .build()

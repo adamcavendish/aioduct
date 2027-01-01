@@ -522,26 +522,48 @@ mixed!(
     CompioClient
 );
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_h2_connect_claim_or_convert() {
-    use crate::runtime::{TokioRuntime, tokio_rt::TcpConnector};
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
     use http_body_util::Full;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use std::future::poll_fn;
+    use std::pin::Pin;
 
     let (opened, mut tunnels) = tokio::sync::mpsc::unbounded_channel();
     let (addr, cert, _) = aioduct_test_server::tls::tls_h2_server_with(move |mut req| {
         let opened = opened.clone();
         async move {
             tokio::spawn(async move {
-                let io = ::hyper::upgrade::on(&mut req).await.unwrap();
-                let mut io = crate::Upgraded::from(io);
+                let mut io = ::hyper::upgrade::on(&mut req).await.unwrap();
                 let (closed, peer_closed) = oneshot::channel();
                 opened.send(peer_closed).unwrap();
-                let mut byte = [0];
-                while io.read_exact(&mut byte).await.is_ok() {
-                    io.write_all(&byte).await.unwrap();
-                    io.flush().await.unwrap();
+                loop {
+                    let mut byte = [0];
+                    let mut read = ::hyper::rt::ReadBuf::new(&mut byte);
+                    if poll_fn(|cx| {
+                        ::hyper::rt::Read::poll_read(Pin::new(&mut io), cx, read.unfilled())
+                    })
+                    .await
+                    .is_err()
+                        || read.filled().is_empty()
+                    {
+                        break;
+                    }
+                    let mut written = 0;
+                    while written < read.filled().len() {
+                        written += poll_fn(|cx| {
+                            ::hyper::rt::Write::poll_write(
+                                Pin::new(&mut io),
+                                cx,
+                                &read.filled()[written..],
+                            )
+                        })
+                        .await
+                        .unwrap();
+                    }
+                    poll_fn(|cx| ::hyper::rt::Write::poll_flush(Pin::new(&mut io), cx))
+                        .await
+                        .unwrap();
                 }
                 let _ = closed.send(());
             });
@@ -554,7 +576,7 @@ async fn tokio_h2_connect_claim_or_convert() {
         (Duration::from_secs(2), true),
         (Duration::from_secs(2), false),
     ] {
-        let builder = crate::HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        let builder = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
             .tls(crate::tls::RustlsConnector::new(make_client_config(&cert)))
             .resolve_to_addrs("localhost", &[addr])
             .pool_max_connections_per_key(1)

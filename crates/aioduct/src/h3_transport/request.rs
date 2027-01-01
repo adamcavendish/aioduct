@@ -288,7 +288,12 @@ impl<R: RuntimeLocal> H3RequestMode<R> for LocalMode {
     }
 }
 
-#[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    test,
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 pub(crate) fn send_on_h3<R>(
     connection: &mut super::H3Connection<BoxBodySend>,
     request: Request<BoxBodySend>,

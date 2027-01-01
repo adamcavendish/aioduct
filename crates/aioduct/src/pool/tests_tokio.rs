@@ -1,7 +1,8 @@
+use aioduct_test_server::TokioIo;
+
 use super::*;
 use crate::body::BoxBodySend;
-use crate::runtime::TokioRuntime;
-use crate::runtime::tokio_rt::TokioIo;
+use crate::runtime::test_runtime::DevPollRuntime;
 
 /// Helper: perform an HTTP/1.1 handshake over a duplex stream and return
 /// the resulting `PooledConnection`.
@@ -92,7 +93,7 @@ async fn checkout_with_different_key_returns_none() {
 #[cfg(all(feature = "http3", feature = "rustls"))]
 #[tokio::test]
 async fn version_fallback_rechecks_h1_returned_between_lookup_and_admission() {
-    use crate::runtime::tokio_rt::TcpConnector;
+    use crate::runtime::test_runtime::DevTcpConnector;
 
     let (addr, _, tcp) = aioduct_test_server::tls::tls_h1_server(&[b"http/1.1"]).await;
     let url = format!("https://{addr}/");
@@ -102,7 +103,7 @@ async fn version_fallback_rechecks_h1_returned_between_lookup_and_admission() {
         ..auto.clone()
     };
     for wait in [Duration::ZERO, Duration::from_secs(1)] {
-        let client = crate::HttpEngine::<TokioRuntime, TcpConnector>::builder()
+        let client = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
             .pool_max_connections_per_key(1)
             .pool_connection_wait_timeout(wait)
@@ -123,7 +124,7 @@ async fn version_fallback_rechecks_h1_returned_between_lookup_and_admission() {
         .await
         .unwrap();
         let admitted = pool
-            .acquire_tcp::<TokioRuntime>(
+            .acquire_tcp::<DevPollRuntime>(
                 &h1,
                 TcpReuse::Http1Fallback(&auto),
                 &mut crate::client::AttemptTimeouts::with_clock(pool.clock(), None, None)
@@ -200,7 +201,7 @@ async fn checkin_checkout_is_lifo() {
 
 #[tokio::test]
 async fn checkout_expired_connection_returns_none() {
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_millis(50));
@@ -219,7 +220,7 @@ async fn checkout_expired_connection_returns_none() {
 
 #[tokio::test]
 async fn checkout_connection_past_max_lifetime_returns_none() {
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
@@ -239,7 +240,7 @@ async fn checkout_connection_past_max_lifetime_returns_none() {
 
 #[tokio::test]
 async fn checkin_connection_past_max_lifetime_drops_it() {
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
@@ -289,7 +290,7 @@ pub(super) async fn make_h2_conn() -> PooledConnection<BoxBodySend> {
         use hyper::server::conn::http2::Builder;
         use hyper::service::service_fn;
         let io = TokioIo::new(server_io);
-        let _ = Builder::new(crate::runtime::executor::poll_executor::<TokioRuntime>())
+        let _ = Builder::new(crate::runtime::executor::poll_executor::<DevPollRuntime>())
             .serve_connection(
                 io,
                 service_fn(|_req| async {
@@ -303,7 +304,7 @@ pub(super) async fn make_h2_conn() -> PooledConnection<BoxBodySend> {
 
     let io = TokioIo::new(client_io);
     let (sender, conn) =
-        crate::h2_transport::handshake::<TokioRuntime, _, crate::pool::H2Body<BoxBodySend>>(
+        crate::h2_transport::handshake::<DevPollRuntime, _, crate::pool::H2Body<BoxBodySend>>(
             io, None,
         );
 
@@ -778,7 +779,7 @@ async fn make_h2_conn_with_shutdown() -> (
         use hyper::server::conn::http2::Builder;
         use hyper::service::service_fn;
         let io = TokioIo::new(server_io);
-        let conn = Builder::new(crate::runtime::executor::poll_executor::<TokioRuntime>())
+        let conn = Builder::new(crate::runtime::executor::poll_executor::<DevPollRuntime>())
             .serve_connection(
                 io,
                 service_fn(|_req| async {
@@ -795,7 +796,7 @@ async fn make_h2_conn_with_shutdown() -> (
 
     let io = TokioIo::new(client_io);
     let (sender, conn) =
-        crate::h2_transport::handshake::<TokioRuntime, _, crate::pool::H2Body<BoxBodySend>>(
+        crate::h2_transport::handshake::<DevPollRuntime, _, crate::pool::H2Body<BoxBodySend>>(
             io, None,
         );
 
@@ -1043,14 +1044,14 @@ async fn checkout_coalesced_last_connection_in_queue_triggers_removal() {
 
 #[tokio::test]
 async fn ensure_reaper_local_removes_expired() {
-    // Use TokioRuntime as RuntimeLocal (it implements RuntimeLocal via spawn_local)
-    // Actually TokioRuntime implements RuntimePoll, not RuntimeLocal.
+    // Use DevPollRuntime as RuntimeLocal (it implements RuntimeLocal via spawn_local)
+    // Actually DevPollRuntime implements RuntimePoll, not RuntimeLocal.
     // The local reaper is tested in tests_compio.rs. Let's just verify the
     // send-path reaper cleans the SAN index properly.
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .with_max_idle_per_host(1)
         .with_idle_timeout(Duration::from_millis(50));
-    pool.ensure_reaper::<TokioRuntime>();
+    pool.ensure_reaper::<DevPollRuntime>();
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h2_conn().await;
@@ -1201,10 +1202,10 @@ async fn h1_certificate_names_never_enter_the_coalescing_index() {
 async fn reaper_loop_runs_multiple_cycles() {
     // Verify the reaper can run multiple cycles and correctly clean up connections
     // added at different times.
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .with_max_idle_per_host(4)
         .with_idle_timeout(Duration::from_millis(30));
-    pool.ensure_reaper::<TokioRuntime>();
+    pool.ensure_reaper::<DevPollRuntime>();
     let k = key("reaper-multi.example.com:80");
 
     // Add first connection
@@ -1234,10 +1235,10 @@ async fn reaper_loop_runs_multiple_cycles() {
 
 #[tokio::test]
 async fn reaper_cleans_san_index_keys_not_in_idle() {
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .with_max_idle_per_host(4)
         .with_idle_timeout(Duration::from_millis(30));
-    pool.ensure_reaper::<TokioRuntime>();
+    pool.ensure_reaper::<DevPollRuntime>();
     let k = key_https("reaper-san.example.com:443");
 
     let mut conn = make_h2_conn().await;
@@ -1353,9 +1354,9 @@ mod max_active_per_host;
 
 #[test]
 fn tokio_discovery_waiter_stats_exclude_expired_tickets_before_their_owner_resumes() {
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .without_reaper()
-        .with_tcp_wait(None, 1, 2, ConnectionPool::ensure_reaper::<TokioRuntime>)
+        .with_tcp_wait(None, 1, 2, ConnectionPool::ensure_reaper::<DevPollRuntime>)
         .unwrap();
     let _active = pool.wait_for_discovery(key("infer.test:80"), None).unwrap();
     let _expired = pool
@@ -1370,10 +1371,10 @@ fn tokio_discovery_waiter_stats_exclude_expired_tickets_before_their_owner_resum
 
 #[tokio::test]
 async fn tokio_discovery_activity_counts_only_unexpired_direct_connections_of_this_origin() {
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .without_reaper()
         .with_idle_timeout(Duration::from_secs(10))
-        .with_tcp_wait(None, 1, 2, ConnectionPool::ensure_reaper::<TokioRuntime>)
+        .with_tcp_wait(None, 1, 2, ConnectionPool::ensure_reaper::<DevPollRuntime>)
         .unwrap();
     let cached = pool.discovery_activity();
     let k = key("infer.test:80");

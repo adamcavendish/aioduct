@@ -216,7 +216,10 @@ impl<T> Scheduler<T> {
 
 pub(in crate::pool::scheduler) enum FailureSource {
     Candidate(PhysicalId),
-    #[cfg(any(all(test, feature = "tokio"), feature = "__fuzz"))]
+    #[cfg(any(
+        all(test, any(feature = "tokio", feature = "smol", feature = "compio")),
+        feature = "__fuzz"
+    ))]
     Member(PoolMember),
 }
 
@@ -239,7 +242,10 @@ impl<B> Scheduler<PooledConnection<B>> {
                     .get(&id)
                     .filter(|record| !record.withdrawn)
                     .and_then(|record| record.member),
-                #[cfg(any(all(test, feature = "tokio"), feature = "__fuzz"))]
+                #[cfg(any(
+                    all(test, any(feature = "tokio", feature = "smol", feature = "compio")),
+                    feature = "__fuzz"
+                ))]
                 FailureSource::Member(member) => Some(member),
             };
             if let Some(member) = member

@@ -1,7 +1,7 @@
 use super::*;
 use crate::connector::{ConnectInfo, ConnectorService};
-use crate::runtime::tokio_rt::TcpConnector;
-use crate::runtime::{ConnectorSend, TokioRuntime, TransportLifetime};
+use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+use crate::runtime::{ConnectorSend, TransportLifetime};
 use std::io;
 use std::net::SocketAddr;
 use tokio::sync::Notify;
@@ -40,7 +40,8 @@ async fn timeout_before_base_revokes_a_ticket_retained_by_middleware() {
         base,
         retained: retained.clone(),
     });
-    let service = crate::connector::apply_layer_send::<TokioRuntime, _, _>(TcpConnector, layer);
+    let service =
+        crate::connector::apply_layer_send::<DevPollRuntime, _, _>(DevTcpConnector, layer);
     let wait = service.connect(ConnectInfo::new(
         http::Uri::from_static("http://example.test"),
         addr,
@@ -57,7 +58,7 @@ async fn timeout_before_base_revokes_a_ticket_retained_by_middleware() {
     completion.tasks_disposed().await;
     assert_eq!(charged(&pool), 0);
     let late = retained.lock().unwrap().take().unwrap();
-    let mut base = ConnectorService::<TokioRuntime, _>::new(TcpConnector);
+    let mut base = ConnectorService::<DevPollRuntime, _>::new(DevTcpConnector);
     assert_eq!(
         base.call(late).await.err().unwrap().kind(),
         io::ErrorKind::Interrupted
@@ -79,7 +80,7 @@ struct Signals {
 struct DelayedCleanup(Arc<Signals>);
 
 impl ConnectorSend for DelayedCleanup {
-    type Stream = <TcpConnector as ConnectorSend>::Stream;
+    type Stream = <DevTcpConnector as ConnectorSend>::Stream;
     async fn connect(
         &self,
         addr: SocketAddr,
@@ -142,7 +143,7 @@ async fn inner_timeout_after_base_start_keeps_slot_through_failed_dial_cleanup()
             base,
             signals: signals.clone(),
         });
-        let service = crate::connector::apply_layer_send::<TokioRuntime, _, _>(
+        let service = crate::connector::apply_layer_send::<DevPollRuntime, _, _>(
             DelayedCleanup(signals.clone()),
             layer,
         );

@@ -51,7 +51,7 @@ pub(super) fn poll_across_cutoff(
 }
 
 pub(super) async fn next(pool: &Pool, key: &PoolKey) -> TcpAdmission<BoxBodySend> {
-    balanced::<TokioRuntime, _>(pool, key, AddressFamily::Any, /* reuse */ true)
+    balanced::<DevPollRuntime, _>(pool, key, AddressFamily::Any, /* reuse */ true)
         .await
         .unwrap()
 }
@@ -342,7 +342,7 @@ async fn tokio_balanced_h1_followers_require_the_same_member_generation() {
 
 #[tokio::test(start_paused = true)]
 async fn tokio_balanced_checkout_retires_expired_h1_before_the_reaper_runs() {
-    let pool = Pool::for_runtime::<TokioRuntime>()
+    let pool = Pool::for_runtime::<DevPollRuntime>()
         .with_idle_timeout(Duration::from_secs(10))
         .with_max_active_per_host(NonZeroUsize::new(1))
         .with_tcp_wait(None, 1, 8, |_| {})
@@ -357,7 +357,7 @@ async fn tokio_balanced_checkout_retires_expired_h1_before_the_reaper_runs() {
 
     // Closing requests disposal. The physical slot stays charged until confirmed.
     let result =
-        balanced::<TokioRuntime, _>(&pool, &key, AddressFamily::Any, /* reuse */ true).await;
+        balanced::<DevPollRuntime, _>(&pool, &key, AddressFamily::Any, /* reuse */ true).await;
     assert!(matches!(
         result,
         Err(AioductError::PoolLimit {
@@ -553,7 +553,7 @@ async fn tokio_balanced_fresh_h2_publication_revokes_a_dial_at_the_member_limit(
     let key = key();
     pool.publish_members(&key.origin, &[member(1, 1)]);
     let fresh =
-        balanced::<TokioRuntime, _>(&pool, &key, AddressFamily::Any, /* reuse */ false)
+        balanced::<DevPollRuntime, _>(&pool, &key, AddressFamily::Any, /* reuse */ false)
             .await
             .unwrap();
     let first = next(&pool, &key).await;
@@ -595,7 +595,7 @@ async fn tokio_balanced_fallback_dial_yields_to_preferred_credit_before_claim() 
         let held = establish(&pool, &key, preferred, make_h2_conn().await).await;
         let first = next(&pool, &key).await;
         assert_eq!(address(&first), fallback.address);
-        let mut waiting = Box::pin(balanced::<TokioRuntime, _>(
+        let mut waiting = Box::pin(balanced::<DevPollRuntime, _>(
             &pool, &key, family, /* reuse */ true,
         ));
         assert!(poll(&mut waiting).is_pending());
@@ -627,7 +627,7 @@ async fn tokio_balanced_fallback_expansion_prefers_restored_primary_credit() {
     let fallback = establish(&pool, &key, b, make_h2_conn().await).await;
     let dial = next(&pool, &key).await;
     assert_eq!(address(&dial), b.address);
-    let mut waiting = Box::pin(balanced::<TokioRuntime, _>(
+    let mut waiting = Box::pin(balanced::<DevPollRuntime, _>(
         &pool,
         &key,
         AddressFamily::PreferIpv4,
@@ -664,7 +664,7 @@ async fn tokio_balanced_family_fallback_reuses_credit_before_a_cold_dial() {
     let _other = reuse(&pool, &key, a).await;
     let _second = establish(&pool, &key, b, make_h2_conn().await).await;
     let preferred = || {
-        balanced::<TokioRuntime, _>(
+        balanced::<DevPollRuntime, _>(
             &pool,
             &key,
             AddressFamily::PreferIpv4,
@@ -772,7 +772,7 @@ async fn tokio_simultaneous_h1_expiry_returns_all_offers_before_reselection() {
     let (a, b, c) = (member(1, 1), member(2, 2), member(3, 3));
     pool.publish_members(&key.origin, &[a, b]);
     let first = establish(&pool, &key, a, make_h1_conn().await).await;
-    let second = acquire::<TokioRuntime, _>(&pool, &key, b).await.unwrap();
+    let second = acquire::<DevPollRuntime, _>(&pool, &key, b).await.unwrap();
     let mut older = Box::pin(next(&pool, &key));
     let mut younger = Box::pin(next(&pool, &key));
     assert!(poll(&mut older).is_pending() && poll(&mut younger).is_pending());

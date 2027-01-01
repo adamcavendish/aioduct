@@ -503,7 +503,7 @@ impl<B> PooledConnection<B> {
         }
     }
 
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     pub(crate) fn active_multiplex_streams(&self) -> Option<usize> {
         self.active_streams
             .as_ref()

@@ -725,7 +725,10 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         }
     }
 
-    #[cfg(any(all(test, feature = "tokio"), feature = "__fuzz"))]
+    #[cfg(any(
+        all(test, any(feature = "tokio", feature = "smol", feature = "compio")),
+        feature = "__fuzz"
+    ))]
     pub(in crate::pool) fn prune_expired(
         &self,
         now: MonoTime,

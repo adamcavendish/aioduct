@@ -1181,7 +1181,7 @@ pub(crate) mod fuzz_harness {
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
 mod tests {
     #[cfg(feature = "rustls")]
     use std::num::NonZeroUsize;
@@ -1348,16 +1348,16 @@ mod tests {
     #[cfg(feature = "rustls")]
     #[tokio::test]
     async fn queued_alias_survives_certificate_failure_and_preclaim_withdrawal() {
-        use crate::runtime::TokioRuntime;
+        use crate::runtime::test_runtime::DevPollRuntime;
         let one = NonZeroUsize::new(1).unwrap();
-        let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+        let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
             .with_max_active_per_host(Some(one))
             .with_max_active_streams_per_connection(Some(one))
             .with_tcp_wait(
                 Some(Duration::from_secs(2)),
                 1,
                 4,
-                ConnectionPool::ensure_reaper::<TokioRuntime>,
+                ConnectionPool::ensure_reaper::<DevPollRuntime>,
             )
             .unwrap();
         let owner = key("a.example");
@@ -1383,7 +1383,7 @@ mod tests {
         let mut older_deadline =
             crate::client::AttemptTimeouts::with_clock(pool.clock(), None, None).start_connection();
         let mut younger_deadline = older_deadline;
-        let mut older = Box::pin(pool.acquire_routed::<TokioRuntime>(
+        let mut older = Box::pin(pool.acquire_routed::<DevPollRuntime>(
             &invalid,
             true,
             &mut older_deadline,
@@ -1391,7 +1391,7 @@ mod tests {
             None,
             admission(&invalid),
         ));
-        let mut younger = Box::pin(pool.acquire_routed::<TokioRuntime>(
+        let mut younger = Box::pin(pool.acquire_routed::<DevPollRuntime>(
             &valid,
             true,
             &mut younger_deadline,
@@ -1403,7 +1403,7 @@ mod tests {
         assert!(futures_util::poll!(&mut younger).is_pending());
 
         let (dials, _active) = pool.reserve_tcp(&owner).unwrap();
-        let (candidate, _ticket, _completion) = dials.start::<TokioRuntime>().await.unwrap();
+        let (candidate, _ticket, _completion) = dials.start::<DevPollRuntime>().await.unwrap();
         let mut conn = super::super::tests_tokio::make_h2_conn().await;
         conn.task_group = Some(candidate.group());
         candidate.attach(&mut conn);
@@ -1428,7 +1428,7 @@ mod tests {
         }
         let mut next_deadline =
             crate::client::AttemptTimeouts::with_clock(pool.clock(), None, None).start_connection();
-        let mut next = Box::pin(pool.acquire_routed::<TokioRuntime>(
+        let mut next = Box::pin(pool.acquire_routed::<DevPollRuntime>(
             &valid,
             true,
             &mut next_deadline,

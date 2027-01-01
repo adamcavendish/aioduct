@@ -1,29 +1,22 @@
 //! A response larger than the stream window stays open until the caller reads it.
 use std::future::ready;
 use std::pin::pin;
-#[cfg(feature = "tokio")]
 use std::task::{Context, Waker};
-#[cfg(any(feature = "tokio", feature = "compio"))]
 use std::time::Instant;
 
 use aioduct_test_server::ConnectionCounter;
 use aioduct_test_server::h1::h1_server_with;
 use bytes::Bytes;
-#[cfg(feature = "tokio")]
 use futures_util::FutureExt;
-#[cfg(any(feature = "tokio", feature = "compio"))]
 use http::Version;
 use http::{Request, Uri, header::HOST};
 use http_body_util::{Empty, Full};
-#[cfg(feature = "tokio")]
 use tokio::io::AsyncReadExt;
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-#[cfg(feature = "tokio")]
 use tokio::sync::Notify;
 use tokio::sync::watch;
 
-#[cfg(feature = "tokio")]
 use super::super::WakeCount;
 use super::super::poll;
 use super::*;
@@ -33,14 +26,14 @@ use crate::error::PoolLimitKind;
 use crate::pool::ProtocolHint;
 #[cfg(feature = "compio")]
 use crate::runtime::CompioRuntime;
-#[cfg(feature = "tokio")]
-use crate::runtime::{TokioRuntime, tokio_rt::TcpConnector};
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+#[cfg(feature = "rustls")]
 use crate::tls::Certificate;
 #[cfg(feature = "rustls")]
 use crate::tls::RustlsConnector;
-#[cfg(feature = "tokio")]
-use crate::{AioductError, HttpEngine, Response, TokioClient};
+use crate::{AioductError, HttpEngine, Response};
+
+type TestClient = HttpEngine<DevPollRuntime, DevTcpConnector>;
 
 const BODY_LEN: usize = 128 * 1024;
 
@@ -478,12 +471,11 @@ test_routes!(
     forward
 );
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn default_waits_for_the_first_exchange_even_with_spare_physical_slots() {
     for cap in [0, 4] {
         let (addr, counter) = aioduct_test_server::h2::h2_server_with(respond).await;
-        let client = crate::TokioClient::builder()
+        let client = TestClient::builder()
             .pool_max_connections_per_key(cap)
             .pool_max_in_flight_requests_per_connection(1)
             .http2_initial_stream_window_size(1024)
@@ -511,11 +503,10 @@ async fn default_waits_for_the_first_exchange_even_with_spare_physical_slots() {
     }
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn explicit_expansion_allows_another_connection_after_cold_setup() {
     let (addr, counter) = aioduct_test_server::h2::h2_server_with(respond).await;
-    let client = crate::TokioClient::builder()
+    let client = TestClient::builder()
         .http2_initial_stream_window_size(1024)
         .http2_adaptive_window(false)
         .pool_max_in_flight_requests_per_connection(1)
@@ -540,11 +531,10 @@ async fn explicit_expansion_allows_another_connection_after_cold_setup() {
     assert_eq!((counter.connections(), counter.requests()), (2, 2));
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn an_unclaimed_expansion_prefers_a_newly_available_exchange() {
     let (addr, counter) = aioduct_test_server::h2::h2_server_with(respond).await;
-    let client = crate::TokioClient::builder()
+    let client = TestClient::builder()
         .pool_max_in_flight_requests_per_connection(1)
         .pool_http2_expand_to(2)
         .http2_initial_stream_window_size(1024)
@@ -572,7 +562,7 @@ async fn an_unclaimed_expansion_prefers_a_newly_available_exchange() {
     assert_eq!(client.pool_stats().connections, 1);
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 #[tokio::test]
 async fn auto_followers_observe_the_h1_wait_policy_after_alpn() {
     for wait in [None, Some(Duration::ZERO), Some(Duration::from_secs(2))] {
@@ -581,7 +571,7 @@ async fn auto_followers_observe_the_h1_wait_policy_after_alpn() {
                 Ok(http::Response::new(Full::new(Bytes::from_static(b"body"))))
             })
             .await;
-        let mut builder = crate::TokioClient::builder()
+        let mut builder = TestClient::builder()
             .pool_max_connections_per_key(1)
             .timeout(Duration::from_secs(4))
             .tls(RustlsConnector::new(
@@ -630,12 +620,12 @@ async fn auto_followers_observe_the_h1_wait_policy_after_alpn() {
     }
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 #[tokio::test]
 async fn auto_and_explicit_h2_share_negotiation_and_the_expansion_limit() {
     for cap in [0, 1] {
         let (addr, cert, counter) = aioduct_test_server::tls::tls_h2_server_with(respond).await;
-        let client = client_settings(crate::TokioClient::builder(), cap, Duration::from_secs(2))
+        let client = client_settings(TestClient::builder(), cap, Duration::from_secs(2))
             .tls(RustlsConnector::new(
                 aioduct_test_server::tls::make_client_config(&cert),
             ))
@@ -676,12 +666,11 @@ async fn auto_and_explicit_h2_share_negotiation_and_the_expansion_limit() {
     }
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn expansion_is_serial_and_bounded_by_both_limits() {
     for (cap, expected) in [(0, 4), (2, 2)] {
         let (addr, counter) = aioduct_test_server::h2::h2_server_with(respond).await;
-        let client = crate::TokioClient::builder()
+        let client = TestClient::builder()
             .pool_http2_expand_to(4)
             .pool_max_connections_per_key(cap)
             .pool_max_in_flight_requests_per_connection(1)
@@ -728,13 +717,10 @@ async fn expansion_is_serial_and_bounded_by_both_limits() {
     }
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn h2_wait_policy_is_independent_of_the_physical_cap() {
     assert!(matches!(
-        crate::TokioClient::builder()
-            .pool_http2_expand_to(0)
-            .build(),
+        TestClient::builder().pool_http2_expand_to(0).build(),
         Err(crate::AioductError::ZeroLimit {
             field: "pool_http2_expand_to"
         })
@@ -742,7 +728,7 @@ async fn h2_wait_policy_is_independent_of_the_physical_cap() {
     for cap in [0, 4] {
         for wait in [None, Some(Duration::ZERO), Some(Duration::from_millis(60))] {
             let (addr, counter) = aioduct_test_server::h2::h2_server_with(respond).await;
-            let mut builder = crate::TokioClient::builder()
+            let mut builder = TestClient::builder()
                 .pool_max_connections_per_key(cap)
                 .pool_max_in_flight_requests_per_connection(1)
                 .http2_initial_stream_window_size(1024)
@@ -774,10 +760,7 @@ async fn h2_wait_policy_is_independent_of_the_physical_cap() {
                     .physical
                     .clone();
                 make_waiters_due(&physical);
-                until::<crate::runtime::TokioRuntime>(|| {
-                    physical.0.lock().unwrap().waiters.is_empty()
-                })
-                .await;
+                until::<DevPollRuntime>(|| physical.0.lock().unwrap().waiters.is_empty()).await;
                 blocked.await.unwrap_err()
             } else {
                 futures_util::FutureExt::now_or_never(blocked)
@@ -803,11 +786,10 @@ async fn h2_wait_policy_is_independent_of_the_physical_cap() {
     }
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn zero_wait_allows_immediate_expansion_but_never_a_parallel_negotiation() {
     let (addr, counter) = aioduct_test_server::h2::h2_server_with(respond).await;
-    let client = client_settings(crate::TokioClient::builder(), 0, Duration::ZERO)
+    let client = client_settings(TestClient::builder(), 0, Duration::ZERO)
         .pool_http2_expand_to(2)
         .build()
         .unwrap();
@@ -835,22 +817,17 @@ async fn zero_wait_allows_immediate_expansion_but_never_a_parallel_negotiation()
     assert_eq!(second.bytes().await.unwrap().len(), BODY_LEN);
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn a_late_setup_callback_cannot_displace_an_unclaimed_successor() {
     use crate::client::AttemptTimeouts;
     use crate::pool::{PoolKey, TcpAdmission};
-    use crate::runtime::TokioRuntime;
-    let client = crate::TokioClient::builder()
-        .pool_max_waiters(2)
-        .build()
-        .unwrap();
+    let client = TestClient::builder().pool_max_waiters(2).build().unwrap();
     let pool = &client.inner.core.pool;
     let key = PoolKey::new(http::uri::Scheme::HTTPS, "setup.test".parse().unwrap());
     let acquire = async |timeout| {
         let mut budget =
             AttemptTimeouts::with_clock(pool.clock(), timeout, None).start_connection();
-        pool.acquire_tcp::<TokioRuntime>(&key, true, &mut budget, None)
+        pool.acquire_tcp::<DevPollRuntime>(&key, true, &mut budget, None)
             .await
     };
     let TcpAdmission::Dial(first, active) = acquire(None).await.unwrap() else {
@@ -886,11 +863,10 @@ async fn a_late_setup_callback_cannot_displace_an_unclaimed_successor() {
     assert!(physical.lock().negotiating.is_empty());
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn idle_handoff_only_sender_does_not_block_an_immediate_replacement() {
     let (addr, counter) = aioduct_test_server::h2::h2_server_with(respond).await;
-    let client = crate::TokioClient::builder()
+    let client = TestClient::builder()
         .pool_max_idle_connections_per_key(0)
         .pool_connection_wait_timeout(Duration::ZERO)
         .build()
@@ -932,9 +908,8 @@ async fn held_h1_server() -> (Uri, ConnectionCounter, watch::Sender<bool>) {
     (format!("http://{addr}").parse().unwrap(), counter, release)
 }
 
-#[cfg(feature = "tokio")]
 async fn send_adaptive(
-    client: &TokioClient,
+    client: &TestClient,
     upstream: &Uri,
     path: &str,
 ) -> Result<Response, AioductError> {
@@ -946,11 +921,10 @@ async fn send_adaptive(
         .await
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_adaptive_h2c_h1_fallback_releases_followers_and_fails_fast_at_capacity() {
     let (upstream, counter, release) = held_h1_server().await;
-    let client = TokioClient::builder()
+    let client = TestClient::builder()
         .pool_max_connections_per_key(3)
         .timeout(Duration::from_secs(5))
         .build()
@@ -993,11 +967,10 @@ async fn tokio_adaptive_h2c_h1_fallback_releases_followers_and_fails_fast_at_cap
     assert_eq!(counter.requests(), 3);
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_adaptive_h2c_h1_fallback_hands_off_and_reuses_the_auto_connection() {
     let (upstream, counter, release) = held_h1_server().await;
-    let client = TokioClient::builder()
+    let client = TestClient::builder()
         .pool_max_connections_per_key(1)
         .pool_connection_wait_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(5))
@@ -1077,7 +1050,6 @@ fn compio_adaptive_h2c_h1_fallback_reuses_h1_and_releases_followers() {
     .unwrap();
 }
 
-#[cfg(feature = "tokio")]
 #[derive(Clone)]
 struct PausingConnector {
     pause_index: usize,
@@ -1086,7 +1058,6 @@ struct PausingConnector {
     release: Arc<Notify>,
 }
 
-#[cfg(feature = "tokio")]
 impl PausingConnector {
     fn new(pause_index: usize) -> Self {
         Self {
@@ -1109,9 +1080,8 @@ impl PausingConnector {
     }
 }
 
-#[cfg(feature = "tokio")]
 impl ConnectorSend for PausingConnector {
-    type Stream = <TcpConnector as ConnectorSend>::Stream;
+    type Stream = <DevTcpConnector as ConnectorSend>::Stream;
 
     async fn connect(
         &self,
@@ -1122,18 +1092,17 @@ impl ConnectorSend for PausingConnector {
             self.paused.notify_one();
             self.release.notified().await;
         }
-        ConnectorSend::connect(&TcpConnector, addr, lifetime).await
+        ConnectorSend::connect(&DevTcpConnector, addr, lifetime).await
     }
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_adaptive_follower_reprobes_after_an_unconfirmed_h1_redial() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream = format!("http://{}", listener.local_addr().unwrap())
         .parse()
         .unwrap();
-    let client = TokioClient::builder()
+    let client = TestClient::builder()
         .pool_max_connections_per_key(2)
         .timeout(Duration::from_secs(5))
         .build()
@@ -1166,12 +1135,11 @@ async fn tokio_adaptive_follower_reprobes_after_an_unconfirmed_h1_redial() {
     }
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_adaptive_h2c_h1_redial_rejects_queued_and_new_requests_at_capacity() {
     let (upstream, counter, _release) = held_h1_server().await;
     let connector = PausingConnector::new(1);
-    let client = HttpEngine::<TokioRuntime, _>::builder_with_connector(connector.clone())
+    let client = HttpEngine::<DevPollRuntime, _>::builder_with_connector(connector.clone())
         .pool_max_connections_per_key(1)
         .timeout(Duration::from_secs(5))
         .build()
@@ -1218,7 +1186,7 @@ async fn tokio_adaptive_h2c_h1_redial_rejects_queued_and_new_requests_at_capacit
     assert_eq!((counter.connections(), counter.requests()), (2, 1));
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 fn resolve_first_then(a: SocketAddr, b: SocketAddr) -> impl crate::runtime::Resolve {
     let calls = AtomicUsize::new(0);
     move |_: crate::ResolveRequest| {
@@ -1231,7 +1199,7 @@ fn resolve_first_then(a: SocketAddr, b: SocketAddr) -> impl crate::runtime::Reso
     }
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 #[tokio::test]
 async fn tokio_fresh_retry_does_not_publish_a_second_h2_connection() {
     let cert = aioduct_test_server::tls::generate_self_signed(&["localhost"]);
@@ -1247,7 +1215,7 @@ async fn tokio_fresh_retry_does_not_publish_a_second_h2_connection() {
     let h1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let a = h1.local_addr().unwrap();
     let (b, cert_b, counter) = aioduct_test_server::tls::tls_h2_server_with(respond).await;
-    let client = TokioClient::builder()
+    let client = TestClient::builder()
         .resolver(resolve_first_then(a, b))
         .tls(RustlsConnector::with_extra_roots(&[
             Certificate::from_der(cert.cert_der.to_vec()),
@@ -1287,7 +1255,7 @@ async fn tokio_fresh_retry_does_not_publish_a_second_h2_connection() {
     assert_eq!(get().await.unwrap().version(), Version::HTTP_11);
     tokio::time::timeout(
         Duration::from_secs(5),
-        until::<TokioRuntime>(|| client.pool_stats().reusable_connections == 1),
+        until::<DevPollRuntime>(|| client.pool_stats().reusable_connections == 1),
     )
     .await
     .unwrap();
@@ -1311,7 +1279,7 @@ async fn tokio_fresh_retry_does_not_publish_a_second_h2_connection() {
     }
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 #[tokio::test]
 async fn tokio_auto_follower_negotiates_alpn_at_a_different_endpoint() {
     let (a, cert_a, _) = aioduct_test_server::tls::tls_server_with(&[b"http/1.1"], |_| async {
@@ -1319,7 +1287,7 @@ async fn tokio_auto_follower_negotiates_alpn_at_a_different_endpoint() {
     })
     .await;
     let (b, cert_b, counter) = aioduct_test_server::tls::tls_h2_server_with(respond).await;
-    let client = TokioClient::builder()
+    let client = TestClient::builder()
         .pool_max_connections_per_key(2)
         .timeout(Duration::from_secs(5))
         .tls(RustlsConnector::with_extra_roots(&[
@@ -1343,7 +1311,7 @@ async fn tokio_auto_follower_negotiates_alpn_at_a_different_endpoint() {
     assert_eq!(held.bytes().await.unwrap(), "first");
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 #[tokio::test]
 async fn tokio_auto_at_h1_saturated_cap_fails_fast_while_h1_dial_is_in_flight() {
     let (addr, cert, counter) =
@@ -1356,7 +1324,7 @@ async fn tokio_auto_at_h1_saturated_cap_fails_fast_while_h1_dial_is_in_flight() 
     // Req 1 negotiates H1, Req 2 starts its H1-only dial and pauses mid-connect;
     // Req 3 arriving while Req 2 is dialing must fail fast instead of hanging.
     let connector = PausingConnector::new(1);
-    let client = HttpEngine::<TokioRuntime, _>::builder_with_connector(connector.clone())
+    let client = HttpEngine::<DevPollRuntime, _>::builder_with_connector(connector.clone())
         .pool_max_connections_per_key(2)
         .timeout(Duration::from_secs(5))
         .tls(RustlsConnector::new(
@@ -1394,7 +1362,7 @@ async fn tokio_auto_at_h1_saturated_cap_fails_fast_while_h1_dial_is_in_flight() 
 
     // Subcase B: mixed explicit Http1 dialing at cap = 1 + Auto arrival.
     let connector2 = PausingConnector::new(0);
-    let client2 = HttpEngine::<TokioRuntime, _>::builder_with_connector(connector2.clone())
+    let client2 = HttpEngine::<DevPollRuntime, _>::builder_with_connector(connector2.clone())
         .pool_max_connections_per_key(1)
         .timeout(Duration::from_secs(5))
         .tls(RustlsConnector::new(
@@ -1438,7 +1406,7 @@ async fn tokio_auto_at_h1_saturated_cap_fails_fast_while_h1_dial_is_in_flight() 
     assert_eq!(explicit_h1.await.unwrap().bytes().await.unwrap(), "ok");
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 struct CoalescingServer {
     addr: SocketAddr,
     counter: ConnectionCounter,
@@ -1446,7 +1414,7 @@ struct CoalescingServer {
     lookups: Arc<Mutex<Vec<String>>>,
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 async fn coalescing_server() -> CoalescingServer {
     let cert = aioduct_test_server::tls::generate_self_signed(&[
         "a.example",
@@ -1498,12 +1466,12 @@ async fn coalescing_server() -> CoalescingServer {
     }
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 impl CoalescingServer {
-    fn builder(&self) -> crate::HttpEngineBuilder<TokioRuntime, TcpConnector> {
+    fn builder(&self) -> crate::HttpEngineBuilder<DevPollRuntime, DevTcpConnector> {
         let addr = self.addr;
         let lookups = self.lookups.clone();
-        TokioClient::builder()
+        TestClient::builder()
             .tls(RustlsConnector::with_extra_roots(std::slice::from_ref(
                 &self.cert,
             )))
@@ -1520,7 +1488,7 @@ impl CoalescingServer {
             .timeout(Duration::from_secs(5))
     }
 
-    async fn warm_origins(&self, client: &TokioClient) -> String {
+    async fn warm_origins(&self, client: &TestClient) -> String {
         // Start both dials before either origin can offer its connection to the other.
         let url_a = format!("https://a.example:{}/warm-a", self.addr.port());
         let url_b = format!("https://b.example:{}/warm-b", self.addr.port());
@@ -1536,7 +1504,7 @@ impl CoalescingServer {
     }
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls", feature = "http3"))]
+#[cfg(all(feature = "rustls", feature = "http3"))]
 #[tokio::test]
 async fn tokio_alt_svc_fallback_reuses_same_origin_h2_without_alias_dns() {
     let server = coalescing_server().await;
@@ -1573,7 +1541,7 @@ async fn tokio_alt_svc_fallback_reuses_same_origin_h2_without_alias_dns() {
     );
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 #[tokio::test]
 async fn tokio_same_origin_h2_fast_lookup_beats_cross_origin_coalescing() {
     let server = coalescing_server().await;
@@ -1646,17 +1614,17 @@ async fn tokio_same_origin_h2_fast_lookup_beats_cross_origin_coalescing() {
     assert_eq!(counter.connections(), 4);
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 #[tokio::test]
 async fn tokio_happy_eyeballs_shares_single_h2_negotiation_across_multiple_addresses() {
     #[derive(Clone)]
     struct FailFirstAddrConnector {
-        inner: TcpConnector,
+        inner: DevTcpConnector,
         bad_addr: SocketAddr,
     }
 
     impl ConnectorSend for FailFirstAddrConnector {
-        type Stream = <TcpConnector as ConnectorSend>::Stream;
+        type Stream = <DevTcpConnector as ConnectorSend>::Stream;
 
         async fn connect(
             &self,
@@ -1676,8 +1644,8 @@ async fn tokio_happy_eyeballs_shares_single_h2_negotiation_across_multiple_addre
 
     let (good_addr, cert, counter) = aioduct_test_server::tls::tls_h2_server_with(respond).await;
     let bad_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-    let client = HttpEngine::<TokioRuntime, _>::builder_with_connector(FailFirstAddrConnector {
-        inner: TcpConnector,
+    let client = HttpEngine::<DevPollRuntime, _>::builder_with_connector(FailFirstAddrConnector {
+        inner: DevTcpConnector,
         bad_addr,
     })
     .tls(RustlsConnector::new(
@@ -1703,11 +1671,11 @@ async fn tokio_happy_eyeballs_shares_single_h2_negotiation_across_multiple_addre
     assert_eq!((counter.connections(), counter.requests()), (1, 4));
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(feature = "rustls")]
 #[tokio::test]
 async fn tokio_auto_first_and_explicit_h2_share_negotiation_and_expand_to_four() {
     let (addr, cert, counter) = aioduct_test_server::tls::tls_h2_server_with(respond).await;
-    let client = TokioClient::builder()
+    let client = TestClient::builder()
         .pool_http2_expand_to(4)
         .pool_max_in_flight_requests_per_connection(1)
         .http2_initial_stream_window_size(1024)

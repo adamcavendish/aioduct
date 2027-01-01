@@ -3,7 +3,7 @@ use crate::body::{BoxBodySend, RequestBody};
 use crate::h3_transport::{Endpoints, connect_h3, send_on_h3};
 use crate::pool::{HttpConnection, PooledConnection, ProtocolHint};
 use crate::quic::{H3UdpSocket, QuicEndpoint, QuicRuntime, RuntimePollQuic};
-use crate::runtime::TokioRuntime;
+use crate::runtime::test_runtime::DevPollRuntime;
 use bytes::Bytes;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,8 +15,8 @@ const INITIAL_RTT: Duration = Duration::from_millis(10);
 
 fn build_quic_endpoint(tls: Arc<rustls::ClientConfig>, local: IpAddr) -> QuicEndpoint {
     let config = crate::Http3Config::new().initial_rtt(INITIAL_RTT);
-    let Endpoints::Shared(endpoints) = Endpoints::new_with::<TokioRuntime>(
-        crate::clock::LazyMonoClock::for_runtime::<TokioRuntime>(),
+    let Endpoints::Shared(endpoints) = Endpoints::new_with::<DevPollRuntime>(
+        crate::clock::LazyMonoClock::for_runtime::<DevPollRuntime>(),
         tls,
         crate::h3_transport::UdpBindOptions::from_local(Some(local)),
         false,
@@ -50,7 +50,7 @@ async fn get(pooled: &mut PooledConnection<BoxBodySend>, path: &str) -> crate::R
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         panic!("expected HTTP/3");
     };
-    send_on_h3::<TokioRuntime>(sender, request, uri, None, None)
+    send_on_h3::<DevPollRuntime>(sender, request, uri, None, None)
         .await
         .unwrap()
 }
@@ -84,7 +84,7 @@ fn exclusive_endpoint(
     ip: IpAddr,
     tls: &Arc<rustls::ClientConfig>,
 ) -> (QuicEndpoint, Arc<dyn H3UdpSocket>) {
-    let runtime: Arc<dyn QuicRuntime> = Arc::new(RuntimePollQuic::<TokioRuntime>::new());
+    let runtime: Arc<dyn QuicRuntime> = Arc::new(RuntimePollQuic::<DevPollRuntime>::new());
     let socket: Arc<dyn H3UdpSocket> = Arc::from(
         runtime
             .wrap_udp_socket(std::net::UdpSocket::bind((ip, 0)).unwrap())
@@ -164,7 +164,7 @@ async fn exercise_two_slots(exclusive: bool) {
     let a_relay = tokio::spawn(forward(a_ingress, server));
     let mut winner = a
         .establish(
-            connect_h3::<TokioRuntime>(a_connect.await.unwrap(), None)
+            connect_h3::<DevPollRuntime>(a_connect.await.unwrap(), None)
                 .await
                 .unwrap(),
         )
@@ -259,7 +259,7 @@ async fn exercise_two_slots(exclusive: bool) {
     let c_relay = tokio::spawn(forward(UdpSocket::from_std(c_ingress).unwrap(), server));
     let mut fresh = candidate
         .establish(
-            connect_h3::<TokioRuntime>(connecting.await.unwrap(), None)
+            connect_h3::<DevPollRuntime>(connecting.await.unwrap(), None)
                 .await
                 .unwrap(),
         )

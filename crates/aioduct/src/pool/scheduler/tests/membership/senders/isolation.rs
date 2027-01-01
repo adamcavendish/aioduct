@@ -12,7 +12,7 @@ use crate::pool::scheduler::{Failure, FailureSource};
 use crate::pool::{BalancedDial, TcpFailover};
 
 fn service(waiters: usize) -> Pool {
-    Pool::for_runtime::<TokioRuntime>()
+    Pool::for_runtime::<DevPollRuntime>()
         .with_tcp_wait(None, 1, waiters, |_| {})
         .unwrap()
 }
@@ -34,7 +34,7 @@ async fn make_due(pool: &Pool, key: &PoolKey, member: Member) {
 
 async fn isolated(pool: &Pool, key: &PoolKey) {
     assert!(matches!(
-        balanced::<TokioRuntime, _>(pool, key, AddressFamily::Any, /* reuse */ true).await,
+        balanced::<DevPollRuntime, _>(pool, key, AddressFamily::Any, /* reuse */ true).await,
         Err(AioductError::NoAvailableEndpoints {
             reason: NoEndpointsReason::AllIsolated
         })
@@ -60,7 +60,7 @@ async fn tokio_handshake_failover_distinguishes_exhaustion_from_a_cooling_replac
         ));
         let mut deadline = AttemptTimeouts::with_clock(pool.clock(), None, None).start_connection();
         let result = pool
-            .acquire_tcp::<TokioRuntime>(
+            .acquire_tcp::<DevPollRuntime>(
                 &key,
                 TcpReuse::Balanced {
                     recovery_peers: Default::default(),
@@ -157,7 +157,7 @@ async fn tokio_isolation_recovers_once_and_hands_off_cancellation_in_fifo_order(
     assert_eq!(pool.snapshot().connections, 1);
     assert_eq!(pool.snapshot().waiters, 9);
     assert!(matches!(
-        balanced::<TokioRuntime, _>(&pool, &key, AddressFamily::Any, /* reuse */ true).await,
+        balanced::<DevPollRuntime, _>(&pool, &key, AddressFamily::Any, /* reuse */ true).await,
         Err(AioductError::PoolLimit {
             kind: PoolLimitKind::MaxWaiters,
             limit: Some(9)
@@ -211,7 +211,7 @@ async fn tokio_isolation_h1_followers_join_without_a_physical_limit_and_keep_the
     let mut budget =
         AttemptTimeouts::with_clock(pool.clock(), None, Some(Duration::from_millis(20)))
             .start_connection();
-    let mut short = Box::pin(pool.acquire_tcp::<TokioRuntime>(
+    let mut short = Box::pin(pool.acquire_tcp::<DevPollRuntime>(
         &key,
         TcpReuse::Balanced {
             recovery_peers: Default::default(),
@@ -252,7 +252,7 @@ async fn tokio_isolation_failed_recovery_releases_waiters_and_extends_cooldown()
     };
     let mut follower = Box::pin(isolated(&pool, &key));
     assert!(poll(&mut follower).is_pending());
-    let (candidate, _ticket, _observe) = dials.start::<TokioRuntime>().await.unwrap();
+    let (candidate, _ticket, _observe) = dials.start::<DevPollRuntime>().await.unwrap();
     dials.tcp_setup_failed(
         candidate.physical_id(),
         &AioductError::Io(io::ErrorKind::UnexpectedEof.into()),
@@ -303,7 +303,7 @@ async fn tokio_recovery_racing_a_new_backup_releases_both_negotiations() {
     };
     pool.publish_members(&key.origin, &[a, b]);
     let result = dials
-        .race_send::<TokioRuntime, _, _>(
+        .race_send::<DevPollRuntime, _, _>(
             &mut active,
             AttemptTimeouts::with_clock(pool.clock(), None, None).start_connection(),
             None,
@@ -375,12 +375,12 @@ async fn tokio_recovery_ignores_expired_handshakes_from_retired_physical_connect
     let TcpAdmission::Dial(dials, _active) = next(&pool, &key).await else {
         panic!()
     };
-    let (candidate, _ticket, _observe) = dials.start::<TokioRuntime>().await.unwrap();
+    let (candidate, _ticket, _observe) = dials.start::<DevPollRuntime>().await.unwrap();
     let deadline =
         AttemptTimeouts::with_clock(pool.clock(), Some(Duration::from_millis(100)), None)
             .start_connection()
             .acquisition_deadline();
-    let mut old = Box::pin(dials.while_current::<TokioRuntime, _>(
+    let mut old = Box::pin(dials.while_current::<DevPollRuntime, _>(
         candidate.physical_id(),
         deadline,
         pending::<()>(),
@@ -402,7 +402,7 @@ async fn tokio_recovery_success_resumes_the_original_h1_wait_policy() {
     pool.publish_members(&key.origin, &[a]);
     make_due(&pool, &key, a).await;
     let leader = next(&pool, &key).await;
-    let mut follower = Box::pin(balanced::<TokioRuntime, _>(
+    let mut follower = Box::pin(balanced::<DevPollRuntime, _>(
         &pool,
         &key,
         AddressFamily::Any,
@@ -440,7 +440,7 @@ async fn tokio_cancelled_recovery_hands_off_after_h1_disposal() {
     let TcpAdmission::Dial(dials, active) = next(&pool, &h1).await else {
         panic!()
     };
-    let (candidate, ticket, observe) = dials.start::<TokioRuntime>().await.unwrap();
+    let (candidate, ticket, observe) = dials.start::<DevPollRuntime>().await.unwrap();
     let (lifetime, returned) = ticket.start().unwrap();
     let mut follower = Box::pin(next(&pool, &auto));
     assert!(poll(&mut follower).is_pending());
@@ -470,7 +470,7 @@ async fn tokio_withdrawn_quic_dial_waits_for_its_slot_when_only_a_recovery_is_du
     let TcpAdmission::Dial(dials, _active) = next(&pool, &key).await else {
         panic!()
     };
-    let (candidate, ticket, observe) = dials.start::<TokioRuntime>().await.unwrap();
+    let (candidate, ticket, observe) = dials.start::<DevPollRuntime>().await.unwrap();
     let (lifetime, returned) = ticket.start().unwrap();
     let id = candidate.physical_id();
     advance(Duration::from_millis(250)).await;
@@ -498,7 +498,7 @@ async fn tokio_quic_endpoint_loss_only_counts_on_an_exclusive_socket() {
             let TcpAdmission::Dial(dials, _active) = next(&pool, &key).await else {
                 panic!()
             };
-            let (candidate, ticket, observation) = dials.start::<TokioRuntime>().await.unwrap();
+            let (candidate, ticket, observation) = dials.start::<DevPollRuntime>().await.unwrap();
             dials.quic_setup_failed(
                 candidate.physical_id(),
                 &crate::h3_transport::test_peer::udp_endpoint_loss(),

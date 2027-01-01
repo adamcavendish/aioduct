@@ -191,7 +191,7 @@ async fn h2_coalescing_rejects_h3_endpoint_pool_entries() {
 
 #[tokio::test]
 async fn checkout_coalesced_skips_expired() {
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_millis(50));
@@ -233,7 +233,7 @@ fn checkout_coalesced_empty_pool_returns_none() {
 
 #[tokio::test]
 async fn coalesced_checkout_skips_past_max_lifetime() {
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .without_reaper()
         .with_max_idle_per_host(8)
         .with_idle_timeout(Duration::from_secs(30))
