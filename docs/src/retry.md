@@ -212,8 +212,16 @@ errors and timeout retries use the configured exponential backoff.
 
 A configured retry replays the finalized request for the hop that failed.
 After a redirect this means the effective target and method of that hop.
-Following a new redirect clears the endpoint history. Independent requests
-on the same client never inherit it.
+If [HSTS](hsts.md) learns a valid policy for a plaintext `http://` hop before
+the next attempt (including during retry backoff or while draining a cleartext
+`401` Digest challenge), aioduct upgrades that hop to `https://` per RFC 6797
+§8.3 (`:80` → `:443`, preserving non-80 ports, and failing closed on TLS errors
+without downgrading to HTTP), reconciles an authority-matching `Host` header,
+drops cleartext HTTP cache state and cleartext Digest challenge credentials,
+refreshes `Secure` cookies and `.netrc`, re-signs automatic RFC 9421
+signatures, and exits adaptive `h2c`. One-shot streaming bodies are never
+replayed. Following a new redirect clears the endpoint history. Independent
+requests on the same client never inherit it.
 
 Ordinary configured retries get a fresh `timeout()` per attempt, so backoff and
 later attempts can extend total time. A coalesced 421 recovery shares the deadline

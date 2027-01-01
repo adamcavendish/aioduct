@@ -158,7 +158,7 @@ impl FuzzValidators {
     }
 
     pub fn apply_to_request(&self, headers: &mut HeaderMap) {
-        self.inner.apply_to_request(headers);
+        let _ = self.inner.apply_to_request(headers);
     }
 }
 

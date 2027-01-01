@@ -295,7 +295,11 @@ impl<B> HttpEngineCore<B> {
         method: &Method,
         uri: &Uri,
         headers: &mut HeaderMap,
-    ) -> (CacheLookupOutcome<M>, Option<std::time::Duration>) {
+    ) -> (
+        CacheLookupOutcome<M>,
+        Option<std::time::Duration>,
+        crate::cache::AppliedCacheValidators,
+    ) {
         if let Some(ref cache) = self.cache {
             match cache.lookup(method, uri, headers) {
                 crate::cache::CacheLookup::Fresh(cached) => {
@@ -306,6 +310,7 @@ impl<B> HttpEngineCore<B> {
                             uri.clone(),
                         ))),
                         None,
+                        crate::cache::AppliedCacheValidators::default(),
                     )
                 }
                 crate::cache::CacheLookup::Stale {
@@ -313,13 +318,21 @@ impl<B> HttpEngineCore<B> {
                     cached,
                     stale_if_error,
                 } => {
-                    validators.apply_to_request(headers);
-                    (CacheLookupOutcome::Stale(cached), stale_if_error)
+                    let applied = validators.apply_to_request(headers);
+                    (CacheLookupOutcome::Stale(cached), stale_if_error, applied)
                 }
-                crate::cache::CacheLookup::Miss => (CacheLookupOutcome::Miss, None),
+                crate::cache::CacheLookup::Miss => (
+                    CacheLookupOutcome::Miss,
+                    None,
+                    crate::cache::AppliedCacheValidators::default(),
+                ),
             }
         } else {
-            (CacheLookupOutcome::Miss, None)
+            (
+                CacheLookupOutcome::Miss,
+                None,
+                crate::cache::AppliedCacheValidators::default(),
+            )
         }
     }
 

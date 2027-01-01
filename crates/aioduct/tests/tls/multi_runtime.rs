@@ -1,10 +1,14 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use aioduct::body::StreamingBody;
+use aioduct::cookie::CookieJar;
 use aioduct::hsts::HstsStore;
 use aioduct::tls::{Certificate, Identity, RustlsConnector, TlsVersion};
 use aioduct::{
@@ -16,13 +20,13 @@ use aioduct_test_server::h1::H1Server;
 use aioduct_test_server::tls::{crypto_provider, install_crypto_provider};
 use bytes::Bytes;
 use http::header::{
-    AUTHORIZATION, COOKIE, HeaderMap, HeaderName, LOCATION, STRICT_TRANSPORT_SECURITY,
+    AUTHORIZATION, COOKIE, HeaderMap, HeaderName, LOCATION, SET_COOKIE, STRICT_TRANSPORT_SECURITY,
 };
 use http::{Method, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::io::AsyncReadExt;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
 
 const X_TRACE: HeaderName = HeaderName::from_static("x-trace");
@@ -764,6 +768,270 @@ impl CoalescingH2Fixture {
     }
 }
 
+struct PrefixedTcpStream {
+    prefix: Bytes,
+    inner: TcpStream,
+}
+
+impl AsyncRead for PrefixedTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if !self.prefix.is_empty() {
+            let take = self.prefix.len().min(buf.remaining());
+            buf.put_slice(&self.prefix.split_to(take));
+            return Poll::Ready(Ok(()));
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for PrefixedTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DualRecordedRequest {
+    scheme: &'static str,
+    method: Method,
+    version: Version,
+    path: String,
+    cookie: Option<String>,
+    body: Bytes,
+}
+
+/// Single-port loopback peer accepting both plaintext HTTP/1.1 / h2c and TLS HTTPS
+/// (or rejecting TLS handshakes in `plaintext_only` mode) to verify RFC 6797 §8.3
+/// HSTS upgrades on non-80 ports across retries.
+struct DualHttpHttpsFixture {
+    addr: SocketAddr,
+    ca_cert_der: Vec<u8>,
+    seen: Arc<Mutex<Vec<DualRecordedRequest>>>,
+    _thread: LoopbackThread,
+}
+
+impl DualHttpHttpsFixture {
+    fn spawn(
+        domain: &str,
+        plaintext_only: bool,
+        attempt0_started: Option<tokio::sync::oneshot::Sender<()>>,
+        release_503: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Self {
+        install_crypto_provider();
+
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_cert_der = ca_cert.der().to_vec();
+
+        let mut leaf_params = rcgen::CertificateParams::new(vec![domain.to_owned()]).unwrap();
+        leaf_params.is_ca = rcgen::IsCa::NoCa;
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &issuer).unwrap();
+        let leaf_cert_der = CertificateDer::from(leaf_cert.der().to_vec());
+        let leaf_key_der = PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into());
+
+        let mut server_config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf_cert_der], leaf_key_der)
+            .unwrap();
+        server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen);
+        let started_slot = Arc::new(Mutex::new(attempt0_started));
+        let release_slot = Arc::new(Mutex::new(release_503));
+
+        let (thread, addr) = LoopbackThread::spawn(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = match listener.accept().await {
+                        Ok(pair) => pair,
+                        Err(_) => return,
+                    };
+                    let _ = stream.set_nodelay(true);
+                    let acceptor = acceptor.clone();
+                    let seen_conn = Arc::clone(&seen_srv);
+                    let started_conn = Arc::clone(&started_slot);
+                    let release_conn = Arc::clone(&release_slot);
+
+                    tokio::spawn(async move {
+                        let mut first = [0u8; 4];
+                        let Ok(n1) = stream.read(&mut first[..1]).await else {
+                            return;
+                        };
+                        if n1 == 0 {
+                            return;
+                        }
+                        let is_tls = first[0] == 0x16;
+                        if is_tls && plaintext_only {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                        let mut prefix_len = 1usize;
+                        if !is_tls && first[0] == b'P' {
+                            while prefix_len < 4 {
+                                match stream.read(&mut first[prefix_len..4]).await {
+                                    Ok(0) => break,
+                                    Ok(n) => prefix_len += n,
+                                    Err(_) => return,
+                                }
+                            }
+                        }
+                        let is_h2c = !is_tls && prefix_len == 4 && &first[..4] == b"PRI ";
+                        let prefixed = PrefixedTcpStream {
+                            prefix: Bytes::copy_from_slice(&first[..prefix_len]),
+                            inner: stream,
+                        };
+
+                        let make_service = move |scheme: &'static str| {
+                            let seen_req = Arc::clone(&seen_conn);
+                            let started_req = Arc::clone(&started_conn);
+                            let release_req = Arc::clone(&release_conn);
+                            hyper::service::service_fn(
+                                move |req: hyper::Request<hyper::body::Incoming>| {
+                                    let seen_req = Arc::clone(&seen_req);
+                                    let started_req = Arc::clone(&started_req);
+                                    let release_req = Arc::clone(&release_req);
+                                    async move {
+                                        let (parts, body) = req.into_parts();
+                                        let body_bytes = body.collect().await.unwrap().to_bytes();
+                                        let path = parts.uri.path().to_owned();
+                                        seen_req.lock().unwrap().push(DualRecordedRequest {
+                                            scheme,
+                                            method: parts.method,
+                                            version: parts.version,
+                                            path: path.clone(),
+                                            cookie: header_str(&parts.headers, &COOKIE),
+                                            body: body_bytes,
+                                        });
+                                        let response = match (scheme, path.as_str()) {
+                                            ("https", "/learn-hsts") => Response::builder()
+                                                .status(StatusCode::OK)
+                                                .header(STRICT_TRANSPORT_SECURITY, "max-age=3600")
+                                                .header(SET_COOKIE, "sec=1; Secure; Path=/")
+                                                .body(Full::new(Bytes::from_static(
+                                                    b"hsts-learned",
+                                                )))
+                                                .unwrap(),
+                                            ("http", "/retry") | ("http", "/upload") => {
+                                                if let Some(tx) = started_req.lock().unwrap().take()
+                                                {
+                                                    let _ = tx.send(());
+                                                }
+                                                let gate = release_req.lock().unwrap().take();
+                                                if let Some(rx) = gate {
+                                                    let _ = rx.await;
+                                                }
+                                                Response::builder()
+                                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                                    .body(Full::new(Bytes::from_static(
+                                                        b"try-again",
+                                                    )))
+                                                    .unwrap()
+                                            }
+                                            ("https", "/retry") => Response::builder()
+                                                .status(StatusCode::OK)
+                                                .body(Full::new(Bytes::from_static(b"https-ok")))
+                                                .unwrap(),
+                                            _ => Response::builder()
+                                                .status(StatusCode::NOT_FOUND)
+                                                .body(Full::new(Bytes::from_static(b"not-found")))
+                                                .unwrap(),
+                                        };
+                                        Ok::<_, Infallible>(response)
+                                    }
+                                },
+                            )
+                        };
+
+                        if is_tls {
+                            let Ok(tls_stream) = acceptor.accept(prefixed).await else {
+                                return;
+                            };
+                            let use_h2 = tls_stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                            let io = aioduct_test_server::TokioIo::new(tls_stream);
+                            let service = make_service("https");
+                            if use_h2 {
+                                let _ = hyper::server::conn::http2::Builder::new(TokioExec)
+                                    .serve_connection(io, service)
+                                    .await;
+                            } else {
+                                let _ = hyper::server::conn::http1::Builder::new()
+                                    .serve_connection(io, service)
+                                    .await;
+                            }
+                        } else if is_h2c {
+                            let io = aioduct_test_server::TokioIo::new(prefixed);
+                            let _ = hyper::server::conn::http2::Builder::new(TokioExec)
+                                .serve_connection(io, make_service("http"))
+                                .await;
+                        } else {
+                            let io = aioduct_test_server::TokioIo::new(prefixed);
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .serve_connection(io, make_service("http"))
+                                .await;
+                        }
+                    });
+                }
+            });
+            addr
+        });
+
+        Self {
+            addr,
+            ca_cert_der,
+            seen,
+            _thread: thread,
+        }
+    }
+
+    fn http_url(&self, host: &str, path: &str) -> String {
+        format!("http://{host}:{}{path}", self.addr.port())
+    }
+
+    fn https_url(&self, host: &str, path: &str) -> String {
+        format!("https://{host}:{}{path}", self.addr.port())
+    }
+
+    fn ca_certificate(&self) -> Certificate {
+        Certificate::from_der(self.ca_cert_der.clone())
+    }
+
+    fn seen(&self) -> Vec<DualRecordedRequest> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 macro_rules! tls_contract {
     ($name:ident, $runtime:ident, $client:ident) => {
@@ -784,9 +1052,10 @@ macro_rules! tls_contract {
                 use tokio::sync::oneshot;
 
                 use super::super::super::{
-                    AddressFamily, CoalescingH2Fixture, HstsStore, HttpLandingFixture,
-                    LoopbackThread, PoolLookupRecorder, PoolLookupResult, RetryConfig,
-                    RuntimeCompletion, TlsOriginFixture, TlsVersion, UnknownAlpnPeer, X_TRACE,
+                    AddressFamily, CoalescingH2Fixture, CookieJar, DualHttpHttpsFixture,
+                    HstsStore, HttpLandingFixture, LoopbackThread, PoolLookupRecorder,
+                    PoolLookupResult, RetryConfig, RuntimeCompletion, StreamingBody,
+                    TlsOriginFixture, TlsVersion, UnknownAlpnPeer, X_TRACE,
                     assert_downgrade_stripped_sensitive_headers, assert_untrusted_ca_error,
                 };
 
@@ -1451,6 +1720,232 @@ macro_rules! tls_contract {
                     })
                     .unwrap();
                 }
+
+                #[test]
+                fn retry_backoff_learns_hsts_and_upgrades_with_and_without_adaptive_h2c() {
+                    const DOMAIN: &str = "hsts-retry.test";
+                    for adaptive_h2c in [false, true] {
+                        let (started_tx, started_rx) = oneshot::channel();
+                        let (release_tx, release_rx) = oneshot::channel();
+                        let fixture = DualHttpHttpsFixture::spawn(
+                            DOMAIN,
+                            false,
+                            Some(started_tx),
+                            Some(release_rx),
+                        );
+                        let addr = fixture.addr;
+                        let http_url = fixture.http_url(DOMAIN, "/retry");
+                        let learn_url = fixture.https_url(DOMAIN, "/learn-hsts");
+
+                        $runtime::block_on(async {
+                            let hsts = HstsStore::new();
+                            let jar = CookieJar::new();
+                            let client = Client::builder()
+                                .add_root_certificates(&[fixture.ca_certificate()])
+                                .system_hsts(hsts.clone())
+                                .cookie_jar(jar)
+                                .adaptive_h2c(adaptive_h2c)
+                                .resolver(
+                                    move |_: aioduct::ResolveRequest| async move { Ok(vec![addr]) },
+                                )
+                                .timeout(Duration::from_secs(5))
+                                .build()
+                                .unwrap();
+                            let learner = client.clone();
+                            let hsts_check = hsts.clone();
+
+                            let retry_fut = async {
+                                client
+                                    .get(&http_url)
+                                    .unwrap()
+                                    .retry(
+                                        RetryConfig::default()
+                                            .max_retries(2)
+                                            .initial_backoff(Duration::from_millis(5)),
+                                    )
+                                    .send()
+                                    .await
+                            };
+                            let learn_fut = async move {
+                                started_rx.await.unwrap();
+                                let resp = learner.get(&learn_url).unwrap().send().await.unwrap();
+                                assert_eq!(resp.status(), StatusCode::OK);
+                                assert_eq!(resp.text().await.unwrap(), "hsts-learned");
+                                assert!(hsts_check.should_upgrade(DOMAIN));
+                                let _ = release_tx.send(());
+                            };
+
+                            let (result, ()) = futures_util::future::join(retry_fut, learn_fut).await;
+                            let resp = result.unwrap();
+                            assert_eq!(resp.status(), StatusCode::OK);
+                            assert_eq!(resp.url().scheme_str(), Some("https"));
+                            assert_eq!(resp.text().await.unwrap(), "https-ok");
+                        })
+                        .unwrap();
+
+                        let seen = fixture.seen();
+                        let http_hits: Vec<_> =
+                            seen.iter().filter(|entry| entry.scheme == "http").collect();
+                        let https_hits: Vec<_> =
+                            seen.iter().filter(|entry| entry.scheme == "https").collect();
+                        assert_eq!(
+                            http_hits.len(),
+                            1,
+                            "adaptive_h2c={adaptive_h2c}: retry must not contact cleartext origin again: {seen:?}"
+                        );
+                        if adaptive_h2c {
+                            assert_eq!(http_hits[0].version, Version::HTTP_2);
+                        } else {
+                            assert_eq!(http_hits[0].version, Version::HTTP_11);
+                        }
+                        assert_eq!(https_hits.len(), 2, "{seen:?}");
+                        let retry_https = https_hits
+                            .iter()
+                            .find(|entry| entry.path == "/retry")
+                            .expect("expected upgraded HTTPS retry");
+                        assert_eq!(
+                            retry_https.cookie.as_deref(),
+                            Some("sec=1"),
+                            "upgraded HTTPS retry must carry Secure cookie learned with HSTS"
+                        );
+                    }
+                }
+
+                #[test]
+                fn retry_backoff_hsts_fails_closed_on_plaintext_port_and_never_replays_one_shot() {
+                    const DOMAIN: &str = "hsts-failclosed.test";
+
+                    // 1. Plaintext-only non-80 port: HSTS preserves the port and TLS fails closed
+                    //    without ever downgrading back to cleartext HTTP (RFC 6797 §§8.3-8.4).
+                    {
+                        let (started_tx, started_rx) = oneshot::channel();
+                        let (release_tx, release_rx) = oneshot::channel();
+                        let fixture = DualHttpHttpsFixture::spawn(
+                            DOMAIN,
+                            true,
+                            Some(started_tx),
+                            Some(release_rx),
+                        );
+                        let addr = fixture.addr;
+                        let http_url = fixture.http_url(DOMAIN, "/retry");
+
+                        $runtime::block_on(async {
+                            let hsts = HstsStore::new();
+                            let client = Client::builder()
+                                .add_root_certificates(&[fixture.ca_certificate()])
+                                .system_hsts(hsts.clone())
+                                .resolver(
+                                    move |_: aioduct::ResolveRequest| async move { Ok(vec![addr]) },
+                                )
+                                .timeout(Duration::from_secs(5))
+                                .build()
+                                .unwrap();
+
+                            let retry_fut = async {
+                                client
+                                    .get(&http_url)
+                                    .unwrap()
+                                    .retry(
+                                        RetryConfig::default()
+                                            .max_retries(2)
+                                            .initial_backoff(Duration::from_millis(5)),
+                                    )
+                                    .send()
+                                    .await
+                            };
+                            let learn_fut = async move {
+                                started_rx.await.unwrap();
+                                let mut headers = http::HeaderMap::new();
+                                headers.insert(
+                                    http::header::STRICT_TRANSPORT_SECURITY,
+                                    HeaderValue::from_static("max-age=3600"),
+                                );
+                                hsts.store_from_response(DOMAIN, &headers);
+                                let _ = release_tx.send(());
+                            };
+
+                            let (result, ()) = futures_util::future::join(retry_fut, learn_fut).await;
+                            let err = result.unwrap_err();
+                            assert!(
+                                err.is_tls(),
+                                "upgraded HTTPS retry to plaintext-only port must fail closed with TLS error, got {err:?}"
+                            );
+                        })
+                        .unwrap();
+
+                        let seen = fixture.seen();
+                        assert_eq!(
+                            seen.len(),
+                            1,
+                            "cleartext origin must receive only attempt 0 before HSTS upgrade: {seen:?}"
+                        );
+                        assert_eq!(seen[0].scheme, "http");
+                    }
+
+                    // 2. One-shot streaming POST upload is never silently replayed even when HSTS
+                    //    is learned after a retryable 503.
+                    {
+                        let (started_tx, started_rx) = oneshot::channel();
+                        let (release_tx, release_rx) = oneshot::channel();
+                        let fixture = DualHttpHttpsFixture::spawn(
+                            DOMAIN,
+                            false,
+                            Some(started_tx),
+                            Some(release_rx),
+                        );
+                        let addr = fixture.addr;
+                        let http_url = fixture.http_url(DOMAIN, "/upload");
+                        let learn_url = fixture.https_url(DOMAIN, "/learn-hsts");
+
+                        $runtime::block_on(async {
+                            let hsts = HstsStore::new();
+                            let client = Client::builder()
+                                .add_root_certificates(&[fixture.ca_certificate()])
+                                .system_hsts(hsts.clone())
+                                .resolver(
+                                    move |_: aioduct::ResolveRequest| async move { Ok(vec![addr]) },
+                                )
+                                .timeout(Duration::from_secs(5))
+                                .build()
+                                .unwrap();
+                            let learner = client.clone();
+
+                            let upload_fut = async {
+                                client
+                                    .post(&http_url)
+                                    .unwrap()
+                                    .body_stream(StreamingBody::new(Full::new(Bytes::from_static(
+                                        b"one-shot-payload",
+                                    ))))
+                                    .retry(
+                                        RetryConfig::default()
+                                            .max_retries(2)
+                                            .initial_backoff(Duration::from_millis(5)),
+                                    )
+                                    .send()
+                                    .await
+                            };
+                            let learn_fut = async move {
+                                started_rx.await.unwrap();
+                                let resp = learner.get(&learn_url).unwrap().send().await.unwrap();
+                                assert_eq!(resp.status(), StatusCode::OK);
+                                let _ = release_tx.send(());
+                            };
+
+                            let (result, ()) =
+                                futures_util::future::join(upload_fut, learn_fut).await;
+                            let resp = result.unwrap();
+                            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+                        })
+                        .unwrap();
+
+                        let seen = fixture.seen();
+                        assert!(
+                            !seen.iter().any(|entry| entry.scheme == "https" && entry.path == "/upload"),
+                            "one-shot streaming POST must never be replayed over HTTPS: {seen:?}"
+                        );
+                    }
+                }
             }
         }
     };
@@ -1466,3 +1961,116 @@ mod contract {
     #[cfg(feature = "compio")]
     tls_contract!(compio, CompioRuntime, CompioClient);
 }
+
+#[cfg(feature = "blocking")]
+macro_rules! blocking_hsts_retry_test {
+    ($test_name:ident, $client:ident, $blocking:ident) => {
+        #[test]
+        fn $test_name() {
+            const DOMAIN: &str = "hsts-blocking-retry.test";
+            for adaptive_h2c in [false, true] {
+                let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+                let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+                let fixture = DualHttpHttpsFixture::spawn(
+                    DOMAIN,
+                    false,
+                    Some(started_tx),
+                    Some(release_rx),
+                );
+                let addr = fixture.addr;
+                let ca = fixture.ca_certificate();
+                let http_url = fixture.http_url(DOMAIN, "/retry");
+                let learn_url = fixture.https_url(DOMAIN, "/learn-hsts");
+
+                let hsts = HstsStore::new();
+                let jar = CookieJar::new();
+                let main_client = aioduct::$blocking::new(
+                    aioduct::$client::builder()
+                        .add_root_certificates(std::slice::from_ref(&ca))
+                        .system_hsts(hsts.clone())
+                        .cookie_jar(jar.clone())
+                        .adaptive_h2c(adaptive_h2c)
+                        .retry(
+                            RetryConfig::default()
+                                .max_retries(2)
+                                .initial_backoff(Duration::from_millis(5)),
+                        )
+                        .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![addr]) })
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap();
+
+                let learner_hsts = hsts.clone();
+                let learner_jar = jar.clone();
+                let learner_thread = std::thread::spawn(move || {
+                    let learner = aioduct::$blocking::new(
+                        aioduct::$client::builder()
+                            .add_root_certificates(&[ca])
+                            .system_hsts(learner_hsts.clone())
+                            .cookie_jar(learner_jar)
+                            .resolver(
+                                move |_: aioduct::ResolveRequest| async move { Ok(vec![addr]) },
+                            )
+                            .timeout(Duration::from_secs(5))
+                            .build()
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    started_rx.blocking_recv().unwrap();
+                    let resp = learner.get(&learn_url).unwrap().send().unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    assert_eq!(resp.text().unwrap(), "hsts-learned");
+                    assert!(learner_hsts.should_upgrade(DOMAIN));
+                    let _ = release_tx.send(());
+                });
+
+                let resp = main_client.get(&http_url).unwrap().send().unwrap();
+                learner_thread.join().unwrap();
+
+                assert_eq!(resp.status(), StatusCode::OK);
+                assert_eq!(resp.url().scheme_str(), Some("https"));
+                assert_eq!(resp.text().unwrap(), "https-ok");
+
+                let seen = fixture.seen();
+                let http_hits: Vec<_> =
+                    seen.iter().filter(|entry| entry.scheme == "http").collect();
+                let https_hits: Vec<_> =
+                    seen.iter().filter(|entry| entry.scheme == "https").collect();
+                assert_eq!(
+                    http_hits.len(),
+                    1,
+                    "adaptive_h2c={adaptive_h2c}: blocking retry must not revisit cleartext origin: {seen:?}"
+                );
+                assert_eq!(https_hits.len(), 2, "{seen:?}");
+                let retry_https = https_hits
+                    .iter()
+                    .find(|entry| entry.path == "/retry")
+                    .expect("expected upgraded HTTPS blocking retry");
+                assert_eq!(retry_https.cookie.as_deref(), Some("sec=1"));
+            }
+        }
+    };
+}
+
+#[cfg(all(feature = "tokio", feature = "blocking"))]
+blocking_hsts_retry_test!(
+    tokio_blocking_retry_backoff_learns_hsts_and_upgrades,
+    TokioClient,
+    BlockingTokioClient
+);
+
+#[cfg(all(feature = "smol", feature = "blocking"))]
+blocking_hsts_retry_test!(
+    smol_blocking_retry_backoff_learns_hsts_and_upgrades,
+    SmolClient,
+    BlockingSmolClient
+);
+
+#[cfg(all(feature = "compio", feature = "blocking"))]
+blocking_hsts_retry_test!(
+    compio_blocking_retry_backoff_learns_hsts_and_upgrades,
+    CompioClient,
+    BlockingCompioClient
+);

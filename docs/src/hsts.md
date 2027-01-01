@@ -35,7 +35,7 @@ let client = TokioClient::builder()
 ## How It Works
 
 1. When an HTTPS response contains a `Strict-Transport-Security` header, the domain and its policy are recorded in the store
-2. On subsequent requests to the same domain over `http://`, the URL is transparently upgraded to `https://`
+2. On subsequent requests to the same domain over `http://` — including configured retries and in-attempt Digest `401` replays when HSTS is learned during backoff or challenge draining — the URL is transparently upgraded to `https://` per RFC 6797 §8.3 (`:80` maps to `:443`, other explicit ports are preserved, TLS errors fail closed without downgrading, and cleartext cache/Digest state is discarded before the HTTPS attempt)
 3. If the header includes `includeSubDomains`, all subdomains of the host are also upgraded
 4. A `max-age=0` directive removes the domain from the store
 

@@ -5008,3 +5008,1565 @@ fn execute_machine_caches_alt_svc_and_ignores_421_and_proxied_in_send_and_local_
     run::<SendMode>();
     run::<LocalMode>();
 }
+
+struct RecordingSigner {
+    bases: Arc<Mutex<Vec<String>>>,
+}
+
+impl MessageSignatureSigner for RecordingSigner {
+    fn sign(&self, signature_base: &[u8]) -> Result<Vec<u8>, AioductError> {
+        self.bases
+            .lock()
+            .unwrap()
+            .push(String::from_utf8(signature_base.to_vec()).unwrap());
+        Ok(b"recorded-sig".to_vec())
+    }
+}
+
+#[test]
+fn hsts_learned_during_retry_backoff_upgrades_snapshot_port_host_cookies_netrc_h2c_and_signature() {
+    fn run<M: ExecutionMode>() {
+        let mut core = empty_core();
+        let hsts = HstsStore::new();
+        core.hsts = Some(hsts.clone().into_attached());
+
+        let jar = CookieJar::new();
+        let mut initial_cookies = HeaderMap::new();
+        initial_cookies.insert(SET_COOKIE, HeaderValue::from_static("plain=1; Path=/"));
+        initial_cookies.append(
+            SET_COOKIE,
+            HeaderValue::from_static("secret=2; Secure; Path=/"),
+        );
+        jar.store_from_response("example.com", "/", &initial_cookies);
+        core.cookie_jar = Some(jar);
+
+        let netrc_pass = random_password();
+        core.netrc = Some(crate::netrc::Netrc::parse(&format!(
+            "machine example.com login alice password {netrc_pass}\n"
+        )));
+
+        let signed_bases = Arc::new(Mutex::new(Vec::new()));
+        let sig_config = MessageSignatureConfig::new("sig1")
+            .unwrap()
+            .component(MessageSignatureComponent::scheme())
+            .component(MessageSignatureComponent::authority())
+            .component(MessageSignatureComponent::target_uri())
+            .component(MessageSignatureComponent::header(http::header::HOST))
+            .component(MessageSignatureComponent::header(COOKIE));
+        core.message_signature = Some(AutomaticMessageSignature::new(
+            sig_config,
+            Arc::new(RecordingSigner {
+                bases: Arc::clone(&signed_bases),
+            }),
+        ));
+
+        let finalized = Mutex::new(FinalizedRequestState::new(
+            Method::GET,
+            BodyReplayability::Empty,
+            3,
+            None,
+        ));
+
+        // Attempt 0: host is not yet a Known HSTS Host -> cleartext http://example.com:80/api?k=1.
+        let mut machine0 = ExecuteMachine::<_, M>::new(
+            &core,
+            ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: "http://example.com:80/api?k=1".parse().unwrap(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::default(),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::AdaptiveH2c,
+                automatic_content_digest: false,
+                original_fragment: Some("frag".to_owned()),
+                finalized_request: Some(&finalized),
+                retry_peers: None,
+            },
+        );
+        let sig0 = match machine0.step(ExecuteEvent::Start) {
+            ExecuteAction::SignRequest(action) => action.signature,
+            other => panic!("expected SignRequest, got {}", action_name(&other)),
+        };
+        let signed0 = sig0.sign_local().now_or_never().unwrap().unwrap();
+        let dispatch0 = match machine0.step(ExecuteEvent::Signed(Ok(signed0))) {
+            ExecuteAction::Dispatch(dispatch) => dispatch,
+            other => panic!("expected Dispatch, got {}", action_name(&other)),
+        };
+        assert_eq!(machine0.current_uri(), "http://example.com:80/api?k=1");
+        assert_eq!(dispatch0.protocol_hint, ProtocolHint::AdaptiveH2c);
+        assert_eq!(
+            dispatch0.request.headers()[http::header::HOST],
+            "example.com:80"
+        );
+        assert_eq!(dispatch0.request.headers()[COOKIE], "plain=1");
+        assert!(
+            !dispatch0.request.headers().contains_key(AUTHORIZATION),
+            "non-loopback http:// must not send .netrc credentials"
+        );
+        let resp0 = http::Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(M::empty_body())
+            .unwrap();
+        assert!(matches!(
+            machine0.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                resp0,
+                machine0.current_uri().clone(),
+            )))),
+            ExecuteAction::Finish { result: Ok(_), .. }
+        ));
+
+        // RetryMachine queues the finalized cleartext snapshot before backoff.
+        assert_eq!(
+            finalized.lock().unwrap().try_start_configured_retry(),
+            Some(1)
+        );
+
+        // During backoff, a separate HTTPS response teaches HSTS for example.com.
+        let mut hsts_headers = HeaderMap::new();
+        hsts_headers.insert(
+            http::header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static("max-age=3600"),
+        );
+        hsts.store_from_response("example.com", &hsts_headers);
+
+        // Attempt 1: finalized snapshot upgrades to https://example.com:443/api?k=1.
+        let mut machine1 = ExecuteMachine::<_, M>::new(
+            &core,
+            ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: "http://example.com:80/api?k=1".parse().unwrap(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::default(),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::AdaptiveH2c,
+                automatic_content_digest: false,
+                original_fragment: Some("frag".to_owned()),
+                finalized_request: Some(&finalized),
+                retry_peers: None,
+            },
+        );
+        let sig1 = match machine1.step(ExecuteEvent::Start) {
+            ExecuteAction::SignRequest(action) => action.signature,
+            other => panic!("expected SignRequest on retry, got {}", action_name(&other)),
+        };
+        let signed1 = sig1.sign_local().now_or_never().unwrap().unwrap();
+        let dispatch1 = match machine1.step(ExecuteEvent::Signed(Ok(signed1))) {
+            ExecuteAction::Dispatch(dispatch) => dispatch,
+            other => panic!("expected Dispatch on retry, got {}", action_name(&other)),
+        };
+        assert_eq!(machine1.current_uri(), "https://example.com:443/api?k=1");
+        assert_eq!(
+            dispatch1.protocol_hint,
+            ProtocolHint::Auto,
+            "upgraded HTTPS retry must exit AdaptiveH2c"
+        );
+        assert_eq!(
+            dispatch1.request.headers()[http::header::HOST],
+            "example.com:443",
+            "auto-synthesized Host must update :80 -> :443"
+        );
+        let cookie_str = dispatch1.request.headers()[COOKIE].to_str().unwrap();
+        assert!(cookie_str.contains("plain=1"), "cookie_str={cookie_str}");
+        assert!(
+            cookie_str.contains("secret=2"),
+            "HTTPS retry must include Secure cookies; cookie_str={cookie_str}"
+        );
+        assert!(
+            dispatch1.request.headers().contains_key(AUTHORIZATION),
+            "HTTPS retry must apply .netrc credentials"
+        );
+
+        let bases = signed_bases.lock().unwrap();
+        assert_eq!(bases.len(), 2);
+        assert!(bases[0].contains("\"@scheme\": http\n"), "{}", bases[0]);
+        assert!(
+            bases[0].contains("\"host\": example.com:80\n"),
+            "{}",
+            bases[0]
+        );
+        assert!(bases[1].contains("\"@scheme\": https\n"), "{}", bases[1]);
+        assert!(
+            bases[1].contains("\"@target-uri\": https://example.com:443/api?k=1\n"),
+            "{}",
+            bases[1]
+        );
+        assert!(
+            bases[1].contains("\"host\": example.com:443\n"),
+            "{}",
+            bases[1]
+        );
+        drop(bases);
+
+        // If Attempt 1 also gets 503, Attempt 2 stays on the persisted https:// snapshot.
+        let resp1 = http::Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .body(M::empty_body())
+            .unwrap();
+        assert!(matches!(
+            machine1.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                resp1,
+                machine1.current_uri().clone(),
+            )))),
+            ExecuteAction::Finish { result: Ok(_), .. }
+        ));
+        assert_eq!(
+            finalized.lock().unwrap().try_start_configured_retry(),
+            Some(2)
+        );
+
+        let mut machine2 = ExecuteMachine::<_, M>::new(
+            &core,
+            ExecuteInput::<M> {
+                method: Method::GET,
+                original_uri: "http://example.com:80/api?k=1".parse().unwrap(),
+                headers: HeaderMap::new(),
+                body: None,
+                version: None,
+                timeouts: AttemptTimeouts::default(),
+                read_timeout: None,
+                no_decompression: false,
+                bypass_cache: false,
+                force_addr: None,
+                protocol_hint: ProtocolHint::AdaptiveH2c,
+                automatic_content_digest: false,
+                original_fragment: Some("frag".to_owned()),
+                finalized_request: Some(&finalized),
+                retry_peers: None,
+            },
+        );
+        let sig2 = match machine2.step(ExecuteEvent::Start) {
+            ExecuteAction::SignRequest(action) => action.signature,
+            other => panic!(
+                "expected SignRequest on attempt 2, got {}",
+                action_name(&other)
+            ),
+        };
+        let signed2 = sig2.sign_local().now_or_never().unwrap().unwrap();
+        let dispatch2 = match machine2.step(ExecuteEvent::Signed(Ok(signed2))) {
+            ExecuteAction::Dispatch(dispatch) => dispatch,
+            other => panic!(
+                "expected Dispatch on attempt 2, got {}",
+                action_name(&other)
+            ),
+        };
+        assert_eq!(machine2.current_uri(), "https://example.com:443/api?k=1");
+        assert_eq!(dispatch2.protocol_hint, ProtocolHint::Auto);
+        assert_eq!(
+            dispatch2.request.headers()[http::header::HOST],
+            "example.com:443"
+        );
+    }
+
+    run::<SendMode>();
+    run::<LocalMode>();
+}
+
+#[test]
+fn hsts_retry_upgrade_preserves_non_80_port_and_custom_vhost_host_header() {
+    fn run<M: ExecutionMode>() {
+        for (raw_uri, custom_host, expected_uri, expected_host) in [
+            (
+                "http://example.com:8080/item",
+                Some("vhost.internal"),
+                "https://example.com:8080/item",
+                Some("vhost.internal"),
+            ),
+            (
+                "http://example.com:80/item",
+                Some("vhost.internal"),
+                "https://example.com:443/item",
+                Some("vhost.internal"),
+            ),
+            (
+                "http://example.com:80/item",
+                Some("EXAMPLE.COM:80"),
+                "https://example.com:443/item",
+                Some("example.com:443"),
+            ),
+            (
+                "http://example.com/item",
+                None,
+                "https://example.com/item",
+                None,
+            ),
+        ] {
+            let mut core = empty_core();
+            let hsts = HstsStore::new();
+            core.hsts = Some(hsts.clone().into_attached());
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                None,
+            ));
+
+            let mut headers = HeaderMap::new();
+            if let Some(host) = custom_host {
+                headers.insert(http::header::HOST, HeaderValue::from_str(host).unwrap());
+            }
+
+            let mut m0 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: raw_uri.parse().unwrap(),
+                    headers: headers.clone(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            assert!(matches!(
+                m0.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let resp0 = http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    resp0,
+                    m0.current_uri().clone(),
+                )))),
+                ExecuteAction::Finish { result: Ok(_), .. }
+            ));
+            drop(m0);
+
+            assert_eq!(
+                finalized.lock().unwrap().try_start_configured_retry(),
+                Some(1)
+            );
+            let mut hsts_headers = HeaderMap::new();
+            hsts_headers.insert(
+                http::header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=3600"),
+            );
+            hsts.store_from_response("example.com", &hsts_headers);
+
+            let mut m1 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: raw_uri.parse().unwrap(),
+                    headers,
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            let ExecuteAction::Dispatch(d1) = m1.step(ExecuteEvent::Start) else {
+                panic!("expected Dispatch on upgraded retry");
+            };
+            assert_eq!(m1.current_uri(), expected_uri);
+            assert_eq!(
+                d1.request
+                    .headers()
+                    .get(http::header::HOST)
+                    .and_then(|v| v.to_str().ok()),
+                expected_host,
+                "case {raw_uri} / {custom_host:?}"
+            );
+        }
+    }
+
+    run::<SendMode>();
+    run::<LocalMode>();
+}
+
+#[test]
+fn hsts_retry_upgrade_isolates_http_cache_validators_and_stale_if_error() {
+    fn run<M: ExecutionMode>() {
+        let http_uri: Uri = "http://example.com/item".parse().unwrap();
+        let https_uri: Uri = "https://example.com/item".parse().unwrap();
+        let caller_ims = "Mon, 01 Jan 2024 00:00:00 GMT";
+
+        // Subcase A: stale http:// cache entry must NOT revalidate or leak into https://;
+        // stale https:// entry supplies its own ETag while cleartext Last-Modified is stripped.
+        {
+            let mut core = empty_core();
+            let hsts = HstsStore::new();
+            core.hsts = Some(hsts.clone().into_attached());
+            let cache = HttpCache::new();
+            let mut stale_http = HeaderMap::new();
+            stale_http.insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("max-age=0, stale-if-error=60"),
+            );
+            stale_http.insert(ETAG, HeaderValue::from_static("\"http-v1\""));
+            stale_http.insert(
+                http::header::LAST_MODIFIED,
+                HeaderValue::from_static("Mon, 01 Jan 2024 00:00:00 GMT"),
+            );
+            cache.store(
+                &Method::GET,
+                &http_uri,
+                StatusCode::OK,
+                &stale_http,
+                &Bytes::from_static(b"http-stale"),
+                &HeaderMap::new(),
+            );
+            let mut stale_https = HeaderMap::new();
+            stale_https.insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("max-age=0, stale-if-error=60"),
+            );
+            stale_https.insert(ETAG, HeaderValue::from_static("\"https-v2\""));
+            cache.store(
+                &Method::GET,
+                &https_uri,
+                StatusCode::OK,
+                &stale_https,
+                &Bytes::from_static(b"https-stale"),
+                &HeaderMap::new(),
+            );
+            core.cache = Some(cache.into_attached());
+
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                None,
+            ));
+
+            let mut m0 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: http_uri.clone(),
+                    headers: HeaderMap::new(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            let ExecuteAction::Dispatch(d0) = m0.step(ExecuteEvent::Start) else {
+                panic!("expected Dispatch 0");
+            };
+            assert_eq!(d0.request.headers()[IF_NONE_MATCH], "\"http-v1\"");
+            assert_eq!(
+                d0.request.headers()[http::header::IF_MODIFIED_SINCE],
+                "Mon, 01 Jan 2024 00:00:00 GMT"
+            );
+
+            // 429 is retryable and does not trigger stale-if-error.
+            let resp0 = http::Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    resp0,
+                    http_uri.clone(),
+                )))),
+                ExecuteAction::Finish { result: Ok(_), .. }
+            ));
+
+            assert_eq!(
+                finalized.lock().unwrap().try_start_configured_retry(),
+                Some(1)
+            );
+            let mut hsts_headers = HeaderMap::new();
+            hsts_headers.insert(
+                http::header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=3600"),
+            );
+            hsts.store_from_response("example.com", &hsts_headers);
+
+            let mut m1 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: http_uri.clone(),
+                    headers: HeaderMap::new(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            let ExecuteAction::Dispatch(d1) = m1.step(ExecuteEvent::Start) else {
+                panic!("expected Dispatch 1");
+            };
+            assert_eq!(m1.current_uri(), &https_uri);
+            assert_eq!(
+                d1.request.headers()[IF_NONE_MATCH],
+                "\"https-v2\"",
+                "must replace http:// cache ETag with https:// cache ETag"
+            );
+            assert!(
+                !d1.request
+                    .headers()
+                    .contains_key(http::header::IF_MODIFIED_SINCE),
+                "must strip http:// cache-injected If-Modified-Since on HSTS upgrade"
+            );
+            let resp1 = http::Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .body(M::empty_body())
+                .unwrap();
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } = m1.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                resp1,
+                https_uri.clone(),
+            ))))
+            else {
+                panic!("expected 304 CacheRevalidated finish");
+            };
+            assert_eq!(pending.source, ResponseSource::CacheRevalidated);
+            let body = pending
+                .response
+                .into_body()
+                .collect()
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+                .to_bytes();
+            assert_eq!(body, Bytes::from_static(b"https-stale"));
+        }
+
+        // Subcase D: caller-supplied conditional headers (cache Miss) are preserved verbatim.
+        {
+            let mut core = empty_core();
+            let hsts = HstsStore::new();
+            core.hsts = Some(hsts.clone().into_attached());
+            core.cache = Some(HttpCache::new().into_attached());
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                None,
+            ));
+            let mut req_headers = HeaderMap::new();
+            req_headers.insert(
+                http::header::IF_MODIFIED_SINCE,
+                HeaderValue::from_static(caller_ims),
+            );
+            let mut m0 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: http_uri.clone(),
+                    headers: req_headers.clone(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            assert!(matches!(
+                m0.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let resp0 = http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    resp0,
+                    http_uri.clone(),
+                )))),
+                ExecuteAction::Finish { result: Ok(_), .. }
+            ));
+            assert_eq!(
+                finalized.lock().unwrap().try_start_configured_retry(),
+                Some(1)
+            );
+            let mut hsts_headers = HeaderMap::new();
+            hsts_headers.insert(
+                http::header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=3600"),
+            );
+            hsts.store_from_response("example.com", &hsts_headers);
+            let mut m1 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: http_uri.clone(),
+                    headers: req_headers,
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            let ExecuteAction::Dispatch(d1) = m1.step(ExecuteEvent::Start) else {
+                panic!("expected Dispatch 1");
+            };
+            assert_eq!(m1.current_uri(), &https_uri);
+            assert_eq!(
+                d1.request.headers()[http::header::IF_MODIFIED_SINCE],
+                caller_ims,
+                "caller-supplied conditional header must be preserved across HSTS upgrade"
+            );
+        }
+
+        // Subcase B: when https:// misses cache, http:// validators and stale-if-error
+        // must both be dropped (no cleartext body served on HTTPS transport error).
+        {
+            let mut core = empty_core();
+            let hsts = HstsStore::new();
+            core.hsts = Some(hsts.clone().into_attached());
+            let cache = HttpCache::new();
+            let mut stale_http = HeaderMap::new();
+            stale_http.insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("max-age=0, stale-if-error=60"),
+            );
+            stale_http.insert(ETAG, HeaderValue::from_static("\"http-only\""));
+            cache.store(
+                &Method::GET,
+                &http_uri,
+                StatusCode::OK,
+                &stale_http,
+                &Bytes::from_static(b"cleartext-stale"),
+                &HeaderMap::new(),
+            );
+            core.cache = Some(cache.into_attached());
+
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                None,
+            ));
+            let mut m0 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: http_uri.clone(),
+                    headers: HeaderMap::new(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            let ExecuteAction::Dispatch(d0) = m0.step(ExecuteEvent::Start) else {
+                panic!("expected Dispatch 0");
+            };
+            assert_eq!(d0.request.headers()[IF_NONE_MATCH], "\"http-only\"");
+            let resp0 = http::Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    resp0,
+                    http_uri.clone(),
+                )))),
+                ExecuteAction::Finish { result: Ok(_), .. }
+            ));
+
+            assert_eq!(
+                finalized.lock().unwrap().try_start_configured_retry(),
+                Some(1)
+            );
+            let mut hsts_headers = HeaderMap::new();
+            hsts_headers.insert(
+                http::header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=3600"),
+            );
+            hsts.store_from_response("example.com", &hsts_headers);
+
+            let mut m1 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: http_uri.clone(),
+                    headers: HeaderMap::new(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            let ExecuteAction::Dispatch(d1) = m1.step(ExecuteEvent::Start) else {
+                panic!("expected Dispatch 1");
+            };
+            assert_eq!(m1.current_uri(), &https_uri);
+            assert!(
+                !d1.request.headers().contains_key(IF_NONE_MATCH),
+                "cleartext cache validator must be stripped on HSTS upgrade"
+            );
+            let err = AioductError::Io(crate::error::IoError::new(
+                std::io::ErrorKind::ConnectionReset,
+                "https reset",
+            ));
+            assert!(
+                matches!(
+                    m1.step(ExecuteEvent::Dispatched(Err(err))),
+                    ExecuteAction::Finish { result: Err(_), .. }
+                ),
+                "cleartext stale-if-error entry must never satisfy an HTTPS retry"
+            );
+        }
+
+        // Subcase C: fresh https:// cache hit short-circuits the upgraded retry without dispatch.
+        {
+            let mut core = empty_core();
+            let hsts = HstsStore::new();
+            core.hsts = Some(hsts.clone().into_attached());
+            let cache = HttpCache::new();
+            let mut fresh_https = HeaderMap::new();
+            fresh_https.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=60"));
+            cache.store(
+                &Method::GET,
+                &https_uri,
+                StatusCode::OK,
+                &fresh_https,
+                &Bytes::from_static(b"https-fresh-hit"),
+                &HeaderMap::new(),
+            );
+            core.cache = Some(cache.into_attached());
+
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                None,
+            ));
+            let mut m0 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: http_uri.clone(),
+                    headers: HeaderMap::new(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            assert!(matches!(
+                m0.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let resp0 = http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    resp0,
+                    http_uri.clone(),
+                )))),
+                ExecuteAction::Finish { result: Ok(_), .. }
+            ));
+
+            assert_eq!(
+                finalized.lock().unwrap().try_start_configured_retry(),
+                Some(1)
+            );
+            let mut hsts_headers = HeaderMap::new();
+            hsts_headers.insert(
+                http::header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=3600"),
+            );
+            hsts.store_from_response("example.com", &hsts_headers);
+
+            let mut m1 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: http_uri.clone(),
+                    headers: HeaderMap::new(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } = m1.step(ExecuteEvent::Start)
+            else {
+                panic!("expected fresh HTTPS CacheHit");
+            };
+            assert_eq!(pending.source, ResponseSource::CacheHit);
+            let body = pending
+                .response
+                .into_body()
+                .collect()
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+                .to_bytes();
+            assert_eq!(body, Bytes::from_static(b"https-fresh-hit"));
+        }
+    }
+
+    run::<SendMode>();
+    run::<LocalMode>();
+}
+
+#[test]
+fn hsts_retry_upgrade_clears_cleartext_digest_on_backoff_and_401_drain() {
+    fn run<M: ExecutionMode>() {
+        let http_uri: Uri = "http://example.com:80/secret".parse().unwrap();
+        let https_uri: Uri = "https://example.com:443/secret".parse().unwrap();
+        let digest_header =
+            "Digest realm=\"r\", nonce=\"cleartext-nonce\", qop=\"auth\", algorithm=SHA-256";
+        let tls_digest_header =
+            "Digest realm=\"r\", nonce=\"tls-nonce\", qop=\"auth\", algorithm=SHA-256";
+
+        // Configured retry after backoff: cleartext 401 Digest answered -> 503 -> HSTS learned
+        // during backoff -> upgraded retry MUST strip cleartext-derived Digest Authorization and
+        // challenge.
+        {
+            let mut core = empty_core();
+            let hsts = HstsStore::new();
+            core.hsts = Some(hsts.clone().into_attached());
+            core.digest_auth = Some(DigestAuth::new("alice".to_owned(), random_password()));
+
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                3,
+                None,
+            ));
+            let mut m0 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: http_uri.clone(),
+                    headers: HeaderMap::new(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            assert!(matches!(
+                m0.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let challenge_resp = http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(WWW_AUTHENTICATE, digest_header)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    challenge_resp,
+                    http_uri.clone(),
+                )))),
+                ExecuteAction::DiscardBody(_)
+            ));
+            let ExecuteAction::Dispatch(auth_dispatch) =
+                m0.step(ExecuteEvent::BodyDiscarded(Ok(0)))
+            else {
+                panic!("expected authenticated Digest dispatch");
+            };
+            assert!(
+                auth_dispatch.request.headers()[AUTHORIZATION]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("Digest ")
+            );
+            let resp_503 = http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    resp_503,
+                    http_uri.clone(),
+                )))),
+                ExecuteAction::Finish { result: Ok(_), .. }
+            ));
+
+            assert_eq!(
+                finalized.lock().unwrap().try_start_configured_retry(),
+                Some(2)
+            );
+            let mut hsts_headers = HeaderMap::new();
+            hsts_headers.insert(
+                http::header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=3600"),
+            );
+            hsts.store_from_response("example.com", &hsts_headers);
+
+            let mut m1 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: http_uri.clone(),
+                    headers: HeaderMap::new(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            let ExecuteAction::Dispatch(upgraded_dispatch) = m1.step(ExecuteEvent::Start) else {
+                panic!("expected upgraded Dispatch");
+            };
+            assert_eq!(m1.current_uri(), &https_uri);
+            assert!(
+                !upgraded_dispatch
+                    .request
+                    .headers()
+                    .contains_key(AUTHORIZATION),
+                "cleartext-originated Digest Authorization must not be sent over HTTPS"
+            );
+        }
+
+        // Configured retry preserves caller-supplied Bearer Authorization when no Digest
+        // challenge occurred.
+        {
+            let mut core = empty_core();
+            let hsts = HstsStore::new();
+            core.hsts = Some(hsts.clone().into_attached());
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                None,
+            ));
+            let mut req_headers = HeaderMap::new();
+            req_headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_static("Bearer caller-token"),
+            );
+            let mut m0 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: http_uri.clone(),
+                    headers: req_headers.clone(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            assert!(matches!(
+                m0.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let resp_503 = http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    resp_503,
+                    http_uri.clone(),
+                )))),
+                ExecuteAction::Finish { result: Ok(_), .. }
+            ));
+            assert_eq!(
+                finalized.lock().unwrap().try_start_configured_retry(),
+                Some(1)
+            );
+            let mut hsts_headers = HeaderMap::new();
+            hsts_headers.insert(
+                http::header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=3600"),
+            );
+            hsts.store_from_response("example.com", &hsts_headers);
+            let mut m1 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: http_uri.clone(),
+                    headers: req_headers,
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            let ExecuteAction::Dispatch(d1) = m1.step(ExecuteEvent::Start) else {
+                panic!("expected upgraded Dispatch");
+            };
+            assert_eq!(m1.current_uri(), &https_uri);
+            assert_eq!(d1.request.headers()[AUTHORIZATION], "Bearer caller-token");
+        }
+
+        // In-attempt Digest 401 body drain: HSTS learned while draining cleartext 401 Digest body
+        // (even with RedirectPolicy::None and AdaptiveH2c) upgrades to HTTPS without cleartext
+        // Digest Authorization, exits AdaptiveH2c, commits permit, and answers a subsequent
+        // TLS-protected 401 Digest challenge cleanly.
+        {
+            let mut core = empty_core();
+            core.redirect_policy = RedirectPolicy::none();
+            let hsts = HstsStore::new();
+            core.hsts = Some(hsts.clone().into_attached());
+            core.digest_auth = Some(DigestAuth::new("alice".to_owned(), random_password()));
+
+            let budget = RetryBudget::new(3, 0);
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                3,
+                Some(budget.clone()),
+            ));
+            let mut m0 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: http_uri.clone(),
+                    headers: HeaderMap::new(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::AdaptiveH2c,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            let ExecuteAction::Dispatch(d0) = m0.step(ExecuteEvent::Start) else {
+                panic!("expected Dispatch 0");
+            };
+            assert_eq!(d0.protocol_hint, ProtocolHint::AdaptiveH2c);
+            let cleartext_401 = http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(WWW_AUTHENTICATE, digest_header)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    cleartext_401,
+                    http_uri.clone(),
+                )))),
+                ExecuteAction::DiscardBody(_)
+            ));
+            assert_eq!(budget.available(), 2);
+
+            // HSTS learned during 401 body drain!
+            let mut hsts_headers = HeaderMap::new();
+            hsts_headers.insert(
+                http::header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=3600"),
+            );
+            hsts.store_from_response("example.com", &hsts_headers);
+
+            let ExecuteAction::Dispatch(d_https) = m0.step(ExecuteEvent::BodyDiscarded(Ok(0)))
+            else {
+                panic!("expected upgraded HTTPS Dispatch after 401 drain");
+            };
+            assert_eq!(m0.current_uri(), &https_uri);
+            assert_eq!(d_https.protocol_hint, ProtocolHint::Auto);
+            assert!(
+                !d_https.request.headers().contains_key(AUTHORIZATION),
+                "must discard cleartext 401 Digest challenge when upgrading to HTTPS"
+            );
+            assert_eq!(finalized.lock().unwrap().retry_attempt(), 1);
+            assert_eq!(budget.available(), 2);
+
+            // Genuine TLS-protected 401 Digest challenge over HTTPS is answered normally.
+            let tls_401 = http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(WWW_AUTHENTICATE, tls_digest_header)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    tls_401,
+                    https_uri.clone(),
+                )))),
+                ExecuteAction::DiscardBody(_)
+            ));
+            let ExecuteAction::Dispatch(d_tls_auth) = m0.step(ExecuteEvent::BodyDiscarded(Ok(0)))
+            else {
+                panic!("expected TLS Digest Dispatch");
+            };
+            assert_eq!(m0.current_uri(), &https_uri);
+            let auth = d_tls_auth.request.headers()[AUTHORIZATION]
+                .to_str()
+                .unwrap();
+            assert!(auth.contains("nonce=\"tls-nonce\""), "auth={auth}");
+            assert_eq!(finalized.lock().unwrap().retry_attempt(), 2);
+            assert_eq!(budget.available(), 1);
+        }
+
+        // In-attempt Digest 401 drain refunds RetryBudget if a fresh HTTPS cache hit satisfies
+        // the upgraded retry without dispatching.
+        {
+            let mut core = empty_core();
+            core.redirect_policy = RedirectPolicy::none();
+            let hsts = HstsStore::new();
+            core.hsts = Some(hsts.clone().into_attached());
+            core.digest_auth = Some(DigestAuth::new("alice".to_owned(), random_password()));
+            let cache = HttpCache::new();
+            let mut fresh = HeaderMap::new();
+            fresh.insert(CACHE_CONTROL, HeaderValue::from_static("max-age=60"));
+            cache.store(
+                &Method::GET,
+                &https_uri,
+                StatusCode::OK,
+                &fresh,
+                &Bytes::from_static(b"cached-https"),
+                &HeaderMap::new(),
+            );
+            core.cache = Some(cache.into_attached());
+
+            let budget = RetryBudget::new(2, 0);
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                Some(budget.clone()),
+            ));
+            let mut m0 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: http_uri.clone(),
+                    headers: HeaderMap::new(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            assert!(matches!(
+                m0.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let cleartext_401 = http::Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(WWW_AUTHENTICATE, digest_header)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    cleartext_401,
+                    http_uri.clone(),
+                )))),
+                ExecuteAction::DiscardBody(_)
+            ));
+            assert_eq!(budget.available(), 1);
+            let mut hsts_headers = HeaderMap::new();
+            hsts_headers.insert(
+                http::header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=3600"),
+            );
+            hsts.store_from_response("example.com", &hsts_headers);
+            let ExecuteAction::Finish {
+                result: Ok(pending),
+                ..
+            } = m0.step(ExecuteEvent::BodyDiscarded(Ok(0)))
+            else {
+                panic!("expected fresh HTTPS cache hit");
+            };
+            assert_eq!(pending.source, ResponseSource::CacheHit);
+            assert_eq!(
+                budget.available(),
+                2,
+                "uncommitted Digest permit must refund budget when no wire retry occurs"
+            );
+        }
+    }
+
+    run::<SendMode>();
+    run::<LocalMode>();
+}
+
+#[test]
+fn hsts_retry_upgrade_reconciles_force_addr_redirected_hop_and_one_shot_body() {
+    fn run<M: ExecutionMode>() {
+        let pinned: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+
+        // 1. force_addr: cleared when client_side_load_balancing == true, preserved when false.
+        for lb in [false, true] {
+            let mut core = empty_core();
+            core.client_side_load_balancing = lb;
+            let hsts = HstsStore::new();
+            core.hsts = Some(hsts.clone().into_attached());
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                None,
+            ));
+            let mut peers = crate::pool::RetryPeers::default();
+
+            let mut m0 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: "http://example.com/lb".parse().unwrap(),
+                    headers: HeaderMap::new(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: Some(pinned),
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: Some(&mut peers),
+                },
+            );
+            let ExecuteAction::Dispatch(d0) = m0.step(ExecuteEvent::Start) else {
+                panic!("expected Dispatch 0");
+            };
+            assert_eq!(d0.force_addr, Some(pinned));
+            let resp0 = http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    resp0,
+                    m0.current_uri().clone(),
+                )))),
+                ExecuteAction::Finish { result: Ok(_), .. }
+            ));
+            drop(m0);
+
+            assert_eq!(
+                finalized.lock().unwrap().try_start_configured_retry(),
+                Some(1)
+            );
+            let mut hsts_headers = HeaderMap::new();
+            hsts_headers.insert(
+                http::header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=3600"),
+            );
+            hsts.store_from_response("example.com", &hsts_headers);
+
+            let mut m1 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: "http://example.com/lb".parse().unwrap(),
+                    headers: HeaderMap::new(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: Some(pinned),
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: Some(&mut peers),
+                },
+            );
+            let ExecuteAction::Dispatch(d1) = m1.step(ExecuteEvent::Start) else {
+                panic!("expected Dispatch 1");
+            };
+            assert_eq!(m1.current_uri(), "https://example.com/lb");
+            assert_eq!(
+                d1.force_addr,
+                if lb { None } else { Some(pinned) },
+                "lb={lb}"
+            );
+        }
+
+        // 2. Post-redirect retry upgrades only the finalized target hop.
+        {
+            let mut core = empty_core();
+            core.redirect_policy = RedirectPolicy::limited(2);
+            let hsts = HstsStore::new();
+            core.hsts = Some(hsts.clone().into_attached());
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::GET,
+                BodyReplayability::Empty,
+                2,
+                None,
+            ));
+
+            let mut m0 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: "http://origin.example/start".parse().unwrap(),
+                    headers: HeaderMap::new(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            assert!(matches!(
+                m0.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            let redirect_resp = http::Response::builder()
+                .status(StatusCode::FOUND)
+                .header(LOCATION, "http://target.example:80/final")
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    redirect_resp,
+                    m0.current_uri().clone(),
+                )))),
+                ExecuteAction::DiscardBody(_)
+            ));
+            assert!(matches!(
+                m0.step(ExecuteEvent::BodyDiscarded(Ok(0))),
+                ExecuteAction::Dispatch(_)
+            ));
+            // resolve_redirect normalizes default port :80 on http:// URIs.
+            assert_eq!(m0.current_uri(), "http://target.example/final");
+            let fail_resp = http::Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(M::empty_body())
+                .unwrap();
+            assert!(matches!(
+                m0.step(ExecuteEvent::Dispatched(Ok(Response::from_boxed(
+                    fail_resp,
+                    m0.current_uri().clone(),
+                )))),
+                ExecuteAction::Finish { result: Ok(_), .. }
+            ));
+
+            assert_eq!(
+                finalized.lock().unwrap().try_start_configured_retry(),
+                Some(1)
+            );
+            let mut hsts_headers = HeaderMap::new();
+            hsts_headers.insert(
+                http::header::STRICT_TRANSPORT_SECURITY,
+                HeaderValue::from_static("max-age=3600"),
+            );
+            hsts.store_from_response("target.example", &hsts_headers);
+
+            let mut m1 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::GET,
+                    original_uri: "http://origin.example/start".parse().unwrap(),
+                    headers: HeaderMap::new(),
+                    body: None,
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            assert!(matches!(
+                m1.step(ExecuteEvent::Start),
+                ExecuteAction::Dispatch(_)
+            ));
+            assert_eq!(
+                m1.current_uri(),
+                "https://target.example/final",
+                "retry must upgrade the finalized redirect hop directly"
+            );
+        }
+
+        // 3. One-shot streaming upload never records a replay snapshot even with HSTS enabled.
+        {
+            let mut core = empty_core();
+            let hsts = HstsStore::new();
+            core.hsts = Some(hsts.into_attached());
+            let finalized = Mutex::new(FinalizedRequestState::new(
+                Method::POST,
+                BodyReplayability::OneShot,
+                2,
+                None,
+            ));
+            let mut m0 = ExecuteMachine::<_, M>::new(
+                &core,
+                ExecuteInput::<M> {
+                    method: Method::POST,
+                    original_uri: "http://example.com/upload".parse().unwrap(),
+                    headers: HeaderMap::new(),
+                    body: Some(RequestBody::Streaming(
+                        crate::body::StreamingBody::<M>::from_box_body(M::full_body(
+                            Bytes::from_static(b"streamed"),
+                        )),
+                    )),
+                    version: None,
+                    timeouts: AttemptTimeouts::default(),
+                    read_timeout: None,
+                    no_decompression: false,
+                    bypass_cache: false,
+                    force_addr: None,
+                    protocol_hint: ProtocolHint::Auto,
+                    automatic_content_digest: false,
+                    original_fragment: None,
+                    finalized_request: Some(&finalized),
+                    retry_peers: None,
+                },
+            );
+            let ExecuteAction::Dispatch(d0) = m0.step(ExecuteEvent::Start) else {
+                panic!("expected Dispatch 0");
+            };
+            assert_eq!(d0.body_replayability, BodyReplayability::OneShot);
+            assert!(
+                !finalized.lock().unwrap().has_replay_snapshot(),
+                "one-shot upload must not record a replay snapshot"
+            );
+            assert!(
+                finalized
+                    .lock()
+                    .unwrap()
+                    .try_start_configured_retry()
+                    .is_none()
+            );
+        }
+    }
+
+    run::<SendMode>();
+    run::<LocalMode>();
+}
