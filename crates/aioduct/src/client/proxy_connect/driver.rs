@@ -23,8 +23,8 @@ use crate::tls::TlsStream;
 use super::super::connect_handshake::do_connect_handshake;
 use super::super::connect_protocol::ConnectProtocolMode;
 use super::super::connection_deadline::{ConnectionDeadline, DispatchDeadline, ProxyStepResult};
+use super::super::dyn_io::{DynIoLocal, DynIoSend};
 use super::super::h2_peer_settings::H2PeerSettingsRequirement;
-use super::super::proxy_stream::{ProxyStreamLocal, ProxyStreamSend};
 #[cfg(feature = "rustls")]
 use super::super::proxy_tls;
 use super::super::tcp_dial::TcpMode;
@@ -116,7 +116,7 @@ async fn resolve_target<R: RuntimeCompletion, B: 'static>(
 }
 
 /// Run a single HTTP CONNECT, SOCKS4, SOCKS4a, or SOCKS5 handshake over any
-/// `hyper::rt` byte stream (`ProxyStreamSend` or `ProxyStreamLocal`).
+/// `hyper::rt` byte stream (`DynIoSend` or `DynIoLocal`).
 async fn negotiate_proxy_stream<S>(
     mut stream: S,
     negotiation: ProxyNegotiation<'_>,
@@ -184,28 +184,28 @@ pub(in crate::client) trait ProxyMode<R, C>: TcpMode<R, C> {
 }
 
 impl<R: RuntimePoll, C: ConnectorSend> ProxyMode<R, C> for SendMode {
-    type ProxyStream = ProxyStreamSend;
+    type ProxyStream = DynIoSend;
 
     fn wrap_stream(stream: C::Stream) -> Self::ProxyStream {
-        ProxyStreamSend::new(stream)
+        DynIoSend::new(stream)
     }
 
     #[cfg(feature = "rustls")]
     fn wrap_tls_stream(stream: TlsStream<Self::ProxyStream>) -> Self::ProxyStream {
-        ProxyStreamSend::new(stream)
+        DynIoSend::new(stream)
     }
 }
 
 impl<R: RuntimeLocal, C: ConnectorLocal + Clone> ProxyMode<R, C> for LocalMode {
-    type ProxyStream = ProxyStreamLocal;
+    type ProxyStream = DynIoLocal;
 
     fn wrap_stream(stream: C::Stream) -> Self::ProxyStream {
-        ProxyStreamLocal::new(stream)
+        DynIoLocal::new(stream)
     }
 
     #[cfg(feature = "rustls")]
     fn wrap_tls_stream(stream: TlsStream<Self::ProxyStream>) -> Self::ProxyStream {
-        ProxyStreamLocal::new(stream)
+        DynIoLocal::new(stream)
     }
 }
 
@@ -277,7 +277,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     protocol_hint,
                     connection_observation,
                     group,
-                    |_, _| acquisition.complete(),
+                    Some(acquisition),
                 )
                 .await
             }
@@ -696,6 +696,19 @@ mod tests {
         }
     }
 
+    impl ConnectorLocal for DummyConnector {
+        type Stream = DummyIo;
+
+        async fn connect(
+            &self,
+            _addr: SocketAddr,
+            lifetime: TransportLifetime,
+        ) -> io::Result<Self::Stream> {
+            lifetime.finish(Ok(()));
+            Err(io::Error::other("unused in unit test"))
+        }
+    }
+
     fn proxy_plan(proxies: Vec<ProxyConfig>) -> ProxyEstablishmentPlan {
         let origin = "https://origin.example/".parse().unwrap();
         let chain = ProxyChain::new(proxies);
@@ -728,11 +741,10 @@ mod tests {
             deadline: ConnectionDeadline,
         }
 
-        #[allow(dead_code)]
         fn check_send_mode<R: RuntimePoll, C: ConnectorSend>(
             engine: &HttpEngineInner<R, C, SendMode>,
             inputs: DriverCheckInputs<'_, BoxBodySend>,
-            stream: ProxyStreamSend,
+            stream: DynIoSend,
             negotiation: ProxyNegotiation<'_>,
         ) {
             assert_send(engine.connect_via_proxy_plan(
@@ -755,11 +767,10 @@ mod tests {
             assert_send(negotiate_proxy_stream(stream, negotiation));
         }
 
-        #[allow(dead_code)]
         fn check_local_mode<R: RuntimeLocal, C: ConnectorLocal + Clone>(
             engine: &HttpEngineInner<R, C, LocalMode>,
             inputs: DriverCheckInputs<'_, BoxBodyLocal>,
-            stream: ProxyStreamLocal,
+            stream: DynIoLocal,
             negotiation: ProxyNegotiation<'_>,
         ) {
             assert_future(engine.connect_via_proxy_plan(
@@ -781,6 +792,82 @@ mod tests {
             ));
             assert_future(negotiate_proxy_stream(stream, negotiation));
         }
+
+        let proxy = ProxyConfig::http("http://127.0.0.1:8080").unwrap();
+        let plan = proxy_plan(vec![proxy.clone()]);
+        let key = PoolKey::new(Scheme::HTTP, "origin.example".parse().unwrap());
+        let probe_key = H2cProbeKey::new(
+            Scheme::HTTP,
+            "origin.example:80".parse().unwrap(),
+            ProxyRoute::Direct,
+            None,
+        );
+
+        FakeRuntime::enter(|_rt| {
+            let engine =
+                crate::client::HttpEngineBuilder::<FakeRuntime, DummyConnector, _, SendMode>::new(
+                    DummyConnector,
+                )
+                .build()
+                .unwrap();
+            let (dials, _active) = engine.inner.core.pool.reserve_tcp(&key).unwrap();
+            let deadline = crate::client::AttemptTimeouts::with_clock(
+                engine.inner.core.clock.resolve(),
+                None,
+                None,
+            )
+            .start_connection();
+            check_send_mode(
+                &engine.inner,
+                DriverCheckInputs {
+                    dials: &dials,
+                    plan: &plan,
+                    h1_plan: &plan,
+                    probe_key: &probe_key,
+                    observer: None,
+                    deadline,
+                },
+                DynIoSend::new(DummyIo),
+                ProxyNegotiation::HttpConnect {
+                    proxy: &proxy,
+                    connect_target: std::borrow::Cow::Borrowed("origin.example:443"),
+                },
+            );
+        });
+
+        crate::runtime::fake::FakeLocalRuntime::enter(|_rt| {
+            let engine = crate::client::HttpEngineBuilder::<
+                crate::runtime::fake::FakeLocalRuntime,
+                DummyConnector,
+                _,
+                LocalMode,
+            >::new(DummyConnector)
+            .build()
+            .unwrap();
+            let (dials, _active) = engine.inner.core.pool.reserve_tcp(&key).unwrap();
+            let deadline = crate::client::AttemptTimeouts::with_clock(
+                engine.inner.core.clock.resolve(),
+                None,
+                None,
+            )
+            .start_connection();
+            check_local_mode(
+                &engine.inner,
+                DriverCheckInputs {
+                    dials: &dials,
+                    plan: &plan,
+                    h1_plan: &plan,
+                    probe_key: &probe_key,
+                    observer: None,
+                    deadline,
+                },
+                DynIoLocal::new(DummyIo),
+                ProxyNegotiation::HttpConnect {
+                    proxy: &proxy,
+                    connect_target: std::borrow::Cow::Borrowed("origin.example:443"),
+                },
+            );
+        });
     }
 
     #[test]

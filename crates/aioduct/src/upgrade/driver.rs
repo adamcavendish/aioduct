@@ -5,6 +5,7 @@ use std::task::{Context, Poll};
 use bytes::{Buf, Bytes};
 use futures_channel::oneshot;
 
+use crate::client::DynIoLocal;
 use crate::error::AioductError;
 use crate::mode::{
     ExecutionMode, LocalMode, SendMode,
@@ -16,7 +17,7 @@ use crate::runtime::task_group::{CloseOnDrop, TaskGroup};
 
 use super::managed::{ManagedIo, closed};
 use super::observation::{Handoff, HandoffMetadata};
-use super::{PendingUpgrade, RawUpgraded, UpgradeIo, Upgraded};
+use super::{PendingUpgrade, RawUpgraded, Upgraded};
 
 fn start_upgrade_handoff<M: ExecutionMode>(
     response: &mut http::Response<ResponseBody<M>>,
@@ -237,7 +238,7 @@ pub(crate) async fn on_upgrade(
 // ── LocalMode (RuntimeLocal) ─────────────────────────────────────────────────
 
 pub(crate) struct LocalBufferedIo {
-    io: Box<dyn UpgradeIo>,
+    io: DynIoLocal,
     read_buf: Bytes,
 }
 
@@ -247,7 +248,7 @@ impl LocalBufferedIo {
         read_buf: Bytes,
     ) -> Self {
         Self {
-            io: Box::new(io),
+            io: DynIoLocal::new(io),
             // Drop any empty slice immediately so it never pins a larger HTTP/1 buffer.
             read_buf: if read_buf.is_empty() {
                 Bytes::new()
@@ -275,7 +276,7 @@ impl hyper::rt::Read for LocalBufferedIo {
             }
             return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut *self.io).poll_read(cx, buf)
+        Pin::new(&mut self.io).poll_read(cx, buf)
     }
 }
 
@@ -286,17 +287,17 @@ impl hyper::rt::Write for LocalBufferedIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut *self.io).poll_write(cx, buf)
+        Pin::new(&mut self.io).poll_write(cx, buf)
     }
 
     #[inline]
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.io).poll_flush(cx)
+        Pin::new(&mut self.io).poll_flush(cx)
     }
 
     #[inline]
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut *self.io).poll_shutdown(cx)
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 

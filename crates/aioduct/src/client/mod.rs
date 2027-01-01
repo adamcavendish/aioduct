@@ -9,11 +9,11 @@ mod discovery;
 mod dispatch;
 mod dispatch_common;
 mod dispatch_machine;
+mod dyn_io;
 mod execute_driver;
 mod execute_machine;
 mod h2_peer_settings;
 mod proxy_connect;
-mod proxy_stream;
 #[cfg(feature = "rustls")]
 mod proxy_tls;
 mod replay;
@@ -33,6 +33,7 @@ pub(crate) use connection_lifecycle::fuzz_harness as connection_lifecycle_fuzz_h
 pub(crate) use connection_lifecycle::{H1Body, LocalH1Returns, SendH1Returns};
 #[cfg(feature = "__fuzz")]
 pub(crate) use dispatch_machine::fuzz_harness as dispatch_machine_fuzz_harness;
+pub(crate) use dyn_io::DynIoLocal;
 pub(crate) use execute_driver::{ExecuteDriverMode, ExecuteSingleContext};
 pub(crate) use execute_machine::ExecuteInput;
 #[cfg(feature = "__fuzz")]

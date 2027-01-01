@@ -13,9 +13,6 @@ use std::task::{Context, Poll};
 use crate::mode::{ExecutionMode, SendMode};
 use crate::observer::{ChannelDetachReason, ChannelIoOperation};
 
-trait UpgradeIo: hyper::rt::Read + hyper::rt::Write + Unpin + 'static {}
-impl<T: hyper::rt::Read + hyper::rt::Write + Unpin + 'static> UpgradeIo for T {}
-
 /// The native response exclusively owns the handoff until the caller claims it.
 pub(crate) enum PendingUpgrade {
     H1Send(PendingUpgradeSend),

@@ -1,10 +1,6 @@
 //! Physical H1 transport responsibility, independent of HTTP and channel owners.
 
-use std::{
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-};
+use std::sync::Arc;
 
 use super::{ConnectionObservationOwner, Interest};
 use crate::AioductError;
@@ -80,72 +76,31 @@ impl TransportObservation {
     }
 }
 
-/// The observation follows the wrapped I/O through a successful handoff.
-/// Fields drop in declaration order so the I/O is released first.
-pub(crate) struct ObservedIo<T> {
-    inner: T,
-    _observation: TransportObservation,
-}
-
-impl<T> ObservedIo<T> {
-    pub(crate) fn new(inner: T, observation: TransportObservation) -> Self {
-        Self {
-            inner,
-            _observation: observation,
-        }
-    }
-}
-
-impl<T: hyper::rt::Read + Unpin> hyper::rt::Read for ObservedIo<T> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: hyper::rt::ReadBufCursor<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
-    }
-}
-
-impl<T: hyper::rt::Write + Unpin> hyper::rt::Write for ObservedIo<T> {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
-    }
-
-    fn poll_write_vectored(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use super::{ConnectionObservationOwner, Interest, ObservedIo, TransportObservation};
+    use super::{ConnectionObservationOwner, Interest, TransportObservation};
     use crate::AioductError;
     use crate::observer::{
         ConnectionObservation, ConnectionObservationEvent, NoopRequestObservation, Observer,
         RequestInfo, TimingPrecision,
     };
+
+    /// Test helper mirroring `DynIo`'s field drop order (inner I/O before observation).
+    struct ObservedIo<T> {
+        _inner: T,
+        _observation: TransportObservation,
+    }
+
+    impl<T> ObservedIo<T> {
+        fn new(inner: T, observation: TransportObservation) -> Self {
+            Self {
+                _inner: inner,
+                _observation: observation,
+            }
+        }
+    }
 
     type RecordedEvents = Arc<Mutex<Vec<(&'static str, TimingPrecision)>>>;
 

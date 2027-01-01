@@ -28,10 +28,13 @@ use http_body::Body;
 use hyper::rt::{Read, Write};
 
 use crate::clock::MonoClock;
+use crate::core::time::MonoTime;
 use crate::error::AioductError;
 use crate::h2_proto::frame::Reason;
 use crate::h2_proto::settings::{LocalSettings, PeerConnectProtocolState};
+#[cfg(test)]
 use crate::http2::Http2Config;
+#[cfg(test)]
 use crate::runtime::RuntimeCompletion;
 
 pub(crate) use body::H2RecvBody;
@@ -39,7 +42,10 @@ pub(crate) use body::H2RecvBody;
 pub(crate) use driver::FixedH2Clock;
 #[cfg(any(test, feature = "__fuzz", feature = "doh"))]
 pub(crate) use driver::FnNowH2Clock;
-pub(crate) use driver::{H2Clock, H2Driver, RuntimeH2Clock};
+use driver::H2DriverCore;
+#[cfg(any(test, feature = "__fuzz"))]
+pub(crate) use driver::RuntimeH2Clock;
+pub(crate) use driver::{ErasedRuntimeH2ClockLocal, ErasedRuntimeH2ClockSend, H2Clock, H2Driver};
 pub(crate) use error::IntoH2BodyError;
 pub(crate) use state::{H2Control, H2OpenedResponse, MetricsAttachOutcome};
 use state::{
@@ -309,7 +315,7 @@ impl<B> Drop for PendingH2Response<B> {
         };
         // Mark the slot canceled and drop any late `H2OpenedResponse` BEFORE
         // reading `stream_id` (`SeqCst`, paired with `publish_stream_id` ->
-        // `is_canceled` in `H2Driver::open_submitted_requests`). Even when a
+        // `is_canceled` in `H2DriverCore::open_submitted_requests`). Even when a
         // late complete response raced into `ResponseSlot`, an open full-duplex
         // upload still needs `RST_STREAM(CANCEL)` (a no-op on already-closed streams).
         match rx.cancel() {
@@ -338,25 +344,8 @@ where
     B::Data: Buf,
     B::Error: IntoH2BodyError,
 {
-    handshake_with_runtime_clock::<R, S, B>(MonoClock::for_runtime::<R>(), io, config)
-}
-
-/// Construct an HTTP/2 client handle + single-task driver sharing an existing
-/// [`MonoClock`] anchored to runtime `R`.
-pub(crate) fn handshake_with_runtime_clock<R, S, B>(
-    clock: MonoClock,
-    io: S,
-    config: Option<&Http2Config>,
-) -> (H2Connection<B>, H2Driver<RuntimeH2Clock<R>, S, B>)
-where
-    R: RuntimeCompletion,
-    S: Read + Write + Unpin,
-    B: Body + Unpin,
-    B::Data: Buf,
-    B::Error: IntoH2BodyError,
-{
     handshake_with_clock_instance(
-        RuntimeH2Clock::<R>::new(clock),
+        RuntimeH2Clock::<R>::default(),
         io,
         LocalSettings::from_config(config),
     )
@@ -380,8 +369,48 @@ where
     handshake_with_clock_instance(C::default(), io, local)
 }
 
+/// Non-generic-over-`(C, S)` core construction for [`handshake_with_clock_instance`]
+/// so `H2Control`, `H2SubmitQueue`, `SenderGuard`, and `H2DriverCore<B>` build
+/// once per body type `B` without an extra `bind_clock_opt` lock acquisition.
+fn handshake_core<B>(
+    local: LocalSettings,
+    now: MonoTime,
+    control_clock: Option<MonoClock>,
+) -> (H2Connection<B>, Box<H2DriverCore<B>>)
+where
+    B: Body + Unpin,
+    B::Data: Buf,
+    B::Error: IntoH2BodyError,
+{
+    let recv_release_batch = recv_release_batch_for_windows(
+        local.initial_stream_window_size,
+        local.initial_connection_window_size,
+    );
+    let control = Arc::new(H2Control::for_driver(
+        local.max_send_buf_size,
+        recv_release_batch,
+        control_clock,
+    ));
+    let submit_queue = Arc::new(H2SubmitQueue::new());
+    let core = Box::new(H2DriverCore::new(
+        local,
+        now,
+        Arc::clone(&control),
+        Arc::clone(&submit_queue),
+    ));
+    let conn = H2Connection {
+        _sender_guard: Arc::new(SenderGuard {
+            control: Arc::clone(&control),
+        }),
+        control,
+        submit_queue,
+    };
+    (conn, core)
+}
+
 /// Construct an HTTP/2 client handle + single-task driver with an explicit
 /// [`H2Clock`] value and [`LocalSettings`].
+#[inline]
 pub(crate) fn handshake_with_clock_instance<C, S, B>(
     clock: C,
     io: S,
@@ -394,29 +423,8 @@ where
     B::Data: Buf,
     B::Error: IntoH2BodyError,
 {
-    let recv_release_batch = recv_release_batch_for_windows(
-        local.initial_stream_window_size,
-        local.initial_connection_window_size,
-    );
-    let control = Arc::new(H2Control::with_clock_opt(
-        local.max_send_buf_size,
-        recv_release_batch,
-        clock.control_clock(),
-    ));
-    let submit_queue = Arc::new(H2SubmitQueue::new());
-    let driver = H2Driver::new_with_clock(
-        clock,
-        local,
-        io,
-        Arc::clone(&control),
-        Arc::clone(&submit_queue),
-    );
-    let conn = H2Connection {
-        _sender_guard: Arc::new(SenderGuard {
-            control: Arc::clone(&control),
-        }),
-        control,
-        submit_queue,
-    };
-    (conn, driver)
+    let now = clock.now();
+    let control_clock = clock.control_clock();
+    let (conn, core) = handshake_core(local, now, control_clock);
+    (conn, H2Driver::from_core(clock, io, core))
 }
