@@ -1,10 +1,12 @@
-//! The QUIC driver is available on the two poll-based runtimes.
+//! Native HTTP/3 balanced rejection contract across all three native runtimes.
 use std::net::UdpSocket;
 use std::time::Duration;
 
-use aioduct::runtime::{ConnectorSend, RuntimePoll};
 use aioduct::tls::RustlsConnector;
-use aioduct::{AddressFamily, Certificate, Http3Config, HttpEngine, TransportKind};
+use aioduct::{
+    AddressFamily, Certificate, EngineMode, Http3Config, HttpEngine, NoopObserver,
+    RuntimeCompletion, TransportKind,
+};
 use aioduct_test_server::h3::{Code, h3_server_on_socket, h3_server_streaming_on_socket};
 use bytes::Bytes;
 use http::{Response, StatusCode};
@@ -14,14 +16,19 @@ use super::peers;
 
 mod contract {
     macro_rules! rejection {
-        ($name:ident, $runtime:ident, $module:ident) => {
+        ($name:ident, $runtime:ident, $module:ident, $mode:ident) => {
             mod $name {
                 mod http3 {
                     use aioduct::runtime::{$module, $runtime};
+                    use aioduct::$mode;
 
                     #[test]
                     fn rejection_prefers_another_member() {
-                        super::super::super::check_rejection::<$runtime, $module::TcpConnector>();
+                        super::super::super::check_rejection::<
+                            $runtime,
+                            $module::TcpConnector,
+                            $mode,
+                        >();
                     }
                 }
             }
@@ -29,12 +36,19 @@ mod contract {
     }
 
     #[cfg(feature = "tokio")]
-    rejection!(tokio, TokioRuntime, tokio_rt);
+    rejection!(tokio, TokioRuntime, tokio_rt, SendMode);
     #[cfg(feature = "smol")]
-    rejection!(smol, SmolRuntime, smol_rt);
+    rejection!(smol, SmolRuntime, smol_rt, SendMode);
+    #[cfg(feature = "compio")]
+    rejection!(compio, CompioRuntime, compio_rt, LocalMode);
 }
 
-fn check_rejection<R: RuntimePoll, C: ConnectorSend + Default>() {
+fn check_rejection<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, Trace>,
+{
     let server = peers();
     for warm in [false, true] {
         let (a, cert_a, first, b, cert_b, second) = server.block_on(async {
@@ -64,7 +78,7 @@ fn check_rejection<R: RuntimePoll, C: ConnectorSend + Default>() {
         });
         R::block_on(async {
             let trace = Trace::default();
-            let client = HttpEngine::<R, C>::builder()
+            let client = HttpEngine::<R, C, NoopObserver, M>::builder()
                 .observer(trace.clone())
                 .tls(RustlsConnector::with_extra_roots(&[
                     Certificate::from_der(cert_a.to_vec()),

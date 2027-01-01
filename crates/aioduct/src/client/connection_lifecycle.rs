@@ -716,9 +716,9 @@ impl<B: 'static> HttpEngineCore<B> {
                 Ok(response)
             }
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            HttpConnection::H3(_) => Err(AioductError::Unsupported(
-                "HTTP/3 dispatch requires a Send runtime".to_owned(),
-            )),
+            HttpConnection::H3(_) => Err(AioductError::Internal {
+                message: "HTTP/3 request reached TCP send path",
+            }),
         };
 
         if let (Ok(response), Some(request)) = (&mut result, observed_handoff_request)
@@ -849,9 +849,9 @@ impl<B: 'static> HttpEngineCore<B> {
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
         if matches!(&conn.conn, HttpConnection::H3(_)) {
-            return Err(PooledSendOutcome::Failed(AioductError::Unsupported(
-                "HTTP/3 dispatch requires a Send runtime".to_owned(),
-            )));
+            return Err(PooledSendOutcome::Failed(AioductError::Internal {
+                message: "HTTP/3 request reached TCP pooled send path",
+            }));
         }
 
         let body_size = request
@@ -966,6 +966,85 @@ impl<B: 'static> HttpEngineCore<B> {
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
+struct PreparedH3Send {
+    body_size: u64,
+    metrics: std::sync::Arc<crate::pool::connection::ConnectionMetrics>,
+    lease: Option<std::sync::Arc<crate::pool::H3Lease>>,
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl<B: http_body::Body<Data = bytes::Bytes, Error = AioductError> + 'static> HttpEngineCore<B> {
+    fn prepare_h3_send(
+        conn: &mut PooledConnection<B>,
+        request: &mut http::Request<B>,
+        url: &Uri,
+    ) -> Result<PreparedH3Send, PooledSendOutcome<B>> {
+        let _ = Self::finalize_deferred_request_headers(request, conn)
+            .map_err(PooledSendOutcome::Failed)?;
+        let _ = Self::prepare_request_target_for_connection(request, conn, url)
+            .map_err(PooledSendOutcome::Failed)?;
+
+        // Validate the final HTTP/3 request head before emitting attempt
+        // observations or opening a QUIC stream (RFC 9114 §§3.1.2, 4.2, 4.3.1).
+        crate::h3_proto::headers::validate_h3_request_head(
+            request.method(),
+            request.uri(),
+            request.headers(),
+            http_body::Body::size_hint(request.body()).exact(),
+        )
+        .map_err(PooledSendOutcome::Failed)?;
+
+        #[cfg(feature = "tracing")]
+        tracing::trace!(
+            protocol = "h3",
+            host = url.host().unwrap_or(""),
+            "http.send.start"
+        );
+
+        let body_size = request
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .or_else(|| http_body::Body::size_hint(request.body()).exact())
+            .unwrap_or(0);
+        let metrics = conn.metrics.clone();
+
+        Self::start_observed_attempt(request, url);
+
+        let lease = match conn.take_active_stream_permit() {
+            Some(crate::pool::ActiveStreamPermit::H3(lease)) => Some(lease),
+            permit => {
+                conn.active_stream_permit = permit;
+                None
+            }
+        };
+
+        Ok(PreparedH3Send {
+            body_size,
+            metrics,
+            lease,
+        })
+    }
+
+    fn finish_h3_send<RB>(
+        conn: &mut PooledConnection<B>,
+        result: &Result<Response<RB>, PooledSendOutcome<B>>,
+    ) {
+        if let Ok(response) = result
+            && let Some(length) = response.content_length()
+        {
+            conn.record_bytes_received(length);
+        }
+
+        #[cfg(feature = "tracing")]
+        if let Ok(response) = result {
+            tracing::trace!(status = response.status().as_u16(), "http.send.done");
+        }
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
 impl HttpEngineCore<crate::body::BoxBodySend> {
     pub(super) async fn send_on_connection_send<R>(
         conn: &mut PooledConnection<crate::body::BoxBodySend>,
@@ -999,46 +1078,11 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
         >,
     > {
         Box::pin(async move {
-            let _ = Self::finalize_deferred_request_headers(&mut request, conn)
-                .map_err(PooledSendOutcome::Failed)?;
-            let _ = Self::prepare_request_target_for_connection(&mut request, conn, &url)
-                .map_err(PooledSendOutcome::Failed)?;
-
-            // Validate the final HTTP/3 request head before emitting attempt
-            // observations or opening a QUIC stream (RFC 9114 §§3.1.2, 4.2, 4.3.1).
-            crate::h3_proto::headers::validate_h3_request_head(
-                request.method(),
-                request.uri(),
-                request.headers(),
-                http_body::Body::size_hint(request.body()).exact(),
-            )
-            .map_err(PooledSendOutcome::Failed)?;
-
-            #[cfg(feature = "tracing")]
-            tracing::trace!(
-                protocol = "h3",
-                host = url.host().unwrap_or(""),
-                "http.send.start"
-            );
-
-            let body_size = request
-                .headers()
-                .get(http::header::CONTENT_LENGTH)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<u64>().ok())
-                .or_else(|| http_body::Body::size_hint(request.body()).exact())
-                .unwrap_or(0);
-            let metrics = conn.metrics.clone();
-
-            Self::start_observed_attempt(&mut request, &url);
-
-            let lease = match conn.take_active_stream_permit() {
-                Some(crate::pool::ActiveStreamPermit::H3(lease)) => Some(lease),
-                permit => {
-                    conn.active_stream_permit = permit;
-                    None
-                }
-            };
+            let PreparedH3Send {
+                body_size,
+                metrics,
+                lease,
+            } = Self::prepare_h3_send(conn, &mut request, &url)?;
             let HttpConnection::H3(sender) = &mut conn.conn else {
                 unreachable!("HTTP/3 connection changed during dispatch")
             };
@@ -1072,18 +1116,7 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
                 .await
                 .map_err(PooledSendOutcome::Failed)
             };
-
-            if let Ok(ref response) = result
-                && let Some(length) = response.content_length()
-            {
-                conn.record_bytes_received(length);
-            }
-
-            #[cfg(feature = "tracing")]
-            if let Ok(ref response) = result {
-                tracing::trace!(status = response.status().as_u16(), "http.send.done");
-            }
-
+            Self::finish_h3_send(conn, &result);
             result
         })
     }
@@ -1101,6 +1134,107 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
             return Self::send_h3::<R>(conn, request, url, write_timeout, true).await;
         }
         Self::try_send_on_pooled_connection(conn, request, url).await
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+type LocalH3SendFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    Response<ResponseBody<crate::mode::LocalMode>>,
+                    PooledSendOutcome<crate::body::BoxBodyLocal>,
+                >,
+            > + 'a,
+    >,
+>;
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+impl HttpEngineCore<crate::body::BoxBodyLocal> {
+    pub(super) async fn send_on_connection_local<R>(
+        conn: &mut PooledConnection<crate::body::BoxBodyLocal>,
+        request: http::Request<crate::body::BoxBodyLocal>,
+        url: Uri,
+        write_timeout: Option<std::time::Duration>,
+    ) -> Result<Response<ResponseBody<crate::mode::LocalMode>>, AioductError>
+    where
+        R: crate::runtime::RuntimeLocal,
+    {
+        if !matches!(conn.conn, HttpConnection::H3(_)) {
+            return Self::send_on_connection::<crate::mode::LocalMode>(conn, request, url).await;
+        }
+        Self::send_h3_local::<R>(conn, request, url, write_timeout, false)
+            .await
+            .map_err(PooledSendOutcome::into_error)
+    }
+
+    fn send_h3_local<'a, R: crate::runtime::RuntimeLocal>(
+        conn: &'a mut PooledConnection<crate::body::BoxBodyLocal>,
+        mut request: http::Request<crate::body::BoxBodyLocal>,
+        url: Uri,
+        write_timeout: Option<std::time::Duration>,
+        enable_recovery: bool,
+    ) -> LocalH3SendFuture<'a> {
+        Box::pin(async move {
+            let PreparedH3Send {
+                body_size,
+                metrics,
+                lease,
+            } = Self::prepare_h3_send(conn, &mut request, &url)?;
+            let HttpConnection::H3(sender) = &mut conn.conn else {
+                unreachable!("HTTP/3 connection changed during dispatch")
+            };
+            let result = if enable_recovery {
+                crate::h3_transport::send_request_pooled_local::<R, _>(
+                    sender,
+                    request,
+                    url,
+                    write_timeout,
+                    lease,
+                    move || metrics.record_request(body_size),
+                )
+                .await
+                .map_err(|outcome| match outcome {
+                    crate::h3_transport::H3SendOutcome::Recovered { error, request } => {
+                        PooledSendOutcome::Recovered { error, request }
+                    }
+                    crate::h3_transport::H3SendOutcome::Failed(error) => {
+                        PooledSendOutcome::Failed(error)
+                    }
+                })
+            } else {
+                crate::h3_transport::send_request_local::<R, _>(
+                    sender,
+                    request,
+                    url,
+                    write_timeout,
+                    lease,
+                    move || metrics.record_request(body_size),
+                )
+                .await
+                .map_err(PooledSendOutcome::Failed)
+            };
+            Self::finish_h3_send(conn, &result);
+            result
+        })
+    }
+
+    pub(super) async fn try_send_on_pooled_connection_local<R>(
+        conn: &mut PooledConnection<crate::body::BoxBodyLocal>,
+        request: http::Request<crate::body::BoxBodyLocal>,
+        url: Uri,
+        write_timeout: Option<std::time::Duration>,
+    ) -> Result<
+        Response<ResponseBody<crate::mode::LocalMode>>,
+        PooledSendOutcome<crate::body::BoxBodyLocal>,
+    >
+    where
+        R: crate::runtime::RuntimeLocal,
+    {
+        if matches!(conn.conn, HttpConnection::H3(_)) {
+            return Self::send_h3_local::<R>(conn, request, url, write_timeout, true).await;
+        }
+        Self::try_send_on_pooled_connection::<crate::mode::LocalMode>(conn, request, url).await
     }
 }
 

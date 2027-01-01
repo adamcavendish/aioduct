@@ -351,7 +351,6 @@ where
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-#[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
 pub(crate) fn send_request_local<R, F: FnOnce() + 'static>(
     connection: &mut super::H3Connection<BoxBodyLocal>,
     request: Request<BoxBodyLocal>,
@@ -376,7 +375,6 @@ where
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-#[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
 pub(crate) fn send_request_pooled_local<R, F: FnOnce() + 'static>(
     connection: &mut super::H3Connection<BoxBodyLocal>,
     request: Request<BoxBodyLocal>,
@@ -435,7 +433,6 @@ type LocalSendFuture = Pin<
 >;
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-#[allow(dead_code)] // Consumed by LocalMode HTTP/3 dispatch and compio transport tests.
 fn send_request_inner_local<R, F: FnOnce() + 'static>(
     connection: &mut super::H3Connection<BoxBodyLocal>,
     request: Request<BoxBodyLocal>,

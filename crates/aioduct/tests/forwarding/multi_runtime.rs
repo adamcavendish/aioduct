@@ -2076,6 +2076,7 @@ mod contract {
         CompioClient,
         compio_rt,
         ConnectorLocal,
-        LocalMode
+        LocalMode,
+        http3
     );
 }

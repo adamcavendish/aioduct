@@ -3,9 +3,9 @@
 //! RFC 9460 §5.1 warm connection reuse, RFC 9460 §9.3 `Alt-Svc` consistency
 //! reconciliation, coalesced H3 421 rejection, and `H3_VERSION_FALLBACK`.
 //!
-//! Runs symmetrically across both `RuntimePoll` runtimes (`tokio` and `smol`)
-//! using an isolated background server runtime so `SmolClient` executes outside
-//! any ambient Tokio runtime context.
+//! Runs symmetrically across all three native runtimes (`tokio`, `smol`, and
+//! `compio`) using an isolated background server runtime so `SmolClient` and
+//! `CompioClient` execute outside any ambient Tokio runtime context.
 
 use std::convert::Infallible;
 use std::io::ErrorKind;
@@ -14,13 +14,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
+use aioduct::RetryConfig;
 use aioduct::dns::{DnsConfig, LookupSource, NameServer};
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use aioduct::runtime::{ConnectorSend, RuntimePoll};
 use aioduct::tls::{Certificate, RustlsConnector};
 use aioduct::{
-    ConnectionAcquisitionEvent, ConnectionAcquisitionPhase, Http3Config, HttpEngine, Interest,
-    NoopConnectionObservation, Observer, PoolLookupResult, RequestInfo, RequestObservation,
-    RetryConfig, ServiceEndpoint,
+    ConnectionAcquisitionEvent, ConnectionAcquisitionPhase, EngineMode, Http3Config, HttpEngine,
+    Interest, NoopConnectionObservation, NoopObserver, Observer, PoolLookupResult, RequestInfo,
+    RequestObservation, RuntimeCompletion, ServiceEndpoint,
 };
 use aioduct_test_server::h3::quic::{
     Endpoint, EndpointConfig, QuicServerConfig, ServerConfig, TokioServerRuntime, TransportConfig,
@@ -329,10 +332,12 @@ async fn custom_domain_tls_server_with_alpn(
     (addr, cert_der, counter)
 }
 
-fn check_first_hop_h3_via_https_rr_skips_tcp_and_reuses_quic_connection<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_first_hop_h3_via_https_rr_skips_tcp_and_reuses_quic_connection<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
     let ((h3_addr, h3_cert, h3_count), (tcp_addr, tcp_cert, tcp_count)) = peers().block_on(async {
         let h3 = custom_domain_h3_server(&["h3first.example"], |req, _| {
             assert_eq!(req.uri().authority().unwrap().host(), "h3first.example");
@@ -378,7 +383,7 @@ fn check_first_hop_h3_via_https_rr_skips_tcp_and_reuses_quic_connection<
             Certificate::from_der(h3_cert.to_vec()),
             Certificate::from_der(tcp_cert.to_vec()),
         ]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .alt_svc_h3(true)
             .http3_config(loopback_quic_config())
@@ -413,10 +418,12 @@ fn check_first_hop_h3_via_https_rr_skips_tcp_and_reuses_quic_connection<
     .unwrap();
 }
 
-fn check_opportunistic_h3_https_rr_falls_back_to_tcp_and_reuses_warm_tcp<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_opportunistic_h3_https_rr_falls_back_to_tcp_and_reuses_warm_tcp<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
     let _dead_udp = UnusedUdpPort::reserve();
     let dead_udp = _dead_udp.port();
     let (tcp_addr, tcp_cert, tcp_count) = peers().block_on(async {
@@ -460,7 +467,7 @@ fn check_opportunistic_h3_https_rr_falls_back_to_tcp_and_reuses_warm_tcp<
 
     R::block_on(async {
         let tls = RustlsConnector::with_extra_roots(&[Certificate::from_der(tcp_cert.to_vec())]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .alt_svc_h3(true)
             .http3_config(loopback_quic_config())
@@ -486,10 +493,12 @@ fn check_opportunistic_h3_https_rr_falls_back_to_tcp_and_reuses_warm_tcp<
     .unwrap();
 }
 
-fn check_tier2_plaintext_connect_timeout_on_quic_falls_back_to_tcp<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_tier2_plaintext_connect_timeout_on_quic_falls_back_to_tcp<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
     let (tcp_addr, tcp_cert, tcp_count) = peers().block_on(async {
         custom_domain_tls_server(&["t2timeout.example"], None, "tcp-after-tier2-timeout").await
     });
@@ -537,7 +546,7 @@ fn check_tier2_plaintext_connect_timeout_on_quic_falls_back_to_tcp<
 
     R::block_on(async {
         let tls = RustlsConnector::with_extra_roots(&[Certificate::from_der(tcp_cert.to_vec())]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .alt_svc_h3(true)
             .http3_config(loopback_quic_config())
@@ -561,10 +570,12 @@ fn check_tier2_plaintext_connect_timeout_on_quic_falls_back_to_tcp<
     .unwrap();
 }
 
-fn check_interleaved_quic_blackholes_do_not_starve_lower_priority_tcp_candidate<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_interleaved_quic_blackholes_do_not_starve_lower_priority_tcp_candidate<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
     let blackhole_1 = UnusedUdpPort::reserve();
     let blackhole_2 = UnusedUdpPort::reserve();
     let (refused_tcp, (live_tcp_addr, live_tcp_cert, live_tcp_count)) = peers().block_on(async {
@@ -636,7 +647,7 @@ fn check_interleaved_quic_blackholes_do_not_starve_lower_priority_tcp_candidate<
     R::block_on(async {
         let tls =
             RustlsConnector::with_extra_roots(&[Certificate::from_der(live_tcp_cert.to_vec())]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .alt_svc_h3(true)
             .http3_config(loopback_quic_config())
@@ -668,10 +679,12 @@ fn check_interleaved_quic_blackholes_do_not_starve_lower_priority_tcp_candidate<
     .unwrap();
 }
 
-fn check_plaintext_alt_svc_https_rr_connect_timeout_falls_back_to_origin_tcp<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_plaintext_alt_svc_https_rr_connect_timeout_falls_back_to_origin_tcp<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
     let _alt_port = UnusedUdpPort::reserve();
     let alt_port = _alt_port.port();
     let (tcp_addr, tcp_cert, tcp_count) = peers().block_on(async {
@@ -698,7 +711,7 @@ fn check_plaintext_alt_svc_https_rr_connect_timeout_falls_back_to_origin_tcp<
 
     R::block_on(async {
         let tls = RustlsConnector::with_extra_roots(&[Certificate::from_der(tcp_cert.to_vec())]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .alt_svc_h3(true)
             .http3_config(loopback_quic_config())
@@ -731,10 +744,12 @@ fn check_plaintext_alt_svc_https_rr_connect_timeout_falls_back_to_origin_tcp<
     .unwrap();
 }
 
-fn check_opportunistic_h3_connect_timeout_with_glue_and_hints_falls_back_to_tcp<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_opportunistic_h3_connect_timeout_with_glue_and_hints_falls_back_to_tcp<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
     let blackhole_1 = UnusedUdpPort::reserve();
     let blackhole_2 = UnusedUdpPort::reserve();
     let bh1_port = blackhole_1.port();
@@ -800,7 +815,7 @@ fn check_opportunistic_h3_connect_timeout_with_glue_and_hints_falls_back_to_tcp<
 
     R::block_on(async {
         let tls = RustlsConnector::with_extra_roots(&[Certificate::from_der(tcp_cert.to_vec())]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .alt_svc_h3(true)
             .http3_config(loopback_quic_config())
@@ -826,10 +841,12 @@ fn check_opportunistic_h3_connect_timeout_with_glue_and_hints_falls_back_to_tcp<
     drop((blackhole_1, blackhole_2));
 }
 
-fn check_prefer_h3_redirects_via_https_rr_and_never_downgrades_to_tcp<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_prefer_h3_redirects_via_https_rr_and_never_downgrades_to_tcp<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
     let (
         (h3_edge_addr, h3_edge_cert, h3_edge_count),
         (h3_origin_addr, h3_origin_cert, h3_origin_count),
@@ -902,7 +919,7 @@ fn check_prefer_h3_redirects_via_https_rr_and_never_downgrades_to_tcp<
             Certificate::from_der(h3_origin_cert.to_vec()),
             Certificate::from_der(tcp_cert.to_vec()),
         ]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .http3(true)
             .http3_config(loopback_quic_config())
@@ -937,10 +954,12 @@ fn check_prefer_h3_redirects_via_https_rr_and_never_downgrades_to_tcp<
     .unwrap();
 }
 
-fn check_alt_svc_reconciled_with_alt_authority_https_rr_per_rfc9460_section_9_3<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_alt_svc_reconciled_with_alt_authority_https_rr_per_rfc9460_section_9_3<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
     let _alt_a = UnusedUdpPort::reserve();
     let alt_a_advertised_port = _alt_a.port();
     let (
@@ -1070,7 +1089,7 @@ fn check_alt_svc_reconciled_with_alt_authority_https_rr_per_rfc9460_section_9_3<
             Certificate::from_der(unused_h3_c_cert.to_vec()),
             Certificate::from_der(tcp_c_cert.to_vec()),
         ]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .alt_svc_h3(true)
             .http3_config(loopback_quic_config())
@@ -1170,10 +1189,12 @@ fn check_alt_svc_reconciled_with_alt_authority_https_rr_per_rfc9460_section_9_3<
     .unwrap();
 }
 
-fn check_opportunistic_h3_https_rr_skips_quic_for_upgrade_request<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_opportunistic_h3_https_rr_skips_quic_for_upgrade_request<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
     let ((h3_addr, h3_cert, h3_count), (tcp_addr, tcp_cert, tcp_count)) = peers().block_on(async {
         let h3 = custom_domain_h3_server(&["upgrade.example"], |_, _| {
             (StatusCode::OK, Bytes::from_static(b"forbidden-h3"))
@@ -1232,7 +1253,7 @@ fn check_opportunistic_h3_https_rr_skips_quic_for_upgrade_request<
             Certificate::from_der(h3_cert.to_vec()),
             Certificate::from_der(tcp_cert.to_vec()),
         ]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .alt_svc_h3(true)
             .http3_config(loopback_quic_config())
@@ -1262,10 +1283,12 @@ fn check_opportunistic_h3_https_rr_skips_quic_for_upgrade_request<
     .unwrap();
 }
 
-fn check_upgrade_request_with_cached_alt_svc_and_no_https_rr_stays_on_tcp<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_upgrade_request_with_cached_alt_svc_and_no_https_rr_stays_on_tcp<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
     let ((h3_addr, h3_cert, h3_count), (tcp_addr, tcp_cert, tcp_count)) = peers().block_on(async {
         let h3 = custom_domain_h3_server(&["upg-alt.example"], |_, _| {
             (StatusCode::OK, Bytes::from_static(b"forbidden-h3"))
@@ -1299,7 +1322,7 @@ fn check_upgrade_request_with_cached_alt_svc_and_no_https_rr_stays_on_tcp<
             Certificate::from_der(h3_cert.to_vec()),
             Certificate::from_der(tcp_cert.to_vec()),
         ]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .alt_svc_h3(true)
             .http3_config(loopback_quic_config())
@@ -1338,10 +1361,12 @@ fn check_upgrade_request_with_cached_alt_svc_and_no_https_rr_stays_on_tcp<
     .unwrap();
 }
 
-fn check_h3_tier1_glue_failure_recovers_to_tier2_under_cap_one<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_h3_tier1_glue_failure_recovers_to_tier2_under_cap_one<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
     let (v4_sock, v6_sock) = dual_stack_udp_sockets();
     let ((h3_addr, h3_cert, h3_count), (_bad_addr, _bad_cert, bad_count)) =
         peers().block_on(async {
@@ -1394,7 +1419,7 @@ fn check_h3_tier1_glue_failure_recovers_to_tier2_under_cap_one<
 
     R::block_on(async {
         let tls = RustlsConnector::with_extra_roots(&[Certificate::from_der(h3_cert.to_vec())]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .http3(true)
             .http3_config(loopback_quic_config())
@@ -1425,6 +1450,7 @@ fn check_h3_tier1_glue_failure_recovers_to_tier2_under_cap_one<
     .unwrap();
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 fn check_coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly<
     R: RuntimePoll,
     C: ConnectorSend + Default,
@@ -1532,10 +1558,12 @@ fn check_coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly<
     .unwrap();
 }
 
-fn check_first_hop_h3_https_rr_handles_h3_version_fallback_to_tcp<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_first_hop_h3_https_rr_handles_h3_version_fallback_to_tcp<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
     let ((h3_addr, h3_cert, h3_count), (tcp_addr, tcp_cert, tcp_count)) = peers().block_on(async {
         let h3 = custom_domain_h3_version_fallback_server(&["verfb.example"]).await;
         let tcp = custom_domain_tls_server_with_alpn(
@@ -1584,7 +1612,7 @@ fn check_first_hop_h3_https_rr_handles_h3_version_fallback_to_tcp<
             Certificate::from_der(h3_cert.to_vec()),
             Certificate::from_der(tcp_cert.to_vec()),
         ]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .alt_svc_h3(true)
             .http3_config(loopback_quic_config())
@@ -1608,10 +1636,12 @@ fn check_first_hop_h3_https_rr_handles_h3_version_fallback_to_tcp<
     .unwrap();
 }
 
-fn check_tcp_connect_timeout_before_lower_priority_quic_does_not_double_connect_budget<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_tcp_connect_timeout_before_lower_priority_quic_does_not_double_connect_budget<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
     let ((h3_addr, h3_cert, h3_count), (tcp_addr, tcp_cert, tcp_count)) = peers().block_on(async {
         let h3 = custom_domain_h3_server(&["tcpfirst.example"], |_, _| {
             (StatusCode::OK, Bytes::from_static(b"h3-should-not-run"))
@@ -1676,7 +1706,7 @@ fn check_tcp_connect_timeout_before_lower_priority_quic_does_not_double_connect_
             Certificate::from_der(h3_cert.to_vec()),
             Certificate::from_der(tcp_cert.to_vec()),
         ]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .alt_svc_h3(true)
             .http3_config(loopback_quic_config())
@@ -1709,10 +1739,12 @@ fn check_tcp_connect_timeout_before_lower_priority_quic_does_not_double_connect_
     .unwrap();
 }
 
-fn check_fast_failing_quic_does_not_burn_tcp_reset_before_lower_priority_udp_blackhole<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_fast_failing_quic_does_not_burn_tcp_reset_before_lower_priority_udp_blackhole<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, NoopObserver>,
+{
     let blackhole_udp = UnusedUdpPort::reserve();
     let (live_tcp_addr, live_tcp_cert, live_tcp_count) = peers().block_on(async {
         custom_domain_tls_server(&["fastfail-q.example"], None, "p2-tcp-after-fastfail-p1").await
@@ -1772,7 +1804,7 @@ fn check_fast_failing_quic_does_not_burn_tcp_reset_before_lower_priority_udp_bla
     R::block_on(async {
         let tls =
             RustlsConnector::with_extra_roots(&[Certificate::from_der(live_tcp_cert.to_vec())]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .alt_svc_h3(true)
             .http3_config(loopback_quic_config())
@@ -1845,10 +1877,12 @@ impl RequestObservation for H3AcqObservation {
     }
 }
 
-fn check_h3_service_binding_observer_and_pool_stats_account_cold_warm_and_fallback<
-    R: RuntimePoll,
-    C: ConnectorSend + Default,
->() {
+fn check_h3_service_binding_observer_and_pool_stats_account_cold_warm_and_fallback<R, C, M>()
+where
+    R: RuntimeCompletion,
+    C: Default,
+    M: EngineMode<R, C, H3AcqObserver>,
+{
     let dead_udp = UnusedUdpPort::reserve();
     let ((h3_addr, h3_cert, _), (tcp_addr, tcp_cert, _)) = peers().block_on(async {
         let h3 = custom_domain_h3_server(&["h3obs.example"], |_, _| {
@@ -1918,7 +1952,7 @@ fn check_h3_service_binding_observer_and_pool_stats_account_cold_warm_and_fallba
             Certificate::from_der(h3_cert.to_vec()),
             Certificate::from_der(tcp_cert.to_vec()),
         ]);
-        let client = HttpEngine::<R, C>::builder()
+        let client = HttpEngine::<R, C, NoopObserver, M>::builder()
             .tls(tls)
             .observer(H3AcqObserver(Arc::clone(&trace)))
             .alt_svc_h3(true)
@@ -1981,16 +2015,17 @@ fn check_h3_service_binding_observer_and_pool_stats_account_cold_warm_and_fallba
 
 mod contract {
     macro_rules! dns_http3_suite {
-        ($name:ident, $runtime:ident, $module:ident, $assert_no_tokio:expr) => {
+        ($name:ident, $runtime:ident, $module:ident, $mode:ident, $assert_no_tokio:expr) => {
             mod $name {
                 mod dns_http3 {
+                    use aioduct::$mode;
                     use aioduct::runtime::{$module, $runtime};
 
                     fn check_context() {
                         if $assert_no_tokio {
                             assert!(
                                 tokio::runtime::Handle::try_current().is_err(),
-                                "smol H3 contract test must execute outside any Tokio runtime context"
+                                "non-Tokio H3 contract test must execute outside any Tokio runtime context"
                             );
                         }
                     }
@@ -2001,6 +2036,7 @@ mod contract {
                         super::super::super::check_first_hop_h3_via_https_rr_skips_tcp_and_reuses_quic_connection::<
                             $runtime,
                             $module::TcpConnector,
+                            $mode,
                         >();
                     }
 
@@ -2010,6 +2046,7 @@ mod contract {
                         super::super::super::check_opportunistic_h3_https_rr_falls_back_to_tcp_and_reuses_warm_tcp::<
                             $runtime,
                             $module::TcpConnector,
+                            $mode,
                         >();
                     }
 
@@ -2019,6 +2056,7 @@ mod contract {
                         super::super::super::check_tier2_plaintext_connect_timeout_on_quic_falls_back_to_tcp::<
                             $runtime,
                             $module::TcpConnector,
+                            $mode,
                         >();
                     }
 
@@ -2028,6 +2066,7 @@ mod contract {
                         super::super::super::check_interleaved_quic_blackholes_do_not_starve_lower_priority_tcp_candidate::<
                             $runtime,
                             $module::TcpConnector,
+                            $mode,
                         >();
                     }
 
@@ -2037,6 +2076,7 @@ mod contract {
                         super::super::super::check_plaintext_alt_svc_https_rr_connect_timeout_falls_back_to_origin_tcp::<
                             $runtime,
                             $module::TcpConnector,
+                            $mode,
                         >();
                     }
 
@@ -2046,6 +2086,7 @@ mod contract {
                         super::super::super::check_opportunistic_h3_connect_timeout_with_glue_and_hints_falls_back_to_tcp::<
                             $runtime,
                             $module::TcpConnector,
+                            $mode,
                         >();
                     }
 
@@ -2055,6 +2096,7 @@ mod contract {
                         super::super::super::check_prefer_h3_redirects_via_https_rr_and_never_downgrades_to_tcp::<
                             $runtime,
                             $module::TcpConnector,
+                            $mode,
                         >();
                     }
 
@@ -2064,6 +2106,7 @@ mod contract {
                         super::super::super::check_alt_svc_reconciled_with_alt_authority_https_rr_per_rfc9460_section_9_3::<
                             $runtime,
                             $module::TcpConnector,
+                            $mode,
                         >();
                     }
 
@@ -2073,6 +2116,7 @@ mod contract {
                         super::super::super::check_opportunistic_h3_https_rr_skips_quic_for_upgrade_request::<
                             $runtime,
                             $module::TcpConnector,
+                            $mode,
                         >();
                     }
 
@@ -2082,6 +2126,7 @@ mod contract {
                         super::super::super::check_upgrade_request_with_cached_alt_svc_and_no_https_rr_stays_on_tcp::<
                             $runtime,
                             $module::TcpConnector,
+                            $mode,
                         >();
                     }
 
@@ -2091,15 +2136,7 @@ mod contract {
                         super::super::super::check_h3_tier1_glue_failure_recovers_to_tier2_under_cap_one::<
                             $runtime,
                             $module::TcpConnector,
-                        >();
-                    }
-
-                    #[test]
-                    fn coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly() {
-                        check_context();
-                        super::super::super::check_coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly::<
-                            $runtime,
-                            $module::TcpConnector,
+                            $mode,
                         >();
                     }
 
@@ -2109,6 +2146,7 @@ mod contract {
                         super::super::super::check_first_hop_h3_https_rr_handles_h3_version_fallback_to_tcp::<
                             $runtime,
                             $module::TcpConnector,
+                            $mode,
                         >();
                     }
 
@@ -2119,6 +2157,7 @@ mod contract {
                         super::super::super::check_tcp_connect_timeout_before_lower_priority_quic_does_not_double_connect_budget::<
                             $runtime,
                             $module::TcpConnector,
+                            $mode,
                         >();
                     }
 
@@ -2129,6 +2168,7 @@ mod contract {
                         super::super::super::check_fast_failing_quic_does_not_burn_tcp_reset_before_lower_priority_udp_blackhole::<
                             $runtime,
                             $module::TcpConnector,
+                            $mode,
                         >();
                     }
 
@@ -2138,6 +2178,7 @@ mod contract {
                         super::super::super::check_h3_service_binding_observer_and_pool_stats_account_cold_warm_and_fallback::<
                             $runtime,
                             $module::TcpConnector,
+                            $mode,
                         >();
                     }
                 }
@@ -2146,7 +2187,34 @@ mod contract {
     }
 
     #[cfg(feature = "tokio")]
-    dns_http3_suite!(tokio, TokioRuntime, tokio_rt, false);
+    dns_http3_suite!(tokio, TokioRuntime, tokio_rt, SendMode, false);
     #[cfg(feature = "smol")]
-    dns_http3_suite!(smol, SmolRuntime, smol_rt, true);
+    dns_http3_suite!(smol, SmolRuntime, smol_rt, SendMode, true);
+    #[cfg(feature = "compio")]
+    dns_http3_suite!(compio, CompioRuntime, compio_rt, LocalMode, true);
+}
+
+#[cfg(any(feature = "tokio", feature = "smol"))]
+mod send_mode_coalescing {
+    #[cfg(feature = "tokio")]
+    #[test]
+    fn tokio_coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly() {
+        super::check_coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly::<
+            aioduct::runtime::TokioRuntime,
+            aioduct::runtime::tokio_rt::TcpConnector,
+        >();
+    }
+
+    #[cfg(feature = "smol")]
+    #[test]
+    fn smol_coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly() {
+        assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "smol coalesced H3 test must execute outside any Tokio runtime context"
+        );
+        super::check_coalesced_h3_service_binding_421_rejects_alias_and_retries_cleanly::<
+            aioduct::runtime::SmolRuntime,
+            aioduct::runtime::smol_rt::TcpConnector,
+        >();
+    }
 }

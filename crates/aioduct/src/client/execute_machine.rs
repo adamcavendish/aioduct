@@ -93,13 +93,6 @@ impl<M: ExecutionMode> Body for PreparedBody<M> {
     }
 }
 
-/// Mode-specific execution semantics selected by `SendMode` vs `LocalMode`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExecuteMode {
-    Send,
-    Local,
-}
-
 /// All inputs required to start one execution flow.
 pub(crate) struct ExecuteInput<'a, M: ExecutionMode = SendMode> {
     pub(crate) method: Method,
@@ -296,11 +289,7 @@ pub(super) struct ExecuteMachine<'a, B, M: ExecutionMode = SendMode> {
 }
 
 impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
-    pub(super) fn new(
-        core: &'a HttpEngineCore<B>,
-        input: ExecuteInput<'a, M>,
-        mode: ExecuteMode,
-    ) -> Self {
+    pub(super) fn new(core: &'a HttpEngineCore<B>, input: ExecuteInput<'a, M>) -> Self {
         let ExecuteInput {
             method,
             original_uri,
@@ -319,50 +308,19 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             retry_peers,
         } = input;
 
-        let (
-            is_send_mode,
-            mut replay_snapshot,
-            retry_token,
-            rejected_alias,
-            recovered_421,
-            initial_sign_deadline,
-            mut initial_error,
-        ) = match mode {
-            ExecuteMode::Send => {
-                let ((replay_snapshot, retry_token), rejected_alias, recovered_421) =
-                    finalized_request
-                        .map(|state| {
-                            let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-                            (
-                                state.take_send_replay(),
-                                state.rejected_alias(),
-                                state.is_421_recovered(),
-                            )
-                        })
-                        .unwrap_or_default();
-                let recovery_deadline = (recovered_421 && replay_snapshot.is_some())
-                    .then(|| timeouts.request_deadline());
-                let deadline_err = recovery_deadline.and_then(|deadline| deadline.check().err());
+        let ((mut replay_snapshot, retry_token), rejected_alias, recovered_421) = finalized_request
+            .map(|state| {
+                let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
                 (
-                    true,
-                    replay_snapshot,
-                    retry_token,
-                    rejected_alias,
-                    recovered_421,
-                    recovery_deadline,
-                    deadline_err,
+                    state.take_replay(),
+                    state.rejected_alias(),
+                    state.is_421_recovered(),
                 )
-            }
-            ExecuteMode::Local => {
-                let replay_snapshot = finalized_request.and_then(|state| {
-                    state
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .take_pending_replay()
-                });
-                (false, replay_snapshot, None, None, false, None, None)
-            }
-        };
+            })
+            .unwrap_or_default();
+        let initial_sign_deadline =
+            (recovered_421 && replay_snapshot.is_some()).then(|| timeouts.request_deadline());
+        let mut initial_error = initial_sign_deadline.and_then(|deadline| deadline.check().err());
 
         if initial_error.is_none() {
             if let Some(snapshot) = replay_snapshot.as_ref() {
@@ -439,8 +397,6 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         // Digest authentication consume a finalized snapshot above dispatch.
         let needs_replay_snapshot = finalized_request.is_some() || core.digest_auth.is_some();
         let redirects_remaining = Some(core.redirect_policy.max_redirects());
-        #[cfg(not(all(feature = "http3", feature = "rustls")))]
-        let _ = is_send_mode;
 
         Self {
             core,
@@ -465,8 +421,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             needs_replay_snapshot,
             redirects_remaining,
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            cache_alt_svc_enabled: is_send_mode
-                && core.tls.as_ref().is_none_or(|tls| tls.config().enable_sni),
+            cache_alt_svc_enabled: core.tls.as_ref().is_none_or(|tls| tls.config().enable_sni),
             rejected_alias,
             recovered_421,
             retry_token,
@@ -1477,7 +1432,7 @@ pub(crate) mod fuzz_harness {
     };
     use http::{Method, StatusCode, Uri, Version};
 
-    use super::{ExecuteAction, ExecuteEvent, ExecuteInput, ExecuteMachine, ExecuteMode};
+    use super::{ExecuteAction, ExecuteEvent, ExecuteInput, ExecuteMachine};
     use crate::address_family::AddressFamily;
     use crate::body::{RequestBody, StreamingBody};
     use crate::cache::HttpCache;
@@ -1495,8 +1450,7 @@ pub(crate) mod fuzz_harness {
     use crate::error::AioductError;
     use crate::h2c_probe::H2cProbeCache;
     use crate::hsts::HstsStore;
-    use crate::mode::SendMode;
-    use crate::mode::sealed::Sealed;
+    use crate::mode::{ExecutionMode, LocalMode, SendMode};
     use crate::pool::{ConnectionPool, ProtocolHint, RejectedAlias};
     use crate::redirect::RedirectPolicy;
     use crate::response::{Response, ResponseBody};
@@ -1723,6 +1677,26 @@ pub(crate) mod fuzz_harness {
         cfg: &FuzzExecuteConfig,
         hops: &[FuzzHopResponse],
     ) {
+        if cfg.local_mode {
+            run_execute_machine_sequence_for::<LocalMode>(
+                method,
+                initial_uri,
+                body_spec,
+                cfg,
+                hops,
+            );
+        } else {
+            run_execute_machine_sequence_for::<SendMode>(method, initial_uri, body_spec, cfg, hops);
+        }
+    }
+
+    fn run_execute_machine_sequence_for<M: ExecutionMode>(
+        method: Method,
+        initial_uri: Uri,
+        body_spec: FuzzBodySpec,
+        cfg: &FuzzExecuteConfig,
+        hops: &[FuzzHopResponse],
+    ) {
         let core = build_core(cfg, &initial_uri);
         let initial_host = initial_uri.host().map(str::to_ascii_lowercase);
 
@@ -1741,7 +1715,7 @@ pub(crate) mod fuzz_harness {
             FuzzBodySpec::Empty => None,
             FuzzBodySpec::Buffered => Some(RequestBody::Buffered(Bytes::from_static(b"payload"))),
             FuzzBodySpec::StreamingOneShot => Some(RequestBody::Streaming(
-                StreamingBody::<SendMode>::new(http_body_util::Empty::<Bytes>::new()),
+                StreamingBody::<M>::from_box_body(M::empty_body()),
             )),
         };
         let body_replayability = match body_spec {
@@ -1756,7 +1730,7 @@ pub(crate) mod fuzz_harness {
             Some(RetryBudget::new(4, 1)),
         ));
 
-        let input = ExecuteInput {
+        let input = ExecuteInput::<M> {
             method: method.clone(),
             original_uri: initial_uri.clone(),
             headers,
@@ -1774,12 +1748,7 @@ pub(crate) mod fuzz_harness {
             retry_peers: None,
         };
 
-        let mode = if cfg.local_mode {
-            ExecuteMode::Local
-        } else {
-            ExecuteMode::Send
-        };
-        let mut machine = ExecuteMachine::<_, SendMode>::new(&core, input, mode);
+        let mut machine = ExecuteMachine::<_, M>::new(&core, input);
         let mut event = ExecuteEvent::Start;
         let mut hop_idx = 0usize;
         let mut dispatches = 0usize;
@@ -1880,9 +1849,7 @@ pub(crate) mod fuzz_harness {
                                 builder = builder.header(SET_COOKIE, v);
                             }
                             let resp_uri = prepared.request.uri().clone();
-                            match builder
-                                .body(ResponseBody::<SendMode>::from_boxed(SendMode::empty_body()))
-                            {
+                            match builder.body(ResponseBody::<M>::from_boxed(M::empty_body())) {
                                 Ok(raw) => {
                                     ExecuteEvent::Dispatched(Ok(Response::new(raw, resp_uri)))
                                 }
@@ -1902,7 +1869,7 @@ pub(crate) mod fuzz_harness {
                             let resp_uri = prepared.request.uri().clone();
                             match http::Response::builder()
                                 .status(StatusCode::OK)
-                                .body(ResponseBody::<SendMode>::from_boxed(SendMode::empty_body()))
+                                .body(ResponseBody::<M>::from_boxed(M::empty_body()))
                             {
                                 Ok(raw) => {
                                     ExecuteEvent::Dispatched(Ok(Response::new(raw, resp_uri)))
@@ -2005,7 +1972,7 @@ pub(crate) mod fuzz_harness {
             "H3 claim_returned must succeed at most once"
         );
 
-        // FinalizedRequestState snapshot + coalesced 421 take_send_replay & token refund invariant.
+        // FinalizedRequestState snapshot + 421 take_replay & token refund invariant.
         let cap = budget_tokens.clamp(1, 8);
         let budget = RetryBudget::new(cap, 0);
         let mut state = FinalizedRequestState::new(
@@ -2043,7 +2010,7 @@ pub(crate) mod fuzz_harness {
                     attempt,
                     Some(Arc::new(RejectedAlias::for_test("alt.example"))),
                 );
-                let (replay, tok) = state.take_send_replay();
+                let (replay, tok) = state.take_replay();
                 assert!(replay.is_some());
                 let Some(token) = tok else {
                     return;

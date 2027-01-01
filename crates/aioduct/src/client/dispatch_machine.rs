@@ -1,9 +1,9 @@
-//! Synchronous Sans-IO control plane shared by `dispatch_send` and `dispatch_local`.
+//! Synchronous Sans-IO control plane shared across `SendMode` and `LocalMode`
+//! dispatch.
 //!
 //! Unifies dispatch route/protocol/pool-key planning, direct TCP + adaptive h2c
 //! connection establishment state transitions, and pooled/fresh send recovery
-//! decisions without forcing `Send`-only H3 or connection-coalescing paths into
-//! `Local`.
+//! decisions across poll-based and completion-based runtimes.
 
 use std::net::SocketAddr;
 
@@ -26,13 +26,6 @@ use crate::proxy::{ProxyDestination, ProxyDispatchRoute, ProxyEstablishmentPlan}
 use crate::response::{Response, ResponseBody};
 use crate::timeout::FirstByte;
 
-/// Dispatch mode distinguishing `Send` vs `Local` transport capabilities.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DispatchMode {
-    Send,
-    Local,
-}
-
 /// Borrowed inputs for [`DispatchRoutePlan::resolve`].
 pub(super) struct DispatchRouteInput<'a> {
     pub(super) original_uri: &'a Uri,
@@ -46,7 +39,6 @@ pub(super) struct DispatchRouteInput<'a> {
     pub(super) budget: &'a StaleReplayBudget,
     pub(super) timeouts: AttemptTimeouts,
     pub(super) first_byte_timeout: Option<&'a FirstByte>,
-    pub(super) mode: DispatchMode,
 }
 
 /// Boxed adaptive h2c proxy establishment plan (cold path).
@@ -113,7 +105,6 @@ impl DispatchRoutePlan {
             budget,
             timeouts,
             first_byte_timeout,
-            mode,
         } = input;
         let recovery = if budget.reason().is_some() || recovering_421 {
             timeouts.recovery_deadline(first_byte_timeout)
@@ -123,8 +114,7 @@ impl DispatchRoutePlan {
         recovery.check()?;
 
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let version_fallback =
-            mode == DispatchMode::Send && budget.reason() == Some(ReplayReason::VersionFallback);
+        let version_fallback = budget.reason() == Some(ReplayReason::VersionFallback);
         #[cfg(not(all(feature = "http3", feature = "rustls")))]
         let version_fallback = false;
 
@@ -202,7 +192,7 @@ impl DispatchRoutePlan {
         };
 
         if effective_protocol == ProtocolHint::Http3 {
-            validate_http3_support(core, mode, is_proxied, is_https)?;
+            validate_http3_support(core, is_proxied, is_https)?;
         }
 
         let mut pool_key = PoolKey::with_hint_and_route(
@@ -250,15 +240,9 @@ impl DispatchRoutePlan {
 
 fn validate_http3_support<B>(
     core: &HttpEngineCore<B>,
-    mode: DispatchMode,
     through_proxy: bool,
     is_https: bool,
 ) -> Result<(), AioductError> {
-    if mode == DispatchMode::Local {
-        return Err(AioductError::Unsupported(
-            "HTTP/3 is unavailable on Local runtimes".to_owned(),
-        ));
-    }
     #[cfg(unix)]
     if core.unix_socket.is_some() {
         return Err(AioductError::Unsupported(
@@ -885,9 +869,9 @@ pub(crate) mod fuzz_harness {
 
     use super::{
         DirectConnectAction, DirectConnectEvent, DirectConnectMachine, DirectDialTarget,
-        DirectOriginProtocol, DispatchMode, DispatchRouteInput, DispatchRoutePlan,
-        PooledSendContext, PooledSendDecision, capture_fresh_replay_head,
-        classify_fresh_send_result, classify_pooled_send_result,
+        DirectOriginProtocol, DispatchRouteInput, DispatchRoutePlan, PooledSendContext,
+        PooledSendDecision, capture_fresh_replay_head, classify_fresh_send_result,
+        classify_pooled_send_result,
     };
     use crate::address_family::AddressFamily;
     use crate::body::BoxBodySend;
@@ -1067,16 +1051,20 @@ pub(crate) mod fuzz_harness {
         no_reuse: bool,
         fresh_required: bool,
         recovering_421: bool,
-        local_mode: bool,
+        h3_enabled: bool,
         expired_timeout: bool,
         budget_already_claimed: bool,
     ) {
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let mut core = empty_core::<()>(with_proxy, no_reuse);
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
         let core = empty_core::<()>(with_proxy, no_reuse);
-        let mode = if local_mode {
-            DispatchMode::Local
-        } else {
-            DispatchMode::Send
-        };
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        {
+            core.h3_enabled = h3_enabled;
+        }
+        #[cfg(not(all(feature = "http3", feature = "rustls")))]
+        let _ = h3_enabled;
         let proto: ProtocolHint = hint.into();
         let body_rep: BodyReplayability = body.into();
         let mut budget = StaleReplayBudget::default();
@@ -1104,7 +1092,6 @@ pub(crate) mod fuzz_harness {
                 budget: &budget,
                 timeouts,
                 first_byte_timeout: None,
-                mode,
             },
         );
 
@@ -1116,11 +1103,11 @@ pub(crate) mod fuzz_harness {
         }
 
         if let Ok(plan) = result {
-            if local_mode || with_proxy || uri.scheme_str() == Some("http") {
+            if !h3_enabled || with_proxy || uri.scheme_str() == Some("http") {
                 assert_ne!(
                     plan.effective_protocol,
                     ProtocolHint::Http3,
-                    "Local/proxied/plain-HTTP route must never resolve to Http3"
+                    "disabled-H3/proxied/plain-HTTP route must never resolve to Http3"
                 );
             }
             assert_eq!(plan.can_use_pooled_connection, !no_reuse && !fresh_required);

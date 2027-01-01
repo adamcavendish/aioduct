@@ -26,9 +26,7 @@ use crate::timeout::FirstByte;
 use crate::tls::RustlsConnector;
 
 use super::super::connect_protocol::ConnectProtocolMode;
-use super::super::connection_lifecycle::{
-    DispatchOutcome, observe_pool_lookup_result, observe_pool_lookup_start,
-};
+use super::super::connection_lifecycle::DispatchOutcome;
 use super::super::direct::DirectRoute;
 use super::super::proxy_connect::ProxyMode;
 use super::super::replay::{RequestReplayPolicy, StaleReplayBudget};
@@ -115,7 +113,7 @@ pub(in crate::client) enum ThreeTierOutcome<T> {
 }
 
 /// Transport-specific hooks for [`run_three_tier_service_binding`], shared
-/// between TLS-over-TCP (both `SendMode` and `LocalMode`) and HTTP/3 (`SendMode`).
+/// between TLS-over-TCP and HTTP/3 across both `SendMode` and `LocalMode`.
 pub(in crate::client) trait ServiceBindingDialer<R: RuntimeCompletion> {
     type Outcome;
 
@@ -373,7 +371,6 @@ pub(in crate::client) enum ServiceBindingReacquire {
     Tcp {
         version_fallback: bool,
     },
-    LocalTcp,
 }
 
 /// Inputs for [`HttpEngineInner::dispatch_pooled_service_binding`].
@@ -407,27 +404,6 @@ pub(in crate::client) enum PooledServiceBindingOutcome<M: ExecutionMode> {
         request: Request<M::BoxBody>,
         clear_h3_alt_svc: bool,
     },
-}
-
-/// Inputs for executing a TCP-only RFC 9460 service-binding candidate list via
-/// [`HttpEngineInner::dispatch_tcp_service_binding_candidates`].
-pub(in crate::client) struct TcpServiceBindingDispatchContext<'a> {
-    pub(in crate::client) base_pool_key: &'a PoolKey,
-    pub(in crate::client) direct: &'a DirectRoute<'a>,
-    pub(in crate::client) can_use_pooled_connection: bool,
-    pub(in crate::client) can_stale_retry: bool,
-    pub(in crate::client) replay_policy: RequestReplayPolicy,
-    pub(in crate::client) original_uri: &'a Uri,
-    pub(in crate::client) replay_body: Option<&'a Bytes>,
-    pub(in crate::client) timeouts: AttemptTimeouts,
-    pub(in crate::client) write_timeout: Option<Duration>,
-    pub(in crate::client) first_byte_timeout: Option<&'a FirstByte>,
-    pub(in crate::client) sign_stale_retries: bool,
-    pub(in crate::client) attempt_observer: Option<&'a AttemptObserver>,
-    pub(in crate::client) budget: &'a mut StaleReplayBudget,
-    pub(in crate::client) retry_peers: Option<&'a mut RetryPeers>,
-    pub(in crate::client) capture_retry_after_receipt: bool,
-    pub(in crate::client) capture_cache_request_time: bool,
 }
 
 /// Failure payload returned when a single TLS-over-TCP candidate cannot be
@@ -469,12 +445,6 @@ pub(in crate::client) struct SingleTcpCandidateContext<'a> {
     pub(in crate::client) retry_peers: Option<&'a mut RetryPeers>,
     pub(in crate::client) capture_retry_after_receipt: bool,
     pub(in crate::client) capture_cache_request_time: bool,
-}
-
-/// Outcome of executing TCP-only RFC 9460 service-binding candidates.
-pub(in crate::client) enum TcpServiceBindingOutcome<M: ExecutionMode> {
-    Done(Box<DispatchOutcome<M::BoxBody, M>>),
-    FallbackToOrdinary(Request<M::BoxBody>),
 }
 
 impl<B> HttpEngineCore<B> {
@@ -547,6 +517,7 @@ where
                 &self.engine.core,
                 self.cand_key,
                 &addrs,
+                false,
                 self.excluded,
                 tls,
             )
@@ -816,7 +787,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     cand_key = next_key;
                     let next_conn = match reacquire {
                         #[cfg(all(feature = "http3", feature = "rustls"))]
-                        ServiceBindingReacquire::H3 => M::checkout_h3(&self.core, &cand_key),
+                        ServiceBindingReacquire::H3 => self.core.pool.checkout_h3(&cand_key),
                         ServiceBindingReacquire::Tcp { version_fallback } => {
                             let auto_h1 = version_fallback.then(|| cand_key.auto_h1_owner());
                             let mode = match &auto_h1 {
@@ -825,7 +796,6 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                             };
                             self.core.pool.checkout_tcp(&cand_key, mode)
                         }
-                        ServiceBindingReacquire::LocalTcp => self.core.pool.checkout(&cand_key),
                     };
                     if let Some(next_conn) = next_conn {
                         conn = next_conn;
@@ -1010,185 +980,5 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                 }
             }
         }
-    }
-
-    /// Execute a planned TCP-only RFC 9460 candidate list (used by `LocalMode`
-    /// where HTTP/3 is unavailable).
-    pub(in crate::client) async fn dispatch_tcp_service_binding_candidates(
-        &self,
-        mut request: Request<M::BoxBody>,
-        answer: &ServiceBindingAnswer,
-        candidates: &[ServiceBindingCandidate],
-        state: &mut ServiceBindingDispatchState,
-        context: TcpServiceBindingDispatchContext<'_>,
-    ) -> Result<TcpServiceBindingOutcome<M>, AioductError>
-    where
-        M: DispatchTransportMode<R>
-            + ProxyMode<R, C>
-            + ConnectProtocolMode<R, M::Stream>
-            + ConnectProtocolMode<R, M::ProxyStream>,
-    {
-        let TcpServiceBindingDispatchContext {
-            base_pool_key,
-            direct,
-            can_use_pooled_connection,
-            can_stale_retry,
-            replay_policy,
-            original_uri,
-            replay_body,
-            timeouts,
-            write_timeout,
-            first_byte_timeout,
-            sign_stale_retries,
-            attempt_observer,
-            budget,
-            mut retry_peers,
-            capture_retry_after_receipt,
-            capture_cache_request_time,
-        } = context;
-
-        let origin_host = direct.destination.authority().host();
-        let initial_reuse = can_use_pooled_connection && !state.fresh_after_pooled_recovery;
-
-        // RFC 9460 §5.1: prefer an existing warm pooled connection consistent
-        // with any planned candidate before dialing.
-        //= references/rfc/rfc9460.txt#section-5.1
-        //# A SVCB record is consistent with a connection if the client would
-        //# attempt an equivalent connection when making use of that record.  If
-        //# a SVCB record is consistent with an active or in-progress connection
-        //# C, the client MAY prefer that record and use C as its connection.
-        let observe_lookup = !state.pool_lookup_observed;
-        if observe_lookup {
-            observe_pool_lookup_start(initial_reuse, attempt_observer);
-        }
-        let mut warm_hit = None;
-        if initial_reuse {
-            for cand in candidates {
-                let cand_key = cand.pool_key(base_pool_key);
-                if let Some(conn) = self.core.pool.checkout(&cand_key) {
-                    warm_hit = Some((cand_key, conn));
-                    break;
-                }
-            }
-        }
-        if observe_lookup {
-            observe_pool_lookup_result(initial_reuse, warm_hit.is_some(), attempt_observer);
-            state.pool_lookup_observed = true;
-        }
-
-        if let Some((cand_key, conn)) = warm_hit {
-            match self
-                .dispatch_pooled_service_binding(
-                    cand_key,
-                    conn,
-                    request,
-                    state,
-                    PooledServiceBindingContext {
-                        original_uri,
-                        host: origin_host,
-                        replay_body,
-                        timeouts,
-                        write_timeout,
-                        first_byte_timeout,
-                        sign_stale_retries,
-                        replay_policy,
-                        can_stale_retry,
-                        can_use_pooled_connection,
-                        allow_h3_version_fallback: false,
-                        h3_advertised: false,
-                        alt_svc_match_key: None,
-                        reacquire: ServiceBindingReacquire::LocalTcp,
-                        attempt_observer,
-                        budget,
-                        retry_peers: retry_peers.as_deref_mut(),
-                        capture_retry_after_receipt,
-                        capture_cache_request_time,
-                    },
-                )
-                .await?
-            {
-                PooledServiceBindingOutcome::Done(outcome) => {
-                    return Ok(TcpServiceBindingOutcome::Done(outcome));
-                }
-                PooledServiceBindingOutcome::NeedFresh {
-                    request: next_request,
-                    ..
-                } => {
-                    request = next_request;
-                }
-            }
-        }
-
-        let mut origin_tcp_err: Option<AioductError> = None;
-
-        for cand in candidates {
-            if state.connection_deadline.check().is_err() {
-                break;
-            }
-            let cand_key = cand.pool_key(base_pool_key);
-            let is_origin_target = cand_key.tcp_target.is_none();
-            match self
-                .dispatch_tcp_service_binding_candidate(
-                    request,
-                    state,
-                    SingleTcpCandidateContext {
-                        candidate: cand,
-                        answer,
-                        cand_key,
-                        direct,
-                        version_fallback: false,
-                        alias_tls: None,
-                        excluded: None,
-                        reacquire: ServiceBindingReacquire::LocalTcp,
-                        can_use_pooled_connection,
-                        can_stale_retry,
-                        replay_policy,
-                        original_uri,
-                        replay_body,
-                        timeouts,
-                        write_timeout,
-                        first_byte_timeout,
-                        sign_stale_retries,
-                        attempt_observer,
-                        budget,
-                        retry_peers: retry_peers.as_deref_mut(),
-                        capture_retry_after_receipt,
-                        capture_cache_request_time,
-                    },
-                )
-                .await?
-            {
-                SingleTcpCandidateOutcome::Done(outcome) => {
-                    return Ok(TcpServiceBindingOutcome::Done(outcome));
-                }
-                SingleTcpCandidateOutcome::Failed(failure) => {
-                    let SingleTcpCandidateFailure {
-                        request: next_request,
-                        error,
-                        authoritative_target_attempted,
-                    } = *failure;
-                    request = next_request;
-                    if is_origin_target
-                        && authoritative_target_attempted
-                        && self
-                            .core
-                            .origin_resolves_directly(origin_host, &cand.dns_target)
-                        && origin_tcp_err.is_none()
-                    {
-                        origin_tcp_err = Some(error);
-                    }
-                    if state.connection_deadline.check().is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-
-        if let Some(err) = origin_tcp_err {
-            return Err(err);
-        }
-        state.connection_deadline.check()?;
-
-        Ok(TcpServiceBindingOutcome::FallbackToOrdinary(request))
     }
 }

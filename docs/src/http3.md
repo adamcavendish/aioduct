@@ -31,12 +31,19 @@ aioduct = { version = "0.2.6", features = ["tokio", "http3", "rustls", "rustls-a
 
 The `http3` feature only selects the QUIC/HTTP/3 transport dependencies (`quinn-proto` and `quinn-udp`). Today HTTP/3 still requires the rustls backend because `quinn-proto` uses rustls for QUIC TLS; choose exactly one of `rustls-ring` or `rustls-aws-lc-rs`.
 
-The supported built-in HTTP/3 setups use `SendMode` runtimes (`tokio`, `smol`,
-or any custom `RuntimePoll`), driving `quinn-proto` directly through aioduct's
-runtime clock/timer (`RuntimeCompletion::now` / `SleepUntil`) and OS UDP
-adapters (`tokio::net::UdpSocket` on `TokioRuntime`, `async-io` on `SmolRuntime`
-and custom `RuntimePoll` runtimes) with zero ambient runtime sniffing. Compio's
-local client currently supports HTTP/1.1 and HTTP/2.
+The supported built-in HTTP/3 setups cover all three native async runtimes —
+`SendMode` (`tokio`, `smol`, and custom `RuntimePoll`) and `LocalMode`
+(`compio` / custom `RuntimeLocal`) — plus `BlockingTokioClient`,
+`BlockingSmolClient`, and `BlockingCompioClient`. Each runtime drives
+`quinn-proto` directly through aioduct's runtime clock/timer
+(`RuntimeCompletion::now` / `SleepUntil`) and native UDP adapters
+(`tokio::net::UdpSocket` on `TokioRuntime`, `async-io` on `SmolRuntime` and
+custom `RuntimePoll` runtimes, and native completion-based
+`compio_net::UdpSocket` on `CompioRuntime`) with zero ambient runtime sniffing.
+On `CompioClient`, shared UDP sockets bind and validate eagerly in `.build()`
+and attach lazily on the first dial inside the active Compio runtime, so
+clients can be constructed outside `compio_runtime::Runtime::block_on` and
+wrapped directly in `BlockingCompioClient`.
 
 ## Endpoint selection
 
@@ -105,8 +112,9 @@ The HTTP/3 client drives `quinn-proto` (`0.11.x`) and `quinn-udp`
 (`0.6.x`) directly from crates.io without depending on the `quinn` runtime
 crate or any Git patch. Each client endpoint owns one `EndpointDriver` task for
 UDP receive/demultiplexing and spawns a single unified `ConnectionDriver` task
-per outbound connection on the configured `RuntimePoll` executor (hosting both
-QUIC I/O/timers and HTTP/3 control/QPACK supervision in one task):
+per outbound connection on the configured runtime executor (`RuntimePoll` or
+`RuntimeLocal`), hosting both QUIC I/O/timers and HTTP/3 control/QPACK
+supervision in one task:
 
 - **Direct error and disposal tracking**: fatal UDP `poll_recv` and
   `H3UdpSender::poll_send` I/O errors are recorded directly on the owning
@@ -752,12 +760,17 @@ and cannot be repeated after cleanup.
 
 ## Limitations
 
-- **Experimental** — HTTP/3 transport and QUIC integration are still evolving; `LocalMode` (`compio`) native HTTP/3 support is planned next.
+- **Experimental** — HTTP/3 transport and QUIC integration are still evolving across `tokio`, `smol`, and `compio`.
 - **No fallback** — when a request requires HTTP/3, a server without QUIC support causes the request to fail. Use Alt-Svc mode or the default (non-h3) client for servers where QUIC support is uncertain.
-- **QUIC runtime** — `SendMode` clients drive `quinn-proto` directly using the
-  configured `RuntimePoll` clock, timers, and task spawner (`TokioRuntime` uses
-  `tokio::net::UdpSocket`, while `SmolRuntime` and custom `RuntimePoll` runtimes
-  use `async-io`). Shared Tokio endpoints still require an active Tokio runtime
-  context at build time. Compio's local client currently supports HTTP/1.1 and
-  HTTP/2. Forwarded HTTP/3 requests require a configured QUIC endpoint.
+- **QUIC runtime** — Native clients drive `quinn-proto` directly using the
+  configured runtime clock, timers, and task spawner (`TokioRuntime` uses
+  `tokio::net::UdpSocket`, `SmolRuntime` and custom `RuntimePoll` runtimes use
+  `async-io`, and `CompioRuntime` uses native `compio_net::UdpSocket`). Shared
+  Tokio endpoints still require an active Tokio runtime context at build time;
+  `CompioClient` validates and binds its OS UDP socket eagerly in `.build()`
+  and attaches it lazily on the first dial inside the active Compio runtime
+  (including `BlockingCompioClient`). Cross-origin HTTP/3 connection coalescing
+  is currently `SendMode`-only (`tokio` / `smol`); `CompioClient` (`LocalMode`)
+  uses exact-origin HTTP/3 pooling. Forwarded HTTP/3 requests require a
+  configured QUIC endpoint on either mode.
 - **rustls required today** — future TLS backend work may change the available combinations, but current HTTP/3 support composes with rustls provider features.

@@ -392,6 +392,7 @@ mod contract {
                 $(
                     #[cfg(all(feature = "http3", feature = "rustls"))]
                     mod $capability {
+                        use aioduct::$mode;
                         use aioduct::runtime::$module::TcpConnector;
                         use aioduct::runtime::$runtime;
 
@@ -400,7 +401,7 @@ mod contract {
                         #[test]
                         fn status_retry_prefers_another_quic_peer() {
                             for warm in [false, true] {
-                                check::<$runtime, TcpConnector>(warm);
+                                check::<$runtime, TcpConnector, $mode>(warm);
                             }
                         }
                     }
@@ -414,27 +415,41 @@ mod contract {
     #[cfg(feature = "smol")]
     cases!(smol, SmolRuntime, SmolClient, smol_rt, SendMode, http3);
     #[cfg(feature = "compio")]
-    cases!(compio, CompioRuntime, CompioClient, compio_rt, LocalMode);
+    cases!(
+        compio,
+        CompioRuntime,
+        CompioClient,
+        compio_rt,
+        LocalMode,
+        http3
+    );
 }
 
 #[cfg(all(
     feature = "http3",
     feature = "rustls",
-    any(feature = "tokio", feature = "smol")
+    any(feature = "tokio", feature = "smol", feature = "compio")
 ))]
 mod quic {
     use std::net::UdpSocket;
 
-    use aioduct::runtime::{ConnectorSend, RuntimePoll};
     use aioduct::tls::RustlsConnector;
-    use aioduct::{AddressFamily, Certificate, Http3Config, HttpEngine};
+    use aioduct::{
+        AddressFamily, Certificate, EngineMode, Http3Config, HttpEngine, NoopObserver,
+        RuntimeCompletion,
+    };
     use aioduct_test_server::h3::h3_server_on_socket;
     use bytes::Bytes;
     use http::{StatusCode, Version};
 
     use super::{Duration, peers, retry};
 
-    pub(super) fn check<R: RuntimePoll, C: ConnectorSend + Default>(warm: bool) {
+    pub(super) fn check<R, C, M>(warm: bool)
+    where
+        R: RuntimeCompletion,
+        C: Default,
+        M: EngineMode<R, C, NoopObserver>,
+    {
         let (a, cert_a, first) = peers().block_on(h3_server_on_socket(
             UdpSocket::bind("127.0.0.1:0").unwrap(),
             |req, body| {
@@ -450,7 +465,7 @@ mod quic {
             |_, body| (StatusCode::OK, body),
         ));
         R::block_on(async {
-            let client = HttpEngine::<R, C>::builder()
+            let client = HttpEngine::<R, C, NoopObserver, M>::builder()
                 .tls(RustlsConnector::with_extra_roots(&[
                     Certificate::from_der(cert_a.to_vec()),
                     Certificate::from_der(cert_b.to_vec()),

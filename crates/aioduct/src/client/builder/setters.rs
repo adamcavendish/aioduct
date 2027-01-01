@@ -1254,4 +1254,91 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         self.inner.danger_accept_invalid_hostnames = accept;
         self
     }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    /// Enable or disable HTTP/3 as the default for direct HTTPS requests.
+    ///
+    /// Explicit HTTP/1.x and HTTP/2 requests still use TCP. The `upgrade()`
+    /// helper selects HTTP/1.1. HTTP/3 uses the builder's configured TLS
+    /// settings (defaulting to WebPKI roots, or custom TLS modifiers /
+    /// `.tls(...)`) when [`build`](Self::build) runs.
+    ///
+    /// Per RFC 9114 §3.2, HTTP/3 requests targeting a domain name require TLS
+    /// Server Name Indication (SNI); when SNI is disabled via
+    /// [`tls_sni`](Self::tls_sni) or a custom [`RustlsConnector`](crate::tls::RustlsConnector),
+    /// domain-name HTTP/3 requests fail closed before dialing with
+    /// [`AioductError::InvalidConfig`](crate::error::AioductError::InvalidConfig)
+    /// (`field: "tls_sni"`), while IP-literal HTTP/3 requests remain allowed.
+    pub fn http3(mut self, enable: bool) -> Self {
+        if enable {
+            self.inner.h3_enabled = true;
+            self.inner.prefer_h3 = true;
+        } else {
+            self.inner.h3_enabled = false;
+            self.inner.alt_svc_h3_enabled = false;
+            self.inner.prefer_h3 = false;
+        }
+        self
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    /// Enable automatic HTTP/3 upgrade via `Alt-Svc` headers (RFC 7838).
+    ///
+    /// HTTP/3 uses the builder's configured TLS settings (defaulting to WebPKI
+    /// roots, or custom TLS modifiers / `.tls(...)`) when
+    /// [`build`](Self::build) runs.
+    ///
+    /// Per RFC 7838 §2.3, TLS-based alternative services require TLS SNI;
+    /// combining `.alt_svc_h3(true)` with disabled SNI causes
+    /// [`build`](Self::build) to fail with
+    /// [`AioductError::InvalidConfig`](crate::error::AioductError::InvalidConfig)
+    /// (`field: "tls_sni"`).
+    pub fn alt_svc_h3(mut self, enable: bool) -> Self {
+        self.inner.alt_svc_h3_enabled = enable;
+        if enable {
+            self.inner.h3_enabled = true;
+        } else if !self.inner.prefer_h3 {
+            self.inner.h3_enabled = false;
+        }
+        self
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    /// Request HTTP/3 0-RTT (early data) for repeat connections.
+    ///
+    /// HTTP/3 0-RTT is not currently supported. Setting `enable` to `true`
+    /// causes [`build`](Self::build) to return
+    /// [`AioductError::Unsupported`](crate::error::AioductError::Unsupported). Aioduct must
+    /// retain and validate the peer's remembered HTTP/3 settings and handle
+    /// early-data rejection before it can safely send 0-RTT requests.
+    pub fn h3_zero_rtt(mut self, enable: bool) -> Self {
+        self.inner.h3_zero_rtt = enable;
+        self
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    /// Configure HTTP/3 (QUIC) transport parameters such as flow-control windows,
+    /// keep-alive interval, idle timeout, MTU settings, and `max_field_section_size`.
+    ///
+    /// Invalid values are validated when [`build`](Self::build) is called,
+    /// returning [`crate::error::AioductError::InvalidConfig`] or
+    /// [`crate::error::AioductError::ZeroLimit`].
+    pub fn http3_config(mut self, config: crate::http3::Http3Config) -> Self {
+        self.inner.h3_config = Some(config);
+        self
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    /// Configure a custom UDP socket factory for HTTP/3 QUIC endpoints.
+    ///
+    /// When set, aioduct delegates both shared and exclusive QUIC socket
+    /// creation to `factory` instead of binding OS UDP sockets directly.
+    /// On Linux, combining a custom factory with `.interface(...)` while
+    /// HTTP/3 is enabled fails [`build`](Self::build) with
+    /// [`crate::error::AioductError::Unsupported`] because custom factories
+    /// cannot enforce `SO_BINDTODEVICE`.
+    pub fn h3_udp_socket_factory(mut self, factory: Arc<dyn crate::H3UdpSocketFactory>) -> Self {
+        self.inner.h3_udp_socket_factory = Some(factory);
+        self
+    }
 }

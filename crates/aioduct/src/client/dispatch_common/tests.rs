@@ -24,7 +24,7 @@ use crate::client::connect_protocol::ConnectProtocolMode;
 use crate::client::connection_lifecycle::{DispatchOutcome, PooledSendOutcome};
 use crate::client::direct::DirectRoute;
 use crate::client::dispatch_machine::{
-    AdaptiveProxyPlan, DispatchMode, DispatchRouteInput, DispatchRoutePlan, ProxyPlan,
+    AdaptiveProxyPlan, DispatchRouteInput, DispatchRoutePlan, ProxyPlan,
 };
 use crate::client::proxy_connect::ProxyMode;
 use crate::client::replay::{RequestReplayPolicy, StaleReplayBudget};
@@ -4444,7 +4444,6 @@ fn adaptive_h2c_normalizes_https_route_and_first_byte_clears_on_pre_submit_reacq
                 budget: &budget,
                 timeouts,
                 first_byte_timeout: None,
-                mode: DispatchMode::Send,
             },
         )
         .unwrap();

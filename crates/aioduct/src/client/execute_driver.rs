@@ -20,7 +20,7 @@ use crate::timeout::{FirstByte, WriteTimeoutBody, race_deadline};
 
 use super::connection_lifecycle::DispatchOutcome;
 use super::execute_machine::{
-    DiscardBodyAction, ExecuteAction, ExecuteEvent, ExecuteInput, ExecuteMachine, ExecuteMode,
+    DiscardBodyAction, ExecuteAction, ExecuteEvent, ExecuteInput, ExecuteMachine,
     FinishObservation, PreparedBody, PreparedDispatch,
 };
 use super::replay::StaleReplayBudget;
@@ -195,8 +195,6 @@ pub(crate) struct DispatchRequestContext<'a> {
 pub(crate) trait ExecuteDriverMode<R: RuntimeCompletion, C>:
     BoxRuntimeBody<R> + ObserveRequestBodyMode
 {
-    const EXECUTE_MODE: ExecuteMode;
-
     fn dispatch_request<'a>(
         engine: &'a HttpEngineInner<R, C, Self>,
         request: Request<Self::BoxBody>,
@@ -205,8 +203,6 @@ pub(crate) trait ExecuteDriverMode<R: RuntimeCompletion, C>:
 }
 
 impl<R: RuntimePoll, C: ConnectorSend> ExecuteDriverMode<R, C> for SendMode {
-    const EXECUTE_MODE: ExecuteMode = ExecuteMode::Send;
-
     #[inline]
     fn dispatch_request<'a>(
         engine: &'a HttpEngineInner<R, C, Self>,
@@ -218,8 +214,6 @@ impl<R: RuntimePoll, C: ConnectorSend> ExecuteDriverMode<R, C> for SendMode {
 }
 
 impl<R: RuntimeLocal, C: ConnectorLocal + Clone> ExecuteDriverMode<R, C> for LocalMode {
-    const EXECUTE_MODE: ExecuteMode = ExecuteMode::Local;
-
     #[inline]
     fn dispatch_request<'a>(
         engine: &'a HttpEngineInner<R, C, Self>,
@@ -379,7 +373,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     {
         let timeouts = input.timeouts;
         let capture_retry_after_receipt = input.finalized_request.is_some();
-        let mut machine = ExecuteMachine::<_, M>::new(&self.core, input, M::EXECUTE_MODE);
+        let mut machine = ExecuteMachine::<_, M>::new(&self.core, input);
         let mut event = ExecuteEvent::Start;
 
         loop {

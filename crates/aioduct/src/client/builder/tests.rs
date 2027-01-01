@@ -544,7 +544,8 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
         .build();
         assert!(ok.is_ok(), "disabling h3_zero_rtt should succeed: {ok:?}");
 
-        // Direct internal invariant: SendMode::build_h3_endpoint rejects enabled=true without TLS.
+        // Direct internal invariant: both SendMode and LocalMode build_h3_endpoint
+        // reject enabled=true without TLS.
         let err =
             <SendMode as BuildEngineMode<FakeRuntime>>::build_h3_endpoint(super::H3BuildInputs {
                 enabled: true,
@@ -563,7 +564,41 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
                     crate::tls::TlsError::ConnectorNotConfigured
                 ))
             ),
-            "expected TlsError::ConnectorNotConfigured"
+            "expected TlsError::ConnectorNotConfigured for SendMode"
+        );
+        let local_err = <LocalMode as BuildEngineMode<FakeLocalRuntime>>::build_h3_endpoint(
+            super::H3BuildInputs {
+                enabled: true,
+                tls: None,
+                local_address: None,
+                #[cfg(target_os = "linux")]
+                interface: None,
+                has_max_connections_per_key: false,
+                h3_config: None,
+                h3_udp_socket_factory: None,
+            },
+        );
+        assert!(
+            matches!(
+                local_err,
+                Err(AioductError::Tls(
+                    crate::tls::TlsError::ConnectorNotConfigured
+                ))
+            ),
+            "expected TlsError::ConnectorNotConfigured for LocalMode"
+        );
+
+        let local_zero_rtt = HttpEngineBuilder::<
+            FakeLocalRuntime,
+            LocalNoopConnector,
+            NoopObserver,
+            LocalMode,
+        >::new(LocalNoopConnector::default())
+        .h3_zero_rtt(true)
+        .build();
+        assert!(
+            matches!(local_zero_rtt, Err(AioductError::Unsupported(_))),
+            "LocalMode h3_zero_rtt(true) must return Unsupported, got {local_zero_rtt:?}"
         );
     }
 }
@@ -739,12 +774,70 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
 
         #[cfg(feature = "smol")]
         check_h3_wiring::<crate::runtime::SmolRuntime>(|f| f());
+
+        #[cfg(feature = "compio")]
+        {
+            let tls = crate::tls::RustlsConnector::with_webpki_roots();
+
+            // Shared CompioClient HTTP/3 builds outside any active Compio runtime
+            // (eager std UDP bind + lazy compio attach on first dial).
+            let compio_shared = crate::CompioClient::builder()
+                .tls(tls.clone())
+                .http3(true)
+                .http3_config(crate::http3::Http3Config::new().stream_receive_window(64 * 1024))
+                .build()
+                .expect("shared CompioClient http3 build outside compio runtime");
+            assert!(compio_shared.inner.h3_endpoint.is_some());
+            assert!(compio_shared.inner.core.h3_enabled);
+            assert!(compio_shared.inner.core.prefer_h3);
+            assert!(!compio_shared.inner.core.connection_coalescing);
+
+            // Exclusive CompioClient alt_svc_h3 build and convenience constructors.
+            let compio_alt = crate::CompioClient::builder()
+                .pool_max_connections_per_key(1)
+                .alt_svc_h3(true)
+                .build()
+                .expect("CompioClient alt_svc_h3 build");
+            assert!(compio_alt.inner.h3_endpoint.is_some());
+            assert!(compio_alt.inner.core.h3_enabled);
+            assert!(!compio_alt.inner.core.prefer_h3);
+
+            let compio_convenience =
+                crate::CompioClient::with_http3().expect("CompioClient::with_http3");
+            assert!(compio_convenience.inner.h3_endpoint.is_some());
+            assert!(compio_convenience.inner.core.prefer_h3);
+
+            let compio_alt_convenience =
+                crate::CompioClient::with_alt_svc_h3().expect("CompioClient::with_alt_svc_h3");
+            assert!(compio_alt_convenience.inner.h3_endpoint.is_some());
+            assert!(!compio_alt_convenience.inner.core.prefer_h3);
+
+            // Custom H3UdpSocketFactory propagates bind errors out of CompioClient::builder().build().
+            let factory = Arc::new(FailingH3SocketFactory::new());
+            let factory_ref: Arc<dyn crate::H3UdpSocketFactory> =
+                Arc::clone(&factory) as Arc<dyn crate::H3UdpSocketFactory>;
+            let err = crate::CompioClient::builder()
+                .tls(tls)
+                .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .h3_udp_socket_factory(factory_ref)
+                .http3(true)
+                .build()
+                .expect_err("failing H3 UDP socket factory must propagate error on LocalMode");
+            assert!(
+                matches!(err, AioductError::Io(ref io_err) if io_err.kind() == io::ErrorKind::PermissionDenied),
+                "expected PermissionDenied Io error from custom H3 socket factory on LocalMode, got {err:?}"
+            );
+            assert_eq!(
+                *factory.observed_locals.lock().expect("factory mutex"),
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+            );
+        }
     }
 
     // LocalMode: defaults start with builder.connection_coalescing == true,
-    // yet LocalMode::build_inner MUST force connection_coalescing == false,
+    // yet LocalMode::build_inner MUST force connection_coalescing == false and
     // unix_socket == None (before build_resolver so load balancing still succeeds),
-    // and H3 fields disabled even if set internally.
+    // while preserving HTTP/3 settings configured via the unified builder API.
     let local_builder =
         HttpEngineBuilder::<FakeLocalRuntime, LocalNoopConnector, NoopObserver, LocalMode>::new(
             LocalNoopConnector::default(),
@@ -761,13 +854,7 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
         builder
     };
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    let local_builder = {
-        let mut builder = local_builder;
-        builder.inner.h3_enabled = true;
-        builder.inner.prefer_h3 = true;
-        builder.inner.h3_zero_rtt = true;
-        builder
-    };
+    let local_builder = local_builder.pool_max_connections_per_key(1).http3(true);
     let local_engine = local_builder
         .build()
         .expect("LocalMode must normalize unix_socket before resolver validation");
@@ -778,8 +865,9 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
     assert!(local_engine.inner.core.unix_socket.is_none());
     #[cfg(all(feature = "http3", feature = "rustls"))]
     {
-        assert!(local_engine.inner.h3_endpoint.is_none());
-        assert!(!local_engine.inner.core.prefer_h3);
+        assert!(local_engine.inner.h3_endpoint.is_some());
+        assert!(local_engine.inner.core.h3_enabled);
+        assert!(local_engine.inner.core.prefer_h3);
     }
 }
 

@@ -26,7 +26,6 @@ use crate::runtime::transport::DialTicket;
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
 type QuicDialFuture<'a, S> = Pin<Box<dyn Future<Output = Result<S, AioductError>> + Send + 'a>>;
-#[allow(dead_code)] // Consumed by LocalMode HTTP/3 candidate racing.
 type LocalQuicDialFuture<'a, S> = Pin<Box<dyn Future<Output = Result<S, AioductError>> + 'a>>;
 
 impl<B: 'static> DialCandidates<PooledConnection<B>> {
@@ -196,7 +195,6 @@ impl<B: 'static> DialCandidates<PooledConnection<B>> {
 
     /// Thread-local (`LocalMode`) counterpart to [`Self::race_quic`] preserving
     /// the chosen generation through QUIC and H3 setup without `+ Send` bounds.
-    #[allow(dead_code)] // Consumed by LocalMode HTTP/3 candidate racing and tests.
     pub(crate) async fn race_quic_local<
         'a,
         R: RuntimeLocal,
@@ -225,7 +223,6 @@ impl<B: 'static> DialCandidates<PooledConnection<B>> {
         .await
     }
 
-    #[allow(dead_code)] // Consumed by LocalMode HTTP/3 candidate racing and tests.
     async fn race_quic_local_erased<'cb, 'fut: 'cb, R: RuntimeLocal, S: 'static>(
         &mut self,
         active: &mut ActiveReservation<B>,
