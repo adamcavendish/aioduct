@@ -1,5 +1,3 @@
-pub(crate) mod evidence;
-
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;

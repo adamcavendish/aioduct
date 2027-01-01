@@ -2389,6 +2389,7 @@ pub(crate) mod fuzz_harness {
     use crate::AddressFamily;
     use crate::body::BoxBodySend;
     use crate::core::time::MonoTime;
+    use crate::endpoint_discovery::evidence::FamilyCoverage;
     use crate::endpoint_discovery::membership::Member;
     use crate::pool::fuzz_mock::{MockDriver, make_h1_conn, make_h2_conn};
     use crate::pool::scheduler::SpareDemand;
@@ -2396,7 +2397,6 @@ pub(crate) mod fuzz_harness {
         ActiveStreamPermit, ConnectionPool, PoolKey, PoolOrigin, PooledConnection, ProtocolHint,
         TcpReuse,
     };
-    use crate::runtime::endpoint_resolution::evidence::FamilyCoverage;
     use crate::runtime::time::MonoClock;
 
     pub use super::supervisor_fuzz_harness::{FuzzSupervisorOp, run_supervisor_sequence};

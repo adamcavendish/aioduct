@@ -106,6 +106,19 @@ Each runtime module provides a default `TcpConnector` that implements the approp
 
 The `HttpClient`, `RequestBuilderExt`, `ResponseExt`, `ByteStreamExt`, `SseResponseExt`, and `SseStreamExt` traits provide a common interface across `Send`, `Local`, and `wasi-p2` clients, enabling generic code that is runtime-agnostic.
 
+### Endpoint Discovery
+
+With client-side load balancing enabled, each origin has one synchronous
+`DiscoveryOriginMachine`. It coalesces waiting requests, tracks driver sessions
+and decides when to start, join or retry a lookup. It uses explicit `MonoTime`
+samples and a per-origin jitter seed. The shared DNS evidence and membership
+rules live in `endpoint_discovery`.
+
+The native driver reads `MonoClock`, polls the resolver and owns timers,
+cancellation and waiter channels. It publishes each confirmed view to the
+pool under the same lock used for admission, then releases the lock before
+delivering observer events or waking callers.
+
 ### Connection Pool
 
 The pool key contains `(scheme, authority, protocol hint, proxy route, forced

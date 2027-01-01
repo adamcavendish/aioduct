@@ -1138,7 +1138,7 @@ fn compio_managed_member_dial_uses_race_quic_local_and_serves_request() {
 
         // Seed managed membership so `acquire_tcp` hands back a `DialCandidates`
         // with `member_address().is_some()`, exercising `DialCandidates::race_quic_local`.
-        let mut sources = crate::runtime::endpoint_resolution::evidence::FamilyCoverage::default();
+        let mut sources = crate::endpoint_discovery::evidence::FamilyCoverage::default();
         sources.record(crate::runtime::EndpointFamilies::Ipv4);
         pool.publish_members(
             &key.origin,

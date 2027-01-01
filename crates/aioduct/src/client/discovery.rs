@@ -2,6 +2,7 @@
 //! drives its lookup. The last engine closes all drivers, including idle timers.
 
 mod driver;
+mod machine;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -14,16 +15,13 @@ use http::Uri;
 use parking_lot::Mutex;
 
 use self::driver::{Driver, Lookup};
+use self::machine::{Admission, DiscoveryOriginMachine, Outcome};
 use super::resolve::check_direct;
 use super::{DispatchDeadline, HttpEngineCore, HttpEngineInner};
 use crate::clock::LazyMonoClock;
-use crate::core::entropy::SplitMix64;
 use crate::core::time::MonoTime;
 #[cfg(any(test, all(feature = "http3", feature = "rustls")))]
 use crate::endpoint_discovery::membership::Member;
-use crate::endpoint_discovery::membership::{
-    Membership, NextRefresh, RefreshFailures, RoundId, Schedule,
-};
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 use crate::observer::EndpointSubscription;
 use crate::pool::{ConnectionPool, MemberPublisher, PoolKey, PoolOrigin, ProtocolHint};
@@ -33,10 +31,7 @@ use crate::runtime::{
     EndpointAnswer, EndpointPlan, Resolve, RuntimeCompletion, RuntimeLocal, RuntimePoll,
 };
 use crate::timeout::race_deadline;
-use crate::{
-    AddressFamily, AioductError, ClientSideLoadBalancingConfig, EndpointDiscoveryErrorKind,
-    NoEndpointsReason,
-};
+use crate::{AioductError, ClientSideLoadBalancingConfig};
 
 pub(crate) trait AnswerStream:
     Stream<Item = Result<EndpointAnswer, AioductError>> + Unpin
@@ -92,23 +87,20 @@ impl<B, S: AnswerStream> Discovery<B, S> {
                 .pool
                 .member_publisher(key)
                 .observe(self.observer.as_ref()),
-            config: self.config.clone(),
-            family: core.address_family,
             proxy: core.proxy.clone(),
             resolver: Arc::downgrade(core.resolver.as_ref().ok_or_else(|| {
                 AioductError::Unsupported("endpoint discovery requires a resolver".into())
             })?),
             drive: self.drive,
             state: Mutex::new(State {
-                table: Membership::new(core.address_family, core.local_address)?,
-                schedule: Schedule::default(),
-                jitter_rng: SplitMix64::new(jitter_seed),
-                failures: RefreshFailures::default(),
-                active: 0,
-                drivers: Vec::new(),
+                machine: DiscoveryOriginMachine::new(
+                    self.config.clone(),
+                    core.address_family,
+                    core.local_address,
+                    jitter_seed,
+                    self.observer.is_some(),
+                )?,
                 lookup: None,
-                uri: None,
-                closed: false,
                 waiting: None,
             }),
             idle: Event::new(),
@@ -122,11 +114,12 @@ impl<B, S: AnswerStream> Discovery<B, S> {
 impl<B, S: AnswerStream> Drop for Discovery<B, S> {
     fn drop(&mut self) {
         for origin in self.origins.get_mut().values() {
-            let lookup = {
+            let (waiting, lookup) = {
                 let mut state = origin.state.lock();
-                state.closed = true;
-                state.lookup.take()
+                state.machine.close();
+                (state.waiting.take(), state.lookup.take())
             };
+            drop(waiting);
             if let Some(lookup) = lookup {
                 lookup.shutdown();
             }
@@ -138,8 +131,6 @@ impl<B, S: AnswerStream> Drop for Discovery<B, S> {
 struct Origin<B, S: AnswerStream> {
     clock: LazyMonoClock,
     publisher: MemberPublisher<B>,
-    config: ClientSideLoadBalancingConfig,
-    family: AddressFamily,
     proxy: Option<ProxySettings>,
     resolver: Weak<dyn Resolve>,
     drive: fn(EndpointPlan) -> S,
@@ -149,95 +140,51 @@ struct Origin<B, S: AnswerStream> {
 }
 
 struct State<B, S: AnswerStream> {
-    table: Membership,
-    schedule: Schedule,
-    jitter_rng: SplitMix64,
-    failures: RefreshFailures,
-    active: usize,
-    drivers: Vec<Session>,
+    machine: DiscoveryOriginMachine<Session>,
     lookup: Option<Lookup<B, S>>,
-    // The most recent direct destination for periodic refresh. Clear it on
-    // idle so the membership table does not retain a request path or query.
-    uri: Option<Uri>,
-    closed: bool,
     waiting: Option<Batch>,
 }
 
-// Only callers without a usable view need a completion. A late poll must
-// observe the outcome of the joined round even if a later one has finished.
+// Keep completed batches distinct. A late poll must see its own round even
+// when another lookup has already finished.
+type Receiver = Shared<oneshot::Receiver<Result<(), AioductError>>>;
+
 struct Batch {
-    uri: Uri,
-    round: Option<RoundId>,
-    send: oneshot::Sender<Outcome>,
-    receive: Shared<oneshot::Receiver<Outcome>>,
+    send: oneshot::Sender<Result<(), AioductError>>,
+    receive: Receiver,
 }
 
-enum Admission {
+enum Request {
     Ready(Outcome),
-    Wait {
-        receive: Shared<oneshot::Receiver<Outcome>>,
-        follower: bool,
-    },
-}
-
-#[derive(Clone)]
-enum Outcome {
-    Updated,
-    Rejected(String),
-    Unavailable(NoEndpointsReason),
-    Failed {
-        kind: EndpointDiscoveryErrorKind,
-        message: String,
-    },
+    Wait { receive: Receiver, follower: bool },
 }
 
 impl<B, S: AnswerStream> State<B, S> {
-    fn admit(
-        &mut self,
-        uri: &Uri,
-        config: &ClientSideLoadBalancingConfig,
-        now: MonoTime,
-    ) -> Admission {
-        self.uri = Some(uri.clone());
-        // A blocking session stops on return. Join a due pinned recheck so
-        // repeated requests cannot keep returning an empty view forever.
-        if let Some(current) = self.current(config, now) {
-            let recheck = self.table.confirmed_empty()
-                && if self.lookup.is_some() {
-                    self.table.refreshing_members().is_some()
-                } else {
-                    matches!(
-                        self.schedule.next(&self.table, config, now),
-                        NextRefresh::Start(_)
-                    )
+    fn admit(&mut self, uri: &Uri, now: MonoTime) -> Request {
+        match self.machine.admit(uri, now) {
+            Admission::Ready(outcome) => Request::Ready(outcome),
+            Admission::Lead => {
+                let (send, receive) = oneshot::channel();
+                let receive = receive.shared();
+                self.waiting = Some(Batch {
+                    send,
+                    receive: receive.clone(),
+                });
+                Request::Wait {
+                    receive,
+                    follower: false,
+                }
+            }
+            Admission::Follow => {
+                // Lead installs the channel under this same lock.
+                let Some(batch) = &self.waiting else {
+                    unreachable!("discovery follower without a batch")
                 };
-            if !recheck {
-                return Admission::Ready(current);
+                Request::Wait {
+                    receive: batch.receive.clone(),
+                    follower: true,
+                }
             }
-        }
-        let follower = self.waiting.is_some();
-        let batch = self.waiting.get_or_insert_with(|| {
-            let (send, receive) = oneshot::channel();
-            Batch {
-                uri: uri.clone(),
-                round: self.table.refreshing_members(),
-                send,
-                receive: receive.shared(),
-            }
-        });
-        Admission::Wait {
-            receive: batch.receive.clone(),
-            follower,
-        }
-    }
-
-    fn current(&self, config: &ClientSideLoadBalancingConfig, now: MonoTime) -> Option<Outcome> {
-        if self.table.confirmed_empty() {
-            Some(Outcome::Unavailable(NoEndpointsReason::ConfirmedEmpty))
-        } else if self.table.eligible(now, config).next().is_some() {
-            Some(Outcome::Updated)
-        } else {
-            None
         }
     }
 }
@@ -253,17 +200,19 @@ impl<B, S: AnswerStream> Activity<B, S> {
         select: impl FnOnce(&mut dyn Iterator<Item = &Member>) -> T,
     ) -> T {
         let state = self.0.state.lock();
-        select(&mut state.table.eligible(self.0.clock.now(), &self.0.config))
+        let machine = &state.machine;
+        select(
+            &mut machine
+                .table()
+                .eligible(self.0.clock.now(), machine.config()),
+        )
     }
 }
 
 impl<B, S: AnswerStream> Drop for Activity<B, S> {
     fn drop(&mut self) {
         let mut state = self.0.state.lock();
-        state.active -= 1;
-        if state.active == 0 {
-            // A parked driver can retain the lookup, but the next caller
-            // must not pay for following a batch with no remaining callers.
+        if state.machine.leave() {
             let waiting = state.waiting.take();
             drop(state);
             drop(waiting);
@@ -315,21 +264,20 @@ impl<B: 'static> HttpEngineCore<B> {
         let (start, mut admission) = {
             let mut state = origin.state.lock();
             deadline.check()?;
-            let start = !state.drivers.contains(&session);
-            if start {
-                state.drivers.push(session);
-            }
-            state.active += 1;
-            (start, state.admit(uri, &origin.config, clock.now()))
+            let start = state.machine.enter(session);
+            (start, state.admit(uri, clock.now()))
         };
         let activity = Activity(origin);
         if start {
             spawn(Driver::new(activity.0.clone(), session));
         }
-        let outcome = loop {
+        loop {
             match admission {
-                Admission::Ready(outcome) => break outcome,
-                Admission::Wait { receive, follower } => {
+                Request::Ready(outcome) => {
+                    outcome.into_result()?;
+                    return Ok(Some(activity));
+                }
+                Request::Wait { receive, follower } => {
                     // Charging the FIFO can run user wakers. Only deferred publication
                     // may enter the pool while holding the membership lock.
                     let charge = follower
@@ -344,27 +292,11 @@ impl<B: 'static> HttpEngineCore<B> {
                     };
                     drop(charge);
                     deadline.check()?;
-                    let outcome =
-                        result.map_err(|_| std::io::Error::other("discovery task stopped"))?;
-                    if !matches!(outcome, Outcome::Updated) {
-                        break outcome;
-                    }
+                    result.map_err(|_| std::io::Error::other("discovery task stopped"))??;
                     // An answer may expire before a parked caller resumes. Rejoin
                     // discovery under the original deadline and waiter budget.
-                    admission = activity
-                        .0
-                        .state
-                        .lock()
-                        .admit(uri, &activity.0.config, clock.now());
+                    admission = activity.0.state.lock().admit(uri, clock.now());
                 }
-            }
-        };
-        match outcome {
-            Outcome::Updated => Ok(Some(activity)),
-            Outcome::Rejected(reason) => Err(AioductError::Unsupported(reason)),
-            Outcome::Unavailable(reason) => Err(AioductError::NoAvailableEndpoints { reason }),
-            Outcome::Failed { kind, message } => {
-                Err(AioductError::EndpointDiscovery { kind, message })
             }
         }
     }

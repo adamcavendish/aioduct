@@ -10,6 +10,7 @@ use smol::channel;
 use super::*;
 use crate::body::BoxBodySend;
 use crate::client::{AttemptTimeouts, HttpEngineBuilder};
+use crate::endpoint_discovery::membership::NextRefresh;
 use crate::observer::{EndpointEventKind, EndpointRecorder, NoopObserver};
 use crate::pool::{TcpAdmission, TcpReuse};
 use crate::runtime::EndpointAnswers;
@@ -17,9 +18,9 @@ use crate::runtime::EndpointAnswers;
 use crate::runtime::TokioRuntime;
 use crate::runtime::fake::FakeRuntime;
 use crate::{
-    AddressFamily, EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointPlan, EndpointQuery,
-    EndpointScope, EndpointSelection, PoolLimitKind, ProxyConfig, ProxySettings, Resolve,
-    ResolvePlan, ResolveRequest,
+    AddressFamily, EndpointAnswer, EndpointDiscoveryErrorKind, EndpointFamilies, EndpointOutcome,
+    EndpointPlan, EndpointQuery, EndpointScope, EndpointSelection, NoEndpointsReason,
+    PoolLimitKind, ProxyConfig, ProxySettings, Resolve, ResolvePlan, ResolveRequest,
 };
 
 struct Lookup {
@@ -123,7 +124,7 @@ fn origin<B, S: AnswerStream>(discovery: &Discovery<B, S>) -> Arc<Origin<B, S>> 
 }
 
 async fn paused<R: RuntimeCompletion, B, S: AnswerStream>(origin: &Origin<B, S>) {
-    while !origin.state.lock().drivers.is_empty() {
+    while origin.state.lock().machine.has_drivers() {
         R::sleep(Duration::from_millis(1)).await;
     }
 }
@@ -134,13 +135,12 @@ fn expire<B, S: AnswerStream>(origin: &Origin<B, S>, families: EndpointFamilies)
     let mut state = origin.state.lock();
     assert!(state.lookup.is_none());
     let past = origin.clock.now().minus(Duration::from_secs(2));
-    state.schedule.last_start = Some(past);
     let mut a = positive(1);
     a.families = families;
     a.ttl = Some(Duration::ZERO);
-    let id = state.table.begin(families, None);
-    state.table.observe(id, past, Ok(a));
-    state.table.finish(id).unwrap();
+    let id = state.machine.seed_round(families, past);
+    state.machine.observe(id, past, Ok(a));
+    state.machine.finish(id, past, None).unwrap();
 }
 
 mod contract {
@@ -213,16 +213,16 @@ mod contract {
                                     .clock
                                     .now()
                                     .minus(max_stale + Duration::from_secs(2));
-                                state.schedule.last_start = Some(past);
                                 let mut expired = positive(1);
                                 expired.ttl = Some(Duration::ZERO);
-                                let id = state.table.begin(EndpointFamilies::Both, None);
-                                state.table.observe(id, past, Ok(expired));
-                                state.table.finish(id).unwrap();
-                                origin.publisher.publish(state.table.admissions(&origin.config))
+                                let id = state.machine.seed_round(EndpointFamilies::Both, past);
+                                state.machine.observe(id, past, Ok(expired));
+                                state.machine.finish(id, past, None).unwrap();
+                                let machine = &state.machine;
+                                origin.publisher.publish_view(machine.table(), machine.config())
                             };
                             publication.run();
-                            let a = origin.state.lock().table.members()[0];
+                            let a = origin.state.lock().machine.table().members()[0];
                             assert!(matches!(dial::<$runtime, _>(&client.inner.core, a).await,
                                 Err(AioductError::NoAvailableEndpoints {
                                     reason: NoEndpointsReason::MaxStaleExceeded
@@ -246,7 +246,7 @@ mod contract {
                             empty.outcome = EndpointOutcome::NoData;
                             refresh.answers.try_send(Ok(empty)).unwrap();
                             drop(refresh);
-                            while !origin.state.lock().table.confirmed_empty() {
+                            while !origin.state.lock().machine.table().confirmed_empty() {
                                 $runtime::sleep(Duration::from_millis(1)).await;
                             }
                             assert!(reserved.start::<$runtime>().await.is_err());
@@ -274,21 +274,21 @@ mod contract {
                                 let mut state = origin.state.lock();
                                 let now = origin.clock.now();
                                 let past = now.minus(max_stale + Duration::from_secs(2));
-                                state.schedule.last_start = Some(past);
-                                let id = state.table.begin(EndpointFamilies::Both, None);
+                                let id = state.machine.seed_round(EndpointFamilies::Both, past);
                                 let mut a = positive(1);
                                 a.families = EndpointFamilies::Ipv4;
                                 a.ttl = Some(Duration::ZERO);
-                                state.table.observe(id, past, Ok(a));
+                                state.machine.observe(id, past, Ok(a));
                                 let mut aaaa = positive(2);
                                 aaaa.families = EndpointFamilies::Ipv6;
                                 aaaa.outcome = EndpointOutcome::Addresses(vec![
                                     "[2001:db8::2]:443".parse().unwrap(),
                                 ]);
                                 aaaa.ttl = Some(Duration::ZERO);
-                                state.table.observe(id, now, Ok(aaaa));
-                                state.table.finish(id).unwrap();
-                                origin.publisher.publish(state.table.admissions(&origin.config))
+                                state.machine.observe(id, now, Ok(aaaa));
+                                state.machine.finish(id, now, None).unwrap();
+                                let machine = &state.machine;
+                                origin.publisher.publish_view(machine.table(), machine.config())
                             };
                             publication.run();
                             let activity = client.inner.discover(&uri, Default::default()).await.unwrap().unwrap();
@@ -298,7 +298,7 @@ mod contract {
                             while origin.state.lock().lookup.is_some() {
                                 $runtime::sleep(Duration::from_millis(1)).await;
                             }
-                            let a = origin.state.lock().table.members()[0];
+                            let a = origin.state.lock().machine.table().members()[0];
                             assert_eq!(a.address, address(1));
                             let b = activity.with_members(|members| *members.next().unwrap());
                             assert!(b.address.is_ipv6());
@@ -344,7 +344,7 @@ mod contract {
                                 origin(client.inner.discovery.as_ref().unwrap())
                                     .state
                                     .lock()
-                                    .active,
+                                    .machine.active(),
                                 1
                             );
                             assert!(calls.is_empty());
@@ -475,12 +475,11 @@ mod contract {
                             let past = clock.now().minus(Duration::from_secs(2));
                             let id = {
                                 let mut state = origin.state.lock();
-                                state.schedule.last_start = Some(past);
-                                let id = state.table.begin(EndpointFamilies::Both, None);
+                                let id = state.machine.seed_round(EndpointFamilies::Both, past);
                                 let mut a = positive(1);
                                 a.families = EndpointFamilies::Ipv4;
                                 a.ttl = Some(Duration::from_secs(1));
-                                state.table.observe(id, past, Ok(a));
+                                state.machine.observe(id, past, Ok(a));
                                 id
                             };
                             // Hold back the new driver until the old stream closes.
@@ -497,7 +496,7 @@ mod contract {
                             let mut aaaa = positive(1);
                             aaaa.families = EndpointFamilies::Ipv6;
                             aaaa.outcome = EndpointOutcome::NoData;
-                            origin.state.lock().table.observe(id, clock.now(), Ok(aaaa));
+                            origin.state.lock().machine.observe(id, clock.now(), Ok(aaaa));
                             origin.finish(id, clock, None);
                             assert!(first.as_mut().now_or_never().is_none());
                             assert_eq!(client.pool_stats().waiters, 1);
@@ -613,11 +612,11 @@ mod contract {
                             let failure = |family, error| EndpointEventKind::RefreshFailed { family, error };
                             for _ in 0..2 {
                                 let mut state = origin.state.lock();
-                                let id = state.table.begin(EndpointFamilies::Both, None);
+                                let id = state.machine.seed_round(EndpointFamilies::Both, clock.now());
                                 let mut a = positive(1);
                                 a.families = v4;
                                 a.outcome = EndpointOutcome::Failed(io::Error::from(io::ErrorKind::ConnectionReset).into());
-                                state.table.observe(id, clock.now(), Ok(a));
+                                state.machine.observe(id, clock.now(), Ok(a));
                                 drop(state);
                                 origin.finish(id, clock, Some(AioductError::Timeout));
                             }
@@ -626,7 +625,7 @@ mod contract {
                                 failure(v6, EndpointDiscoveryErrorKind::Timeout),
                             ]);
                             // Make the retry due without sleeping through jittered backoff.
-                            origin.state.lock().schedule = Schedule::default();
+                            origin.state.lock().machine.reset_schedule();
                             let mut next = Box::pin(client.inner.discover(&uri, Default::default()));
                             assert!(next.as_mut().now_or_never().is_none());
                             let lookup = calls.recv().await.unwrap();
@@ -767,11 +766,10 @@ mod contract {
                         empty.outcome = EndpointOutcome::NoData;
                         {
                             let mut state = origin.state.lock();
-                            state.schedule.last_start = Some(past);
-                            let id = state.table.begin(EndpointFamilies::Both, None);
-                            state.table.observe(id, past, Ok(empty));
-                            state.table.finish(id).unwrap();
-                            assert!(state.table.confirmed_empty());
+                            let id = state.machine.seed_round(EndpointFamilies::Both, past);
+                            state.machine.observe(id, past, Ok(empty));
+                            state.machine.finish(id, past, None).unwrap();
+                            assert!(state.machine.table().confirmed_empty());
                         }
                         // Nothing else on this session can advance the executor.
                         let activity = client.drive_for_test(client.inner().inner.discover(
@@ -917,7 +915,8 @@ async fn tokio_logical_timeout_drops_a_resolver_that_ignores_its_deadline() {
         origin(client.inner.discovery.as_ref().unwrap())
             .state
             .lock()
-            .table
+            .machine
+            .table()
             .members()
             .is_empty()
     );
@@ -974,7 +973,7 @@ async fn tokio_pinned_empty_survives_an_idle_refresh_failure() {
     ));
     let origin = origin(client.inner.discovery.as_ref().unwrap());
     paused::<TokioRuntime, _, _>(&origin).await;
-    origin.state.lock().schedule.last_start = None;
+    origin.state.lock().machine.reset_schedule();
     let mut refresh = Box::pin(client.inner.discover(&uri, DispatchDeadline::default()));
     assert!(refresh.as_mut().now_or_never().is_none());
     let lookup = calls.recv().await.unwrap();
@@ -991,7 +990,7 @@ async fn tokio_pinned_empty_survives_an_idle_refresh_failure() {
         })
     ));
     paused::<TokioRuntime, _, _>(&origin).await;
-    assert!(origin.state.lock().table.confirmed_empty());
+    assert!(origin.state.lock().machine.table().confirmed_empty());
 }
 
 #[cfg(feature = "tokio")]
@@ -1134,7 +1133,7 @@ fn discovery_seeds_per_origin_jitter_once_schedules_deterministically_and_falls_
             let engine =
                 HttpEngineBuilder::<R, UnusedConnector, NoopObserver, M>::new(UnusedConnector)
                     .resolver(resolver)
-                    .client_side_load_balancing(config.clone())
+                    .client_side_load_balancing(config)
                     .build_inner()
                     .expect("build discovery engine");
             let discovery = engine.inner.discovery.as_ref().expect("discovery enabled");
@@ -1152,7 +1151,7 @@ fn discovery_seeds_per_origin_jitter_once_schedules_deterministically_and_falls_
             let now = clock.now();
             let round_id = {
                 let mut state = primary.state.lock();
-                state.table.begin(EndpointFamilies::Both, None)
+                state.machine.seed_round(EndpointFamilies::Both, now)
             };
             primary.finish(round_id, clock, Some(AioductError::Timeout));
             assert_eq!(rt.entropy_reads(), 1);
@@ -1160,7 +1159,7 @@ fn discovery_seeds_per_origin_jitter_once_schedules_deterministically_and_falls_
             let expected_delay = Duration::from_millis(1000 + expected_j4.max(expected_j6));
             let next = {
                 let state = primary.state.lock();
-                state.schedule.next(&state.table, &config, now)
+                state.machine.next_refresh(now)
             };
             assert_eq!(next, NextRefresh::Sleep(expected_delay));
 
@@ -1176,13 +1175,13 @@ fn discovery_seeds_per_origin_jitter_once_schedules_deterministically_and_falls_
 
             let fb_round = {
                 let mut state = fallback.state.lock();
-                state.table.begin(EndpointFamilies::Both, None)
+                state.machine.seed_round(EndpointFamilies::Both, now)
             };
             fallback.finish(fb_round, clock, Some(AioductError::Timeout));
             assert_eq!(rt.entropy_reads(), 2);
             let NextRefresh::Sleep(fb_delay) = ({
                 let state = fallback.state.lock();
-                state.schedule.next(&state.table, &config, now)
+                state.machine.next_refresh(now)
             }) else {
                 panic!("expected bounded fallback retry sleep");
             };

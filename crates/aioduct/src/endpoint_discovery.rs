@@ -1,4 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod evidence;
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod membership;
 pub(crate) mod service_binding;
 pub(crate) mod types;
