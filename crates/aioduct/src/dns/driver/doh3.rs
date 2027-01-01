@@ -28,7 +28,7 @@
 use std::net::SocketAddr;
 use std::ops::ControlFlow;
 use std::task::Context;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use quinn_proto::{Dir, Side, StreamEvent, StreamId, TransportConfig, VarInt};
 
@@ -40,6 +40,7 @@ use super::quic::{
 };
 use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, map_connect_error};
+use crate::core::time::{MonoTime, Timeline};
 use crate::dns::config::ValidatedDohEndpoint;
 use crate::dns::doh_response::{DohExchangeReply, MAX_DOH_RESPONSE_BYTES};
 use crate::dns::doh3_proto::{
@@ -333,8 +334,9 @@ pub(super) async fn exchange_doh3<T: DnsTransport>(
     let sock = T::udp_connect(server_addr)
         .await
         .map_err(map_connect_error)?;
+    let timeline = Timeline::new(T::now());
     let proto = DnsQuicProto::new_client(
-        T::now(),
+        MonoTime::ZERO,
         server_addr,
         endpoint.tls_server_name.as_str(),
         client_config,
@@ -342,6 +344,7 @@ pub(super) async fn exchange_doh3<T: DnsTransport>(
     let mut session = CloseOnDropQuic::<T> {
         sock,
         proto,
+        timeline,
         close_code: h3_code_varint(H3ErrorCode::H3_NO_ERROR),
         closed: false,
     };
@@ -359,13 +362,20 @@ pub(super) async fn exchange_doh3<T: DnsTransport>(
         connection_lost: false,
     };
 
-    let result = drive_dns_quic::<T, _>(&session.sock, &mut session.proto, &mut handler).await;
+    let result = drive_dns_quic::<T, _>(
+        &session.sock,
+        &mut session.proto,
+        session.timeline,
+        &mut handler,
+    )
+    .await;
 
     match (&result, &handler.protocol_close) {
         (Ok(_), _) => {
             close_and_flush_dns_quic::<T>(
                 &session.sock,
                 &mut session.proto,
+                session.timeline,
                 h3_code_varint(H3ErrorCode::H3_NO_ERROR),
                 b"done",
             )
@@ -380,11 +390,18 @@ pub(super) async fn exchange_doh3<T: DnsTransport>(
                 // HTTP/3 error code even on immediate post-handshake errors
                 // (such as `initial_max_streams_uni == 0` or 0.5-RTT
                 // critical-stream violations).
-                flush_pending_transmits::<T>(&session.sock, &mut session.proto, 4).await;
+                flush_pending_transmits::<T>(
+                    &session.sock,
+                    &mut session.proto,
+                    session.timeline,
+                    4,
+                )
+                .await;
             }
             close_and_flush_dns_quic::<T>(
                 &session.sock,
                 &mut session.proto,
+                session.timeline,
                 session.close_code,
                 close.reason.as_bytes(),
             )
@@ -395,10 +412,12 @@ pub(super) async fn exchange_doh3<T: DnsTransport>(
             // Flush any queued Client TLS Finished or stream-local
             // `STOP_SENDING`/`RESET_STREAM` frames before closing with
             // `H3_NO_ERROR` so `conn.close()` does not discard them.
-            flush_pending_transmits::<T>(&session.sock, &mut session.proto, 4).await;
+            flush_pending_transmits::<T>(&session.sock, &mut session.proto, session.timeline, 4)
+                .await;
             close_and_flush_dns_quic::<T>(
                 &session.sock,
                 &mut session.proto,
+                session.timeline,
                 h3_code_varint(H3ErrorCode::H3_NO_ERROR),
                 b"done",
             )
@@ -413,6 +432,7 @@ pub(super) async fn exchange_doh3<T: DnsTransport>(
             flush_pending_transmits::<T>(
                 &session.sock,
                 &mut session.proto,
+                session.timeline,
                 MAX_CLOSE_FLUSH_PACKETS,
             )
             .await;
@@ -543,7 +563,7 @@ impl QuicSessionHandler for InlineDoh3Handler<'_> {
         &mut self,
         proto: &mut DnsQuicProto,
         _cx: &mut Context<'_>,
-        _now: Instant,
+        _now: MonoTime,
     ) -> ControlFlow<Self::Output> {
         self.try_drive_streams(proto)
     }
@@ -551,7 +571,7 @@ impl QuicSessionHandler for InlineDoh3Handler<'_> {
     fn on_connected(
         &mut self,
         proto: &mut DnsQuicProto,
-        _now: Instant,
+        _now: MonoTime,
     ) -> ControlFlow<Self::Output> {
         self.try_drive_streams(proto)
     }
@@ -560,7 +580,7 @@ impl QuicSessionHandler for InlineDoh3Handler<'_> {
         &mut self,
         proto: &mut DnsQuicProto,
         event: StreamEvent,
-        _now: Instant,
+        _now: MonoTime,
     ) -> ControlFlow<Self::Output> {
         match event {
             StreamEvent::Opened { dir: Dir::Bi } => {
@@ -661,7 +681,7 @@ impl QuicSessionHandler for InlineDoh3Handler<'_> {
         &mut self,
         proto: &mut DnsQuicProto,
         error: DnsError,
-        _now: Instant,
+        _now: MonoTime,
     ) -> Self::Output {
         self.connection_lost = true;
         if let ControlFlow::Break(res) = self.drive_peer_uni(proto) {
@@ -687,7 +707,7 @@ mod tests {
             let client_cfg =
                 build_dns_quic_client_config(dns_tls.doh3_client_config(), max_cfg, DOH3_ALPN)
                     .unwrap();
-            let now = Instant::now();
+            let now = MonoTime::ZERO;
             let mut proto = DnsQuicProto::new_client(
                 now,
                 "127.0.0.1:443".parse().unwrap(),
@@ -695,9 +715,8 @@ mod tests {
                 client_cfg,
             )
             .unwrap();
-            let mut scratch = Vec::new();
-            let _ = proto.conn.poll_transmit(now, 1, &mut scratch);
-            let _ = proto.conn.poll_timeout();
+            let _ = proto.next_transmit(now);
+            let _ = proto.poll_timeout(now);
         }
     }
 }

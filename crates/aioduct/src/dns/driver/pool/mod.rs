@@ -394,7 +394,7 @@ where
 ))]
 trait QuicMuxHandle: Clone {
     fn id(&self) -> u64;
-    fn is_usable(&self, now: Instant) -> bool;
+    fn is_usable(&self, now: MonoTime) -> bool;
     fn retire(&self);
 }
 
@@ -407,7 +407,7 @@ impl QuicMuxHandle for DoqMuxHandle {
         DoqMuxHandle::id(self)
     }
 
-    fn is_usable(&self, now: Instant) -> bool {
+    fn is_usable(&self, now: MonoTime) -> bool {
         DoqMuxHandle::is_usable(self, now)
     }
 
@@ -425,7 +425,7 @@ impl QuicMuxHandle for Doh3MuxHandle {
         Doh3MuxHandle::id(self)
     }
 
-    fn is_usable(&self, now: Instant) -> bool {
+    fn is_usable(&self, now: MonoTime) -> bool {
         Doh3MuxHandle::is_usable(self, now)
     }
 
@@ -495,7 +495,7 @@ where
     framed: HashMap<FramedServerKey, FramedEntry>,
     #[cfg(feature = "doh")]
     doh: HashMap<DohServerKey, DohEntry<S>>,
-    #[cfg(feature = "doh")]
+    #[cfg(any(feature = "doh", feature = "doq", feature = "doh3"))]
     timeline: Option<Timeline>,
     #[cfg(feature = "doq")]
     doq: HashMap<DoqServerKey, QuicPoolEntry<DoqMuxHandle>>,
@@ -516,7 +516,7 @@ where
             framed: HashMap::new(),
             #[cfg(feature = "doh")]
             doh: HashMap::new(),
-            #[cfg(feature = "doh")]
+            #[cfg(any(feature = "doh", feature = "doq", feature = "doh3"))]
             timeline: None,
             #[cfg(feature = "doq")]
             doq: HashMap::new(),
@@ -528,7 +528,7 @@ where
         }
     }
 
-    #[cfg(feature = "doh")]
+    #[cfg(any(feature = "doh", feature = "doq", feature = "doh3"))]
     fn timeline(&mut self, instant: Instant) -> Timeline {
         *self.timeline.get_or_insert_with(|| Timeline::new(instant))
     }
@@ -584,7 +584,7 @@ where
     fn ensure_quic_capacity<K: QuicPoolKey<S>>(
         &mut self,
         key: &K,
-        now: Instant,
+        now: MonoTime,
         max_buckets: usize,
     ) -> Option<QuicPoolEntry<K::Handle>> {
         let map = K::map_mut(self);
@@ -713,7 +713,7 @@ fn retire_quic_entry<H: QuicMuxHandle>(entry: Option<QuicPoolEntry<H>>) {
 fn acquire_quic_from_bucket<BucketStream, B, K>(
     bucket: &B,
     key: &K,
-    now: Instant,
+    now: MonoTime,
     config: DnsPoolConfig,
 ) -> QuicAcquire<K::Handle>
 where
@@ -801,7 +801,7 @@ fn install_quic_handle<BucketStream, B, K>(
     bucket: &B,
     key: &K,
     handle: K::Handle,
-    now: Instant,
+    now: MonoTime,
     config: DnsPoolConfig,
 ) where
     BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
@@ -845,6 +845,7 @@ where
 {
     let evict_bucket = bucket.clone_access();
     let evict_key = key.clone();
+    let timeline = established.timeline;
     let (handle, driver) = new_doq_mux::<T, _>(
         established,
         config.encrypted_idle_timeout,
@@ -852,7 +853,7 @@ where
         shutdown,
         move |conn_id| evict_quic_id(&evict_bucket, &evict_key, conn_id),
     );
-    install_quic_handle(bucket, key, handle.clone(), T::now(), config);
+    install_quic_handle(bucket, key, handle.clone(), timeline.at(T::now()), config);
     (handle, driver)
 }
 
@@ -893,50 +894,53 @@ where
         addr: target.server,
         tls_server_name: Arc::from(target.tls_server_name.as_str()),
     };
+    let timeline = bucket.with_bucket(|b| b.timeline(T::now()));
     let mut retried = false;
 
     loop {
-        let (handle, reuse) = match acquire_quic_from_bucket(bucket, &key, T::now(), config) {
-            QuicAcquire::UseHandle(handle) => (handle, ConnReuse::Reused),
-            QuicAcquire::WaitDial(slot) => match slot.wait().await {
-                DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
-                #[cfg(feature = "doh")]
-                DialOutcome::NegotiatedHttp1 => continue,
-                DialOutcome::Failed(err) => return Err(err),
-            },
-            QuicAcquire::LeadDial(slot) => {
-                let clear_bucket = bucket.clone_access();
-                let clear_key = key.clone();
-                let guard = DialLeaderGuard::new(slot, move |slot_id| {
-                    clear_quic_dial(&clear_bucket, &clear_key, slot_id);
-                });
+        let (handle, reuse) =
+            match acquire_quic_from_bucket(bucket, &key, timeline.at(T::now()), config) {
+                QuicAcquire::UseHandle(handle) => (handle, ConnReuse::Reused),
+                QuicAcquire::WaitDial(slot) => match slot.wait().await {
+                    DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
+                    #[cfg(feature = "doh")]
+                    DialOutcome::NegotiatedHttp1 => continue,
+                    DialOutcome::Failed(err) => return Err(err),
+                },
+                QuicAcquire::LeadDial(slot) => {
+                    let clear_bucket = bucket.clone_access();
+                    let clear_key = key.clone();
+                    let guard = DialLeaderGuard::new(slot, move |slot_id| {
+                        clear_quic_dial(&clear_bucket, &clear_key, slot_id);
+                    });
 
-                let established = match connect_doq::<T>(
-                    target.server,
-                    target.tls_server_name,
-                    target.tls_config,
-                    config.encrypted_idle_timeout,
-                )
-                .await
-                {
-                    Ok(est) => est,
-                    Err(err) => {
-                        guard.complete(DialOutcome::Failed(err.clone()));
-                        return Err(err);
-                    }
-                };
+                    let established = match connect_doq::<T>(
+                        target.server,
+                        target.tls_server_name,
+                        target.tls_config,
+                        config.encrypted_idle_timeout,
+                        timeline,
+                    )
+                    .await
+                    {
+                        Ok(est) => est,
+                        Err(err) => {
+                            guard.complete(DialOutcome::Failed(err.clone()));
+                            return Err(err);
+                        }
+                    };
 
-                let handle = spawner.install_and_spawn(
-                    established,
-                    bucket,
-                    &key,
-                    config,
-                    Arc::clone(shutdown),
-                );
-                guard.complete(DialOutcome::Ready);
-                (handle, ConnReuse::Fresh)
-            }
-        };
+                    let handle = spawner.install_and_spawn(
+                        established,
+                        bucket,
+                        &key,
+                        config,
+                        Arc::clone(shutdown),
+                    );
+                    guard.complete(DialOutcome::Ready);
+                    (handle, ConnReuse::Fresh)
+                }
+            };
 
         match handle.send_query(framed_query.clone(), reuse).await {
             DoqSendOutcome::Reply(reply) => return Ok(reply),
@@ -945,7 +949,7 @@ where
                     evict_quic_id(bucket, &key, handle.id());
                     retried = true;
                     continue;
-                } else if !handle.is_usable(T::now()) {
+                } else if !handle.is_usable(timeline.at(T::now())) {
                     evict_quic_id(bucket, &key, handle.id());
                 }
                 return Err(error);
@@ -975,6 +979,7 @@ where
 {
     let evict_bucket = bucket.clone_access();
     let evict_key = key.clone();
+    let timeline = established.timeline;
     let (handle, driver) = new_doh3_mux::<T, _>(
         established,
         config.encrypted_idle_timeout,
@@ -982,7 +987,7 @@ where
         shutdown,
         move |conn_id| evict_quic_id(&evict_bucket, &evict_key, conn_id),
     );
-    install_quic_handle(bucket, key, handle.clone(), T::now(), config);
+    install_quic_handle(bucket, key, handle.clone(), timeline.at(T::now()), config);
     (handle, driver)
 }
 
@@ -1022,50 +1027,53 @@ where
     validate_doh_query_packet_len(&packet)?;
 
     let key = Doh3ServerKey::from_endpoint(target.server, target.endpoint);
+    let timeline = bucket.with_bucket(|b| b.timeline(T::now()));
     let mut retried = false;
 
     loop {
-        let (handle, reuse) = match acquire_quic_from_bucket(bucket, &key, T::now(), config) {
-            QuicAcquire::UseHandle(handle) => (handle, ConnReuse::Reused),
-            QuicAcquire::WaitDial(slot) => match slot.wait().await {
-                DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
-                #[cfg(feature = "doh")]
-                DialOutcome::NegotiatedHttp1 => continue,
-                DialOutcome::Failed(err) => return Err(err),
-            },
-            QuicAcquire::LeadDial(slot) => {
-                let clear_bucket = bucket.clone_access();
-                let clear_key = key.clone();
-                let guard = DialLeaderGuard::new(slot, move |slot_id| {
-                    clear_quic_dial(&clear_bucket, &clear_key, slot_id);
-                });
+        let (handle, reuse) =
+            match acquire_quic_from_bucket(bucket, &key, timeline.at(T::now()), config) {
+                QuicAcquire::UseHandle(handle) => (handle, ConnReuse::Reused),
+                QuicAcquire::WaitDial(slot) => match slot.wait().await {
+                    DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
+                    #[cfg(feature = "doh")]
+                    DialOutcome::NegotiatedHttp1 => continue,
+                    DialOutcome::Failed(err) => return Err(err),
+                },
+                QuicAcquire::LeadDial(slot) => {
+                    let clear_bucket = bucket.clone_access();
+                    let clear_key = key.clone();
+                    let guard = DialLeaderGuard::new(slot, move |slot_id| {
+                        clear_quic_dial(&clear_bucket, &clear_key, slot_id);
+                    });
 
-                let established = match connect_doh3::<T>(
-                    target.server,
-                    target.endpoint.tls_server_name.as_str(),
-                    target.tls_config,
-                    config.encrypted_idle_timeout,
-                )
-                .await
-                {
-                    Ok(est) => est,
-                    Err(err) => {
-                        guard.complete(DialOutcome::Failed(err.clone()));
-                        return Err(err);
-                    }
-                };
+                    let established = match connect_doh3::<T>(
+                        target.server,
+                        target.endpoint.tls_server_name.as_str(),
+                        target.tls_config,
+                        config.encrypted_idle_timeout,
+                        timeline,
+                    )
+                    .await
+                    {
+                        Ok(est) => est,
+                        Err(err) => {
+                            guard.complete(DialOutcome::Failed(err.clone()));
+                            return Err(err);
+                        }
+                    };
 
-                let handle = spawner.install_and_spawn(
-                    established,
-                    bucket,
-                    &key,
-                    config,
-                    Arc::clone(shutdown),
-                );
-                guard.complete(DialOutcome::Ready);
-                (handle, ConnReuse::Fresh)
-            }
-        };
+                    let handle = spawner.install_and_spawn(
+                        established,
+                        bucket,
+                        &key,
+                        config,
+                        Arc::clone(shutdown),
+                    );
+                    guard.complete(DialOutcome::Ready);
+                    (handle, ConnReuse::Fresh)
+                }
+            };
 
         match handle
             .send_query(Arc::clone(target.endpoint), packet.clone(), reuse)
@@ -1073,7 +1081,7 @@ where
         {
             Doh3SendOutcome::Reply(reply) => return Ok(reply),
             Doh3SendOutcome::Failed { error, retry } => {
-                if !handle.is_usable(T::now()) {
+                if !handle.is_usable(timeline.at(T::now())) {
                     evict_quic_id(bucket, &key, handle.id());
                 }
                 if retry == RetryDisposition::Retryable && !retried {

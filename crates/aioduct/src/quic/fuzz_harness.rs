@@ -37,12 +37,13 @@ use quinn_proto::{
     TransportErrorCode, VarInt, WriteError,
 };
 
+use super::QuinnInstantBridge;
 use super::connection::{QuicAcceptBi, QuicAcceptUni, QuicConnection};
 use super::driver_state::{
     Driver, DriverRole, DriverTermination, HandleOwner, SocketOperation, should_record_io,
 };
 use super::endpoint::QuicEndpoint;
-use super::runtime::{BoxUnitFuture, QuicRuntime, QuinnInstantBridge};
+use super::runtime::{BoxUnitFuture, QuicRuntime};
 use super::stream::{QuicRecvStream, QuicSendStream, QuicStopped};
 use super::udp::{MAX_POLL_SEND_RETRIES, ecn_from_proto, ecn_to_proto, poll_send_loop};
 use super::udp_api::{EcnCodepoint, H3UdpSender, H3UdpSocket, UdpRecvMeta, UdpTransmit};

@@ -24,6 +24,7 @@ use quinn_proto::{
     EndpointConfig, EndpointEvent, VarInt,
 };
 
+use super::QuinnInstantBridge;
 #[cfg(all(feature = "compio", feature = "http3", feature = "rustls"))]
 use super::compio_udp::{CompioUdpCloseHandle, CompioUdpSocket};
 use super::connection::{
@@ -31,7 +32,7 @@ use super::connection::{
     spawn_local_connection_driver,
 };
 use super::driver_state::{Driver, DriverRole, SocketOperation, should_record_io};
-use super::runtime::{LocalQuicRuntime, QuicNow, QuicRuntime, QuinnInstantBridge};
+use super::runtime::{LocalQuicRuntime, QuicNow, QuicRuntime};
 use super::udp::{UDP_BATCH_SIZE, ecn_from_proto, ecn_to_proto};
 use super::udp_api::{EcnCodepoint, H3UdpSender, H3UdpSocket, UdpRecvMeta, UdpTransmit};
 use crate::core::time::MonoTime;

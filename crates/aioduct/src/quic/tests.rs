@@ -29,11 +29,12 @@ use quinn_proto::{
 use super::connection::should_discard_pending_tx;
 use super::driver_state::{DriverRole, DriverTermination, SocketOperation, should_record_io};
 use super::endpoint::{EndpointCore, MAX_RECV_LOOPS_PER_POLL};
-use super::runtime::{BoxUnitFuture, LocalBoxUnitFuture, QuinnInstantBridge};
+use super::runtime::{BoxUnitFuture, LocalBoxUnitFuture};
 use super::udp::{MAX_POLL_SEND_RETRIES, poll_send_loop};
 use super::{
     EcnCodepoint, H3UdpSender, H3UdpSocket, LocalQuicEndpoint, LocalQuicRuntime, LocalUdpSocket,
-    QuicEndpoint, QuicRuntime, ReadRejection, UdpRecvMeta, UdpTransmit, WriteRejection,
+    QuicEndpoint, QuicRuntime, QuinnInstantBridge, ReadRejection, UdpRecvMeta, UdpTransmit,
+    WriteRejection,
 };
 #[cfg(feature = "compio")]
 use super::{RuntimeLocalQuic, spawn_blocking_bind_local};
@@ -2683,24 +2684,26 @@ fn quinn_instant_bridge_preserves_offsets_and_saturates_monotonically() {
     assert!(!bridge.should_reanchor(before_mono));
 
     // Multi-century synthetic jumps saturate monotonically while retaining
-    // at least `max_delta` (~half the host Instant range) headroom below host
-    // `Instant::MAX` so `quinn-proto`'s unchecked `now + duration` arithmetic
-    // never panics.
+    // at least `15 * max_delta` headroom below host `Instant::MAX` so
+    // `quinn-proto`'s unchecked `now + duration` arithmetic (including
+    // `set_close_timer` `3 * PTO` after a saturated RTT ACK sample) never
+    // panics.
     let (huge, huge_sat) = bridge.to_quinn_checked(MonoTime::MAX);
     assert!(huge_sat);
     assert!(huge >= t1);
     #[cfg(target_pointer_width = "64")]
     assert!(
-        bridge.max_delta() >= Duration::from_secs(100 * 365 * 86_400),
-        "bridge should offer at least a century of lossless span on 64-bit targets"
-    );
-    assert!(
         bridge.max_delta() >= Duration::from_secs(10 * 365 * 86_400),
-        "bridge should offer at least a decade of lossless span"
+        "bridge should offer at least a decade of lossless span on 64-bit targets"
     );
     assert!(
-        huge.checked_add(bridge.max_delta()).is_some(),
-        "saturated quinn Instant must retain at least max_delta headroom below host Instant::MAX"
+        bridge.max_delta() >= Duration::from_secs(365 * 86_400),
+        "bridge should offer at least a year of lossless span"
+    );
+    assert!(
+        huge.checked_add(bridge.max_delta().saturating_mul(15))
+            .is_some(),
+        "saturated quinn Instant must retain at least 15 * max_delta headroom below host Instant::MAX"
     );
     let larger = bridge.to_quinn(origin.saturating_add(Duration::MAX));
     assert!(larger >= t1);
