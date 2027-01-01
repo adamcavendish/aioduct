@@ -277,7 +277,10 @@ impl ExchangeBudget {
     }
 
     // Sample the charge, admission state and spare capacity under one lock.
-    #[cfg(any(all(test, feature = "tokio"), feature = "__fuzz"))]
+    #[cfg(any(
+        all(test, any(feature = "tokio", feature = "smol", feature = "compio")),
+        feature = "__fuzz"
+    ))]
     pub(super) fn inventory(&self) -> (usize, bool, bool) {
         self.inventory_at(self.clock.now())
     }

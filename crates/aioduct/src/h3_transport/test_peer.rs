@@ -1,4 +1,3 @@
-#[cfg(feature = "tokio")]
 use std::io::ErrorKind;
 use std::io::{self, IoSliceMut};
 use std::net::{SocketAddr, UdpSocket};
@@ -12,24 +11,21 @@ use aioduct_test_server::h3::quic::{
     QuicServerConfig, ServerConfig, ServerRuntime, ServerUdpSender, ServerUdpSocket,
     TransportConfig, UdpRecvMeta as ServerUdpRecvMeta, UdpTransmit as ServerUdpTransmit,
 };
-#[cfg(feature = "tokio")]
 use aioduct_test_server::h3::{
     Connection as ServerConnection, H3RequestStream, RequestResolver,
     ServerConnection as H3ServerConnection,
 };
 use aioduct_test_server::tls::TlsCert;
-#[cfg(feature = "tokio")]
 use bytes::Bytes;
 
-#[cfg(feature = "tokio")]
 use super::error::from_driver_termination;
-#[cfg(feature = "tokio")]
 use crate::AioductError;
-#[cfg(feature = "tokio")]
+#[cfg(any(feature = "tokio", feature = "smol"))]
+use crate::quic::QuicConnecting;
 use crate::quic::driver_state::DriverTermination;
 use crate::quic::{
-    EcnCodepoint, H3UdpSender, H3UdpSocket, QuicConnecting, QuicEndpoint, QuicRuntime,
-    RuntimePollQuic, UdpRecvMeta, UdpTransmit,
+    EcnCodepoint, H3UdpSender, H3UdpSocket, QuicEndpoint, QuicRuntime, RuntimePollQuic,
+    UdpRecvMeta, UdpTransmit,
 };
 use crate::runtime::RuntimePoll;
 
@@ -38,7 +34,6 @@ fn localhost_cert() -> &'static TlsCert {
     CERT.get_or_init(|| aioduct_test_server::tls::generate_self_signed(&["localhost"]))
 }
 
-#[cfg(feature = "tokio")]
 pub(crate) fn udp_endpoint_loss() -> AioductError {
     let exit = DriverTermination::Io(ErrorKind::HostUnreachable.into());
     let lost = DriverTermination::EndpointLost(Arc::new(exit));
@@ -153,6 +148,9 @@ impl<R: RuntimePoll> ServerRuntime for QuicServerRuntimeAdapter<R> {
 /// loopback UDP on the same [`RuntimePoll`].
 pub(crate) struct TestPeer {
     server: ServerEndpoint,
+    // Kept alive alongside the paired server endpoint; client-side helpers are
+    // currently exercised only when `tokio` or `smol` `h3_transport` tests run.
+    #[cfg_attr(not(any(feature = "tokio", feature = "smol")), allow(dead_code))]
     client: QuicEndpoint,
 }
 
@@ -161,6 +159,7 @@ impl TestPeer {
         self.server.local_addr()
     }
 
+    #[cfg(any(feature = "tokio", feature = "smol"))]
     pub(crate) fn connect(
         &self,
         addr: SocketAddr,
@@ -173,6 +172,7 @@ impl TestPeer {
         self.server.accept()
     }
 
+    #[cfg(any(feature = "tokio", feature = "smol"))]
     pub(crate) fn driver(&self) -> &crate::quic::driver_state::Driver {
         self.client.driver()
     }
@@ -288,7 +288,6 @@ pub(crate) fn endpoint_with_client_runtime<R: RuntimePoll>(
     TestPeer { server, client }
 }
 
-#[cfg(feature = "tokio")]
 pub(crate) async fn accept_request(
     server: &ServerEndpoint,
 ) -> (ServerConnection, H3ServerConnection, RequestResolver) {
@@ -298,7 +297,6 @@ pub(crate) async fn accept_request(
     (conn, h3, request)
 }
 
-#[cfg(feature = "tokio")]
 pub(crate) async fn accept_sse(
     server: &ServerEndpoint,
 ) -> (ServerConnection, H3ServerConnection, H3RequestStream) {

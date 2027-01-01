@@ -57,7 +57,7 @@ const TOKIO_EXCLUSIVE_TEST_BUDGET: &[(&str, usize)] = &[
     ("aioduct (lib)::happy_eyeballs", 10),
     ("aioduct (lib)::hsts", 1),
     ("aioduct (lib)::mode", 1),
-    ("aioduct (lib)::pool", 287),
+    ("aioduct (lib)::pool", 36),
     ("aioduct (lib)::quic", 2),
     ("aioduct (lib)::runtime", 75),
     ("aioduct (lib)::throttle", 3),

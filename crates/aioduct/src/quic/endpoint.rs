@@ -614,19 +614,19 @@ impl QuicEndpoint {
     }
 
     /// Return the local socket address bound to this endpoint's UDP socket.
-    #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }
 
     /// Return operational counters for this endpoint.
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     pub(crate) fn stats(&self) -> EndpointStats {
         self.handle.0.inner.lock().stats
     }
 
     /// Return the number of currently tracked connections on this endpoint.
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     pub(crate) fn open_connections(&self) -> usize {
         self.handle.0.inner.lock().connections.len()
     }

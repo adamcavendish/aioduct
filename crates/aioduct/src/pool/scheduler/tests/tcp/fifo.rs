@@ -554,13 +554,12 @@ client_fifo!(
     forward
 );
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn reaper_expires_an_assigned_h1_while_its_waiter_is_parked() {
-    use crate::runtime::TokioRuntime;
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
     let (addr, server) = peer(&["a"]);
-    let client = crate::TokioClient::builder()
+    let client = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
         .pool_max_connections_per_key(1)
         .pool_idle_timeout(Duration::from_secs(60))
         .pool_connection_wait_timeout(Duration::from_secs(5))
@@ -596,7 +595,7 @@ async fn reaper_expires_an_assigned_h1_while_its_waiter_is_parked() {
     };
     tokio::time::timeout(
         Duration::from_secs(2),
-        until::<TokioRuntime>(|| assignment() == Some("reuse")),
+        until::<DevPollRuntime>(|| assignment() == Some("reuse")),
     )
     .await
     .unwrap();
@@ -608,7 +607,7 @@ async fn reaper_expires_an_assigned_h1_while_its_waiter_is_parked() {
         .unwrap();
     tokio::time::timeout(
         Duration::from_secs(2),
-        until::<TokioRuntime>(|| assignment() == Some("dial")),
+        until::<DevPollRuntime>(|| assignment() == Some("dial")),
     )
     .await
     .unwrap();
@@ -616,10 +615,9 @@ async fn reaper_expires_an_assigned_h1_while_its_waiter_is_parked() {
     drop(waiter);
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn cached_h1_goes_to_the_oldest_waiter_after_its_assignment_expires() {
-    use crate::runtime::{TokioRuntime, tokio_rt::TcpConnector};
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
     for younger_polls_first in [false, true] {
         for disposal_completed in [false, true] {
@@ -634,15 +632,12 @@ async fn cached_h1_goes_to_the_oldest_waiter_after_its_assignment_expires() {
                             ))
                         });
                         let _ = ::hyper::server::conn::http1::Builder::new()
-                            .serve_connection(
-                                crate::runtime::tokio_rt::TokioIo::new(socket),
-                                service,
-                            )
+                            .serve_connection(aioduct_test_server::TokioIo::new(socket), service)
                             .await;
                     });
                 }
             });
-            let client = crate::HttpEngine::<TokioRuntime, TcpConnector>::builder()
+            let client = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
                 .pool_max_connections_per_key(2)
                 .pool_idle_timeout(Duration::from_secs(60))
                 .pool_connection_wait_timeout(Duration::from_secs(3))
@@ -679,7 +674,7 @@ async fn cached_h1_goes_to_the_oldest_waiter_after_its_assignment_expires() {
             let spare_id = spare.text().await.unwrap();
             tokio::time::timeout(
                 Duration::from_secs(2),
-                until::<TokioRuntime>(|| pool.snapshot().reusable_connections == 1),
+                until::<DevPollRuntime>(|| pool.snapshot().reusable_connections == 1),
             )
             .await
             .unwrap();
@@ -696,7 +691,7 @@ async fn cached_h1_goes_to_the_oldest_waiter_after_its_assignment_expires() {
                 drop(held);
                 tokio::time::timeout(
                     Duration::from_secs(2),
-                    until::<TokioRuntime>(|| {
+                    until::<DevPollRuntime>(|| {
                         !physical.0.lock().unwrap().physical.contains_key(&id)
                     }),
                 )

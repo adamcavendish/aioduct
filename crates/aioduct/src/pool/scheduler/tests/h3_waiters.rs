@@ -1,6 +1,9 @@
 use super::*;
 use crate::h3_transport::test_peer::{accept_sse, endpoint};
-use crate::{AioductError, Response, SseEvent, TokioClient};
+use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+use crate::{AioductError, HttpEngine, Response, SseEvent};
+
+type TestClient = HttpEngine<DevPollRuntime, DevTcpConnector>;
 use bytes::{Buf, Bytes};
 use futures_util::{FutureExt, future::join};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 type Peer = aioduct_test_server::h3::ServerConnection;
 
 fn post<'a>(
-    client: &'a TokioClient,
+    client: &'a TestClient,
     origin: &str,
     path: &'static str,
     timeout: Duration,
@@ -91,8 +94,8 @@ impl Wake for WaiterWake {
     }
 }
 
-fn client(physical: usize, streams: usize, lifetime: Option<Duration>) -> TokioClient {
-    let mut builder = TokioClient::builder()
+fn client(physical: usize, streams: usize, lifetime: Option<Duration>) -> TestClient {
+    let mut builder = TestClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(true)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
@@ -108,7 +111,7 @@ fn client(physical: usize, streams: usize, lifetime: Option<Duration>) -> TokioC
 }
 
 async fn exercise(action: BeforeClaim) {
-    let server = endpoint::<TokioRuntime>(16, 1);
+    let server = endpoint::<DevPollRuntime>(16, 1);
     let origin = format!("https://{}", server.local_addr().unwrap());
     let client = client(
         1,
@@ -338,7 +341,7 @@ async fn exercise(action: BeforeClaim) {
                 .core
                 .pool
                 .clock()
-                .sleep_until::<crate::runtime::TokioRuntime>(younger.1),
+                .sleep_until::<DevPollRuntime>(younger.1),
         )
         .await
         .expect("the next upload must be woken for its dial before its own deadline");
@@ -482,7 +485,7 @@ async fn lifetime_preserves_the_assigned_waiters_ticket_and_deadline() {
 #[tokio::test]
 async fn claimed_at_lifetime_opens_after_quic_credit_returns() {
     let work = async {
-        let server = endpoint::<TokioRuntime>(16, 1);
+        let server = endpoint::<DevPollRuntime>(16, 1);
         let origin = format!("https://{}", server.local_addr().unwrap());
         let client = client(2, 3, Some(Duration::from_secs(10)));
         let url = format!("{origin}/events");
@@ -615,7 +618,7 @@ async fn invalidated_assignment_expires_while_the_sse_is_live() {
 
 #[tokio::test]
 async fn goaway_after_response_eof_retires_an_idle_connection_with_spare_capacity() {
-    let server = endpoint::<TokioRuntime>(16, 1);
+    let server = endpoint::<DevPollRuntime>(16, 1);
     let client = client(1, 2, None);
     let url = format!("https://{}/events", server.local_addr().unwrap());
     let (response, (old, mut h3, mut stream)) =

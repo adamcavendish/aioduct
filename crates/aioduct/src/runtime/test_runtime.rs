@@ -68,6 +68,12 @@ impl RuntimePoll for DevPollRuntime {
 /// implementing [`SocketConfig`](crate::runtime::SocketConfig) for [`DevTcpConnector`].
 pub(crate) struct DevTcpStream(TokioIo<tokio::net::TcpStream>);
 
+impl DevTcpStream {
+    pub(crate) fn new(stream: tokio::net::TcpStream) -> Self {
+        Self(TokioIo::new(stream))
+    }
+}
+
 impl hyper::rt::Read for DevTcpStream {
     fn poll_read(
         mut self: Pin<&mut Self>,

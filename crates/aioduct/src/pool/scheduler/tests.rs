@@ -3,16 +3,33 @@ use std::pin::pin;
 use std::task::Wake;
 
 use super::*;
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "rustls"
+))]
 use crate::body::BoxBodySend;
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "rustls"
+))]
 use crate::pool::{AliasAdmission, ConnectionPool};
-#[cfg(all(feature = "tokio", feature = "rustls"))]
-use crate::runtime::TokioRuntime;
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "rustls"
+))]
+use crate::runtime::test_runtime::DevPollRuntime;
 
-#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 mod h3_candidates;
-#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 mod h3_waiters;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 mod hyper;
@@ -94,14 +111,17 @@ impl Wake for WakeCount {
     }
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "rustls"
+))]
 #[tokio::test]
 async fn tokio_rejecting_a_provisional_alias_wakes_the_waiter_at_h1_capacity() {
     let one = NonZeroUsize::new(1);
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .with_max_active_per_host(one)
         .with_max_active_streams_per_connection(one)
-        .with_tcp_wait(None, 1, 4, ConnectionPool::ensure_reaper::<TokioRuntime>)
+        .with_tcp_wait(None, 1, 4, ConnectionPool::ensure_reaper::<DevPollRuntime>)
         .unwrap();
     let scheduler = pool.inner.lock().unwrap().physical.clone();
     let owner = PoolKey::new(http::uri::Scheme::HTTPS, "a.example".parse().unwrap());
@@ -113,7 +133,7 @@ async fn tokio_rejecting_a_provisional_alias_wakes_the_waiter_at_h1_capacity() {
     )]);
     // A has an H2 connection, but its only stream is busy when B queues.
     let (dials, _active) = pool.reserve_tcp(&owner).unwrap();
-    let (candidate, _ticket, _completion) = dials.start::<TokioRuntime>().await.unwrap();
+    let (candidate, _ticket, _completion) = dials.start::<DevPollRuntime>().await.unwrap();
     let mut conn = crate::pool::tests_tokio::make_h2_conn().await;
     conn.task_group = Some(candidate.group());
     candidate.attach(&mut conn);
@@ -830,7 +850,10 @@ fn failed_or_missing_connector_receipt_keeps_the_physical_slot() {
     }
 }
 
-#[cfg(all(feature = "tokio", feature = "tower"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "tower"
+))]
 mod tower;
 
 #[test]
@@ -877,18 +900,21 @@ fn unconfirmed_report_after_io_disposed_does_not_leak_physical_slot() {
     assert_eq!(charged(&pool), 0);
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls"))]
+#[cfg(all(
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "rustls"
+))]
 #[tokio::test]
 async fn unlink_alias_synchronously_refunds_unbalanced_stream_offer_before_reschedule() {
     let one = NonZeroUsize::new(1);
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .with_max_active_per_host(one)
         .with_max_active_streams_per_connection(one)
         .with_tcp_wait(
             Some(Duration::from_secs(5)),
             1,
             4,
-            ConnectionPool::ensure_reaper::<TokioRuntime>,
+            ConnectionPool::ensure_reaper::<DevPollRuntime>,
         )
         .unwrap();
     let scheduler = pool.inner.lock().unwrap().physical.clone();
@@ -902,7 +928,7 @@ async fn unlink_alias_synchronously_refunds_unbalanced_stream_offer_before_resch
 
     // Install a non-balanced (`member == None`) H2 connection on A with limit 1.
     let (dials, _active) = pool.reserve_tcp(&owner).unwrap();
-    let (candidate, _ticket, _completion) = dials.start::<TokioRuntime>().await.unwrap();
+    let (candidate, _ticket, _completion) = dials.start::<DevPollRuntime>().await.unwrap();
     let mut conn = crate::pool::tests_tokio::make_h2_conn().await;
     assert!(conn.member.is_none());
     conn.task_group = Some(candidate.group());

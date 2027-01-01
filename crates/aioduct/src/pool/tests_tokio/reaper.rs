@@ -2,7 +2,7 @@ use super::*;
 
 #[tokio::test]
 async fn zero_idle_timeout_retires_h1_at_return_and_h2_after_its_last_exchange() {
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .with_idle_timeout(Duration::ZERO);
     let key = key_https("example.com");
     let h1 = make_h1_conn().await;
@@ -28,10 +28,10 @@ async fn zero_idle_timeout_retires_h1_at_return_and_h2_after_its_last_exchange()
 
 #[tokio::test]
 async fn reaper_removes_expired_connections() {
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .with_max_idle_per_host(1)
         .with_idle_timeout(Duration::from_millis(50));
-    pool.ensure_reaper::<TokioRuntime>();
+    pool.ensure_reaper::<DevPollRuntime>();
     let k = key("example.com:80");
 
     let conn = make_h1_conn().await;
@@ -58,11 +58,11 @@ async fn reaper_removes_expired_connections() {
 
 #[tokio::test]
 async fn reaper_removes_connections_past_max_lifetime() {
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .with_max_idle_per_host(1)
         .with_idle_timeout(Duration::from_secs(30))
         .with_max_lifetime(Duration::from_millis(50));
-    pool.ensure_reaper::<TokioRuntime>();
+    pool.ensure_reaper::<DevPollRuntime>();
     let k = key("example.com:80");
 
     let conn = make_h1_conn().await.with_created_at(pool.now());
@@ -78,7 +78,7 @@ async fn reaper_removes_connections_past_max_lifetime() {
 
 #[tokio::test]
 async fn exchange_watcher_counts_lifetime_eviction_once() {
-    let pool = ConnectionPool::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::for_runtime::<DevPollRuntime>()
         .without_reaper()
         .with_max_lifetime(Duration::from_millis(75));
     let key = key_https("example.com");
@@ -118,10 +118,10 @@ async fn exchange_watcher_counts_lifetime_eviction_once() {
 
 #[tokio::test]
 async fn reaper_cleans_san_index_for_expired_connections() {
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .with_max_idle_per_host(1)
         .with_idle_timeout(Duration::from_millis(50));
-    pool.ensure_reaper::<TokioRuntime>();
+    pool.ensure_reaper::<DevPollRuntime>();
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h2_conn().await;
@@ -148,7 +148,7 @@ async fn reaper_cleans_san_index_for_expired_connections() {
 #[cfg(feature = "rustls")]
 #[tokio::test(start_paused = true)]
 async fn reaper_removes_retired_certificate_names_from_a_live_key() {
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .with_max_idle_per_host(2)
         .with_idle_timeout(Duration::from_secs(10))
         .without_reaper();
@@ -216,10 +216,10 @@ async fn reaper_removes_retired_certificate_names_from_a_live_key() {
 
 #[tokio::test]
 async fn reaper_retains_live_connections() {
-    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>()
         .with_max_idle_per_host(4)
         .with_idle_timeout(Duration::from_secs(10));
-    pool.ensure_reaper::<TokioRuntime>();
+    pool.ensure_reaper::<DevPollRuntime>();
     let k = key("example.com:80");
 
     let conn = make_h1_conn().await;
@@ -238,7 +238,7 @@ async fn reaper_retains_live_connections() {
 
 #[tokio::test]
 async fn h2_becoming_idle_records_the_capacity_eviction_once() {
-    let pool = ConnectionPool::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::for_runtime::<DevPollRuntime>()
         .without_reaper()
         .with_max_idle_per_host(1);
     let key = key_https("example.test");
@@ -271,10 +271,10 @@ async fn h2_becoming_idle_records_the_capacity_eviction_once() {
 
 #[tokio::test]
 async fn h2_rearms_reaper_when_becoming_idle_after_sweep_during_active_exchange() {
-    let pool = ConnectionPool::for_runtime::<TokioRuntime>()
+    let pool = ConnectionPool::for_runtime::<DevPollRuntime>()
         .with_max_idle_per_host(4)
         .with_idle_timeout(Duration::from_millis(80));
-    pool.ensure_reaper::<TokioRuntime>();
+    pool.ensure_reaper::<DevPollRuntime>();
     let key = key_https("rearm.example");
     let mut conn = make_h2_conn().await;
     tokio::spawn(pool.track_exchanges(&key, &mut conn, true));

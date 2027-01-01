@@ -760,5 +760,4 @@ mod contract {
     runtime_cases!(compio, CompioRuntime, CompioClient);
 }
 
-#[cfg(feature = "tokio")]
 mod senders;

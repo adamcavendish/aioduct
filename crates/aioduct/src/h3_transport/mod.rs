@@ -74,7 +74,7 @@ mod request_open;
 mod response;
 #[cfg(all(
     test,
-    any(feature = "tokio", feature = "smol"),
+    any(feature = "tokio", feature = "smol", feature = "compio"),
     feature = "http3",
     feature = "rustls"
 ))]
@@ -84,7 +84,12 @@ mod upgrade;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) mod zero_rtt;
 
-#[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    test,
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 pub(crate) use request::send_on_h3;
 #[cfg(all(test, feature = "compio", feature = "http3", feature = "rustls"))]
 #[allow(unused_imports)] // Consumed by compio HTTP/3 transport tests.
@@ -95,7 +100,12 @@ pub(crate) use request::{
     replay_evidence, send_request, send_request_local, send_request_pooled,
     send_request_pooled_local,
 };
-#[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    test,
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 pub(crate) use transport_impl::connect_h3;
 #[cfg(all(test, feature = "compio", feature = "http3", feature = "rustls"))]
 #[allow(unused_imports)] // Consumed by compio HTTP/3 transport tests.
@@ -380,7 +390,7 @@ mod transport_impl {
         }
     }
 
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     pub(crate) fn connect_h3<R: RuntimePoll>(
         quic_conn: QuicConnection,
         observation: Option<ConnectionObservationOwner>,
@@ -652,7 +662,7 @@ mod transport_impl {
             }
         }
 
-        #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
+        #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
         pub(crate) fn new<R: RuntimePoll>(
             tls: Arc<rustls::ClientConfig>,
             local: Option<IpAddr>,

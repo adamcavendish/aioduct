@@ -419,7 +419,11 @@ impl<T> Effects<T> {
         self.inner_mut().alias_checks.push(check);
     }
 
-    #[cfg(all(test, feature = "tokio", feature = "rustls"))]
+    #[cfg(all(
+        test,
+        any(feature = "tokio", feature = "smol", feature = "compio"),
+        feature = "rustls"
+    ))]
     fn alias_check_len(&self) -> usize {
         self.0
             .as_deref()

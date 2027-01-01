@@ -23,8 +23,11 @@ use crate::h3_transport::test_peer::{endpoint, endpoint_on};
 use crate::h3_transport::{self, DialTarget, Endpoints, H3Acquisition};
 use crate::pool::scheduler::{AcquireRejection, SpareDemand};
 use crate::pool::{ActiveStreamPermit, HttpConnection, ProxyRoute};
+use crate::runtime::test_runtime::DevTcpConnector;
 use crate::runtime::time::MonoClock;
-use crate::{Http3Config, PoolLimitKind, ProxyConfig, Response, SseEvent, TokioClient};
+use crate::{Http3Config, HttpEngine, PoolLimitKind, ProxyConfig, Response, SseEvent};
+
+type TestClient = HttpEngine<DevPollRuntime, DevTcpConnector>;
 
 fn fresh(result: H3Acquisition) -> Connection {
     match result {
@@ -48,8 +51,8 @@ async fn tokio_only_direct_h3_shares_origin_members_but_not_tcp_capacity() {
     let tcp = key();
     let quic = h3_key("SERVICE.test:443");
     pool.publish_members(&tcp.origin, &[a]);
-    let tcp_dial = acquire::<TokioRuntime, _>(&pool, &tcp, a).await.unwrap();
-    let quic_dial = acquire::<TokioRuntime, _>(&pool, &quic, a).await.unwrap();
+    let tcp_dial = acquire::<DevPollRuntime, _>(&pool, &tcp, a).await.unwrap();
+    let quic_dial = acquire::<DevPollRuntime, _>(&pool, &quic, a).await.unwrap();
     assert_eq!(address(&tcp_dial), address(&quic_dial));
     assert_eq!(pool.snapshot().connections, 2);
 
@@ -64,7 +67,7 @@ async fn tokio_only_direct_h3_shares_origin_members_but_not_tcp_capacity() {
     proxied.proxy_route = ProxyRoute::proxied(proxy.route_identity());
     for key in [other_host, other_port, forced, proxied] {
         assert!(matches!(
-            balanced::<TokioRuntime, _>(&pool, &key, AddressFamily::Any, /* reuse */ true).await,
+            balanced::<DevPollRuntime, _>(&pool, &key, AddressFamily::Any, /* reuse */ true).await,
             Err(AioductError::NoAvailableEndpoints {
                 reason: NoEndpointsReason::ConfirmedEmpty
             })
@@ -76,12 +79,12 @@ async fn tokio_only_direct_h3_shares_origin_members_but_not_tcp_capacity() {
         let TcpAdmission::Dial(dials, _) = offer else {
             panic!("expected a dial")
         };
-        assert!(dials.start::<TokioRuntime>().await.is_err());
+        assert!(dials.start::<DevPollRuntime>().await.is_err());
     }
 }
 
 struct Service {
-    client: TokioClient,
+    client: TestClient,
     key: PoolKey,
     a: Member,
     peer: h3_transport::test_peer::TestPeer,
@@ -91,14 +94,14 @@ type Peer = aioduct_test_server::h3::ServerConnection;
 
 impl Service {
     fn new(cap: usize, streams: usize, credit: u32) -> Self {
-        let peer = endpoint::<TokioRuntime>(16, credit);
+        let peer = endpoint::<DevPollRuntime>(16, credit);
         Self::with_peer(cap, streams, peer)
     }
 
     fn with_peer(cap: usize, streams: usize, peer: h3_transport::test_peer::TestPeer) -> Self {
         let address = peer.local_addr().unwrap();
         let key = h3_key(&format!("localhost:{}", address.port()));
-        let client = TokioClient::builder()
+        let client = TestClient::builder()
             .tls(RustlsConnector::danger_accept_invalid_certs())
             // Keep Quinn's real drain timer short for stalled loopback handshakes.
             .http3_config(Http3Config::new().initial_rtt(Duration::from_millis(10)))
@@ -128,7 +131,10 @@ impl Service {
     async fn connect(
         &self,
         on_quic_complete: impl FnOnce() + Send,
-    ) -> (Option<Connection>, aioduct_test_server::h3::Connection) {
+    ) -> (
+        Option<Connection>,
+        Option<aioduct_test_server::h3::Connection>,
+    ) {
         let TcpAdmission::Dial(mut dials, mut active) = next(self.pool(), &self.key).await else {
             panic!("expected a fresh H3 dial");
         };
@@ -138,7 +144,7 @@ impl Service {
             self.pool().has_physical_limit()
         );
         let (client, peer) = join(
-            h3_transport::connect_h3_addrs::<TokioRuntime>(
+            h3_transport::connect_h3_addrs::<DevPollRuntime>(
                 endpoints,
                 &mut dials,
                 &mut active,
@@ -154,13 +160,16 @@ impl Service {
                 None,
                 on_quic_complete,
             ),
-            async { self.peer.accept().await.unwrap().await.unwrap() },
+            async { self.peer.accept().await.unwrap().await },
         )
         .await;
         let mut conn = client.unwrap().map(fresh);
-        if let Some(conn) = &mut conn {
+        let peer = if let Some(conn) = &mut conn {
             self.pool().attach_active_reservation(conn, &mut active);
-        }
+            Some(peer.unwrap())
+        } else {
+            assert_accepted_or_abandoned(peer)
+        };
         (conn, peer)
     }
 
@@ -170,7 +179,27 @@ impl Service {
         assert_eq!(first.member, Some((&self.a).into()));
         assert_eq!(first.remote_addr, Some(self.a.address));
         assert!(self.pool().checkout_h3(&self.key).is_none());
-        (first, peer)
+        (first, peer.unwrap())
+    }
+}
+
+fn assert_accepted_or_abandoned(
+    result: Result<
+        aioduct_test_server::h3::Connection,
+        aioduct_test_server::h3::quic::ConnectionError,
+    >,
+) -> Option<aioduct_test_server::h3::Connection> {
+    match result {
+        Ok(conn) => Some(conn),
+        // When `on_quic_complete` invalidates the dial, the client sends
+        // `APPLICATION_CLOSE("H3 setup abandoned")` immediately after `Finished`,
+        // so the server handshake can legitimately observe that close directly.
+        Err(aioduct_test_server::h3::quic::ConnectionError::ApplicationClosed(close))
+            if close.reason.as_ref() == b"H3 setup abandoned" =>
+        {
+            None
+        }
+        Err(err) => panic!("unexpected peer accept error: {err:?}"),
     }
 }
 
@@ -192,7 +221,7 @@ async fn send(mut conn: Connection, path: &str, body: RequestBody) -> Response {
     let HttpConnection::H3(sender) = &mut conn.conn else {
         panic!("expected H3")
     };
-    h3_transport::send_request::<TokioRuntime, _>(sender, request, uri, None, Some(lease), || {})
+    h3_transport::send_request::<DevPollRuntime, _>(sender, request, uri, None, Some(lease), || {})
         .await
         .unwrap()
 }
@@ -231,8 +260,8 @@ async fn tokio_managed_h3_expired_setup_cannot_claim_the_first_exchange() {
     // Exercise the pre-publication check without the outer timer. Even a
     // successful last poll of the control stream must honor the deadline.
     let (deadline, expire) = dial_deadline();
-    let (result, _peer) = join(
-        h3_transport::connect_h3_addrs::<TokioRuntime>(
+    let (result, peer) = join(
+        h3_transport::connect_h3_addrs::<DevPollRuntime>(
             service.client.inner.h3_endpoint.as_ref().unwrap(),
             &mut dials,
             &mut active,
@@ -248,9 +277,10 @@ async fn tokio_managed_h3_expired_setup_cannot_claim_the_first_exchange() {
             None,
             expire,
         ),
-        async { service.peer.accept().await.unwrap().await.unwrap() },
+        async { service.peer.accept().await.unwrap().await },
     )
     .await;
+    assert_accepted_or_abandoned(peer);
     let Err(error) = result else {
         panic!("expired setup must fail")
     };
@@ -268,7 +298,7 @@ async fn tokio_h3_withdrawal_during_route_check_reselects_before_quic() {
         let TcpAdmission::Dial(mut dials, mut active) = next(pool, &service.key).await else {
             panic!("expected a fresh H3 dial");
         };
-        let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
+        let result = h3_transport::connect_h3_addrs::<DevPollRuntime>(
             service.client.inner.h3_endpoint.as_ref().unwrap(),
             &mut dials,
             &mut active,
@@ -302,7 +332,7 @@ async fn tokio_h3_dial_cannot_spend_a_reservation_on_another_address() {
         panic!("expected a fresh H3 dial");
     };
     let other = SocketAddr::from(([127, 0, 0, 2], service.a.address.port()));
-    let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
+    let result = h3_transport::connect_h3_addrs::<DevPollRuntime>(
         service.client.inner.h3_endpoint.as_ref().unwrap(),
         &mut dials,
         &mut active,
@@ -330,7 +360,7 @@ async fn tokio_h3_reservation_ignores_ipv6_flowinfo_but_requires_the_same_scope_
     let key = h3_key("service.test:443");
     let tls = RustlsConnector::with_webpki_roots();
     let endpoints =
-        Endpoints::new::<TokioRuntime>(tls.config().clone(), None, /* finite */ true).unwrap();
+        Endpoints::new::<DevPollRuntime>(tls.config().clone(), None, /* finite */ true).unwrap();
     let ip = "fe80::1".parse().unwrap();
     let reserved = Member {
         address: SocketAddrV6::new(ip, 443, 0, 7).into(),
@@ -348,7 +378,7 @@ async fn tokio_h3_reservation_ignores_ipv6_flowinfo_but_requires_the_same_scope_
         // Only an authorized address reaches route validation. Stop there so
         // the test needs neither a link-local interface nor an IPv6 socket.
         let checked = AtomicBool::new(false);
-        let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
+        let result = h3_transport::connect_h3_addrs::<DevPollRuntime>(
             &endpoints,
             &mut dials,
             &mut active,
@@ -408,7 +438,7 @@ async fn tokio_h3_expiry_between_quic_and_first_claim_rejects_the_connection() {
     assert!(first.is_none());
     until(|| pool.snapshot().connections == 0).await;
     assert!(matches!(
-        balanced::<TokioRuntime, _>(
+        balanced::<DevPollRuntime, _>(
             pool,
             &service.key,
             AddressFamily::Any,
@@ -655,7 +685,7 @@ async fn tokio_h3_parked_handshake_wakes_on_removal_or_shortened_cutoff() {
             Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
             service.a.address.port(),
         ))];
-        let dial = h3_transport::connect_h3_addrs::<TokioRuntime>(
+        let dial = h3_transport::connect_h3_addrs::<DevPollRuntime>(
             service.client.inner.h3_endpoint.as_ref().unwrap(),
             &mut dials,
             &mut active,
@@ -718,7 +748,7 @@ fn peer_sockets() -> io::Result<(UdpSocket, UdpSocket)> {
 #[tokio::test]
 async fn tokio_h3_two_live_members_drain_independently() {
     let (a, b) = peer_sockets().unwrap();
-    let peer_on = |socket| endpoint_on::<TokioRuntime>(socket, 16, 2, None);
+    let peer_on = |socket| endpoint_on::<DevPollRuntime>(socket, 16, 2, None);
     let service = Service::with_peer(0, 2, peer_on(a));
     let pool = service.pool();
     let key = &service.key;
@@ -828,7 +858,7 @@ async fn tokio_h3_no_wait_reclaims_a_stale_idle_sender_without_queueing() {
         pool.member_publisher(&key.origin)
             .publish([(&service.a, Some(pool.now())), (&other, None)].into_iter())
             .run();
-        let mut request = pin!(balanced::<TokioRuntime, _>(
+        let mut request = pin!(balanced::<DevPollRuntime, _>(
             &pool,
             key,
             AddressFamily::Any,
