@@ -246,7 +246,7 @@ impl<C: HttpClient, R: BlockingRuntime> BlockingRequestBuilder<C, R> {
 impl<AR, AC, O, M, R> BlockingRequestBuilder<crate::client::HttpEngine<AR, AC, O, M>, R>
 where
     AR: 'static,
-    AC: Clone + 'static,
+    AC: 'static,
     O: crate::observer::Observer,
     M: crate::mode::EngineMode<AR, AC, O>,
     R: BlockingRuntime,

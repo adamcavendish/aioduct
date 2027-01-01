@@ -16,7 +16,7 @@ use crate::tcp::cc::{CongestionControl, Cubic, Dctcp, DctcpConfig, Swift, SwiftC
 use crate::tcp::seq::{SeqNum, now_ns_to_ts_ms, ts_lt};
 use crate::tcp::socket::{
     DirtyQueue, DpdkTcpConnect, DpdkTcpListener, ListenerShared, TcpConnStats, TcpSocketShared,
-    TcpWorkerStats,
+    TcpTableShared, TcpWorkerStats,
 };
 use crate::tcp::tcb::{OutboundTcpSegment, RxBatchStage, Tcb, TcbStart, TcpState};
 use crate::tcp::timer::TimerWheel;
@@ -272,9 +272,7 @@ pub struct TcpTable {
     ephemeral_stride: usize,
     next_ephemeral: u16,
     config: TcpConfig,
-    driver_waker: Arc<AtomicWaker>,
-    dirty_queue: Arc<DirtyQueue>,
-    listeners_dirty: Arc<AtomicBool>,
+    shared: Arc<TcpTableShared>,
     listeners: HashMap<u16, Arc<ListenerShared>>,
     conns: HashMap<TcpTuple, Tcb>,
     time_wait: HashMap<TcpTuple, TimeWaitEntry>,
@@ -317,9 +315,11 @@ impl TcpTable {
             ephemeral_stride,
             next_ephemeral: start + (offset as u16),
             config,
-            driver_waker,
-            dirty_queue: Arc::new(DirtyQueue::new()),
-            listeners_dirty: Arc::new(AtomicBool::new(false)),
+            shared: Arc::new(TcpTableShared {
+                driver_waker,
+                dirty_queue: DirtyQueue::new(),
+                listeners_dirty: AtomicBool::new(false),
+            }),
             listeners: HashMap::new(),
             conns: HashMap::new(),
             time_wait: HashMap::new(),
@@ -466,8 +466,7 @@ impl TcpTable {
         let shared = Arc::new(ListenerShared::new(
             SocketAddrV4::new(self.local_ip, port),
             self.config.listen_backlog,
-            Arc::clone(&self.driver_waker),
-            Arc::clone(&self.listeners_dirty),
+            Arc::clone(&self.shared),
         ));
         self.listeners.insert(port, Arc::clone(&shared));
         self.events.push_back(TcpPortEvent::ListenerBound(port));
@@ -511,8 +510,7 @@ impl TcpTable {
             self.config.rx_buffer_bytes,
             self.config.tx_buffer_bytes,
             mss_hint,
-            Arc::clone(&self.driver_waker),
-            Arc::clone(&self.dirty_queue),
+            Arc::clone(&self.shared),
         ));
         let mut tcb = Tcb::new_active(
             TcbStart {
@@ -798,8 +796,7 @@ impl TcpTable {
                     self.config.rx_buffer_bytes,
                     self.config.tx_buffer_bytes,
                     mss_hint,
-                    Arc::clone(&self.driver_waker),
-                    Arc::clone(&self.dirty_queue),
+                    Arc::clone(&self.shared),
                 ));
                 let mut tcb = Tcb::new_passive(
                     TcbStart {
@@ -905,7 +902,7 @@ impl TcpTable {
         payload_pool: &mut Vec<Vec<u8>>,
         out: &mut Vec<OutboundTcpSegment>,
     ) {
-        if self.listeners_dirty.swap(false, Ordering::AcqRel) {
+        if self.shared.listeners_dirty.swap(false, Ordering::AcqRel) {
             self.reap_dropped_listeners();
         }
 
@@ -945,7 +942,7 @@ impl TcpTable {
         // 2. Fold application-signaled dirty tuples into `ready_tx` in O(dirty).
         self.dirty_scratch.clear();
         let mut dirty = mem::take(&mut self.dirty_scratch);
-        self.dirty_queue.drain_into(&mut dirty);
+        self.shared.dirty_queue.drain_into(&mut dirty);
         for tuple in dirty.drain(..) {
             if let Some(tcb) = self.conns.get(&tuple) {
                 tcb.shared.clear_dirty();
@@ -978,7 +975,7 @@ impl TcpTable {
 
         // Wake the driver if budgeted TX work remains so callers never sleep with queued sends.
         if !self.ready_tx.is_empty() {
-            self.driver_waker.wake();
+            self.shared.driver_waker.wake();
         }
     }
 

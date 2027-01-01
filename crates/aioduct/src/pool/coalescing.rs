@@ -53,7 +53,7 @@ pub(crate) struct AliasAdmission {
     pub(crate) addrs: Vec<SocketAddr>,
     pub(crate) alternate: bool,
     pub(crate) excluded: Option<Arc<RejectedAlias>>,
-    pub(crate) tls: Arc<RustlsConnector>,
+    pub(crate) tls: RustlsConnector,
 }
 
 #[cfg(feature = "rustls")]
@@ -67,7 +67,7 @@ pub(crate) enum AliasResolution {
 #[derive(Clone, Copy)]
 pub(crate) struct AliasRoute<'a> {
     pub(crate) target: &'a PoolKey,
-    pub(crate) tls: &'a Arc<RustlsConnector>,
+    pub(crate) tls: &'a RustlsConnector,
     pub(crate) alternate: bool,
     pub(crate) excluded: Option<&'a Arc<RejectedAlias>>,
 }
@@ -853,14 +853,14 @@ pub(crate) mod fuzz_harness {
         key_from_spec(&authority, http_scheme, proxied, forced_addr)
     }
 
-    fn sans_from_mask(mask: u8) -> Arc<[String]> {
+    fn sans_from_mask(mask: u8) -> Box<[String]> {
         let mut out = Vec::new();
         for (bit, &san) in SAN_CANDIDATES.iter().enumerate() {
             if (mask & (1u8 << bit)) != 0 {
                 out.push(san.to_owned());
             }
         }
-        Arc::from(out)
+        out.into_boxed_slice()
     }
 
     fn assert_pool_san_invariants(pool: &ConnectionPool<BoxBodySend>) {
@@ -1114,7 +1114,11 @@ pub(crate) mod fuzz_harness {
                     let mut retired = Vec::new();
                     {
                         let mut guard = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        ConnectionPool::prune_expired(&mut guard, &pool.counters, &mut retired);
+                        ConnectionPool::prune_expired(
+                            &mut guard,
+                            &pool.inner.counters,
+                            &mut retired,
+                        );
                     }
                     for entry in retired {
                         entry.dispose();
@@ -1158,7 +1162,7 @@ pub(crate) mod fuzz_harness {
         let mut retired = Vec::new();
         {
             let mut guard = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
-            ConnectionPool::prune_expired(&mut guard, &pool.counters, &mut retired);
+            ConnectionPool::prune_expired(&mut guard, &pool.inner.counters, &mut retired);
         }
         for entry in retired {
             entry.dispose();
@@ -1201,7 +1205,7 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
         let mut conn = super::super::tests_tokio::make_h2_conn().await;
         conn.remote_addr = Some(addr);
-        conn.sans = Arc::from(["b.example".to_owned()]);
+        conn.sans = Box::from(["b.example".to_owned()]);
         pool.checkin(owner.clone(), conn);
         let conn = pool.checkout(&owner).unwrap();
 
@@ -1274,7 +1278,7 @@ mod tests {
         let addr = "127.0.0.1:443".parse().unwrap();
         conn.remote_addr = Some(addr);
         // Deliberately include a false positive in the candidate index.
-        conn.sans = Arc::from(["b.example".to_owned(), "other.example".to_owned()]);
+        conn.sans = Box::from(["b.example".to_owned(), "other.example".to_owned()]);
         conn.peer_chain = Some(Arc::from([cert.cert_der]));
         pool.checkin(key("a.example"), conn);
         assert!(
@@ -1309,12 +1313,12 @@ mod tests {
         let pool = ConnectionPool::<BoxBodySend>::new();
         let addr = "127.0.0.1:443".parse().unwrap();
         let mut indexed = super::super::tests_tokio::make_h2_conn().await;
-        indexed.sans = Arc::from(["b.example".to_owned()]);
+        indexed.sans = Box::from(["b.example".to_owned()]);
         indexed.peer_chain = Some(chain.clone());
         let mut sibling = super::super::tests_tokio::make_h2_conn().await;
         sibling.remote_addr = Some(addr);
         sibling.peer_chain = indexed.peer_chain.clone();
-        sibling.sans = Arc::from(["a.example".to_owned()]);
+        sibling.sans = Box::from(["a.example".to_owned()]);
         pool.checkin(owner.clone(), indexed);
         pool.checkin(owner.clone(), sibling);
         assert!(!pool.has_alias_candidate(route));
@@ -1322,7 +1326,7 @@ mod tests {
         let mut eligible = super::super::tests_tokio::make_h2_conn().await;
         eligible.peer_chain = Some(chain);
         eligible.remote_addr = Some(addr);
-        eligible.sans = Arc::from(["b.example".to_owned()]);
+        eligible.sans = Box::from(["b.example".to_owned()]);
         pool.checkin(owner.clone(), eligible);
         assert!(pool.has_alias_candidate(route));
         let stream = pool
@@ -1363,9 +1367,10 @@ mod tests {
         let valid_dial = pool.reserve_tcp(&valid).unwrap();
         let addr = "127.0.0.1:443".parse().unwrap();
         let cert = aioduct_test_server::tls::generate_self_signed(&["a.example", "b.example"]);
-        let tls = Arc::new(crate::tls::RustlsConnector::with_extra_roots(&[
-            crate::tls::Certificate::from_der(cert.cert_der.to_vec()),
-        ]));
+        let tls =
+            crate::tls::RustlsConnector::with_extra_roots(&[crate::tls::Certificate::from_der(
+                cert.cert_der.to_vec(),
+            )]);
         let admission = |target: &PoolKey| {
             std::future::ready(AliasResolution::Resolved(Box::new(AliasAdmission {
                 target: target.clone(),
@@ -1404,7 +1409,7 @@ mod tests {
         candidate.attach(&mut conn);
         conn.remote_addr = Some(addr);
         // The SAN index deliberately overstates what the certificate covers.
-        conn.sans = Arc::from(["wrong.example".to_owned(), "b.example".to_owned()]);
+        conn.sans = Box::from(["wrong.example".to_owned(), "b.example".to_owned()]);
         conn.peer_chain = Some(Arc::from([cert.cert_der]));
         let notify = tokio::spawn(pool.track_exchanges(&owner, &mut conn, true));
         let first = conn.take_active_stream_permit();
@@ -1442,7 +1447,7 @@ mod tests {
         assert!(futures_util::poll!(&mut next).is_pending());
         drop(valid_dial);
         assert!(matches!(next.await.unwrap(), Some(TcpAdmission::Dial(..))));
-        assert_eq!(Arc::strong_count(&tls), 1);
+        assert_eq!(Arc::strong_count(tls.config()), 1);
         notify.abort();
     }
 
@@ -1538,7 +1543,7 @@ mod tests {
         let ip_pool = ConnectionPool::<BoxBodySend>::new();
         let mut ip_conn = super::super::tests_tokio::make_h2_conn().await;
         ip_conn.remote_addr = Some(addr);
-        ip_conn.sans = Arc::from(["*.0.0.1".to_owned()]);
+        ip_conn.sans = Box::from(["*.0.0.1".to_owned()]);
         ip_pool.checkin(key("a.pool.test"), ip_conn);
         assert!(
             ip_pool

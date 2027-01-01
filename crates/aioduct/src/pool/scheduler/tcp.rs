@@ -132,7 +132,13 @@ impl<T> Scheduler<T> {
     }
 
     pub(in crate::pool) fn latest_ticket(&self) -> Arc<AtomicU64> {
-        self.lock_state().latest_ticket.clone()
+        let mut state = self.lock_state();
+        let current = state.latest_ticket_value;
+        Arc::clone(
+            state
+                .latest_ticket
+                .get_or_insert_with(|| Arc::new(AtomicU64::new(current))),
+        )
     }
 }
 

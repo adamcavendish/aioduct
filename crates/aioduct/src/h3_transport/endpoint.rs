@@ -231,7 +231,7 @@ impl SharedEndpoints {
         runtime: Arc<dyn QuicRuntime>,
         config: &quinn_proto::ClientConfig,
         bind: UdpBindOptions<'_>,
-        socket_factory: Option<&Arc<dyn H3UdpSocketFactory>>,
+        socket_factory: Option<&dyn H3UdpSocketFactory>,
         max_field_section_size: u64,
         sni_enabled: bool,
     ) -> io::Result<Self> {
@@ -538,7 +538,7 @@ impl LocalSharedEndpoints {
         runtime: Rc<dyn LocalQuicRuntime>,
         config: &quinn_proto::ClientConfig,
         bind: UdpBindOptions<'_>,
-        socket_factory: Option<&Arc<dyn H3UdpSocketFactory>>,
+        socket_factory: Option<&dyn H3UdpSocketFactory>,
         max_field_section_size: u64,
         sni_enabled: bool,
     ) -> io::Result<Self> {

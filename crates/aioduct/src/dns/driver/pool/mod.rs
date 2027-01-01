@@ -67,8 +67,6 @@ use std::sync::Arc;
 #[cfg(feature = "tokio")]
 use std::sync::Weak;
 #[cfg(feature = "compio")]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "compio")]
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
@@ -1242,12 +1240,10 @@ type TokioBucketsMap = HashMap<tokio::runtime::Id, Arc<Mutex<RuntimeBucket<Tokio
 ///
 /// Always `Send + Sync + 'static`: holds runtime-isolated buckets for `Send`
 /// transports and coordinates `!Send` `CompioRuntime` thread-local cleanup via
-/// `resolver_id`, `closed`, and `shutdown`.
+/// `resolver_id` and `shutdown`.
 pub(crate) struct DnsConnPool {
     #[cfg(feature = "compio")]
     resolver_id: u64,
-    #[cfg(feature = "compio")]
-    closed: Arc<AtomicBool>,
     #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
     shutdown: Arc<ShutdownSignal>,
     config: DnsPoolConfig,
@@ -1268,8 +1264,6 @@ impl DnsConnPool {
         Self {
             #[cfg(feature = "compio")]
             resolver_id: next_pool_id(),
-            #[cfg(feature = "compio")]
-            closed: Arc::new(AtomicBool::new(false)),
             #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
             shutdown: Arc::new(ShutdownSignal::new()),
             config,
@@ -1352,8 +1346,6 @@ impl DnsConnPool {
 
 impl Drop for DnsConnPool {
     fn drop(&mut self) {
-        #[cfg(feature = "compio")]
-        self.closed.store(true, Ordering::Release);
         #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
         self.shutdown.trigger();
         #[cfg(feature = "tokio")]
@@ -1376,7 +1368,7 @@ impl Drop for DnsConnPool {
 #[cfg(feature = "compio")]
 struct CompioPoolEntry {
     resolver_id: u64,
-    resolver_closed: Arc<AtomicBool>,
+    shutdown: Arc<ShutdownSignal>,
     runtime_waker: Waker,
     bucket: Rc<RefCell<RuntimeBucket<CompioStream>>>,
 }
@@ -1396,7 +1388,7 @@ fn compio_bucket(pool: &DnsConnPool) -> Option<Rc<RefCell<RuntimeBucket<CompioSt
         let mut pruned = Vec::new();
         let mut idx = 0;
         while idx < entries.len() {
-            if entries[idx].resolver_closed.load(Ordering::Acquire) {
+            if entries[idx].shutdown.is_triggered() {
                 pruned.push(entries.swap_remove(idx));
             } else {
                 idx += 1;
@@ -1411,7 +1403,7 @@ fn compio_bucket(pool: &DnsConnPool) -> Option<Rc<RefCell<RuntimeBucket<CompioSt
         let fresh = Rc::new(RefCell::new(RuntimeBucket::new()));
         entries.push(CompioPoolEntry {
             resolver_id,
-            resolver_closed: Arc::clone(&pool.closed),
+            shutdown: Arc::clone(&pool.shutdown),
             runtime_waker: current_waker.clone(),
             bucket: Rc::clone(&fresh),
         });

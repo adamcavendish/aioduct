@@ -646,7 +646,7 @@ fn compio_h3_custom_udp_socket_factory_shared_and_exclusive() {
         )]))
         .http3(true)
         .http3_config(loopback_quic_config())
-        .h3_udp_socket_factory(Arc::clone(&shared_factory) as Arc<dyn H3UdpSocketFactory>)
+        .h3_udp_socket_factory(Arc::clone(&shared_factory))
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -661,7 +661,7 @@ fn compio_h3_custom_udp_socket_factory_shared_and_exclusive() {
         .http3_config(loopback_quic_config())
         .pool_max_connections_per_key(1)
         .resolve("localhost", addr)
-        .h3_udp_socket_factory(Arc::clone(&exclusive_factory) as Arc<dyn H3UdpSocketFactory>)
+        .h3_udp_socket_factory(Arc::clone(&exclusive_factory))
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();

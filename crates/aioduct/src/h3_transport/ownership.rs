@@ -56,8 +56,9 @@ impl RequestOwners {
                     id,
                 });
             }
-            let erased: Arc<dyn Revoke> = record.clone();
-            registry.owners.insert(id, Arc::downgrade(&erased));
+            registry
+                .owners
+                .insert(id, Arc::downgrade(&record) as Weak<dyn Revoke>);
             registry.cause.clone()
         };
         // A racing/late registration is destroyed outside the registry lock.
@@ -399,9 +400,7 @@ pub(super) struct OpeningInit {
     pub(super) driver: crate::quic::driver_state::Driver,
     pub(super) lease: Option<Arc<crate::pool::H3Lease>>,
     pub(super) retry: Option<crate::client::RetryDispatch>,
-    pub(super) submitted_stream_id: Arc<std::sync::atomic::AtomicU64>,
     pub(super) write_progress: super::connection::WriteProgress,
-    pub(super) headers_write_started: Arc<std::sync::atomic::AtomicBool>,
     pub(super) connection_owner: Sender,
 }
 
@@ -477,9 +476,7 @@ impl<B> OpeningEntry<B> {
                     let driver = init.driver;
                     let lease = init.lease;
                     let retry = init.retry;
-                    let submitted_stream_id = init.submitted_stream_id;
                     let write_progress = init.write_progress;
-                    let headers_write_started = init.headers_write_started;
                     let connection_owner = init.connection_owner;
                     let open = Box::pin(async move {
                         let opened = match super::lifecycle::until_driver_ends(
@@ -487,11 +484,9 @@ impl<B> OpeningEntry<B> {
                             sender.open_request(
                                 wire_frame,
                                 method,
-                                lease.clone(),
+                                lease.as_deref(),
                                 retry,
-                                Some(submitted_stream_id),
                                 Some(write_progress),
-                                Some(headers_write_started),
                             ),
                         )
                         .await
@@ -499,7 +494,7 @@ impl<B> OpeningEntry<B> {
                             Ok(Ok(opened)) => opened,
                             Ok(Err(rejection)) => return Err(rejection.into_error()),
                             Err(outcome) => {
-                                let cause = sender.resolve_driver_termination(outcome);
+                                let cause = sender.resolve_driver_termination(&outcome);
                                 return Err(AioductError::HttpProtocol(cause));
                             }
                         };

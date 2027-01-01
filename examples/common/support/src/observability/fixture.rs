@@ -13,9 +13,14 @@ use std::sync::{
 use std::thread;
 use std::time::Duration;
 
+struct FixtureState {
+    stop: AtomicBool,
+    retry_count: AtomicUsize,
+}
+
 pub struct FixtureServer {
     address: SocketAddr,
-    stop: Arc<AtomicBool>,
+    state: Arc<FixtureState>,
 }
 
 struct Request {
@@ -29,21 +34,22 @@ impl FixtureServer {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let retry_count = Arc::new(AtomicUsize::new(0));
+        let state = Arc::new(FixtureState {
+            stop: AtomicBool::new(false),
+            retry_count: AtomicUsize::new(0),
+        });
+        let thread_state = Arc::clone(&state);
 
         thread::Builder::new()
             .name("aioduct-observability-fixture".to_owned())
             .spawn(move || {
-                while !thread_stop.load(Ordering::Relaxed) {
+                while !thread_state.stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let stop = Arc::clone(&thread_stop);
-                            let retry_count = Arc::clone(&retry_count);
+                            let state = Arc::clone(&thread_state);
                             let _ = thread::Builder::new()
                                 .name("aioduct-observability-connection".to_owned())
-                                .spawn(move || serve_connection(stream, stop, retry_count));
+                                .spawn(move || serve_connection(stream, state));
                         }
                         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(2));
@@ -53,7 +59,7 @@ impl FixtureServer {
                 }
             })?;
 
-        Ok(Self { address, stop })
+        Ok(Self { address, state })
     }
 
     pub fn url(&self, path: &str) -> String {
@@ -63,7 +69,7 @@ impl FixtureServer {
 
 impl Drop for FixtureServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.state.stop.store(true, Ordering::Relaxed);
         // Wake the non-blocking accept loop. The connection is immediately
         // closed; active connection threads observe `stop` through their
         // short read timeout.
@@ -71,13 +77,13 @@ impl Drop for FixtureServer {
     }
 }
 
-fn serve_connection(mut stream: TcpStream, stop: Arc<AtomicBool>, retry_count: Arc<AtomicUsize>) {
+fn serve_connection(mut stream: TcpStream, state: Arc<FixtureState>) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let mut pending = Vec::new();
 
     loop {
-        let request = match read_request(&mut stream, &mut pending, &stop) {
+        let request = match read_request(&mut stream, &mut pending, &state.stop) {
             Ok(Some(request)) => request,
             Ok(None) | Err(_) => return,
         };
@@ -95,7 +101,7 @@ fn serve_connection(mut stream: TcpStream, stop: Arc<AtomicBool>, retry_count: A
             {
                 return;
             }
-            echo_channel(&mut stream, pending, &stop);
+            echo_channel(&mut stream, pending, &state.stop);
             return;
         }
 
@@ -111,7 +117,7 @@ fn serve_connection(mut stream: TcpStream, stop: Arc<AtomicBool>, retry_count: A
             {
                 return;
             }
-            echo_channel(&mut stream, pending, &stop);
+            echo_channel(&mut stream, pending, &state.stop);
             return;
         }
 
@@ -129,7 +135,7 @@ fn serve_connection(mut stream: TcpStream, stop: Arc<AtomicBool>, retry_count: A
                 }
             }
             "/retry" => {
-                let first = retry_count.fetch_add(1, Ordering::SeqCst) == 0;
+                let first = state.retry_count.fetch_add(1, Ordering::SeqCst) == 0;
                 let (status, body) = if first {
                     ("503 Service Unavailable", b"retry once".as_slice())
                 } else {
@@ -143,7 +149,7 @@ fn serve_connection(mut stream: TcpStream, stop: Arc<AtomicBool>, retry_count: A
                 let body_len = content_length(&request).unwrap_or(0);
                 if body_len > pending.len() {
                     let mut body = vec![0; body_len - pending.len()];
-                    if read_exact_with_stop(&mut stream, &mut body, &stop).is_err() {
+                    if read_exact_with_stop(&mut stream, &mut body, &state.stop).is_err() {
                         return;
                     }
                 }
@@ -154,7 +160,7 @@ fn serve_connection(mut stream: TcpStream, stop: Arc<AtomicBool>, retry_count: A
                 }
             }
             "/hang" => {
-                while !stop.load(Ordering::Relaxed) {
+                while !state.stop.load(Ordering::Relaxed) {
                     thread::sleep(Duration::from_millis(10));
                 }
                 return;

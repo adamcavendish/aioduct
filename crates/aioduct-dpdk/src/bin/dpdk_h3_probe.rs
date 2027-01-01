@@ -545,9 +545,15 @@ fn collect_neighbors(args: &Args) -> Result<Vec<(Ipv4Addr, MacAddr)>, String> {
     Ok(neighbors)
 }
 
-fn spawn_endpoint_close_watcher(endpoint: Endpoint, done: Arc<AtomicBool>) {
+#[derive(Default)]
+struct ServerState {
+    done: AtomicBool,
+    served_reqs: AtomicU64,
+}
+
+fn spawn_endpoint_close_watcher(endpoint: Endpoint, state: Arc<ServerState>) {
     tokio::spawn(async move {
-        while !done.load(Ordering::Acquire) {
+        while !state.done.load(Ordering::Acquire) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -559,17 +565,15 @@ async fn serve_h3_endpoint(
     endpoint: Endpoint,
     verify: bool,
     expected_pattern: Bytes,
-    served_reqs: Arc<AtomicU64>,
+    state: Arc<ServerState>,
     expected_reqs: Option<u64>,
-    done: Arc<AtomicBool>,
     tag: &'static str,
 ) {
-    while !done.load(Ordering::Acquire) {
+    while !state.done.load(Ordering::Acquire) {
         let Some(incoming) = endpoint.accept().await else {
             break;
         };
-        let served = Arc::clone(&served_reqs);
-        let done_flag = Arc::clone(&done);
+        let state = Arc::clone(&state);
         let pat = expected_pattern.clone();
         tokio::spawn(async move {
             let Ok(conn) = incoming.await else {
@@ -579,8 +583,7 @@ async fn serve_h3_endpoint(
                 return;
             };
             while let Ok(Some(resolver)) = h3_conn.accept().await {
-                let served = Arc::clone(&served);
-                let done_flag = Arc::clone(&done_flag);
+                let state = Arc::clone(&state);
                 let pat = pat.clone();
                 tokio::spawn(async move {
                     let Ok((_req, mut stream)) = resolver.resolve_request().await else {
@@ -623,11 +626,11 @@ async fn serve_h3_endpoint(
                     {
                         return;
                     }
-                    let count = served.fetch_add(1, Ordering::AcqRel) + 1;
+                    let count = state.served_reqs.fetch_add(1, Ordering::AcqRel) + 1;
                     if let Some(target) = expected_reqs
                         && count >= target
                     {
-                        done_flag.store(true, Ordering::Release);
+                        state.done.store(true, Ordering::Release);
                     }
                 });
             }
@@ -650,8 +653,7 @@ fn run_server(args: Args) -> Result<(), String> {
         PollMode::default()
     };
 
-    let done = Arc::new(AtomicBool::new(false));
-    let served_reqs = Arc::new(AtomicU64::new(0));
+    let server_state = Arc::new(ServerState::default());
     let expected_pattern = build_pattern_chunk(args.chunk_kb * 1024);
     let mut workers = Vec::with_capacity(args.workers);
     let mut threads = Vec::with_capacity(args.workers);
@@ -685,8 +687,7 @@ fn run_server(args: Args) -> Result<(), String> {
             .map_err(|e| format!("bind server port {listen_port}: {e}"))?;
 
         let cfg_clone = server_cfg.clone();
-        let served_clone = Arc::clone(&served_reqs);
-        let done_clone = Arc::clone(&done);
+        let state_clone = Arc::clone(&server_state);
         let expected = args.server_expected_reqs;
         let verify = args.verify;
         let pat_clone = expected_pattern.clone();
@@ -707,17 +708,8 @@ fn run_server(args: Args) -> Result<(), String> {
                         return;
                     };
                     let raw = ep.into_inner();
-                    spawn_endpoint_close_watcher(raw.clone(), Arc::clone(&done_clone));
-                    serve_h3_endpoint(
-                        raw,
-                        verify,
-                        pat_clone,
-                        served_clone,
-                        expected,
-                        done_clone,
-                        "dpdk",
-                    )
-                    .await;
+                    spawn_endpoint_close_watcher(raw.clone(), Arc::clone(&state_clone));
+                    serve_h3_endpoint(raw, verify, pat_clone, state_clone, expected, "dpdk").await;
                 });
             })
             .map_err(|e| format!("spawn app thread: {e}"))?;
@@ -729,8 +721,7 @@ fn run_server(args: Args) -> Result<(), String> {
     // Optional kernel H3 fallback server in the same process.
     let kernel_thread = if let Some(kport) = args.kernel_fallback_port {
         let cfg_clone = server_cfg;
-        let done_clone = Arc::clone(&done);
-        let served_clone = Arc::clone(&served_reqs);
+        let state_clone = Arc::clone(&server_state);
         let expected = args.server_expected_reqs;
         let verify = args.verify;
         let bind_ip = args.local_ip;
@@ -758,17 +749,9 @@ fn run_server(args: Args) -> Result<(), String> {
                         ) else {
                             return;
                         };
-                        spawn_endpoint_close_watcher(raw.clone(), Arc::clone(&done_clone));
-                        serve_h3_endpoint(
-                            raw,
-                            verify,
-                            pat_clone,
-                            served_clone,
-                            expected,
-                            done_clone,
-                            "kernel",
-                        )
-                        .await;
+                        spawn_endpoint_close_watcher(raw.clone(), Arc::clone(&state_clone));
+                        serve_h3_endpoint(raw, verify, pat_clone, state_clone, expected, "kernel")
+                            .await;
                     });
                 })
                 .map_err(|e| format!("spawn kernel server: {e}"))?,
@@ -802,7 +785,7 @@ fn run_server(args: Args) -> Result<(), String> {
         let stats = port.stats().map_err(|e| e.to_string())?;
         println!(
             "SERVER_STATS served={} ipackets={} opackets={} ibytes={} obytes={} imissed={} ierrors={} oerrors={} rx_nombuf={} mempool_avail={} mempool_in_use={} active_flows={}",
-            served_reqs.load(Ordering::Acquire),
+            server_state.served_reqs.load(Ordering::Acquire),
             stats.ipackets,
             stats.opackets,
             stats.ibytes,
@@ -962,7 +945,7 @@ fn run_client(args: Args) -> Result<(), String> {
                     .build()
                     .map_err(|e| format!("tokio rt: {e}"))?;
                 rt.block_on(async move {
-                    let factory = Arc::new(HybridH3SocketFactory::new(binder, vec![dpdk_cidr]));
+                    let factory = HybridH3SocketFactory::new(binder, vec![dpdk_cidr]);
                     let h3_cfg = Http3Config::new()
                         .stream_receive_window(32 * 1024 * 1024)
                         .receive_window(64 * 1024 * 1024)
@@ -1137,8 +1120,7 @@ fn run_client(args: Args) -> Result<(), String> {
 
 fn run_kernel_server(args: Args) -> Result<(), String> {
     let server_cfg = make_server_config(&args)?;
-    let done = Arc::new(AtomicBool::new(false));
-    let served_reqs = Arc::new(AtomicU64::new(0));
+    let server_state = Arc::new(ServerState::default());
     let expected_pattern = build_pattern_chunk(args.chunk_kb * 1024);
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1154,21 +1136,20 @@ fn run_kernel_server(args: Args) -> Result<(), String> {
             Arc::new(TokioServerRuntime),
         )
         .map_err(|e| format!("kernel endpoint: {e}"))?;
-        spawn_endpoint_close_watcher(raw.clone(), Arc::clone(&done));
+        spawn_endpoint_close_watcher(raw.clone(), Arc::clone(&server_state));
         println!("KERNEL_READY addr={}:{}", args.local_ip, args.base_port);
         serve_h3_endpoint(
             raw,
             args.verify,
             expected_pattern,
-            Arc::clone(&served_reqs),
+            Arc::clone(&server_state),
             args.server_expected_reqs,
-            done,
             "kernel",
         )
         .await;
         println!(
             "KERNEL_SERVER_STATS served={}",
-            served_reqs.load(Ordering::Acquire)
+            server_state.served_reqs.load(Ordering::Acquire)
         );
         Ok(())
     })

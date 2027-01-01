@@ -31,8 +31,8 @@ use super::tui_common::{
     worker_status_color,
 };
 use super::tui_state::{
-    DownloadEvent, EventSeverity, SharedEventLog, SharedWorkerStates, WorkerState, WorkerStatus,
-    display_worker_id, format_duration_compact,
+    DownloadEvent, EventLog, EventSeverity, SharedEventLog, SharedWorkerStates, WorkerState,
+    WorkerStates, WorkerStatus, display_worker_id, format_duration_compact,
 };
 
 mod actions;
@@ -72,7 +72,7 @@ pub struct PieceGridTarget {
     pub created_at: String,
     pub resume_skipped_pieces: u32,
     pub allocation: &'static str,
-    pub checksum_status: super::checksum::SharedChecksumStatus,
+    pub checksum_status: String,
 }
 
 pub struct PieceGrid {
@@ -189,7 +189,7 @@ impl AppState {
         }
     }
 
-    fn update_worker_speeds(&mut self, worker_states: &SharedWorkerStates) {
+    fn update_worker_speeds(&mut self, worker_states: &WorkerStates) {
         let elapsed = self.worker_speed_time.elapsed();
         if elapsed < Duration::from_millis(500) {
             return;
@@ -629,10 +629,7 @@ fn focus_label(active_tab: usize, focus_index: usize) -> &'static str {
     }
 }
 
-fn selected_worker_piece(
-    worker_states: &SharedWorkerStates,
-    selected_worker: usize,
-) -> Option<u32> {
+fn selected_worker_piece(worker_states: &WorkerStates, selected_worker: usize) -> Option<u32> {
     worker_states
         .lock()
         .unwrap()
@@ -641,7 +638,7 @@ fn selected_worker_piece(
         .and_then(|worker| worker.current_piece)
 }
 
-fn active_worker_piece(worker_states: &SharedWorkerStates) -> Option<u32> {
+fn active_worker_piece(worker_states: &WorkerStates) -> Option<u32> {
     worker_states
         .lock()
         .unwrap()
@@ -652,7 +649,7 @@ fn active_worker_piece(worker_states: &SharedWorkerStates) -> Option<u32> {
         .and_then(|worker| worker.current_piece)
 }
 
-fn worker_order(worker_states: &SharedWorkerStates, sort_by_id: bool) -> Vec<usize> {
+fn worker_order(worker_states: &WorkerStates, sort_by_id: bool) -> Vec<usize> {
     let workers = worker_states.lock().unwrap();
     let mut ordered: Vec<&super::tui_state::WorkerState> = workers.iter().collect();
     if sort_by_id {
@@ -675,7 +672,7 @@ fn worker_sort_key(status: WorkerStatus, id: usize) -> (u8, usize) {
 
 fn sync_worker_selection(
     selected_worker: &mut usize,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
     sort_by_id: bool,
 ) {
     let ordered = worker_order(worker_states, sort_by_id);
@@ -688,7 +685,7 @@ fn sync_worker_selection(
 
 fn move_worker_selection(
     selected_worker: &mut usize,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
     sort_by_id: bool,
     delta: isize,
 ) {
@@ -707,7 +704,7 @@ fn move_worker_selection(
 
 fn select_worker_edge(
     selected_worker: &mut usize,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
     sort_by_id: bool,
     bottom: bool,
 ) {
@@ -731,7 +728,7 @@ fn eta_label(downloaded: u64, total: u64, speed_bps: f64) -> String {
     super::tui_common::format_eta((total - downloaded) as f64 / speed_bps)
 }
 
-fn tab_alerts(data: &FrameData, worker_states: &SharedWorkerStates) -> (bool, bool) {
+fn tab_alerts(data: &FrameData, worker_states: &WorkerStates) -> (bool, bool) {
     let has_failures = data
         .pieces
         .iter()

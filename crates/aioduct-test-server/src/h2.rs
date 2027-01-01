@@ -2,7 +2,6 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
@@ -131,11 +130,11 @@ pub async fn h2_goaway_after(n: usize) -> (SocketAddr, ConnectionCounter) {
             };
             counter2.inc_connections();
             let io = crate::TokioIo::new(stream);
-            let request_count = Arc::new(AtomicUsize::new(0));
             let counter3 = counter2.clone();
             let target = n;
             tokio::spawn(async move {
-                let req_count = request_count.clone();
+                let request_count = AtomicUsize::new(0);
+                let req_count = &request_count;
                 let conn = hyper::server::conn::http2::Builder::new(TokioExec).serve_connection(
                     io,
                     service_fn(move |_req| {

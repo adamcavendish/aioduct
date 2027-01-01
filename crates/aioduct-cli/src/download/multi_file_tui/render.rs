@@ -7,8 +7,8 @@ pub(super) fn draw_multi_ui(
     data: &MultiFrameData,
     app: &AppState,
     scheduler: &GlobalScheduler,
-    worker_states: &SharedWorkerStates,
-    events: &SharedEventLog,
+    worker_states: &WorkerStates,
+    events: &EventLog,
 ) {
     let area = f.area();
     if area.width < 60 || area.height < 16 {
@@ -51,7 +51,7 @@ fn draw_header(
     area: Rect,
     data: &MultiFrameData,
     app: &AppState,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
 ) {
     let pct = if data.total_size > 0 {
         data.total_downloaded as f64 / data.total_size as f64
@@ -238,7 +238,7 @@ fn focus_label(active_tab: usize, focus_index: usize) -> &'static str {
 }
 
 pub(super) fn selected_worker_piece(
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
     selected_worker: usize,
 ) -> Option<(Option<FileId>, u32)> {
     worker_states
@@ -250,9 +250,7 @@ pub(super) fn selected_worker_piece(
         .or_else(|| active_worker_piece(worker_states))
 }
 
-pub(super) fn active_worker_piece(
-    worker_states: &SharedWorkerStates,
-) -> Option<(Option<FileId>, u32)> {
+pub(super) fn active_worker_piece(worker_states: &WorkerStates) -> Option<(Option<FileId>, u32)> {
     worker_states
         .lock()
         .unwrap()
@@ -263,7 +261,7 @@ pub(super) fn active_worker_piece(
         .and_then(|worker| worker.current_piece.map(|piece| (worker.file_id, piece)))
 }
 
-fn worker_order(worker_states: &SharedWorkerStates, sort_by_id: bool) -> Vec<usize> {
+fn worker_order(worker_states: &WorkerStates, sort_by_id: bool) -> Vec<usize> {
     let workers = worker_states.lock().unwrap();
     let mut ordered: Vec<&WorkerState> = workers.iter().collect();
     if sort_by_id {
@@ -286,7 +284,7 @@ fn worker_sort_key(status: WorkerStatus, id: usize) -> (u8, usize) {
 
 pub(super) fn sync_worker_selection(
     selected_worker: &mut usize,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
     sort_by_id: bool,
 ) {
     let ordered = worker_order(worker_states, sort_by_id);
@@ -299,7 +297,7 @@ pub(super) fn sync_worker_selection(
 
 pub(super) fn move_worker_selection(
     selected_worker: &mut usize,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
     sort_by_id: bool,
     delta: isize,
 ) {
@@ -318,7 +316,7 @@ pub(super) fn move_worker_selection(
 
 pub(super) fn select_worker_edge(
     selected_worker: &mut usize,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
     sort_by_id: bool,
     bottom: bool,
 ) {
@@ -342,7 +340,7 @@ fn eta_label(downloaded: u64, total: u64, speed_bps: f64) -> String {
     crate::download::tui_common::format_eta((total - downloaded) as f64 / speed_bps)
 }
 
-fn tab_alerts(data: &MultiFrameData, worker_states: Option<&SharedWorkerStates>) -> (bool, bool) {
+fn tab_alerts(data: &MultiFrameData, worker_states: Option<&WorkerStates>) -> (bool, bool) {
     let has_failures = data
         .files
         .iter()
@@ -359,10 +357,7 @@ fn tab_alerts(data: &MultiFrameData, worker_states: Option<&SharedWorkerStates>)
     (has_failures, has_retries)
 }
 
-fn tab_alerts_from_workers(
-    data: &MultiFrameData,
-    worker_states: &SharedWorkerStates,
-) -> (bool, bool) {
+fn tab_alerts_from_workers(data: &MultiFrameData, worker_states: &WorkerStates) -> (bool, bool) {
     tab_alerts(data, Some(worker_states))
 }
 
@@ -380,8 +375,8 @@ fn draw_queue_tab(
     area: Rect,
     data: &MultiFrameData,
     app: &AppState,
-    worker_states: &SharedWorkerStates,
-    events: &SharedEventLog,
+    worker_states: &WorkerStates,
+    events: &EventLog,
 ) {
     if area.height == 0 || data.files.is_empty() {
         return;
@@ -567,8 +562,8 @@ fn draw_file_tab(
     area: Rect,
     data: &MultiFrameData,
     app: &AppState,
-    worker_states: &SharedWorkerStates,
-    events: &SharedEventLog,
+    worker_states: &WorkerStates,
+    events: &EventLog,
 ) {
     let Some(file) = selected_file(data, app) else {
         f.render_widget(Paragraph::new("No file selected"), area);
@@ -729,12 +724,7 @@ fn draw_file_tab(
     draw_event_tail(f, footer[1], events, "Last event");
 }
 
-fn draw_selected_workers(
-    f: &mut Frame,
-    area: Rect,
-    file_id: FileId,
-    worker_states: &SharedWorkerStates,
-) {
+fn draw_selected_workers(f: &mut Frame, area: Rect, file_id: FileId, worker_states: &WorkerStates) {
     let workers = worker_states.lock().unwrap();
     let mut lines = Vec::new();
     for worker in workers.iter().filter(|w| w.file_id == Some(file_id)) {
@@ -782,7 +772,7 @@ fn draw_pieces_tab(
     data: &MultiFrameData,
     app: &AppState,
     scheduler: &GlobalScheduler,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
 ) {
     let file_id = data.files.get(app.selected_file).map(|f| f.id);
     let Some(file_id) = file_id else {
@@ -887,7 +877,7 @@ fn draw_piece_detail_panel(
     file: &FileSnapshot,
     pieces: &[PieceSnapshot],
     selected_piece: Option<u32>,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
 ) {
     let workers = worker_states.lock().unwrap();
     let active = workers.iter().find_map(|w| {
@@ -1025,7 +1015,7 @@ fn draw_workers_tab(
     f: &mut Frame,
     area: Rect,
     data: &MultiFrameData,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
     app: &AppState,
 ) {
     let block = Block::default()
@@ -1259,7 +1249,7 @@ fn draw_events_tab(
     area: Rect,
     data: &MultiFrameData,
     app: &AppState,
-    events: &SharedEventLog,
+    events: &EventLog,
 ) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -1404,7 +1394,7 @@ fn draw_events_tab(
 
 // ─── Summary Tab ────────────────────────────────────────────────────────────
 
-fn draw_summary_tab(f: &mut Frame, area: Rect, data: &MultiFrameData, events: &SharedEventLog) {
+fn draw_summary_tab(f: &mut Frame, area: Rect, data: &MultiFrameData, events: &EventLog) {
     let failed = data
         .files
         .iter()
@@ -1557,12 +1547,7 @@ fn progress_bar(pct: f64, width: usize) -> String {
     )
 }
 
-fn draw_worker_strip(
-    f: &mut Frame,
-    area: Rect,
-    worker_states: &SharedWorkerStates,
-    app: &AppState,
-) {
+fn draw_worker_strip(f: &mut Frame, area: Rect, worker_states: &WorkerStates, app: &AppState) {
     let workers = worker_states.lock().unwrap();
     let mut spans = Vec::new();
     for (idx, worker) in workers
@@ -1608,7 +1593,7 @@ fn draw_worker_strip(
     f.render_widget(Paragraph::new(Line::from(spans)).block(block), area);
 }
 
-fn draw_event_tail(f: &mut Frame, area: Rect, events: &SharedEventLog, title: &'static str) {
+fn draw_event_tail(f: &mut Frame, area: Rect, events: &EventLog, title: &'static str) {
     let events_lock = events.lock().unwrap();
     let raw_lines: Vec<String> = events_lock
         .iter()

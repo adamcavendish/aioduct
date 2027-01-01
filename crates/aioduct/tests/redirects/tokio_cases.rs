@@ -218,7 +218,7 @@ async fn test_redirect_referer_not_set_by_default() {
     let body = resp.text().await.unwrap();
     assert_eq!(body, "has_referer=false");
 }
-// Verify redirect limited boundary: Limited(3) stops at exactly 3 hops.
+// Verify redirect limited boundary: RedirectPolicy::limited(3) stops at exactly 3 hops.
 #[tokio::test]
 async fn redirect_limited_exact_boundary() {
     let (addr, _) = h1_server_with(|req| async move {
@@ -256,7 +256,7 @@ async fn redirect_limited_exact_boundary() {
     .await;
 
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .redirect_policy(aioduct::RedirectPolicy::Limited(3))
+        .redirect_policy(aioduct::RedirectPolicy::limited(3))
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -273,7 +273,7 @@ async fn redirect_limited_exact_boundary() {
                 let body = resp.text().await.unwrap();
                 if body == "final" {
                     panic!(
-                        "BUG: Limited(3) followed 4 redirects to reach /final. \
+                        "BUG: RedirectPolicy::limited(3) followed 4 redirects to reach /final. \
                          Expected to stop after 3."
                     );
                 }
@@ -287,9 +287,9 @@ async fn redirect_limited_exact_boundary() {
         }
     }
 
-    // Limited(4) should succeed (exactly 4 redirects to reach /final)
+    // RedirectPolicy::limited(4) should succeed (exactly 4 redirects to reach /final)
     let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
-        .redirect_policy(aioduct::RedirectPolicy::Limited(4))
+        .redirect_policy(aioduct::RedirectPolicy::limited(4))
         .timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -301,7 +301,11 @@ async fn redirect_limited_exact_boundary() {
         .await
         .unwrap();
 
-    assert_eq!(resp.status(), 200, "Limited(4) should reach /final");
+    assert_eq!(
+        resp.status(),
+        200,
+        "RedirectPolicy::limited(4) should reach /final"
+    );
     let body = resp.text().await.unwrap();
     assert_eq!(body, "final", "Limited(4) should reach the final page");
 }

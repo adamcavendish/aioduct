@@ -18,18 +18,22 @@ use super::{
 };
 use crate::core::time::MonoTime;
 
+struct WasiHttpHostInner {
+    transport: Box<dyn WasiHostTransport>,
+    policy: ExactOriginPolicy,
+    deadline: Option<MonoTime>,
+}
+
 /// Host-side implementation of Wasmtime's WASI HTTP hooks.
 #[derive(Clone)]
 pub struct WasiHttpHost {
-    transport: Arc<dyn WasiHostTransport>,
-    policy: ExactOriginPolicy,
-    deadline: Option<MonoTime>,
+    inner: Arc<WasiHttpHostInner>,
 }
 
 impl std::fmt::Debug for WasiHttpHost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WasiHttpHost")
-            .field("policy", &self.policy)
+            .field("policy", &self.inner.policy)
             .finish_non_exhaustive()
     }
 }
@@ -46,13 +50,15 @@ impl WasiHttpHost {
         config: RequestOptions,
     ) -> Result<IncomingResponse, ErrorCode> {
         let (native_request, body_error_slot) = self.prepare_request(request)?;
+        let inner = &self.inner;
         // Wasmtime passes unset guest options through to the host hook.
         // Retain the ten-minute defaults previously applied by its P2 handler.
         let default_timeout = Duration::from_secs(600);
-        let total_timeout = match self.deadline {
+        let total_timeout = match inner.deadline {
             Some(deadline) => Some(
-                self.policy
-                    .deadline_remaining(deadline, self.transport.clock().now())?,
+                inner
+                    .policy
+                    .deadline_remaining(deadline, inner.transport.clock().now())?,
             ),
             None => None,
         };
@@ -61,8 +67,8 @@ impl WasiHttpHost {
             total_timeout.map_or(requested, |remaining| requested.min(remaining))
         };
         let options = HostForwardOptions {
-            upstream: self.policy.origin_uri.clone(),
-            deadline: self.deadline,
+            upstream: inner.policy.origin_uri.clone(),
+            deadline: inner.deadline,
             timeout: total_timeout,
             connect_timeout: cap(config.connect_timeout),
             first_byte_timeout: cap(config.first_byte_timeout),
@@ -70,45 +76,48 @@ impl WasiHttpHost {
             read_timeout: cap(config.between_bytes_timeout),
         };
 
-        let response = self
+        let response = inner
             .transport
             .forward_wasi_http(native_request, options)
             .await
             .map_err(|error| {
-                let expired = self
+                let expired = inner
                     .deadline
-                    .is_some_and(|deadline| self.transport.clock().now() >= deadline);
-                self.policy
+                    .is_some_and(|deadline| inner.transport.clock().now() >= deadline);
+                inner
+                    .policy
                     .map_forward_error(error, &body_error_slot, expired)
             })?;
         // Recheck the host deadline after receiving response headers so a
         // response arriving at or after `deadline` (including empty bodies or
         // channel handoffs) never bypasses host deadline enforcement.
-        if let Some(deadline) = self.deadline {
-            self.policy
-                .deadline_remaining(deadline, self.transport.clock().now())?;
+        if let Some(deadline) = inner.deadline {
+            inner
+                .policy
+                .deadline_remaining(deadline, inner.transport.clock().now())?;
         }
-        self.policy
+        inner
+            .policy
             .check_response_header_limit(response.response.headers())?;
 
         let worker = response.worker;
         let (parts, body) = response.response.into_parts();
         let mut body: HyperIncomingBody = body.map_err(map_aioduct_error).boxed_unsync();
 
-        if self.policy.body_limit.is_some() || self.policy.header_limit.is_some() {
+        if inner.policy.body_limit.is_some() || inner.policy.header_limit.is_some() {
             body = ResponseLimitBody::new_policy(
                 body,
-                self.policy.body_limit,
-                self.policy.header_limit,
-                self.policy.rejection_observer.clone(),
+                inner.policy.body_limit,
+                inner.policy.header_limit,
+                inner.policy.rejection_observer.clone(),
             )
             .boxed_unsync();
         }
-        if let Some(deadline) = self.deadline {
-            body = self.transport.apply_response_deadline(
+        if let Some(deadline) = inner.deadline {
+            body = inner.transport.apply_response_deadline(
                 body,
                 deadline,
-                self.policy.rejection_observer.clone(),
+                inner.policy.rejection_observer.clone(),
             );
         }
 
@@ -128,11 +137,11 @@ impl WasiHttpHost {
         ),
         ErrorCode,
     > {
-        self.policy.validate_origin(request.uri())?;
-        self.policy.check_request_headers(request.headers())?;
-        self.policy.check_request_header_limit(request.headers())?;
-        self.policy
-            .check_request_body_known_limit(request.headers(), request.body())?;
+        let policy = &self.inner.policy;
+        policy.validate_origin(request.uri())?;
+        policy.check_request_headers(request.headers())?;
+        policy.check_request_header_limit(request.headers())?;
+        policy.check_request_body_known_limit(request.headers(), request.body())?;
 
         let (mut parts, body) = request.into_parts();
         if parts.version == http::Version::HTTP_11 && !parts.headers.contains_key(HOST) {
@@ -144,15 +153,15 @@ impl WasiHttpHost {
                 .map_err(|_| ErrorCode::HttpRequestUriInvalid)?;
             parts.headers.insert(HOST, host);
         }
-        for name in self.policy.injected_headers.keys() {
+        for name in policy.injected_headers.keys() {
             if parts.headers.contains_key(name) {
-                return Err(self.policy.request_denied(RejectionReason::ProtectedHeader));
+                return Err(policy.request_denied(RejectionReason::ProtectedHeader));
             }
         }
-        for (name, value) in &self.policy.injected_headers {
+        for (name, value) in &policy.injected_headers {
             parts.headers.insert(name, value.clone());
         }
-        self.policy.check_request_header_limit(&parts.headers)?;
+        policy.check_request_header_limit(&parts.headers)?;
 
         let body_error_slot = RequestBodyErrorSlot::new();
         let body_slot_for_map = body_error_slot.clone();
@@ -161,8 +170,8 @@ impl WasiHttpHost {
         );
         body = Box::pin(RequestLimitBody::new_policy(
             body,
-            self.policy.body_limit,
-            &self.policy,
+            policy.body_limit,
+            policy,
             body_error_slot.clone(),
         ));
 
@@ -212,7 +221,7 @@ impl WasiHttpHooks for WasiHttpHost {
     }
 
     fn forbidden_header_filter(&mut self) -> ::wasmtime_wasi_http::ForbiddenHeaderFilter {
-        let policy = self.policy.clone();
+        let policy = self.inner.policy.clone();
         Arc::new(move |name| {
             policy.is_protected_request_header(name) || policy.is_denied_request_header(name)
         })
@@ -242,7 +251,7 @@ impl WasiHttpHostBuilder {
     where
         T: WasiHostTransport,
     {
-        self.transport = Some(TransportConfig::Built(Arc::new(transport)));
+        self.transport = Some(TransportConfig::Built(Box::new(transport)));
         self
     }
 
@@ -270,32 +279,34 @@ impl WasiHttpHostBuilder {
         let transport = match self.transport {
             Some(TransportConfig::Built(transport)) => transport,
             #[cfg(feature = "tokio")]
-            Some(TransportConfig::TokioBuilder(builder)) => Arc::new((*builder).build()?),
+            Some(TransportConfig::TokioBuilder(builder)) => Box::new((*builder).build()?),
             None => default_transport()?,
         };
         let deadline = policy
             .lifetime
             .map(|lifetime| transport.clock().now().saturating_add(lifetime));
         Ok(WasiHttpHost {
-            transport,
-            policy,
-            deadline,
+            inner: Arc::new(WasiHttpHostInner {
+                transport,
+                policy,
+                deadline,
+            }),
         })
     }
 }
 
 enum TransportConfig {
-    Built(Arc<dyn WasiHostTransport>),
+    Built(Box<dyn WasiHostTransport>),
     #[cfg(feature = "tokio")]
     TokioBuilder(Box<TokioTransportBuilder>),
 }
 
 #[cfg(feature = "tokio")]
-fn default_transport() -> Result<Arc<dyn WasiHostTransport>, crate::AioductError> {
-    Ok(Arc::new(crate::TokioClient::builder().build()?))
+fn default_transport() -> Result<Box<dyn WasiHostTransport>, crate::AioductError> {
+    Ok(Box::new(crate::TokioClient::builder().build()?))
 }
 
 #[cfg(not(feature = "tokio"))]
-fn default_transport() -> Result<Arc<dyn WasiHostTransport>, crate::AioductError> {
+fn default_transport() -> Result<Box<dyn WasiHostTransport>, crate::AioductError> {
     Err(WasiHostError::MissingTransport.into())
 }

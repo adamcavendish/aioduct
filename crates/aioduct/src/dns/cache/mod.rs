@@ -1780,9 +1780,9 @@ impl DnsCache {
 /// Synchronization remains private to this owner: lock guards never cross
 /// module boundaries or `.await` points.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(crate) struct SharedDnsCache {
-    inner: std::sync::Arc<parking_lot::Mutex<DnsCache>>,
+    inner: parking_lot::Mutex<DnsCache>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1803,9 +1803,7 @@ impl SharedDnsCache {
     /// `generation`.
     pub(crate) fn with_generation(config: DnsCacheConfig, generation: u64) -> Self {
         Self {
-            inner: std::sync::Arc::new(parking_lot::Mutex::new(DnsCache::with_generation(
-                config, generation,
-            ))),
+            inner: parking_lot::Mutex::new(DnsCache::with_generation(config, generation)),
         }
     }
 

@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use base64::engine::{Engine, general_purpose::STANDARD};
 use http::header::HeaderValue;
 
@@ -106,7 +104,7 @@ pub trait CredentialResolver: Send + Sync + 'static {
 /// This allows stacking platform-specific resolvers with fallbacks.
 #[derive(Default)]
 pub struct CompositeResolver {
-    resolvers: Vec<Arc<dyn CredentialResolver>>,
+    resolvers: Vec<Box<dyn CredentialResolver>>,
 }
 
 impl CompositeResolver {
@@ -119,7 +117,7 @@ impl CompositeResolver {
 
     /// Add a resolver to the chain. Resolvers are tried in the order they are added.
     pub fn push(mut self, resolver: impl CredentialResolver) -> Self {
-        self.resolvers.push(Arc::new(resolver));
+        self.resolvers.push(Box::new(resolver));
         self
     }
 }
@@ -240,6 +238,8 @@ pub(crate) mod fuzz_harness {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]

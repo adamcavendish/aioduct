@@ -58,7 +58,7 @@ async fn attach(
         active.established(&conn);
         return conn;
     }
-    conn.sans = Arc::from(["other.test".to_owned()]);
+    conn.sans = Box::from(["other.test".to_owned()]);
     let first = publish_sender(pool, key, conn);
     active.established(&first);
     first
@@ -403,16 +403,14 @@ async fn tokio_alias_credit_skips_an_owner_waiter_for_a_different_member() {
     let selected = member(1, 1);
     let addr = member(2, 2).address;
     let cert = generate_self_signed(&["service.test", "alias.test"]);
-    let tls = Arc::new(RustlsConnector::with_extra_roots(&[Certificate::from_der(
-        cert.cert_der.to_vec(),
-    )]));
+    let tls = RustlsConnector::with_extra_roots(&[Certificate::from_der(cert.cert_der.to_vec())]);
     let (dials, _active) = pool.reserve_tcp(&owner).unwrap();
     let (candidate, _ticket, _completion) = dials.start::<TokioRuntime>().await.unwrap();
     let mut conn = make_h2_conn().await;
     conn.task_group = Some(candidate.group());
     conn.remote_addr = Some(addr);
     assert!(candidate.attach(&mut conn));
-    conn.sans = Arc::from(["alias.test".to_owned()]);
+    conn.sans = Box::from(["alias.test".to_owned()]);
     conn.peer_chain = Some(Arc::from([cert.cert_der]));
     let _notify = tokio::spawn(pool.track_exchanges(&owner, &mut conn, true));
     let first = conn.take_active_stream_permit();

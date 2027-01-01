@@ -49,16 +49,8 @@ pub(super) async fn unsent_before_driver<R: RuntimePoll>(bidi_credit: u32) {
     .unwrap();
     let a = sender.clone();
     let mut started = Box::pin(async move {
-        a.open_request(
-            started_wire,
-            http::Method::POST,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
+        a.open_request(started_wire, http::Method::POST, None, None, None)
+            .await
     });
     assert!(futures_util::poll!(&mut started).is_pending());
     let (_send, mut recv) = within::<R, _>(peer.accept_bi()).await.unwrap();
@@ -80,16 +72,8 @@ pub(super) async fn unsent_before_driver<R: RuntimePoll>(bidi_credit: u32) {
     .unwrap();
     let b = sender.clone();
     let mut unsent = Box::pin(async move {
-        b.open_request(
-            unsent_wire,
-            http::Method::POST,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-        .await
+        b.open_request(unsent_wire, http::Method::POST, None, None, None)
+            .await
     });
     assert!(futures_util::poll!(&mut unsent).is_pending());
     // One credit parks B in open_bi. Two park it on the first HEADERS write.

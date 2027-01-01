@@ -19,7 +19,7 @@ use crate::response::Response;
 use crate::{AioductError, HttpProtocolError};
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use super::connection::H3RequestRecvStream;
+use super::connection::{H3RequestRecvStream, WriteProgress};
 use super::request::{H3Operation, h3_protocol_error};
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use super::request::{UploadControlGuard, prefer_driver_error};
@@ -98,8 +98,9 @@ impl ResponseOwners {
                     id,
                 });
             }
-            let erased: Arc<dyn Revoke> = record.clone();
-            registry.owners.insert(id, Arc::downgrade(&erased));
+            registry
+                .owners
+                .insert(id, Arc::downgrade(&record) as Weak<dyn Revoke>);
             registry.cause.clone()
         };
         if let Some(cause) = cause {
@@ -458,7 +459,7 @@ struct ReceiveBody {
     lifecycle: Arc<super::lifecycle::Lifecycle>,
     stream: H3RequestRecvStream,
     response: Option<futures_channel::oneshot::Sender<Result<http::Response<()>, AioductError>>>,
-    saw_interim: Arc<std::sync::atomic::AtomicBool>,
+    write_progress: WriteProgress,
     upload: Option<UploadControlGuard>,
     peeked: Option<Result<ResponseEvent, AioductError>>,
     complete: bool,
@@ -584,8 +585,7 @@ impl ReceiveBody {
         loop {
             match futures_util::ready!(self.stream.poll_next_event(cx)) {
                 Ok(Some(ResponseEvent::Interim(_))) => {
-                    self.saw_interim
-                        .store(true, std::sync::atomic::Ordering::Release);
+                    self.write_progress.mark_saw_interim();
                 }
                 Ok(Some(ResponseEvent::Head(head))) => {
                     // For zero-body responses (HEAD, 204, 205, 304, Content-Length: 0),
@@ -686,7 +686,6 @@ pub(super) struct Receiving {
     body: Option<ResponseBody<ReceiveBody>>,
     headers: futures_channel::oneshot::Receiver<Result<http::Response<()>, AioductError>>,
     url: http::Uri,
-    saw_interim: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -698,14 +697,14 @@ impl Receiving {
         lifecycle: &Arc<super::lifecycle::Lifecycle>,
         connection_owner: super::ownership::Sender,
         lease: Option<Arc<crate::pool::H3Lease>>,
+        write_progress: WriteProgress,
     ) -> Self {
         let (response, headers) = futures_channel::oneshot::channel();
-        let saw_interim = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let body = lifecycle.responses.register(ReceiveBody {
             lifecycle: lifecycle.clone(),
             stream,
             response: Some(response),
-            saw_interim: Arc::clone(&saw_interim),
+            write_progress,
             upload: Some(upload),
             peeked: None,
             complete: false,
@@ -716,12 +715,7 @@ impl Receiving {
             body: Some(body),
             headers,
             url,
-            saw_interim,
         }
-    }
-
-    pub(super) fn saw_interim(&self) -> bool {
-        self.saw_interim.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(super) fn finish<M: crate::mode::ExecutionMode>(

@@ -241,7 +241,7 @@ impl<B> DriverOutcome<B> {
     pub(super) fn cancel_cause(&self) -> HttpProtocolError {
         if let Some(outcome) = self.lifecycle.core.driver.outcome() {
             if !matches!(&*outcome, DriverTermination::Finished(_)) {
-                return established_driver_cause(outcome, self.connection.close_reason());
+                return established_driver_cause(&outcome, self.connection.close_reason());
             }
             if let DriverTermination::Finished(Some(reason)) = &*outcome
                 && !matches!(reason, QuinnConnectionError::LocallyClosed)
@@ -305,7 +305,7 @@ pub(super) async fn until_driver_ends<F: Future>(
 /// The driver can wake before H3 polls a transport close already recorded
 /// by QUIC. A concurrent socket failure must not mask a fatal close.
 pub(super) fn setup_driver_cause(
-    outcome: Arc<DriverTermination>,
+    outcome: &DriverTermination,
     reason: Option<DriverReason>,
 ) -> HttpProtocolError {
     if let Some(reason) = reason
@@ -324,7 +324,7 @@ pub(super) fn setup_driver_cause(
 /// `Stopped` termination must be preserved rather than overwritten by the
 /// driver failure.
 pub(super) fn established_driver_cause(
-    outcome: Arc<DriverTermination>,
+    outcome: &DriverTermination,
     reason: Option<DriverReason>,
 ) -> HttpProtocolError {
     if let Some(reason) = reason {
@@ -336,8 +336,8 @@ pub(super) fn established_driver_cause(
     driver_cause(outcome)
 }
 
-pub(super) fn driver_cause(outcome: Arc<DriverTermination>) -> HttpProtocolError {
-    from_driver_termination(&outcome)
+pub(super) fn driver_cause(outcome: &DriverTermination) -> HttpProtocolError {
+    from_driver_termination(outcome)
 }
 
 pub(super) fn transport_cause(error: DriverReason) -> HttpProtocolError {
@@ -375,7 +375,7 @@ pub(super) fn prefer_driver_cause(cause: HttpProtocolError, driver: &Driver) -> 
         && !matches!(*exit, DriverTermination::Finished(_))
         && driver_can_explain_close_cause(&cause)
     {
-        return driver_cause(exit);
+        return driver_cause(&exit);
     }
     cause
 }

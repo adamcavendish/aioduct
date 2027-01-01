@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 use http::HeaderMap;
 use http::uri::{Authority, Scheme};
@@ -61,8 +60,8 @@ fn empty_core() -> HttpEngineCore<()> {
         tcp_fast_open: false,
         accept_encoding: AcceptEncoding::default(),
         accept_encoding_header: None,
-        default_headers: Arc::new(HeaderMap::new()),
-        default_headers_with_accept_encoding: Arc::new(HeaderMap::new()),
+        default_headers: HeaderMap::new(),
+        default_headers_with_accept_encoding: None,
         default_headers_has_framing: false,
         retry: None,
         cookie_jar: None,
@@ -247,9 +246,7 @@ fn proxy_connect_machine_tls_preflight_rejects_missing_feature_and_connector() {
 
         crate::tls::install_default_crypto_provider();
         let mut tls_core = empty_core();
-        tls_core.tls = Some(Arc::new(
-            crate::tls::RustlsConnector::danger_accept_invalid_certs(),
-        ));
+        tls_core.tls = Some(crate::tls::RustlsConnector::danger_accept_invalid_certs());
         let mut machine = ProxyConnectMachine::new(
             &tls_core,
             ProxyConnectMode::AdaptiveH2c {
@@ -336,9 +333,7 @@ fn proxy_connect_machine_single_hop_http_connect_happy_path() {
 fn proxy_connect_machine_two_hop_https_proxies_and_https_origin() {
     crate::tls::install_default_crypto_provider();
     let mut core = empty_core();
-    core.tls = Some(Arc::new(
-        crate::tls::RustlsConnector::danger_accept_invalid_certs(),
-    ));
+    core.tls = Some(crate::tls::RustlsConnector::danger_accept_invalid_certs());
 
     let plan = make_plan(
         "https://origin.test/path",
@@ -1221,9 +1216,7 @@ fn proxy_connect_machine_socks4_and_socks4a_error_and_address_handling() {
 fn proxy_connect_machine_hop_tls_failure_classification() {
     crate::tls::install_default_crypto_provider();
     let mut core = empty_core();
-    core.tls = Some(Arc::new(
-        crate::tls::RustlsConnector::danger_accept_invalid_certs(),
-    ));
+    core.tls = Some(crate::tls::RustlsConnector::danger_accept_invalid_certs());
 
     let p1 = addr("192.0.2.1:8443");
     let p2 = addr("192.0.2.2:8443");

@@ -782,7 +782,7 @@ fn preflight_tls<B>(
                 crate::tls::TlsError::ConnectorNotConfigured,
             ));
         }
-        if let Some(connector) = core.tls.as_deref() {
+        if let Some(connector) = core.tls.as_ref() {
             match mode {
                 ProxyConnectMode::Standard { plan, .. } => {
                     crate::client::proxy_tls::preflight_https_proxy_hops(connector, plan)?;
@@ -824,7 +824,6 @@ pub(crate) mod fuzz_harness {
     use std::collections::HashSet;
     use std::io;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use std::sync::Arc;
 
     use http::HeaderMap;
     use http::uri::{Authority, Scheme};
@@ -972,8 +971,8 @@ pub(crate) mod fuzz_harness {
             tcp_fast_open: false,
             accept_encoding: AcceptEncoding::default(),
             accept_encoding_header: None,
-            default_headers: Arc::new(HeaderMap::new()),
-            default_headers_with_accept_encoding: Arc::new(HeaderMap::new()),
+            default_headers: HeaderMap::new(),
+            default_headers_with_accept_encoding: None,
             default_headers_has_framing: false,
             retry: None,
             cookie_jar: None,

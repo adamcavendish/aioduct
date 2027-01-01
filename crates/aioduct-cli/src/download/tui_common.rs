@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use super::tui_state::{
-    DownloadEvent, EventCategory, EventSeverity, SharedEventLog, WorkerStatus, push_typed_event,
+    DownloadEvent, EventCategory, EventLog, EventSeverity, WorkerStatus, push_typed_event,
 };
 
 pub(crate) const DOWNLOAD_TABS: [&str; 6] =
@@ -305,7 +305,7 @@ pub(crate) fn open_path(path: &std::path::Path) -> Result<(), String> {
 }
 
 pub(crate) fn push_ui_event(
-    events: &SharedEventLog,
+    events: &EventLog,
     severity: EventSeverity,
     message: impl Into<String>,
 ) {

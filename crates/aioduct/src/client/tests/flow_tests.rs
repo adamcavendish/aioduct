@@ -172,7 +172,7 @@ fn make_test_core() -> HttpEngineCore<crate::body::BoxBodySend> {
     let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .build()
         .unwrap();
-    client.inner.core
+    client.into_inner_for_test().core
 }
 
 //= references/rfc/rfc9110.txt#section-15.4.2
@@ -736,7 +736,7 @@ fn process_redirect_cross_origin_strips_sensitive_headers() {
         .sensitive_header(http::header::HeaderName::from_static("x-api-key"))
         .build()
         .unwrap()
-        .inner
+        .into_inner_for_test()
         .core;
     let resp = make_redirect_response(StatusCode::FOUND, "http://other.com/new");
     let uri: Uri = "http://origin.com/old".parse().unwrap();
@@ -832,7 +832,7 @@ fn process_redirect_with_referer_enabled() {
         .referer(true)
         .build()
         .unwrap()
-        .inner
+        .into_inner_for_test()
         .core;
     let resp = make_redirect_response(StatusCode::FOUND, "http://origin.com/new");
     let uri: Uri = "http://origin.com/old".parse().unwrap();
@@ -911,7 +911,7 @@ fn prepare_request_headers_applies_cookies() {
         .cookie_jar(jar)
         .build()
         .unwrap()
-        .inner
+        .into_inner_for_test()
         .core;
 
     let uri: Uri = "http://example.com/page".parse().unwrap();
@@ -939,7 +939,7 @@ fn refresh_replay_headers_replaces_only_the_previous_jar_cookie() {
         .cookie_jar(jar.clone())
         .build()
         .unwrap()
-        .inner
+        .into_inner_for_test()
         .core;
     let uri: Uri = "http://example.com/page".parse().unwrap();
     let mut headers = HeaderMap::new();
@@ -1113,7 +1113,7 @@ fn post_execute_stores_cookies_and_learns_hsts() {
         .system_hsts(store.clone())
         .build()
         .unwrap()
-        .inner
+        .into_inner_for_test()
         .core;
 
     use http_body_util::BodyExt;
@@ -1177,7 +1177,7 @@ fn post_execute_ignores_hsts_over_insecure_http() {
         .system_hsts(store.clone())
         .build()
         .unwrap()
-        .inner
+        .into_inner_for_test()
         .core;
 
     use http_body_util::BodyExt;
@@ -1238,7 +1238,7 @@ fn post_execute_invalidates_cache_on_non_safe_method() {
         .system_cache(cache.clone())
         .build()
         .unwrap()
-        .inner
+        .into_inner_for_test()
         .core;
 
     use http_body_util::BodyExt;
@@ -1288,7 +1288,7 @@ fn post_execute_redirect_applies_hsts_upgrade() {
         .system_hsts(store)
         .build()
         .unwrap()
-        .inner
+        .into_inner_for_test()
         .core;
 
     let resp = make_redirect_response(StatusCode::FOUND, "http://target.example.com/redirected");
@@ -1324,7 +1324,7 @@ fn post_execute_redirect_https_only_rejects_http_target() {
         .https_only(true)
         .build()
         .unwrap()
-        .inner
+        .into_inner_for_test()
         .core;
 
     let resp = make_redirect_response(StatusCode::FOUND, "http://insecure.com/page");
@@ -1349,10 +1349,10 @@ fn post_execute_redirect_https_only_rejects_http_target() {
 #[test]
 fn post_execute_done_when_redirect_policy_none() {
     let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
-        .redirect_policy(crate::redirect::RedirectPolicy::None)
+        .redirect_policy(crate::redirect::RedirectPolicy::none())
         .build()
         .unwrap()
-        .inner
+        .into_inner_for_test()
         .core;
 
     let resp = make_redirect_response(StatusCode::FOUND, "http://origin.com/new");
@@ -1504,7 +1504,7 @@ fn process_redirect_strips_referer_on_https_to_http_downgrade_after_prior_hop() 
             .referer(referer_enabled)
             .build()
             .unwrap()
-            .inner
+            .into_inner_for_test()
             .core;
         let resp = make_redirect_response(StatusCode::FOUND, "http://other.example/plain");
         let uri: Uri = "https://origin.example/step2".parse().unwrap();
@@ -1546,7 +1546,7 @@ fn apply_default_headers_with_preserves_multi_value_headers_when_non_empty() {
         .default_headers(defaults)
         .build()
         .unwrap()
-        .inner
+        .into_inner_for_test()
         .core;
 
     let mut headers = HeaderMap::new();

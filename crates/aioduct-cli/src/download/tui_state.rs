@@ -70,8 +70,10 @@ impl WorkerState {
     }
 }
 
-pub type SharedWorkerStates = Arc<Mutex<Vec<WorkerState>>>;
-pub type SharedEventLog = Arc<Mutex<VecDeque<DownloadEvent>>>;
+pub type WorkerStates = Mutex<Vec<WorkerState>>;
+pub type EventLog = Mutex<VecDeque<DownloadEvent>>;
+pub type SharedWorkerStates = Arc<WorkerStates>;
+pub type SharedEventLog = Arc<EventLog>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventSeverity {
@@ -225,14 +227,14 @@ pub fn new_event_log() -> SharedEventLog {
     Arc::new(Mutex::new(VecDeque::with_capacity(MAX_EVENTS)))
 }
 
-pub fn push_event(log: &SharedEventLog, msg: String) {
+pub fn push_event(log: &EventLog, msg: String) {
     push_typed_event(
         log,
         DownloadEvent::new(EventSeverity::Info, EventCategory::Piece, msg),
     );
 }
 
-pub fn push_typed_event(log: &SharedEventLog, event: DownloadEvent) {
+pub fn push_typed_event(log: &EventLog, event: DownloadEvent) {
     let mut events = log.lock().unwrap();
     if events.len() >= MAX_EVENTS {
         events.pop_front();

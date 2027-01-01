@@ -6,10 +6,19 @@
 #![forbid(unsafe_code)]
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use crate::{AddressFamily, AioductError};
+
+static NEXT_ENDPOINT_VIEW_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_endpoint_view_id() -> NonZeroU64 {
+    let id = NEXT_ENDPOINT_VIEW_ID.fetch_add(1, Ordering::Relaxed);
+    debug_assert!(id != 0, "endpoint view id counter overflowed u64");
+    NonZeroU64::new(id).unwrap_or(NonZeroU64::MIN)
+}
 
 /// Parameters for a hostname resolution lookup.
 ///
@@ -131,7 +140,7 @@ pub(crate) enum ResolutionBranch {
 /// An opaque identity for a DNS view within a configured resolver.
 #[derive(Clone, Debug, Default)]
 pub struct EndpointView {
-    identity: Option<Arc<()>>,
+    identity: Option<NonZeroU64>,
     branches: Vec<ResolutionBranch>,
     // Routing context, not part of view identity. Every nested fallback
     // sees the same service policy even during a one-family refresh.
@@ -144,7 +153,7 @@ impl EndpointView {
     /// implicit, stable `default()` identity.
     pub fn new() -> Self {
         Self {
-            identity: Some(Arc::new(())),
+            identity: Some(next_endpoint_view_id()),
             branches: Vec::new(),
             service_families: None,
         }
@@ -182,12 +191,7 @@ impl EndpointView {
 
 impl PartialEq for EndpointView {
     fn eq(&self, other: &Self) -> bool {
-        self.branches == other.branches
-            && match (&self.identity, &other.identity) {
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                (None, None) => true,
-                _ => false,
-            }
+        self.branches == other.branches && self.identity == other.identity
     }
 }
 

@@ -252,7 +252,9 @@ impl<B> HttpEngineCore<B> {
         if skip_accept_encoding {
             &self.default_headers
         } else {
-            &self.default_headers_with_accept_encoding
+            self.default_headers_with_accept_encoding
+                .as_ref()
+                .unwrap_or(&self.default_headers)
         }
     }
 
@@ -433,7 +435,7 @@ impl<B> HttpEngineCore<B> {
 
         if !resp.status().is_redirection()
             || resp.status() == StatusCode::NOT_MODIFIED
-            || matches!(self.redirect_policy, crate::redirect::RedirectPolicy::None)
+            || self.redirect_policy.is_none()
         {
             return Ok(PostExecuteAction::Done);
         }

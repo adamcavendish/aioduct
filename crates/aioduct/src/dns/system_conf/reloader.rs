@@ -24,6 +24,7 @@ pub(crate) const DEFAULT_RELOAD_INTERVAL: Duration = MIN_RELOAD_INTERVAL;
 /// prefix policy table changes per RFC 6724 §8.
 const POLICY_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 
+#[cfg(test)]
 trait SystemConfLoader: Send + Sync + 'static {
     fn reload_if_changed(
         &self,
@@ -31,14 +32,22 @@ trait SystemConfLoader: Send + Sync + 'static {
     ) -> Result<ReloadOutcome, AioductError>;
 }
 
-struct OsSystemConfLoader;
+enum ConfLoader {
+    Os,
+    #[cfg(test)]
+    Custom(Arc<dyn SystemConfLoader>),
+}
 
-impl SystemConfLoader for OsSystemConfLoader {
+impl ConfLoader {
     fn reload_if_changed(
         &self,
         prev_stamp: Option<&ReloadStamp>,
     ) -> Result<ReloadOutcome, AioductError> {
-        reload_system_conf_if_changed(prev_stamp)
+        match self {
+            Self::Os => reload_system_conf_if_changed(prev_stamp),
+            #[cfg(test)]
+            Self::Custom(loader) => loader.reload_if_changed(prev_stamp),
+        }
     }
 }
 
@@ -49,6 +58,7 @@ struct SystemConfigState {
     last_checked: Option<MonoTime>,
     stamp: Option<ReloadStamp>,
     reload_in_flight: bool,
+    reload_interval: Duration,
 }
 
 impl SystemConfigState {
@@ -96,14 +106,14 @@ impl SystemConfigState {
 /// Ensures `reload_in_flight` is always cleared even if a blocking reload task
 /// is cancelled before starting or unwinds unexpectedly.
 struct InFlightGuard {
-    state: Arc<Mutex<SystemConfigState>>,
+    config: Arc<DynamicSystemConfig>,
     active: bool,
 }
 
 impl InFlightGuard {
-    fn new(state: Arc<Mutex<SystemConfigState>>) -> Self {
+    fn new(config: Arc<DynamicSystemConfig>) -> Self {
         Self {
-            state,
+            config,
             active: true,
         }
     }
@@ -113,7 +123,7 @@ impl InFlightGuard {
         now: MonoTime,
         outcome: Option<Result<ReloadOutcome, AioductError>>,
     ) -> CurrentSystemConfig {
-        let mut guard = self.state.lock();
+        let mut guard = self.config.state.lock();
         if let Some(outcome) = outcome {
             guard.apply_outcome(now, outcome);
         }
@@ -135,7 +145,7 @@ impl InFlightGuard {
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
         if self.active {
-            let mut guard = self.state.lock();
+            let mut guard = self.config.state.lock();
             guard.reload_in_flight = false;
         }
     }
@@ -193,9 +203,8 @@ enum ReloadAction {
 
 /// Dynamically reloaded OS DNS configuration state behind a mutex.
 pub(crate) struct DynamicSystemConfig {
-    state: Arc<Mutex<SystemConfigState>>,
-    loader: Arc<dyn SystemConfLoader>,
-    reload_interval: Duration,
+    state: Mutex<SystemConfigState>,
+    loader: ConfLoader,
 }
 
 impl DynamicSystemConfig {
@@ -203,7 +212,7 @@ impl DynamicSystemConfig {
         self.state.lock().current()
     }
 
-    fn begin_reload(&self, now_fn: impl FnOnce() -> MonoTime) -> ReloadAction {
+    fn begin_reload(self: &Arc<Self>, now_fn: impl FnOnce() -> MonoTime) -> ReloadAction {
         let mut guard = self.state.lock();
         if guard.snapshot.config.options.no_reload || guard.reload_in_flight {
             return ReloadAction::UseCurrent(guard.current());
@@ -234,7 +243,7 @@ impl DynamicSystemConfig {
             drop(guard);
             return ReloadAction::RunReload {
                 prev_stamp,
-                guard: InFlightGuard::new(Arc::clone(&self.state)),
+                guard: InFlightGuard::new(Arc::clone(self)),
                 started_at: now,
             };
         };
@@ -245,9 +254,9 @@ impl DynamicSystemConfig {
         //# stale, then it MUST ensure that the destination address ordering
         //# returned to the application is no more than one second out of date.
         let effective_interval = if fast_policy_reload {
-            self.reload_interval.min(POLICY_RELOAD_INTERVAL)
+            guard.reload_interval.min(POLICY_RELOAD_INTERVAL)
         } else {
-            self.reload_interval
+            guard.reload_interval
         };
         if now
             .checked_duration_since(last_checked)
@@ -261,7 +270,7 @@ impl DynamicSystemConfig {
 
         ReloadAction::RunReload {
             prev_stamp,
-            guard: InFlightGuard::new(Arc::clone(&self.state)),
+            guard: InFlightGuard::new(Arc::clone(self)),
             started_at: now,
         }
     }
@@ -284,20 +293,25 @@ pub(crate) enum SystemConfig {
 
 impl fmt::Debug for SystemConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let current = self.current();
         let mut dbg = f.debug_struct("SystemConfig");
         match self {
-            Self::Static(_) => {
-                dbg.field("kind", &"Static");
-            }
+            Self::Static(current) => dbg
+                .field("kind", &"Static")
+                .field("generation", &current.generation)
+                .field("snapshot", &current.snapshot)
+                .finish(),
             Self::Dynamic(dynamic) => {
+                let (reload_interval, current) = {
+                    let guard = dynamic.state.lock();
+                    (guard.reload_interval, guard.current())
+                };
                 dbg.field("kind", &"Dynamic")
-                    .field("reload_interval", &dynamic.reload_interval);
+                    .field("reload_interval", &reload_interval)
+                    .field("generation", &current.generation)
+                    .field("snapshot", &current.snapshot)
+                    .finish()
             }
         }
-        dbg.field("generation", &current.generation)
-            .field("snapshot", &current.snapshot)
-            .finish()
     }
 }
 
@@ -306,8 +320,7 @@ impl SystemConfig {
     /// [`SystemConfig`] whose reload interval anchors on the first runtime-clock
     /// check.
     pub(crate) fn from_system() -> Result<Self, AioductError> {
-        let loader: Arc<dyn SystemConfLoader> = Arc::new(OsSystemConfLoader);
-        Self::from_loader_with_initial(loader, None)
+        Self::from_loader_with_initial(ConfLoader::Os, None)
     }
 
     /// Creates a lock-free, non-reloading [`SystemConfig`] backed by an
@@ -322,7 +335,7 @@ impl SystemConfig {
 
     #[cfg(test)]
     fn from_loader(loader: Arc<dyn SystemConfLoader>, now: MonoTime) -> Result<Self, AioductError> {
-        Self::from_loader_with_initial(loader, Some(now))
+        Self::from_loader_with_initial(ConfLoader::Custom(loader), Some(now))
     }
 
     #[cfg(all(test, feature = "dns"))]
@@ -345,11 +358,11 @@ impl SystemConfig {
                 (self.0)(prev_stamp)
             }
         }
-        Self::from_loader_with_initial(Arc::new(FnLoader(loader)), None)
+        Self::from_loader_with_initial(ConfLoader::Custom(Arc::new(FnLoader(loader))), None)
     }
 
     fn from_loader_with_initial(
-        loader: Arc<dyn SystemConfLoader>,
+        loader: ConfLoader,
         last_checked: Option<MonoTime>,
     ) -> Result<Self, AioductError> {
         let (snapshot, stamp) = match loader.reload_if_changed(None)? {
@@ -366,16 +379,16 @@ impl SystemConfig {
             ReloadOutcome::Unchanged => (Arc::new(SystemConfigSnapshot::default()), None),
         };
         Ok(Self::Dynamic(Arc::new(DynamicSystemConfig {
-            state: Arc::new(Mutex::new(SystemConfigState {
+            state: Mutex::new(SystemConfigState {
                 snapshot,
                 view: EndpointView::new(),
                 generation: 0,
                 last_checked,
                 stamp,
                 reload_in_flight: false,
-            })),
+                reload_interval: DEFAULT_RELOAD_INTERVAL,
+            }),
             loader,
-            reload_interval: DEFAULT_RELOAD_INTERVAL,
         })))
     }
 
@@ -385,11 +398,10 @@ impl SystemConfig {
     pub(crate) fn with_reload_interval(self, interval: Duration) -> Self {
         match self {
             Self::Static(current) => Self::Static(current),
-            Self::Dynamic(shared) => Self::Dynamic(Arc::new(DynamicSystemConfig {
-                state: Arc::clone(&shared.state),
-                loader: Arc::clone(&shared.loader),
-                reload_interval: interval.max(MIN_RELOAD_INTERVAL),
-            })),
+            Self::Dynamic(shared) => {
+                shared.state.lock().reload_interval = interval.max(MIN_RELOAD_INTERVAL);
+                Self::Dynamic(shared)
+            }
         }
     }
 
@@ -398,7 +410,7 @@ impl SystemConfig {
     pub(crate) fn reload_interval(&self) -> Duration {
         match self {
             Self::Static(_) => DEFAULT_RELOAD_INTERVAL,
-            Self::Dynamic(dynamic) => dynamic.reload_interval,
+            Self::Dynamic(dynamic) => dynamic.state.lock().reload_interval,
         }
     }
 
@@ -468,11 +480,10 @@ impl SystemConfig {
                 guard,
                 started_at,
             } => {
-                let loader = Arc::clone(&dynamic.loader);
                 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
                 {
                     let completion = blocking::unblock(move || {
-                        let outcome = loader.reload_if_changed(prev_stamp.as_ref());
+                        let outcome = guard.config.loader.reload_if_changed(prev_stamp.as_ref());
                         PendingReloadCompletion::new(guard, started_at, outcome)
                     })
                     .await;
@@ -485,7 +496,8 @@ impl SystemConfig {
                     let spawn = std::thread::Builder::new()
                         .name("aioduct-dns-reload".to_owned())
                         .spawn(move || {
-                            let outcome = loader.reload_if_changed(prev_stamp.as_ref());
+                            let outcome =
+                                guard.config.loader.reload_if_changed(prev_stamp.as_ref());
                             let _ =
                                 tx.send(PendingReloadCompletion::new(guard, started_at, outcome));
                         });
@@ -1082,7 +1094,7 @@ mod tests {
             //    cancellation, thread-spawn failure, or worker unwind) always clears
             //    `reload_in_flight`.
             dynamic.state.lock().reload_in_flight = true;
-            let guard = InFlightGuard::new(Arc::clone(&dynamic.state));
+            let guard = InFlightGuard::new(Arc::clone(dynamic));
             drop(guard);
             assert!(!dynamic.state.lock().reload_in_flight);
         });
@@ -1096,7 +1108,7 @@ mod tests {
         ]);
 
         let cfg = SystemConfig::from_loader_with_initial(
-            Arc::clone(&loader) as Arc<dyn SystemConfLoader>,
+            ConfLoader::Custom(Arc::clone(&loader) as Arc<dyn SystemConfLoader>),
             None,
         )
         .unwrap();
@@ -1232,9 +1244,11 @@ mod tests {
             nsswitch: dir.path().join("nsswitch.conf"),
             gai_conf: gai_conf.clone(),
         });
-        let idle_cfg =
-            SystemConfig::from_loader_with_initial(idle_loader as Arc<dyn SystemConfLoader>, None)
-                .unwrap();
+        let idle_cfg = SystemConfig::from_loader_with_initial(
+            ConfLoader::Custom(idle_loader as Arc<dyn SystemConfLoader>),
+            None,
+        )
+        .unwrap();
         assert_eq!(
             idle_cfg
                 .current()

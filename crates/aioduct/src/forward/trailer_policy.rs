@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use http::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, TRAILER};
 
 use crate::error::AioductError;
@@ -12,15 +15,21 @@ const DECLARED_TRAILERS_ONLY: u8 = 1;
 const DISALLOW_TRAILERS: u8 = 2;
 const DEFER_TRAILER_POLICY: u8 = 3;
 
+const MODE_MASK: u8 = 0b0000_0011;
+const STRICT_PROTOCOL_SHIFT: u8 = 2;
+
+const fn pack_state(mode: u8, strict_protocol: Option<FieldProtocol>) -> u8 {
+    (mode & MODE_MASK) | (encode_strict_protocol(strict_protocol) << STRICT_PROTOCOL_SHIFT)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TrailerPolicy {
     connection_names: Vec<HeaderName>,
-    mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    state: Arc<AtomicU8>,
     declared_names: Vec<HeaderName>,
     direction: FieldDirection,
     response_status: Option<http::StatusCode>,
     native_source: Option<FieldProtocol>,
-    strict_protocol: std::sync::Arc<std::sync::atomic::AtomicU8>,
     permanently_disallowed: bool,
 }
 
@@ -34,12 +43,11 @@ impl TrailerPolicy {
     pub(crate) fn capture(headers: &HeaderMap) -> Self {
         Self {
             connection_names: connection_options(headers),
-            mode: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(PRESERVE_TRAILERS)),
+            state: Arc::new(AtomicU8::new(pack_state(PRESERVE_TRAILERS, None))),
             declared_names: Vec::new(),
             direction: FieldDirection::Request,
             response_status: None,
             native_source: None,
-            strict_protocol: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
             permanently_disallowed: false,
         }
     }
@@ -117,21 +125,15 @@ impl TrailerPolicy {
         if self.permanently_disallowed {
             return;
         }
-        let mode = match version {
-            http::Version::HTTP_10 => {
-                self.restore_native_strict_protocol();
-                DISALLOW_TRAILERS
-            }
+        let (mode, strict_protocol) = match version {
+            http::Version::HTTP_10 => (DISALLOW_TRAILERS, self.native_source),
             http::Version::HTTP_2 | http::Version::HTTP_3 => {
-                self.require_strict_field_values_for_version(version);
-                PRESERVE_TRAILERS
+                (PRESERVE_TRAILERS, FieldProtocol::from_version(version))
             }
-            _ => {
-                self.restore_native_strict_protocol();
-                DECLARED_TRAILERS_ONLY
-            }
+            _ => (DECLARED_TRAILERS_ONLY, self.native_source),
         };
-        self.set_mode(mode);
+        self.state
+            .store(pack_state(mode, strict_protocol), Ordering::Release);
     }
 
     pub(crate) fn connection_names(&self) -> &[HeaderName] {
@@ -194,13 +196,15 @@ impl TrailerPolicy {
     ) -> Result<Option<http_body::Frame<D>>, AioductError> {
         match frame.into_trailers() {
             Ok(mut trailers) => {
+                let state = self.state.load(Ordering::Acquire);
+                let mode = state & MODE_MASK;
+                let strict_protocol = decode_strict_protocol(state >> STRICT_PROTOCOL_SHIFT);
                 if let Some(source) = self.native_source {
                     self.validate_native_h2_h3_trailers(source, &trailers)?;
-                } else if let Some(protocol) = self.strict_protocol() {
+                } else if let Some(protocol) = strict_protocol {
                     H2H3FieldPolicy::new(protocol, self.direction)
                         .validate_field_values(&trailers, "trailer")?;
                 }
-                let mode = self.mode();
                 if matches!(mode, PRESERVE_TRAILERS | DECLARED_TRAILERS_ONLY) {
                     let frame_connection_names = connection_options(&trailers);
                     let forbidden = trailers
@@ -284,32 +288,29 @@ impl TrailerPolicy {
     }
 
     fn mode(&self) -> u8 {
-        self.mode.load(std::sync::atomic::Ordering::Acquire)
+        self.state.load(Ordering::Acquire) & MODE_MASK
     }
 
     fn strict_protocol(&self) -> Option<FieldProtocol> {
-        decode_strict_protocol(
-            self.strict_protocol
-                .load(std::sync::atomic::Ordering::Acquire),
-        )
+        decode_strict_protocol(self.state.load(Ordering::Acquire) >> STRICT_PROTOCOL_SHIFT)
     }
 
     fn require_strict_field_values(&self, protocol: FieldProtocol) {
-        self.strict_protocol.store(
-            encode_strict_protocol(Some(protocol)),
-            std::sync::atomic::Ordering::Release,
-        );
-    }
-
-    fn restore_native_strict_protocol(&self) {
-        self.strict_protocol.store(
-            encode_strict_protocol(self.native_source),
-            std::sync::atomic::Ordering::Release,
-        );
+        let encoded = encode_strict_protocol(Some(protocol)) << STRICT_PROTOCOL_SHIFT;
+        let _ = self
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some((current & MODE_MASK) | encoded)
+            });
     }
 
     fn set_mode(&self, mode: u8) {
-        self.mode.store(mode, std::sync::atomic::Ordering::Release);
+        let masked = mode & MODE_MASK;
+        let _ = self
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                Some((current & !MODE_MASK) | masked)
+            });
     }
 }
 

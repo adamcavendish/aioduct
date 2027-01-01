@@ -78,8 +78,8 @@ fn empty_core_with_clock(clock: crate::clock::LazyMonoClock) -> HttpEngineCore<(
         tcp_fast_open: false,
         accept_encoding: AcceptEncoding::default(),
         accept_encoding_header: None,
-        default_headers: Arc::new(HeaderMap::new()),
-        default_headers_with_accept_encoding: Arc::new(HeaderMap::new()),
+        default_headers: HeaderMap::new(),
+        default_headers_with_accept_encoding: None,
         default_headers_has_framing: false,
         retry: None,
         cookie_jar: None,
@@ -2656,15 +2656,16 @@ fn execute_machine_deferred_defaults_apply_and_materialize_on_redirect() {
     let (defaults, with_ae, has_framing) =
         precompute_default_headers(range_defaults, core.accept_encoding_header.as_ref());
     assert!(!has_framing);
-    assert!(!with_ae.contains_key(ACCEPT_ENCODING));
+    assert!(with_ae.is_none());
     assert_eq!(defaults.get(RANGE).unwrap(), "bytes=0-10");
 
     // 4. Explicit default Accept-Encoding is preserved over automatic Accept-Encoding.
     let mut explicit_ae = HeaderMap::new();
     explicit_ae.insert(ACCEPT_ENCODING, HeaderValue::from_static("br"));
-    let (_, with_ae, _) =
+    let (defaults, with_ae, _) =
         precompute_default_headers(explicit_ae, core.accept_encoding_header.as_ref());
-    assert_eq!(with_ae.get(ACCEPT_ENCODING).unwrap(), "br");
+    assert!(with_ae.is_none());
+    assert_eq!(defaults.get(ACCEPT_ENCODING).unwrap(), "br");
 }
 
 #[test]
@@ -2674,7 +2675,7 @@ fn execute_machine_moves_custom_headers_when_redirects_disabled_and_skips_unused
     let (defaults, with_ae, has_framing) = precompute_default_headers(default_headers, None);
 
     let mut core = empty_core();
-    core.redirect_policy = RedirectPolicy::None;
+    core.redirect_policy = RedirectPolicy::none();
     core.accept_encoding = AcceptEncoding::none();
     core.default_headers = defaults;
     core.default_headers_with_accept_encoding = with_ae;
@@ -3367,7 +3368,7 @@ fn execute_machine_digest_uses_engine_entropy_and_fails_closed_on_challenge_and_
             let mut https_core = empty_core_for::<R>();
             https_core.wall_now = R::system_time;
             https_core.https_only = true;
-            https_core.digest_auth = core.digest_auth.clone();
+            https_core.digest_auth = Some(DigestAuth::new("alice".into(), random_password()));
             let https_finalized = Mutex::new(FinalizedRequestState::new(
                 Method::GET,
                 BodyReplayability::Empty,
@@ -4741,7 +4742,7 @@ fn execute_machine_post_303_get_with_deferred_defaults_skips_post_cache_and_enab
             let mut core = empty_core_for::<R>();
             core.wall_now = R::system_time;
             core.cache = Some(cache.clone().into_attached());
-            core.redirect_policy = RedirectPolicy::Limited(3);
+            core.redirect_policy = RedirectPolicy::limited(3);
             let mut default_headers = HeaderMap::new();
             default_headers.insert("x-default", HeaderValue::from_static("from-client"));
             let (defaults, with_ae, has_framing) =

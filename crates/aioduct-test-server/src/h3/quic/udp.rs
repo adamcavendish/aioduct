@@ -261,6 +261,9 @@ type TokioWritableFuture = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 struct TokioUdpSender {
     socket: Arc<TokioUdpSocket>,
+    // Use Tokio's multi-waiter `UdpSocket::writable()` (not single-waker
+    // `poll_send_ready`) so multiple server connections sharing one socket
+    // never overwrite each other's write-readiness wakers under backpressure.
     wait_writable: Option<TokioWritableFuture>,
 }
 

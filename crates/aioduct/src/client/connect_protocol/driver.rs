@@ -956,7 +956,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     {
         M::connect_tls_with_observation(
             TlsConnectRequest {
-                tls: self.core.tls.as_deref(),
+                tls: self.core.tls.as_ref(),
                 connection_coalescing: self.core.connection_coalescing,
                 http2: self.core.http2.as_ref(),
                 host,
@@ -988,7 +988,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
     {
         M::connect_tls_with_callback_for_test(
             TlsConnectRequest {
-                tls: self.core.tls.as_deref(),
+                tls: self.core.tls.as_ref(),
                 connection_coalescing: self.core.connection_coalescing,
                 http2: self.core.http2.as_ref(),
                 host,
@@ -1706,7 +1706,7 @@ mod tests {
         {
             let (observer, events) = RecordingObserver::new(interest);
             let builder = HttpEngineBuilder::<R, _, _, M>::new(NoopConnector).observer(observer);
-            (builder.build().unwrap().inner, events)
+            (builder.build().unwrap().into_inner_for_test(), events)
         }
 
         #[test]
@@ -2707,7 +2707,7 @@ mod tests {
 
                 // 1b. Negotiated H2 with coalescing disabled skips peer_chain capture in both modes.
                 events.lock().unwrap().clear();
-                engine.inner.core.connection_coalescing = false;
+                engine.inner_mut().core.connection_coalescing = false;
                 let (client_io, server_io) = MemoryDuplex::pair();
                 spawn_tls_peer(server_io, fixture.server_config(&[b"h2"]), Duration::ZERO);
                 let obs = engine.inner.begin_connection_observation();
@@ -2731,7 +2731,7 @@ mod tests {
                 group.close();
                 rt.block_on(group.drained());
                 drop(pooled);
-                engine.inner.core.connection_coalescing = true;
+                engine.inner_mut().core.connection_coalescing = true;
 
                 // 2. Negotiated HTTP/1.1 with `Interest::CONNECTION_LIFECYCLE`: exercises
                 //    inline `DynIo` observation on `TlsStream`, virtual clock duration, H1 handoff, and teardown.
@@ -3070,7 +3070,7 @@ mod tests {
 
                 // 8. Missing TLS connector emits `[started:TlsHandshake, failed:...]`.
                 events.lock().unwrap().clear();
-                engine.inner.core.tls = None;
+                engine.inner_mut().core.tls = None;
                 let (client_io, _server_io) = MemoryDuplex::pair();
                 let obs = engine.inner.begin_connection_observation();
                 let err = rt
@@ -3647,7 +3647,7 @@ mod tests {
                     .unwrap();
             #[cfg(feature = "rustls")]
             {
-                send_engine.inner.core.tls = None;
+                send_engine.inner_mut().core.tls = None;
             }
             let (s1, _p1) = MemoryDuplex::pair();
             let (s2, _p2) = MemoryDuplex::pair();
@@ -3692,7 +3692,7 @@ mod tests {
                 .unwrap();
             #[cfg(feature = "rustls")]
             {
-                local_engine.inner.core.tls = None;
+                local_engine.inner_mut().core.tls = None;
             }
             let (l1, _lp1) = MemoryDuplex::pair();
             let (l2, _lp2) = MemoryDuplex::pair();

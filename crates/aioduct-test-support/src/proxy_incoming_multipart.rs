@@ -318,7 +318,7 @@ impl HttpsConnectProxy {
                                         client,
                                         upstream,
                                         prefetched,
-                                        observations,
+                                        &observations,
                                     )
                                     .await;
                                 });
@@ -356,7 +356,7 @@ async fn relay_throttled_https_tunnel(
     client: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     upstream: tokio::net::TcpStream,
     prefetched: Vec<u8>,
-    observations: Arc<HttpsConnectProxyObservations>,
+    observations: &HttpsConnectProxyObservations,
 ) {
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut upstream_read, mut upstream_write) = upstream.into_split();
@@ -472,12 +472,26 @@ impl HttpsH2MultipartOrigin {
     }
 }
 
+struct MultipartOriginState {
+    observations: MultipartOriginObservations,
+    close_first: tokio::sync::Notify,
+    first_closed: (Mutex<bool>, Condvar),
+}
+
+impl Default for MultipartOriginState {
+    fn default() -> Self {
+        Self {
+            observations: MultipartOriginObservations::default(),
+            close_first: tokio::sync::Notify::new(),
+            first_closed: (Mutex::new(false), Condvar::new()),
+        }
+    }
+}
+
 pub struct HttpsMultipartOrigin {
     pub addr: SocketAddr,
     pub certificate: rustls::pki_types::CertificateDer<'static>,
-    pub observations: Arc<MultipartOriginObservations>,
-    close_first: Arc<tokio::sync::Notify>,
-    first_closed: Arc<(Mutex<bool>, Condvar)>,
+    state: Arc<MultipartOriginState>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     completion: ThreadCompletion,
     thread: Option<JoinHandle<()>>,
@@ -498,12 +512,8 @@ impl HttpsMultipartOrigin {
         config.alpn_protocols = vec![protocol.alpn().to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
 
-        let observations = Arc::new(MultipartOriginObservations::default());
-        let server_observations = observations.clone();
-        let close_first = Arc::new(tokio::sync::Notify::new());
-        let server_close_first = close_first.clone();
-        let first_closed = Arc::new((Mutex::new(false), Condvar::new()));
-        let server_first_closed = first_closed.clone();
+        let state = Arc::new(MultipartOriginState::default());
+        let server_state = Arc::clone(&state);
         let (expected_content_type, expected_body) = expected_multipart;
         let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel(1);
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
@@ -532,14 +542,13 @@ impl HttpsMultipartOrigin {
                             accepted = listener.accept() => {
                                 let (stream, _) = accepted.unwrap();
                                 let _ = stream.set_nodelay(true);
-                                let connection_id = server_observations
+                                let connection_id = server_state
+                                    .observations
                                     .connections
                                     .fetch_add(1, Ordering::SeqCst)
                                     + 1;
                                 let acceptor = acceptor.clone();
-                                let observations = server_observations.clone();
-                                let close_first = server_close_first.clone();
-                                let first_closed = server_first_closed.clone();
+                                let state = Arc::clone(&server_state);
                                 let expected_content_type = expected_content_type.clone();
                                 let expected_body = expected_body.clone();
                                 tokio::spawn(async move {
@@ -555,12 +564,13 @@ impl HttpsMultipartOrigin {
                                     let io = aioduct_test_server::TokioIo::new(stream);
                                     match protocol {
                                         HttpsOriginProtocol::H1 => {
+                                            let service_state = Arc::clone(&state);
                                             let service = service_fn(move |request| {
                                                 respond(
                                                     request,
                                                     connection_id,
                                                     expected_version,
-                                                    observations.clone(),
+                                                    Arc::clone(&service_state),
                                                     expected_content_type.clone(),
                                                     expected_body.clone(),
                                                 )
@@ -576,19 +586,20 @@ impl HttpsMultipartOrigin {
 
                                             tokio::select! {
                                                 _ = &mut connection => {}
-                                                _ = close_first.notified() => {
+                                                _ = state.close_first.notified() => {
                                                     connection.as_mut().graceful_shutdown();
                                                     let _ = connection.await;
                                                 }
                                             }
                                         }
                                         HttpsOriginProtocol::H2 => {
+                                            let service_state = Arc::clone(&state);
                                             let service = service_fn(move |request| {
                                                 respond(
                                                     request,
                                                     connection_id,
                                                     expected_version,
-                                                    observations.clone(),
+                                                    Arc::clone(&service_state),
                                                     expected_content_type.clone(),
                                                     expected_body.clone(),
                                                 )
@@ -606,14 +617,14 @@ impl HttpsMultipartOrigin {
 
                                             tokio::select! {
                                                 _ = &mut connection => {}
-                                                _ = close_first.notified() => {
+                                                _ = state.close_first.notified() => {
                                                     // Dropping the server future closes the idle
                                                     // warm tunnel without waiting for an H2 drain.
                                                 }
                                             }
                                         }
                                     }
-                                    let (lock, cvar) = &*first_closed;
+                                    let (lock, cvar) = &state.first_closed;
                                     *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
                                     cvar.notify_all();
                                 });
@@ -628,13 +639,15 @@ impl HttpsMultipartOrigin {
                 .recv_timeout(TEST_TIMEOUT)
                 .expect("HTTPS multipart origin did not start"),
             certificate,
-            observations,
-            close_first,
-            first_closed,
+            state,
             shutdown: Some(shutdown_tx),
             completion,
             thread: Some(thread),
         }
+    }
+
+    pub fn observations(&self) -> &MultipartOriginObservations {
+        &self.state.observations
     }
 
     pub fn upstream(&self) -> http::Uri {
@@ -644,8 +657,8 @@ impl HttpsMultipartOrigin {
     }
 
     pub fn close_first_and_wait_blocking(&self) {
-        self.close_first.notify_one();
-        let (lock, cvar) = &*self.first_closed;
+        self.state.close_first.notify_one();
+        let (lock, cvar) = &self.state.first_closed;
         let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         let (closed, _) = cvar
             .wait_timeout_while(guard, TEST_TIMEOUT, |closed| !*closed)
@@ -656,7 +669,7 @@ impl HttpsMultipartOrigin {
 
 impl Drop for HttpsMultipartOrigin {
     fn drop(&mut self) {
-        self.close_first.notify_one();
+        self.state.close_first.notify_one();
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -670,10 +683,11 @@ async fn respond(
     request: Request<hyper::body::Incoming>,
     connection_id: usize,
     expected_version: http::Version,
-    observations: Arc<MultipartOriginObservations>,
+    state: Arc<MultipartOriginState>,
     expected_content_type: String,
     expected_body: Bytes,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
+    let observations = &state.observations;
     let (parts, body) = request.into_parts();
     let body = match body.collect().await {
         Ok(body) => body.to_bytes(),

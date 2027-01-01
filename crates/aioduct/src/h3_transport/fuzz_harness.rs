@@ -1521,7 +1521,7 @@ pub fn check_lifecycle_error_handshake_and_request(
 ) {
     let cause = build_protocol(cause_spec);
     let conn_err = build_conn_error(conn_error_spec);
-    let exit = Arc::new(build_driver_exit(exit_spec, 0));
+    let exit = build_driver_exit(exit_spec, 0);
     let op = operation_from_byte(op_byte);
 
     // 1. error.rs mappings
@@ -1530,7 +1530,7 @@ pub fn check_lifecycle_error_handshake_and_request(
     let _ = format!("{mapped_conn:?} {mapped_conn}");
 
     let mapped_exit = from_driver_termination(&exit);
-    let expect_ep_lost = matches!(*exit, DriverTermination::EndpointLost(_));
+    let expect_ep_lost = matches!(exit, DriverTermination::EndpointLost(_));
     if let HttpProtocolError::QuicDriver { endpoint_lost, .. } = mapped_exit {
         assert_eq!(endpoint_lost, expect_ep_lost);
     }
@@ -1560,7 +1560,7 @@ pub fn check_lifecycle_error_handshake_and_request(
     driver.record_for_test(build_driver_exit(exit_spec, 0));
     let normalized = normalize_close_cause(cause.clone(), &driver, retired_by_pool);
     let preferred = prefer_driver_cause(cause.clone(), &driver);
-    if matches!(*exit, DriverTermination::Finished(_)) {
+    if matches!(exit, DriverTermination::Finished(_)) {
         assert_eq!(preferred, cause);
     }
     if retired_by_pool
@@ -1576,13 +1576,13 @@ pub fn check_lifecycle_error_handshake_and_request(
     }
 
     let driver_reason = to_driver_reason(&conn_err);
-    let setup = setup_driver_cause(exit.clone(), driver_reason.clone());
+    let setup = setup_driver_cause(&exit, driver_reason.clone());
     if let Some(reason) = driver_reason.clone()
         && !driver_can_explain_mapped(&conn_err)
     {
         assert_eq!(setup, from_quic_connection_error(reason));
     }
-    let established = established_driver_cause(exit.clone(), driver_reason.clone());
+    let established = established_driver_cause(&exit, driver_reason.clone());
     if let Some(reason) = driver_reason
         && matches!(
             conn_err,
@@ -1625,7 +1625,7 @@ pub fn check_lifecycle_error_handshake_and_request(
         assert!(!identity_failure(&ai_err));
     }
 
-    let ce = connect_error_mapped(conn_err.clone(), Some(exit.clone()));
+    let ce = connect_error_mapped(conn_err.clone(), Some(&exit));
     let _ = retryable(&ce);
     let _ = identity_failure(&ce);
     if matches!(

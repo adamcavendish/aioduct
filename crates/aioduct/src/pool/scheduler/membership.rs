@@ -6,7 +6,7 @@ mod isolation;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 
 use http::Version;
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -20,7 +20,7 @@ use crate::core::time::MonoTime;
 use crate::endpoint_discovery::membership::Member;
 use crate::observer::{EndpointIdentity, TransportKind};
 use crate::pool::{
-    ConnectionPool, PoolInner, PoolKey, PoolOrigin, PooledConnection, ProtocolHint, ProxyRoute,
+    ConnectionPool, PoolKey, PoolOrigin, PoolShared, PooledConnection, ProtocolHint, ProxyRoute,
     RetiredIdle,
 };
 pub(super) use balance::Candidates;
@@ -484,7 +484,7 @@ impl<T> State<T> {
 
 /// A parked resolver must not keep the client's transports alive.
 pub(crate) struct MemberPublisher<B> {
-    pool: Weak<Mutex<PoolInner<B>>>,
+    pool: Weak<PoolShared<B>>,
     origin: PoolOrigin,
 }
 
@@ -614,7 +614,7 @@ impl<B> MemberPublisher<B> {
 pub(crate) struct Publication<B> {
     effects: Effects<PooledConnection<B>>,
     retired: Vec<RetiredIdle<B>>,
-    pool: Option<Arc<Mutex<PoolInner<B>>>>,
+    pool: Option<Arc<PoolShared<B>>>,
 }
 
 impl<B> Publication<B> {

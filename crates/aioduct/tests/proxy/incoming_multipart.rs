@@ -284,25 +284,25 @@ macro_rules! incoming_multipart_contract {
                     );
 
                     assert_eq!(broker.warm_identity, "warm:1");
-                    assert_eq!(origin.observations.connections(), 1);
+                    assert_eq!(origin.observations().connections(), 1);
                     assert_eq!(proxy_connections(), 1);
 
                     let (status, body) = post_raw_multipart(broker.addr, multipart_body);
 
                     assert_eq!(status, 200, "broker returned body: {body:?}");
                     assert_eq!(body, Bytes::from_static(b"upload:2"));
-                    assert_eq!(origin.observations.connections(), 2);
+                    assert_eq!(origin.observations().connections(), 2);
                     assert_eq!(proxy_connections(), 2);
-                    assert_eq!(origin.observations.uploads(), 1);
-                    assert_eq!(origin.observations.exact_uploads(), 1);
-                    assert_eq!(origin.observations.file_occurrences(), 1);
+                    assert_eq!(origin.observations().uploads(), 1);
+                    assert_eq!(origin.observations().exact_uploads(), 1);
+                    assert_eq!(origin.observations().file_occurrences(), 1);
 
                     origin.close_first_and_wait_blocking();
                     let (status, body) = get_follow_up(broker.addr);
 
                     assert_eq!(status, 200, "broker returned body: {body:?}");
                     assert_eq!(body, Bytes::from_static(b"follow-up:2"));
-                    assert_eq!(origin.observations.connections(), 2);
+                    assert_eq!(origin.observations().connections(), 2);
                     assert_eq!(
                         proxy_connections(),
                         2,

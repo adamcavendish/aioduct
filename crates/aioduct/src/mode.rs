@@ -397,11 +397,11 @@ pub(crate) mod sealed {
             + Unpin
             + 'static;
         #[cfg(not(target_arch = "wasm32"))]
-        type H1Returns: Clone + Default;
+        type H1Returns: Default;
         #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
-        type H3Endpoints: Clone;
+        type H3Endpoints;
         #[cfg(all(feature = "tower", not(target_arch = "wasm32")))]
-        type TowerConnectorSlot: Clone;
+        type TowerConnectorSlot;
         #[cfg(not(target_arch = "wasm32"))]
         type ForwardRequestHook;
         #[cfg(not(target_arch = "wasm32"))]
@@ -1909,7 +1909,7 @@ mod tests {
         // `download_chunks`) without repeating an explicit `O: Observer` bound, and
         // `ChunkSinkMode<R, C, S>` works without spelling defaulted `O`/`P` arguments.
         #[allow(dead_code)]
-        async fn generic_download<R, C: Clone, O, M: crate::EngineMode<R, C, O>>(
+        async fn generic_download<R, C, O, M: crate::EngineMode<R, C, O>>(
             client: &crate::HttpEngine<R, C, O, M>,
             buf: &mut Vec<u8>,
         ) -> Result<u64, crate::AioductError> {
@@ -1928,7 +1928,7 @@ mod tests {
         }
 
         #[allow(dead_code)]
-        async fn generic_sink_download<R, C: Clone, S, M: crate::ChunkSinkMode<R, C, S>>(
+        async fn generic_sink_download<R, C, S, M: crate::ChunkSinkMode<R, C, S>>(
             client: &crate::HttpEngine<R, C, crate::NoopObserver, M>,
             sink: S,
         ) -> Result<u64, crate::AioductError> {

@@ -1,13 +1,16 @@
-use super::managed::{ManagedIo, closed};
-use super::{LocalBufferedIo, PendingUpgrade, RawUpgraded};
-use crate::mode::LocalMode;
-use crate::runtime::task_group::{CloseOnDrop, TaskGroup};
-use futures_channel::oneshot;
-use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use futures_channel::oneshot;
+use parking_lot::Mutex;
+
+use super::managed::{ManagedIo, closed};
+use super::{LocalBufferedIo, PendingUpgrade, RawUpgraded};
+use crate::mode::LocalMode;
+use crate::runtime::task_group::{CloseOnDrop, TaskGroup};
 
 pub(crate) struct LocalUpgrade(oneshot::Sender<Claim>);
 
@@ -95,31 +98,30 @@ impl LocalUpgrade {
 // acknowledgement cross that boundary. The driver delivers Local I/O on its
 // thread.
 type Destination = RefCell<Option<RawUpgraded<LocalMode>>>;
+static NEXT_CLAIM_ID: AtomicU64 = AtomicU64::new(1);
 thread_local! {
-    static CLAIMS: RefCell<HashMap<usize, Weak<Destination>>> = RefCell::default();
+    static CLAIMS: RefCell<HashMap<u64, Weak<Destination>>> = RefCell::default();
 }
 
 struct Claim {
-    tag: Arc<()>,
+    tag: u64,
     ready: oneshot::Sender<()>,
 }
 
 struct Waiting {
-    tag: Arc<()>,
+    tag: u64,
     slot: Rc<Destination>,
 }
 
 impl Waiting {
     fn new() -> Self {
+        let tag = NEXT_CLAIM_ID.fetch_add(1, Ordering::Relaxed);
         let waiting = Self {
-            tag: Arc::new(()),
+            tag,
             slot: Rc::default(),
         };
         CLAIMS.with_borrow_mut(|claims| {
-            claims.insert(
-                Arc::as_ptr(&waiting.tag) as usize,
-                Rc::downgrade(&waiting.slot),
-            );
+            claims.insert(waiting.tag, Rc::downgrade(&waiting.slot));
         });
         waiting
     }
@@ -128,9 +130,7 @@ impl Waiting {
 impl Drop for Waiting {
     fn drop(&mut self) {
         let _ = CLAIMS.try_with(|claims| {
-            claims
-                .borrow_mut()
-                .remove(&(Arc::as_ptr(&self.tag) as usize));
+            claims.borrow_mut().remove(&self.tag);
         });
     }
 }
@@ -144,7 +144,7 @@ impl LocalUpgrade {
         let (ready, received) = oneshot::channel();
         self.0
             .send(Claim {
-                tag: waiting.tag.clone(),
+                tag: waiting.tag,
                 ready,
             })
             .map_err(|_| closed())?;
@@ -169,11 +169,7 @@ impl LocalH1Handoff {
         let Ok(claim) = claims.await else {
             return;
         };
-        let slot = CLAIMS.with_borrow(|claims| {
-            claims
-                .get(&(Arc::as_ptr(&claim.tag) as usize))
-                .and_then(Weak::upgrade)
-        });
+        let slot = CLAIMS.with_borrow(|claims| claims.get(&claim.tag).and_then(Weak::upgrade));
         let Some(slot) = slot else {
             return;
         };

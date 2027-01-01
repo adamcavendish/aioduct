@@ -3,8 +3,7 @@ use std::cell::RefCell;
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::Pin;
-use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::task::{Context, Poll};
 
 use tower_layer::Layer;
@@ -22,15 +21,14 @@ use super::{ConnectInfo, ConnectorService};
 ///
 /// Wraps a `LayeredConnectorSend<C>` but erases the `C` type parameter so the parent
 /// struct doesn't need `C: ConnectorSend` in its definition.
-#[derive(Clone)]
 pub struct TowerConnectorSendSlot {
-    inner: Arc<dyn Any + Send + Sync>,
+    inner: Box<dyn Any + Send + Sync>,
 }
 
 impl TowerConnectorSendSlot {
     pub(crate) fn new<C: ConnectorSend>(connector: LayeredConnectorSend<C>) -> Self {
         Self {
-            inner: Arc::new(connector),
+            inner: Box::new(connector),
         }
     }
 
@@ -94,15 +92,7 @@ where
 
 /// A connector wrapped with tower layers.
 pub(crate) struct LayeredConnectorSend<C: ConnectorSend> {
-    inner: Arc<dyn BoxedConnectorSendTrait<C::Stream>>,
-}
-
-impl<C: ConnectorSend> Clone for LayeredConnectorSend<C> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
+    inner: Box<dyn BoxedConnectorSendTrait<C::Stream>>,
 }
 
 impl<C: ConnectorSend> LayeredConnectorSend<C> {
@@ -116,7 +106,7 @@ impl<C: ConnectorSend> LayeredConnectorSend<C> {
         S::Future: Send + 'static,
     {
         Self {
-            inner: Arc::new(ServiceConnectorSend {
+            inner: Box::new(ServiceConnectorSend {
                 inner: Mutex::new(service),
             }),
         }
@@ -163,15 +153,14 @@ where
 ///
 /// Wraps a `LayeredConnectorLocal<C>` while erasing `C` so the parent struct
 /// does not need `C: ConnectorLocal` in its definition.
-#[derive(Clone)]
 pub struct TowerConnectorLocalSlot {
-    inner: Rc<dyn Any>,
+    inner: Box<dyn Any>,
 }
 
 impl TowerConnectorLocalSlot {
     pub(crate) fn new<C: ConnectorLocal + Clone>(connector: LayeredConnectorLocal<C>) -> Self {
         Self {
-            inner: Rc::new(connector),
+            inner: Box::new(connector),
         }
     }
 
@@ -227,15 +216,7 @@ where
 
 /// A local (`!Send`) connector wrapped with tower layers.
 pub(crate) struct LayeredConnectorLocal<C: ConnectorLocal + Clone> {
-    inner: Rc<dyn BoxedConnectorLocalTrait<C::Stream>>,
-}
-
-impl<C: ConnectorLocal + Clone> Clone for LayeredConnectorLocal<C> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: Rc::clone(&self.inner),
-        }
-    }
+    inner: Box<dyn BoxedConnectorLocalTrait<C::Stream>>,
 }
 
 impl<C: ConnectorLocal + Clone> LayeredConnectorLocal<C> {
@@ -244,7 +225,7 @@ impl<C: ConnectorLocal + Clone> LayeredConnectorLocal<C> {
         S: Service<ConnectInfo, Response = C::Stream, Error = io::Error> + Clone + 'static,
     {
         Self {
-            inner: Rc::new(ServiceConnectorLocal {
+            inner: Box::new(ServiceConnectorLocal {
                 inner: RefCell::new(service),
             }),
         }
@@ -342,6 +323,8 @@ mod tests_send {
 
 #[cfg(all(test, feature = "compio"))]
 mod tests_local {
+    use std::rc::Rc;
+
     use crate::runtime::RuntimeCompletion;
     use crate::runtime::compio_rt::{CompioRuntime, TcpConnector};
 
@@ -393,24 +376,6 @@ mod tests_local {
                 crate::runtime::transport::DialTicket::new().0,
             );
             let result = connector.connect(info).await;
-            assert!(result.is_err());
-        })
-        .unwrap();
-    }
-
-    #[test]
-    fn layered_connector_local_clone_shares_behavior() {
-        CompioRuntime::block_on(async {
-            let layer = tower_layer::Identity::new();
-            let connector = apply_layer_local::<CompioRuntime, _, _>(TcpConnector, layer);
-            let cloned = connector.clone();
-            let info = ConnectInfo::new(
-                "http://127.0.0.1:1".parse().unwrap(),
-                "127.0.0.1:1".parse().unwrap(),
-                None,
-                crate::runtime::transport::DialTicket::new().0,
-            );
-            let result = cloned.connect(info).await;
             assert!(result.is_err());
         })
         .unwrap();
@@ -487,15 +452,5 @@ mod tests_local {
         );
         // Verify the slot round-trips correctly by calling connect
         let _fut = retrieved.connect(info);
-    }
-
-    #[test]
-    fn tower_connector_local_slot_clone() {
-        let layer = tower_layer::Identity::new();
-        let connector = apply_layer_local::<CompioRuntime, _, _>(TcpConnector, layer);
-        let slot = TowerConnectorLocalSlot::new(connector);
-        let cloned = slot.clone();
-        // Both the original and clone should resolve to the same type
-        let _retrieved = cloned.get::<TcpConnector>();
     }
 }

@@ -42,18 +42,18 @@ pub(super) use super::doh_http::DohHttpVersion;
 /// on first encrypted DNS query so multiple
 /// [`DnsResolver`](crate::dns::DnsResolver) instances share one WebPKI root
 /// store instead of rebuilding it per resolver.
-static DEFAULT_BASE_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+static DEFAULT_BASE_CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
 #[cfg(feature = "dot")]
 static DEFAULT_DOT_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 #[cfg(feature = "doh")]
 static DEFAULT_DOH_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 #[cfg(feature = "doq")]
-static DEFAULT_DOQ_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+static DEFAULT_DOQ_CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
 #[cfg(feature = "doh3")]
-static DEFAULT_DOH3_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+static DEFAULT_DOH3_CONFIG: OnceLock<rustls::ClientConfig> = OnceLock::new();
 
-fn default_base_client_config() -> &'static Arc<rustls::ClientConfig> {
-    DEFAULT_BASE_CONFIG.get_or_init(|| Arc::clone(RustlsConnector::with_webpki_roots().config()))
+fn default_base_client_config() -> &'static rustls::ClientConfig {
+    DEFAULT_BASE_CONFIG.get_or_init(|| (**RustlsConnector::with_webpki_roots().config()).clone())
 }
 
 /// Internal per-resolver TLS state deriving isolated `rustls::ClientConfig`s
@@ -66,9 +66,9 @@ pub(crate) struct DnsTlsConfig {
     #[cfg(feature = "doh")]
     doh_config: OnceLock<Arc<rustls::ClientConfig>>,
     #[cfg(feature = "doq")]
-    doq_config: OnceLock<Arc<rustls::ClientConfig>>,
+    doq_config: OnceLock<rustls::ClientConfig>,
     #[cfg(feature = "doh3")]
-    doh3_config: OnceLock<Arc<rustls::ClientConfig>>,
+    doh3_config: OnceLock<rustls::ClientConfig>,
 }
 
 impl DnsTlsConfig {
@@ -158,15 +158,17 @@ impl DnsTlsConfig {
     /// 0-RTT early data disabled (RFC 9250 §§7.1–7.2) and `check_selected_alpn`
     /// enforced.
     #[cfg(feature = "doq")]
-    pub(crate) fn doq_client_config(&self) -> Arc<rustls::ClientConfig> {
+    pub(crate) fn doq_client_config(&self) -> &rustls::ClientConfig {
         match &self.base {
-            None => Arc::clone(DEFAULT_DOQ_CONFIG.get_or_init(|| {
-                isolate_dns_client_config(default_base_client_config(), vec![DOQ_ALPN.to_vec()])
-            })),
-            Some(base) => Arc::clone(
-                self.doq_config
-                    .get_or_init(|| isolate_dns_client_config(base, vec![DOQ_ALPN.to_vec()])),
-            ),
+            None => DEFAULT_DOQ_CONFIG.get_or_init(|| {
+                isolate_dns_client_config_value(
+                    default_base_client_config(),
+                    vec![DOQ_ALPN.to_vec()],
+                )
+            }),
+            Some(base) => self
+                .doq_config
+                .get_or_init(|| isolate_dns_client_config_value(base, vec![DOQ_ALPN.to_vec()])),
         }
     }
 
@@ -175,23 +177,25 @@ impl DnsTlsConfig {
     /// and 0-RTT early data disabled (RFC 8484 §8.2) and `check_selected_alpn`
     /// enforced.
     #[cfg(feature = "doh3")]
-    pub(crate) fn doh3_client_config(&self) -> Arc<rustls::ClientConfig> {
+    pub(crate) fn doh3_client_config(&self) -> &rustls::ClientConfig {
         match &self.base {
-            None => Arc::clone(DEFAULT_DOH3_CONFIG.get_or_init(|| {
-                isolate_dns_client_config(default_base_client_config(), vec![DOH3_ALPN.to_vec()])
-            })),
-            Some(base) => Arc::clone(
-                self.doh3_config
-                    .get_or_init(|| isolate_dns_client_config(base, vec![DOH3_ALPN.to_vec()])),
-            ),
+            None => DEFAULT_DOH3_CONFIG.get_or_init(|| {
+                isolate_dns_client_config_value(
+                    default_base_client_config(),
+                    vec![DOH3_ALPN.to_vec()],
+                )
+            }),
+            Some(base) => self
+                .doh3_config
+                .get_or_init(|| isolate_dns_client_config_value(base, vec![DOH3_ALPN.to_vec()])),
         }
     }
 }
 
-fn isolate_dns_client_config(
+fn isolate_dns_client_config_value(
     base: &rustls::ClientConfig,
     alpn_protocols: Vec<Vec<u8>>,
-) -> Arc<rustls::ClientConfig> {
+) -> rustls::ClientConfig {
     let mut cfg = base.clone();
     cfg.alpn_protocols = alpn_protocols;
     cfg.check_selected_alpn = true;
@@ -200,7 +204,15 @@ fn isolate_dns_client_config(
     // (`ClientSessionMemoryCache` keys tickets solely by `ServerName`, ignoring
     // port and ALPN — RFC 8484 §8.2).
     cfg.resumption = rustls::client::Resumption::disabled();
-    Arc::new(cfg)
+    cfg
+}
+
+#[cfg(any(feature = "dot", feature = "doh"))]
+fn isolate_dns_client_config(
+    base: &rustls::ClientConfig,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Arc<rustls::ClientConfig> {
+    Arc::new(isolate_dns_client_config_value(base, alpn_protocols))
 }
 
 #[cfg(any(feature = "dot", feature = "doh"))]
@@ -345,13 +357,10 @@ mod tests {
         assert_eq!(doh3_default.alpn_protocols, vec![b"h3".to_vec()]);
         assert!(doh3_default.check_selected_alpn);
         assert!(!doh3_default.enable_early_data);
-        assert!(Arc::ptr_eq(
-            &doh3_default,
-            &default_tls.doh3_client_config()
-        ));
-        assert!(Arc::ptr_eq(
-            &doh3_default,
-            &other_default_tls.doh3_client_config()
+        assert!(std::ptr::eq(doh3_default, default_tls.doh3_client_config()));
+        assert!(std::ptr::eq(
+            doh3_default,
+            other_default_tls.doh3_client_config()
         ));
 
         let mut connector = RustlsConnector::with_webpki_roots();
@@ -379,10 +388,10 @@ mod tests {
         assert_eq!(doq_default.alpn_protocols, vec![b"doq".to_vec()]);
         assert!(doq_default.check_selected_alpn);
         assert!(!doq_default.enable_early_data);
-        assert!(Arc::ptr_eq(&doq_default, &default_tls.doq_client_config()));
-        assert!(Arc::ptr_eq(
-            &doq_default,
-            &other_default_tls.doq_client_config()
+        assert!(std::ptr::eq(doq_default, default_tls.doq_client_config()));
+        assert!(std::ptr::eq(
+            doq_default,
+            other_default_tls.doq_client_config()
         ));
 
         let mut connector = RustlsConnector::with_webpki_roots();

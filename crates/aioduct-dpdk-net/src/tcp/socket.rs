@@ -194,12 +194,24 @@ impl ConnStatsAtomics {
     }
 }
 
+pub(crate) struct TcpTableShared {
+    pub(crate) driver_waker: Arc<AtomicWaker>,
+    pub(crate) dirty_queue: DirtyQueue,
+    pub(crate) listeners_dirty: AtomicBool,
+}
+
+impl TcpTableShared {
+    pub(crate) fn mark_listeners_dirty(&self) {
+        self.listeners_dirty.store(true, Ordering::Release);
+        self.driver_waker.wake();
+    }
+}
+
 pub(crate) struct TcpSocketShared {
     local_addr: SocketAddrV4,
     peer_addr: SocketAddrV4,
     tuple: TcpTuple,
-    driver_waker: Arc<AtomicWaker>,
-    dirty_queue: Arc<DirtyQueue>,
+    table: Arc<TcpTableShared>,
     queued_dirty: AtomicBool,
     stats: ConnStatsAtomics,
     state: Mutex<StreamIoState>,
@@ -212,8 +224,7 @@ impl TcpSocketShared {
         rx_cap: usize,
         tx_cap: usize,
         mss_hint: u32,
-        driver_waker: Arc<AtomicWaker>,
-        dirty_queue: Arc<DirtyQueue>,
+        table: Arc<TcpTableShared>,
     ) -> Self {
         let initial_wnd = rx_cap.min(u32::MAX as usize) as u32;
         Self {
@@ -223,8 +234,7 @@ impl TcpSocketShared {
                 local_port: local_addr.port(),
                 remote: peer_addr,
             },
-            driver_waker,
-            dirty_queue,
+            table,
             queued_dirty: AtomicBool::new(false),
             stats: ConnStatsAtomics::new(mss_hint.max(536).saturating_mul(10)),
             state: Mutex::new(StreamIoState {
@@ -298,9 +308,9 @@ impl TcpSocketShared {
 
     pub(crate) fn notify_worker(&self) {
         if !self.queued_dirty.swap(true, Ordering::AcqRel) {
-            self.dirty_queue.push(self.tuple);
+            self.table.dirty_queue.push(self.tuple);
         }
-        self.driver_waker.wake();
+        self.table.driver_waker.wake();
     }
 
     /// Clear the dedup dirty bit before polling this connection so concurrent app writes re-queue.
@@ -916,16 +926,14 @@ pub(crate) struct ListenerShared {
     accept_waker: AtomicWaker,
     app_dropped: AtomicBool,
     worker_closed: AtomicBool,
-    driver_waker: Arc<AtomicWaker>,
-    listeners_dirty: Arc<AtomicBool>,
+    table: Arc<TcpTableShared>,
 }
 
 impl ListenerShared {
     pub(crate) fn new(
         local_addr: SocketAddrV4,
         backlog_cap: usize,
-        driver_waker: Arc<AtomicWaker>,
-        listeners_dirty: Arc<AtomicBool>,
+        table: Arc<TcpTableShared>,
     ) -> Self {
         Self {
             local_addr,
@@ -934,8 +942,7 @@ impl ListenerShared {
             accept_waker: AtomicWaker::new(),
             app_dropped: AtomicBool::new(false),
             worker_closed: AtomicBool::new(false),
-            driver_waker,
-            listeners_dirty,
+            table,
         }
     }
 
@@ -1019,8 +1026,7 @@ impl Drop for DpdkTcpListener {
         for conn in dropped {
             conn.mark_app_dropped();
         }
-        self.shared.listeners_dirty.store(true, Ordering::Release);
-        self.shared.driver_waker.wake();
+        self.shared.table.mark_listeners_dirty();
     }
 }
 

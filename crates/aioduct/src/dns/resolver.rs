@@ -61,11 +61,17 @@ pub(crate) struct DnsResolverState {
     pub(crate) cache: SharedDnsCache,
     pub(crate) tracker: SharedServerTracker,
     pub(crate) machine_config: LookupMachineConfig,
-    pub(crate) pool: Arc<DnsConnPool>,
-    pub(crate) mdns_interfaces: Arc<MdnsInterfaceCache>,
+    pub(crate) pool: DnsConnPool,
+    pub(crate) mdns_interfaces: MdnsInterfaceCache,
     pub(super) clock: ResolverClock,
     #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
-    pub(crate) tls: Arc<DnsTlsConfig>,
+    pub(crate) tls: DnsTlsConfig,
+}
+
+impl AsRef<MdnsInterfaceCache> for DnsResolverState {
+    fn as_ref(&self) -> &MdnsInterfaceCache {
+        &self.mdns_interfaces
+    }
 }
 
 impl DnsResolverState {
@@ -126,11 +132,11 @@ impl DnsResolverState {
             ),
             tracker: SharedServerTracker::new(),
             machine_config,
-            pool: Arc::new(DnsConnPool::new()),
-            mdns_interfaces: Arc::new(MdnsInterfaceCache::new()),
+            pool: DnsConnPool::new(),
+            mdns_interfaces: MdnsInterfaceCache::new(),
             clock: ResolverClock::TransportLazy(OnceLock::new()),
             #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
-            tls: Arc::new(DnsTlsConfig::default_lazy()),
+            tls: DnsTlsConfig::default_lazy(),
         })
     }
 
@@ -311,10 +317,10 @@ impl DnsResolverBuilder {
         };
 
         #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
-        let tls = Arc::new(match self.tls {
+        let tls = match self.tls {
             Some(connector) => DnsTlsConfig::from_connector(&connector),
             None => DnsTlsConfig::default_lazy(),
-        });
+        };
 
         Ok(DnsResolver::from_parts(
             system_config,
@@ -492,7 +498,7 @@ impl DnsResolver<SystemClock> {
             cache_max_entries,
             ResolverClock::System,
             #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
-            Arc::new(DnsTlsConfig::default_lazy()),
+            DnsTlsConfig::default_lazy(),
         )
     }
 
@@ -504,7 +510,7 @@ impl DnsResolver<SystemClock> {
             cache_max_entries,
             ResolverClock::System,
             #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
-            Arc::new(DnsTlsConfig::default_lazy()),
+            DnsTlsConfig::default_lazy(),
         )
     }
 }
@@ -576,7 +582,7 @@ impl<R: RuntimeCompletion> DnsResolver<R> {
             cache_max_entries,
             ResolverClock::Runtime(OnceMonoClock::for_runtime::<R>()),
             #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
-            Arc::new(DnsTlsConfig::default_lazy()),
+            DnsTlsConfig::default_lazy(),
         )
     }
 
@@ -589,7 +595,7 @@ impl<R: RuntimeCompletion> DnsResolver<R> {
             cache_max_entries,
             ResolverClock::Runtime(OnceMonoClock::for_runtime::<R>()),
             #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
-            Arc::new(DnsTlsConfig::default_lazy()),
+            DnsTlsConfig::default_lazy(),
         )
     }
 }
@@ -599,9 +605,8 @@ impl<D> DnsResolver<D> {
         system_config: SystemConfig,
         cache_max_entries: usize,
         clock: ResolverClock,
-        #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))] tls: Arc<
-            DnsTlsConfig,
-        >,
+        #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
+        tls: DnsTlsConfig,
     ) -> Self {
         let cache =
             SharedDnsCache::new(DnsCacheConfig::default().with_max_entries(cache_max_entries));
@@ -611,8 +616,8 @@ impl<D> DnsResolver<D> {
             cache,
             tracker,
             machine_config: LookupMachineConfig::default(),
-            pool: Arc::new(DnsConnPool::new()),
-            mdns_interfaces: Arc::new(MdnsInterfaceCache::new()),
+            pool: DnsConnPool::new(),
+            mdns_interfaces: MdnsInterfaceCache::new(),
             clock,
             #[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
             tls,

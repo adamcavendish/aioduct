@@ -109,10 +109,7 @@ impl<'a, R, C, M: ExecutionMode> RequestParts<'a, R, C, M> {
         Ok(req)
     }
 
-    fn try_clone(&self) -> Option<Self>
-    where
-        C: Clone,
-    {
+    fn try_clone(&self) -> Option<Self> {
         let cloned_body = match &self.body {
             Some(b) => Some(b.try_clone()?),
             None => None,
@@ -222,7 +219,7 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     ) -> Self {
         let HttpEngine { inner, observer } = client;
         Self {
-            inner: RequestParts::new(EngineRef::Owned(Box::new(inner)), method, uri, fragment),
+            inner: RequestParts::new(EngineRef::Owned(inner), method, uri, fragment),
             observer: ObserverRef::Owned(observer),
             observation_disabled: false,
             observation_context: None,
@@ -750,7 +747,6 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     /// Returns `None` if the body is a non-cloneable stream.
     pub fn try_clone(&self) -> Option<Self>
     where
-        C: Clone,
         O::Context: Clone,
     {
         Some(Self {

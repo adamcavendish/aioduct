@@ -232,10 +232,10 @@ async fn run_sim_h3_roundtrip(profile: LinkProfile, vlan_id: Option<u16>, payloa
     let server_sock = server_host.bind_udp(Some(4433)).unwrap();
     let server_task = spawn_sim_h3_server(server_sock, server_cfg).await;
 
-    let factory = Arc::new(SimUdpFactory {
+    let factory = SimUdpFactory {
         stack: Arc::clone(&client_host.stack),
         waker: Arc::clone(&client_host.waker),
-    });
+    };
     let h3_cfg = Http3Config::new()
         .stream_receive_window(8 * 1024 * 1024)
         .receive_window(16 * 1024 * 1024)
@@ -318,10 +318,10 @@ async fn sim_network_exclusive_endpoint_releases_udp_port_on_disposal() {
     let server_sock = server_host.bind_udp(Some(4433)).unwrap();
     let server_task = spawn_sim_h3_server(server_sock, server_cfg).await;
 
-    let factory = Arc::new(SimUdpFactory {
+    let factory = SimUdpFactory {
         stack: Arc::clone(&client_host.stack),
         waker: Arc::clone(&client_host.waker),
-    });
+    };
 
     let client = TokioClient::builder()
         .tls(aioduct::tls::RustlsConnector::new(Arc::new(client_tls)))

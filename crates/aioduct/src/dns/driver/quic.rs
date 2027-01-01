@@ -418,7 +418,7 @@ impl CryptoSession for StrictAlpnQuicSession {
 /// storage (`NoneTokenStore`) per RFC 9250 §§5.5.3, 7.3 to prevent
 /// cross-connection client correlation.
 pub(super) fn build_dns_quic_client_config(
-    tls_config: Arc<rustls::ClientConfig>,
+    tls_config: &rustls::ClientConfig,
     transport: TransportConfig,
     expected_alpn: &'static [u8],
 ) -> Result<ClientConfig, DnsError> {
@@ -426,7 +426,7 @@ pub(super) fn build_dns_quic_client_config(
     // ALPN and an unoffered/incompatible server-selected ALPN emit RFC 9001
     // §8.1 `0x0178` (`no_application_protocol` -> `DnsTlsKind::AlpnMismatch`)
     // rather than rustls's default `0x012f` (`illegal_parameter`).
-    let mut cfg = (*tls_config).clone();
+    let mut cfg = tls_config.clone();
     cfg.check_selected_alpn = false;
     let tls_config = Arc::new(cfg);
 
@@ -3091,10 +3091,10 @@ mod tests {
             // Offer both `doq` and `h2` in rustls so the server accepts `h2`
             // without a server-side alert, exercising `StrictAlpnQuicSession`'s
             // client-side RFC 9001 §8.1 `0x0178` abort directly.
-            let mut multi_alpn_tls = (*client_tls.doq_client_config()).clone();
+            let mut multi_alpn_tls = client_tls.doq_client_config().clone();
             multi_alpn_tls.alpn_protocols = vec![b"doq".to_vec(), b"h2".to_vec()];
             let client_cfg = build_dns_quic_client_config(
-                Arc::new(multi_alpn_tls),
+                &multi_alpn_tls,
                 crate::dns::driver::doq::doq_transport_config(Duration::from_secs(30)),
                 b"doq",
             )

@@ -10,7 +10,6 @@ mod service_binding;
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -1197,14 +1196,13 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             && original_uri.scheme() == Some(&Scheme::HTTP)
             && conn.version() == Version::HTTP_2;
         if adaptive_h2_reuse && let HttpConnection::H2(sender) = &conn.conn {
-            let control = Arc::clone(sender.control());
             // Keep caller `connection_deadline` expiry separate from pooled
             // transport errors (such as H2 keep-alive ping timeout or socket
             // `TimedOut`) so a dead shared connection triggers reacquire
             // rather than aborting the caller as a connect timeout.
             let preface = connection_deadline
                 .run::<R, _, _>(async {
-                    Ok::<_, AioductError>(control.wait_preface_for_reuse().await)
+                    Ok::<_, AioductError>(sender.control().wait_preface_for_reuse().await)
                 })
                 .await?;
             if preface.is_err() {

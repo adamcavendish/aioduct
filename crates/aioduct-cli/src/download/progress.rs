@@ -1,7 +1,5 @@
 use std::io::IsTerminal;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
@@ -24,8 +22,6 @@ pub struct ProgressTracker {
 #[derive(Clone)]
 pub struct ProgressHandle {
     bar: ProgressBar,
-    downloaded: Arc<AtomicU64>,
-    total: Arc<AtomicU64>,
 }
 
 impl ProgressTracker {
@@ -75,11 +71,7 @@ impl ProgressTracker {
             bar
         };
 
-        ProgressHandle {
-            bar,
-            downloaded: Arc::new(AtomicU64::new(0)),
-            total: Arc::new(AtomicU64::new(0)),
-        }
+        ProgressHandle { bar }
     }
 
     pub fn print_summary(&self, results: &[DownloadResult]) {
@@ -199,24 +191,19 @@ impl ProgressHandle {
     pub fn hidden() -> Self {
         Self {
             bar: ProgressBar::hidden(),
-            downloaded: Arc::new(AtomicU64::new(0)),
-            total: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub fn set_total(&self, total: u64) {
-        self.total.store(total, Ordering::Relaxed);
         self.bar.set_length(total);
     }
 
     pub fn set_downloaded(&self, bytes: u64) {
-        self.downloaded.store(bytes, Ordering::Relaxed);
         self.bar.set_position(bytes);
     }
 
     pub fn add_downloaded(&self, bytes: u64) {
-        let prev = self.downloaded.fetch_add(bytes, Ordering::Relaxed);
-        self.bar.set_position(prev + bytes);
+        self.bar.inc(bytes);
     }
 
     pub fn finish_ok(&self) {

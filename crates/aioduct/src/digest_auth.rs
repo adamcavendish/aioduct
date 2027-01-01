@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::Arc;
+use std::sync::Mutex;
 
 use http::header::{HeaderValue, WWW_AUTHENTICATE};
 use http::{HeaderMap, Method, StatusCode, Uri};
@@ -12,11 +12,10 @@ pub(crate) mod fuzz_harness;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone)]
 pub(crate) struct DigestAuth {
     username: String,
     password: String,
-    nonce_counts: Arc<std::sync::Mutex<HashMap<String, u32>>>,
+    nonce_counts: Mutex<HashMap<String, u32>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,7 +179,7 @@ impl DigestAuth {
         Self {
             username,
             password,
-            nonce_counts: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            nonce_counts: Mutex::new(HashMap::new()),
         }
     }
 

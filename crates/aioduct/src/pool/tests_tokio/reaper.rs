@@ -125,7 +125,7 @@ async fn reaper_cleans_san_index_for_expired_connections() {
     let k = key_https("origin.example.com:443");
 
     let mut conn = make_h2_conn().await;
-    conn.sans = std::sync::Arc::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
+    conn.sans = Box::from(vec!["origin.example.com".into(), "cdn.example.com".into()]);
     conn.remote_addr = Some(std::net::SocketAddr::from(([10, 0, 0, 1], 443)));
     pool.checkin(k, conn);
 
@@ -174,7 +174,7 @@ async fn reaper_removes_retired_certificate_names_from_a_live_key() {
     {
         let mut inner = pool.inner.lock().unwrap();
         assert_eq!(inner.physical.lock().cached[&key].len(), 2);
-        ConnectionPool::prune_expired(&mut inner, &pool.counters, &mut retired);
+        ConnectionPool::prune_expired(&mut inner, &pool.inner.counters, &mut retired);
         assert_eq!(inner.san_index.len(), 4);
         assert_eq!(inner.san_index["origin.example"][&key], 2);
         assert_eq!(inner.san_index["shared.example"][&key], 2);
@@ -185,7 +185,7 @@ async fn reaper_removes_retired_certificate_names_from_a_live_key() {
     tokio::time::advance(Duration::from_secs(5)).await;
     {
         let mut inner = pool.inner.lock().unwrap();
-        ConnectionPool::prune_expired(&mut inner, &pool.counters, &mut retired);
+        ConnectionPool::prune_expired(&mut inner, &pool.inner.counters, &mut retired);
         assert!(!inner.san_index.contains_key("cert-22.example"));
         assert_eq!(inner.san_index["shared.example"][&key], 1);
     }
@@ -197,7 +197,7 @@ async fn reaper_removes_retired_certificate_names_from_a_live_key() {
     assert_eq!(shared().unwrap().key.as_ref(), Some(&key));
     let other = key_https("other.example:443");
     let mut sibling = make_h2_conn().await;
-    sibling.sans = Arc::from(["shared.example".to_owned()]);
+    sibling.sans = Box::from(["shared.example".to_owned()]);
     sibling.remote_addr = Some(addr);
     pool.checkin(other.clone(), sibling);
     pool.evict(&key);

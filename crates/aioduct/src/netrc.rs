@@ -12,8 +12,13 @@ use http::{HeaderMap, Uri};
 /// A parsed .netrc file mapping machine names to credentials.
 #[derive(Debug, Clone)]
 pub struct Netrc {
-    entries: Arc<HashMap<String, NetrcEntry>>,
-    default: Option<Arc<NetrcEntry>>,
+    inner: Arc<NetrcInner>,
+}
+
+#[derive(Debug)]
+struct NetrcInner {
+    entries: HashMap<String, NetrcEntry>,
+    default: Option<NetrcEntry>,
 }
 
 /// A single machine entry from a .netrc file.
@@ -150,19 +155,18 @@ impl Netrc {
         flush_section(&mut section, &mut entries, &mut default);
 
         Self {
-            entries: Arc::new(entries),
-            default,
+            inner: Arc::new(NetrcInner { entries, default }),
         }
     }
 
     fn lookup(&self, host: &str) -> Option<(&str, &str)> {
         let normalized = normalize_host(host);
         if !normalized.is_empty()
-            && let Some(entry) = self.entries.get(&normalized)
+            && let Some(entry) = self.inner.entries.get(&normalized)
         {
             return Some((&entry.login, &entry.password));
         }
-        if let Some(ref entry) = self.default {
+        if let Some(ref entry) = self.inner.default {
             return Some((&entry.login, &entry.password));
         }
         None
@@ -183,7 +187,7 @@ fn normalize_host(host: &str) -> String {
 fn flush_section(
     section: &mut ActiveSection,
     entries: &mut HashMap<String, NetrcEntry>,
-    default: &mut Option<Arc<NetrcEntry>>,
+    default: &mut Option<NetrcEntry>,
 ) {
     match std::mem::take(section) {
         ActiveSection::None => {}
@@ -194,7 +198,7 @@ fn flush_section(
         }
         ActiveSection::Default(entry) => {
             if default.is_none() {
-                *default = Some(Arc::new(entry));
+                *default = Some(entry);
             }
         }
     }

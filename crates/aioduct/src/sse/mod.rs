@@ -101,7 +101,7 @@ impl SseDecoder {
     }
 
     /// Returns the current `Last-Event-ID`.
-    pub fn last_event_id(&self) -> &Arc<str> {
+    pub fn last_event_id(&self) -> &str {
         &self.last_event_id
     }
 
@@ -799,11 +799,11 @@ mod tests {
 
         let e1 = decoder.decode(&mut buf).unwrap().unwrap();
         assert_eq!(e1, msg_with_id("message", "a", "first"));
-        assert_eq!(&**decoder.last_event_id(), "first");
+        assert_eq!(decoder.last_event_id(), "first");
 
         let e2 = decoder.decode(&mut buf).unwrap().unwrap();
         assert_eq!(e2, msg_with_id("message", "b", "second"));
-        assert_eq!(&**decoder.last_event_id(), "second");
+        assert_eq!(decoder.last_event_id(), "second");
     }
 
     #[test]
@@ -1100,7 +1100,7 @@ mod tests {
                 events.push(event);
             }
         }
-        (events, decoder.last_event_id().clone(), buf)
+        (events, Arc::from(decoder.last_event_id()), buf)
     }
 
     #[test]
@@ -1277,11 +1277,11 @@ mod tests {
         let mut decoder = SseDecoder::new();
         let mut buf = BytesMut::from(&b"id: committed\n\n"[..]);
         assert!(decoder.decode(&mut buf).is_none());
-        assert_eq!(&**decoder.last_event_id(), "committed");
+        assert_eq!(decoder.last_event_id(), "committed");
         // Incomplete event before EOF does NOT commit last_event_id.
         buf.extend_from_slice(b"id: uncommitted\ndata: partial\n");
         assert!(decoder.decode(&mut buf).is_none());
-        assert_eq!(&**decoder.last_event_id(), "committed");
+        assert_eq!(decoder.last_event_id(), "committed");
         // Empty data lines preserve exact LF count per WHATWG.
         assert_eq!(decode_one(b"data:\ndata:\n\n"), msg("message", "\n"));
         assert_eq!(decode_one(b"data: a\ndata:\n\n"), msg("message", "a\n"));
@@ -1518,6 +1518,6 @@ mod tests {
             ]
         );
         // Unterminated trailing block at EOF must neither dispatch nor commit last_event_id.
-        assert_eq!(&**decoder.last_event_id(), "");
+        assert_eq!(decoder.last_event_id(), "");
     }
 }

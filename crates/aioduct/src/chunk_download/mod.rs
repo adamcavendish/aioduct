@@ -224,7 +224,7 @@ impl<R, C, O, M: ExecutionMode> Deref for EngineLease<R, C, O, M> {
     }
 }
 
-impl<R, C: Clone, O, M: ExecutionMode> ChunkEngineProvider<R, C, O, M> for HttpEngine<R, C, O, M> {
+impl<R, C, O, M: ExecutionMode> ChunkEngineProvider<R, C, O, M> for HttpEngine<R, C, O, M> {
     type Lease = EngineLease<R, C, O, M>;
 
     #[inline]

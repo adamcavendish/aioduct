@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
@@ -144,9 +144,8 @@ impl AltSvcEntry {
 }
 
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
-#[derive(Clone)]
 pub(crate) struct AltSvcCache {
-    inner: Arc<OnceLock<Mutex<Advertisements>>>,
+    inner: OnceLock<Mutex<Advertisements>>,
     clock: LazyMonoClock,
 }
 
@@ -159,7 +158,7 @@ impl AltSvcCache {
 
     pub(crate) fn new_with_clock(clock: impl Into<LazyMonoClock>) -> Self {
         Self {
-            inner: Arc::default(),
+            inner: OnceLock::new(),
             clock: clock.into(),
         }
     }
@@ -824,9 +823,13 @@ pub(crate) mod fuzz_harness {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+    use std::sync::Arc;
+
     #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
     use http::uri::Scheme;
+
+    use super::*;
 
     #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
     mod capacity;
@@ -1179,21 +1182,30 @@ mod tests {
         assert!(!entry.supports_h3());
     }
 
-    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
-    #[test]
-    fn test_cache_clone_shares_state() {
-        let cache = AltSvcCache::new();
-        let cloned = cache.clone();
+    #[cfg(all(
+        feature = "http3",
+        feature = "rustls",
+        feature = "tokio",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn test_cache_engine_clone_shares_state() {
+        let client = crate::TokioClient::builder().http3(true).build().unwrap();
+        let cloned = client.clone();
         let origin = https_origin("shared.com:443");
         let entries = vec![AltSvcEntry {
             protocol: Version::HTTP_3,
             host: None,
             port: 443,
             max_age: Duration::from_secs(3600),
-            recorded_at: cache.now(),
+            recorded_at: client.inner.core.alt_svc_cache.now(),
         }];
-        cache.insert(origin.clone(), entries.into());
-        assert!(cloned.lookup_h3(&origin).is_some());
+        client
+            .inner
+            .core
+            .alt_svc_cache
+            .insert(origin.clone(), entries.into());
+        assert!(cloned.inner.core.alt_svc_cache.lookup_h3(&origin).is_some());
     }
 
     #[test]

@@ -310,12 +310,13 @@ pub(super) struct State<T> {
     h2_limit: NonZeroUsize,
     closed: bool,
     next_id: u64,
-    latest_ticket: Arc<AtomicU64>,
+    latest_ticket_value: u64,
+    latest_ticket: Option<Arc<AtomicU64>>,
     physical: HashMap<PhysicalId, PhysicalRecord<T>>,
     counts: HashMap<CapacityKey, CapacityUsage>,
     // Alternates wait for a physical slot or a reusable sender. Wake them
     // through Effects after FIFO assignments and cache updates are complete.
-    dial_capacity: HashMap<CapacityKey, Arc<event_listener::Event>>,
+    dial_capacity: HashMap<CapacityKey, event_listener::Event>,
     idle: HashMap<PoolKey, VecDeque<PhysicalId>>,
     waiters: BTreeMap<WaiterId, Waiter<T>>,
     discovery: BTreeMap<DiscoveryTicket, PoolKey>,
@@ -358,7 +359,8 @@ struct EffectsInner<T> {
     discard_wakers: Vec<Waker>,
     changed: HashSet<CapacityKey>,
     trim: HashSet<PoolKey>,
-    notify: Vec<Arc<event_listener::Event>>,
+    notify_dial: Vec<event_listener::Event>,
+    notify_deadline: Option<Arc<event_listener::Event>>,
 }
 
 impl<T> Default for EffectsInner<T> {
@@ -373,7 +375,8 @@ impl<T> Default for EffectsInner<T> {
             discard_wakers: Vec::new(),
             changed: HashSet::new(),
             trim: HashSet::new(),
-            notify: Vec::new(),
+            notify_dial: Vec::new(),
+            notify_deadline: None,
         }
     }
 }
@@ -455,13 +458,18 @@ impl<T> Effects<T> {
         self.inner_mut().trim.insert(key);
     }
 
-    fn push_notify(&mut self, event: Arc<event_listener::Event>) {
-        self.inner_mut().notify.push(event);
+    fn extend_notify(&mut self, iter: impl IntoIterator<Item = event_listener::Event>) {
+        for event in iter {
+            self.inner_mut().notify_dial.push(event);
+        }
     }
 
-    fn extend_notify(&mut self, iter: impl IntoIterator<Item = Arc<event_listener::Event>>) {
-        for event in iter {
-            self.inner_mut().notify.push(event);
+    fn notify_deadline(&mut self, event: Option<&Arc<event_listener::Event>>) {
+        if let Some(event) = event {
+            let slot = &mut self.inner_mut().notify_deadline;
+            if slot.is_none() {
+                *slot = Some(Arc::clone(event));
+            }
         }
     }
 
@@ -514,7 +522,10 @@ impl<T> Effects<T> {
         }
         drop(inner.dispose);
         drop(inner.discard_wakers);
-        for event in inner.notify {
+        for event in inner.notify_dial {
+            event.notify(usize::MAX);
+        }
+        if let Some(event) = inner.notify_deadline {
             event.notify(usize::MAX);
         }
         for waker in inner.wake {
@@ -586,7 +597,8 @@ impl<T> Scheduler<T> {
                     negotiating: HashMap::new(),
                     closed: false,
                     next_id: 0,
-                    latest_ticket: Default::default(),
+                    latest_ticket_value: 0,
+                    latest_ticket: None,
                     physical: HashMap::new(),
                     counts: HashMap::new(),
                     dial_capacity: HashMap::new(),
@@ -666,7 +678,7 @@ impl<T> Scheduler<T> {
     #[cfg(all(test, feature = "rustls"))]
     pub(super) fn wake_reaper(&self, effects: &mut Effects<T>) {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        effects.extend_notify(state.deadline_changed.iter().cloned());
+        effects.notify_deadline(state.deadline_changed.as_ref());
     }
 
     /// Take a consistent snapshot for the pool's single reaper. The listener owns
@@ -719,7 +731,7 @@ impl<T> Scheduler<T> {
             state.closed = true;
             effects.extend_notify(state.dial_capacity.drain().map(|(_, event)| event));
             state.waiter_deadlines.clear();
-            effects.extend_notify(state.deadline_changed.iter().cloned());
+            effects.notify_deadline(state.deadline_changed.as_ref());
             for waiter in mem::take(&mut state.waiters).into_values() {
                 if let Some(Assignment::Stream(_, value)) = waiter.assignment {
                     effects.push_dispose(value);
@@ -1866,9 +1878,8 @@ impl<T> Acquire<T> {
                             .waiter_deadlines
                             .first()
                             .is_none_or(|&(first, _)| end < first)
-                            && let Some(changed) = &state.deadline_changed
                         {
-                            effects.push_notify(changed.clone());
+                            effects.notify_deadline(state.deadline_changed.as_ref());
                         }
                         state.waiter_deadlines.insert((end, id));
                     }
@@ -1889,7 +1900,10 @@ impl<T> Acquire<T> {
                         },
                     );
                     state.waiting.entry(capacity).or_default().push_back(id);
-                    state.latest_ticket.store(id, Ordering::Release);
+                    state.latest_ticket_value = id;
+                    if let Some(slot) = &state.latest_ticket {
+                        slot.store(id, Ordering::Release);
+                    }
                     self.ticket = Some(id);
                     Poll::Pending
                 }
@@ -3437,7 +3451,11 @@ pub(crate) mod fuzz_harness {
                     let mut retired = Vec::new();
                     {
                         let mut guard = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        ConnectionPool::prune_expired(&mut guard, &pool.counters, &mut retired);
+                        ConnectionPool::prune_expired(
+                            &mut guard,
+                            &pool.inner.counters,
+                            &mut retired,
+                        );
                     }
                     for entry in retired {
                         entry.dispose();
@@ -3457,6 +3475,7 @@ pub(crate) mod fuzz_harness {
                         let mut guard = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
                         ConnectionPool::offer_cached_h1(
                             &mut guard,
+                            &pool.inner.counters,
                             &key,
                             &mut retired,
                             &mut effects,
@@ -3607,7 +3626,7 @@ pub(crate) mod fuzz_harness {
                             };
                             let mut meta = super::CacheMetadata::new(
                                 policy,
-                                &pool.counters,
+                                &pool.inner.counters,
                                 &mut inner.san_index,
                             );
                             scheduler.reap_expired(
@@ -3634,7 +3653,7 @@ pub(crate) mod fuzz_harness {
                                 };
                                 let mut meta = super::CacheMetadata::new(
                                     policy,
-                                    &pool.counters,
+                                    &pool.inner.counters,
                                     &mut inner.san_index,
                                 );
                                 if let Some(entry) = scheduler.reconcile_multiplex_cache(
@@ -3745,7 +3764,7 @@ pub(crate) mod fuzz_harness {
         let mut retired = Vec::new();
         {
             let mut guard = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
-            ConnectionPool::prune_expired(&mut guard, &pool.counters, &mut retired);
+            ConnectionPool::prune_expired(&mut guard, &pool.inner.counters, &mut retired);
         }
         for entry in retired {
             entry.dispose();

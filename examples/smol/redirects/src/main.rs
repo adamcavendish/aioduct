@@ -21,7 +21,7 @@ fn main() -> Result<(), aioduct::AioductError> {
 
         // Limited redirects — requesting 3 redirects but only allowing 1
         let client = SmolClient::builder()
-            .redirect_policy(RedirectPolicy::Limited(1))
+            .redirect_policy(RedirectPolicy::limited(1))
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap();
@@ -41,7 +41,7 @@ fn main() -> Result<(), aioduct::AioductError> {
 
         // No redirects
         let client = SmolClient::builder()
-            .redirect_policy(RedirectPolicy::None)
+            .redirect_policy(RedirectPolicy::none())
             .timeout(Duration::from_secs(10))
             .build()
             .unwrap();

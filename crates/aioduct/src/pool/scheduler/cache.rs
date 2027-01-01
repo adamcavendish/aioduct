@@ -8,7 +8,7 @@ use std::mem;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use http::Version;
@@ -22,7 +22,7 @@ use crate::pool::coalescing::{
     AliasCandidate, RejectedAlias, Rejections, san_lookup_name, wildcard_san_suffix,
 };
 use crate::pool::{
-    ExchangeBudget, Expiry, IdleConnection, PoolCounters, PoolInner, PoolKey, PoolOrigin,
+    ExchangeBudget, Expiry, IdleConnection, PoolCounters, PoolKey, PoolOrigin, PoolShared,
     PooledConnection, ProtocolHint, ProxyRoute, RetiredIdle, SanIndex,
 };
 
@@ -92,7 +92,7 @@ impl<T> State<T> {
             && next_expiry.is_none_or(|at| end < at)
         {
             *next_expiry = Some(end);
-            effects.extend_notify(self.deadline_changed.iter().cloned());
+            effects.notify_deadline(self.deadline_changed.as_ref());
         }
     }
 
@@ -168,7 +168,7 @@ impl<'a> CacheMetadata<'a> {
 /// Borrowed pool metadata updated alongside the scheduler cache under the
 /// `PoolInner -> Scheduler` lock hierarchy.
 pub(in crate::pool) struct CacheCheckout<'a, B, M, L> {
-    pub(in crate::pool) pool_weak: &'a Weak<Mutex<PoolInner<B>>>,
+    pub(in crate::pool) pool_weak: &'a Weak<PoolShared<B>>,
     pub(in crate::pool) meta: CacheMetadata<'a>,
     pub(in crate::pool) active: &'a mut HashMap<PoolKey, usize>,
     pub(in crate::pool) next_expiry: &'a mut Option<MonoTime>,
@@ -192,7 +192,7 @@ pub(in crate::pool) struct AliasCheckout<'a, B, L> {
     pub(in crate::pool) now: MonoTime,
     pub(in crate::pool) policy: CachePolicy,
     pub(in crate::pool) at_capacity: bool,
-    pub(in crate::pool) pool_weak: &'a Weak<Mutex<PoolInner<B>>>,
+    pub(in crate::pool) pool_weak: &'a Weak<PoolShared<B>>,
     pub(in crate::pool) exchange_limit: L,
 }
 
@@ -278,7 +278,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
     pub(in crate::pool) fn offer_cached_h1(
         &self,
         key: &PoolKey,
-        pool_weak: &Weak<Mutex<PoolInner<B>>>,
+        pool_weak: &Weak<PoolShared<B>>,
         meta: &mut CacheMetadata<'_>,
         next_expiry: &mut Option<MonoTime>,
         retired: &mut Vec<RetiredIdle<B>>,
@@ -355,7 +355,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::pool) fn checkin_cached(
         &self,
-        pool: &Arc<Mutex<PoolInner<B>>>,
+        pool: &Arc<PoolShared<B>>,
         key: PoolKey,
         mut connection: PooledConnection<B>,
         since: MonoTime,
@@ -600,7 +600,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
         &self,
         key: &PoolKey,
         id: Option<PhysicalId>,
-        budget: &Arc<ExchangeBudget>,
+        budget: &ExchangeBudget,
         withdraw: bool,
         meta: &mut CacheMetadata<'_>,
         next_expiry: &mut Option<MonoTime>,
@@ -618,7 +618,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
                         .connection
                         .exchange_budget
                         .as_ref()
-                        .is_some_and(|existing| Arc::ptr_eq(existing, budget))
+                        .is_some_and(|existing| std::ptr::eq(existing.as_ref(), budget))
                 }) {
                 let entry = queue.remove(i)?;
                 if let Some(expiry) =
@@ -639,7 +639,7 @@ impl<B: 'static> Scheduler<PooledConnection<B>> {
                         .connection
                         .exchange_budget
                         .as_ref()
-                        .is_some_and(|existing| Arc::ptr_eq(existing, budget))
+                        .is_some_and(|existing| std::ptr::eq(existing.as_ref(), budget))
                 });
                 evicted
             };
@@ -1017,7 +1017,7 @@ impl<B: 'static> State<PooledConnection<B>> {
         &mut self,
         scheduler: &Scheduler<PooledConnection<B>>,
         key: &PoolKey,
-        pool_weak: &Weak<Mutex<PoolInner<B>>>,
+        pool_weak: &Weak<PoolShared<B>>,
         meta: &mut CacheMetadata<'_>,
         retired: &mut Vec<RetiredIdle<B>>,
         effects: &mut Effects<PooledConnection<B>>,

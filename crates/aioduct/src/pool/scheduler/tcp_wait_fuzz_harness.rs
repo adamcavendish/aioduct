@@ -13,7 +13,7 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -521,7 +521,6 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
     let wait_timeout = limits
         .wait_timeout_ms
         .map(|ms| Duration::from_millis(ms.min(10_000)));
-    let reaper_started = Arc::new(AtomicBool::new(false));
 
     let mut base_pool = ConnectionPool::<BoxBodySend>::for_runtime::<FuzzRuntime>()
         .without_reaper()
@@ -579,7 +578,6 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
     let mut exchange_trackers: Vec<Pin<Box<dyn Future<Output = ()>>>> = Vec::new();
     let active_lifetimes = Rc::new(RefCell::new(VecDeque::new()));
     let observer = Arc::new(RecordingConnectObserver::default());
-    let _ = &reaper_started;
 
     // Keep track of polled futures via Rc<RefCell<...>> side channels.
     let race_outcomes = Rc::new(RefCell::new(Vec::new()));
@@ -1260,7 +1258,7 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
                 let mut retired = Vec::new();
                 {
                     let mut guard = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    ConnectionPool::prune_expired(&mut guard, &pool.counters, &mut retired);
+                    ConnectionPool::prune_expired(&mut guard, &pool.inner.counters, &mut retired);
                 }
                 for entry in retired {
                     entry.dispose();
@@ -1295,7 +1293,7 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
     let mut retired = Vec::new();
     {
         let mut guard = pool.inner.lock().unwrap_or_else(|e| e.into_inner());
-        ConnectionPool::prune_expired(&mut guard, &pool.counters, &mut retired);
+        ConnectionPool::prune_expired(&mut guard, &pool.inner.counters, &mut retired);
     }
     for entry in retired {
         entry.dispose();

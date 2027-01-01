@@ -202,7 +202,7 @@ pub(crate) struct HttpEngineCore<B> {
     pub(crate) pool: ConnectionPool<B>,
     pub(crate) wall_now: fn() -> std::time::SystemTime,
     pub(crate) fill_random: fn(&mut [u8]) -> Result<(), AioductError>,
-    pub(crate) base_url: Option<Arc<url::Url>>,
+    pub(crate) base_url: Option<url::Url>,
     pub(crate) address_family: crate::address_family::AddressFamily,
     pub(crate) redirect_policy: RedirectPolicy,
     pub(crate) timeout: Option<Duration>,
@@ -218,14 +218,18 @@ pub(crate) struct HttpEngineCore<B> {
     #[cfg(unix)]
     pub(crate) unix_socket: Option<PathBuf>,
     pub(crate) https_only: bool,
+    #[cfg_attr(
+        not(feature = "rustls"),
+        allow(dead_code, reason = "read by rustls service-binding paths and tests")
+    )]
     pub(crate) https_service_binding: bool,
     pub(crate) referer: bool,
     pub(crate) no_connection_reuse: bool,
     pub(crate) tcp_fast_open: bool,
     pub(crate) accept_encoding: crate::decompress::AcceptEncoding,
     pub(crate) accept_encoding_header: Option<http::HeaderValue>,
-    pub(crate) default_headers: Arc<HeaderMap>,
-    pub(crate) default_headers_with_accept_encoding: Arc<HeaderMap>,
+    pub(crate) default_headers: HeaderMap,
+    pub(crate) default_headers_with_accept_encoding: Option<HeaderMap>,
     pub(crate) default_headers_has_framing: bool,
     pub(crate) retry: Option<RetryConfig>,
     pub(crate) cookie_jar: Option<CookieJar>,
@@ -245,80 +249,23 @@ pub(crate) struct HttpEngineCore<B> {
     pub(crate) hsts: Option<crate::hsts::HstsStore<AttachedClock>>,
     pub(crate) adaptive_h2c: bool,
     pub(crate) h2c_probe_cache: H2cProbeCache,
+    #[cfg_attr(
+        not(feature = "rustls"),
+        allow(
+            dead_code,
+            reason = "read by rustls connection-coalescing paths and tests"
+        )
+    )]
     pub(crate) connection_coalescing: bool,
     pub(crate) sensitive_headers: HashSet<HeaderName>,
     #[cfg(feature = "rustls")]
-    pub(crate) tls: Option<Arc<crate::tls::RustlsConnector>>,
+    pub(crate) tls: Option<crate::tls::RustlsConnector>,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(crate) h3_enabled: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(crate) prefer_h3: bool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(crate) alt_svc_cache: crate::alt_svc::AltSvcCache,
-}
-
-impl<B: 'static> Clone for HttpEngineCore<B> {
-    fn clone(&self) -> Self {
-        Self {
-            clock: self.clock.clone(),
-            pool: self.pool.clone(),
-            wall_now: self.wall_now,
-            fill_random: self.fill_random,
-            base_url: self.base_url.clone(),
-            address_family: self.address_family,
-            redirect_policy: self.redirect_policy.clone(),
-            timeout: self.timeout,
-            connect_timeout: self.connect_timeout,
-            read_timeout: self.read_timeout,
-            write_timeout: self.write_timeout,
-            tcp_keepalive: self.tcp_keepalive,
-            tcp_keepalive_interval: self.tcp_keepalive_interval,
-            tcp_keepalive_retries: self.tcp_keepalive_retries,
-            local_address: self.local_address,
-            #[cfg(target_os = "linux")]
-            interface: self.interface.clone(),
-            #[cfg(unix)]
-            unix_socket: self.unix_socket.clone(),
-            https_only: self.https_only,
-            https_service_binding: self.https_service_binding,
-            referer: self.referer,
-            no_connection_reuse: self.no_connection_reuse,
-            tcp_fast_open: self.tcp_fast_open,
-            accept_encoding: self.accept_encoding.clone(),
-            accept_encoding_header: self.accept_encoding_header.clone(),
-            default_headers: self.default_headers.clone(),
-            default_headers_with_accept_encoding: self.default_headers_with_accept_encoding.clone(),
-            default_headers_has_framing: self.default_headers_has_framing,
-            retry: self.retry.clone(),
-            cookie_jar: self.cookie_jar.clone(),
-            proxy: self.proxy.clone(),
-            proxy_chain: self.proxy_chain.clone(),
-            client_side_load_balancing: self.client_side_load_balancing,
-            resolver: self.resolver.clone(),
-            auto_tune: self.auto_tune,
-            http2: self.http2.clone(),
-            netrc: self.netrc.clone(),
-            rate_limiter: self.rate_limiter.clone(),
-            bandwidth_limiter: self.bandwidth_limiter.clone(),
-            digest_auth: self.digest_auth.clone(),
-            message_signature: self.message_signature.clone(),
-            automatic_content_digest: self.automatic_content_digest,
-            cache: self.cache.clone(),
-            hsts: self.hsts.clone(),
-            adaptive_h2c: self.adaptive_h2c,
-            h2c_probe_cache: self.h2c_probe_cache.clone(),
-            connection_coalescing: self.connection_coalescing,
-            sensitive_headers: self.sensitive_headers.clone(),
-            #[cfg(feature = "rustls")]
-            tls: self.tls.clone(),
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            h3_enabled: self.h3_enabled,
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            prefer_h3: self.prefer_h3,
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            alt_svc_cache: self.alt_svc_cache.clone(),
-        }
-    }
 }
 
 /// Observer-erased internal engine backing [`HttpEngine`].
@@ -328,8 +275,7 @@ impl<B: 'static> Clone for HttpEngineCore<B> {
 /// observer implementations into a single `(R, C, M)` instantiation.
 pub(crate) struct HttpEngineInner<R, C, M: ExecutionMode = SendMode> {
     pub(crate) core: HttpEngineCore<M::BoxBody>,
-    pub(in crate::client) discovery:
-        Option<Arc<discovery::Discovery<M::BoxBody, M::DiscoveryAnswers>>>,
+    pub(in crate::client) discovery: Option<discovery::Discovery<M::BoxBody, M::DiscoveryAnswers>>,
     pub(in crate::client) h1_returns: M::H1Returns,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(crate) h3_endpoint: Option<M::H3Endpoints>,
@@ -339,24 +285,6 @@ pub(crate) struct HttpEngineInner<R, C, M: ExecutionMode = SendMode> {
     #[cfg(feature = "tower")]
     pub(crate) tower_connector: Option<M::TowerConnectorSlot>,
     pub(crate) _phantom: PhantomData<R>,
-}
-
-impl<R, C: Clone, M: ExecutionMode> Clone for HttpEngineInner<R, C, M> {
-    fn clone(&self) -> Self {
-        Self {
-            core: self.core.clone(),
-            discovery: self.discovery.clone(),
-            h1_returns: self.h1_returns.clone(),
-            #[cfg(all(feature = "http3", feature = "rustls"))]
-            h3_endpoint: self.h3_endpoint.clone(),
-            connector: self.connector.clone(),
-            connection_observer: self.connection_observer.clone(),
-            timing_precision: self.timing_precision,
-            #[cfg(feature = "tower")]
-            tower_connector: self.tower_connector.clone(),
-            _phantom: PhantomData,
-        }
-    }
 }
 
 impl<R, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
@@ -392,16 +320,29 @@ impl<R, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
 /// use [`LocalMode`], which avoids `+ Send` bounds while sharing the same
 /// unified request and builder API.
 pub struct HttpEngine<R, C, O = crate::observer::NoopObserver, M: ExecutionMode = SendMode> {
-    pub(crate) inner: HttpEngineInner<R, C, M>,
+    pub(crate) inner: Arc<HttpEngineInner<R, C, M>>,
     pub(crate) observer: Arc<O>,
 }
 
-impl<R, C: Clone, O, M: ExecutionMode> Clone for HttpEngine<R, C, O, M> {
+impl<R, C, O, M: ExecutionMode> Clone for HttpEngine<R, C, O, M> {
     fn clone(&self) -> Self {
         Self {
-            inner: self.inner.clone(),
-            observer: self.observer.clone(),
+            inner: Arc::clone(&self.inner),
+            observer: Arc::clone(&self.observer),
         }
+    }
+}
+
+impl<R, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
+    #[cfg(test)]
+    #[allow(dead_code, reason = "test helper used by feature-gated unit tests")]
+    pub(crate) fn inner_mut(&mut self) -> &mut HttpEngineInner<R, C, M> {
+        Arc::get_mut(&mut self.inner).expect("test engine inner must be uniquely owned")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_inner_for_test(self) -> HttpEngineInner<R, C, M> {
+        Arc::into_inner(self.inner).expect("test engine inner must be uniquely owned")
     }
 }
 
@@ -588,15 +529,12 @@ impl<R, C, O, M: ExecutionMode> HttpEngine<R, C, O, M> {
     }
 
     /// Start a parallel chunk download for the given URL.
-    pub fn chunk_download(&self, url: &str) -> crate::chunk_download::ChunkDownload<R, C, O, M>
-    where
-        C: Clone,
-    {
+    pub fn chunk_download(&self, url: &str) -> crate::chunk_download::ChunkDownload<R, C, O, M> {
         crate::chunk_download::ChunkDownload::new(self.clone(), url.to_owned())
     }
 
     fn resolve_url(&self, uri: &str) -> Result<(Uri, Option<String>), AioductError> {
-        resolve_request_url(self.inner.core.base_url.as_deref(), uri)
+        resolve_request_url(self.inner.core.base_url.as_ref(), uri)
     }
 }
 
@@ -831,20 +769,19 @@ pub(crate) type HttpEngineLocal<R, C, O = crate::observer::NoopObserver> =
 pub(super) fn precompute_default_headers(
     default_headers: HeaderMap,
     accept_encoding_header: Option<&http::HeaderValue>,
-) -> (Arc<HeaderMap>, Arc<HeaderMap>, bool) {
+) -> (HeaderMap, Option<HeaderMap>, bool) {
     let has_framing = default_headers.contains_key(http::header::TRANSFER_ENCODING)
         || default_headers.contains_key(http::header::CONTENT_LENGTH);
-    let default_headers = Arc::new(default_headers);
     let with_accept_encoding = match accept_encoding_header {
         Some(value)
             if !default_headers.contains_key(http::header::RANGE)
                 && !default_headers.contains_key(http::header::ACCEPT_ENCODING) =>
         {
-            let mut merged = (*default_headers).clone();
+            let mut merged = default_headers.clone();
             merged.insert(http::header::ACCEPT_ENCODING, value.clone());
-            Arc::new(merged)
+            Some(merged)
         }
-        _ => Arc::clone(&default_headers),
+        _ => None,
     };
     (default_headers, with_accept_encoding, has_framing)
 }

@@ -220,7 +220,7 @@ impl Wake for TaskWaker {
     }
 }
 
-struct RootWaker(Arc<AtomicBool>);
+struct RootWaker(AtomicBool);
 
 impl Wake for RootWaker {
     fn wake(self: Arc<Self>) {
@@ -423,12 +423,12 @@ fn drive_until_done_or_cancel<F: Future>(
     let start = ctx.clock.now_mono();
     let cancel_at = cancel_after_ms.map(|ms| start.saturating_add(Duration::from_millis(ms)));
     let mut future = std::pin::pin!(future);
-    let root_ready = Arc::new(AtomicBool::new(true));
-    let root_waker = Waker::from(Arc::new(RootWaker(Arc::clone(&root_ready))));
+    let root_ready = Arc::new(RootWaker(AtomicBool::new(true)));
+    let root_waker = Waker::from(Arc::clone(&root_ready));
     let mut cx = Context::from_waker(&root_waker);
 
     for _ in 0..MAX_DRIVE_STEPS {
-        if root_ready.swap(false, Ordering::AcqRel)
+        if root_ready.0.swap(false, Ordering::AcqRel)
             && let Poll::Ready(output) = future.as_mut().poll(&mut cx)
         {
             return DriveOutcome::Finished(output);
@@ -436,7 +436,7 @@ fn drive_until_done_or_cancel<F: Future>(
 
         ctx.run_until_stalled();
 
-        if root_ready.load(Ordering::Acquire) {
+        if root_ready.0.load(Ordering::Acquire) {
             continue;
         }
 
@@ -1536,7 +1536,7 @@ impl SocketConfig for SupervisedStream {
 
 #[derive(Clone)]
 struct FuzzSupervisedConnector {
-    specs: Arc<Vec<FuzzSupervisedCandidateSpec>>,
+    specs: Arc<[FuzzSupervisedCandidateSpec]>,
     next_dial_idx: Arc<AtomicUsize>,
     live_streams: Arc<AtomicUsize>,
 }
@@ -1656,7 +1656,7 @@ pub fn run_race_supervised_scenario(
             ordered_specs.push(by_addr.remove(pos).1);
         }
     }
-    let ordered_specs = Arc::new(ordered_specs);
+    let ordered_specs: Arc<[FuzzSupervisedCandidateSpec]> = Arc::from(ordered_specs);
 
     FuzzRuntime::enter(|ctx| {
         let live_streams = Arc::new(AtomicUsize::new(0));

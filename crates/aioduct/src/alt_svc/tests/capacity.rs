@@ -104,7 +104,7 @@ fn fifo_counts_services_and_reading_the_oldest_origin_keeps_its_position() {
     assert_eq!(cache.lookup_h3(&a), Some((None, 101)));
 
     // Partial eviction trims lower-preference tail entries (:102), keeping :101.
-    advertise(&cache.clone(), &c, r#"h3=":201""#);
+    advertise(&cache, &c, r#"h3=":201""#);
     assert_eq!(cache.lookup_h3(&a), Some((None, 101)));
     advertise(&cache, &c, r#"h3=":201", h3=":202""#);
     assert_eq!(cache.lookup_h3(&a), None);

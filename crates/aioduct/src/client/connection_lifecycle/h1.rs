@@ -1,6 +1,6 @@
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
@@ -28,8 +28,8 @@ pub(crate) use local::LocalH1Returns;
 /// exchanges whose upload or Hyper driver still needs polling after the
 /// response body ends, avoiding a per-response task spawn and `oneshot`
 /// allocation on the hot path.
-#[derive(Clone, Default)]
-pub struct SendH1Returns(Arc<OnceLock<mpsc::UnboundedSender<H1Return<BoxBodySend>>>>);
+#[derive(Default)]
+pub struct SendH1Returns(OnceLock<mpsc::UnboundedSender<H1Return<BoxBodySend>>>);
 
 impl SendH1Returns {
     fn sender<R: RuntimePoll>(&self) -> mpsc::UnboundedSender<H1Return<BoxBodySend>> {

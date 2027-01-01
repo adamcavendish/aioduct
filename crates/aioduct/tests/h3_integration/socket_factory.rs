@@ -340,7 +340,7 @@ async fn tokio_managed_quic_isolation_excludes_unsupported_shared_socket_familie
         .client_side_load_balancing(Default::default())
         .address_family(AddressFamily::PreferIpv6)
         .resolve_to_addrs("localhost", &[other, addr])
-        .h3_udp_socket_factory(Arc::new(CountingUdpFactory::new(/* ipv4_only */ true)))
+        .h3_udp_socket_factory(CountingUdpFactory::new(/* ipv4_only */ true))
         .timeout(Duration::from_secs(3))
         .build()
         .unwrap();
@@ -374,7 +374,7 @@ async fn tokio_managed_quic_reports_no_compatible_socket_family() {
         .http3(true)
         .client_side_load_balancing(Default::default())
         .resolve("localhost", SocketAddr::from((Ipv6Addr::LOCALHOST, 443)))
-        .h3_udp_socket_factory(Arc::new(CountingUdpFactory::new(/* ipv4_only */ true)))
+        .h3_udp_socket_factory(CountingUdpFactory::new(/* ipv4_only */ true))
         .build()
         .unwrap();
     let error = client

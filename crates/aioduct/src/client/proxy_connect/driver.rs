@@ -452,7 +452,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     };
                     #[cfg(feature = "rustls")]
                     {
-                        let Some(connector) = self.core.tls.as_deref() else {
+                        let Some(connector) = self.core.tls.as_ref() else {
                             event = ProxyConnectEvent::ProxyTls(Err(AioductError::Tls(
                                 crate::tls::TlsError::ConnectorNotConfigured,
                             )));
@@ -1049,7 +1049,7 @@ mod tests {
                     crate::tls::install_default_crypto_provider();
                     builder.tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
                 };
-                let core = builder.build().unwrap().inner.core;
+                let core = builder.build().unwrap().into_inner_for_test().core;
                 let clock = core.clock.clock_for_runtime::<FakeRuntime>();
                 let deadline = crate::client::AttemptTimeouts::with_clock(
                     clock,

@@ -438,7 +438,6 @@ mod tests {
     use std::collections::HashSet;
     use std::io;
     use std::net::SocketAddr;
-    use std::sync::Arc;
     use std::time::Duration;
 
     use http::HeaderMap;
@@ -536,8 +535,8 @@ mod tests {
             tcp_fast_open: false,
             accept_encoding: AcceptEncoding::default(),
             accept_encoding_header: None,
-            default_headers: Arc::new(HeaderMap::new()),
-            default_headers_with_accept_encoding: Arc::new(HeaderMap::new()),
+            default_headers: HeaderMap::new(),
+            default_headers_with_accept_encoding: None,
             default_headers_has_framing: false,
             retry: None,
             cookie_jar: None,

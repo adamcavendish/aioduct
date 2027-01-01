@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 
 use quinn_proto::{Chunk, ConnectionError, StreamId, VarInt};
 
-use super::connection::{ConnectionHandles, ConnectionShared};
+use super::connection::ConnectionHandles;
 
 /// Re-exported `quinn-proto` stream chunk returned by [`QuicRecvStream::poll_read_chunk`].
 pub(crate) type QuicChunk = Chunk;
@@ -53,20 +53,14 @@ pub(crate) enum ReadRejection {
 pub(crate) struct QuicSendStream {
     id: StreamId,
     locally_reset: Arc<AtomicBool>,
-    shared: Arc<ConnectionShared>,
     handles: Arc<ConnectionHandles>,
 }
 
 impl QuicSendStream {
-    pub(super) fn new(
-        id: StreamId,
-        shared: Arc<ConnectionShared>,
-        handles: Arc<ConnectionHandles>,
-    ) -> Self {
+    pub(super) fn new(id: StreamId, handles: Arc<ConnectionHandles>) -> Self {
         Self {
             id,
             locally_reset: Arc::new(AtomicBool::new(false)),
-            shared,
             handles,
         }
     }
@@ -86,12 +80,12 @@ impl QuicSendStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, WriteRejection>> {
-        self.shared.poll_send_write(self.id, cx, buf)
+        self.handles.poll_send_write(self.id, cx, buf)
     }
 
     /// Signal clean end-of-stream (`FIN`).
     pub(crate) fn finish(&mut self) -> Result<(), FinishRejection> {
-        self.shared.finish_send_stream(self.id)
+        self.handles.finish_send_stream(self.id)
     }
 
     /// Immediately reset the outgoing stream with `RESET_STREAM(error_code)`.
@@ -99,7 +93,7 @@ impl QuicSendStream {
     /// Also wakes any pending [`QuicStopped`] waiters so a locally reset stream
     /// never parks `stopped()` until connection close.
     pub(crate) fn reset(&mut self, error_code: VarInt) -> bool {
-        self.shared
+        self.handles
             .reset_send_stream(self.id, &self.locally_reset, error_code)
     }
 
@@ -112,8 +106,7 @@ impl QuicSendStream {
         QuicStopped {
             id: self.id,
             locally_reset: Arc::clone(&self.locally_reset),
-            shared: Arc::clone(&self.shared),
-            _handles: Arc::clone(&self.handles),
+            handles: Arc::clone(&self.handles),
             waiter_id: None,
         }
     }
@@ -131,7 +124,7 @@ impl QuicSendStream {
 
 impl Drop for QuicSendStream {
     fn drop(&mut self) {
-        self.shared.drop_send_stream(self.id);
+        self.handles.drop_send_stream(self.id);
     }
 }
 
@@ -141,8 +134,7 @@ impl Drop for QuicSendStream {
 pub(crate) struct QuicStopped {
     id: StreamId,
     locally_reset: Arc<AtomicBool>,
-    shared: Arc<ConnectionShared>,
-    _handles: Arc<ConnectionHandles>,
+    handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
 
@@ -151,7 +143,7 @@ impl Future for QuicStopped {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.shared
+        this.handles
             .poll_send_stopped(this.id, &this.locally_reset, &mut this.waiter_id, cx)
     }
 }
@@ -159,7 +151,7 @@ impl Future for QuicStopped {
 impl Drop for QuicStopped {
     fn drop(&mut self) {
         if let Some(wid) = self.waiter_id.take() {
-            self.shared.cancel_send_stopped(self.id, wid);
+            self.handles.cancel_send_stopped(self.id, wid);
         }
     }
 }
@@ -178,21 +170,15 @@ pub(super) enum RecvState {
 pub(crate) struct QuicRecvStream {
     id: StreamId,
     state: RecvState,
-    shared: Arc<ConnectionShared>,
-    _handles: Arc<ConnectionHandles>,
+    handles: Arc<ConnectionHandles>,
 }
 
 impl QuicRecvStream {
-    pub(super) fn new(
-        id: StreamId,
-        shared: Arc<ConnectionShared>,
-        handles: Arc<ConnectionHandles>,
-    ) -> Self {
+    pub(super) fn new(id: StreamId, handles: Arc<ConnectionHandles>) -> Self {
         Self {
             id,
             state: RecvState::Open,
-            shared,
-            _handles: handles,
+            handles,
         }
     }
 
@@ -217,13 +203,13 @@ impl QuicRecvStream {
             RecvState::Stopped => return Poll::Ready(Err(ReadRejection::ClosedStream)),
         }
 
-        self.shared
+        self.handles
             .poll_recv_chunk(self.id, &mut self.state, cx, max_length)
     }
 
     /// Tell the peer to stop sending on this stream (`STOP_SENDING(error_code)`).
     pub(crate) fn stop(&mut self, error_code: VarInt) -> bool {
-        self.shared
+        self.handles
             .stop_recv_stream(self.id, &mut self.state, error_code)
     }
 
@@ -270,6 +256,6 @@ impl QuicRecvStream {
 
 impl Drop for QuicRecvStream {
     fn drop(&mut self) {
-        self.shared.drop_recv_stream(self.id, &self.state);
+        self.handles.drop_recv_stream(self.id, &self.state);
     }
 }

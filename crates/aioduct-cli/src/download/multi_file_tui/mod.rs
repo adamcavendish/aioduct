@@ -35,8 +35,8 @@ use super::tui_common::{
     percent, push_ui_event, truncate_str, worker_status_color,
 };
 use super::tui_state::{
-    DownloadEvent, EventSeverity, SharedEventLog, SharedWorkerStates, WorkerState, WorkerStatus,
-    display_worker_id, format_duration_compact,
+    DownloadEvent, EventLog, EventSeverity, SharedEventLog, SharedWorkerStates, WorkerState,
+    WorkerStates, WorkerStatus, display_worker_id, format_duration_compact,
 };
 
 mod actions;

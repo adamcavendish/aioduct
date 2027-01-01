@@ -11,6 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::ops::Deref;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -988,6 +989,14 @@ pub(super) struct ConnectionHandles {
     _owner: HandleOwner,
 }
 
+impl Deref for ConnectionHandles {
+    type Target = ConnectionShared;
+
+    fn deref(&self) -> &ConnectionShared {
+        &self.shared
+    }
+}
+
 impl Drop for ConnectionHandles {
     fn drop(&mut self) {
         let should_close = self.shared.state.lock().close_reason.is_none();
@@ -1087,10 +1096,7 @@ impl Future for QuicConnecting {
                 let Some(handles) = self.handles.take() else {
                     return Poll::Ready(Err(ConnectionError::LocallyClosed));
                 };
-                return Poll::Ready(Ok(QuicConnection {
-                    shared: Arc::clone(&self.shared),
-                    handles,
-                }));
+                return Poll::Ready(Ok(QuicConnection { handles }));
             }
             old_waker = state.handshake_waiter.replace(cx.waker().clone());
         }
@@ -1152,14 +1158,18 @@ impl Future for LocalQuicConnecting {
 /// `quinn-proto`.
 #[derive(Clone, Debug)]
 pub(crate) struct QuicConnection {
-    pub(super) shared: Arc<ConnectionShared>,
     handles: Arc<ConnectionHandles>,
 }
 
 impl QuicConnection {
+    #[inline]
+    pub(super) fn shared(&self) -> &ConnectionShared {
+        &self.handles.shared
+    }
+
     /// Return the connection driver's lifecycle tracker.
     pub(crate) fn driver(&self) -> &Driver {
-        &self.shared.driver
+        &self.shared().driver
     }
 
     /// Attach a protocol-level driver future (such as HTTP/3 control/QPACK
@@ -1170,7 +1180,7 @@ impl QuicConnection {
     /// outside the connection lock so its destructor finalizes synchronously.
     pub(crate) fn attach_driver_task(&self, task: BoxUnitFuture) {
         let (dropped_task, wake) = {
-            let mut state = self.shared.state.lock();
+            let mut state = self.shared().state.lock();
             if state.driver_finished {
                 (Some(task), false)
             } else {
@@ -1181,7 +1191,7 @@ impl QuicConnection {
         };
         drop(dropped_task);
         if wake {
-            self.shared.driver_waker.wake();
+            self.shared().driver_waker.wake();
         }
     }
 
@@ -1189,25 +1199,24 @@ impl QuicConnection {
     /// transmit burst or kernel completion so graceful shutdown defers closing
     /// until queued frames hit the wire.
     pub(crate) fn tx_flush_in_progress(&self) -> bool {
-        self.shared.tx_flush_in_progress.load(Ordering::Acquire)
+        self.shared().tx_flush_in_progress.load(Ordering::Acquire)
     }
 
     /// Close the QUIC connection with application `error_code` and `reason`.
     pub(crate) fn close(&self, error_code: VarInt, reason: &[u8]) {
-        self.shared
+        self.shared()
             .close_local(error_code, Bytes::copy_from_slice(reason));
     }
 
     /// Return the terminal [`ConnectionError`] if this connection has already closed.
     pub(crate) fn close_reason(&self) -> Option<ConnectionError> {
-        self.shared.state.lock().close_reason.clone()
+        self.shared().state.lock().close_reason.clone()
     }
 
     /// Wait until this QUIC connection closes and return the [`ConnectionError`].
     pub(crate) fn closed(&self) -> QuicClosed {
         QuicClosed {
-            shared: Arc::clone(&self.shared),
-            _handles: Arc::clone(&self.handles),
+            handles: Arc::clone(&self.handles),
             waiter_id: None,
         }
     }
@@ -1216,7 +1225,6 @@ impl QuicConnection {
     /// `MAX_STREAMS` credit when exhausted.
     pub(crate) fn open_bi(&self) -> QuicOpenBi {
         QuicOpenBi {
-            shared: Arc::clone(&self.shared),
             handles: Arc::clone(&self.handles),
             waiter_id: None,
         }
@@ -1226,7 +1234,6 @@ impl QuicConnection {
     /// `MAX_STREAMS` credit when exhausted.
     pub(crate) fn open_uni(&self) -> QuicOpenUni {
         QuicOpenUni {
-            shared: Arc::clone(&self.shared),
             handles: Arc::clone(&self.handles),
             waiter_id: None,
         }
@@ -1235,7 +1242,6 @@ impl QuicConnection {
     /// Create a reusable acceptor for peer-initiated bidirectional QUIC streams.
     pub(crate) fn accept_bi(&self) -> QuicAcceptBi {
         QuicAcceptBi {
-            shared: Arc::clone(&self.shared),
             handles: Arc::clone(&self.handles),
             waiter_id: None,
         }
@@ -1244,7 +1250,6 @@ impl QuicConnection {
     /// Create a reusable acceptor for peer-initiated unidirectional QUIC streams.
     pub(crate) fn accept_uni(&self) -> QuicAcceptUni {
         QuicAcceptUni {
-            shared: Arc::clone(&self.shared),
             handles: Arc::clone(&self.handles),
             waiter_id: None,
         }
@@ -1253,7 +1258,7 @@ impl QuicConnection {
     /// Return the negotiated TLS ALPN protocol bytes (for example `b"h3"`).
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(crate) fn alpn_protocol(&self) -> Option<Vec<u8>> {
-        let state = self.shared.state.lock();
+        let state = self.shared().state.lock();
         state
             .conn
             .crypto_session()
@@ -1268,7 +1273,7 @@ impl QuicConnection {
     /// Return the peer's TLS certificate chain once the handshake completes.
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(crate) fn peer_certificates(&self) -> Option<Vec<CertificateDer<'static>>> {
-        let state = self.shared.state.lock();
+        let state = self.shared().state.lock();
         state
             .conn
             .crypto_session()
@@ -1281,11 +1286,11 @@ impl QuicConnection {
     #[cfg(test)]
     pub(crate) fn send_datagram(&self, data: Bytes) -> Result<(), quinn_proto::SendDatagramError> {
         let res = {
-            let mut state = self.shared.state.lock();
+            let mut state = self.shared().state.lock();
             state.conn.datagrams().send(data, true)
         };
         if res.is_ok() {
-            self.shared.wake_driver();
+            self.shared().wake_driver();
         }
         res
     }
@@ -1293,14 +1298,14 @@ impl QuicConnection {
     /// Return current QUIC connection statistics.
     #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     pub(crate) fn stats(&self) -> ConnectionStats {
-        self.shared.state.lock().conn.stats()
+        self.shared().state.lock().conn.stats()
     }
 
     /// Override the connection's maximum unacknowledged send window (test helper).
     #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     pub(crate) fn set_send_window(&self, send_window: u64) {
-        self.shared.state.lock().conn.set_send_window(send_window);
-        self.shared.wake_driver();
+        self.shared().state.lock().conn.set_send_window(send_window);
+        self.shared().wake_driver();
     }
 }
 
@@ -1344,7 +1349,7 @@ impl LocalQuicConnection {
     /// outside the connection lock so its destructor finalizes synchronously.
     pub(crate) fn attach_driver_task(&self, task: LocalBoxUnitFuture) {
         let (dropped_task, wake) = {
-            let mut state = self.inner.shared.state.lock();
+            let mut state = self.inner.shared().state.lock();
             if state.driver_finished {
                 (Some(task), false)
             } else {
@@ -1355,7 +1360,7 @@ impl LocalQuicConnection {
         };
         drop(dropped_task);
         if wake {
-            self.inner.shared.driver_waker.wake();
+            self.inner.shared().driver_waker.wake();
         }
     }
 
@@ -1428,8 +1433,7 @@ impl LocalQuicConnection {
 /// Cleans up its waiter slot on drop.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub(crate) struct QuicClosed {
-    shared: Arc<ConnectionShared>,
-    _handles: Arc<ConnectionHandles>,
+    handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
 
@@ -1439,7 +1443,7 @@ impl Future for QuicClosed {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let (outcome, old_waker) = {
-            let mut state = this.shared.state.lock();
+            let mut state = this.handles.state.lock();
             if let Some(err) = state.close_reason.clone() {
                 let removed = this
                     .waiter_id
@@ -1462,7 +1466,7 @@ impl Future for QuicClosed {
 impl Drop for QuicClosed {
     fn drop(&mut self) {
         if let Some(id) = self.waiter_id.take() {
-            let removed = self.shared.state.lock().closed_waiters.remove(&id);
+            let removed = self.handles.state.lock().closed_waiters.remove(&id);
             drop(removed);
         }
     }
@@ -1472,7 +1476,6 @@ impl Drop for QuicClosed {
 /// Cleans up its waiter slot on drop.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub(crate) struct QuicOpenBi {
-    shared: Arc<ConnectionShared>,
     handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
@@ -1482,12 +1485,12 @@ impl Future for QuicOpenBi {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.shared
+        this.handles
             .poll_open_id(Dir::Bi, &mut this.waiter_id, cx)
             .map_ok(|id| {
                 (
-                    QuicSendStream::new(id, Arc::clone(&this.shared), Arc::clone(&this.handles)),
-                    QuicRecvStream::new(id, Arc::clone(&this.shared), Arc::clone(&this.handles)),
+                    QuicSendStream::new(id, Arc::clone(&this.handles)),
+                    QuicRecvStream::new(id, Arc::clone(&this.handles)),
                 )
             })
     }
@@ -1496,7 +1499,7 @@ impl Future for QuicOpenBi {
 impl Drop for QuicOpenBi {
     fn drop(&mut self) {
         if let Some(id) = self.waiter_id.take() {
-            self.shared.cancel_open_waiter(Dir::Bi, id);
+            self.handles.cancel_open_waiter(Dir::Bi, id);
         }
     }
 }
@@ -1505,7 +1508,6 @@ impl Drop for QuicOpenBi {
 /// Cleans up its waiter slot on drop.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub(crate) struct QuicOpenUni {
-    shared: Arc<ConnectionShared>,
     handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
@@ -1515,18 +1517,16 @@ impl Future for QuicOpenUni {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.shared
+        this.handles
             .poll_open_id(Dir::Uni, &mut this.waiter_id, cx)
-            .map_ok(|id| {
-                QuicSendStream::new(id, Arc::clone(&this.shared), Arc::clone(&this.handles))
-            })
+            .map_ok(|id| QuicSendStream::new(id, Arc::clone(&this.handles)))
     }
 }
 
 impl Drop for QuicOpenUni {
     fn drop(&mut self) {
         if let Some(id) = self.waiter_id.take() {
-            self.shared.cancel_open_waiter(Dir::Uni, id);
+            self.handles.cancel_open_waiter(Dir::Uni, id);
         }
     }
 }
@@ -1535,7 +1535,6 @@ impl Drop for QuicOpenUni {
 /// Cleans up its waiter slot on drop.
 #[must_use = "stream acceptors do nothing unless polled"]
 pub(crate) struct QuicAcceptBi {
-    shared: Arc<ConnectionShared>,
     handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
@@ -1546,12 +1545,12 @@ impl QuicAcceptBi {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(QuicSendStream, QuicRecvStream), ConnectionError>> {
-        self.shared
+        self.handles
             .poll_accept_id(Dir::Bi, &mut self.waiter_id, cx)
             .map_ok(|id| {
                 (
-                    QuicSendStream::new(id, Arc::clone(&self.shared), Arc::clone(&self.handles)),
-                    QuicRecvStream::new(id, Arc::clone(&self.shared), Arc::clone(&self.handles)),
+                    QuicSendStream::new(id, Arc::clone(&self.handles)),
+                    QuicRecvStream::new(id, Arc::clone(&self.handles)),
                 )
             })
     }
@@ -1560,7 +1559,7 @@ impl QuicAcceptBi {
 impl Drop for QuicAcceptBi {
     fn drop(&mut self) {
         if let Some(id) = self.waiter_id.take() {
-            self.shared.cancel_accept_waiter(Dir::Bi, id);
+            self.handles.cancel_accept_waiter(Dir::Bi, id);
         }
     }
 }
@@ -1569,7 +1568,6 @@ impl Drop for QuicAcceptBi {
 /// Cleans up its waiter slot on drop.
 #[must_use = "stream acceptors do nothing unless polled"]
 pub(crate) struct QuicAcceptUni {
-    shared: Arc<ConnectionShared>,
     handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
@@ -1580,18 +1578,16 @@ impl QuicAcceptUni {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<QuicRecvStream, ConnectionError>> {
-        self.shared
+        self.handles
             .poll_accept_id(Dir::Uni, &mut self.waiter_id, cx)
-            .map_ok(|id| {
-                QuicRecvStream::new(id, Arc::clone(&self.shared), Arc::clone(&self.handles))
-            })
+            .map_ok(|id| QuicRecvStream::new(id, Arc::clone(&self.handles)))
     }
 }
 
 impl Drop for QuicAcceptUni {
     fn drop(&mut self) {
         if let Some(id) = self.waiter_id.take() {
-            self.shared.cancel_accept_waiter(Dir::Uni, id);
+            self.handles.cancel_accept_waiter(Dir::Uni, id);
         }
     }
 }

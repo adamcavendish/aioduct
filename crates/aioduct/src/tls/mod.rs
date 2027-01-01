@@ -21,7 +21,9 @@ use crate::error::AioductError;
 
 #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 pub(crate) fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
-    std::sync::Arc::new(crypto_provider_value())
+    static PROVIDER: std::sync::OnceLock<std::sync::Arc<rustls::crypto::CryptoProvider>> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(PROVIDER.get_or_init(|| std::sync::Arc::new(crypto_provider_value())))
 }
 
 #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
@@ -321,12 +323,12 @@ impl TlsInfo {
 //# the certificate.
 /// Extract DNS Subject Alternative Names from a DER-encoded certificate.
 #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
-pub(crate) fn extract_sans_from_der(der: &[u8]) -> std::sync::Arc<[String]> {
+pub(crate) fn extract_sans_from_der(der: &[u8]) -> Box<[String]> {
     let Ok((_, cert)) = X509Certificate::from_der(der) else {
-        return std::sync::Arc::from([]);
+        return Box::default();
     };
     let Some(san_ext) = cert.subject_alternative_name().ok().flatten() else {
-        return std::sync::Arc::from([]);
+        return Box::default();
     };
     let sans: Vec<String> = san_ext
         .value
@@ -346,7 +348,7 @@ pub(crate) fn extract_sans_from_der(der: &[u8]) -> std::sync::Arc<[String]> {
             _ => None,
         })
         .collect();
-    std::sync::Arc::from(sans)
+    sans.into_boxed_slice()
 }
 
 #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]

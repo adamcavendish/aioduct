@@ -43,7 +43,7 @@ type RoutePredicate = Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>;
 pub type DpdkShardEngine<R, K, O = NoopObserver> =
     HttpEngine<R, HybridTcpConnector<K>, O, SendMode>;
 
-type EngineFactoryFn<R, K, O> = Arc<
+type EngineFactoryFn<R, K, O> = Box<
     dyn Fn(
             HybridTcpConnector<K>,
             Option<Arc<HybridH3SocketFactory>>,
@@ -544,7 +544,7 @@ where
 
     fn new_inner(owned_workers: Vec<DpdkWorker>, handles: Vec<WorkerHandle>, kernel: K) -> Self {
         let engine_factory: EngineFactoryFn<R, K, NoopObserver> =
-            Arc::new(|connector, h3_factory| {
+            Box::new(|connector, h3_factory| {
                 Self::base_engine_builder(connector, h3_factory).build()
             });
         Self {
@@ -575,8 +575,7 @@ where
             + Sync
             + 'static,
     {
-        let customizer = Arc::new(customizer);
-        self.engine_factory = Arc::new(move |connector, h3_factory| {
+        self.engine_factory = Box::new(move |connector, h3_factory| {
             let builder = Self::base_engine_builder(connector, h3_factory);
             customizer(builder).build()
         });
@@ -657,7 +656,7 @@ where
             enable_http3: self.enable_http3,
             kernel_h3_local_v4: self.kernel_h3_local_v4,
             ecmp_rehash: self.ecmp_rehash,
-            engine_factory: Arc::new(factory),
+            engine_factory: Box::new(factory),
         }
     }
 
@@ -674,14 +673,11 @@ where
         let mut shards = Vec::with_capacity(self.handles.len());
         for (index, worker) in self.handles.into_iter().enumerate() {
             let connector = match &self.route_predicate {
-                Some(predicate) => {
-                    let pred = Arc::clone(predicate);
-                    HybridTcpConnector::with_predicate(
-                        worker.clone(),
-                        self.kernel.clone(),
-                        move |addr| pred(addr),
-                    )
-                }
+                Some(predicate) => HybridTcpConnector::with_shared_predicate(
+                    worker.clone(),
+                    self.kernel.clone(),
+                    Arc::clone(predicate),
+                ),
                 None => HybridTcpConnector::new(
                     worker.clone(),
                     self.kernel.clone(),

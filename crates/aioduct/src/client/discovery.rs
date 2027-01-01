@@ -398,7 +398,7 @@ impl<R, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         M: DiscoverMode<R>,
     {
         self.core
-            .discover::<R, _>(self.discovery.as_deref(), uri, deadline, |driver| {
+            .discover::<R, _>(self.discovery.as_ref(), uri, deadline, |driver| {
                 M::spawn_driver(driver, &self.core.pool);
             })
             .await
@@ -515,7 +515,7 @@ mod mode_tests {
                 .unwrap();
             let uri = Uri::from_static("http://runtime-mismatch.test/");
             let _ = rt.block_on(engine.inner.core.discover::<FakeLocalRuntime, _>(
-                engine.inner.discovery.as_deref(),
+                engine.inner.discovery.as_ref(),
                 &uri,
                 DispatchDeadline::none(),
                 |_| {},

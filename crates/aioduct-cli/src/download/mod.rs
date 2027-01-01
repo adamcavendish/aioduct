@@ -46,7 +46,6 @@ pub use cli::DownloadArgs;
 #[cfg(feature = "cli")]
 mod runtime {
     use std::process::ExitCode;
-    use std::sync::Arc;
 
     use super::cli::Cli;
     use super::engine::DownloadEngine;
@@ -125,12 +124,11 @@ mod runtime {
             }
         };
 
-        let cli = Arc::new(cli);
-        let engine = DownloadEngine::new(Arc::clone(&cli), checksum);
+        let engine = DownloadEngine::new(cli, checksum);
 
         // WebDAV recursive expansion
-        let uris: Vec<ExpandedUri> = if cli.recursive {
-            expand_webdav_uris(&engine, &cli, &uris).await
+        let uris: Vec<ExpandedUri> = if engine.cli().recursive {
+            expand_webdav_uris(&engine, engine.cli(), &uris).await
         } else {
             uris.into_iter()
                 .map(|url| ExpandedUri {
@@ -146,13 +144,13 @@ mod runtime {
             return ExitCode::from(28);
         }
 
-        let tracker = ProgressTracker::new(cli.quiet, cli.plain);
+        let tracker = ProgressTracker::new(engine.cli().quiet, engine.cli().plain);
 
-        if cli.dry_run {
+        if engine.cli().dry_run {
             return dry_run(&engine, &uris).await;
         }
 
-        download_multi_mode(&engine, &cli, &tracker, &uris).await
+        download_multi_mode(&engine, engine.cli(), &tracker, &uris).await
     }
 
     async fn dry_run(engine: &DownloadEngine, uris: &[ExpandedUri]) -> ExitCode {

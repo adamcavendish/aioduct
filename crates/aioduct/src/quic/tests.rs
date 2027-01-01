@@ -561,7 +561,7 @@ fn deterministic_in_memory_handshake_stream_flow_control_and_stopped_cleanup() {
         panic!("expected immediate bidi stream open");
     };
     let unpolled = send.stopped();
-    assert_eq!(client_conn.shared.send_stopped_waiter_count(None), 0);
+    assert_eq!(client_conn.shared().send_stopped_waiter_count(None), 0);
     drop(unpolled);
 
     let mut stopped_a = Box::pin(send.stopped());
@@ -570,19 +570,19 @@ fn deterministic_in_memory_handshake_stream_flow_control_and_stopped_cleanup() {
     assert!(stopped_b.as_mut().poll(&mut cx).is_pending());
     assert_eq!(
         client_conn
-            .shared
+            .shared()
             .send_stopped_waiter_count(Some(send.id())),
         2
     );
     drop(stopped_a);
     assert_eq!(
         client_conn
-            .shared
+            .shared()
             .send_stopped_waiter_count(Some(send.id())),
         1
     );
     drop(stopped_b);
-    assert_eq!(client_conn.shared.send_stopped_waiter_count(None), 0);
+    assert_eq!(client_conn.shared().send_stopped_waiter_count(None), 0);
 
     // Stream transfer > 4x the 4 KiB stream_receive_window proves `Chunks::finalize()`
     // emits MAX_STREAM_DATA updates across multiple flow-control windows.

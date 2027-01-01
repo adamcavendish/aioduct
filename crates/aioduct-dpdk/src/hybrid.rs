@@ -72,12 +72,12 @@ impl HybridUdpSocket {
     pub fn new(
         dpdk: Arc<DpdkUdpSocket>,
         kernel: Arc<dyn H3UdpSocket>,
-        dpdk_cidrs: Arc<[Ipv4Cidr]>,
+        dpdk_cidrs: impl Into<Arc<[Ipv4Cidr]>>,
     ) -> Self {
         Self {
             dpdk,
             kernel,
-            dpdk_cidrs,
+            dpdk_cidrs: dpdk_cidrs.into(),
             dpdk_rx_streak: AtomicUsize::new(0),
             dpdk_tx_count: AtomicUsize::new(0),
             kernel_tx_count: AtomicUsize::new(0),
@@ -446,5 +446,26 @@ mod tests {
             dpdk_sender.as_mut().poll_send(&mut cx, &dpdk_tx),
             Poll::Ready(Ok(()))
         ));
+    }
+
+    #[test]
+    fn hybrid_udp_socket_accepts_vec_and_slice_cidrs() {
+        let waker = Arc::new(AtomicWaker::new());
+        let cfg = UdpPortTableConfig::new(Ipv4Addr::new(10, 0, 0, 1), 1472);
+        let mut table = UdpPortTable::new(cfg, waker);
+        let dpdk = Arc::new(table.bind(Some(40002)).unwrap());
+        let kernel: Arc<dyn H3UdpSocket> = Arc::new(MockKernelSocket {
+            writable: Arc::new(AtomicBool::new(true)),
+            max_tx_segs: 8,
+            may_frag: true,
+        });
+        let cidr: Ipv4Cidr = "10.0.0.0/24".parse().unwrap();
+
+        let from_vec = HybridUdpSocket::new(Arc::clone(&dpdk), Arc::clone(&kernel), vec![cidr]);
+        assert_eq!(from_vec.dpdk_cidrs.as_ref(), &[cidr]);
+
+        let cidrs = [cidr];
+        let from_slice = HybridUdpSocket::new(dpdk, kernel, cidrs.as_slice());
+        assert_eq!(from_slice.dpdk_cidrs.as_ref(), &[cidr]);
     }
 }

@@ -564,21 +564,21 @@ mod native {
         /// Shared ports install exact hardware `rte_flow` ingress rules. Dedicated multi-queue
         /// ports forward RSS misses in software, including when the PMD lacks RSS support.
         #[must_use]
-        pub fn flow_hook(self: &Arc<Self>, queue_id: u16, local_ip: Ipv4Addr) -> Arc<dyn FlowHook> {
+        pub fn flow_hook(self: &Arc<Self>, queue_id: u16, local_ip: Ipv4Addr) -> Box<dyn FlowHook> {
             if self.ownership_mode == PortOwnershipMode::SharedBifurcated {
-                Arc::new(SharedBifurcatedFlowHook {
+                Box::new(SharedBifurcatedFlowHook {
                     port: Arc::clone(self),
                     queue_id,
                     local_ip,
                 })
             } else if self.steering.is_some() {
-                Arc::new(SteeringFlowHook {
+                Box::new(SteeringFlowHook {
                     port: Arc::clone(self),
                     queue_id,
                     local_ip,
                 })
             } else {
-                Arc::new(NoopFlowHook)
+                Box::new(NoopFlowHook)
             }
         }
 

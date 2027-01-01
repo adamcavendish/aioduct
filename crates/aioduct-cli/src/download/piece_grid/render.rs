@@ -7,8 +7,8 @@ pub(super) fn draw_ui(
     data: &FrameData,
     target: &PieceGridTarget,
     app: &AppState,
-    worker_states: &SharedWorkerStates,
-    events: &SharedEventLog,
+    worker_states: &WorkerStates,
+    events: &EventLog,
 ) {
     let area = f.area();
     if area.width < 60 || area.height < 16 {
@@ -53,7 +53,7 @@ fn draw_header(
     area: Rect,
     data: &FrameData,
     app: &AppState,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
 ) {
     let downloaded = data.downloaded_bytes;
     let pct = if data.total_length > 0 {
@@ -155,8 +155,8 @@ fn draw_queue_tab(
     data: &FrameData,
     target: &PieceGridTarget,
     app: &AppState,
-    worker_states: &SharedWorkerStates,
-    events: &SharedEventLog,
+    worker_states: &WorkerStates,
+    events: &EventLog,
 ) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -315,9 +315,9 @@ fn draw_file_tab(
     area: Rect,
     data: &FrameData,
     target: &PieceGridTarget,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
     app: &AppState,
-    events: &SharedEventLog,
+    events: &EventLog,
 ) {
     let rows = Layout::default()
         .direction(Direction::Vertical)
@@ -438,11 +438,7 @@ fn draw_file_tab(
             Color::Green,
         ),
         detail_line("Allocation", target.allocation, Color::Green),
-        detail_line(
-            "Checksum",
-            crate::download::checksum::read_status(&target.checksum_status),
-            Color::DarkGray,
-        ),
+        detail_line("Checksum", target.checksum_status.clone(), Color::DarkGray),
         detail_line("Created", target.created_at.clone(), Color::DarkGray),
     ];
 
@@ -476,7 +472,7 @@ fn draw_file_tab(
 fn draw_active_workers_panel(
     f: &mut Frame,
     area: Rect,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
     app: &AppState,
 ) {
     let states = worker_states.lock().unwrap();
@@ -534,8 +530,8 @@ fn draw_pieces_tab(
     area: Rect,
     data: &FrameData,
     app: &AppState,
-    worker_states: &SharedWorkerStates,
-    events: &SharedEventLog,
+    worker_states: &WorkerStates,
+    events: &EventLog,
 ) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -627,7 +623,7 @@ fn draw_piece_detail_panel(
     area: Rect,
     data: &FrameData,
     selected_piece: Option<u32>,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
 ) {
     let workers = worker_states.lock().unwrap();
     let active = workers
@@ -761,7 +757,7 @@ fn draw_workers_tab(
     area: Rect,
     data: &FrameData,
     app: &AppState,
-    worker_states: &SharedWorkerStates,
+    worker_states: &WorkerStates,
 ) {
     let block = Block::default()
         .borders(Borders::ALL)
@@ -958,7 +954,7 @@ fn draw_workers_tab(
 
 // ─── Tab 5: Events ──────────────────────────────────────────────────────────
 
-fn draw_events_tab(f: &mut Frame, area: Rect, app: &AppState, events: &SharedEventLog) {
+fn draw_events_tab(f: &mut Frame, area: Rect, app: &AppState, events: &EventLog) {
     draw_event_log(f, area, app, events, "Events");
 }
 
@@ -969,7 +965,7 @@ fn draw_summary_tab(
     area: Rect,
     data: &FrameData,
     target: &PieceGridTarget,
-    events: &SharedEventLog,
+    events: &EventLog,
 ) {
     let pending = data
         .pieces
@@ -1017,11 +1013,7 @@ fn draw_summary_tab(
             target.control_path.display().to_string(),
             Color::DarkGray,
         ),
-        detail_line(
-            "Integrity",
-            crate::download::checksum::read_status(&target.checksum_status),
-            Color::DarkGray,
-        ),
+        detail_line("Integrity", target.checksum_status.clone(), Color::DarkGray),
     ];
 
     let events_lock = events.lock().unwrap();
@@ -1089,7 +1081,7 @@ pub(crate) fn wrap_line(line: &str, col_width: usize) -> Vec<Line<'_>> {
     result
 }
 
-fn draw_event_tail(f: &mut Frame, area: Rect, events: &SharedEventLog) {
+fn draw_event_tail(f: &mut Frame, area: Rect, events: &EventLog) {
     let block = Block::default()
         .borders(Borders::ALL)
         .title(" Latest Events ")
@@ -1120,7 +1112,7 @@ fn draw_event_tail(f: &mut Frame, area: Rect, events: &SharedEventLog) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_event_log(f: &mut Frame, area: Rect, app: &AppState, events: &SharedEventLog, title: &str) {
+fn draw_event_log(f: &mut Frame, area: Rect, app: &AppState, events: &EventLog, title: &str) {
     let block = Block::default()
         .borders(Borders::ALL)
         .title(format!(" {title} "))

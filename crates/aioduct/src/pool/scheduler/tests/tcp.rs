@@ -117,7 +117,7 @@ fn wake_reaper<T>(physical: &Scheduler<T>, effects: &mut super::Effects<T>) {
     #[cfg(not(feature = "rustls"))]
     {
         let state = physical.0.lock().unwrap_or_else(|e| e.into_inner());
-        effects.extend_notify(state.deadline_changed.iter().cloned());
+        effects.notify_deadline(state.deadline_changed.as_ref());
     }
 }
 

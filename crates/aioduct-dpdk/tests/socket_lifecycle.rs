@@ -168,7 +168,7 @@ fn rebind_releases_the_previous_flow_before_installing_the_next() {
         "test-rebind".to_owned(),
         PauseRx(hook.clone()),
         NetConfig::new(A, 24, A),
-        hook.clone(),
+        Box::new(hook.clone()),
         PollMode::BusyPoll,
         None,
     )
@@ -202,7 +202,7 @@ fn sim_worker() -> DpdkWorker {
         "sim".into(),
         sim.attach_port(MA, Arc::new(AtomicWaker::new())),
         NetConfig::new(A, 24, A),
-        Arc::new(NoopFlowHook),
+        Box::new(NoopFlowHook),
         PollMode::default(),
         None,
     )
