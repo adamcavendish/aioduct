@@ -38,7 +38,7 @@ use super::plan::{
 /// Outcome of streaming a single `200`/`203` full response or single-part `206`
 /// response body reported back to [`ChunkDownloadCoordinator`].
 #[derive(Debug)]
-pub(in crate::chunk_download) enum BodyStreamOutcome {
+pub enum BodyStreamOutcome {
     /// Body reached EOF cleanly with `written` bytes delivered.
     Completed { written: u64 },
     /// Transport/protocol/length body failure (eligible for retry policy).
@@ -49,7 +49,7 @@ pub(in crate::chunk_download) enum BodyStreamOutcome {
 
 /// Terminal completion kind emitted via [`CoordinatorAction::Finish`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::chunk_download) enum DownloadCompletion {
+pub enum DownloadCompletion {
     /// Empty representation (`0` bytes).
     Empty,
     /// Complete representation delivered via full `200`/`203` `GET`.
@@ -62,7 +62,7 @@ pub(in crate::chunk_download) enum DownloadCompletion {
 
 /// Synchronous input events for [`ChunkDownloadCoordinator::handle_event`].
 #[derive(Debug)]
-pub(in crate::chunk_download) enum CoordinatorEvent<'a> {
+pub enum CoordinatorEvent<'a> {
     /// Validate configuration and start the initial probe.
     Start,
     /// `HEAD` probe response arrived with the lazily snapshotted engine policy.
@@ -140,7 +140,7 @@ pub(in crate::chunk_download) enum CoordinatorEvent<'a> {
 
 /// Commands emitted by [`ChunkDownloadCoordinator::poll_action`].
 #[derive(Debug)]
-pub(in crate::chunk_download) enum CoordinatorAction {
+pub enum CoordinatorAction {
     /// Issue a `HEAD` probe request (and drain any empty trailing body frame).
     SendHead { req_id: RequestId },
     /// Issue a `GET` request with `opts` and shared `initial_attempt`.
@@ -307,7 +307,7 @@ enum Phase {
 /// and `LocalMode` while owning zero response bodies, buffers, sinks, leases,
 /// locks, clocks, or futures.
 #[derive(Debug)]
-pub(in crate::chunk_download) struct ChunkDownloadCoordinator {
+pub struct ChunkDownloadCoordinator {
     config: DownloadConfig,
     url: String,
     delivery: DeliveryMode,
@@ -320,11 +320,7 @@ pub(in crate::chunk_download) struct ChunkDownloadCoordinator {
 }
 
 impl ChunkDownloadCoordinator {
-    pub(in crate::chunk_download) fn new(
-        config: DownloadConfig,
-        url: String,
-        delivery: DeliveryMode,
-    ) -> Self {
+    pub fn new(config: DownloadConfig, url: String, delivery: DeliveryMode) -> Self {
         Self {
             config,
             url,
@@ -339,13 +335,13 @@ impl ChunkDownloadCoordinator {
     }
 
     /// Pop the next emitted control-plane action.
-    pub(in crate::chunk_download) fn poll_action(&mut self) -> Option<CoordinatorAction> {
+    pub fn poll_action(&mut self) -> Option<CoordinatorAction> {
         self.actions.pop_front()
     }
 
     /// Monotonic deadline of the active coordinator backoff timer, if any.
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(in crate::chunk_download) fn next_timeout(&self) -> Option<MonoTime> {
+    pub fn next_timeout(&self) -> Option<MonoTime> {
         match self.phase {
             Phase::WaitingFullBackoff { deadline, .. } => Some(deadline),
             _ => None,
@@ -355,12 +351,12 @@ impl ChunkDownloadCoordinator {
     /// Whether the coordinator currently holds an unconsumed retry-budget
     /// reservation that must be refunded on cancel.
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(in crate::chunk_download) fn has_active_budget_reservation(&self) -> bool {
+    pub fn has_active_budget_reservation(&self) -> bool {
         self.budget_reserved
     }
 
     /// Effective retry configuration (`config.retry` overriding `policy.default_retry`).
-    pub(in crate::chunk_download) fn effective_retry(&self) -> Option<&RetryConfig> {
+    pub fn effective_retry(&self) -> Option<&RetryConfig> {
         self.config
             .retry
             .as_ref()
@@ -399,7 +395,7 @@ impl ChunkDownloadCoordinator {
     }
 
     /// Advance the coordinator synchronously on `event`.
-    pub(in crate::chunk_download) fn handle_event(&mut self, event: CoordinatorEvent<'_>) {
+    pub fn handle_event(&mut self, event: CoordinatorEvent<'_>) {
         match event {
             CoordinatorEvent::Start => self.on_start(),
             CoordinatorEvent::HeadResponse {

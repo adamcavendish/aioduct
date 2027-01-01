@@ -28,34 +28,34 @@ use super::plan::{
 /// Metadata for an already-opened `Probe::Get` `206` prefix response handed to
 /// part 0 so the worker streams those bytes without issuing a duplicate request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::chunk_download) struct InitialPart0Meta {
-    pub(in crate::chunk_download) sub_len: u64,
-    pub(in crate::chunk_download) attempt: u32,
+pub struct InitialPart0Meta {
+    pub sub_len: u64,
+    pub attempt: u32,
 }
 
 /// Immutable configuration shared via `Arc` across all logical parts of a
 /// single ranged download phase (allocated once when entering `RangedRunning`).
 #[derive(Debug)]
-pub(in crate::chunk_download) struct RangedPhaseConfig {
-    pub(in crate::chunk_download) url: String,
-    pub(in crate::chunk_download) probe_url: Uri,
-    pub(in crate::chunk_download) validator: SelectedValidator,
-    pub(in crate::chunk_download) probe_encodings: Option<Vec<String>>,
-    pub(in crate::chunk_download) omitted_encoding: OmittedEncodingPolicy,
-    pub(in crate::chunk_download) encoded_part: EncodedPartPolicy,
-    pub(in crate::chunk_download) no_decompression: bool,
-    pub(in crate::chunk_download) max_bytes: Option<u64>,
-    pub(in crate::chunk_download) retry_override: Option<RetryConfig>,
-    pub(in crate::chunk_download) policy: PolicySnapshot,
+pub struct RangedPhaseConfig {
+    pub url: String,
+    pub probe_url: Uri,
+    pub validator: SelectedValidator,
+    pub probe_encodings: Option<Vec<String>>,
+    pub omitted_encoding: OmittedEncodingPolicy,
+    pub encoded_part: EncodedPartPolicy,
+    pub no_decompression: bool,
+    pub max_bytes: Option<u64>,
+    pub retry_override: Option<RetryConfig>,
+    pub policy: PolicySnapshot,
 }
 
 /// Complete, immutable specification for one logical ranged part executed
 /// lock-free by a worker owning a [`PartStreamMachine`].
 #[derive(Clone, Debug)]
-pub(in crate::chunk_download) struct RangedPartSpec {
-    pub(in crate::chunk_download) shared: Arc<RangedPhaseConfig>,
-    pub(in crate::chunk_download) range: ExpectedChunkRange,
-    pub(in crate::chunk_download) initial_part0: Option<InitialPart0Meta>,
+pub struct RangedPartSpec {
+    pub shared: Arc<RangedPhaseConfig>,
+    pub range: ExpectedChunkRange,
+    pub initial_part0: Option<InitialPart0Meta>,
 }
 
 /// Synchronous hot-path verdict returned by [`PartStreamMachine::on_frame`].
@@ -63,7 +63,7 @@ pub(in crate::chunk_download) struct RangedPartSpec {
 /// Kept `Copy` and zero-allocation so drivers pass only `data.len()` without
 /// moving `Bytes` buffers through an action queue on every frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::chunk_download) enum FrameDisposition {
+pub enum FrameDisposition {
     /// Deliver this non-empty frame to the writer at `(part_offset, object_offset)`.
     Write {
         part_offset: u64,
@@ -81,7 +81,7 @@ pub(in crate::chunk_download) enum FrameDisposition {
 
 /// Commands emitted by [`PartStreamMachine::poll_action`].
 #[derive(Debug)]
-pub(in crate::chunk_download) enum PartAction {
+pub enum PartAction {
     /// Notify the `PartWriter` before streaming a subrange starting at
     /// `part_written` bytes into the logical part.
     ResetSubrange { part_written: u64 },
@@ -106,7 +106,7 @@ pub(in crate::chunk_download) enum PartAction {
 
 /// Terminal outcome emitted via [`PartAction::Finish`].
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::chunk_download) enum PartFinish {
+pub enum PartFinish {
     /// Ranged logical part completed `[range.start, range.end]` cleanly.
     Completed { encodings: Vec<String> },
     /// Single-body (`full_body` or `exact_body`) stream reached EOF cleanly.
@@ -417,14 +417,14 @@ enum StreamMode {
 /// (or full-body streaming task) with zero coordinator lock acquisition per
 /// frame.
 #[derive(Debug)]
-pub(in crate::chunk_download) struct PartStreamMachine {
+pub struct PartStreamMachine {
     mode: StreamMode,
     actions: VecDeque<PartAction>,
 }
 
 impl PartStreamMachine {
     /// Create a ranged per-worker state machine covering `[spec.range.start, spec.range.end]`.
-    pub(in crate::chunk_download) fn ranged(mut spec: RangedPartSpec) -> Self {
+    pub fn ranged(mut spec: RangedPartSpec) -> Self {
         let cursor = spec.range.start();
         let initial_part0 = spec.initial_part0.take();
         let attempt = initial_part0.as_ref().map_or(0, |p| p.attempt);
@@ -468,7 +468,7 @@ impl PartStreamMachine {
     }
 
     /// Create a frame-level bounded full-response tracker (`200`/`203` bodies).
-    pub(in crate::chunk_download) fn full_body(
+    pub fn full_body(
         max_bytes: Option<u64>,
         client_max_decoded_size: Option<u64>,
         fallback_url: String,
@@ -490,7 +490,7 @@ impl PartStreamMachine {
 
     /// Create a frame-level exact-length tracker for an unvalidated single-part
     /// `206` response covering `0..expected_len`.
-    pub(in crate::chunk_download) fn exact_body(expected_len: u64, resp_url: Uri) -> Self {
+    pub fn exact_body(expected_len: u64, resp_url: Uri) -> Self {
         Self {
             mode: StreamMode::SingleBody {
                 tracker: BodyFrameTracker::exact(expected_len, 0, 0, resp_url),
@@ -501,12 +501,12 @@ impl PartStreamMachine {
     }
 
     /// Pop the next pending action emitted by the machine.
-    pub(in crate::chunk_download) fn poll_action(&mut self) -> Option<PartAction> {
+    pub fn poll_action(&mut self) -> Option<PartAction> {
         self.actions.pop_front()
     }
 
     /// Target URL for ranged `SendGet` actions, if this machine is in ranged mode.
-    pub(in crate::chunk_download) fn url(&self) -> Option<&str> {
+    pub fn url(&self) -> Option<&str> {
         match &self.mode {
             StreamMode::Ranged(state) => Some(&state.spec.shared.url),
             StreamMode::SingleBody { .. } => None,
@@ -514,7 +514,7 @@ impl PartStreamMachine {
     }
 
     /// Per-download retry override passed to `DownloadTransport::send_get`.
-    pub(in crate::chunk_download) fn retry_override(&self) -> Option<&RetryConfig> {
+    pub fn retry_override(&self) -> Option<&RetryConfig> {
         match &self.mode {
             StreamMode::Ranged(state) => state.spec.shared.retry_override.as_ref(),
             StreamMode::SingleBody { .. } => None,
@@ -522,7 +522,7 @@ impl PartStreamMachine {
     }
 
     /// Effective retry configuration (`retry_override` falling back to `policy.default_retry`).
-    pub(in crate::chunk_download) fn effective_retry(&self) -> Option<&RetryConfig> {
+    pub fn effective_retry(&self) -> Option<&RetryConfig> {
         match &self.mode {
             StreamMode::Ranged(state) => state.effective_retry(),
             StreamMode::SingleBody { .. } => None,
@@ -531,7 +531,7 @@ impl PartStreamMachine {
 
     /// Monotonic deadline of the active backoff timer, if any.
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(in crate::chunk_download) fn next_timeout(&self) -> Option<MonoTime> {
+    pub fn next_timeout(&self) -> Option<MonoTime> {
         match &self.mode {
             StreamMode::Ranged(state) => match state.phase {
                 RangedPhase::WaitingBackoff { deadline, .. } => Some(deadline),
@@ -544,7 +544,7 @@ impl PartStreamMachine {
     /// Whether this machine currently holds an unconsumed retry-budget token
     /// that must be refunded if cancelled.
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(in crate::chunk_download) fn has_active_budget_reservation(&self) -> bool {
+    pub fn has_active_budget_reservation(&self) -> bool {
         match &self.mode {
             StreamMode::Ranged(state) => state.budget_reserved,
             StreamMode::SingleBody { .. } => false,
@@ -552,7 +552,7 @@ impl PartStreamMachine {
     }
 
     /// Report that `SendGet` failed before yielding a response.
-    pub(in crate::chunk_download) fn on_send_error(&mut self, err: AioductError) {
+    pub fn on_send_error(&mut self, err: AioductError) {
         let StreamMode::Ranged(state) = &mut self.mode else {
             return;
         };
@@ -572,7 +572,7 @@ impl PartStreamMachine {
     }
 
     /// Validate headers received in response to [`PartAction::SendGet`].
-    pub(in crate::chunk_download) fn on_response_headers(
+    pub fn on_response_headers(
         &mut self,
         status: StatusCode,
         headers: &HeaderMap,
@@ -707,7 +707,7 @@ impl PartStreamMachine {
     /// [`FrameDisposition::AbortBody`] on a ranged machine, the caller drops
     /// the response body and invokes [`Self::on_frame_aborted`] with the
     /// current monotonic clock.
-    pub(in crate::chunk_download) fn on_frame(&mut self, frame_len: usize) -> FrameDisposition {
+    pub fn on_frame(&mut self, frame_len: usize) -> FrameDisposition {
         match &mut self.mode {
             StreamMode::SingleBody { tracker, done } => {
                 if *done {
@@ -755,7 +755,7 @@ impl PartStreamMachine {
     /// Finalize a ranged body abort triggered by [`Self::on_frame`] returning
     /// [`FrameDisposition::AbortBody`], evaluating retry backoff using
     /// `now_mono` after the driver has dropped the response body.
-    pub(in crate::chunk_download) fn on_frame_aborted(&mut self, now_mono: MonoTime) {
+    pub fn on_frame_aborted(&mut self, now_mono: MonoTime) {
         let StreamMode::Ranged(state) = &mut self.mode else {
             return;
         };
@@ -770,11 +770,7 @@ impl PartStreamMachine {
     }
 
     /// Report a body transport/stream error while reading frames.
-    pub(in crate::chunk_download) fn on_body_error(
-        &mut self,
-        err: AioductError,
-        now_mono: MonoTime,
-    ) {
+    pub fn on_body_error(&mut self, err: AioductError, now_mono: MonoTime) {
         match &mut self.mode {
             StreamMode::SingleBody { tracker, done } => {
                 if *done {
@@ -796,7 +792,7 @@ impl PartStreamMachine {
     }
 
     /// Report a destination writer/sink error; aborts immediately without retry.
-    pub(in crate::chunk_download) fn on_sink_error(&mut self, err: AioductError) {
+    pub fn on_sink_error(&mut self, err: AioductError) {
         match &mut self.mode {
             StreamMode::SingleBody { done, .. } => {
                 if *done {
@@ -818,7 +814,7 @@ impl PartStreamMachine {
     }
 
     /// Report end-of-stream (`None`) for the active response body.
-    pub(in crate::chunk_download) fn on_body_eof(&mut self, now_mono: MonoTime) {
+    pub fn on_body_eof(&mut self, now_mono: MonoTime) {
         match &mut self.mode {
             StreamMode::SingleBody { tracker, done } => {
                 if *done {
@@ -888,11 +884,7 @@ impl PartStreamMachine {
     }
 
     /// Report the synchronous result of [`PartAction::RetryBudget(RetryBudgetEffect::Withdraw)`].
-    pub(in crate::chunk_download) fn on_retry_budget_withdrawn(
-        &mut self,
-        granted: bool,
-        now_mono: MonoTime,
-    ) {
+    pub fn on_retry_budget_withdrawn(&mut self, granted: bool, now_mono: MonoTime) {
         let StreamMode::Ranged(state) = &mut self.mode else {
             return;
         };
@@ -919,7 +911,7 @@ impl PartStreamMachine {
     }
 
     /// Report that a previously scheduled backoff timer fired at `now_mono`.
-    pub(in crate::chunk_download) fn on_timer_fired(&mut self, id: TimerId, now_mono: MonoTime) {
+    pub fn on_timer_fired(&mut self, id: TimerId, now_mono: MonoTime) {
         let StreamMode::Ranged(state) = &mut self.mode else {
             return;
         };
@@ -938,7 +930,7 @@ impl PartStreamMachine {
 
     /// Cancel this machine (e.g., on worker abort or future drop), deterministically
     /// refunding any unconsumed retry-budget reservation and purging stale queued actions.
-    pub(in crate::chunk_download) fn cancel(&mut self) {
+    pub fn cancel(&mut self) {
         self.actions
             .retain(|action| matches!(action, PartAction::RetryBudget(RetryBudgetEffect::Refund)));
         match &mut self.mode {

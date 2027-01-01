@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
+
 #[cfg(test)]
 use bytes::Bytes;
 #[cfg(test)]
@@ -10,7 +12,7 @@ use crate::error::AioductError;
 use crate::mode::ExecutionMode;
 
 #[derive(Clone, Debug)]
-pub(crate) struct AcceptEncoding {
+pub struct AcceptEncoding {
     #[cfg(feature = "gzip")]
     pub gzip: bool,
     #[cfg(feature = "brotli")]
@@ -127,7 +129,7 @@ impl AcceptEncoding {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn supports_encoding(&self, encoding: &str) -> bool {
+    pub fn supports_encoding(&self, encoding: &str) -> bool {
         #[cfg(feature = "gzip")]
         if (encoding.eq_ignore_ascii_case("gzip") || encoding.eq_ignore_ascii_case("x-gzip"))
             && self.gzip

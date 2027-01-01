@@ -47,7 +47,7 @@ pub enum Validator {
 
 /// Selected validator extracted from the initial probe response.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum SelectedValidator {
+pub enum SelectedValidator {
     /// Strong `ETag` (RFC 9110 §8.8.3), sent in `If-Range` and required to
     /// match byte-for-byte on every `206` part (RFC 9110 §§8.8.3.2, 15.3.7).
     StrongEtag(HeaderValue),
@@ -69,7 +69,8 @@ enum EtagPresence {
     UnusableNonUtf8(String),
 }
 
-pub(super) fn trim_ows(bytes: &[u8]) -> &[u8] {
+/// Trim leading and trailing HTTP optional whitespace (`SP` / `HTAB`).
+pub fn trim_ows(bytes: &[u8]) -> &[u8] {
     let start = bytes
         .iter()
         .position(|&b| b != b' ' && b != b'\t')
@@ -230,7 +231,7 @@ fn extract_strong_last_modified(headers: &HeaderMap, now: UnixTime) -> Option<He
 //# A client that has received multiple partial responses to GET requests
 //# on a target resource MAY combine those responses into a larger
 //# continuous range if they share the same strong validator.
-pub(super) fn extract_validator(
+pub fn extract_validator(
     headers: &HeaderMap,
     policy: Validator,
     now: UnixTime,
@@ -259,13 +260,13 @@ pub(super) fn extract_validator(
 
 impl SelectedValidator {
     /// Whether subsequent ranged `GET` requests carry an `If-Range` header.
-    pub(super) fn sends_if_range(&self) -> bool {
+    pub fn sends_if_range(&self) -> bool {
         !matches!(self, Self::Unvalidated)
     }
 
     /// Return the `If-Range` header value to send on subsequent ranged `GET`
     /// requests, or `None` when unvalidated.
-    pub(super) fn if_range_header(&self) -> Option<HeaderValue> {
+    pub fn if_range_header(&self) -> Option<HeaderValue> {
         match self {
             Self::StrongEtag(val) | Self::StrongLastModified(val) => Some(val.clone()),
             Self::Unvalidated => None,
@@ -298,7 +299,7 @@ impl SelectedValidator {
     //# A client that has received multiple partial responses to GET requests
     //# on a target resource MAY combine those responses into a larger
     //# continuous range if they share the same strong validator.
-    pub(super) fn validate_part_headers(
+    pub fn validate_part_headers(
         &self,
         headers: &HeaderMap,
         now: UnixTime,

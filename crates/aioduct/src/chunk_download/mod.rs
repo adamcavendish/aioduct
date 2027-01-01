@@ -2,7 +2,7 @@ mod driver;
 mod engine;
 #[cfg(feature = "__fuzz")]
 #[doc(hidden)]
-pub(crate) mod fuzz_harness;
+pub(crate) mod fuzz_shim;
 mod machine;
 mod parallel;
 mod validator;
@@ -28,14 +28,7 @@ pub use crate::error::{
 };
 pub use validator::Validator;
 
-#[cfg(feature = "__fuzz")]
-use engine::finish_head_probe;
 use machine::{DownloadConfig, PartSizing};
-#[cfg(feature = "__fuzz")]
-use machine::{
-    ExpectedChunkRange, HeadProbe, accept_ranges_supports_bytes, classify_head_probe, plan_ranges,
-    validate_part_headers, validate_probe_get_headers,
-};
 
 /// Initial probe method used by a parallel chunk download to discover range
 /// support, representation length, and validators.

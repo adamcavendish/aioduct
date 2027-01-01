@@ -25,6 +25,7 @@ arbitrary = "1"
 atomic-waker = "1"
 bytes = "1"
 http = "1"
+http-body = "1"
 hyper = "1"
 libfuzzer-sys = "0.4"
 
@@ -384,7 +385,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_chunk_download"
-path = "fuzz_targets/fuzz_chunk_download.rs"
+path = "fuzz_targets/fuzz_chunk_download/main.rs"
 test = false
 doc = false
 bench = false

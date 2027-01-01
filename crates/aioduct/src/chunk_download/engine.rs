@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
+
 use std::future::Future;
 use std::mem;
 use std::pin::pin;
@@ -15,7 +17,7 @@ use crate::error::{AioductError, ChunkDownloadError};
 use crate::response::Response;
 use crate::retry::{RetryBudget, RetryConfig};
 
-pub(crate) use super::machine::GetOptions;
+pub use super::machine::GetOptions;
 use super::machine::{
     BodyStreamOutcome, ChunkDownloadCoordinator, CoordinatorAction, CoordinatorEvent,
     DecodeCapabilities, DeliveryMode, DownloadCompletion, DownloadConfig, FrameDisposition,
@@ -23,7 +25,7 @@ use super::machine::{
     RetryBudgetEffect,
 };
 #[cfg(feature = "__fuzz")]
-pub(super) use super::machine::{OmittedEncodingPolicy, reconcile_part_encodings};
+pub use super::machine::{OmittedEncodingPolicy, reconcile_part_encodings};
 
 const MAX_INITIAL_FALLBACK_RESERVE: usize = 64 * 1024;
 
@@ -93,7 +95,7 @@ impl PartWriter for SlicePartWriter<'_> {
 
 /// Dispatch seam unifying `ChunkDownload` across `SendMode` and `LocalMode` on a
 /// single RFC 9110 download engine.
-pub(super) trait DownloadTransport {
+pub trait DownloadTransport {
     type Body: Body<Data = Bytes, Error = AioductError>;
     type Sleep: Future<Output = ()>;
     type RequestFut<'a>: Future<Output = Result<Response<Self::Body>, AioductError>> + 'a
@@ -285,7 +287,7 @@ where
 /// Classify a `HEAD` probe response and drain any empty trailing `END_STREAM`
 /// frame without buffering unexpected body bytes (exposed for fuzz oracle tests).
 #[cfg(feature = "__fuzz")]
-pub(super) async fn finish_head_probe<B>(
+pub async fn finish_head_probe<B>(
     head_resp: Response<B>,
     validator_policy: super::Validator,
     max_bytes: Option<u64>,
@@ -683,7 +685,7 @@ fn run_slice_part<'a, T: DownloadTransport>(
 
 /// Execute a parallel or fallback download into `out`, returning the number of
 /// bytes appended on success.
-pub(super) async fn run_download_into<T: DownloadTransport>(
+pub async fn run_download_into<T: DownloadTransport>(
     transport: &T,
     url: &str,
     config: &DownloadConfig,
