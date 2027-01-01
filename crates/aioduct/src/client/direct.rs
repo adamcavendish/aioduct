@@ -110,7 +110,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     protocol_hint,
                     observation,
                     group,
-                    |_, _| phases.complete(),
+                    Some(phases),
                 )
                 .await
             }

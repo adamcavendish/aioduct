@@ -1,28 +1,37 @@
 use std::future::Future;
+use std::marker::PhantomData;
+use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(feature = "rustls")]
 use std::time::Duration;
 
 use hyper::client::conn::http1;
 use hyper::rt::{Read, Write};
 
 use crate::body::{BoxBodyLocal, BoxBodySend};
+use crate::clock::LazyMonoClock;
 use crate::error::AioductError;
-use crate::h2_transport::{H2Driver, MetricsAttachOutcome, RuntimeH2Clock};
+use crate::h2_proto::settings::LocalSettings;
+use crate::h2_transport::{
+    ErasedRuntimeH2ClockLocal, ErasedRuntimeH2ClockSend, H2Clock, H2Driver, MetricsAttachOutcome,
+    handshake_with_clock_instance,
+};
 use crate::http2::Http2Config;
 use crate::mode::{ExecutionMode, LocalMode, SendMode};
 #[cfg(feature = "rustls")]
 use crate::observer::ConnectionEstablishmentPhase;
-use crate::observer::ConnectionObservationOwner;
-use crate::observer::transport::{ObservedIo, TransportObservation};
+use crate::observer::transport::TransportObservation;
+use crate::observer::{AcquisitionPhases, ConnectionObservationOwner};
 use crate::pool::{H2Body, PooledConnection, ProtocolHint};
 use crate::runtime::task_group::TaskGroup;
 use crate::runtime::time::MonoClock;
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 #[cfg(feature = "rustls")]
-use crate::tls::{RustlsConnector, TlsStream};
+use crate::tls::{RustlsConnector, TlsError, TlsStream};
 use crate::upgrade::LocalH1Handoff;
 
 use super::super::HttpEngineInner;
+use super::super::dyn_io::{DynIoLocal, DynIoSend};
 use super::super::h2_peer_settings::{CONFIRMATION_TIMEOUT, H2PeerSettingsRequirement};
 #[cfg(not(feature = "rustls"))]
 use super::tls_feature_missing_error;
@@ -100,32 +109,67 @@ fn mark_h1_established<B>(
     }
 }
 
-/// Private synchronous mode operations used inside the shared H1/H2 handshake
-/// futures so internal protocol helpers never stack nested RPITIT layers.
-trait ProtocolDriverOps<R: RuntimeCompletion, S>: ExecutionMode
-where
-    S: Read + Write + Unpin + 'static,
-{
-    fn spawn_h1(
-        pooled: &mut PooledConnection<Self::BoxBody>,
-        conn: http1::Connection<S, Self::BoxBody>,
-        transport: Option<TransportObservation>,
-        group: &TaskGroup,
-    );
+type SendTaskFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type LocalTaskFuture = Pin<Box<dyn Future<Output = ()>>>;
 
-    fn spawn_h2(driver: H2Driver<RuntimeH2Clock<R>, S, H2Body<Self::BoxBody>>, group: &TaskGroup);
+fn spawn_send_boxed<R: RuntimePoll>(fut: SendTaskFuture) {
+    R::spawn_send(fut);
 }
 
-impl<R, S> ProtocolDriverOps<R, S> for SendMode
-where
-    R: RuntimePoll,
-    S: Read + Write + Send + Unpin + 'static,
-{
+fn spawn_local_boxed<R: RuntimeLocal>(fut: LocalTaskFuture) {
+    R::spawn_local(fut);
+}
+
+/// Private mode-only protocol operations independent of runtime `R` and
+/// transport stream `S` so HTTP/1, HTTP/2, and TLS handshake drivers compile
+/// once per execution mode (`SendMode` / `LocalMode`).
+trait ProtocolMode: ExecutionMode {
+    type DynIo: Read + Write + Unpin + 'static;
+    type SpawnFuture: Future<Output = ()> + 'static;
+    type H2Clock: H2Clock + Copy + 'static;
+
+    fn attach_observation(stream: &mut Self::DynIo, transport: TransportObservation);
+
+    #[cfg(feature = "rustls")]
+    fn wrap_tls_io(stream: TlsStream<Self::DynIo>) -> Self::DynIo;
+
     fn spawn_h1(
-        pooled: &mut PooledConnection<BoxBodySend>,
-        conn: http1::Connection<S, BoxBodySend>,
+        pooled: &mut PooledConnection<Self::BoxBody>,
+        conn: http1::Connection<Self::DynIo, Self::BoxBody>,
         transport: Option<TransportObservation>,
         group: &TaskGroup,
+        spawn: fn(Self::SpawnFuture),
+    );
+
+    fn spawn_h2(
+        driver: H2Driver<Self::H2Clock, Self::DynIo, H2Body<Self::BoxBody>>,
+        group: &TaskGroup,
+        spawn: fn(Self::SpawnFuture),
+    );
+}
+
+impl ProtocolMode for SendMode {
+    type DynIo = DynIoSend;
+    type SpawnFuture = SendTaskFuture;
+    type H2Clock = ErasedRuntimeH2ClockSend;
+
+    #[inline]
+    fn attach_observation(stream: &mut Self::DynIo, transport: TransportObservation) {
+        stream.attach_observation(transport);
+    }
+
+    #[cfg(feature = "rustls")]
+    #[inline]
+    fn wrap_tls_io(stream: TlsStream<Self::DynIo>) -> Self::DynIo {
+        DynIoSend::new(stream)
+    }
+
+    fn spawn_h1(
+        pooled: &mut PooledConnection<BoxBodySend>,
+        conn: http1::Connection<DynIoSend, BoxBodySend>,
+        transport: Option<TransportObservation>,
+        group: &TaskGroup,
+        spawn: fn(SendTaskFuture),
     ) {
         mark_h1_established(pooled, transport.as_ref());
         let driver = group.track(async move {
@@ -135,27 +179,43 @@ where
             }
         });
         if let Some(driver) = driver {
-            R::spawn_send(driver);
+            spawn(Box::pin(driver));
         }
     }
 
-    fn spawn_h2(driver: H2Driver<RuntimeH2Clock<R>, S, H2Body<BoxBodySend>>, group: &TaskGroup) {
+    fn spawn_h2(
+        driver: H2Driver<ErasedRuntimeH2ClockSend, DynIoSend, H2Body<BoxBodySend>>,
+        group: &TaskGroup,
+        spawn: fn(SendTaskFuture),
+    ) {
         if let Some(driver) = group.track(driver) {
-            R::spawn_send(driver);
+            spawn(Box::pin(driver));
         }
     }
 }
 
-impl<R, S> ProtocolDriverOps<R, S> for LocalMode
-where
-    R: RuntimeLocal,
-    S: Read + Write + Unpin + 'static,
-{
+impl ProtocolMode for LocalMode {
+    type DynIo = DynIoLocal;
+    type SpawnFuture = LocalTaskFuture;
+    type H2Clock = ErasedRuntimeH2ClockLocal;
+
+    #[inline]
+    fn attach_observation(stream: &mut Self::DynIo, transport: TransportObservation) {
+        stream.attach_observation(transport);
+    }
+
+    #[cfg(feature = "rustls")]
+    #[inline]
+    fn wrap_tls_io(stream: TlsStream<Self::DynIo>) -> Self::DynIo {
+        DynIoLocal::new(stream)
+    }
+
     fn spawn_h1(
         pooled: &mut PooledConnection<BoxBodyLocal>,
-        conn: http1::Connection<S, BoxBodyLocal>,
+        conn: http1::Connection<DynIoLocal, BoxBodyLocal>,
         transport: Option<TransportObservation>,
         group: &TaskGroup,
+        spawn: fn(LocalTaskFuture),
     ) {
         let handoff = LocalH1Handoff::default();
         pooled.local_h1_handoff = Some(handoff.clone());
@@ -176,29 +236,50 @@ where
             }
         });
         if let Some(driver) = driver {
-            R::spawn_local(driver);
+            spawn(Box::pin(driver));
         }
     }
 
-    fn spawn_h2(driver: H2Driver<RuntimeH2Clock<R>, S, H2Body<BoxBodyLocal>>, group: &TaskGroup) {
+    fn spawn_h2(
+        driver: H2Driver<ErasedRuntimeH2ClockLocal, DynIoLocal, H2Body<BoxBodyLocal>>,
+        group: &TaskGroup,
+        spawn: fn(LocalTaskFuture),
+    ) {
         if let Some(driver) = group.track(driver) {
-            R::spawn_local(driver);
+            spawn(Box::pin(driver));
         }
     }
 }
 
-async fn handshake_h1_shared<R, M, S>(
-    stream: S,
+struct ProtocolRuntime<'a, M: ProtocolMode> {
+    clock: &'a LazyMonoClock,
+    make_h2_clock: fn(MonoClock) -> M::H2Clock,
+    spawn: fn(M::SpawnFuture),
+    // Tie `Send`/`Sync` auto-traits to `M::H2Clock` so `ProtocolRuntime<'_, SendMode>`
+    // is `Send + Sync` while `ProtocolRuntime<'_, LocalMode>` stays `!Send + !Sync`.
+    _mode: PhantomData<M::H2Clock>,
+}
+
+impl<M: ProtocolMode> Clone for ProtocolRuntime<'_, M> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<M: ProtocolMode> Copy for ProtocolRuntime<'_, M> {}
+
+async fn connect_h1_erased<M: ProtocolMode>(
+    mut stream: M::DynIo,
     observation: Option<ConnectionObservationOwner>,
-    transport: Option<TransportObservation>,
     group: TaskGroup,
-    clock: MonoClock,
-) -> Result<PooledConnection<M::BoxBody>, AioductError>
-where
-    R: RuntimeCompletion,
-    S: Read + Write + Unpin + 'static,
-    M: ProtocolDriverOps<R, S>,
-{
+    clock: &LazyMonoClock,
+    spawn: fn(M::SpawnFuture),
+) -> Result<PooledConnection<M::BoxBody>, AioductError> {
+    let transport = observation.as_ref().and_then(TransportObservation::new);
+    if let Some(transport) = transport.as_ref() {
+        M::attach_observation(&mut stream, transport.clone());
+    }
     let close_guard = group.close_on_drop();
     let (sender, conn) = match http1::handshake(stream).await {
         Ok(value) => value,
@@ -207,72 +288,46 @@ where
         }
     };
     let mut pooled = PooledConnection::new_h1_with_observation(sender, observation, clock.now());
-    M::spawn_h1(&mut pooled, conn, transport, &group);
+    M::spawn_h1(&mut pooled, conn, transport, &group, spawn);
     pooled.task_group = Some(group);
     close_guard.disarm();
     Ok(pooled)
 }
 
-async fn connect_h1_observed_shared<R, M, S>(
-    stream: S,
-    observation: Option<ConnectionObservationOwner>,
-    group: TaskGroup,
-    clock: MonoClock,
-) -> Result<PooledConnection<M::BoxBody>, AioductError>
-where
-    R: RuntimeCompletion,
-    S: Read + Write + Unpin + 'static,
-    M: ProtocolDriverOps<R, S> + ProtocolDriverOps<R, ObservedIo<S>>,
-{
-    if let Some(transport) = observation.as_ref().and_then(TransportObservation::new) {
-        let stream = ObservedIo::new(stream, transport.clone());
-        handshake_h1_shared::<R, M, ObservedIo<S>>(
-            stream,
-            observation,
-            Some(transport),
-            group,
-            clock,
-        )
-        .await
-    } else {
-        handshake_h1_shared::<R, M, S>(stream, observation, None, group, clock).await
-    }
-}
-
-async fn handshake_h2_shared<R, M, S>(
+async fn handshake_h2_erased<M: ProtocolMode>(
     http2: Option<&Http2Config>,
-    stream: S,
+    stream: M::DynIo,
     observation: Option<ConnectionObservationOwner>,
     settings: H2PeerSettingsRequirement,
     group: TaskGroup,
-    clock: MonoClock,
-) -> Result<PooledConnection<M::BoxBody>, AioductError>
-where
-    R: RuntimeCompletion,
-    S: Read + Write + Unpin + 'static,
-    M: ProtocolDriverOps<R, S>,
-{
+    rt: ProtocolRuntime<'_, M>,
+) -> Result<PooledConnection<M::BoxBody>, AioductError> {
+    let ProtocolRuntime {
+        clock,
+        make_h2_clock,
+        spawn,
+        ..
+    } = rt;
+    let h2_clock = make_h2_clock(clock.resolve());
     let close_guard = group.close_on_drop();
     let (sender, mut driver) =
-        crate::h2_transport::handshake_with_runtime_clock::<R, S, H2Body<M::BoxBody>>(
-            clock, stream, http2,
-        );
+        handshake_with_clock_instance(h2_clock, stream, LocalSettings::from_config(http2));
     if let Err(error) = driver.flush_initial_preface().await {
         drop(driver);
         return Err(fail_group_establishment(&group, observation.as_ref(), error).await);
     }
 
-    let control = Arc::clone(sender.control());
-    let mut driver = Some(driver);
-    if settings.is_required() {
+    let mut pooled = if settings.is_required() {
+        let control = Arc::clone(sender.control());
         // Spawn the single-task driver before waiting on the peer SETTINGS
         // preface so frame observation timestamps advance on socket readiness
         // even when the caller is not actively polled. Lifecycle metrics stay
         // detached until the connection is confirmed and still open.
-        if let Some(driver) = driver.take() {
-            M::spawn_h2(driver, &group);
-        }
-        if let Err(error) = control.wait_preface_within::<R>(CONFIRMATION_TIMEOUT).await {
+        M::spawn_h2(driver, &group, spawn);
+        if let Err(error) = control
+            .wait_preface_with_clock(&h2_clock, CONFIRMATION_TIMEOUT)
+            .await
+        {
             return Err(fail_group_establishment(&group, observation.as_ref(), error).await);
         }
         if !control.is_accepting() {
@@ -283,16 +338,11 @@ where
             )
             .await);
         }
-    }
-
-    let mut pooled = PooledConnection::new_h2_with_observation(sender, observation, clock.now());
-    pooled.observe_established();
-    if let Some(mut driver) = driver {
-        driver.set_metrics(Arc::clone(&pooled.metrics));
-        M::spawn_h2(driver, &group);
-    } else {
+        let mut pooled =
+            PooledConnection::new_h2_with_observation(sender, observation, h2_clock.now());
+        pooled.observe_established();
         match control.attach_metrics_or_take_natural_close(Arc::clone(&pooled.metrics)) {
-            MetricsAttachOutcome::AttachedOpen => {}
+            MetricsAttachOutcome::AttachedOpen => pooled,
             MetricsAttachOutcome::EmitClosed(natural_close_err) => {
                 pooled.metrics.observe_closed(natural_close_err.clone());
                 drop(pooled);
@@ -307,42 +357,137 @@ where
                 return Err(control.rejection_error());
             }
         }
-    }
+    } else {
+        let mut pooled =
+            PooledConnection::new_h2_with_observation(sender, observation, h2_clock.now());
+        pooled.observe_established();
+        driver.set_metrics(Arc::clone(&pooled.metrics));
+        M::spawn_h2(driver, &group, spawn);
+        pooled
+    };
     pooled.task_group = Some(group);
     close_guard.disarm();
     Ok(pooled)
 }
 
+/// Bundled configuration for a single TLS + ALPN connection handshake.
 #[cfg(feature = "rustls")]
-async fn handshake_negotiated_protocol<R, M, T>(
+pub(crate) struct TlsConnectRequest<'a> {
+    tls: Option<&'a RustlsConnector>,
+    connection_coalescing: bool,
+    http2: Option<&'a Http2Config>,
+    host: &'a str,
+    protocol_hint: ProtocolHint,
+}
+
+#[cfg(feature = "rustls")]
+async fn establish_tls_stream_erased<M: ProtocolMode>(
+    req: &TlsConnectRequest<'_>,
+    tcp_stream: M::DynIo,
+    observation: Option<&ConnectionObservationOwner>,
+    clock: &LazyMonoClock,
+) -> Result<(TlsStream<M::DynIo>, CompletedTlsHandshake), AioductError> {
+    if let Some(observation) = observation {
+        observation.emit_establishment_phase_started(ConnectionEstablishmentPhase::TlsHandshake);
+    }
+
+    #[cfg(feature = "tracing")]
+    tracing::trace!(host = req.host, "tls.handshake.start");
+
+    let tls_connector = prepare_tls_connector_observed(req.tls, req.protocol_hint, observation)?;
+
+    let tls_start = clock.now();
+    let tls_stream = tls_connector
+        .connect_stream(req.host, tcp_stream)
+        .await
+        .map_err(|error| {
+            #[cfg(feature = "tracing")]
+            tracing::trace!(host = req.host, error = %error, "tls.handshake.error");
+            fail_establishment(
+                observation,
+                AioductError::Tls(TlsError::from_handshake_io_error(&error)),
+            )
+        })?;
+
+    let tls_duration = clock.now().saturating_duration_since(tls_start);
+
+    let peer_chain_capture = peer_chain_capture_policy(req.connection_coalescing, req.tls);
+    let completed = finish_tls_handshake_observed(
+        &tls_stream,
+        req.host,
+        req.protocol_hint,
+        tls_duration,
+        peer_chain_capture,
+        observation,
+    )?;
+    Ok((tls_stream, completed))
+}
+
+#[cfg(feature = "rustls")]
+async fn finish_tls_protocol_erased<M: ProtocolMode>(
     http2: Option<&Http2Config>,
-    protocol: NegotiatedTlsProtocol,
-    stream: T,
+    completed: CompletedTlsHandshake,
+    tls_stream: TlsStream<M::DynIo>,
     observation: Option<ConnectionObservationOwner>,
     group: TaskGroup,
-    clock: MonoClock,
-) -> Result<PooledConnection<M::BoxBody>, AioductError>
-where
-    R: RuntimeCompletion,
-    T: Read + Write + Unpin + 'static,
-    M: ProtocolDriverOps<R, T> + ProtocolDriverOps<R, ObservedIo<T>>,
-{
-    match protocol {
+    rt: ProtocolRuntime<'_, M>,
+) -> Result<PooledConnection<M::BoxBody>, AioductError> {
+    let erased = M::wrap_tls_io(tls_stream);
+    let mut pooled = match completed.protocol {
         NegotiatedTlsProtocol::Http2 => {
-            handshake_h2_shared::<R, M, T>(
+            handshake_h2_erased::<M>(
                 http2,
-                stream,
+                erased,
                 observation,
                 H2PeerSettingsRequirement::NotRequired,
                 group,
-                clock,
+                rt,
             )
-            .await
+            .await?
         }
         NegotiatedTlsProtocol::Http1 => {
-            connect_h1_observed_shared::<R, M, T>(stream, observation, group, clock).await
+            connect_h1_erased::<M>(erased, observation, group, rt.clock, rt.spawn).await?
         }
+    };
+    attach_tls_metadata(&mut pooled, completed);
+    Ok(pooled)
+}
+
+#[cfg(feature = "rustls")]
+async fn connect_tls_erased<M: ProtocolMode>(
+    req: TlsConnectRequest<'_>,
+    tcp_stream: M::DynIo,
+    observation: Option<ConnectionObservationOwner>,
+    group: TaskGroup,
+    rt: ProtocolRuntime<'_, M>,
+    acquisition: Option<&mut AcquisitionPhases<'_>>,
+) -> Result<PooledConnection<M::BoxBody>, AioductError> {
+    let http2 = req.http2;
+    let (tls_stream, completed) =
+        establish_tls_stream_erased::<M>(&req, tcp_stream, observation.as_ref(), rt.clock).await?;
+    if let Some(acquisition) = acquisition {
+        acquisition.complete();
     }
+    finish_tls_protocol_erased::<M>(http2, completed, tls_stream, observation, group, rt).await
+}
+
+#[cfg(all(test, feature = "rustls"))]
+async fn connect_tls_erased_with_callback<M: ProtocolMode, F>(
+    req: TlsConnectRequest<'_>,
+    tcp_stream: M::DynIo,
+    observation: Option<ConnectionObservationOwner>,
+    group: TaskGroup,
+    rt: ProtocolRuntime<'_, M>,
+    on_tls_complete: F,
+) -> Result<PooledConnection<M::BoxBody>, AioductError>
+where
+    F: FnOnce(&TlsStream<M::DynIo>, Duration),
+{
+    let http2 = req.http2;
+    let (tls_stream, completed) =
+        establish_tls_stream_erased::<M>(&req, tcp_stream, observation.as_ref(), rt.clock).await?;
+    on_tls_complete(&tls_stream, completed.tls_duration);
+    finish_tls_protocol_erased::<M>(http2, completed, tls_stream, observation, group, rt).await
 }
 
 /// Mode-specific HTTP/1, HTTP/2, and TLS protocol establishment hooks for
@@ -354,11 +499,14 @@ pub(crate) trait ConnectProtocolMode<R: RuntimeCompletion, S>: ExecutionMode
 where
     S: Read + Write + Unpin + 'static,
 {
+    #[cfg(all(test, feature = "rustls"))]
+    type TlsIo: Read + Write + Unpin + 'static;
+
     fn handshake_h1_with_observation(
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-        clock: MonoClock,
+        clock: &LazyMonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>;
 
     fn handshake_h2_with_observation(
@@ -367,18 +515,30 @@ where
         observation: Option<ConnectionObservationOwner>,
         settings: H2PeerSettingsRequirement,
         group: TaskGroup,
-        clock: MonoClock,
+        clock: &LazyMonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>;
 
     #[cfg(feature = "rustls")]
-    fn handshake_tls_stream(
-        http2: Option<&Http2Config>,
-        protocol: NegotiatedTlsProtocol,
-        tls_stream: TlsStream<S>,
+    fn connect_tls_with_observation<'a, 'b>(
+        req: TlsConnectRequest<'a>,
+        tcp_stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-        clock: MonoClock,
+        clock: &'a LazyMonoClock,
+        acquisition: Option<&'a mut AcquisitionPhases<'b>>,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>;
+
+    #[cfg(all(test, feature = "rustls"))]
+    fn connect_tls_with_callback_for_test<'a, F>(
+        req: TlsConnectRequest<'a>,
+        tcp_stream: S,
+        observation: Option<ConnectionObservationOwner>,
+        group: TaskGroup,
+        clock: &'a LazyMonoClock,
+        on_tls_complete: F,
+    ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>
+    where
+        F: FnOnce(&TlsStream<Self::TlsIo>, Duration);
 }
 
 impl<R, S> ConnectProtocolMode<R, S> for SendMode
@@ -386,14 +546,24 @@ where
     R: RuntimePoll,
     S: Read + Write + Send + Unpin + 'static,
 {
+    #[cfg(all(test, feature = "rustls"))]
+    type TlsIo = DynIoSend;
+
     #[inline]
     fn handshake_h1_with_observation(
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-        clock: MonoClock,
+        clock: &LazyMonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
-        connect_h1_observed_shared::<R, Self, S>(stream, observation, group, clock)
+        clock.assert_runtime::<R>();
+        connect_h1_erased::<Self>(
+            DynIoSend::new(stream),
+            observation,
+            group,
+            clock,
+            spawn_send_boxed::<R>,
+        )
     }
 
     #[inline]
@@ -403,28 +573,76 @@ where
         observation: Option<ConnectionObservationOwner>,
         settings: H2PeerSettingsRequirement,
         group: TaskGroup,
-        clock: MonoClock,
+        clock: &LazyMonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
-        handshake_h2_shared::<R, Self, S>(http2, stream, observation, settings, group, clock)
+        clock.assert_runtime::<R>();
+        handshake_h2_erased::<Self>(
+            http2,
+            DynIoSend::new(stream),
+            observation,
+            settings,
+            group,
+            ProtocolRuntime {
+                clock,
+                make_h2_clock: ErasedRuntimeH2ClockSend::new::<R>,
+                spawn: spawn_send_boxed::<R>,
+                _mode: PhantomData,
+            },
+        )
     }
 
     #[cfg(feature = "rustls")]
     #[inline]
-    fn handshake_tls_stream(
-        http2: Option<&Http2Config>,
-        protocol: NegotiatedTlsProtocol,
-        tls_stream: TlsStream<S>,
+    fn connect_tls_with_observation<'a, 'b>(
+        req: TlsConnectRequest<'a>,
+        tcp_stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-        clock: MonoClock,
+        clock: &'a LazyMonoClock,
+        acquisition: Option<&'a mut AcquisitionPhases<'b>>,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
-        handshake_negotiated_protocol::<R, Self, TlsStream<S>>(
-            http2,
-            protocol,
-            tls_stream,
+        clock.assert_runtime::<R>();
+        connect_tls_erased::<Self>(
+            req,
+            DynIoSend::new(tcp_stream),
             observation,
             group,
-            clock,
+            ProtocolRuntime {
+                clock,
+                make_h2_clock: ErasedRuntimeH2ClockSend::new::<R>,
+                spawn: spawn_send_boxed::<R>,
+                _mode: PhantomData,
+            },
+            acquisition,
+        )
+    }
+
+    #[cfg(all(test, feature = "rustls"))]
+    #[inline]
+    fn connect_tls_with_callback_for_test<'a, F>(
+        req: TlsConnectRequest<'a>,
+        tcp_stream: S,
+        observation: Option<ConnectionObservationOwner>,
+        group: TaskGroup,
+        clock: &'a LazyMonoClock,
+        on_tls_complete: F,
+    ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>
+    where
+        F: FnOnce(&TlsStream<Self::TlsIo>, Duration),
+    {
+        clock.assert_runtime::<R>();
+        connect_tls_erased_with_callback::<Self, F>(
+            req,
+            DynIoSend::new(tcp_stream),
+            observation,
+            group,
+            ProtocolRuntime {
+                clock,
+                make_h2_clock: ErasedRuntimeH2ClockSend::new::<R>,
+                spawn: spawn_send_boxed::<R>,
+                _mode: PhantomData,
+            },
+            on_tls_complete,
         )
     }
 }
@@ -434,14 +652,24 @@ where
     R: RuntimeLocal,
     S: Read + Write + Unpin + 'static,
 {
+    #[cfg(all(test, feature = "rustls"))]
+    type TlsIo = DynIoLocal;
+
     #[inline]
     fn handshake_h1_with_observation(
         stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-        clock: MonoClock,
+        clock: &LazyMonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
-        connect_h1_observed_shared::<R, Self, S>(stream, observation, group, clock)
+        clock.assert_runtime::<R>();
+        connect_h1_erased::<Self>(
+            DynIoLocal::new(stream),
+            observation,
+            group,
+            clock,
+            spawn_local_boxed::<R>,
+        )
     }
 
     #[inline]
@@ -451,28 +679,76 @@ where
         observation: Option<ConnectionObservationOwner>,
         settings: H2PeerSettingsRequirement,
         group: TaskGroup,
-        clock: MonoClock,
+        clock: &LazyMonoClock,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
-        handshake_h2_shared::<R, Self, S>(http2, stream, observation, settings, group, clock)
+        clock.assert_runtime::<R>();
+        handshake_h2_erased::<Self>(
+            http2,
+            DynIoLocal::new(stream),
+            observation,
+            settings,
+            group,
+            ProtocolRuntime {
+                clock,
+                make_h2_clock: ErasedRuntimeH2ClockLocal::new::<R>,
+                spawn: spawn_local_boxed::<R>,
+                _mode: PhantomData,
+            },
+        )
     }
 
     #[cfg(feature = "rustls")]
     #[inline]
-    fn handshake_tls_stream(
-        http2: Option<&Http2Config>,
-        protocol: NegotiatedTlsProtocol,
-        tls_stream: TlsStream<S>,
+    fn connect_tls_with_observation<'a, 'b>(
+        req: TlsConnectRequest<'a>,
+        tcp_stream: S,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
-        clock: MonoClock,
+        clock: &'a LazyMonoClock,
+        acquisition: Option<&'a mut AcquisitionPhases<'b>>,
     ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>> {
-        handshake_negotiated_protocol::<R, Self, TlsStream<S>>(
-            http2,
-            protocol,
-            tls_stream,
+        clock.assert_runtime::<R>();
+        connect_tls_erased::<Self>(
+            req,
+            DynIoLocal::new(tcp_stream),
             observation,
             group,
-            clock,
+            ProtocolRuntime {
+                clock,
+                make_h2_clock: ErasedRuntimeH2ClockLocal::new::<R>,
+                spawn: spawn_local_boxed::<R>,
+                _mode: PhantomData,
+            },
+            acquisition,
+        )
+    }
+
+    #[cfg(all(test, feature = "rustls"))]
+    #[inline]
+    fn connect_tls_with_callback_for_test<'a, F>(
+        req: TlsConnectRequest<'a>,
+        tcp_stream: S,
+        observation: Option<ConnectionObservationOwner>,
+        group: TaskGroup,
+        clock: &'a LazyMonoClock,
+        on_tls_complete: F,
+    ) -> impl Future<Output = Result<PooledConnection<Self::BoxBody>, AioductError>>
+    where
+        F: FnOnce(&TlsStream<Self::TlsIo>, Duration),
+    {
+        clock.assert_runtime::<R>();
+        connect_tls_erased_with_callback::<Self, F>(
+            req,
+            DynIoLocal::new(tcp_stream),
+            observation,
+            group,
+            ProtocolRuntime {
+                clock,
+                make_h2_clock: ErasedRuntimeH2ClockLocal::new::<R>,
+                spawn: spawn_local_boxed::<R>,
+                _mode: PhantomData,
+            },
+            on_tls_complete,
         )
     }
 }
@@ -556,7 +832,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         S: Read + Write + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
     {
-        M::handshake_h1_with_observation(stream, observation, group, self.core.pool.clock())
+        M::handshake_h1_with_observation(stream, observation, group, &self.core.clock)
     }
 
     #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
@@ -618,7 +894,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             observation,
             settings,
             group,
-            self.core.pool.clock(),
+            &self.core.clock,
         )
     }
 
@@ -658,94 +934,87 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
             ProtocolHint::Auto,
             self.begin_connection_observation(),
             TaskGroup::default(),
-            |_, _| {},
+            None,
         )
         .await
     }
 
     #[cfg(feature = "rustls")]
-    pub(in crate::client) async fn connect_tls_with_hint_observed_with_owner<S, F>(
-        &self,
+    #[inline]
+    pub(in crate::client) fn connect_tls_with_hint_observed_with_owner<'a, 'b, S>(
+        &'a self,
         tcp_stream: S,
-        host: &str,
+        host: &'a str,
+        protocol_hint: ProtocolHint,
+        observation: Option<ConnectionObservationOwner>,
+        group: TaskGroup,
+        acquisition: Option<&'a mut AcquisitionPhases<'b>>,
+    ) -> impl Future<Output = Result<PooledConnection<M::BoxBody>, AioductError>>
+    where
+        S: Read + Write + Unpin + 'static,
+        M: ConnectProtocolMode<R, S>,
+    {
+        M::connect_tls_with_observation(
+            TlsConnectRequest {
+                tls: self.core.tls.as_deref(),
+                connection_coalescing: self.core.connection_coalescing,
+                http2: self.core.http2.as_ref(),
+                host,
+                protocol_hint,
+            },
+            tcp_stream,
+            observation,
+            group,
+            &self.core.clock,
+            acquisition,
+        )
+    }
+
+    #[cfg(all(test, feature = "rustls"))]
+    #[inline]
+    fn connect_tls_with_callback_for_test<'a, S, F>(
+        &'a self,
+        tcp_stream: S,
+        host: &'a str,
         protocol_hint: ProtocolHint,
         observation: Option<ConnectionObservationOwner>,
         group: TaskGroup,
         on_tls_complete: F,
-    ) -> Result<PooledConnection<M::BoxBody>, AioductError>
+    ) -> impl Future<Output = Result<PooledConnection<M::BoxBody>, AioductError>>
     where
         S: Read + Write + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
-        F: FnOnce(&TlsStream<S>, Duration),
+        F: FnOnce(&TlsStream<M::TlsIo>, Duration),
     {
-        if let Some(observation) = observation.as_ref() {
-            observation
-                .emit_establishment_phase_started(ConnectionEstablishmentPhase::TlsHandshake);
-        }
-
-        #[cfg(feature = "tracing")]
-        tracing::trace!(host = host, "tls.handshake.start");
-
-        let tls_connector = prepare_tls_connector_observed(
-            self.core.tls.as_deref(),
-            protocol_hint,
-            observation.as_ref(),
-        )?;
-
-        let tls_start = R::now();
-        let tls_stream = tls_connector
-            .connect_stream(host, tcp_stream)
-            .await
-            .map_err(|error| {
-                #[cfg(feature = "tracing")]
-                tracing::trace!(host = host, error = %error, "tls.handshake.error");
-                fail_establishment(
-                    observation.as_ref(),
-                    AioductError::Tls(crate::tls::TlsError::from_handshake_io_error(&error)),
-                )
-            })?;
-
-        let tls_duration = R::now().saturating_duration_since(tls_start);
-
-        let peer_chain_capture =
-            peer_chain_capture_policy(self.core.connection_coalescing, self.core.tls.as_deref());
-        let completed = finish_tls_handshake_observed(
-            &tls_stream,
-            host,
-            protocol_hint,
-            tls_duration,
-            peer_chain_capture,
-            observation.as_ref(),
-        )?;
-        on_tls_complete(&tls_stream, tls_duration);
-
-        let mut pooled = M::handshake_tls_stream(
-            self.core.http2.as_ref(),
-            completed.protocol,
-            tls_stream,
+        M::connect_tls_with_callback_for_test(
+            TlsConnectRequest {
+                tls: self.core.tls.as_deref(),
+                connection_coalescing: self.core.connection_coalescing,
+                http2: self.core.http2.as_ref(),
+                host,
+                protocol_hint,
+            },
+            tcp_stream,
             observation,
             group,
-            self.core.pool.clock(),
+            &self.core.clock,
+            on_tls_complete,
         )
-        .await?;
-        attach_tls_metadata(&mut pooled, completed);
-        Ok(pooled)
     }
 
     #[cfg(not(feature = "rustls"))]
-    pub(in crate::client) async fn connect_tls_with_hint_observed_with_owner<S, F>(
-        &self,
+    pub(in crate::client) async fn connect_tls_with_hint_observed_with_owner<'a, 'b, S>(
+        &'a self,
         _tcp_stream: S,
-        _host: &str,
+        _host: &'a str,
         _protocol_hint: ProtocolHint,
         observation: Option<ConnectionObservationOwner>,
         _group: TaskGroup,
-        _on_tls_complete: F,
+        _acquisition: Option<&'a mut AcquisitionPhases<'b>>,
     ) -> Result<PooledConnection<M::BoxBody>, AioductError>
     where
         S: Read + Write + Unpin + 'static,
         M: ConnectProtocolMode<R, S>,
-        F: FnOnce(&(), Duration),
     {
         Err(tls_feature_missing_observed(observation.as_ref()))
     }
@@ -1488,7 +1757,7 @@ mod tests {
                     ProtocolHint::Auto,
                     obs,
                     group,
-                    |_, _| {},
+                    None,
                 ));
             }
 
@@ -1535,7 +1804,7 @@ mod tests {
                     ProtocolHint::Auto,
                     obs,
                     group,
-                    |_, _| {},
+                    None,
                 ));
             }
 
@@ -1566,8 +1835,8 @@ mod tests {
                     Interest::CONNECTION_ESTABLISHMENT | Interest::CONNECTION_LIFECYCLE,
                 );
 
-                // 1. Cancelling a live H1 driver via `group.close()` drops `ObservedIo`
-                //    before `transport.driver_ended`, emitting `Detached`.
+                // 1. Cancelling a live H1 driver via `group.close()` drops the erased
+                //    stream before `transport.driver_ended`, emitting `Detached`.
                 let (client_io, _server_io) = MemoryDuplex::pair();
                 let obs = engine.begin_connection_observation();
                 let group = TaskGroup::default();
@@ -1668,7 +1937,7 @@ mod tests {
                     );
                 }
 
-                // 4. `observation == None` exercises the unwrapped `handshake_h1_shared` branch
+                // 4. `observation == None` exercises the unwrapped `connect_h1_erased` branch
                 //    and `connect_plaintext_with_hint_observed(..., force_h2c)` routing.
                 events.lock().unwrap().clear();
                 let (client_io, _server_io) = MemoryDuplex::pair();
@@ -2205,7 +2474,6 @@ mod tests {
                 let (engine, events) = build_engine::<R, M>(Interest::CONNECTION_ESTABLISHMENT);
                 let (client_io, _server_io) = MemoryDuplex::pair();
                 let obs = engine.begin_connection_observation();
-                let mut callback_called = false;
                 let err = engine
                     .connect_tls_with_hint_observed_with_owner(
                         wrap(client_io),
@@ -2213,12 +2481,11 @@ mod tests {
                         ProtocolHint::Auto,
                         obs,
                         TaskGroup::default(),
-                        |_, _| callback_called = true,
+                        None,
                     )
                     .await
                     .err()
                     .expect("missing rustls feature must fail TLS connect");
-                assert!(!callback_called);
                 assert!(matches!(err, AioductError::Tls(_)));
                 assert!(err.to_string().contains("rustls"));
                 let recorded = events.lock().unwrap();
@@ -2397,7 +2664,7 @@ mod tests {
                 let mut callback_dur = None;
                 let mut callback_alpn = None;
                 let pooled = rt
-                    .block_on(engine.inner.connect_tls_with_hint_observed_with_owner(
+                    .block_on(engine.inner.connect_tls_with_callback_for_test(
                         wrap(client_io),
                         "localhost",
                         ProtocolHint::Auto,
@@ -2452,7 +2719,7 @@ mod tests {
                         ProtocolHint::Auto,
                         obs,
                         group.clone(),
-                        |_, _| {},
+                        None,
                     ))
                     .expect("TLS+H2 handshake with coalescing disabled should succeed");
                 assert!(matches!(pooled.conn, HttpConnection::H2(_)));
@@ -2467,7 +2734,7 @@ mod tests {
                 engine.inner.core.connection_coalescing = true;
 
                 // 2. Negotiated HTTP/1.1 with `Interest::CONNECTION_LIFECYCLE`: exercises
-                //    `ObservedIo<TlsStream<S>>`, virtual clock duration, H1 handoff, and teardown.
+                //    inline `DynIo` observation on `TlsStream`, virtual clock duration, H1 handoff, and teardown.
                 events.lock().unwrap().clear();
                 let h1_delay = Duration::from_millis(19);
                 let (client_io, server_io) = MemoryDuplex::pair();
@@ -2478,7 +2745,7 @@ mod tests {
                 let mut callback_dur = None;
                 let mut callback_alpn = None;
                 let pooled = rt
-                    .block_on(engine.inner.connect_tls_with_hint_observed_with_owner(
+                    .block_on(engine.inner.connect_tls_with_callback_for_test(
                         wrap(client_io),
                         "localhost",
                         ProtocolHint::Auto,
@@ -2528,7 +2795,7 @@ mod tests {
                     assert_eq!(
                         recorded.len(),
                         5,
-                        "expected TLS+H1 ObservedIo close event, got {recorded:?}"
+                        "expected TLS+H1 transport close event, got {recorded:?}"
                     );
                     assert_eq!(recorded[4], "closed:ok");
                 }
@@ -2541,7 +2808,7 @@ mod tests {
                 let obs = engine.inner.begin_connection_observation();
                 let mut callback_called = false;
                 let err = rt
-                    .block_on(engine.inner.connect_tls_with_hint_observed_with_owner(
+                    .block_on(engine.inner.connect_tls_with_callback_for_test(
                         wrap(client_io),
                         "localhost",
                         ProtocolHint::Auto,
@@ -2574,7 +2841,7 @@ mod tests {
                 let obs = engine.inner.begin_connection_observation();
                 let mut callback_called = false;
                 let err = rt
-                    .block_on(engine.inner.connect_tls_with_hint_observed_with_owner(
+                    .block_on(engine.inner.connect_tls_with_callback_for_test(
                         wrap(client_io),
                         "localhost",
                         ProtocolHint::Http2,
@@ -2613,7 +2880,7 @@ mod tests {
                 let scope = obs.establishment_scope().unwrap();
                 let mut callback_called = false;
                 {
-                    let mut fut = pin!(engine.inner.connect_tls_with_hint_observed_with_owner(
+                    let mut fut = pin!(engine.inner.connect_tls_with_callback_for_test(
                         wrap(client_io),
                         "localhost",
                         ProtocolHint::Auto,
@@ -2639,7 +2906,7 @@ mod tests {
 
                 // 6. Peer closes inside `on_tls_complete`: `TlsStream::poll_write` buffers the
                 //    24-byte H2 client preface and defers the underlying BrokenPipe error, so
-                //    `handshake_tls_stream` completes (`Established(HTTP/2.0)`) and spawns the
+                //    `connect_tls_erased` completes (`Established(HTTP/2.0)`) and spawns the
                 //    H2 driver; once polled, the driver surfaces the deferred transport error,
                 //    exits `group`, and emits `Closed(Some(err))` even while `pooled` is alive.
                 events.lock().unwrap().clear();
@@ -2649,7 +2916,7 @@ mod tests {
                 let obs = engine.inner.begin_connection_observation();
                 let group = TaskGroup::default();
                 let pooled = rt
-                    .block_on(engine.inner.connect_tls_with_hint_observed_with_owner(
+                    .block_on(engine.inner.connect_tls_with_callback_for_test(
                         wrap(client_io),
                         "localhost",
                         ProtocolHint::Auto,
@@ -2692,12 +2959,120 @@ mod tests {
                 }
                 drop(pooled);
 
-                // 7. Missing TLS connector emits `[started:TlsHandshake, failed:...]` without callback.
+                // 7. Production `connect_tls_with_hint_observed_with_owner` completes
+                //    `AcquisitionPhases` after TLS handshake and before protocol establishment.
+                struct AcquisitionRecorder {
+                    events: Arc<Mutex<Vec<String>>>,
+                }
+
+                impl Observer for AcquisitionRecorder {
+                    type Context = ();
+                    type Observation = Self;
+                    type ConnectionObservation = crate::observer::NoopConnectionObservation;
+
+                    fn begin(
+                        &self,
+                        _: RequestInfo<'_>,
+                        _: Option<()>,
+                    ) -> (Interest, Self::Observation) {
+                        (
+                            Interest::CONNECTION_ACQUISITION,
+                            Self {
+                                events: Arc::clone(&self.events),
+                            },
+                        )
+                    }
+
+                    fn begin_connection(&self) -> (Interest, Self::ConnectionObservation) {
+                        (Interest::EMPTY, crate::observer::NoopConnectionObservation)
+                    }
+                }
+
+                impl crate::observer::RequestObservation for AcquisitionRecorder {
+                    fn on_connection_acquisition(
+                        &self,
+                        event: &crate::observer::ConnectionAcquisitionEvent<'_>,
+                    ) {
+                        match event {
+                            crate::observer::ConnectionAcquisitionEvent::PhaseStarted {
+                                phase,
+                                ..
+                            } => self
+                                .events
+                                .lock()
+                                .unwrap()
+                                .push(format!("acq:started:{phase:?}")),
+                            crate::observer::ConnectionAcquisitionEvent::PhaseCompleted {
+                                phase,
+                                ..
+                            } => self
+                                .events
+                                .lock()
+                                .unwrap()
+                                .push(format!("acq:completed:{phase:?}")),
+                            _ => {}
+                        }
+                    }
+                }
+
+                events.lock().unwrap().clear();
+                let (client_io, server_io) = MemoryDuplex::pair();
+                spawn_tls_peer(
+                    server_io,
+                    fixture.server_config(&[b"http/1.1"]),
+                    Duration::ZERO,
+                );
+                let acq_recorder = AcquisitionRecorder {
+                    events: Arc::clone(&events),
+                };
+                let req_handle = crate::observer::RequestObservationHandle::new(
+                    &acq_recorder,
+                    RequestInfo {
+                        method: &http::Method::GET,
+                        initial_uri: &http::Uri::from_static("https://localhost/"),
+                    },
+                    None,
+                )
+                .unwrap();
+                let attempt_obs = req_handle.attempt_observer().unwrap();
+                let mut phases = crate::observer::AcquisitionPhases::new(Some(&attempt_obs));
+                phases.start(crate::observer::ConnectionAcquisitionPhase::TlsHandshake);
+                let obs = engine.inner.begin_connection_observation();
+                let group = TaskGroup::default();
+                let pooled = rt
+                    .block_on(engine.inner.connect_tls_with_hint_observed_with_owner(
+                        wrap(client_io),
+                        "localhost",
+                        ProtocolHint::Auto,
+                        obs,
+                        group.clone(),
+                        Some(&mut phases),
+                    ))
+                    .expect("production TLS+H1 path should complete acquisition phase");
+                assert!(matches!(pooled.conn, HttpConnection::H1(_)));
+                {
+                    let recorded = events.lock().unwrap();
+                    assert_eq!(recorded.len(), 5, "unexpected events: {recorded:?}");
+                    assert_eq!(recorded[0], "acq:started:TlsHandshake");
+                    assert_eq!(recorded[1], "started:TlsHandshake");
+                    assert_eq!(recorded[2], "completed:TlsHandshake");
+                    assert_eq!(recorded[3], "acq:completed:TlsHandshake");
+                    assert!(
+                        recorded[4].starts_with("established:")
+                            && recorded[4].ends_with(":HTTP/1.1"),
+                        "unexpected established event: {recorded:?}"
+                    );
+                }
+                drop(pooled);
+                rt.run_until_stalled();
+                group.close();
+                rt.block_on(group.drained());
+
+                // 8. Missing TLS connector emits `[started:TlsHandshake, failed:...]`.
                 events.lock().unwrap().clear();
                 engine.inner.core.tls = None;
                 let (client_io, _server_io) = MemoryDuplex::pair();
                 let obs = engine.inner.begin_connection_observation();
-                let mut callback_called = false;
                 let err = rt
                     .block_on(engine.inner.connect_tls_with_hint_observed_with_owner(
                         wrap(client_io),
@@ -2705,11 +3080,10 @@ mod tests {
                         ProtocolHint::Auto,
                         obs,
                         TaskGroup::default(),
-                        |_, _| callback_called = true,
+                        None,
                     ))
                     .err()
                     .expect("missing TLS connector must fail");
-                assert!(!callback_called);
                 assert!(matches!(err, AioductError::Tls(_)));
                 {
                     let recorded = events.lock().unwrap();
@@ -3258,6 +3632,104 @@ mod tests {
                 rt.run_until_stalled();
                 assert_eq!(rt.pending_timers(), 0);
                 assert_eq!(rt.pending_tasks(), 0);
+            });
+        }
+
+        #[test]
+        fn protocol_connect_futures_defer_clock_anchoring_until_first_poll() {
+            // Constructing connect futures on an unanchored FakeRuntime/FakeLocalRuntime
+            // engine outside `::enter(...)` must not eagerly call `R::now()`, and a
+            // missing TLS connector must fail without anchoring `LazyMonoClock`.
+            #[cfg_attr(not(feature = "rustls"), allow(unused_mut))]
+            let mut send_engine =
+                HttpEngineBuilder::<FakeRuntime, NoopConnector, _, SendMode>::new(NoopConnector)
+                    .build()
+                    .unwrap();
+            #[cfg(feature = "rustls")]
+            {
+                send_engine.inner.core.tls = None;
+            }
+            let (s1, _p1) = MemoryDuplex::pair();
+            let (s2, _p2) = MemoryDuplex::pair();
+            let (s3, _p3) = MemoryDuplex::pair();
+            let h1_fut =
+                send_engine
+                    .inner
+                    .connect_h1_with_observation(s1, None, TaskGroup::default());
+            let h2_fut = send_engine.inner.handshake_h2(
+                s2,
+                None,
+                H2PeerSettingsRequirement::NotRequired,
+                TaskGroup::default(),
+            );
+            let mut tls_fut = pin!(send_engine.inner.connect_tls_with_hint_observed_with_owner(
+                s3,
+                "localhost",
+                ProtocolHint::Auto,
+                None,
+                TaskGroup::default(),
+                None,
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                tls_fut.as_mut().poll(&mut cx),
+                Poll::Ready(Err(_))
+            ));
+            FakeRuntime::enter(|rt| {
+                let h1 = rt.block_on(h1_fut).expect("lazy H1 future must connect");
+                let h2 = rt.block_on(h2_fut).expect("lazy H2 future must connect");
+                drop(h1);
+                drop(h2);
+                rt.run_until_stalled();
+            });
+
+            #[cfg_attr(not(feature = "rustls"), allow(unused_mut))]
+            let mut local_engine =
+                HttpEngineBuilder::<FakeLocalRuntime, NoopConnector, _, LocalMode>::new(
+                    NoopConnector,
+                )
+                .build()
+                .unwrap();
+            #[cfg(feature = "rustls")]
+            {
+                local_engine.inner.core.tls = None;
+            }
+            let (l1, _lp1) = MemoryDuplex::pair();
+            let (l2, _lp2) = MemoryDuplex::pair();
+            let (l3, _lp3) = MemoryDuplex::pair();
+            let lh1_fut = local_engine.inner.connect_h1_with_observation(
+                LocalStream::new(l1),
+                None,
+                TaskGroup::default(),
+            );
+            let lh2_fut = local_engine.inner.handshake_h2(
+                LocalStream::new(l2),
+                None,
+                H2PeerSettingsRequirement::NotRequired,
+                TaskGroup::default(),
+            );
+            let mut ltls_fut = pin!(
+                local_engine
+                    .inner
+                    .connect_tls_with_hint_observed_with_owner(
+                        LocalStream::new(l3),
+                        "localhost",
+                        ProtocolHint::Auto,
+                        None,
+                        TaskGroup::default(),
+                        None,
+                    )
+            );
+            assert!(matches!(
+                ltls_fut.as_mut().poll(&mut cx),
+                Poll::Ready(Err(_))
+            ));
+            FakeLocalRuntime::enter(|rt| {
+                let h1 = rt.block_on(lh1_fut).expect("lazy local H1 must connect");
+                let h2 = rt.block_on(lh2_fut).expect("lazy local H2 must connect");
+                drop(h1);
+                drop(h2);
+                rt.run_until_stalled();
             });
         }
     }

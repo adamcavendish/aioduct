@@ -17,7 +17,7 @@ use std::time::Instant;
 
 use bytes::{Buf, Bytes};
 use http_body::Body;
-use hyper::rt::{Read, ReadBuf, Write};
+use hyper::rt::{Read, ReadBuf, ReadBufCursor, Write};
 
 use crate::clock::MonoClock;
 use crate::core::time::MonoTime;
@@ -31,8 +31,11 @@ use crate::h2_proto::client::{
 use crate::h2_proto::frame::Reason;
 use crate::h2_proto::settings::{LocalSettings, PeerConnectProtocolState};
 use crate::pool::connection::ConnectionMetrics;
+#[cfg(any(test, feature = "__fuzz"))]
 use crate::runtime::RuntimeCompletion;
+#[cfg(any(test, feature = "__fuzz"))]
 use crate::runtime::time::SleepUntilMono;
+use crate::runtime::{RuntimeLocal, RuntimePoll};
 
 use super::body::H2RecvBody;
 use super::error::{
@@ -47,7 +50,7 @@ use super::state::{
 use super::upgrade::H2UpgradeIo;
 
 /// Per-connection seeded non-cryptographic FxHash `BuildHasher` for
-/// `H2Driver::streams`, whose keys are locally-allocated sequential odd HTTP/2
+/// `H2DriverCore::streams`, whose keys are locally-allocated sequential odd HTTP/2
 /// stream IDs (`1, 3, 5…`). Mixing high bits into low bits avoids odd-only
 /// bucket bias while per-connection seeding prevents deterministic collision
 /// pinning by a slow peer.
@@ -124,7 +127,7 @@ const MAX_WRITES_PER_PASS: usize = 8;
 /// incoming frames and process control commands (256 KiB).
 const MAX_WRITE_BYTES_PER_PASS: usize = 256 * 1024;
 
-/// Outgoing wire-buffer threshold above which [`H2Driver::poll_read_incoming`]
+/// Outgoing wire-buffer threshold above which [`H2DriverCore::poll_read_incoming`]
 /// stops draining additional reads so queued control responses flush promptly.
 const READ_DRAIN_OUTGOING_LIMIT: usize = 16 * 1024;
 
@@ -148,24 +151,26 @@ pub(crate) trait H2Clock {
     ///
     /// Implementors with `HAS_TIMER == true` must handle arbitrary [`MonoTime`]
     /// deadlines (including spans exceeding `MAX_SLEEP_SEGMENT` and targets
-    /// beyond host `Instant::MAX`, e.g. via [`SleepUntilMono`]) and early
+    /// beyond host `Instant::MAX`, e.g. via [`MonoClock::sleep_until`]) and early
     /// wakes.
     fn sleep_until(&self, deadline: MonoTime) -> Self::Sleep;
 
     /// Return the shared [`MonoClock`] backing this clock when one exists so
-    /// [`H2Control::wait_preface_within`] compares `observed_at` timestamps on
-    /// the exact same [`MonoTime`] timeline as [`H2Driver`].
+    /// [`H2Driver`] and [`H2Control::wait_preface_with_clock`] bind and verify
+    /// that they share the same [`MonoTime`] timeline.
     fn control_clock(&self) -> Option<MonoClock> {
         None
     }
 }
 
 /// [`H2Clock`] backed by any [`RuntimeCompletion`] runtime's [`MonoClock`].
+#[cfg(any(test, feature = "__fuzz"))]
 pub(crate) struct RuntimeH2Clock<R> {
     clock: MonoClock,
     _runtime: PhantomData<fn() -> R>,
 }
 
+#[cfg(any(test, feature = "__fuzz"))]
 impl<R: RuntimeCompletion> RuntimeH2Clock<R> {
     #[inline]
     pub(crate) fn new(clock: MonoClock) -> Self {
@@ -177,6 +182,7 @@ impl<R: RuntimeCompletion> RuntimeH2Clock<R> {
     }
 }
 
+#[cfg(any(test, feature = "__fuzz"))]
 impl<R: RuntimeCompletion> Default for RuntimeH2Clock<R> {
     #[inline]
     fn default() -> Self {
@@ -184,6 +190,7 @@ impl<R: RuntimeCompletion> Default for RuntimeH2Clock<R> {
     }
 }
 
+#[cfg(any(test, feature = "__fuzz"))]
 impl<R: RuntimeCompletion> H2Clock for RuntimeH2Clock<R> {
     type Sleep = Pin<Box<SleepUntilMono<R>>>;
 
@@ -195,6 +202,98 @@ impl<R: RuntimeCompletion> H2Clock for RuntimeH2Clock<R> {
     #[inline]
     fn sleep_until(&self, deadline: MonoTime) -> Self::Sleep {
         Box::pin(self.clock.sleep_until::<R>(deadline))
+    }
+
+    #[inline]
+    fn control_clock(&self) -> Option<MonoClock> {
+        Some(self.clock)
+    }
+}
+
+type SendSleepFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+type LocalSleepFuture = Pin<Box<dyn Future<Output = ()>>>;
+
+fn sleep_until_send<R: RuntimePoll>(clock: MonoClock, deadline: MonoTime) -> SendSleepFuture {
+    Box::pin(clock.sleep_until::<R>(deadline))
+}
+
+fn sleep_until_local<R: RuntimeLocal>(clock: MonoClock, deadline: MonoTime) -> LocalSleepFuture {
+    Box::pin(clock.sleep_until::<R>(deadline))
+}
+
+/// Type-erased `Send` [`H2Clock`] backed by any [`RuntimePoll`] runtime's
+/// [`MonoClock`], allowing `SendMode` connection handshakes and `H2Driver`
+/// shells to compile once across all poll runtimes.
+#[derive(Clone, Copy)]
+pub(crate) struct ErasedRuntimeH2ClockSend {
+    clock: MonoClock,
+    sleep: fn(MonoClock, MonoTime) -> SendSleepFuture,
+}
+
+impl ErasedRuntimeH2ClockSend {
+    #[inline]
+    pub(crate) fn new<R: RuntimePoll>(clock: MonoClock) -> Self {
+        clock.assert_runtime::<R>();
+        Self {
+            clock,
+            sleep: sleep_until_send::<R>,
+        }
+    }
+}
+
+impl H2Clock for ErasedRuntimeH2ClockSend {
+    type Sleep = SendSleepFuture;
+
+    #[inline]
+    fn now(&self) -> MonoTime {
+        self.clock.now()
+    }
+
+    #[inline]
+    fn sleep_until(&self, deadline: MonoTime) -> Self::Sleep {
+        (self.sleep)(self.clock, deadline)
+    }
+
+    #[inline]
+    fn control_clock(&self) -> Option<MonoClock> {
+        Some(self.clock)
+    }
+}
+
+/// Type-erased `!Send + !Sync` [`H2Clock`] backed by any [`RuntimeLocal`]
+/// runtime's [`MonoClock`], producing `!Send` sleep futures so `LocalMode`
+/// connection handshakes and `H2Driver` shells compile once across all local
+/// runtimes.
+#[derive(Clone, Copy)]
+pub(crate) struct ErasedRuntimeH2ClockLocal {
+    clock: MonoClock,
+    sleep: fn(MonoClock, MonoTime) -> LocalSleepFuture,
+    _local: PhantomData<*const ()>,
+}
+
+impl ErasedRuntimeH2ClockLocal {
+    #[inline]
+    pub(crate) fn new<R: RuntimeLocal>(clock: MonoClock) -> Self {
+        clock.assert_runtime::<R>();
+        Self {
+            clock,
+            sleep: sleep_until_local::<R>,
+            _local: PhantomData,
+        }
+    }
+}
+
+impl H2Clock for ErasedRuntimeH2ClockLocal {
+    type Sleep = LocalSleepFuture;
+
+    #[inline]
+    fn now(&self) -> MonoTime {
+        self.clock.now()
+    }
+
+    #[inline]
+    fn sleep_until(&self, deadline: MonoTime) -> Self::Sleep {
+        (self.sleep)(self.clock, deadline)
     }
 
     #[inline]
@@ -412,12 +511,168 @@ struct KeepAliveSleep<S> {
     sleep: S,
 }
 
+/// Stack-borrowed I/O operations erased inside [`H2DriverCore`] so the entire
+/// HTTP/2 driver state machine compiles once per body type `B` without
+/// monomorphizing over transport stream type `S`.
+trait H2Io {
+    fn poll_read_dyn(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>>;
+
+    fn poll_write_dyn(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>>;
+
+    fn poll_flush_dyn(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>;
+}
+
+impl<S: Read + Write + Unpin> H2Io for S {
+    #[inline]
+    fn poll_read_dyn(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: ReadBufCursor<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(self).poll_read(cx, buf)
+    }
+
+    #[inline]
+    fn poll_write_dyn(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(self).poll_write(cx, buf)
+    }
+
+    #[inline]
+    fn poll_flush_dyn(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(self).poll_flush(cx)
+    }
+}
+
+/// Stack-borrowed monotonic clock and sleep-timer operations erased inside
+/// [`H2DriverCore`] so the driver compiles independently of clock type `C`.
+trait H2TimerOps {
+    fn now(&self) -> MonoTime;
+
+    fn poll_keep_alive(&mut self, cx: &mut Context<'_>, next_deadline: Option<MonoTime>) -> bool;
+
+    fn poll_terminal_flush_timed_out(&mut self, cx: &mut Context<'_>) -> bool;
+
+    fn clear_timers(&mut self);
+}
+
+struct H2Timers<C: H2Clock> {
+    clock: C,
+    keep_alive_sleep: Option<KeepAliveSleep<C::Sleep>>,
+    terminal_flush_sleep: Option<(MonoTime, C::Sleep)>,
+}
+
+impl<C: H2Clock> H2Timers<C> {
+    fn new(clock: C) -> Self {
+        Self {
+            clock,
+            keep_alive_sleep: None,
+            terminal_flush_sleep: None,
+        }
+    }
+}
+
+impl<C: H2Clock> H2TimerOps for H2Timers<C> {
+    #[inline]
+    fn now(&self) -> MonoTime {
+        self.clock.now()
+    }
+
+    fn poll_keep_alive(&mut self, cx: &mut Context<'_>, next_deadline: Option<MonoTime>) -> bool {
+        let Some(deadline) = next_deadline else {
+            self.keep_alive_sleep = None;
+            return false;
+        };
+        // Lazy re-arm: when incoming traffic merely pushes the keep-alive
+        // deadline further into the future, keep the currently armed timer
+        // instead of allocating a new `Box::pin(SleepUntilMono)` on every read.
+        // Re-arm immediately only when no timer is armed or an earlier deadline
+        // is required (e.g., after sending a PING whose timeout precedes the
+        // previous interval deadline).
+        let needs_reset = self
+            .keep_alive_sleep
+            .as_ref()
+            .is_none_or(|armed| deadline < armed.armed_for);
+        if needs_reset {
+            self.keep_alive_sleep = Some(KeepAliveSleep {
+                armed_for: deadline,
+                sleep: self.clock.sleep_until(deadline),
+            });
+        }
+        if let Some(armed) = self.keep_alive_sleep.as_mut()
+            && Pin::new(&mut armed.sleep).poll(cx).is_ready()
+        {
+            self.keep_alive_sleep = None;
+            return true;
+        }
+        false
+    }
+
+    fn poll_terminal_flush_timed_out(&mut self, cx: &mut Context<'_>) -> bool {
+        if !C::HAS_TIMER {
+            return true;
+        }
+        let now = self.clock.now();
+        if self.terminal_flush_sleep.is_none() {
+            let deadline = now.saturating_add(TERMINAL_FLUSH_TIMEOUT);
+            self.terminal_flush_sleep = Some((deadline, self.clock.sleep_until(deadline)));
+        }
+        if let Some((deadline, sleep)) = self.terminal_flush_sleep.as_mut()
+            && (now >= *deadline || Pin::new(sleep).poll(cx).is_ready())
+        {
+            self.terminal_flush_sleep = None;
+            return true;
+        }
+        false
+    }
+
+    fn clear_timers(&mut self) {
+        self.keep_alive_sleep = None;
+        self.terminal_flush_sleep = None;
+    }
+}
+
 struct ActiveStream<B: Body> {
     responder: Option<ResponseSender<B>>,
     channel: Option<Arc<StreamChannel>>,
     upload: Option<ActiveUpload<B>>,
     tunnel: Option<TunnelWriteState>,
     remote_closed: bool,
+}
+
+/// Clock- and stream-erased core state of [`H2Driver`], parameterized solely
+/// on the outgoing request body type `B`.
+pub(super) struct H2DriverCore<B>
+where
+    B: Body + Unpin,
+    B::Data: Buf,
+    B::Error: IntoH2BodyError,
+{
+    proto: ClientConnection,
+    control: Arc<H2Control>,
+    submit_queue: Arc<H2SubmitQueue<B>>,
+    pending_open: VecDeque<SubmittedRequest<B>>,
+    streams: HashMap<u32, ActiveStream<B>, FxStreamBuildHasher>,
+    read_buf: Box<[u8; DRIVER_READ_BUF_LEN]>,
+    cmd_scratch: Vec<ControlCommand>,
+    upload_ids_scratch: Vec<u32>,
+    upload_rr_cursor: u32,
+    pending_preface_valid: Option<MonoTime>,
+    pending_invalid_connect_protocol: bool,
+    transport_error: Option<(AioductError, MonoTime)>,
+    eof_at: Option<MonoTime>,
+    protocol_terminal: Option<Option<ConnectionFault>>,
+    bytes_flushed_out: u64,
+    write_failed: bool,
+    needs_flush: bool,
+    read_ended: bool,
+    has_tunnels: bool,
+    keep_alive_armed: bool,
+    local_graceful_shutdown: bool,
+    finished: bool,
 }
 
 /// Single-task HTTP/2 connection driver owning the Sans-IO protocol machine and
@@ -430,31 +685,9 @@ where
     B::Data: Buf,
     B::Error: IntoH2BodyError,
 {
-    proto: ClientConnection,
+    core: Box<H2DriverCore<B>>,
     io: S,
-    control: Arc<H2Control>,
-    submit_queue: Arc<H2SubmitQueue<B>>,
-    pending_open: VecDeque<SubmittedRequest<B>>,
-    streams: HashMap<u32, ActiveStream<B>, FxStreamBuildHasher>,
-    read_buf: Box<[u8; DRIVER_READ_BUF_LEN]>,
-    cmd_scratch: Vec<ControlCommand>,
-    upload_ids_scratch: Vec<u32>,
-    upload_rr_cursor: u32,
-    keep_alive_sleep: Option<KeepAliveSleep<C::Sleep>>,
-    terminal_flush_sleep: Option<(MonoTime, C::Sleep)>,
-    pending_preface_valid: Option<MonoTime>,
-    pending_invalid_connect_protocol: bool,
-    transport_error: Option<(AioductError, MonoTime)>,
-    eof_at: Option<MonoTime>,
-    protocol_terminal: Option<Option<ConnectionFault>>,
-    bytes_flushed_out: u64,
-    write_failed: bool,
-    needs_flush: bool,
-    read_ended: bool,
-    has_tunnels: bool,
-    local_graceful_shutdown: bool,
-    finished: bool,
-    clock: C,
+    timers: H2Timers<C>,
 }
 
 impl<C, S, B> Unpin for H2Driver<C, S, B>
@@ -475,6 +708,7 @@ where
     B::Data: Buf,
     B::Error: IntoH2BodyError,
 {
+    #[cfg(test)]
     pub(crate) fn new_with_clock(
         clock: C,
         local: LocalSettings,
@@ -482,14 +716,87 @@ where
         control: Arc<H2Control>,
         submit_queue: Arc<H2SubmitQueue<B>>,
     ) -> Self {
-        if let Some(mc) = clock.control_clock() {
-            control.bind_clock(mc);
-        }
+        control.bind_clock_opt(clock.control_clock());
         let now = clock.now();
+        Self {
+            core: Box::new(H2DriverCore::new(local, now, control, submit_queue)),
+            io,
+            timers: H2Timers::new(clock),
+        }
+    }
+
+    pub(super) fn from_core(clock: C, io: S, core: Box<H2DriverCore<B>>) -> Self {
+        Self {
+            core,
+            io,
+            timers: H2Timers::new(clock),
+        }
+    }
+
+    /// Attach connection lifecycle metrics before spawning the driver task.
+    pub(crate) fn set_metrics(&mut self, metrics: Arc<ConnectionMetrics>) {
+        self.core.control.attach_metrics(metrics);
+    }
+
+    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+    pub(super) fn active_stream_count(&self) -> usize {
+        self.core.streams.len()
+    }
+
+    #[cfg(any(test, all(feature = "__fuzz", not(target_arch = "wasm32"))))]
+    pub(super) fn pending_open_count(&self) -> usize {
+        self.core.pending_open.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_next_stream_id_for_test(&mut self, next_stream_id: u32) {
+        self.core.proto.set_next_stream_id_for_test(next_stream_id);
+    }
+
+    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+    pub(super) fn queued_submit_count(&self) -> usize {
+        self.core.submit_queue.len()
+    }
+
+    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+    pub(super) fn has_keep_alive_timer(&self) -> bool {
+        self.timers.keep_alive_sleep.is_some()
+    }
+
+    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
+    pub(super) fn is_finished(&self) -> bool {
+        self.core.finished
+    }
+
+    /// Write the initial client HTTP/2 preface and `SETTINGS` frame onto the
+    /// transport socket, surfacing immediate socket write failures (such as a
+    /// closed peer) while leaving buffered TLS flush errors to the driver task.
+    #[inline]
+    pub(crate) fn flush_initial_preface(
+        &mut self,
+    ) -> impl Future<Output = Result<(), AioductError>> + '_ {
+        std::future::poll_fn(|cx| {
+            self.core
+                .flush_initial_preface_step(&mut self.io, &mut self.timers, cx)
+        })
+    }
+}
+
+impl<B> H2DriverCore<B>
+where
+    B: Body + Unpin,
+    B::Data: Buf,
+    B::Error: IntoH2BodyError,
+{
+    pub(super) fn new(
+        local: LocalSettings,
+        now: MonoTime,
+        control: Arc<H2Control>,
+        submit_queue: Arc<H2SubmitQueue<B>>,
+    ) -> Self {
         let proto = ClientConnection::new(local, now);
         Self {
             proto,
-            io,
             control,
             submit_queue,
             pending_open: VecDeque::new(),
@@ -498,8 +805,6 @@ where
             cmd_scratch: Vec::with_capacity(16),
             upload_ids_scratch: Vec::with_capacity(8),
             upload_rr_cursor: 0,
-            keep_alive_sleep: None,
-            terminal_flush_sleep: None,
             pending_preface_valid: None,
             pending_invalid_connect_protocol: false,
             transport_error: None,
@@ -510,9 +815,9 @@ where
             needs_flush: false,
             read_ended: false,
             has_tunnels: false,
+            keep_alive_armed: false,
             local_graceful_shutdown: false,
             finished: false,
-            clock,
         }
     }
 
@@ -524,78 +829,42 @@ where
         self.transport_error.as_ref().map(|(_, at)| *at)
     }
 
-    /// Attach connection lifecycle metrics before spawning the driver task.
-    pub(crate) fn set_metrics(&mut self, metrics: Arc<ConnectionMetrics>) {
-        self.control.attach_metrics(metrics);
-    }
-
-    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
-    pub(super) fn active_stream_count(&self) -> usize {
-        self.streams.len()
-    }
-
-    #[cfg(any(test, all(feature = "__fuzz", not(target_arch = "wasm32"))))]
-    pub(super) fn pending_open_count(&self) -> usize {
-        self.pending_open.len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn set_next_stream_id_for_test(&mut self, next_stream_id: u32) {
-        self.proto.set_next_stream_id_for_test(next_stream_id);
-    }
-
-    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
-    pub(super) fn queued_submit_count(&self) -> usize {
-        self.submit_queue.len()
-    }
-
-    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
-    pub(super) fn has_keep_alive_timer(&self) -> bool {
-        self.keep_alive_sleep.is_some()
-    }
-
-    #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
-    pub(super) fn is_finished(&self) -> bool {
-        self.finished
-    }
-
-    /// Write the initial client HTTP/2 preface and `SETTINGS` frame onto the
-    /// transport socket, surfacing immediate socket write failures (such as a
-    /// closed peer) while leaving buffered TLS flush errors to the driver task.
-    pub(crate) async fn flush_initial_preface(&mut self) -> Result<(), AioductError> {
-        std::future::poll_fn(|cx| {
-            while !self.write_failed && !self.proto.outgoing_bytes().is_empty() {
-                match Pin::new(&mut self.io).poll_write(cx, self.proto.outgoing_bytes()) {
-                    Poll::Pending => return Poll::Pending,
-                    Poll::Ready(Ok(0)) => {
-                        let io_err = io::Error::new(
-                            io::ErrorKind::WriteZero,
-                            "HTTP/2 socket write returned 0 bytes",
-                        );
-                        self.on_write_error(&io_err);
-                        break;
-                    }
-                    Poll::Ready(Ok(n)) => {
-                        self.proto.advance_outgoing(n);
-                        self.needs_flush = true;
-                    }
-                    Poll::Ready(Err(io_err)) => {
-                        self.on_write_error(&io_err);
-                        break;
-                    }
+    fn flush_initial_preface_step(
+        &mut self,
+        io: &mut dyn H2Io,
+        timers: &mut dyn H2TimerOps,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), AioductError>> {
+        while !self.write_failed && !self.proto.outgoing_bytes().is_empty() {
+            match io.poll_write_dyn(cx, self.proto.outgoing_bytes()) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(0)) => {
+                    let io_err = io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "HTTP/2 socket write returned 0 bytes",
+                    );
+                    self.on_write_error(&io_err, timers);
+                    break;
+                }
+                Poll::Ready(Ok(n)) => {
+                    self.proto.advance_outgoing(n);
+                    self.needs_flush = true;
+                }
+                Poll::Ready(Err(io_err)) => {
+                    self.on_write_error(&io_err, timers);
+                    break;
                 }
             }
-            if self.write_failed {
-                let err = self
-                    .transport_error()
-                    .cloned()
-                    .unwrap_or_else(connection_closed_error);
-                self.finish_driver(DriverExit::Cancelled);
-                return Poll::Ready(Err(err));
-            }
-            Poll::Ready(Ok(()))
-        })
-        .await
+        }
+        if self.write_failed {
+            let err = self
+                .transport_error()
+                .cloned()
+                .unwrap_or_else(connection_closed_error);
+            self.finish_driver(timers, DriverExit::Cancelled);
+            return Poll::Ready(Err(err));
+        }
+        Poll::Ready(Ok(()))
     }
 
     fn make_submit_failure(
@@ -658,15 +927,17 @@ where
     /// Retire a stream from `self.streams`, marking its [`StreamChannel`] as
     /// driver-retired (`SeqCst`) and reaping any buffered `pending_release`
     /// credits so retired streams can never strand connection-window credit.
-    fn retire_stream(&mut self, stream_id: u32) -> Option<ActiveStream<B>> {
+    fn retire_stream(
+        &mut self,
+        stream_id: u32,
+        timers: &dyn H2TimerOps,
+    ) -> Option<ActiveStream<B>> {
         let stream = self.streams.remove(&stream_id)?;
         if let Some(ch) = &stream.channel {
             let reaped = ch.retire_from_driver_and_reap();
             if reaped > 0 {
-                // Sample a fresh monotonic timestamp so BDP probing never sees
-                // stale timestamps when retiring without recent incoming reads.
-                let now = self.clock.now();
-                self.proto.finish_recv_capacity_batch(reaped, reaped, now);
+                let ts = timers.now();
+                self.proto.finish_recv_capacity_batch(reaped, reaped, ts);
             }
         }
         Some(stream)
@@ -674,12 +945,16 @@ where
 
     /// Reap connection-level consumed credits released by already-ended
     /// streams without waking the driver on every short response.
-    fn reap_deferred_conn_consumed(&mut self, now: &mut Option<MonoTime>) -> bool {
+    fn reap_deferred_conn_consumed(
+        &mut self,
+        timers: &dyn H2TimerOps,
+        now: &mut Option<MonoTime>,
+    ) -> bool {
         let mut total = self.control.take_deferred_conn_consumed();
         if total == 0 {
             return false;
         }
-        let ts = *now.get_or_insert_with(|| self.clock.now());
+        let ts = *now.get_or_insert_with(|| timers.now());
         while total > 0 {
             let chunk = total.min(u64::from(u32::MAX)) as u32;
             self.proto.finish_recv_capacity_batch(chunk, chunk, ts);
@@ -691,9 +966,9 @@ where
     /// Reap un-flushed application-consumed receive credits directly from
     /// active stream channels after `H2Driver` published `conn_window_low = true`
     /// (`SeqCst`) so sleeping consumers can never strand credit.
-    fn reap_low_window_pending_releases(&mut self) {
-        let mut now: Option<MonoTime> = None;
-        let _ = self.reap_deferred_conn_consumed(&mut now);
+    fn reap_low_window_pending_releases(&mut self, timers: &dyn H2TimerOps) {
+        let mut now = None;
+        let _ = self.reap_deferred_conn_consumed(timers, &mut now);
         if self.streams.is_empty() {
             return;
         }
@@ -702,7 +977,7 @@ where
             if let Some(ch) = &stream.channel {
                 let bytes = ch.reap_pending_release();
                 if bytes > 0 {
-                    let ts = *now.get_or_insert_with(|| self.clock.now());
+                    let ts = *now.get_or_insert_with(|| timers.now());
                     self.proto
                         .release_stream_recv_capacity_only(stream_id, bytes);
                     batch.add(&mut self.proto, bytes, RecvReleaseSource::Consumed, ts);
@@ -719,23 +994,24 @@ where
         recv_batch: &mut RecvCapacityBatch,
         pending_tunnel_flush: &mut bool,
         now: MonoTime,
+        timers: &dyn H2TimerOps,
     ) {
         recv_batch.flush(&mut self.proto, now);
         if *pending_tunnel_flush {
             self.proto.flush_queued_data();
-            self.sync_all_tunnels();
+            self.sync_all_tunnels(timers);
             *pending_tunnel_flush = false;
         }
     }
 
-    fn process_commands(&mut self, cx: &mut Context<'_>) -> bool {
+    fn process_commands(&mut self, cx: &mut Context<'_>, timers: &dyn H2TimerOps) -> bool {
         self.cmd_scratch.clear();
         self.control
             .drain_commands(&mut self.cmd_scratch, cx.waker());
         if self.cmd_scratch.is_empty() {
             return false;
         }
-        let now = self.clock.now();
+        let now = timers.now();
         let mut commands = mem::take(&mut self.cmd_scratch);
         let mut iter = commands.drain(..).peekable();
         let mut pending_tunnel_flush = false;
@@ -789,11 +1065,21 @@ where
                     }
                 }
                 ControlCommand::ResetStream { stream_id, reason } => {
-                    self.flush_command_batches(&mut recv_batch, &mut pending_tunnel_flush, now);
+                    self.flush_command_batches(
+                        &mut recv_batch,
+                        &mut pending_tunnel_flush,
+                        now,
+                        timers,
+                    );
                     self.proto.reset_stream(stream_id, reason, now);
                 }
                 ControlCommand::GracefulShutdown => {
-                    self.flush_command_batches(&mut recv_batch, &mut pending_tunnel_flush, now);
+                    self.flush_command_batches(
+                        &mut recv_batch,
+                        &mut pending_tunnel_flush,
+                        now,
+                        timers,
+                    );
                     // Defer `proto.begin_graceful_shutdown()` until any requests
                     // already accepted into `submit_queue` / `pending_open`
                     // before the last `H2Connection` dropped have opened.
@@ -803,12 +1089,12 @@ where
         }
         drop(iter);
         self.cmd_scratch = commands;
-        self.flush_command_batches(&mut recv_batch, &mut pending_tunnel_flush, now);
+        self.flush_command_batches(&mut recv_batch, &mut pending_tunnel_flush, now, timers);
         self.sync_recv_window_hints();
         true
     }
 
-    fn open_submitted_requests(&mut self) -> bool {
+    fn open_submitted_requests(&mut self, timers: &dyn H2TimerOps) -> bool {
         self.submit_queue.drain_into(&mut self.pending_open);
         if self.pending_open.is_empty() {
             return false;
@@ -834,7 +1120,7 @@ where
             } = submitted;
             let (parts, body) = request.into_parts();
             let head = http::Request::from_parts(parts, ());
-            let now = *sampled.get_or_insert_with(|| self.clock.now());
+            let now = *sampled.get_or_insert_with(|| timers.now());
 
             match self
                 .proto
@@ -933,7 +1219,7 @@ where
         true
     }
 
-    fn try_release_finished_upload(&mut self, stream_id: u32) -> bool {
+    fn try_release_finished_upload(&mut self, stream_id: u32, timers: &dyn H2TimerOps) -> bool {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             return false;
         };
@@ -956,12 +1242,12 @@ where
         let remove_stream =
             stream.responder.is_none() && stream.tunnel.is_none() && stream.remote_closed;
         if remove_stream {
-            let _ = self.retire_stream(stream_id);
+            let _ = self.retire_stream(stream_id, timers);
         }
         true
     }
 
-    fn poll_uploads(&mut self, cx: &mut Context<'_>) -> bool {
+    fn poll_uploads(&mut self, cx: &mut Context<'_>, timers: &dyn H2TimerOps) -> bool {
         if self.streams.is_empty() {
             return false;
         }
@@ -992,7 +1278,7 @@ where
         for &stream_id in &stream_ids {
             // Release retained upload handles once the stream's local side has
             // been fully written and flushed to the underlying socket.
-            if self.try_release_finished_upload(stream_id) {
+            if self.try_release_finished_upload(stream_id, timers) {
                 progressed = true;
                 continue;
             }
@@ -1093,7 +1379,7 @@ where
             }
 
             if let Some(err) = upload_error {
-                self.fail_stream_from_upload_error(stream_id, err);
+                self.fail_stream_from_upload_error(stream_id, err, timers);
             }
         }
         if any_queued {
@@ -1101,7 +1387,7 @@ where
         }
         if any_ended {
             for &stream_id in &stream_ids {
-                if self.try_release_finished_upload(stream_id) {
+                if self.try_release_finished_upload(stream_id, timers) {
                     progressed = true;
                 }
             }
@@ -1113,10 +1399,15 @@ where
         progressed
     }
 
-    fn fail_stream_from_upload_error(&mut self, stream_id: u32, error: AioductError) {
-        let now = self.clock.now();
+    fn fail_stream_from_upload_error(
+        &mut self,
+        stream_id: u32,
+        error: AioductError,
+        timers: &dyn H2TimerOps,
+    ) {
+        let now = timers.now();
         self.proto.reset_stream_for_upload_error(stream_id, now);
-        if let Some(mut stream) = self.retire_stream(stream_id) {
+        if let Some(mut stream) = self.retire_stream(stream_id, timers) {
             stream.upload = None;
             if let Some(responder) = stream.responder.take() {
                 let failure = if self.proto.is_accepting_streams() {
@@ -1131,39 +1422,27 @@ where
         }
     }
 
-    fn poll_keep_alive(&mut self, cx: &mut Context<'_>) -> bool {
-        let Some(deadline) = self.proto.next_deadline() else {
-            self.keep_alive_sleep = None;
+    fn poll_keep_alive(&mut self, cx: &mut Context<'_>, timers: &mut dyn H2TimerOps) -> bool {
+        let next_deadline = self.proto.next_deadline();
+        if next_deadline.is_none() && !self.keep_alive_armed {
             return false;
-        };
-        // Lazy re-arm: when incoming traffic merely pushes the keep-alive
-        // deadline further into the future, keep the currently armed timer
-        // instead of allocating a new `Box::pin(SleepUntilMono)` on every read.
-        // Re-arm immediately only when no timer is armed or an earlier deadline
-        // is required (e.g., after sending a PING whose timeout precedes the
-        // previous interval deadline).
-        let needs_reset = self
-            .keep_alive_sleep
-            .as_ref()
-            .is_none_or(|armed| deadline < armed.armed_for);
-        if needs_reset {
-            self.keep_alive_sleep = Some(KeepAliveSleep {
-                armed_for: deadline,
-                sleep: self.clock.sleep_until(deadline),
-            });
         }
-        if let Some(armed) = self.keep_alive_sleep.as_mut()
-            && Pin::new(&mut armed.sleep).poll(cx).is_ready()
-        {
-            self.keep_alive_sleep = None;
-            let now = self.clock.now();
+        self.keep_alive_armed = next_deadline.is_some();
+        if timers.poll_keep_alive(cx, next_deadline) {
+            self.keep_alive_armed = false;
+            let now = timers.now();
             self.proto.handle_timeout(now);
             return true;
         }
         false
     }
 
-    fn poll_write_outgoing(&mut self, cx: &mut Context<'_>) -> bool {
+    fn poll_write_outgoing(
+        &mut self,
+        io: &mut dyn H2Io,
+        timers: &dyn H2TimerOps,
+        cx: &mut Context<'_>,
+    ) -> bool {
         if self.write_failed || (!self.proto.has_outgoing_bytes() && !self.needs_flush) {
             return false;
         }
@@ -1174,7 +1453,7 @@ where
             && writes < MAX_WRITES_PER_PASS
             && bytes_written < MAX_WRITE_BYTES_PER_PASS
         {
-            let poll = Pin::new(&mut self.io).poll_write(cx, self.proto.outgoing_bytes());
+            let poll = io.poll_write_dyn(cx, self.proto.outgoing_bytes());
             match poll {
                 Poll::Pending => break,
                 Poll::Ready(Ok(0)) => {
@@ -1182,7 +1461,7 @@ where
                         io::ErrorKind::WriteZero,
                         "HTTP/2 socket write returned 0 bytes",
                     );
-                    self.on_write_error(&io_err);
+                    self.on_write_error(&io_err, timers);
                     return true;
                 }
                 Poll::Ready(Ok(n)) => {
@@ -1193,13 +1472,13 @@ where
                     bytes_written = bytes_written.saturating_add(n);
                 }
                 Poll::Ready(Err(io_err)) => {
-                    self.on_write_error(&io_err);
+                    self.on_write_error(&io_err, timers);
                     return true;
                 }
             }
         }
         if self.needs_flush && !self.write_failed && !self.proto.has_outgoing_bytes() {
-            match Pin::new(&mut self.io).poll_flush(cx) {
+            match io.poll_flush_dyn(cx) {
                 Poll::Pending => {}
                 Poll::Ready(Ok(())) => {
                     self.needs_flush = false;
@@ -1208,7 +1487,7 @@ where
                 }
                 Poll::Ready(Err(io_err)) => {
                     self.needs_flush = false;
-                    self.on_write_error(&io_err);
+                    self.on_write_error(&io_err, timers);
                     return true;
                 }
             }
@@ -1216,8 +1495,8 @@ where
         progressed
     }
 
-    fn record_io_error(&mut self, io_err: &io::Error) {
-        let observed_at = self.clock.now();
+    fn record_io_error(&mut self, io_err: &io::Error, timers: &dyn H2TimerOps) {
+        let observed_at = timers.now();
         let err = map_io_error(io_err);
         if self.transport_error.is_none() {
             self.transport_error = Some((err.clone(), observed_at));
@@ -1227,7 +1506,7 @@ where
         self.reject_unsent_requests(&err, UnsentDisposition::Ambiguous);
     }
 
-    fn on_write_error(&mut self, io_err: &io::Error) {
+    fn on_write_error(&mut self, io_err: &io::Error, timers: &dyn H2TimerOps) {
         self.write_failed = true;
         // Once the protocol state machine has already committed a terminal
         // decision (e.g. clean `GOAWAY(NO_ERROR)` close or local graceful
@@ -1235,11 +1514,16 @@ where
         // onto a peer-closed socket must not overwrite the clean close or
         // degrade `RemoteGoAway` into `BrokenPipe`.
         if self.protocol_terminal.is_none() {
-            self.record_io_error(io_err);
+            self.record_io_error(io_err, timers);
         }
     }
 
-    fn poll_read_incoming(&mut self, cx: &mut Context<'_>) -> bool {
+    fn poll_read_incoming(
+        &mut self,
+        io: &mut dyn H2Io,
+        timers: &dyn H2TimerOps,
+        cx: &mut Context<'_>,
+    ) -> bool {
         if self.read_ended || self.proto.is_terminated() {
             return false;
         }
@@ -1257,11 +1541,11 @@ where
                 break;
             }
             let mut read_buf = ReadBuf::new(&mut *self.read_buf);
-            match Pin::new(&mut self.io).poll_read(cx, read_buf.unfilled()) {
+            match io.poll_read_dyn(cx, read_buf.unfilled()) {
                 Poll::Pending => break,
                 Poll::Ready(Ok(())) => {
                     progressed = true;
-                    let now = self.clock.now();
+                    let now = timers.now();
                     let filled = read_buf.filled();
                     if filled.is_empty() {
                         self.read_ended = true;
@@ -1284,7 +1568,7 @@ where
                 Poll::Ready(Err(io_err)) => {
                     progressed = true;
                     self.read_ended = true;
-                    self.record_io_error(&io_err);
+                    self.record_io_error(&io_err, timers);
                     break;
                 }
             }
@@ -1292,7 +1576,7 @@ where
         progressed
     }
 
-    fn drain_proto_events(&mut self) -> bool {
+    fn drain_proto_events(&mut self, timers: &dyn H2TimerOps) -> bool {
         let mut progressed = false;
         while let Some(event) = self.proto.poll_event() {
             progressed = true;
@@ -1350,13 +1634,10 @@ where
                         });
                         if !delivered {
                             if !self.proto.is_local_closed(stream_id) {
-                                self.proto.reset_stream(
-                                    stream_id,
-                                    Reason::Cancel,
-                                    self.clock.now(),
-                                );
+                                self.proto
+                                    .reset_stream(stream_id, Reason::Cancel, timers.now());
                             }
-                            let _ = self.retire_stream(stream_id);
+                            let _ = self.retire_stream(stream_id, timers);
                         }
                     } else if !is_tunnel
                         && let Some(data) = self.proto.take_complete_response_data(stream_id)
@@ -1382,18 +1663,15 @@ where
                             && let Ok(opened) = rejected.as_mut()
                         {
                             if !self.proto.is_local_closed(stream_id) {
-                                self.proto.reset_stream(
-                                    stream_id,
-                                    Reason::Cancel,
-                                    self.clock.now(),
-                                );
+                                self.proto
+                                    .reset_stream(stream_id, Reason::Cancel, timers.now());
                             }
                             let unread = opened.reclaim_undelivered_bytes();
                             if unread > 0 {
                                 self.proto
                                     .release_discarded_recv_capacity(stream_id, unread);
                             }
-                            let _ = self.retire_stream(stream_id);
+                            let _ = self.retire_stream(stream_id, timers);
                         }
                     } else {
                         let channel = if is_tunnel {
@@ -1480,11 +1758,8 @@ where
                                 // Reset BEFORE releasing discarded receive capacity so
                                 // removing `stream_id` from `proto.streams` prevents any
                                 // spurious stream `WINDOW_UPDATE` ahead of `RST_STREAM`.
-                                self.proto.reset_stream(
-                                    stream_id,
-                                    Reason::Cancel,
-                                    self.clock.now(),
-                                );
+                                self.proto
+                                    .reset_stream(stream_id, Reason::Cancel, timers.now());
                                 if let Ok(opened) = rejected.as_mut() {
                                     let unread = opened.reclaim_undelivered_bytes();
                                     if unread > 0 {
@@ -1492,7 +1767,7 @@ where
                                             .release_discarded_recv_capacity(stream_id, unread);
                                     }
                                 }
-                                let _ = self.retire_stream(stream_id);
+                                let _ = self.retire_stream(stream_id, timers);
                             }
                         }
                     }
@@ -1533,7 +1808,7 @@ where
                     // RFC 9113 §8.1: peer sent RST_STREAM(NO_ERROR) after a
                     // complete response, so the wire stream is completely
                     // closed even if unread response chunks remain in channel.
-                    if let Some(mut stream) = self.retire_stream(stream_id) {
+                    if let Some(mut stream) = self.retire_stream(stream_id, timers) {
                         stream.upload = None;
                     }
                 }
@@ -1553,7 +1828,7 @@ where
                     // (e.g. `DATA(END_STREAM)` + `RST_STREAM`) always wins before
                     // `poll_flush`/`poll_shutdown` can be woken with `Ok(())`.
                     if !is_tunnel {
-                        self.try_release_finished_upload(stream_id);
+                        self.try_release_finished_upload(stream_id, timers);
                         let remove = self.streams.get(&stream_id).is_some_and(|stream| {
                             stream.responder.is_none()
                                 && stream.upload.is_none()
@@ -1561,12 +1836,12 @@ where
                                 && self.proto.stream_send_buffered(stream_id) == 0
                         });
                         if remove {
-                            let _ = self.retire_stream(stream_id);
+                            let _ = self.retire_stream(stream_id, timers);
                         }
                     }
                 }
                 ClientEvent::StreamFailed { stream_id, fault } => {
-                    if let Some(mut stream) = self.retire_stream(stream_id) {
+                    if let Some(mut stream) = self.retire_stream(stream_id, timers) {
                         stream.upload = None;
                         let awaiting_body = stream.responder.is_none();
                         let (err, evidence) =
@@ -1599,7 +1874,7 @@ where
                     let mut observed_at = self
                         .transport_error_at()
                         .or(self.eof_at)
-                        .unwrap_or_else(|| self.clock.now());
+                        .unwrap_or_else(|| timers.now());
                     let invalid_preface = match self.proto.preface_state() {
                         preface @ PrefaceState::Invalid {
                             observed_at: inv_at,
@@ -1649,7 +1924,7 @@ where
         progressed
     }
 
-    fn sync_all_tunnels(&mut self) {
+    fn sync_all_tunnels(&mut self, timers: &dyn H2TimerOps) {
         if !self.has_tunnels {
             return;
         }
@@ -1677,7 +1952,7 @@ where
             }
         }
         for stream_id in closed_tunnels {
-            let _ = self.retire_stream(stream_id);
+            let _ = self.retire_stream(stream_id, timers);
         }
         self.has_tunnels = remaining_tunnels;
     }
@@ -1695,24 +1970,6 @@ where
             )
     }
 
-    fn poll_terminal_flush_timed_out(&mut self, cx: &mut Context<'_>) -> bool {
-        if !C::HAS_TIMER {
-            return true;
-        }
-        let now = self.clock.now();
-        if self.terminal_flush_sleep.is_none() {
-            let deadline = now.saturating_add(TERMINAL_FLUSH_TIMEOUT);
-            self.terminal_flush_sleep = Some((deadline, self.clock.sleep_until(deadline)));
-        }
-        if let Some((deadline, sleep)) = self.terminal_flush_sleep.as_mut()
-            && (now >= *deadline || Pin::new(sleep).poll(cx).is_ready())
-        {
-            self.terminal_flush_sleep = None;
-            return true;
-        }
-        false
-    }
-
     fn maybe_publish_preface_valid(&mut self) {
         if let Some(observed_at) = self.pending_preface_valid.take()
             && !self.write_failed
@@ -1723,13 +1980,13 @@ where
         }
     }
 
-    fn finish_driver(&mut self, exit: DriverExit) {
+    fn finish_driver(&mut self, timers: &mut dyn H2TimerOps, exit: DriverExit) {
         if self.finished {
             return;
         }
         self.finished = true;
-        self.keep_alive_sleep = None;
-        self.terminal_flush_sleep = None;
+        self.keep_alive_armed = false;
+        timers.clear_timers();
         self.pending_preface_valid = None;
         if mem::take(&mut self.pending_invalid_connect_protocol) {
             self.control
@@ -1765,7 +2022,7 @@ where
         let observed_at = self
             .transport_error_at()
             .or(self.eof_at)
-            .unwrap_or_else(|| self.clock.now());
+            .unwrap_or_else(|| timers.now());
         let (metrics, final_error) = self
             .control
             .finish_driver(terminal_error, observed_at, exit);
@@ -1774,6 +2031,112 @@ where
         {
             metrics.observe_closed(final_error);
         }
+    }
+
+    fn poll_step(
+        &mut self,
+        io: &mut dyn H2Io,
+        timers: &mut dyn H2TimerOps,
+        cx: &mut Context<'_>,
+    ) -> Poll<()> {
+        if self.finished {
+            return Poll::Ready(());
+        }
+
+        for pass in 0..MAX_DRIVER_PASSES {
+            let mut progressed = false;
+
+            // `process_commands` unconditionally registers `cx.waker()` under
+            // the same `H2Control` mutex lock before draining commands.
+            progressed |= self.process_commands(cx, timers);
+            let mut deferred_now = None;
+            if self.reap_deferred_conn_consumed(timers, &mut deferred_now) {
+                self.sync_recv_window_hints();
+                progressed = true;
+            }
+            progressed |= self.open_submitted_requests(timers);
+            progressed |= self.maybe_begin_local_graceful_shutdown();
+            progressed |= self.poll_uploads(cx, timers);
+            progressed |= self.poll_keep_alive(cx, timers);
+            progressed |= self.drain_proto_events(timers);
+            let mut write_progressed = self.poll_write_outgoing(io, timers, cx);
+            progressed |= write_progressed;
+
+            let read_progressed = self.poll_read_incoming(io, timers, cx);
+            progressed |= read_progressed;
+            if read_progressed {
+                if self.proto.is_conn_recv_window_low() {
+                    // Dekker barrier: publish `conn_window_low = true` (SeqCst)
+                    // BEFORE reaping `pending_release` (SeqCst) so a concurrent
+                    // consumer in `StreamChannel::record_consumed` cannot miss
+                    // the low-window transition and leave credit stranded.
+                    self.control.set_conn_window_low(true);
+                    self.reap_low_window_pending_releases(timers);
+                }
+                self.sync_recv_window_hints();
+            }
+            let events_progressed = self.drain_proto_events(timers);
+            progressed |= events_progressed;
+            if events_progressed {
+                self.sync_recv_window_hints();
+            }
+
+            // Flush any control frames generated in response to incoming frames
+            // (SETTINGS ACK, PING ACK, WINDOW_UPDATE, RST_STREAM, GOAWAY).
+            if !self.write_failed && (self.proto.has_outgoing_bytes() || self.needs_flush) {
+                let extra_write = self.poll_write_outgoing(io, timers, cx);
+                write_progressed |= extra_write;
+                progressed |= extra_write;
+            }
+
+            // Re-sync active tunnel write-buffer and flush accounting whenever
+            // writes drain/flush or incoming frames open flow-control windows.
+            if read_progressed || write_progressed {
+                self.sync_all_tunnels(timers);
+            }
+
+            // Check natural termination conditions:
+            // 1. Protocol terminated: exit immediately on KeepAliveTimeout,
+            //    PeerEof, or RemoteGoAway (never hang on a blackholed socket);
+            //    for local GOAWAY / clean graceful shutdown, wait up to
+            //    TERMINAL_FLUSH_TIMEOUT for final wire flush.
+            if self.proto.is_terminated() {
+                let ready_to_exit = self.write_failed
+                    || self.requires_immediate_exit(write_progressed)
+                    || (!self.proto.has_outgoing_bytes() && !self.needs_flush)
+                    || timers.poll_terminal_flush_timed_out(cx);
+                if ready_to_exit {
+                    self.finish_driver(timers, DriverExit::Natural);
+                    return Poll::Ready(());
+                }
+            }
+
+            // 2. Socket read error (not clean EOF) -> fatal transport error.
+            if self.read_ended && self.transport_error.is_some() {
+                self.finish_driver(timers, DriverExit::Natural);
+                return Poll::Ready(());
+            }
+
+            // 3. Socket write error: we already attempted a non-blocking read
+            //    above so any peer GOAWAY buffered in the socket was processed.
+            //    If nothing more was immediately readable, terminate now.
+            if self.write_failed && !read_progressed {
+                self.finish_driver(timers, DriverExit::Natural);
+                return Poll::Ready(());
+            }
+
+            if !progressed {
+                self.maybe_publish_preface_valid();
+                return Poll::Pending;
+            }
+            if pass + 1 == MAX_DRIVER_PASSES {
+                self.maybe_publish_preface_valid();
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+        }
+
+        Poll::Pending
     }
 }
 
@@ -1787,106 +2150,10 @@ where
 {
     type Output = ();
 
+    #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        if this.finished {
-            return Poll::Ready(());
-        }
-
-        for pass in 0..MAX_DRIVER_PASSES {
-            let mut progressed = false;
-
-            // `process_commands` unconditionally registers `cx.waker()` under
-            // the same `H2Control` mutex lock before draining commands.
-            progressed |= this.process_commands(cx);
-            let mut deferred_now = None;
-            if this.reap_deferred_conn_consumed(&mut deferred_now) {
-                this.sync_recv_window_hints();
-                progressed = true;
-            }
-            progressed |= this.open_submitted_requests();
-            progressed |= this.maybe_begin_local_graceful_shutdown();
-            progressed |= this.poll_uploads(cx);
-            progressed |= this.poll_keep_alive(cx);
-            progressed |= this.drain_proto_events();
-            let mut write_progressed = this.poll_write_outgoing(cx);
-            progressed |= write_progressed;
-
-            let read_progressed = this.poll_read_incoming(cx);
-            progressed |= read_progressed;
-            if read_progressed {
-                if this.proto.is_conn_recv_window_low() {
-                    // Dekker barrier: publish `conn_window_low = true` (SeqCst)
-                    // BEFORE reaping `pending_release` (SeqCst) so a concurrent
-                    // consumer in `StreamChannel::record_consumed` cannot miss
-                    // the low-window transition and leave credit stranded.
-                    this.control.set_conn_window_low(true);
-                    this.reap_low_window_pending_releases();
-                }
-                this.sync_recv_window_hints();
-            }
-            let events_progressed = this.drain_proto_events();
-            progressed |= events_progressed;
-            if events_progressed {
-                this.sync_recv_window_hints();
-            }
-
-            // Flush any control frames generated in response to incoming frames
-            // (SETTINGS ACK, PING ACK, WINDOW_UPDATE, RST_STREAM, GOAWAY).
-            if !this.write_failed && (this.proto.has_outgoing_bytes() || this.needs_flush) {
-                let extra_write = this.poll_write_outgoing(cx);
-                write_progressed |= extra_write;
-                progressed |= extra_write;
-            }
-
-            // Re-sync active tunnel write-buffer and flush accounting whenever
-            // writes drain/flush or incoming frames open flow-control windows.
-            if read_progressed || write_progressed {
-                this.sync_all_tunnels();
-            }
-
-            // Check natural termination conditions:
-            // 1. Protocol terminated: exit immediately on KeepAliveTimeout,
-            //    PeerEof, or RemoteGoAway (never hang on a blackholed socket);
-            //    for local GOAWAY / clean graceful shutdown, wait up to
-            //    TERMINAL_FLUSH_TIMEOUT for final wire flush.
-            if this.proto.is_terminated() {
-                let ready_to_exit = this.write_failed
-                    || this.requires_immediate_exit(write_progressed)
-                    || (!this.proto.has_outgoing_bytes() && !this.needs_flush)
-                    || this.poll_terminal_flush_timed_out(cx);
-                if ready_to_exit {
-                    this.finish_driver(DriverExit::Natural);
-                    return Poll::Ready(());
-                }
-            }
-
-            // 2. Socket read error (not clean EOF) -> fatal transport error.
-            if this.read_ended && this.transport_error.is_some() {
-                this.finish_driver(DriverExit::Natural);
-                return Poll::Ready(());
-            }
-
-            // 3. Socket write error: we already attempted a non-blocking read
-            //    above so any peer GOAWAY buffered in the socket was processed.
-            //    If nothing more was immediately readable, terminate now.
-            if this.write_failed && !read_progressed {
-                this.finish_driver(DriverExit::Natural);
-                return Poll::Ready(());
-            }
-
-            if !progressed {
-                this.maybe_publish_preface_valid();
-                return Poll::Pending;
-            }
-            if pass + 1 == MAX_DRIVER_PASSES {
-                this.maybe_publish_preface_valid();
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-        }
-
-        Poll::Pending
+        this.core.poll_step(&mut this.io, &mut this.timers, cx)
     }
 }
 
@@ -1902,6 +2169,7 @@ where
         // Explicit cancellation / pool retirement drops the driver without
         // synthesizing a fake natural `Closed` metric event, while still
         // waking any waiting streams or callers so nothing can hang.
-        self.finish_driver(DriverExit::Cancelled);
+        self.core
+            .finish_driver(&mut self.timers, DriverExit::Cancelled);
     }
 }

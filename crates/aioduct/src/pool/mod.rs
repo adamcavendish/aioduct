@@ -48,7 +48,9 @@ use self::scheduler::{
     SpareDemand,
 };
 use crate::core::time::MonoTime;
-use crate::runtime::time::{LazyMonoClock, MonoClock};
+use crate::runtime::time::LazyMonoClock;
+#[cfg(any(test, feature = "__fuzz", feature = "__bench"))]
+use crate::runtime::time::MonoClock;
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 use crate::timeout::race_deadline;
 
@@ -1137,6 +1139,7 @@ impl<B: 'static> ConnectionPool<B> {
     }
 
     /// Return the immutable [`MonoClock`] shared by this pool and its scheduler.
+    #[cfg(any(test, feature = "__fuzz", feature = "__bench"))]
     #[inline]
     pub(crate) fn clock(&self) -> MonoClock {
         self.clock.resolve()

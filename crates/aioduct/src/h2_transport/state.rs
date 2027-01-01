@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll, Waker};
@@ -30,8 +30,10 @@ use crate::h2_proto::client::PrefaceState;
 use crate::h2_proto::frame::Reason;
 use crate::h2_proto::settings::PeerConnectProtocolState;
 use crate::pool::connection::ConnectionMetrics;
+#[cfg(any(test, feature = "__fuzz"))]
 use crate::runtime::RuntimeCompletion;
 
+use super::H2Clock;
 use super::body::H2RecvBody;
 use super::error::{
     connection_closed_error, preface_timeout_error, protocol_error, remote_goaway_error,
@@ -186,8 +188,20 @@ pub(super) enum TerminalErrorUpdate {
     Clear,
 }
 
+/// Monotonic clock timeline bound to an [`H2Control`].
+#[derive(Clone, Copy)]
+enum ClockBinding {
+    /// No driver or preface waiter has bound a clock yet.
+    #[cfg(any(test, feature = "__fuzz"))]
+    Unbound,
+    /// Bound to a runtime [`MonoClock`] shared between `H2Driver` and waiters.
+    Mono(MonoClock),
+    /// Bound to a custom non-`MonoClock` [`H2Clock`] (e.g. DoH or test clock).
+    Custom,
+}
+
 struct ControlState {
-    clock: Option<MonoClock>,
+    clock: ClockBinding,
     admission: AdmissionPhase,
     preface: PrefaceState,
     connect_protocol: PeerConnectProtocolState,
@@ -302,10 +316,35 @@ impl H2Control {
         Self::with_clock_opt(max_send_buf_size, recv_release_batch, Some(clock))
     }
 
-    pub(super) fn with_clock_opt(
+    pub(super) fn for_driver(
         max_send_buf_size: usize,
         recv_release_batch: u32,
         clock: Option<MonoClock>,
+    ) -> Self {
+        Self::with_binding(
+            max_send_buf_size,
+            recv_release_batch,
+            clock.map_or(ClockBinding::Custom, ClockBinding::Mono),
+        )
+    }
+
+    #[cfg(any(test, feature = "__fuzz"))]
+    fn with_clock_opt(
+        max_send_buf_size: usize,
+        recv_release_batch: u32,
+        clock: Option<MonoClock>,
+    ) -> Self {
+        Self::with_binding(
+            max_send_buf_size,
+            recv_release_batch,
+            clock.map_or(ClockBinding::Unbound, ClockBinding::Mono),
+        )
+    }
+
+    fn with_binding(
+        max_send_buf_size: usize,
+        recv_release_batch: u32,
+        clock: ClockBinding,
     ) -> Self {
         Self {
             max_send_buf_size: max_send_buf_size.max(1),
@@ -333,12 +372,24 @@ impl H2Control {
         }
     }
 
-    pub(super) fn bind_clock(&self, clock: MonoClock) {
+    pub(super) fn bind_clock_opt(&self, clock: Option<MonoClock>) {
+        #[cfg(any(test, feature = "__fuzz"))]
         let mut guard = self.state.lock();
-        if let Some(existing) = guard.clock {
-            existing.assert_same_timeline(clock);
-        } else {
-            guard.clock = Some(clock);
+        #[cfg(not(any(test, feature = "__fuzz")))]
+        let guard = self.state.lock();
+        match (guard.clock, clock) {
+            #[cfg(any(test, feature = "__fuzz"))]
+            (ClockBinding::Unbound, Some(mc)) => guard.clock = ClockBinding::Mono(mc),
+            #[cfg(any(test, feature = "__fuzz"))]
+            (ClockBinding::Unbound, None) => guard.clock = ClockBinding::Custom,
+            (ClockBinding::Mono(existing), Some(mc)) => existing.assert_same_timeline(mc),
+            (ClockBinding::Custom, None) => {}
+            (ClockBinding::Mono(_), None) | (ClockBinding::Custom, Some(_)) => {
+                debug_assert!(
+                    false,
+                    "H2Control clock timeline mismatch between H2Driver and waiter"
+                );
+            }
         }
     }
 
@@ -475,17 +526,48 @@ impl H2Control {
     /// Wait for the peer's initial RFC 9113 §3.4 `SETTINGS` frame on a fresh
     /// adaptive h2c probe, enforcing strict `< deadline` semantics on the
     /// observation timestamp of the final frame byte (or rejection/close).
+    #[cfg(any(test, feature = "__fuzz"))]
     pub(crate) async fn wait_preface_within<R: RuntimeCompletion>(
         &self,
         timeout: Duration,
     ) -> Result<MonoTime, AioductError> {
         let clock = {
             let mut guard = self.state.lock();
-            *guard.clock.get_or_insert_with(MonoClock::for_runtime::<R>)
+            match guard.clock {
+                ClockBinding::Mono(mc) => mc,
+                ClockBinding::Unbound => {
+                    let mc = MonoClock::for_runtime::<R>();
+                    guard.clock = ClockBinding::Mono(mc);
+                    mc
+                }
+                // Leave `ClockBinding::Custom` intact so `wait_preface_with_clock`
+                // -> `bind_clock_opt` triggers the unified timeline mismatch check.
+                ClockBinding::Custom => MonoClock::for_runtime::<R>(),
+            }
         };
         clock.assert_runtime::<R>();
+        self.wait_preface_with_clock(&super::RuntimeH2Clock::<R>::new(clock), timeout)
+            .await
+    }
+
+    /// Wait for the peer's initial RFC 9113 §3.4 `SETTINGS` frame using a
+    /// type-erased or runtime [`H2Clock`], enforcing strict `< deadline`
+    /// semantics on the observation timestamp of the final frame byte (or
+    /// rejection/close).
+    pub(crate) async fn wait_preface_with_clock<C: H2Clock>(
+        &self,
+        clock: &C,
+        timeout: Duration,
+    ) -> Result<MonoTime, AioductError> {
+        const {
+            assert!(
+                C::HAS_TIMER,
+                "wait_preface_with_clock requires an H2Clock with HAS_TIMER == true"
+            );
+        }
+        self.bind_clock_opt(clock.control_clock());
         let deadline = clock.now().saturating_add(timeout);
-        let mut sleep = pin!(clock.sleep_until::<R>(deadline));
+        let mut sleep: Option<C::Sleep> = None;
         loop {
             if let Some(decision) =
                 self.state
@@ -502,11 +584,12 @@ impl H2Control {
             {
                 return decision;
             }
+            let sleep = sleep.get_or_insert_with(|| clock.sleep_until(deadline));
             let timed_out = poll_fn(|cx| {
                 if listener.as_mut().poll(cx).is_ready() {
                     return Poll::Ready(false);
                 }
-                if sleep.as_mut().poll(cx).is_ready() {
+                if Pin::new(&mut *sleep).poll(cx).is_ready() {
                     return Poll::Ready(true);
                 }
                 Poll::Pending
@@ -978,7 +1061,7 @@ pub(crate) enum ResponseCancelOutcome {
 /// Unified single-allocation response delivery and cancellation slot pairing
 /// the allocated HTTP/2 `stream_id` with the oneshot response channel while
 /// upholding the `SeqCst` Dekker cancellation barrier between
-/// `PendingH2Response::drop` and `H2Driver::open_submitted_requests`.
+/// `PendingH2Response::drop` and `H2DriverCore::open_submitted_requests`.
 struct ResponseSlot<B> {
     stream_id: AtomicU32,
     canceled: AtomicBool,
@@ -1340,7 +1423,7 @@ impl StreamChannel {
         self.pending_release.swap(0, Ordering::SeqCst)
     }
 
-    /// Mark this stream as retired from `H2Driver::streams` (`SeqCst`) and
+    /// Mark this stream as retired from `H2DriverCore::streams` (`SeqCst`) and
     /// immediately reap any previously buffered `pending_release` credits so
     /// retiring a stream can never strand connection-window credit.
     #[inline]

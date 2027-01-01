@@ -41,7 +41,10 @@ use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
 use crate::runtime::time::{MAX_SLEEP_SEGMENT, SleepUntilMono};
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
-use super::driver::{FixedH2Clock, FnNowH2Clock, H2Clock, H2Driver, RuntimeH2Clock};
+use super::driver::{
+    ErasedRuntimeH2ClockLocal, ErasedRuntimeH2ClockSend, FixedH2Clock, FnNowH2Clock, H2Clock,
+    H2Driver, RuntimeH2Clock,
+};
 use super::error::connection_closed_error;
 use super::state::{
     AdmissionPhase, ControlCommand, DriverExit, H2Control, H2SubmitQueue, MetricsAttachOutcome,
@@ -1688,6 +1691,24 @@ fn driver_preface_write_zero_cancel_upload_and_tunnel_close_edges() {
         ));
         // Polling an already-finished driver immediately returns Ready(()).
         assert!(Pin::new(&mut drv_z).poll(&mut cx).is_ready());
+
+        // Polling a fresh WriteZero socket directly exercises `H2DriverCore::poll_write_outgoing`.
+        let (conn_poll_z, mut drv_poll_z) = handshake_with_clock_instance::<_, _, Empty<Bytes>>(
+            FnNowH2Clock::new(FakeRuntime::now),
+            FlakyWriteIo {
+                pending_once: false,
+                return_zero: true,
+            },
+            LocalSettings::default(),
+        );
+        assert!(Pin::new(&mut drv_poll_z).poll(&mut cx).is_ready());
+        assert!(matches!(
+            conn_poll_z.control().rejection_error(),
+            AioductError::HttpProtocol(HttpProtocolError::Io {
+                kind: io::ErrorKind::WriteZero,
+                ..
+            })
+        ));
 
         // 3. wait_preface_within: already Valid, already Invalid, and EOF before SETTINGS.
         let (io, peer) = mock_duplex();
@@ -5840,4 +5861,359 @@ fn driver_keep_alive_idle_reuse_avoids_zero_ms_ping_and_preface_uses_fresh_close
         );
         drop(conn2);
     });
+}
+
+#[test]
+fn erased_runtime_h2_clocks_drive_virtual_deadlines_for_send_and_local_modes() {
+    fn assert_send_clock<T: Send + Sync + Copy + 'static>(_: T) {}
+    fn assert_send_driver<T: Future<Output = ()> + Send + Unpin>(_: &T) {}
+    fn assert_send_future<F: Future + Send>(_: &F) {}
+
+    FakeRuntime::enter(|rt| {
+        let mc = MonoClock::for_runtime::<FakeRuntime>();
+        let clock = ErasedRuntimeH2ClockSend::new::<FakeRuntime>(mc);
+        assert_send_clock(clock);
+        assert!(clock.control_clock().is_some());
+
+        // 1. Timeout path under `wait_preface_with_clock` (exact boundary: 99ms pending, 100ms timeout).
+        let (io, _peer) = mock_duplex();
+        let (conn, driver) = handshake_with_clock_instance::<_, _, Empty<Bytes>>(
+            clock,
+            io,
+            LocalSettings::default(),
+        );
+        assert_send_driver(&driver);
+        let control = Arc::clone(conn.control());
+        let mut fut = pin!(control.wait_preface_with_clock(&clock, Duration::from_millis(100)));
+        assert_send_future(&fut);
+        assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
+        rt.advance(Duration::from_millis(99));
+        assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
+        rt.advance(Duration::from_millis(1));
+        let err = match rt.poll_until_stalled(fut.as_mut()) {
+            Poll::Ready(Err(err)) => err,
+            other => panic!("expected timeout, got {other:?}"),
+        };
+        assert!(err.is_timeout());
+        drop(driver);
+        drop(conn);
+
+        // 2. Active `H2Driver` polling: preface SETTINGS timestamp + keep-alive PING timer.
+        let (io, peer) = mock_duplex();
+        let local = LocalSettings {
+            keep_alive_interval: Some(Duration::from_secs(5)),
+            keep_alive_timeout: Duration::from_secs(2),
+            keep_alive_while_idle: true,
+            ..Default::default()
+        };
+        let (conn, driver) = handshake_with_clock_instance::<_, _, Empty<Bytes>>(clock, io, local);
+        FakeRuntime::spawn_send(driver);
+        let control = Arc::clone(conn.control());
+        let mut preface_fut =
+            pin!(control.wait_preface_with_clock(&clock, Duration::from_millis(100)));
+        assert!(rt.poll_until_stalled(preface_fut.as_mut()).is_pending());
+
+        rt.advance(Duration::from_millis(40));
+        let expected_at = clock.now();
+        peer.push_bytes(&settings_wire(&[]));
+        let observed_at = match rt.poll_until_stalled(preface_fut.as_mut()) {
+            Poll::Ready(Ok(at)) => at,
+            other => panic!("expected preface Ok, got {other:?}"),
+        };
+        assert_eq!(observed_at, expected_at);
+
+        // Fast-path: already-valid preface resolves immediately without arming a timer.
+        let before_timers = rt.pending_timers();
+        let fast_at = rt
+            .block_on(control.wait_preface_with_clock(&clock, Duration::from_millis(100)))
+            .expect("already-valid preface must resolve on fast path");
+        assert_eq!(fast_at, expected_at);
+        assert_eq!(rt.pending_timers(), before_timers);
+
+        // Keep-alive PING fires through `H2Timers<ErasedRuntimeH2ClockSend>` after 5s.
+        let _ = peer.take_client_bytes();
+        rt.advance(Duration::from_secs(5));
+        rt.run_until_stalled();
+        let ping_frames = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            ping_frames.iter().any(|(hdr, _)| hdr.frame_type == 0x6),
+            "expected keep-alive PING frame from erased Send clock, got {ping_frames:?}"
+        );
+        // 3. Stalled socket during local GOAWAY flush exits cleanly at TERMINAL_FLUSH_TIMEOUT (2s).
+        let (io, peer) = mock_duplex();
+        let (conn, driver) = handshake_with_clock_instance::<_, _, Empty<Bytes>>(
+            clock,
+            io,
+            LocalSettings::default(),
+        );
+        let mut drv = pin!(driver);
+        assert!(rt.poll_until_stalled(drv.as_mut()).is_pending());
+        peer.push_bytes(&settings_wire(&[]));
+        assert!(rt.poll_until_stalled(drv.as_mut()).is_pending());
+        peer.set_pause_writes(true);
+        conn.control().request_graceful_shutdown();
+        assert!(rt.poll_until_stalled(drv.as_mut()).is_pending());
+        rt.advance(Duration::from_millis(1999));
+        assert!(rt.poll_until_stalled(drv.as_mut()).is_pending());
+        rt.advance(Duration::from_millis(1));
+        assert!(rt.poll_until_stalled(drv.as_mut()).is_ready());
+        drop(conn);
+    });
+
+    FakeLocalRuntime::enter(|rt| {
+        let mc = MonoClock::for_runtime::<FakeLocalRuntime>();
+        let clock = ErasedRuntimeH2ClockLocal::new::<FakeLocalRuntime>(mc);
+        assert!(clock.control_clock().is_some());
+
+        // 1. Timeout boundary parity (99ms pending, 100ms timeout).
+        let (io, _peer) = mock_duplex();
+        let (conn, driver) = handshake_with_clock_instance::<_, _, Empty<Bytes>>(
+            clock,
+            io,
+            LocalSettings::default(),
+        );
+        let control = Arc::clone(conn.control());
+        let mut fut = pin!(control.wait_preface_with_clock(&clock, Duration::from_millis(100)));
+        assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
+        rt.advance(Duration::from_millis(99));
+        assert!(rt.poll_until_stalled(fut.as_mut()).is_pending());
+        rt.advance(Duration::from_millis(1));
+        let err = match rt.poll_until_stalled(fut.as_mut()) {
+            Poll::Ready(Err(err)) => err,
+            other => panic!("expected timeout, got {other:?}"),
+        };
+        assert!(err.is_timeout());
+        drop(driver);
+        drop(conn);
+
+        // 2. Active `H2Driver` polling under `LocalMode`: preface SETTINGS + keep-alive PING.
+        let (io, peer) = mock_duplex();
+        let local = LocalSettings {
+            keep_alive_interval: Some(Duration::from_secs(5)),
+            keep_alive_timeout: Duration::from_secs(2),
+            keep_alive_while_idle: true,
+            ..Default::default()
+        };
+        let (conn, driver) = handshake_with_clock_instance::<_, _, Empty<Bytes>>(clock, io, local);
+        FakeLocalRuntime::spawn_local(driver);
+        let control = Arc::clone(conn.control());
+        let mut preface_fut =
+            pin!(control.wait_preface_with_clock(&clock, Duration::from_millis(100)));
+        assert!(rt.poll_until_stalled(preface_fut.as_mut()).is_pending());
+
+        rt.advance(Duration::from_millis(35));
+        let expected_at = clock.now();
+        peer.push_bytes(&settings_wire(&[]));
+        let observed_at = match rt.poll_until_stalled(preface_fut.as_mut()) {
+            Poll::Ready(Ok(at)) => at,
+            other => panic!("expected local preface Ok, got {other:?}"),
+        };
+        assert_eq!(observed_at, expected_at);
+
+        let _ = peer.take_client_bytes();
+        rt.advance(Duration::from_secs(5));
+        rt.run_until_stalled();
+        let ping_frames = parse_client_frames(&peer.take_client_bytes());
+        assert!(
+            ping_frames.iter().any(|(hdr, _)| hdr.frame_type == 0x6),
+            "expected keep-alive PING frame from erased Local clock, got {ping_frames:?}"
+        );
+        drop(conn);
+        rt.run_until_stalled();
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "MonoClock")]
+fn erased_runtime_h2_clock_send_rejects_mismatched_runtime() {
+    let _ = ErasedRuntimeH2ClockSend::new::<FakeRuntime>(MonoClock::system());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "MonoClock")]
+fn erased_runtime_h2_clock_local_rejects_mismatched_runtime() {
+    let _ = ErasedRuntimeH2ClockLocal::new::<FakeLocalRuntime>(MonoClock::system());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "MonoClock")]
+fn wait_preface_with_clock_rejects_mismatched_timeline() {
+    FakeRuntime::enter(|rt| {
+        let mc_driver = MonoClock::for_runtime::<FakeRuntime>();
+        let clock_driver = ErasedRuntimeH2ClockSend::new::<FakeRuntime>(mc_driver);
+        let (io, _peer) = mock_duplex();
+        let (conn, _driver) = handshake_with_clock_instance::<_, _, Empty<Bytes>>(
+            clock_driver,
+            io,
+            LocalSettings::default(),
+        );
+        rt.advance(Duration::from_millis(10));
+        let mc_other = MonoClock::for_runtime::<FakeRuntime>();
+        let clock_other = ErasedRuntimeH2ClockSend::new::<FakeRuntime>(mc_other);
+        let mut fut = pin!(
+            conn.control()
+                .wait_preface_with_clock(&clock_other, Duration::from_millis(50))
+        );
+        let _ = rt.poll_until_stalled(fut.as_mut());
+    });
+}
+
+#[test]
+fn wait_preface_clock_binding_covers_unbound_custom_and_zero_timeout() {
+    struct CustomTimerClock(MonoClock);
+
+    impl H2Clock for CustomTimerClock {
+        type Sleep = Pin<Box<SleepUntilMono<FakeRuntime>>>;
+
+        fn now(&self) -> MonoTime {
+            self.0.now()
+        }
+
+        fn sleep_until(&self, deadline: MonoTime) -> Self::Sleep {
+            Box::pin(self.0.sleep_until::<FakeRuntime>(deadline))
+        }
+    }
+
+    FakeRuntime::enter(|rt| {
+        // 1. Standalone unbound `H2Control::new` binds on `wait_preface_within`.
+        let unbound = H2Control::new(16 * 1024, 1024);
+        let err = rt
+            .block_on(unbound.wait_preface_within::<FakeRuntime>(Duration::ZERO))
+            .unwrap_err();
+        assert!(err.is_timeout());
+
+        // 2. Custom `control_clock() == None` clock with `HAS_TIMER == true` binds cleanly
+        //    on both driver construction and `wait_preface_with_clock` (including Duration::ZERO).
+        let custom = CustomTimerClock(MonoClock::for_runtime::<FakeRuntime>());
+        let (io, _peer) = mock_duplex();
+        let (conn, _driver) = handshake_with_clock_instance::<_, _, Empty<Bytes>>(
+            custom,
+            io,
+            LocalSettings::default(),
+        );
+        let err = rt
+            .block_on(conn.control().wait_preface_with_clock(
+                &CustomTimerClock(MonoClock::for_runtime::<FakeRuntime>()),
+                Duration::ZERO,
+            ))
+            .unwrap_err();
+        assert!(err.is_timeout());
+        assert_eq!(rt.pending_timers(), 0);
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "clock timeline mismatch")]
+fn h2_driver_new_with_clock_rejects_custom_clock_on_mono_bound_control() {
+    FakeRuntime::enter(|_rt| {
+        let control = Arc::new(H2Control::with_clock(
+            16 * 1024,
+            1024,
+            MonoClock::for_runtime::<FakeRuntime>(),
+        ));
+        let submit_queue = Arc::new(H2SubmitQueue::<Empty<Bytes>>::new());
+        let (io, _peer) = mock_duplex();
+        let _driver = H2Driver::new_with_clock(
+            FixedH2Clock(MonoTime::ZERO),
+            LocalSettings::default(),
+            io,
+            control,
+            submit_queue,
+        );
+    });
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "clock timeline mismatch")]
+fn wait_preface_within_rejects_custom_clock_driver_control() {
+    FakeRuntime::enter(|rt| {
+        let (io, _peer) = mock_duplex();
+        let (conn, _driver) = handshake_with_clock_instance::<_, _, Empty<Bytes>>(
+            FixedH2Clock(MonoTime::ZERO),
+            io,
+            LocalSettings::default(),
+        );
+        let mut fut = pin!(
+            conn.control()
+                .wait_preface_within::<FakeRuntime>(Duration::from_millis(10))
+        );
+        let _ = rt.poll_until_stalled(fut.as_mut());
+    });
+}
+
+#[test]
+fn h2_driver_resamples_clock_fresh_across_distinct_events_in_single_poll() {
+    #[derive(Clone)]
+    struct CountingClock {
+        samples: Arc<AtomicUsize>,
+    }
+
+    impl H2Clock for CountingClock {
+        type Sleep = std::future::Pending<()>;
+        const HAS_TIMER: bool = true;
+
+        fn now(&self) -> MonoTime {
+            let n = self.samples.fetch_add(1, Ordering::SeqCst) + 1;
+            MonoTime::ZERO.saturating_add(Duration::from_millis(n as u64))
+        }
+
+        fn sleep_until(&self, _deadline: MonoTime) -> Self::Sleep {
+            std::future::pending()
+        }
+    }
+
+    let samples = Arc::new(AtomicUsize::new(0));
+    let clock = CountingClock {
+        samples: Arc::clone(&samples),
+    };
+    let (io, peer) = mock_duplex();
+    let (conn, mut driver) = handshake_with_clock_instance::<_, _, Empty<Bytes>>(
+        clock.clone(),
+        io,
+        LocalSettings::default(),
+    );
+    // Handshake samples once when initializing `ClientConnection`.
+    assert_eq!(samples.load(Ordering::SeqCst), 1);
+
+    // Queue three independent events before polling the driver once:
+    // 1. A control command (`process_commands`),
+    // 2. A newly submitted request (`open_submitted_requests`),
+    // 3. Peer server SETTINGS bytes (`poll_read_incoming`).
+    conn.control().reset_stream(99, Reason::Cancel);
+    let _req_fut = conn.send_request(
+        Request::builder()
+            .method(Method::GET)
+            .uri("https://example.com/fresh-clock")
+            .version(Version::HTTP_2)
+            .body(Empty::new())
+            .unwrap(),
+    );
+    peer.push_bytes(&settings_wire(&[]));
+
+    let waker = std::task::Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+
+    // Distinct events must not share a cached timestamp across steps:
+    // sample #1 (handshake) + #2 (`process_commands`) + #3 (`open_submitted_requests`)
+    // + #4 (`poll_read_incoming`).
+    assert_eq!(samples.load(Ordering::SeqCst), 4);
+    let mut wait = pin!(
+        conn.control()
+            .wait_preface_with_clock(&clock, Duration::from_secs(1))
+    );
+    match wait.as_mut().poll(&mut cx) {
+        Poll::Ready(Ok(observed_at)) => {
+            assert_eq!(
+                observed_at,
+                MonoTime::ZERO.saturating_add(Duration::from_millis(4))
+            );
+        }
+        other => panic!("expected immediate valid preface timestamp, got {other:?}"),
+    }
 }
