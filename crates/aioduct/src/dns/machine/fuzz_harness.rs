@@ -40,9 +40,9 @@ use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{
     DOQ_QUERY_PADDING_BLOCK_SIZE, DnsClass, EDNS_OPT_PADDING, Header, MAX_DNS_MESSAGE_LEN, Message,
     Name, NsecRecord, Opcode, OptRecord, Question, Rcode, Rdata, Record, RecordType, SoaRecord,
-    SvcParam, SvcbRecord, TcpFrameDecode, WireMode, decode_message, decode_message_resilient,
-    decode_tcp_frame, effective_ttl, encode_message, encode_message_compressed,
-    validate_response_matches_query,
+    SvcParam, SvcParamKey, SvcbRecord, TcpFrameDecode, WireMode, decode_message,
+    decode_message_resilient, decode_tcp_frame, effective_ttl, encode_message,
+    encode_message_compressed, validate_response_matches_query,
 };
 use crate::dns::{DnsError, DnsQuicKind, DnsResponseMismatchKind};
 use crate::endpoint_discovery::service_binding::{ServiceBindingScheme, ServiceEndpoint};
@@ -1291,12 +1291,40 @@ pub enum FuzzServiceBindingScenario {
     SplitDnsRoute,
     /// Malformed Answer-section SVCB whole-RRset rejection (RFC 9460 §2.2).
     MalformedAnswerRejection,
+    /// Immediate `plan_service_binding` short-circuits (IP literals, `.onion.`,
+    /// `.localhost.`, `lookup_order`, `/etc/hosts`, invalid scheme, search-list
+    /// skipping `.onion.` suffix and multi-candidate `NXDOMAIN`).
+    LocalShortCircuits,
+    /// Answer `DNAME` synthesis, multiple AliasMode picks, equal-priority
+    /// tie-shuffling, all `SvcParam` variants, and `.onion.` ServiceMode filtering.
+    DnameAndMultiAliasParams,
+    /// AliasMode to `.onion.` / `.localhost.`, CNAME to `.`, conflicting
+    /// CNAME+SVCB, malformed SVCB with non-`NOERROR`, `SERVFAIL`, and split
+    /// CNAME referrals without SOA.
+    SpecialTargetsAndErrors,
+    /// Multi-hop staged Additional-section chains, warm pass 2 cached
+    /// Additional chains, and staged Additional rejection fallbacks.
+    StagedAdditionalChainAndWarmCache,
+    /// Additional CNAME glue chains, link-local IPv6 filtering, Answer-rank
+    /// family conflicts, ephemeral TTL=0/budget exhaustion, >32 targets, and
+    /// Answer CNAME `alias_bridge` glue bindings.
+    AdditionalGlueCnameAndConflicts,
+    /// Untrusted negatives, trusted negatives without SOA, AliasMode target
+    /// `NXDOMAIN` clearing prior ephemeral glue, and bypassing untrusted cache.
+    UntrustedAndNoSoaNegatives,
+    /// RFC 8767 serve-stale fallbacks across ServiceMode, AliasMode, CNAME,
+    /// `.localhost.`, fresh target negative, mid-chain failure, and timeout.
+    ServeStaleFallback,
+    /// Warm Additional CNAME lookup, cross-origin Additional rejection,
+    /// `.onion.` / `.localhost.` / root / loop Additional CNAME rejection, and
+    /// stale Additional eviction.
+    AdditionalCnameLoopAndCrossOrigin,
 }
 
 impl FuzzServiceBindingScenario {
     /// Map a raw byte to a [`FuzzServiceBindingScenario`].
     pub const fn from_u8(raw: u8) -> Self {
-        match raw % 8 {
+        match raw % 16 {
             0 => Self::AliasChain,
             1 => Self::MixedCnameAndAlias,
             2 => Self::MixedAliasAndService,
@@ -1304,7 +1332,15 @@ impl FuzzServiceBindingScenario {
             4 => Self::NegativeCache,
             5 => Self::MalformedAdditionalFallback,
             6 => Self::SplitDnsRoute,
-            _ => Self::MalformedAnswerRejection,
+            7 => Self::MalformedAnswerRejection,
+            8 => Self::LocalShortCircuits,
+            9 => Self::DnameAndMultiAliasParams,
+            10 => Self::SpecialTargetsAndErrors,
+            11 => Self::StagedAdditionalChainAndWarmCache,
+            12 => Self::AdditionalGlueCnameAndConflicts,
+            13 => Self::UntrustedAndNoSoaNegatives,
+            14 => Self::ServeStaleFallback,
+            _ => Self::AdditionalCnameLoopAndCrossOrigin,
         }
     }
 }
@@ -1332,6 +1368,20 @@ pub struct StructuredServiceBindingInput {
 pub fn check_structured_service_binding(
     input: StructuredServiceBindingInput,
 ) -> Result<(), String> {
+    if matches!(
+        input.scenario,
+        FuzzServiceBindingScenario::LocalShortCircuits
+            | FuzzServiceBindingScenario::DnameAndMultiAliasParams
+            | FuzzServiceBindingScenario::SpecialTargetsAndErrors
+            | FuzzServiceBindingScenario::StagedAdditionalChainAndWarmCache
+            | FuzzServiceBindingScenario::AdditionalGlueCnameAndConflicts
+            | FuzzServiceBindingScenario::UntrustedAndNoSoaNegatives
+            | FuzzServiceBindingScenario::ServeStaleFallback
+            | FuzzServiceBindingScenario::AdditionalCnameLoopAndCrossOrigin
+    ) {
+        return run_service_binding_deep_scenario(&input);
+    }
+
     let StructuredServiceBindingInput {
         seed,
         use_https,
@@ -1631,6 +1681,7 @@ pub fn check_structured_service_binding(
                             ));
                         }
                     }
+                    _ => {}
                 }
                 break;
             }
@@ -1932,6 +1983,7 @@ pub fn check_structured_service_binding(
                             .map_err(|err| format!("encode malformed ans failed: {err}"))?,
                     );
                 }
+                _ => {}
             }
             query_count += 1;
 
@@ -1972,6 +2024,1495 @@ pub fn check_structured_service_binding(
     }
 
     Ok(())
+}
+
+fn sb_name(s: &str) -> Result<Name, String> {
+    Name::from_ascii(s).map_err(|err| format!("name `{s}` parse failed: {err}"))
+}
+
+fn sb_server(octets: [u8; 4]) -> Result<NameServer, String> {
+    NameServer::udp(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), 53))
+        .map_err(|err| format!("server build failed: {err}"))
+}
+
+fn sb_snapshot(dns_config: DnsConfig, hosts: HostsTable, generation: u64) -> CurrentSystemConfig {
+    CurrentSystemConfig {
+        snapshot: Arc::new(SystemConfigSnapshot {
+            config: dns_config,
+            hosts,
+        }),
+        view: EndpointView::new(),
+        generation,
+    }
+}
+
+fn sb_rdata(use_https: bool, rec: SvcbRecord) -> Rdata {
+    if use_https {
+        Rdata::Https(rec)
+    } else {
+        Rdata::Svcb(rec)
+    }
+}
+
+fn sb_encode_reply(
+    qmsg: &Message,
+    rcode: Rcode,
+    ad: bool,
+    answers: Vec<Record>,
+    authorities: Vec<Record>,
+    additionals: Vec<Record>,
+) -> Result<Vec<u8>, String> {
+    let mut hdr = Header::new_query(qmsg.header.id);
+    hdr.qr = true;
+    hdr.rd = true;
+    hdr.opcode = Opcode::Query;
+    hdr.ra = true;
+    hdr.ad = ad;
+    hdr.rcode = rcode;
+    encode_message(
+        &Message {
+            header: hdr,
+            questions: qmsg.questions.clone(),
+            answers,
+            authorities,
+            additionals,
+            edns: None,
+        },
+        WireMode::Unicast,
+    )
+    .map_err(|err| format!("encode reply failed: {err}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_sb_lookup<F>(
+    mode: LookupMode,
+    deadline: Option<MonoTime>,
+    current: &CurrentSystemConfig,
+    cache: &mut DnsCache,
+    tracker: &mut ServerTracker,
+    rng: &mut SeededDnsRng,
+    now: MonoTime,
+    expected_qtype: RecordType,
+    mut respond: F,
+) -> Result<
+    (
+        Result<LookupServiceBindingAnswer, crate::AioductError>,
+        usize,
+    ),
+    String,
+>
+where
+    F: FnMut(
+        &Message,
+        SocketAddr,
+        QueryTransportKind,
+        usize,
+    ) -> Result<Option<(Rcode, bool, Vec<Record>, Vec<Record>, Vec<Record>)>, String>,
+{
+    let mut machine = LookupMachine::new(
+        mode,
+        deadline,
+        current.clone(),
+        LookupMachineConfig::default(),
+    );
+    machine.start(cache, tracker, rng, LookupTime::same(now), FUZZ_WALL_TIME);
+    for queries in 0..MAX_LOOKUP_STEPS {
+        let mut active = None;
+        let mut finished = None;
+        while let Some(action) = machine.poll_action() {
+            match action {
+                LookupAction::SendQuery {
+                    id,
+                    server,
+                    transport,
+                    packet,
+                    ..
+                } => active = Some((id, server.addr, transport.kind(), packet)),
+                LookupAction::Finish(LookupResult::ServiceBinding(res)) => finished = Some(res),
+                LookupAction::CancelExchange { .. } => {}
+                other => return Err(format!("unexpected service-binding action: {other:?}")),
+            }
+        }
+        if let Some(res) = finished {
+            if !machine.is_complete() {
+                return Err("service-binding emitted Finish before is_complete()".to_owned());
+            }
+            return Ok((res, queries));
+        }
+        let Some((id, from, transport, packet)) = active else {
+            return Err("service-binding stalled".to_owned());
+        };
+        let qmsg = decode_message(&packet, WireMode::Unicast)
+            .map_err(|err| format!("invalid outbound query: {err}"))?;
+        let q = qmsg
+            .questions
+            .first()
+            .ok_or_else(|| "outbound query missing question".to_owned())?;
+        if q.qtype != expected_qtype {
+            return Err(format!(
+                "service-binding QTYPE drifted: expected {expected_qtype:?}, got {:?}",
+                q.qtype
+            ));
+        }
+        let reply_spec = respond(&qmsg, from, transport, queries)?;
+        match reply_spec {
+            Some((rcode, ad, ans, auth, add)) => {
+                let wire = sb_encode_reply(&qmsg, rcode, ad, ans, auth, add)?;
+                machine.handle_event(
+                    LookupEvent::ExchangeResponse {
+                        id,
+                        from,
+                        transport,
+                        packet: &wire,
+                        now: LookupTime::same(now),
+                    },
+                    cache,
+                    tracker,
+                    rng,
+                    FUZZ_WALL_TIME,
+                );
+            }
+            None => {
+                machine.handle_event(
+                    LookupEvent::ExchangeTimeout {
+                        id,
+                        now: LookupTime::same(now.saturating_add(Duration::from_secs(1))),
+                    },
+                    cache,
+                    tracker,
+                    rng,
+                    FUZZ_WALL_TIME,
+                );
+            }
+        }
+    }
+    Err("service-binding exceeded MAX_LOOKUP_STEPS".to_owned())
+}
+
+fn sb_all_params_record(target: Name, priority: u16) -> SvcbRecord {
+    SvcbRecord {
+        priority,
+        target_name: target,
+        params: vec![
+            SvcParam::Mandatory(vec![SvcParamKey::ALPN, SvcParamKey::PORT]),
+            SvcParam::Alpn(vec![b"h3".to_vec(), b"h2".to_vec()]),
+            SvcParam::NoDefaultAlpn,
+            SvcParam::Port(8443),
+            SvcParam::Ipv4Hint(vec![Ipv4Addr::new(192, 0, 2, 77)]),
+            SvcParam::Ech(vec![0x00, 0x05, 0xFE, 0x0D, 0x00, 0x01, 0xAA]),
+            SvcParam::Ipv6Hint(vec![Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 77)]),
+            SvcParam::DohPath("/dns-query{?dns}".to_owned()),
+            SvcParam::Unknown {
+                key: SvcParamKey::from_u16(65_280).unwrap_or(SvcParamKey::ALPN),
+                value: vec![1, 2, 3],
+            },
+        ],
+    }
+}
+
+fn run_service_binding_deep_scenario(input: &StructuredServiceBindingInput) -> Result<(), String> {
+    let base_now = MonoTime::ZERO;
+    let global_srv = sb_server([192, 0, 2, 53])?;
+    let route_srv = sb_server([198, 51, 100, 53])?;
+    let qtype = if input.use_https {
+        RecordType::Https
+    } else {
+        RecordType::Svcb
+    };
+    let make_mode = |host: &str| LookupMode::ServiceBinding {
+        host: host.to_owned(),
+        port: Some(input.port),
+        scheme: if input.use_https {
+            ServiceBindingScheme::Https
+        } else {
+            ServiceBindingScheme::Svcb {
+                scheme: "dns".to_owned(),
+                default_port: Some(53),
+            }
+        },
+    };
+    let deadline = Some(base_now.saturating_add(Duration::from_secs(5)));
+    let max_entries = input.cache_max_entries.min(64);
+    let mut cache = DnsCache::with_generation(
+        DnsCacheConfig::default()
+            .with_max_entries(max_entries)
+            .with_stale_grace(Duration::from_secs(input.stale_grace_secs.min(60))),
+        1,
+    );
+    let mut tracker = ServerTracker::new();
+    let mut rng = SeededDnsRng::new(input.seed);
+    let default_cfg = DnsConfig {
+        name_servers: vec![global_srv.clone()],
+        options: LookupOptions {
+            attempts: 1,
+            timeout: Duration::from_millis(500),
+            trust_ad: input.trust_ad,
+            no_aaaa: input.no_aaaa,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let current = sb_snapshot(default_cfg.clone(), HostsTable::default(), 1);
+    let check_cap = |cache: &DnsCache| {
+        if cache.len() > max_entries {
+            Err(format!(
+                "service-binding cache exceeded capacity: {} > {max_entries}",
+                cache.len()
+            ))
+        } else {
+            Ok(())
+        }
+    };
+
+    match input.scenario {
+        FuzzServiceBindingScenario::LocalShortCircuits => {
+            for host in ["192.0.2.1", "2001:db8::1", "sub.localhost."] {
+                let (res, q) = drive_sb_lookup(
+                    make_mode(host),
+                    deadline,
+                    &current,
+                    &mut cache,
+                    &mut tracker,
+                    &mut rng,
+                    base_now,
+                    qtype,
+                    |_, _, _, _| Err("unexpected wire query on local short-circuit".to_owned()),
+                )?;
+                let ans = res.map_err(|e| format!("short-circuit `{host}` failed: {e}"))?;
+                if !ans.is_empty() || q != 0 {
+                    return Err(format!("short-circuit `{host}` expected empty/0q: {ans:?}"));
+                }
+            }
+            // Direct `.onion.` rejected with zero wire traffic.
+            let (onion_res, q) = drive_sb_lookup(
+                make_mode("hidden.onion."),
+                deadline,
+                &current,
+                &mut cache,
+                &mut tracker,
+                &mut rng,
+                base_now,
+                qtype,
+                |_, _, _, _| Err("leaked .onion. query onto wire".to_owned()),
+            )?;
+            if onion_res.is_ok() || q != 0 {
+                return Err(format!("expected .onion. rejection, got {onion_res:?}"));
+            }
+            // Invalid SVCB scheme name rejected immediately.
+            let (bad_res, q) = drive_sb_lookup(
+                LookupMode::ServiceBinding {
+                    host: "svc.example.test.".to_owned(),
+                    port: Some(443),
+                    scheme: ServiceBindingScheme::Svcb {
+                        scheme: "bad scheme!".to_owned(),
+                        default_port: None,
+                    },
+                },
+                deadline,
+                &current,
+                &mut cache,
+                &mut tracker,
+                &mut rng,
+                base_now,
+                RecordType::Svcb,
+                |_, _, _, _| Err("unexpected wire query for invalid scheme".to_owned()),
+            )?;
+            if bad_res.is_ok() || q != 0 {
+                return Err(format!("expected invalid scheme error, got {bad_res:?}"));
+            }
+            // `lookup_order = [Files]` skips DNS with zero wire traffic.
+            let mut files_cfg = default_cfg.clone();
+            files_cfg.options.lookup_order = vec![LookupSource::Files];
+            let files_snap = sb_snapshot(files_cfg, HostsTable::default(), 2);
+            let (files_res, q) = drive_sb_lookup(
+                make_mode("svc.example.test."),
+                deadline,
+                &files_snap,
+                &mut cache,
+                &mut tracker,
+                &mut rng,
+                base_now,
+                qtype,
+                |_, _, _, _| Err("unexpected wire query with Files-only".to_owned()),
+            )?;
+            if !files_res.is_ok_and(|a| a.is_empty()) || q != 0 {
+                return Err("Files-only lookup did not return empty with 0 queries".to_owned());
+            }
+            // `lookup_order = [Files, Dns]` matching `/etc/hosts` skips DNS.
+            let hosts = HostsTable::parse("192.0.2.9 host.example.test\n");
+            let mut hd_cfg = default_cfg.clone();
+            hd_cfg.options.lookup_order = vec![LookupSource::Files, LookupSource::Dns];
+            let hd_snap = sb_snapshot(hd_cfg, hosts, 3);
+            let (hd_res, q) = drive_sb_lookup(
+                make_mode("host.example.test"),
+                deadline,
+                &hd_snap,
+                &mut cache,
+                &mut tracker,
+                &mut rng,
+                base_now,
+                qtype,
+                |_, _, _, _| Err("unexpected wire query for /etc/hosts match".to_owned()),
+            )?;
+            if !hd_res.is_ok_and(|a| a.is_empty()) || q != 0 {
+                return Err("hosts-matched lookup did not return empty with 0 queries".to_owned());
+            }
+            // Search list skips `.onion.` suffix and advances past initial NXDOMAIN.
+            let mut search_cfg = default_cfg;
+            search_cfg.search = vec![
+                "onion".to_owned(),
+                "first.test".to_owned(),
+                "second.test".to_owned(),
+            ];
+            search_cfg.options.ndots = 2;
+            let search_snap = sb_snapshot(search_cfg, HostsTable::default(), 4);
+            let (search_res, q) = drive_sb_lookup(
+                make_mode("app"),
+                deadline,
+                &search_snap,
+                &mut cache,
+                &mut tracker,
+                &mut rng,
+                base_now,
+                qtype,
+                |qmsg, _, _, _| {
+                    let qn = qmsg.questions[0].qname.to_lowercase().to_fqdn();
+                    if qn.contains(".onion.") {
+                        return Err(format!("search expansion leaked .onion.: {qn}"));
+                    }
+                    if qn.ends_with(".first.test.") {
+                        let zone = enclosing_zone_for(&qmsg.questions[0].qname)?;
+                        let soa = make_soa_record(zone, DnsClass::In, 60, 60)?;
+                        Ok(Some((
+                            Rcode::NxDomain,
+                            false,
+                            Vec::new(),
+                            vec![soa],
+                            Vec::new(),
+                        )))
+                    } else {
+                        Ok(Some((
+                            Rcode::NoError,
+                            true,
+                            vec![Record::new(
+                                qmsg.questions[0].qname.clone(),
+                                DnsClass::In,
+                                60,
+                                sb_rdata(
+                                    input.use_https,
+                                    SvcbRecord {
+                                        priority: 1,
+                                        target_name: Name::root(),
+                                        params: vec![SvcParam::Port(443)],
+                                    },
+                                ),
+                            )],
+                            Vec::new(),
+                            Vec::new(),
+                        )))
+                    }
+                },
+            )?;
+            let ans = search_res.map_err(|e| format!("search fallback failed: {e}"))?;
+            if ans.endpoints.len() != 1 || q != 2 {
+                return Err(format!("search fallback unexpected: q={q}, ans={ans:?}"));
+            }
+        }
+        FuzzServiceBindingScenario::DnameAndMultiAliasParams => {
+            let mut dname_cfg = default_cfg;
+            if input.include_additionals {
+                dname_cfg.domain_routes = vec![DomainRoute {
+                    domain: "corp.internal".to_owned(),
+                    name_servers: vec![route_srv],
+                    search_order: None,
+                    timeout: None,
+                }];
+            }
+            let snap = sb_snapshot(dname_cfg, HostsTable::default(), 1);
+            let host = if input.include_additionals {
+                "svc.corp.internal."
+            } else {
+                "svc.old.example.test."
+            };
+            let (res, _) = drive_sb_lookup(
+                make_mode(host),
+                deadline,
+                &snap,
+                &mut cache,
+                &mut tracker,
+                &mut rng,
+                base_now,
+                qtype,
+                |qmsg, _, _, idx| {
+                    let qname = qmsg.questions[0].qname.clone();
+                    if idx == 0 {
+                        // Answer DNAME synthesis into `alias-rr.example.test.`
+                        let owner = if input.include_additionals {
+                            sb_name("corp.internal.")?
+                        } else {
+                            sb_name("old.example.test.")?
+                        };
+                        let dname_target = sb_name("new.example.test.")?;
+                        let synth_target = qname
+                            .synthesize_dname_target(&owner, &dname_target)
+                            .map_err(|e| format!("synth failed: {e}"))?
+                            .ok_or_else(|| "synth returned None for valid DNAME".to_owned())?;
+                        let mut answers = vec![
+                            Record::new(owner, DnsClass::In, 60, Rdata::Dname(dname_target)),
+                            Record::new(
+                                qname,
+                                DnsClass::In,
+                                60,
+                                Rdata::Cname(synth_target.clone()),
+                            ),
+                        ];
+                        if !input.loop_back {
+                            // Multiple AliasMode records exercise `pick_alias_record_with_prng`.
+                            let t1 = sb_name("ep-a.example.test.")?;
+                            let t2 = sb_name("ep-b.example.test.")?;
+                            answers.push(Record::new(
+                                synth_target.clone(),
+                                DnsClass::In,
+                                60,
+                                sb_rdata(input.use_https, SvcbRecord::alias(t1)),
+                            ));
+                            answers.push(Record::new(
+                                synth_target,
+                                DnsClass::In,
+                                60,
+                                sb_rdata(input.use_https, SvcbRecord::alias(t2)),
+                            ));
+                        }
+                        Ok(Some((
+                            Rcode::NoError,
+                            true,
+                            answers,
+                            Vec::new(),
+                            Vec::new(),
+                        )))
+                    } else {
+                        // Equal-priority ServiceMode records with every SvcParam + filtered `.onion.`
+                        let ans = vec![
+                            Record::new(
+                                qname.clone(),
+                                DnsClass::In,
+                                60,
+                                sb_rdata(
+                                    input.use_https,
+                                    sb_all_params_record(sb_name("edge1.example.test.")?, 1),
+                                ),
+                            ),
+                            Record::new(
+                                qname.clone(),
+                                DnsClass::In,
+                                60,
+                                sb_rdata(
+                                    input.use_https,
+                                    sb_all_params_record(sb_name("edge2.example.test.")?, 1),
+                                ),
+                            ),
+                            Record::new(
+                                qname,
+                                DnsClass::In,
+                                60,
+                                sb_rdata(
+                                    input.use_https,
+                                    SvcbRecord {
+                                        priority: 1,
+                                        target_name: sb_name("blocked.onion.")?,
+                                        params: vec![SvcParam::Port(443)],
+                                    },
+                                ),
+                            ),
+                        ];
+                        Ok(Some((Rcode::NoError, true, ans, Vec::new(), Vec::new())))
+                    }
+                },
+            )?;
+            let ans = res.map_err(|e| format!("DnameAndMultiAliasParams failed: {e}"))?;
+            verify_service_binding_answer(&ans, input.trust_ad, input.no_aaaa)?;
+            if ans.endpoints.len() != 2 {
+                return Err(format!(
+                    "expected 2 non-.onion. ServiceMode endpoints, got {:?}",
+                    ans.endpoints
+                ));
+            }
+        }
+        FuzzServiceBindingScenario::SpecialTargetsAndErrors => {
+            let sub = input.alias_hops % 6;
+            let (res, _) = drive_sb_lookup(
+                make_mode("svc.example.test."),
+                deadline,
+                &current,
+                &mut cache,
+                &mut tracker,
+                &mut rng,
+                base_now,
+                qtype,
+                |qmsg, _, _, idx| {
+                    let qname = qmsg.questions[0].qname.clone();
+                    match sub {
+                        0 => Ok(Some((
+                            Rcode::NoError,
+                            false,
+                            vec![Record::new(
+                                qname,
+                                DnsClass::In,
+                                60,
+                                sb_rdata(
+                                    input.use_https,
+                                    SvcbRecord::alias(sb_name("secret.onion.")?),
+                                ),
+                            )],
+                            Vec::new(),
+                            Vec::new(),
+                        ))),
+                        1 => Ok(Some((
+                            Rcode::NoError,
+                            false,
+                            vec![Record::new(
+                                qname,
+                                DnsClass::In,
+                                60,
+                                sb_rdata(
+                                    input.use_https,
+                                    SvcbRecord::alias(sb_name("svc.localhost.")?),
+                                ),
+                            )],
+                            Vec::new(),
+                            Vec::new(),
+                        ))),
+                        2 => {
+                            // CNAME -> `.` root (hard error at alias_hops=0, fallback at >0).
+                            if input.loop_back && idx == 0 {
+                                Ok(Some((
+                                    Rcode::NoError,
+                                    false,
+                                    vec![Record::new(
+                                        qname,
+                                        DnsClass::In,
+                                        60,
+                                        sb_rdata(
+                                            input.use_https,
+                                            SvcbRecord::alias(sb_name("mid.example.test.")?),
+                                        ),
+                                    )],
+                                    Vec::new(),
+                                    Vec::new(),
+                                )))
+                            } else {
+                                Ok(Some((
+                                    Rcode::NoError,
+                                    false,
+                                    vec![Record::new(
+                                        qname,
+                                        DnsClass::In,
+                                        60,
+                                        Rdata::Cname(Name::root()),
+                                    )],
+                                    Vec::new(),
+                                    Vec::new(),
+                                )))
+                            }
+                        }
+                        3 => Ok(Some((
+                            Rcode::NoError,
+                            false,
+                            vec![
+                                Record::new(
+                                    qname.clone(),
+                                    DnsClass::In,
+                                    60,
+                                    Rdata::Cname(sb_name("c.example.test.")?),
+                                ),
+                                Record::new(
+                                    qname,
+                                    DnsClass::In,
+                                    60,
+                                    sb_rdata(
+                                        input.use_https,
+                                        SvcbRecord {
+                                            priority: 1,
+                                            target_name: Name::root(),
+                                            params: Vec::new(),
+                                        },
+                                    ),
+                                ),
+                            ],
+                            Vec::new(),
+                            Vec::new(),
+                        ))),
+                        4 => Ok(Some((
+                            Rcode::ServFail,
+                            false,
+                            vec![Record::new(
+                                qname,
+                                DnsClass::In,
+                                60,
+                                Rdata::Unknown {
+                                    rtype: qtype,
+                                    data: vec![0x00, 0x01],
+                                },
+                            )],
+                            Vec::new(),
+                            Vec::new(),
+                        ))),
+                        _ => {
+                            // Split CNAME referral without SOA continuing to hop 2.
+                            if idx == 0 {
+                                Ok(Some((
+                                    Rcode::NoError,
+                                    false,
+                                    vec![Record::new(
+                                        qname,
+                                        DnsClass::In,
+                                        60,
+                                        Rdata::Cname(sb_name("next.example.test.")?),
+                                    )],
+                                    Vec::new(),
+                                    Vec::new(),
+                                )))
+                            } else {
+                                Ok(Some((
+                                    Rcode::ServFail,
+                                    false,
+                                    Vec::new(),
+                                    Vec::new(),
+                                    Vec::new(),
+                                )))
+                            }
+                        }
+                    }
+                },
+            )?;
+            match sub {
+                0 | 3 | 4 | 5 => {
+                    if res.is_ok() {
+                        return Err(format!("sub={sub} expected error, got {res:?}"));
+                    }
+                }
+                1 => {
+                    let ans = res.map_err(|e| format!("alias->localhost failed: {e}"))?;
+                    if ans.alias_target.as_deref() != Some("svc.localhost.") {
+                        return Err(format!("alias->localhost wrong target: {ans:?}"));
+                    }
+                }
+                _ => {
+                    if input.loop_back {
+                        let ans = res.map_err(|e| format!("alias+cname-root failed: {e}"))?;
+                        if !ans.is_empty() {
+                            return Err(format!("expected empty fallback, got {ans:?}"));
+                        }
+                    } else if res.is_ok() {
+                        return Err("cname-root at alias_hops=0 must error".to_owned());
+                    }
+                }
+            }
+        }
+        FuzzServiceBindingScenario::StagedAdditionalChainAndWarmCache => {
+            let reject_kind = input.alias_hops % 5;
+            let hop1 = sb_name("stage1.example.test.")?;
+            let hop2 = sb_name("stage2.example.test.")?;
+            let hop3 = sb_name("stage3.example.test.")?;
+            let route_target = sb_name("outside.corp.internal.")?;
+            let mut cfg = default_cfg;
+            cfg.domain_routes = vec![DomainRoute {
+                domain: "corp.internal".to_owned(),
+                name_servers: vec![route_srv],
+                search_order: None,
+                timeout: None,
+            }];
+            let snap = sb_snapshot(cfg, HostsTable::default(), 1);
+            if reject_kind == 4 {
+                // Pre-cache a fresh Answer-rank record at hop1 so staged Additional defers.
+                let _ = cache.insert_positive(
+                    CacheKey::global(hop1.clone(), qtype),
+                    PositiveEntryInput {
+                        records: vec![Record::new(
+                            hop1.clone(),
+                            DnsClass::In,
+                            120,
+                            sb_rdata(
+                                input.use_https,
+                                SvcbRecord {
+                                    priority: 1,
+                                    target_name: Name::root(),
+                                    params: vec![SvcParam::Port(9443)],
+                                },
+                            ),
+                        )],
+                        chain_min_ttl: None,
+                        meta: CacheEntryMeta {
+                            responder: global_srv.addr,
+                            trust_negative_responses: true,
+                            authenticated_data: false,
+                        },
+                    },
+                    base_now,
+                );
+            }
+            for pass in 0..2 {
+                let (res, q) = drive_sb_lookup(
+                    make_mode("svc.example.test."),
+                    deadline,
+                    &snap,
+                    &mut cache,
+                    &mut tracker,
+                    &mut rng,
+                    base_now,
+                    qtype,
+                    |qmsg, _, _, _| {
+                        let qn = qmsg.questions[0].qname.clone();
+                        let qn_lc = qn.to_lowercase().to_fqdn();
+                        if qn_lc == "svc.example.test." || qn_lc.ends_with(".svc.example.test.") {
+                            let ans = vec![Record::new(
+                                qn,
+                                DnsClass::In,
+                                60,
+                                sb_rdata(input.use_https, SvcbRecord::alias(hop1.clone())),
+                            )];
+                            let add = match reject_kind {
+                                0 => vec![
+                                    Record::new(
+                                        hop1.clone(),
+                                        DnsClass::In,
+                                        60,
+                                        Rdata::Cname(hop2.clone()),
+                                    ),
+                                    Record::new(
+                                        hop2.clone(),
+                                        DnsClass::In,
+                                        60,
+                                        sb_rdata(input.use_https, SvcbRecord::alias(hop3.clone())),
+                                    ),
+                                    Record::new(
+                                        hop3.clone(),
+                                        DnsClass::In,
+                                        60,
+                                        sb_rdata(
+                                            input.use_https,
+                                            SvcbRecord {
+                                                priority: 1,
+                                                target_name: Name::root(),
+                                                params: vec![SvcParam::Port(8443)],
+                                            },
+                                        ),
+                                    ),
+                                    Record::new(
+                                        hop3.clone(),
+                                        DnsClass::In,
+                                        60,
+                                        Rdata::A(Ipv4Addr::new(192, 0, 2, 33)),
+                                    ),
+                                    Record::new(
+                                        hop3.clone(),
+                                        DnsClass::In,
+                                        60,
+                                        Rdata::Aaaa(Ipv6Addr::new(
+                                            0x2001, 0x0db8, 0, 0, 0, 0, 0, 33,
+                                        )),
+                                    ),
+                                ],
+                                1 => vec![Record::new(
+                                    hop1.clone(),
+                                    DnsClass::In,
+                                    60,
+                                    sb_rdata(input.use_https, SvcbRecord::alias(Name::root())),
+                                )],
+                                2 => vec![Record::new(
+                                    hop1.clone(),
+                                    DnsClass::In,
+                                    60,
+                                    Rdata::Cname(hop1.clone()),
+                                )],
+                                3 => vec![Record::new(
+                                    hop1.clone(),
+                                    DnsClass::In,
+                                    60,
+                                    sb_rdata(
+                                        input.use_https,
+                                        SvcbRecord::alias(route_target.clone()),
+                                    ),
+                                )],
+                                _ => vec![Record::new(
+                                    hop1.clone(),
+                                    DnsClass::In,
+                                    60,
+                                    sb_rdata(
+                                        input.use_https,
+                                        SvcbRecord {
+                                            priority: 1,
+                                            target_name: Name::root(),
+                                            params: vec![SvcParam::Port(1234)],
+                                        },
+                                    ),
+                                )],
+                            };
+                            Ok(Some((Rcode::NoError, input.trust_ad, ans, Vec::new(), add)))
+                        } else {
+                            Ok(Some((
+                                Rcode::NoError,
+                                input.trust_ad,
+                                vec![Record::new(
+                                    qn,
+                                    DnsClass::In,
+                                    60,
+                                    sb_rdata(
+                                        input.use_https,
+                                        SvcbRecord {
+                                            priority: 1,
+                                            target_name: Name::root(),
+                                            params: vec![SvcParam::Port(443)],
+                                        },
+                                    ),
+                                )],
+                                Vec::new(),
+                                Vec::new(),
+                            )))
+                        }
+                    },
+                )?;
+                let ans = res.map_err(|e| format!("staged Additional failed: {e}"))?;
+                verify_service_binding_answer(&ans, input.trust_ad, input.no_aaaa)?;
+                if reject_kind == 0
+                    && (pass == 0 || max_entries >= 6)
+                    && ans.endpoints.first().and_then(|e| e.port) != Some(8443)
+                {
+                    return Err(format!("staged Additional pass={pass} mismatch: {ans:?}"));
+                }
+                if reject_kind == 0 && (pass == 0 || max_entries >= 6) && ans.authenticated_data {
+                    return Err("unvalidated Additional records must clear AD".to_owned());
+                }
+                if reject_kind == 4
+                    && max_entries > 0
+                    && ans.endpoints.first().and_then(|e| e.port) != Some(9443)
+                {
+                    return Err(format!("Answer-rank conflict bypassed: {ans:?}"));
+                }
+                if reject_kind == 0 && pass == 1 && max_entries >= 6 && q != 0 {
+                    return Err(format!(
+                        "expected warm staged cached Additional hit, sent {q} queries"
+                    ));
+                }
+            }
+        }
+        FuzzServiceBindingScenario::AdditionalGlueCnameAndConflicts => {
+            let edge = sb_name("edge.example.test.")?;
+            let glue1 = sb_name("glue1.example.test.")?;
+            let glue2 = sb_name("glue2.example.test.")?;
+            let alias = sb_name("alias.example.test.")?;
+            let canon = sb_name("canon.example.test.")?;
+            let ttl = if input.loop_back { 0 } else { 60 };
+            if input.alias_hops % 2 == 1 {
+                // Pre-cache Answer-rank negative for AAAA so A resolves from Additional glue.
+                let zone = sb_name("example.test.")?;
+                let soa = make_soa_record(zone, DnsClass::In, 60, 60)?;
+                let _ = cache.insert_negative(
+                    CacheKey::global(glue2.clone(), RecordType::Aaaa),
+                    NegativeEntryInput {
+                        kind: NegativeKind::NoData,
+                        target_name: &glue2,
+                        soa_record: Some(&soa),
+                        chain_min_ttl: None,
+                        meta: CacheEntryMeta {
+                            responder: global_srv.addr,
+                            trust_negative_responses: true,
+                            authenticated_data: false,
+                        },
+                    },
+                    base_now,
+                );
+            }
+            let (res, _) = drive_sb_lookup(
+                make_mode("svc.example.test."),
+                deadline,
+                &current,
+                &mut cache,
+                &mut tracker,
+                &mut rng,
+                base_now,
+                qtype,
+                |qmsg, _, _, idx| {
+                    let qn = qmsg.questions[0].qname.clone();
+                    if input.include_additionals {
+                        // Answer AliasMode -> Answer CNAME -> NODATA with direct Additional glue (`alias_bridge`).
+                        if idx == 0 {
+                            Ok(Some((
+                                Rcode::NoError,
+                                true,
+                                vec![Record::new(
+                                    qn,
+                                    DnsClass::In,
+                                    ttl,
+                                    sb_rdata(input.use_https, SvcbRecord::alias(alias.clone())),
+                                )],
+                                Vec::new(),
+                                Vec::new(),
+                            )))
+                        } else {
+                            let zone = sb_name("example.test.")?;
+                            let soa = make_soa_record(zone, DnsClass::In, 60, 60)?;
+                            Ok(Some((
+                                Rcode::NoError,
+                                true,
+                                vec![Record::new(
+                                    alias.clone(),
+                                    DnsClass::In,
+                                    ttl,
+                                    Rdata::Cname(canon.clone()),
+                                )],
+                                vec![soa],
+                                vec![
+                                    Record::new(
+                                        canon.clone(),
+                                        DnsClass::In,
+                                        ttl,
+                                        Rdata::A(Ipv4Addr::new(192, 0, 2, 88)),
+                                    ),
+                                    Record::new(
+                                        canon.clone(),
+                                        DnsClass::In,
+                                        ttl,
+                                        Rdata::Aaaa(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+                                    ),
+                                ],
+                            )))
+                        }
+                    } else {
+                        // ServiceMode target -> Additional CNAME chain -> AAAA (fe80:: filtered) + A,
+                        // plus >32 extra targets to exercise budget/cap guards.
+                        let mut add = vec![
+                            Record::new(
+                                edge.clone(),
+                                DnsClass::In,
+                                ttl,
+                                Rdata::Cname(glue1.clone()),
+                            ),
+                            Record::new(
+                                glue1.clone(),
+                                DnsClass::In,
+                                ttl,
+                                Rdata::Cname(glue2.clone()),
+                            ),
+                            Record::new(
+                                glue2.clone(),
+                                DnsClass::In,
+                                ttl,
+                                Rdata::Aaaa(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+                            ),
+                            Record::new(
+                                glue2.clone(),
+                                DnsClass::In,
+                                ttl,
+                                Rdata::Aaaa(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 99)),
+                            ),
+                            Record::new(
+                                glue2.clone(),
+                                DnsClass::In,
+                                ttl,
+                                Rdata::A(Ipv4Addr::new(192, 0, 2, 99)),
+                            ),
+                        ];
+                        let mut ans = vec![Record::new(
+                            qn,
+                            DnsClass::In,
+                            ttl,
+                            sb_rdata(
+                                input.use_https,
+                                SvcbRecord {
+                                    priority: 1,
+                                    target_name: edge.clone(),
+                                    params: Vec::new(),
+                                },
+                            ),
+                        )];
+                        if input.alias_hops >= 4 {
+                            for i in 0..34u16 {
+                                let extra = sb_name(&format!("extra-{i}.example.test."))?;
+                                ans.push(Record::new(
+                                    qmsg.questions[0].qname.clone(),
+                                    DnsClass::In,
+                                    ttl,
+                                    sb_rdata(
+                                        input.use_https,
+                                        SvcbRecord {
+                                            priority: i + 2,
+                                            target_name: extra.clone(),
+                                            params: Vec::new(),
+                                        },
+                                    ),
+                                ));
+                                add.push(Record::new(
+                                    extra,
+                                    DnsClass::In,
+                                    ttl,
+                                    Rdata::A(Ipv4Addr::new(203, 0, 113, (i % 250) as u8)),
+                                ));
+                            }
+                        }
+                        Ok(Some((Rcode::NoError, false, ans, Vec::new(), add)))
+                    }
+                },
+            )?;
+            let ans = res.map_err(|e| format!("AdditionalGlueCnameAndConflicts failed: {e}"))?;
+            verify_service_binding_answer(&ans, input.trust_ad, input.no_aaaa)?;
+            for ips in ans.additional_addresses.values() {
+                if ips
+                    .iter()
+                    .any(|ip| matches!(ip, IpAddr::V6(v6) if is_ipv6_link_local(*v6)))
+                {
+                    return Err("link-local fe80:: leaked into additional_addresses".to_owned());
+                }
+            }
+        }
+        FuzzServiceBindingScenario::UntrustedAndNoSoaNegatives => {
+            let sub = input.alias_hops % 3;
+            let mut cfg = default_cfg;
+            cfg.name_servers = vec![
+                NameServer::udp(global_srv.addr)
+                    .map_err(|e| format!("srv build failed: {e}"))?
+                    .with_trust_negative_responses(sub != 0),
+            ];
+            let snap = sb_snapshot(cfg, HostsTable::default(), 1);
+            let target = sb_name("dead.example.test.")?;
+            for pass in 0..2 {
+                let (res, q) = drive_sb_lookup(
+                    make_mode("svc.example.test."),
+                    deadline,
+                    &snap,
+                    &mut cache,
+                    &mut tracker,
+                    &mut rng,
+                    base_now,
+                    qtype,
+                    |qmsg, _, _, idx| {
+                        let qn = qmsg.questions[0].qname.clone();
+                        match sub {
+                            0 | 1 => Ok(Some((
+                                Rcode::NoError,
+                                true,
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                            ))),
+                            _ => {
+                                if idx == 0 {
+                                    Ok(Some((
+                                        Rcode::NoError,
+                                        true,
+                                        vec![Record::new(
+                                            qn,
+                                            DnsClass::In,
+                                            60,
+                                            sb_rdata(
+                                                input.use_https,
+                                                SvcbRecord::alias(target.clone()),
+                                            ),
+                                        )],
+                                        Vec::new(),
+                                        vec![Record::new(
+                                            target.clone(),
+                                            DnsClass::In,
+                                            60,
+                                            Rdata::A(Ipv4Addr::new(192, 0, 2, 123)),
+                                        )],
+                                    )))
+                                } else {
+                                    let zone = sb_name("example.test.")?;
+                                    let soa = make_soa_record(zone, DnsClass::In, 60, 60)?;
+                                    Ok(Some((
+                                        Rcode::NxDomain,
+                                        true,
+                                        Vec::new(),
+                                        vec![soa],
+                                        Vec::new(),
+                                    )))
+                                }
+                            }
+                        }
+                    },
+                )?;
+                let ans = res.map_err(|e| format!("UntrustedAndNoSoaNegatives failed: {e}"))?;
+                verify_service_binding_answer(&ans, input.trust_ad, input.no_aaaa)?;
+                if sub == 0 {
+                    if ans.valid_until.is_some() || ans.authenticated_data || (pass == 1 && q == 0)
+                    {
+                        return Err(format!(
+                            "untrusted negative cached or claimed AD: {ans:?} q={q}"
+                        ));
+                    }
+                } else if sub == 1 {
+                    if ans.valid_until.is_some() || ans.authenticated_data {
+                        return Err(format!("SOA-less negative fabricated expiry/AD: {ans:?}"));
+                    }
+                } else if ans.alias_target.as_deref() != Some("dead.example.test.")
+                    || !ans.additional_addresses.is_empty()
+                {
+                    return Err(format!(
+                        "AliasMode->NXDOMAIN lost alias_target or kept glue: {ans:?}"
+                    ));
+                }
+            }
+        }
+        FuzzServiceBindingScenario::ServeStaleFallback => {
+            let sub = input.alias_hops % 6;
+            let host = "svc.example.test.";
+            let qname = if input.use_https && input.port == 443 {
+                sb_name("svc.example.test.")?
+            } else if input.use_https {
+                sb_name(&format!("_{}._https.svc.example.test.", input.port))?
+            } else if input.port == 53 {
+                sb_name("_dns.svc.example.test.")?
+            } else {
+                sb_name(&format!("_{}._dns.svc.example.test.", input.port))?
+            };
+            let meta = CacheEntryMeta {
+                responder: global_srv.addr,
+                trust_negative_responses: true,
+                authenticated_data: true,
+            };
+            let mut stale_cache = DnsCache::with_generation(
+                DnsCacheConfig::default()
+                    .with_max_entries(16)
+                    .with_stale_grace(Duration::from_secs(60)),
+                1,
+            );
+            let target = sb_name("target.example.test.")?;
+            match sub {
+                0 => {
+                    let _ = stale_cache.insert_positive(
+                        CacheKey::global(qname.clone(), qtype),
+                        PositiveEntryInput {
+                            records: vec![Record::new(
+                                qname,
+                                DnsClass::In,
+                                5,
+                                sb_rdata(
+                                    input.use_https,
+                                    SvcbRecord {
+                                        priority: 1,
+                                        target_name: Name::root(),
+                                        params: vec![SvcParam::Port(443)],
+                                    },
+                                ),
+                            )],
+                            chain_min_ttl: None,
+                            meta,
+                        },
+                        base_now,
+                    );
+                }
+                1 => {
+                    let _ = stale_cache.insert_positive(
+                        CacheKey::global(qname.clone(), qtype),
+                        PositiveEntryInput {
+                            records: vec![Record::new(
+                                qname,
+                                DnsClass::In,
+                                5,
+                                sb_rdata(input.use_https, SvcbRecord::alias(target.clone())),
+                            )],
+                            chain_min_ttl: None,
+                            meta,
+                        },
+                        base_now,
+                    );
+                    let _ = stale_cache.insert_positive(
+                        CacheKey::global(target.clone(), qtype),
+                        PositiveEntryInput {
+                            records: vec![Record::new(
+                                target,
+                                DnsClass::In,
+                                5,
+                                sb_rdata(
+                                    input.use_https,
+                                    SvcbRecord {
+                                        priority: 1,
+                                        target_name: Name::root(),
+                                        params: vec![SvcParam::Port(8443)],
+                                    },
+                                ),
+                            )],
+                            chain_min_ttl: None,
+                            meta,
+                        },
+                        base_now,
+                    );
+                }
+                2 => {
+                    let _ = stale_cache.insert_positive(
+                        CacheKey::global(qname.clone(), qtype),
+                        PositiveEntryInput {
+                            records: vec![Record::new(
+                                qname,
+                                DnsClass::In,
+                                5,
+                                sb_rdata(input.use_https, SvcbRecord::alias(Name::root())),
+                            )],
+                            chain_min_ttl: None,
+                            meta,
+                        },
+                        base_now,
+                    );
+                }
+                3 => {
+                    let _ = stale_cache.insert_positive(
+                        CacheKey::global(qname.clone(), RecordType::Cname),
+                        PositiveEntryInput {
+                            records: vec![Record::new(
+                                qname,
+                                DnsClass::In,
+                                5,
+                                Rdata::Cname(target.clone()),
+                            )],
+                            chain_min_ttl: None,
+                            meta,
+                        },
+                        base_now,
+                    );
+                    let _ = stale_cache.insert_positive(
+                        CacheKey::global(target.clone(), qtype),
+                        PositiveEntryInput {
+                            records: vec![Record::new(
+                                target,
+                                DnsClass::In,
+                                5,
+                                sb_rdata(
+                                    input.use_https,
+                                    SvcbRecord {
+                                        priority: 1,
+                                        target_name: Name::root(),
+                                        params: vec![SvcParam::Port(443)],
+                                    },
+                                ),
+                            )],
+                            chain_min_ttl: None,
+                            meta,
+                        },
+                        base_now,
+                    );
+                }
+                4 => {
+                    let _ = stale_cache.insert_positive(
+                        CacheKey::global(qname.clone(), qtype),
+                        PositiveEntryInput {
+                            records: vec![Record::new(
+                                qname,
+                                DnsClass::In,
+                                5,
+                                sb_rdata(
+                                    input.use_https,
+                                    SvcbRecord::alias(sb_name("sub.localhost.")?),
+                                ),
+                            )],
+                            chain_min_ttl: None,
+                            meta,
+                        },
+                        base_now,
+                    );
+                }
+                _ => {
+                    // AliasMode stale + fresh trusted negative at target.
+                    let _ = stale_cache.insert_positive(
+                        CacheKey::global(qname.clone(), qtype),
+                        PositiveEntryInput {
+                            records: vec![Record::new(
+                                qname,
+                                DnsClass::In,
+                                5,
+                                sb_rdata(input.use_https, SvcbRecord::alias(target.clone())),
+                            )],
+                            chain_min_ttl: None,
+                            meta,
+                        },
+                        base_now,
+                    );
+                    let zone = sb_name("example.test.")?;
+                    let soa = make_soa_record(zone, DnsClass::In, 60, 60)?;
+                    let _ = stale_cache.insert_negative(
+                        CacheKey::global(target.clone(), qtype),
+                        NegativeEntryInput {
+                            kind: NegativeKind::NoData,
+                            target_name: &target,
+                            soa_record: Some(&soa),
+                            chain_min_ttl: None,
+                            meta,
+                        },
+                        base_now.saturating_add(Duration::from_secs(10)),
+                    );
+                }
+            }
+            let stale_now = base_now.saturating_add(Duration::from_secs(15));
+            let (res, _) = drive_sb_lookup(
+                make_mode(host),
+                Some(stale_now.saturating_add(Duration::from_secs(5))),
+                &current,
+                &mut stale_cache,
+                &mut tracker,
+                &mut rng,
+                stale_now,
+                qtype,
+                |_, _, _, _| {
+                    Ok(Some((
+                        Rcode::ServFail,
+                        false,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                    )))
+                },
+            )?;
+            let ans = res.map_err(|e| format!("serve-stale sub={sub} failed: {e}"))?;
+            if ans.authenticated_data || ans.valid_until.is_some() {
+                return Err(format!(
+                    "serve-stale sub={sub} leaked AD/valid_until: {ans:?}"
+                ));
+            }
+            if sub == 2 && !ans.service_unavailable {
+                return Err(format!("serve-stale '.' lost service_unavailable: {ans:?}"));
+            }
+            // Also exercise overall deadline expiration -> `AioductError::Timeout`.
+            if input.loop_back {
+                let mut empty_cache = DnsCache::new(DnsCacheConfig::default().with_max_entries(4));
+                let (to_res, _) = drive_sb_lookup(
+                    make_mode(host),
+                    Some(base_now),
+                    &current,
+                    &mut empty_cache,
+                    &mut tracker,
+                    &mut rng,
+                    base_now,
+                    qtype,
+                    |_, _, _, _| Ok(None),
+                )?;
+                if !matches!(to_res, Err(crate::AioductError::Timeout)) {
+                    return Err(format!("expected AioductError::Timeout, got {to_res:?}"));
+                }
+            }
+        }
+        FuzzServiceBindingScenario::AdditionalCnameLoopAndCrossOrigin => {
+            let target = sb_name("ep.example.test.")?;
+            let add_c = sb_name("add-c.example.test.")?;
+            let final_t = sb_name("final.example.test.")?;
+            let other_origin = sb_name("other.example.test.")?;
+            let meta = CacheEntryMeta {
+                responder: global_srv.addr,
+                trust_negative_responses: true,
+                authenticated_data: false,
+            };
+            // Populate Additional-rank CNAME -> A under `other_origin` (cross-origin!).
+            let _ = cache.insert_additional_positive(
+                CacheKey::global(target.clone(), RecordType::Cname),
+                PositiveEntryInput {
+                    records: vec![Record::new(
+                        target.clone(),
+                        DnsClass::In,
+                        60,
+                        Rdata::Cname(add_c.clone()),
+                    )],
+                    chain_min_ttl: None,
+                    meta,
+                },
+                &other_origin,
+                base_now,
+            );
+            let _ = cache.insert_additional_positive(
+                CacheKey::global(add_c.clone(), RecordType::A),
+                PositiveEntryInput {
+                    records: vec![Record::new(
+                        add_c.clone(),
+                        DnsClass::In,
+                        60,
+                        Rdata::A(Ipv4Addr::new(203, 0, 113, 200)),
+                    )],
+                    chain_min_ttl: None,
+                    meta,
+                },
+                &other_origin,
+                base_now,
+            );
+            let bad_dest = match input.alias_hops % 4 {
+                0 => sb_name("bad.onion.")?,
+                1 => sb_name("bad.localhost.")?,
+                2 => Name::root(),
+                _ => target.clone(), // loop back
+            };
+            let (res, _) = drive_sb_lookup(
+                make_mode("svc.example.test."),
+                deadline,
+                &current,
+                &mut cache,
+                &mut tracker,
+                &mut rng,
+                base_now,
+                qtype,
+                |qmsg, _, _, _| {
+                    let qn = qmsg.questions[0].qname.clone();
+                    let add = if input.include_additionals {
+                        vec![
+                            Record::new(
+                                target.clone(),
+                                DnsClass::In,
+                                60,
+                                Rdata::Cname(bad_dest.clone()),
+                            ),
+                            Record::new(
+                                final_t.clone(),
+                                DnsClass::In,
+                                60,
+                                Rdata::A(Ipv4Addr::new(192, 0, 2, 201)),
+                            ),
+                        ]
+                    } else {
+                        vec![
+                            Record::new(
+                                target.clone(),
+                                DnsClass::In,
+                                60,
+                                Rdata::Cname(add_c.clone()),
+                            ),
+                            Record::new(
+                                add_c.clone(),
+                                DnsClass::In,
+                                60,
+                                Rdata::A(Ipv4Addr::new(192, 0, 2, 202)),
+                            ),
+                        ]
+                    };
+                    Ok(Some((
+                        Rcode::NoError,
+                        false,
+                        vec![Record::new(
+                            qn,
+                            DnsClass::In,
+                            60,
+                            sb_rdata(
+                                input.use_https,
+                                SvcbRecord {
+                                    priority: 1,
+                                    target_name: target.clone(),
+                                    params: Vec::new(),
+                                },
+                            ),
+                        )],
+                        Vec::new(),
+                        add,
+                    )))
+                },
+            )?;
+            let ans = res.map_err(|e| format!("AdditionalCnameLoopAndCrossOrigin failed: {e}"))?;
+            verify_service_binding_answer(&ans, input.trust_ad, input.no_aaaa)?;
+            if ans
+                .additional_addresses_for("ep.example.test.")
+                .contains(&IpAddr::V4(Ipv4Addr::new(203, 0, 113, 200)))
+            {
+                return Err("cross-origin Additional CNAME/A leaked into answer".to_owned());
+            }
+        }
+        _ => {}
+    }
+
+    check_cap(&cache)
 }
 
 fn parse_indexed_hop_qname(qname: &Name, prefix: &str) -> Option<usize> {
@@ -5072,478 +6613,6 @@ fn derive_seed(data: &[u8], domain_tag: u64) -> u64 {
     hash
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn structured_exchange_doh_accepts_case_variant_qname_when_use_0x20_enabled() {
-        let input = StructuredExchangeInput {
-            rng_seed: 0x00D0_4020,
-            qname: "www.example.com.".to_owned(),
-            qtype: 1, // A
-            servers: vec![FuzzServerSpec {
-                addr: SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 443)),
-                protocol: FuzzServerProtocol::DoH,
-                trust_negative_responses: true,
-                initial_health: FuzzServerHealth::Fresh,
-            }],
-            attempts: 1,
-            timeout_ms: 500,
-            rotate: false,
-            edns0: true,
-            use_vc: false,
-            trust_ad: false,
-            use_0x20: true,
-            dnssec_ok: false,
-            edns_udp_payload_size: 1232,
-            overall_deadline_ms: Some(2000),
-            steps: vec![FuzzExchangeStep {
-                advance_ms: 10,
-                kind: FuzzExchangeStepKind::CraftedResponse {
-                    rcode: FuzzRcode::NoError,
-                    tc: false,
-                    ad: false,
-                    with_edns: true,
-                    answer: FuzzExchangeAnswer::MatchingA(Ipv4Addr::new(93, 184, 216, 34)),
-                    with_enclosing_soa: false,
-                    txid_xor: 0,
-                    flip_0x20_case: true,
-                    tamper_qname: false,
-                    tamper_qtype: false,
-                    tamper_qclass: false,
-                    qr_false: false,
-                    tamper_opcode: false,
-                    forged_ip: false,
-                    forged_port: false,
-                    wrong_transport: false,
-                    compress: false,
-                },
-            }],
-        };
-
-        check_structured_exchange(input)
-            .expect("DoH structured exchange should accept case-variant QNAME when use_0x20=true");
-    }
-
-    #[test]
-    fn structured_exchange_tracks_encrypted_fallback_negative_upgrade() {
-        let crafted_nxdomain = |advance_ms: u64, tc: bool, txid_xor: u16| FuzzExchangeStep {
-            advance_ms,
-            kind: FuzzExchangeStepKind::CraftedResponse {
-                rcode: FuzzRcode::NxDomain,
-                tc,
-                ad: false,
-                with_edns: true,
-                answer: FuzzExchangeAnswer::Empty,
-                with_enclosing_soa: false,
-                txid_xor,
-                flip_0x20_case: false,
-                tamper_qname: false,
-                tamper_qtype: false,
-                tamper_qclass: false,
-                qr_false: false,
-                tamper_opcode: false,
-                forged_ip: false,
-                forged_port: false,
-                wrong_transport: false,
-                compress: false,
-            },
-        };
-        let server = |last_octet: u8, port: u16, protocol: FuzzServerProtocol, trust_negative| {
-            FuzzServerSpec {
-                addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, last_octet), port)),
-                protocol,
-                trust_negative_responses: trust_negative,
-                initial_health: FuzzServerHealth::Fresh,
-            }
-        };
-        let base_input =
-            |servers: Vec<FuzzServerSpec>,
-             overall_deadline_ms: Option<u64>,
-             steps: Vec<FuzzExchangeStep>| StructuredExchangeInput {
-                rng_seed: 0x00FA_11BA,
-                qname: "www.example.com.".to_owned(),
-                qtype: 1, // A
-                servers,
-                attempts: 1,
-                timeout_ms: 500,
-                rotate: false,
-                edns0: true,
-                use_vc: false,
-                trust_ad: false,
-                use_0x20: true,
-                dnssec_ok: false,
-                edns_udp_payload_size: 1232,
-                overall_deadline_ms,
-                steps,
-            };
-
-        // Case A: UDP untrusted negative upgraded to DoH untrusted negative,
-        // then server 2 times out.
-        let case_a = base_input(
-            vec![
-                server(50, 53, FuzzServerProtocol::Udp, false),
-                server(51, 443, FuzzServerProtocol::DoH, false),
-                server(52, 53, FuzzServerProtocol::Udp, true),
-            ],
-            Some(3_000),
-            vec![
-                crafted_nxdomain(10, false, 0),
-                crafted_nxdomain(10, false, 0),
-                FuzzExchangeStep {
-                    advance_ms: 10,
-                    kind: FuzzExchangeStepKind::Timeout,
-                },
-            ],
-        );
-        assert_eq!(check_structured_exchange(case_a), Ok(()));
-
-        // Case B1: UDP untrusted negative upgraded to DoT untrusted negative,
-        // then server 2 (DoT) triggers stream wire mismatch.
-        let case_b1 = base_input(
-            vec![
-                server(50, 53, FuzzServerProtocol::Udp, false),
-                server(51, 853, FuzzServerProtocol::DoT, false),
-                server(52, 853, FuzzServerProtocol::DoT, true),
-            ],
-            Some(3_000),
-            vec![
-                crafted_nxdomain(10, false, 0),
-                crafted_nxdomain(10, false, 0),
-                crafted_nxdomain(10, false, 1),
-            ],
-        );
-        assert_eq!(check_structured_exchange(case_b1), Ok(()));
-
-        // Case B2: UDP untrusted negative upgraded to DoT untrusted negative,
-        // then server 2 (DoT) returns TC=1 over stream.
-        let case_b2 = base_input(
-            vec![
-                server(50, 53, FuzzServerProtocol::Udp, false),
-                server(51, 853, FuzzServerProtocol::DoT, false),
-                server(52, 853, FuzzServerProtocol::DoT, true),
-            ],
-            Some(3_000),
-            vec![
-                crafted_nxdomain(10, false, 0),
-                crafted_nxdomain(10, false, 0),
-                crafted_nxdomain(10, true, 0),
-            ],
-        );
-        assert_eq!(check_structured_exchange(case_b2), Ok(()));
-
-        // Case C: Encrypted-first untrusted negative must not downgrade to a
-        // subsequent plaintext untrusted negative.
-        let case_c = base_input(
-            vec![
-                server(50, 443, FuzzServerProtocol::DoH, false),
-                server(51, 53, FuzzServerProtocol::Udp, false),
-                server(52, 53, FuzzServerProtocol::Udp, true),
-            ],
-            Some(3_000),
-            vec![
-                crafted_nxdomain(10, false, 0),
-                crafted_nxdomain(10, false, 0),
-                FuzzExchangeStep {
-                    advance_ms: 10,
-                    kind: FuzzExchangeStepKind::Timeout,
-                },
-            ],
-        );
-        assert_eq!(check_structured_exchange(case_c), Ok(()));
-
-        // Case D: RawResponse delivered after overall deadline expires must not
-        // corrupt fallback tracking.
-        let mut hdr = Header::new_query(0);
-        hdr.qr = true;
-        hdr.rd = true;
-        hdr.opcode = Opcode::Query;
-        hdr.rcode = Rcode::NxDomain;
-        let doh_nx_wire = encode_message(
-            &Message {
-                header: hdr,
-                questions: vec![Question {
-                    qname: Name::from_ascii("www.example.com.").unwrap(),
-                    qtype: RecordType::A,
-                    qclass: DnsClass::In,
-                    unicast_response: false,
-                }],
-                answers: Vec::new(),
-                authorities: Vec::new(),
-                additionals: Vec::new(),
-                edns: None,
-            },
-            WireMode::Unicast,
-        )
-        .unwrap();
-        let case_d = base_input(
-            vec![
-                server(50, 53, FuzzServerProtocol::Udp, false),
-                server(51, 443, FuzzServerProtocol::DoH, false),
-            ],
-            Some(100),
-            vec![
-                crafted_nxdomain(10, false, 0),
-                FuzzExchangeStep {
-                    advance_ms: 200,
-                    kind: FuzzExchangeStepKind::RawResponse {
-                        packet: doh_nx_wire,
-                        tcp_framed: false,
-                        forged_ip: false,
-                        wrong_transport: false,
-                    },
-                },
-            ],
-        );
-        assert_eq!(check_structured_exchange(case_d), Ok(()));
-    }
-
-    #[test]
-    fn is_negative_msg_treats_strict_ancestor_dname_as_positive() {
-        let qname = Name::from_ascii("www.example.test.").unwrap();
-        let make_msg = |owner: &str| {
-            let mut hdr = Header::new_query(1);
-            hdr.qr = true;
-            hdr.rd = true;
-            hdr.rcode = Rcode::NoError;
-            Message {
-                header: hdr,
-                questions: vec![Question {
-                    qname: qname.clone(),
-                    qtype: RecordType::A,
-                    qclass: DnsClass::In,
-                    unicast_response: false,
-                }],
-                answers: vec![Record::new(
-                    Name::from_ascii(owner).unwrap(),
-                    DnsClass::In,
-                    60,
-                    Rdata::Dname(Name::from_ascii("target.test.").unwrap()),
-                )],
-                authorities: Vec::new(),
-                additionals: Vec::new(),
-                edns: None,
-            }
-        };
-
-        assert!(
-            !is_negative_msg(
-                &make_msg("example.test."),
-                &qname,
-                RecordType::A,
-                DnsClass::In,
-            ),
-            "RFC 6672 strict-ancestor DNAME must be treated as positive"
-        );
-        assert!(
-            is_negative_msg(
-                &make_msg("www.example.test."),
-                &qname,
-                RecordType::A,
-                DnsClass::In,
-            ),
-            "DNAME at the exact qname must remain negative for qtype=A"
-        );
-        assert!(
-            is_negative_msg(
-                &make_msg("other.test."),
-                &qname,
-                RecordType::A,
-                DnsClass::In,
-            ),
-            "unrelated DNAME must remain negative"
-        );
-    }
-
-    #[test]
-    fn structured_and_raw_service_binding_fuzz_scenarios_pass_oracles() {
-        for cache_max_entries in [1, 2, 16] {
-            for (use_https, port, hops, add, loop_back, scenario) in [
-                (
-                    true,
-                    443,
-                    0,
-                    false,
-                    false,
-                    FuzzServiceBindingScenario::AliasChain,
-                ),
-                (
-                    true,
-                    8443,
-                    1,
-                    true,
-                    false,
-                    FuzzServiceBindingScenario::AliasChain,
-                ),
-                (
-                    false,
-                    53,
-                    8,
-                    false,
-                    false,
-                    FuzzServiceBindingScenario::AliasChain,
-                ),
-                (
-                    true,
-                    443,
-                    9,
-                    false,
-                    false,
-                    FuzzServiceBindingScenario::AliasChain,
-                ),
-                (
-                    true,
-                    443,
-                    2,
-                    true,
-                    false,
-                    FuzzServiceBindingScenario::AliasChain,
-                ),
-                (
-                    true,
-                    443,
-                    2,
-                    false,
-                    true,
-                    FuzzServiceBindingScenario::AliasChain,
-                ),
-                (
-                    true,
-                    443,
-                    3,
-                    false,
-                    false,
-                    FuzzServiceBindingScenario::MixedCnameAndAlias,
-                ),
-                (
-                    true,
-                    443,
-                    1,
-                    false,
-                    true,
-                    FuzzServiceBindingScenario::MixedCnameAndAlias,
-                ),
-                (
-                    true,
-                    443,
-                    2,
-                    false,
-                    true,
-                    FuzzServiceBindingScenario::MixedCnameAndAlias,
-                ),
-                (
-                    true,
-                    443,
-                    0,
-                    false,
-                    false,
-                    FuzzServiceBindingScenario::MixedAliasAndService,
-                ),
-                (
-                    true,
-                    443,
-                    0,
-                    false,
-                    false,
-                    FuzzServiceBindingScenario::AliasDotUnavailable,
-                ),
-                (
-                    true,
-                    443,
-                    0,
-                    true,
-                    false,
-                    FuzzServiceBindingScenario::NegativeCache,
-                ),
-                (
-                    true,
-                    443,
-                    0,
-                    false,
-                    false,
-                    FuzzServiceBindingScenario::NegativeCache,
-                ),
-                (
-                    true,
-                    443,
-                    0,
-                    true,
-                    false,
-                    FuzzServiceBindingScenario::MalformedAdditionalFallback,
-                ),
-                (
-                    true,
-                    443,
-                    0,
-                    true,
-                    false,
-                    FuzzServiceBindingScenario::SplitDnsRoute,
-                ),
-                (
-                    true,
-                    443,
-                    0,
-                    false,
-                    false,
-                    FuzzServiceBindingScenario::MalformedAnswerRejection,
-                ),
-            ] {
-                check_structured_service_binding(StructuredServiceBindingInput {
-                    seed: 0x9460_0002,
-                    use_https,
-                    port,
-                    alias_hops: hops,
-                    include_additionals: add,
-                    loop_back,
-                    trust_ad: add,
-                    no_aaaa: false,
-                    cache_max_entries,
-                    stale_grace_secs: 30,
-                    scenario,
-                })
-                .unwrap_or_else(|err| {
-                    panic!(
-                        "cache_max_entries={cache_max_entries} scenario={scenario:?} use_https={use_https} hops={hops} add={add} loop_back={loop_back} failed: {err}"
-                    )
-                });
-            }
-        }
-        assert!(has_unescaped_top_label("foo.onion.", "onion"));
-        assert!(!has_unescaped_top_label("foo\\.onion.", "onion"));
-        assert!(has_unescaped_top_label("foo\\\\.onion.", "onion"));
-        assert!(!has_unescaped_top_label("foo\\.localhost.", "localhost"));
-        check_raw_exchange_and_lookup(b"@svcb-alias\n\x00\x01\x02\x03")
-            .expect("raw service-binding fuzz harness should succeed");
-    }
-
-    #[test]
-    fn mdns_fuzz_harness_covers_all_scenarios_and_primitives() {
-        check_mdns_primitives(b"PRINTER.LOCAL.\x00\x05\xfe\x80\x00\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")
-            .expect("mdns primitives fuzz check should succeed");
-        for raw_scenario in 0u8..=8 {
-            let scenario = FuzzMdnsScenario::from_u8(raw_scenario);
-            check_structured_mdns(StructuredMdnsInput {
-                seed: 0x6762_0000 + u64::from(raw_scenario),
-                scenario,
-                host_variant: raw_scenario,
-                ttl_secs: if raw_scenario % 2 == 0 { 120 } else { 0 },
-                cache_flush: raw_scenario % 2 == 0,
-                flip_case: true,
-                scope_id: if raw_scenario % 3 == 0 { 0 } else { 22 },
-                nsec_in_authority: raw_scenario % 2 == 1,
-                include_nsec_bit: raw_scenario == 2,
-                include_cname_bit: raw_scenario == 3,
-                trust_ad: true,
-                no_aaaa: false,
-                use_endpoints: raw_scenario % 2 == 1,
-                advance_secs: if raw_scenario % 2 == 0 { 5 } else { 11 },
-            })
-            .unwrap_or_else(|err| panic!("structured mDNS scenario {scenario:?} failed: {err}"));
-        }
-    }
-}
-
 /// Scenario selector for [`check_structured_mdns`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FuzzMdnsScenario {
@@ -7360,4 +8429,509 @@ fn run_structured_mdns_lookup_scenario(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structured_exchange_doh_accepts_case_variant_qname_when_use_0x20_enabled() {
+        let input = StructuredExchangeInput {
+            rng_seed: 0x00D0_4020,
+            qname: "www.example.com.".to_owned(),
+            qtype: 1, // A
+            servers: vec![FuzzServerSpec {
+                addr: SocketAddr::from((Ipv4Addr::new(1, 1, 1, 1), 443)),
+                protocol: FuzzServerProtocol::DoH,
+                trust_negative_responses: true,
+                initial_health: FuzzServerHealth::Fresh,
+            }],
+            attempts: 1,
+            timeout_ms: 500,
+            rotate: false,
+            edns0: true,
+            use_vc: false,
+            trust_ad: false,
+            use_0x20: true,
+            dnssec_ok: false,
+            edns_udp_payload_size: 1232,
+            overall_deadline_ms: Some(2000),
+            steps: vec![FuzzExchangeStep {
+                advance_ms: 10,
+                kind: FuzzExchangeStepKind::CraftedResponse {
+                    rcode: FuzzRcode::NoError,
+                    tc: false,
+                    ad: false,
+                    with_edns: true,
+                    answer: FuzzExchangeAnswer::MatchingA(Ipv4Addr::new(93, 184, 216, 34)),
+                    with_enclosing_soa: false,
+                    txid_xor: 0,
+                    flip_0x20_case: true,
+                    tamper_qname: false,
+                    tamper_qtype: false,
+                    tamper_qclass: false,
+                    qr_false: false,
+                    tamper_opcode: false,
+                    forged_ip: false,
+                    forged_port: false,
+                    wrong_transport: false,
+                    compress: false,
+                },
+            }],
+        };
+
+        check_structured_exchange(input)
+            .expect("DoH structured exchange should accept case-variant QNAME when use_0x20=true");
+    }
+
+    #[test]
+    fn structured_exchange_tracks_encrypted_fallback_negative_upgrade() {
+        let crafted_nxdomain = |advance_ms: u64, tc: bool, txid_xor: u16| FuzzExchangeStep {
+            advance_ms,
+            kind: FuzzExchangeStepKind::CraftedResponse {
+                rcode: FuzzRcode::NxDomain,
+                tc,
+                ad: false,
+                with_edns: true,
+                answer: FuzzExchangeAnswer::Empty,
+                with_enclosing_soa: false,
+                txid_xor,
+                flip_0x20_case: false,
+                tamper_qname: false,
+                tamper_qtype: false,
+                tamper_qclass: false,
+                qr_false: false,
+                tamper_opcode: false,
+                forged_ip: false,
+                forged_port: false,
+                wrong_transport: false,
+                compress: false,
+            },
+        };
+        let server = |last_octet: u8, port: u16, protocol: FuzzServerProtocol, trust_negative| {
+            FuzzServerSpec {
+                addr: SocketAddr::from((Ipv4Addr::new(192, 0, 2, last_octet), port)),
+                protocol,
+                trust_negative_responses: trust_negative,
+                initial_health: FuzzServerHealth::Fresh,
+            }
+        };
+        let base_input =
+            |servers: Vec<FuzzServerSpec>,
+             overall_deadline_ms: Option<u64>,
+             steps: Vec<FuzzExchangeStep>| StructuredExchangeInput {
+                rng_seed: 0x00FA_11BA,
+                qname: "www.example.com.".to_owned(),
+                qtype: 1, // A
+                servers,
+                attempts: 1,
+                timeout_ms: 500,
+                rotate: false,
+                edns0: true,
+                use_vc: false,
+                trust_ad: false,
+                use_0x20: true,
+                dnssec_ok: false,
+                edns_udp_payload_size: 1232,
+                overall_deadline_ms,
+                steps,
+            };
+
+        // Case A: UDP untrusted negative upgraded to DoH untrusted negative,
+        // then server 2 times out.
+        let case_a = base_input(
+            vec![
+                server(50, 53, FuzzServerProtocol::Udp, false),
+                server(51, 443, FuzzServerProtocol::DoH, false),
+                server(52, 53, FuzzServerProtocol::Udp, true),
+            ],
+            Some(3_000),
+            vec![
+                crafted_nxdomain(10, false, 0),
+                crafted_nxdomain(10, false, 0),
+                FuzzExchangeStep {
+                    advance_ms: 10,
+                    kind: FuzzExchangeStepKind::Timeout,
+                },
+            ],
+        );
+        assert_eq!(check_structured_exchange(case_a), Ok(()));
+
+        // Case B1: UDP untrusted negative upgraded to DoT untrusted negative,
+        // then server 2 (DoT) triggers stream wire mismatch.
+        let case_b1 = base_input(
+            vec![
+                server(50, 53, FuzzServerProtocol::Udp, false),
+                server(51, 853, FuzzServerProtocol::DoT, false),
+                server(52, 853, FuzzServerProtocol::DoT, true),
+            ],
+            Some(3_000),
+            vec![
+                crafted_nxdomain(10, false, 0),
+                crafted_nxdomain(10, false, 0),
+                crafted_nxdomain(10, false, 1),
+            ],
+        );
+        assert_eq!(check_structured_exchange(case_b1), Ok(()));
+
+        // Case B2: UDP untrusted negative upgraded to DoT untrusted negative,
+        // then server 2 (DoT) returns TC=1 over stream.
+        let case_b2 = base_input(
+            vec![
+                server(50, 53, FuzzServerProtocol::Udp, false),
+                server(51, 853, FuzzServerProtocol::DoT, false),
+                server(52, 853, FuzzServerProtocol::DoT, true),
+            ],
+            Some(3_000),
+            vec![
+                crafted_nxdomain(10, false, 0),
+                crafted_nxdomain(10, false, 0),
+                crafted_nxdomain(10, true, 0),
+            ],
+        );
+        assert_eq!(check_structured_exchange(case_b2), Ok(()));
+
+        // Case C: Encrypted-first untrusted negative must not downgrade to a
+        // subsequent plaintext untrusted negative.
+        let case_c = base_input(
+            vec![
+                server(50, 443, FuzzServerProtocol::DoH, false),
+                server(51, 53, FuzzServerProtocol::Udp, false),
+                server(52, 53, FuzzServerProtocol::Udp, true),
+            ],
+            Some(3_000),
+            vec![
+                crafted_nxdomain(10, false, 0),
+                crafted_nxdomain(10, false, 0),
+                FuzzExchangeStep {
+                    advance_ms: 10,
+                    kind: FuzzExchangeStepKind::Timeout,
+                },
+            ],
+        );
+        assert_eq!(check_structured_exchange(case_c), Ok(()));
+
+        // Case D: RawResponse delivered after overall deadline expires must not
+        // corrupt fallback tracking.
+        let mut hdr = Header::new_query(0);
+        hdr.qr = true;
+        hdr.rd = true;
+        hdr.opcode = Opcode::Query;
+        hdr.rcode = Rcode::NxDomain;
+        let doh_nx_wire = encode_message(
+            &Message {
+                header: hdr,
+                questions: vec![Question {
+                    qname: Name::from_ascii("www.example.com.").unwrap(),
+                    qtype: RecordType::A,
+                    qclass: DnsClass::In,
+                    unicast_response: false,
+                }],
+                answers: Vec::new(),
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
+            },
+            WireMode::Unicast,
+        )
+        .unwrap();
+        let case_d = base_input(
+            vec![
+                server(50, 53, FuzzServerProtocol::Udp, false),
+                server(51, 443, FuzzServerProtocol::DoH, false),
+            ],
+            Some(100),
+            vec![
+                crafted_nxdomain(10, false, 0),
+                FuzzExchangeStep {
+                    advance_ms: 200,
+                    kind: FuzzExchangeStepKind::RawResponse {
+                        packet: doh_nx_wire,
+                        tcp_framed: false,
+                        forged_ip: false,
+                        wrong_transport: false,
+                    },
+                },
+            ],
+        );
+        assert_eq!(check_structured_exchange(case_d), Ok(()));
+    }
+
+    #[test]
+    fn is_negative_msg_treats_strict_ancestor_dname_as_positive() {
+        let qname = Name::from_ascii("www.example.test.").unwrap();
+        let make_msg = |owner: &str| {
+            let mut hdr = Header::new_query(1);
+            hdr.qr = true;
+            hdr.rd = true;
+            hdr.rcode = Rcode::NoError;
+            Message {
+                header: hdr,
+                questions: vec![Question {
+                    qname: qname.clone(),
+                    qtype: RecordType::A,
+                    qclass: DnsClass::In,
+                    unicast_response: false,
+                }],
+                answers: vec![Record::new(
+                    Name::from_ascii(owner).unwrap(),
+                    DnsClass::In,
+                    60,
+                    Rdata::Dname(Name::from_ascii("target.test.").unwrap()),
+                )],
+                authorities: Vec::new(),
+                additionals: Vec::new(),
+                edns: None,
+            }
+        };
+
+        assert!(
+            !is_negative_msg(
+                &make_msg("example.test."),
+                &qname,
+                RecordType::A,
+                DnsClass::In,
+            ),
+            "RFC 6672 strict-ancestor DNAME must be treated as positive"
+        );
+        assert!(
+            is_negative_msg(
+                &make_msg("www.example.test."),
+                &qname,
+                RecordType::A,
+                DnsClass::In,
+            ),
+            "DNAME at the exact qname must remain negative for qtype=A"
+        );
+        assert!(
+            is_negative_msg(
+                &make_msg("other.test."),
+                &qname,
+                RecordType::A,
+                DnsClass::In,
+            ),
+            "unrelated DNAME must remain negative"
+        );
+    }
+
+    #[test]
+    fn structured_and_raw_service_binding_fuzz_scenarios_pass_oracles() {
+        for cache_max_entries in [1, 2, 16] {
+            for (use_https, port, hops, add, loop_back, scenario) in [
+                (
+                    true,
+                    443,
+                    0,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::AliasChain,
+                ),
+                (
+                    true,
+                    8443,
+                    1,
+                    true,
+                    false,
+                    FuzzServiceBindingScenario::AliasChain,
+                ),
+                (
+                    false,
+                    53,
+                    8,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::AliasChain,
+                ),
+                (
+                    true,
+                    443,
+                    9,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::AliasChain,
+                ),
+                (
+                    true,
+                    443,
+                    2,
+                    true,
+                    false,
+                    FuzzServiceBindingScenario::AliasChain,
+                ),
+                (
+                    true,
+                    443,
+                    2,
+                    false,
+                    true,
+                    FuzzServiceBindingScenario::AliasChain,
+                ),
+                (
+                    true,
+                    443,
+                    3,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::MixedCnameAndAlias,
+                ),
+                (
+                    true,
+                    443,
+                    1,
+                    false,
+                    true,
+                    FuzzServiceBindingScenario::MixedCnameAndAlias,
+                ),
+                (
+                    true,
+                    443,
+                    2,
+                    false,
+                    true,
+                    FuzzServiceBindingScenario::MixedCnameAndAlias,
+                ),
+                (
+                    true,
+                    443,
+                    0,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::MixedAliasAndService,
+                ),
+                (
+                    true,
+                    443,
+                    0,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::AliasDotUnavailable,
+                ),
+                (
+                    true,
+                    443,
+                    0,
+                    true,
+                    false,
+                    FuzzServiceBindingScenario::NegativeCache,
+                ),
+                (
+                    true,
+                    443,
+                    0,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::NegativeCache,
+                ),
+                (
+                    true,
+                    443,
+                    0,
+                    true,
+                    false,
+                    FuzzServiceBindingScenario::MalformedAdditionalFallback,
+                ),
+                (
+                    true,
+                    443,
+                    0,
+                    true,
+                    false,
+                    FuzzServiceBindingScenario::SplitDnsRoute,
+                ),
+                (
+                    true,
+                    443,
+                    0,
+                    false,
+                    false,
+                    FuzzServiceBindingScenario::MalformedAnswerRejection,
+                ),
+            ] {
+                check_structured_service_binding(StructuredServiceBindingInput {
+                    seed: 0x9460_0002,
+                    use_https,
+                    port,
+                    alias_hops: hops,
+                    include_additionals: add,
+                    loop_back,
+                    trust_ad: add,
+                    no_aaaa: false,
+                    cache_max_entries,
+                    stale_grace_secs: 30,
+                    scenario,
+                })
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "cache_max_entries={cache_max_entries} scenario={scenario:?} use_https={use_https} hops={hops} add={add} loop_back={loop_back} failed: {err}"
+                    )
+                });
+            }
+        }
+        assert!(has_unescaped_top_label("foo.onion.", "onion"));
+        assert!(!has_unescaped_top_label("foo\\.onion.", "onion"));
+        assert!(has_unescaped_top_label("foo\\\\.onion.", "onion"));
+        assert!(!has_unescaped_top_label("foo\\.localhost.", "localhost"));
+        check_raw_exchange_and_lookup(b"@svcb-alias\n\x00\x01\x02\x03")
+            .expect("raw service-binding fuzz harness should succeed");
+    }
+
+    #[test]
+    fn mdns_fuzz_harness_covers_all_scenarios_and_primitives() {
+        check_mdns_primitives(b"PRINTER.LOCAL.\x00\x05\xfe\x80\x00\x07\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")
+            .expect("mdns primitives fuzz check should succeed");
+        for raw_scenario in 0u8..=8 {
+            let scenario = FuzzMdnsScenario::from_u8(raw_scenario);
+            check_structured_mdns(StructuredMdnsInput {
+                seed: 0x6762_0000 + u64::from(raw_scenario),
+                scenario,
+                host_variant: raw_scenario,
+                ttl_secs: if raw_scenario % 2 == 0 { 120 } else { 0 },
+                cache_flush: raw_scenario % 2 == 0,
+                flip_case: true,
+                scope_id: if raw_scenario % 3 == 0 { 0 } else { 22 },
+                nsec_in_authority: raw_scenario % 2 == 1,
+                include_nsec_bit: raw_scenario == 2,
+                include_cname_bit: raw_scenario == 3,
+                trust_ad: true,
+                no_aaaa: false,
+                use_endpoints: raw_scenario % 2 == 1,
+                advance_secs: if raw_scenario % 2 == 0 { 5 } else { 11 },
+            })
+            .unwrap_or_else(|err| panic!("structured mDNS scenario {scenario:?} failed: {err}"));
+        }
+    }
+
+    #[test]
+    fn service_binding_deep_scenarios_cover_all_variants() {
+        for raw in 8u8..=15 {
+            let scenario = FuzzServiceBindingScenario::from_u8(raw);
+            for (use_https, include_additionals, loop_back, trust_ad, no_aaaa, cache_max_entries) in [
+                (true, true, false, true, false, 16),
+                (false, false, true, false, true, 0),
+                (true, false, false, false, false, 8),
+            ] {
+                for alias_hops in 0u8..=5 {
+                    check_structured_service_binding(StructuredServiceBindingInput {
+                        seed: 0x9460_1000 + u64::from(raw) * 16 + u64::from(alias_hops),
+                        use_https,
+                        port: if use_https { 443 } else { 53 },
+                        alias_hops,
+                        include_additionals,
+                        loop_back,
+                        trust_ad,
+                        no_aaaa,
+                        cache_max_entries,
+                        stale_grace_secs: 30,
+                        scenario,
+                    })
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "deep service_binding scenario={scenario:?} hops={alias_hops} https={use_https} add={include_additionals} loop={loop_back} cache={cache_max_entries} failed: {err}"
+                        )
+                    });
+                }
+            }
+        }
+    }
 }

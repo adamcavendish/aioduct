@@ -538,9 +538,7 @@ struct DrivenOutcome {
 enum ReplyAction {
     Udp(Vec<u8>),
     Doh { packet: Vec<u8>, age_secs: u32 },
-    Mdns { packet: Vec<u8>, scope_id: u32 },
     Error(DnsError),
-    Timeout,
 }
 
 fn run_lookup_loop<F>(
@@ -712,21 +710,6 @@ where
                         wall_now,
                     );
                 }
-                ReplyAction::Mdns { packet, scope_id } => {
-                    machine.handle_event(
-                        LookupEvent::ExchangeMdnsResponse {
-                            id,
-                            from: server.addr,
-                            scope_id,
-                            packet: &packet,
-                            now: LookupTime::same(now),
-                        },
-                        cache,
-                        tracker,
-                        rng,
-                        wall_now,
-                    );
-                }
                 ReplyAction::Error(error) => {
                     machine.handle_event(
                         LookupEvent::ExchangeTransportError {
@@ -734,19 +717,6 @@ where
                             server: server.addr,
                             transport: transport.kind(),
                             error,
-                            now: LookupTime::same(now),
-                        },
-                        cache,
-                        tracker,
-                        rng,
-                        wall_now,
-                    );
-                }
-                ReplyAction::Timeout => {
-                    now = deadline.max(now);
-                    machine.handle_event(
-                        LookupEvent::ExchangeTimeout {
-                            id,
                             now: LookupTime::same(now),
                         },
                         cache,
