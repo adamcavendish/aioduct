@@ -25,6 +25,74 @@ const DEFAULT_REQUIRED_SUITES: &[&str] = &[
     "transport",
 ];
 const CONTRACT_SEGMENT: &str = "contract";
+const MAX_SAMPLE_TESTS_IN_VIOLATION: usize = 5;
+
+/// Runnable tests intentionally gated on `all(feature = "tokio", feature = "smol", feature = "compio")`
+/// (multi-runtime coexistence tests, not Tokio-only bias).
+const MULTI_RUNTIME_COEXISTENCE_TESTS: &[(&str, &str)] = &[
+    (
+        "aioduct (lib)::bandwidth",
+        "bandwidth::body::tests::system_bandwidth_limiter_shares_budget_across_production_runtimes",
+    ),
+    (
+        "aioduct (lib)::throttle",
+        "throttle::tests::system_rate_limiter_shares_budget_across_production_runtimes",
+    ),
+];
+
+/// Per-bucket ceiling of runnable non-contract tests present in the full multi-runtime
+/// `ring` profile that do not run in either isolated `smol` or isolated `compio`.
+///
+/// Any bucket omitted here has an implicit budget of `0`. Lower entries as unit tests
+/// become runtime-agnostic (`FakeRuntime`/Sans-IO) and integration tests move into
+/// cross-runtime `contract::` suites; never raise these ceilings without justification.
+const TOKIO_EXCLUSIVE_TEST_BUDGET: &[(&str, usize)] = &[
+    ("aioduct (lib)::alt_svc", 2),
+    ("aioduct (lib)::bandwidth", 4),
+    ("aioduct (lib)::blocking", 27),
+    ("aioduct (lib)::cache", 2),
+    ("aioduct (lib)::chunk_download", 5),
+    ("aioduct (lib)::client", 223),
+    ("aioduct (lib)::connector", 4),
+    ("aioduct (lib)::decompress", 24),
+    ("aioduct (lib)::dns", 7),
+    ("aioduct (lib)::error", 6),
+    ("aioduct (lib)::forward", 19),
+    ("aioduct (lib)::h3_transport", 133),
+    ("aioduct (lib)::happy_eyeballs", 16),
+    ("aioduct (lib)::hsts", 1),
+    ("aioduct (lib)::message_framing", 1),
+    ("aioduct (lib)::mode", 1),
+    ("aioduct (lib)::multipart", 16),
+    ("aioduct (lib)::pool", 287),
+    ("aioduct (lib)::quic", 2),
+    ("aioduct (lib)::request", 59),
+    ("aioduct (lib)::response", 3),
+    ("aioduct (lib)::runtime", 75),
+    ("aioduct (lib)::throttle", 3),
+    ("aioduct (lib)::tls", 131),
+    ("aioduct (lib)::traits", 2),
+    ("aioduct (lib)::upgrade", 8),
+    ("aioduct (lib)::wasmtime", 10),
+    ("aioduct::basic_requests", 105),
+    ("aioduct::cache", 16),
+    ("aioduct::conn_lifecycle", 40),
+    ("aioduct::decompression", 31),
+    ("aioduct::dns", 6),
+    ("aioduct::forwarding", 170),
+    ("aioduct::h3_integration", 166),
+    ("aioduct::headers", 61),
+    ("aioduct::http1", 13),
+    ("aioduct::observability", 71),
+    ("aioduct::protocol_semantics", 39),
+    ("aioduct::proxy", 70),
+    ("aioduct::redirects", 34),
+    ("aioduct::retry", 71),
+    ("aioduct::streaming", 36),
+    ("aioduct::timeouts", 33),
+    ("aioduct::tls", 81),
+    ("aioduct::transport", 29),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Runtime {
@@ -311,6 +379,9 @@ struct CliArgs {
     write_json_path: Option<PathBuf>,
     baseline_features_csv: Option<String>,
     baseline_json_path: Option<PathBuf>,
+    isolated_json_paths: Vec<PathBuf>,
+    check_tokio_budget: bool,
+    print_tokio_budget: bool,
     required_suites: Vec<String>,
     show_help: bool,
 }
@@ -349,7 +420,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
 
     if let Some(baseline_features_csv) = cli.baseline_features_csv.as_deref() {
         let baseline_config = CheckConfig {
-            package: cli.package,
+            package: cli.package.clone(),
             features: resolve_features(baseline_features_csv),
             required_suites,
         };
@@ -376,13 +447,72 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<(), String> {
             summary.groups,
             compared
         );
-    } else {
+    } else if !cli.check_tokio_budget && !cli.print_tokio_budget {
         println!(
             "verified {} contract tests across [{}] ({} groups)",
             summary.total_contract_tests,
             join_runtimes(&summary.runtimes),
             summary.groups
         );
+    }
+
+    if cli.check_tokio_budget || cli.print_tokio_budget {
+        let mut isolated_lists = Vec::with_capacity(cli.isolated_json_paths.len());
+        for path in &cli.isolated_json_paths {
+            let raw = fs::read_to_string(path)
+                .map_err(|err| format!("failed to read `{}`: {err}", path.display()))?;
+            let parsed: NextestList = serde_json::from_str(&raw).map_err(|err| {
+                format!(
+                    "failed to parse isolated nextest discovery JSON `{}`: {err}",
+                    path.display()
+                )
+            })?;
+            isolated_lists.push(parsed);
+        }
+
+        let isolated_refs: Vec<&NextestList> = isolated_lists.iter().collect();
+
+        if cli.print_tokio_budget {
+            let report = collect_tokio_exclusive_tests(
+                &list,
+                &config,
+                &isolated_refs,
+                MULTI_RUNTIME_COEXISTENCE_TESTS,
+            )
+            .map_err(format_violations)?;
+            let total: usize = report.values().map(BTreeSet::len).sum();
+            for (bucket, tests) in &report {
+                println!("    (\"{bucket}\", {}),", tests.len());
+            }
+            println!(
+                "// total: {total} Tokio-exclusive non-contract tests across {} buckets",
+                report.len()
+            );
+        } else {
+            let budget_summary = verify_tokio_exclusive_budget(
+                &list,
+                &config,
+                &isolated_refs,
+                TOKIO_EXCLUSIVE_TEST_BUDGET,
+                MULTI_RUNTIME_COEXISTENCE_TESTS,
+            )
+            .map_err(format_violations)?;
+            for opportunity in &budget_summary.ratchet_opportunities {
+                println!(
+                    "ratchet opportunity: {} has {}/{} Tokio-exclusive non-contract tests (-{})",
+                    opportunity.bucket,
+                    opportunity.actual,
+                    opportunity.budget,
+                    opportunity.budget - opportunity.actual
+                );
+            }
+            println!(
+                "verified Tokio-exclusive non-contract test budget: {}/{} across {} bucket(s)",
+                budget_summary.total_actual,
+                budget_summary.total_budget,
+                budget_summary.active_buckets
+            );
+        }
     }
 
     Ok(())
@@ -395,6 +525,9 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<CliArgs, String> 
     let mut write_json_path = None;
     let mut baseline_features_csv = None;
     let mut baseline_json_path = None;
+    let mut isolated_json_paths = Vec::new();
+    let mut check_tokio_budget = false;
+    let mut print_tokio_budget = false;
     let mut required_suites = Vec::new();
 
     while let Some(arg) = args.next() {
@@ -407,6 +540,9 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<CliArgs, String> 
                     write_json_path: None,
                     baseline_features_csv: None,
                     baseline_json_path: None,
+                    isolated_json_paths,
+                    check_tokio_budget: false,
+                    print_tokio_budget: false,
                     required_suites,
                     show_help: true,
                 });
@@ -429,6 +565,15 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<CliArgs, String> 
             "--baseline-json" => {
                 baseline_json_path = Some(PathBuf::from(next_value(&mut args, &arg)?));
             }
+            "--isolated-json" => {
+                isolated_json_paths.push(PathBuf::from(next_value(&mut args, &arg)?));
+            }
+            "--check-tokio-budget" => {
+                check_tokio_budget = true;
+            }
+            "--print-tokio-budget" => {
+                print_tokio_budget = true;
+            }
             "--require-suite" => {
                 required_suites.push(next_value(&mut args, &arg)?);
             }
@@ -446,6 +591,23 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<CliArgs, String> 
     if baseline_json_path.is_some() && baseline_features_csv.is_none() {
         return Err("`--baseline-json` requires `--baseline-features <csv>`".to_owned());
     }
+    if check_tokio_budget && print_tokio_budget {
+        return Err(
+            "`--check-tokio-budget` and `--print-tokio-budget` are mutually exclusive".to_owned(),
+        );
+    }
+    if (check_tokio_budget || print_tokio_budget) && isolated_json_paths.is_empty() {
+        return Err(
+            "`--check-tokio-budget` / `--print-tokio-budget` require `--isolated-json <PATH>`"
+                .to_owned(),
+        );
+    }
+    if !isolated_json_paths.is_empty() && !check_tokio_budget && !print_tokio_budget {
+        return Err(
+            "`--isolated-json` requires `--check-tokio-budget` or `--print-tokio-budget`"
+                .to_owned(),
+        );
+    }
 
     Ok(CliArgs {
         package,
@@ -454,6 +616,9 @@ fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<CliArgs, String> 
         write_json_path,
         baseline_features_csv,
         baseline_json_path,
+        isolated_json_paths,
+        check_tokio_budget,
+        print_tokio_budget,
         required_suites,
         show_help: false,
     })
@@ -480,6 +645,9 @@ Options:
       --write-json <PATH>          Write collected `cargo nextest list` JSON to file
       --baseline-features <CSV>    Compare enabled runtime/capability groups against a baseline feature set
       --baseline-json <PATH>       Read baseline `cargo nextest list` JSON from file
+      --check-tokio-budget         Enforce per-bucket ceilings on Tokio-exclusive non-contract tests
+      --print-tokio-budget         Print current Tokio-exclusive non-contract test counts by bucket
+      --isolated-json <PATH>       Isolated non-tokio nextest discovery JSON (repeatable; for budget checks)
       --require-suite <BINARY>     Require core contract tests in this suite (repeatable)
   -h, --help                       Show this help message"
     );
@@ -957,6 +1125,250 @@ fn verify_against_baseline(
 
     if violations.is_empty() {
         Ok(compared_groups)
+    } else {
+        Err(violations)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RatchetOpportunity {
+    bucket: String,
+    actual: usize,
+    budget: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct TokioBudgetSummary {
+    total_actual: usize,
+    total_budget: usize,
+    active_buckets: usize,
+    ratchet_opportunities: Vec<RatchetOpportunity>,
+}
+
+fn budget_bucket_and_name<'a>(
+    config: &CheckConfig,
+    suite_key: &str,
+    test_name: &'a str,
+) -> (String, &'a str) {
+    if suite_key == config.package {
+        return match test_name.split_once("::") {
+            Some((module, _)) => (format!("{} (lib)::{module}", config.package), test_name),
+            None => (format!("{} (lib)", config.package), test_name),
+        };
+    }
+    if config.is_bundled_binary(suite_key)
+        && let Some((module_suite, rest)) = test_name.split_once("::")
+    {
+        return (config.suite_key(module_suite), rest);
+    }
+    (suite_key.to_owned(), test_name)
+}
+
+fn collect_runnable_non_contract_tests(
+    list: &NextestList,
+    config: &CheckConfig,
+) -> (BTreeMap<String, BTreeSet<String>>, BTreeSet<Runtime>) {
+    let mut non_contract: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut contract_runtimes = BTreeSet::new();
+
+    for (suite_key, suite) in &list.rust_suites {
+        if !config.belongs_to_package(suite_key) {
+            continue;
+        }
+        let bundled = config.is_bundled_binary(suite_key);
+        for (test_name, testcase) in &suite.testcases {
+            if testcase.ignored || testcase.filter_match.status != "matches" {
+                continue;
+            }
+            let scoped_for_contract = if bundled {
+                match test_name.split_once("::") {
+                    Some((_, rest)) => rest,
+                    None => test_name.as_str(),
+                }
+            } else {
+                test_name.as_str()
+            };
+            match parse_contract_path(scoped_for_contract) {
+                Ok(Some(path)) => {
+                    contract_runtimes.insert(path.runtime);
+                }
+                Ok(None) => {
+                    let (bucket, scoped_name) =
+                        budget_bucket_and_name(config, suite_key, test_name);
+                    non_contract
+                        .entry(bucket)
+                        .or_default()
+                        .insert(scoped_name.to_owned());
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    (non_contract, contract_runtimes)
+}
+
+fn collect_tokio_exclusive_tests(
+    baseline: &NextestList,
+    baseline_config: &CheckConfig,
+    isolated_lists: &[&NextestList],
+    coexistence_allowlist: &[(&str, &str)],
+) -> Result<BTreeMap<String, BTreeSet<String>>, Vec<String>> {
+    let mut violations = Vec::new();
+    let enabled = baseline_config.enabled_runtimes();
+    if enabled != Runtime::ALL {
+        violations.push(format!(
+            "Tokio-exclusive budget baseline must enable all three runtimes [tokio, smol, compio], got [{}]",
+            join_runtimes(&enabled)
+        ));
+    }
+
+    let (baseline_non_contract, _) = collect_runnable_non_contract_tests(baseline, baseline_config);
+
+    let mut covered_by_isolated: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut covered_runtimes = BTreeSet::new();
+
+    for (index, isolated) in isolated_lists.iter().enumerate() {
+        let (non_contract, runtimes) =
+            collect_runnable_non_contract_tests(isolated, baseline_config);
+        if runtimes.contains(&Runtime::Tokio) {
+            violations.push(format!(
+                "isolated discovery JSON #{} must not contain `tokio` contract tests",
+                index + 1
+            ));
+        }
+        covered_runtimes.extend(runtimes);
+        for (bucket, tests) in non_contract {
+            covered_by_isolated.entry(bucket).or_default().extend(tests);
+        }
+    }
+
+    for required in [Runtime::Smol, Runtime::Compio] {
+        if !covered_runtimes.contains(&required) {
+            violations.push(format!(
+                "Tokio-exclusive budget check requires an isolated discovery JSON covering `{required}`"
+            ));
+        }
+    }
+
+    let mut coexistence_by_bucket: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for &(bucket, test_name) in coexistence_allowlist {
+        let present = baseline_non_contract
+            .get(bucket)
+            .is_some_and(|tests| tests.contains(test_name));
+        if !present {
+            violations.push(format!(
+                "stale coexistence allowlist entry `{bucket}::{test_name}` was not found in baseline"
+            ));
+        }
+        coexistence_by_bucket
+            .entry(bucket)
+            .or_default()
+            .insert(test_name);
+    }
+
+    if !violations.is_empty() {
+        return Err(violations);
+    }
+
+    let mut tokio_exclusive = BTreeMap::new();
+    for (bucket, tests) in baseline_non_contract {
+        let isolated = covered_by_isolated.get(&bucket);
+        let coexistence = coexistence_by_bucket.get(bucket.as_str());
+        let exclusive: BTreeSet<String> = tests
+            .into_iter()
+            .filter(|name| {
+                !isolated.is_some_and(|set| set.contains(name))
+                    && !coexistence.is_some_and(|set| set.contains(name.as_str()))
+            })
+            .collect();
+        if !exclusive.is_empty() {
+            tokio_exclusive.insert(bucket, exclusive);
+        }
+    }
+
+    Ok(tokio_exclusive)
+}
+
+fn verify_tokio_exclusive_budget(
+    baseline: &NextestList,
+    baseline_config: &CheckConfig,
+    isolated_lists: &[&NextestList],
+    budgets: &[(&str, usize)],
+    coexistence_allowlist: &[(&str, &str)],
+) -> Result<TokioBudgetSummary, Vec<String>> {
+    let tokio_exclusive = collect_tokio_exclusive_tests(
+        baseline,
+        baseline_config,
+        isolated_lists,
+        coexistence_allowlist,
+    )?;
+
+    let mut violations = Vec::new();
+    let mut budget_map: BTreeMap<&str, usize> = BTreeMap::new();
+    for &(bucket, limit) in budgets {
+        if budget_map.insert(bucket, limit).is_some() {
+            violations.push(format!(
+                "duplicate Tokio-exclusive budget entry for `{bucket}`"
+            ));
+        }
+    }
+
+    let mut total_actual = 0usize;
+    let mut total_budget = 0usize;
+    let mut ratchet_opportunities = Vec::new();
+
+    for (bucket, tests) in &tokio_exclusive {
+        let actual = tests.len();
+        total_actual += actual;
+        let budget = budget_map.get(bucket.as_str()).copied().unwrap_or(0);
+        if actual > budget {
+            let mut sample: Vec<&str> = tests
+                .iter()
+                .take(MAX_SAMPLE_TESTS_IN_VIOLATION)
+                .map(String::as_str)
+                .collect();
+            let suffix = if actual > sample.len() {
+                format!(" (+{} more)", actual - sample.len())
+            } else {
+                String::new()
+            };
+            let samples = if sample.is_empty() {
+                String::new()
+            } else {
+                sample.sort_unstable();
+                format!("; examples: [{}{suffix}]", sample.join(", "))
+            };
+            violations.push(format!(
+                "{bucket}: {actual} Tokio-exclusive non-contract test(s) exceed budget {budget} (+{}); prefer cross-runtime `contract::` or runtime-agnostic tests{samples}",
+                actual - budget
+            ));
+        } else if actual < budget {
+            ratchet_opportunities.push(RatchetOpportunity {
+                bucket: bucket.clone(),
+                actual,
+                budget,
+            });
+        }
+    }
+
+    for &(bucket, limit) in budgets {
+        total_budget += limit;
+        let actual = tokio_exclusive.get(bucket).map_or(0, BTreeSet::len);
+        if limit > 0 && actual == 0 {
+            violations.push(format!(
+                "{bucket}: stale Tokio-exclusive budget ({limit}) while 0 Tokio-exclusive tests remain; remove this entry to lock in 0"
+            ));
+        }
+    }
+
+    if violations.is_empty() {
+        Ok(TokioBudgetSummary {
+            total_actual,
+            total_budget,
+            active_buckets: tokio_exclusive.len(),
+            ratchet_opportunities,
+        })
     } else {
         Err(violations)
     }
@@ -1882,6 +2294,203 @@ mod tests {
                 "missing isolated runtime integration suite `aioduct::smol_integration`"
             )),
             "unexpected violations: {violations:?}"
+        );
+    }
+
+    #[test]
+    fn verifies_tokio_exclusive_budget_ratchet_and_guardrails() {
+        let baseline_config = all_runtimes_config();
+        let baseline = NextestList {
+            rust_suites: BTreeMap::from([
+                (
+                    "aioduct".to_owned(),
+                    suite(&[
+                        ("pool::tests::shared_unit", false),
+                        ("pool::tests::tokio_only_one", false),
+                        ("pool::tests::tokio_only_two", false),
+                        ("bandwidth::body::tests::coexist_all_three", false),
+                    ]),
+                ),
+                (
+                    "aioduct::integration_client".to_owned(),
+                    suite(&[
+                        (
+                            "basic_requests::multi_runtime::contract::tokio::core::get",
+                            false,
+                        ),
+                        (
+                            "basic_requests::multi_runtime::contract::smol::core::get",
+                            false,
+                        ),
+                        (
+                            "basic_requests::multi_runtime::contract::compio::core::get",
+                            false,
+                        ),
+                        ("basic_requests::tokio_cases::tokio_only_case", false),
+                        ("basic_requests::shared_non_contract", false),
+                    ]),
+                ),
+            ]),
+        };
+
+        let smol_isolated = NextestList {
+            rust_suites: BTreeMap::from([
+                (
+                    "aioduct".to_owned(),
+                    suite(&[("pool::tests::shared_unit", false)]),
+                ),
+                (
+                    "aioduct::integration_client".to_owned(),
+                    suite(&[
+                        (
+                            "basic_requests::multi_runtime::contract::smol::core::get",
+                            false,
+                        ),
+                        ("basic_requests::shared_non_contract", false),
+                    ]),
+                ),
+            ]),
+        };
+        let compio_isolated = NextestList {
+            rust_suites: BTreeMap::from([
+                (
+                    "aioduct".to_owned(),
+                    suite(&[("pool::tests::shared_unit", false)]),
+                ),
+                (
+                    "aioduct::integration_client".to_owned(),
+                    suite(&[
+                        (
+                            "basic_requests::multi_runtime::contract::compio::core::get",
+                            false,
+                        ),
+                        ("basic_requests::shared_non_contract", false),
+                    ]),
+                ),
+            ]),
+        };
+        let coexistence = &[(
+            "aioduct (lib)::bandwidth",
+            "bandwidth::body::tests::coexist_all_three",
+        )];
+
+        // Exact budget passes cleanly with zero ratchet opportunities.
+        let summary = verify_tokio_exclusive_budget(
+            &baseline,
+            &baseline_config,
+            &[&smol_isolated, &compio_isolated],
+            &[("aioduct (lib)::pool", 2), ("aioduct::basic_requests", 1)],
+            coexistence,
+        )
+        .unwrap();
+        assert_eq!(summary.total_actual, 3);
+        assert_eq!(summary.total_budget, 3);
+        assert_eq!(summary.active_buckets, 2);
+        assert!(summary.ratchet_opportunities.is_empty());
+
+        // Exceeding a bucket's budget fails with sample test names.
+        let exceeded = verify_tokio_exclusive_budget(
+            &baseline,
+            &baseline_config,
+            &[&smol_isolated, &compio_isolated],
+            &[("aioduct (lib)::pool", 1), ("aioduct::basic_requests", 1)],
+            coexistence,
+        )
+        .unwrap_err();
+        assert!(
+            exceeded
+                .iter()
+                .any(|msg| msg.contains("aioduct (lib)::pool")
+                    && msg.contains("exceed budget 1 (+1)")
+                    && msg.contains("pool::tests::tokio_only_one")),
+            "unexpected violations: {exceeded:?}"
+        );
+
+        // An unlisted bucket has an implicit budget of 0 and fails immediately.
+        let unlisted = verify_tokio_exclusive_budget(
+            &baseline,
+            &baseline_config,
+            &[&smol_isolated, &compio_isolated],
+            &[("aioduct (lib)::pool", 2)],
+            coexistence,
+        )
+        .unwrap_err();
+        assert!(
+            unlisted
+                .iter()
+                .any(|msg| msg.contains("aioduct::basic_requests")
+                    && msg.contains("exceed budget 0 (+1)")),
+            "unexpected violations: {unlisted:?}"
+        );
+
+        // A stale non-zero budget when 0 Tokio-exclusive tests remain fails.
+        let stale = verify_tokio_exclusive_budget(
+            &baseline,
+            &baseline_config,
+            &[&smol_isolated, &compio_isolated],
+            &[
+                ("aioduct (lib)::pool", 2),
+                ("aioduct::basic_requests", 1),
+                ("aioduct::h3_integration", 5),
+            ],
+            coexistence,
+        )
+        .unwrap_err();
+        assert!(
+            stale
+                .iter()
+                .any(|msg| msg.contains("aioduct::h3_integration") && msg.contains("stale")),
+            "unexpected violations: {stale:?}"
+        );
+
+        // Headroom reports a ratchet opportunity without failing.
+        let ratchet = verify_tokio_exclusive_budget(
+            &baseline,
+            &baseline_config,
+            &[&smol_isolated, &compio_isolated],
+            &[("aioduct (lib)::pool", 4), ("aioduct::basic_requests", 1)],
+            coexistence,
+        )
+        .unwrap();
+        assert_eq!(
+            ratchet.ratchet_opportunities,
+            vec![RatchetOpportunity {
+                bucket: "aioduct (lib)::pool".to_owned(),
+                actual: 2,
+                budget: 4,
+            }]
+        );
+
+        // Passing a baseline JSON containing tokio contract tests as isolated fails.
+        let misconfigured = verify_tokio_exclusive_budget(
+            &baseline,
+            &baseline_config,
+            &[&baseline, &compio_isolated],
+            &[("aioduct (lib)::pool", 2), ("aioduct::basic_requests", 1)],
+            coexistence,
+        )
+        .unwrap_err();
+        assert!(
+            misconfigured
+                .iter()
+                .any(|msg| msg.contains("must not contain `tokio` contract tests")),
+            "unexpected violations: {misconfigured:?}"
+        );
+
+        // Missing compio isolated JSON fails.
+        let missing_compio = verify_tokio_exclusive_budget(
+            &baseline,
+            &baseline_config,
+            &[&smol_isolated],
+            &[("aioduct (lib)::pool", 2), ("aioduct::basic_requests", 1)],
+            coexistence,
+        )
+        .unwrap_err();
+        assert!(
+            missing_compio
+                .iter()
+                .any(|msg| msg.contains("covering `compio`")),
+            "unexpected violations: {missing_compio:?}"
         );
     }
 }

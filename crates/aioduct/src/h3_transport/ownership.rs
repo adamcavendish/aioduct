@@ -697,7 +697,7 @@ impl<B> OpeningOwners<B> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     pub(super) fn active(&self) -> usize {
         self.0
             .lock()

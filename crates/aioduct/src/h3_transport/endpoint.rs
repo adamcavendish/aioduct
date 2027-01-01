@@ -446,7 +446,7 @@ pub(super) struct ExclusiveEndpoint {
 impl ExclusiveEndpoint {
     /// The caller has reserved capacity. Bind the family of this destination
     /// directly so IPv4 also works on hosts with IPv6-only wildcard sockets.
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
     pub(super) fn bind(
         runtime: Arc<dyn QuicRuntime>,
         config: &quinn_proto::ClientConfig,
@@ -818,13 +818,16 @@ impl LocalExclusiveEndpoint {
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(test)]
 mod tests {
+    #[cfg(any(feature = "tokio", feature = "smol"))]
     use std::time::Duration;
 
     use super::*;
+    #[cfg(any(feature = "tokio", feature = "smol"))]
     use crate::quic::RuntimePollQuic;
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn cancelled_factory_bind_keeps_capacity_until_the_worker_drops_its_socket() {
         use std::sync::mpsc;
@@ -987,6 +990,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn finished_unpolled_handshake_preserves_quic_timeout() {
         aioduct_test_server::tls::install_crypto_provider();
@@ -1022,6 +1026,7 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "tokio", feature = "smol"))]
     async fn retained_handshake<R: RuntimePoll>() {
         aioduct_test_server::tls::install_crypto_provider();
         let tls = crate::tls::RustlsConnector::danger_accept_invalid_certs();
@@ -1064,11 +1069,13 @@ mod tests {
             .expect("retained handshake did not release its socket");
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn retained_handshake_joins_native_socket_after_drivers_on_tokio() {
         retained_handshake::<crate::runtime::TokioRuntime>().await;
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn retained_runtime_socket_prevents_disposal_confirmation() {
         aioduct_test_server::tls::install_crypto_provider();

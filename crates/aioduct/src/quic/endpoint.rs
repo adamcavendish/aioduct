@@ -604,7 +604,7 @@ impl QuicEndpoint {
     }
 
     /// Return the local socket address bound to this endpoint's UDP socket.
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
     }

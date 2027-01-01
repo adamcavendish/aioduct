@@ -215,7 +215,7 @@ impl<B> LifecycleHandle<B> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     pub(super) fn active_requests(&self) -> usize {
         self.core.requests.active() + self.openings.active()
     }
