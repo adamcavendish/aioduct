@@ -463,7 +463,7 @@ pub fn run_supervisor_sequence(max_connections: u8, ops: &[FuzzSupervisorOp]) {
             comp.io_disposed();
         }
         attempt.completion.io_disposed();
-        let mut tasks = Box::pin(attempt.completion.tasks_disposed());
+        let mut tasks = std::pin::pin!(attempt.completion.tasks_disposed());
         let _ = poll_noop(tasks.as_mut());
     }
     for _ in 0..4 {

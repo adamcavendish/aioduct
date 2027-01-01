@@ -3649,7 +3649,7 @@ pub(crate) mod fuzz_harness {
         );
         let handle_id = handle.id();
         assert_ne!(handle_id, 0, "FramedMuxHandle::id must be non-zero");
-        let mut driver_fut = Box::pin(driver.run());
+        let mut driver_fut = std::pin::pin!(driver.run());
         let mut driver_done = false;
         let mut sole_mismatch_deliveries = 0usize;
         type BoxedQueryFuture = Pin<Box<dyn Future<Output = FramedSendOutcome>>>;
