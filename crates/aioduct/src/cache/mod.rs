@@ -746,8 +746,28 @@ pub(crate) struct Validators {
     pub last_modified: Option<String>,
 }
 
+/// Tracks which conditional cache-validation headers aioduct inserted so an
+/// HSTS scheme upgrade can strip them without touching caller-supplied headers.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct AppliedCacheValidators {
+    pub(crate) if_none_match: bool,
+    pub(crate) if_modified_since: bool,
+}
+
+impl AppliedCacheValidators {
+    pub(crate) fn remove_from(self, headers: &mut HeaderMap) {
+        if self.if_none_match {
+            headers.remove(IF_NONE_MATCH);
+        }
+        if self.if_modified_since {
+            headers.remove(IF_MODIFIED_SINCE);
+        }
+    }
+}
+
 impl Validators {
-    pub fn apply_to_request(&self, headers: &mut HeaderMap) {
+    pub fn apply_to_request(&self, headers: &mut HeaderMap) -> AppliedCacheValidators {
+        let mut applied = AppliedCacheValidators::default();
         //= references/rfc/rfc9111.txt#section-4.3.1
         //# *  MUST send the relevant entity tags (using If-Match, If-None-Match,
         //#    or If-Range) if the entity tags were provided in the stored
@@ -757,6 +777,7 @@ impl Validators {
             && let Ok(val) = etag.parse()
         {
             headers.insert(IF_NONE_MATCH, val);
+            applied.if_none_match = true;
         }
         //= references/rfc/rfc9111.txt#section-4.3.1
         //# *  SHOULD send the Last-Modified value (using If-Modified-Since) if
@@ -767,7 +788,9 @@ impl Validators {
             && let Ok(val) = lm.parse()
         {
             headers.insert(IF_MODIFIED_SINCE, val);
+            applied.if_modified_since = true;
         }
+        applied
     }
 }
 

@@ -277,6 +277,7 @@ pub(super) struct ExecuteMachine<'a, B, M: ExecutionMode = SendMode> {
     current_body: Option<RequestBody<M>>,
     current_headers: HeaderMap,
     replay_snapshot: Option<Box<FinalizedRequestSnapshot>>,
+    replay_hsts_upgraded: bool,
     needs_replay_snapshot: bool,
     redirects_remaining: Option<usize>,
     #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -285,6 +286,8 @@ pub(super) struct ExecuteMachine<'a, B, M: ExecutionMode = SendMode> {
     recovered_421: bool,
     retry_token: Option<Recovery421RetryToken>,
     initial_sign_deadline: Option<DispatchDeadline>,
+    pending_digest_permit: Option<RetryEligibilityPermit<'a>>,
+    pending_digest_deadline: Option<DispatchDeadline>,
     phase: Phase<'a, M>,
 }
 
@@ -305,7 +308,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             automatic_content_digest,
             mut original_fragment,
             finalized_request,
-            retry_peers,
+            mut retry_peers,
         } = input;
 
         let ((mut replay_snapshot, retry_token), rejected_alias, recovered_421) = finalized_request
@@ -321,11 +324,28 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         let initial_sign_deadline =
             (recovered_421 && replay_snapshot.is_some()).then(|| timeouts.request_deadline());
         let mut initial_error = initial_sign_deadline.and_then(|deadline| deadline.check().err());
+        let mut replay_hsts_upgraded = false;
 
         if initial_error.is_none() {
-            if let Some(snapshot) = replay_snapshot.as_ref() {
+            if let Some(snapshot) = replay_snapshot.as_mut() {
                 force_addr = snapshot.force_addr;
                 original_fragment = snapshot.fragment().map(str::to_owned);
+                if core.hsts.is_some() {
+                    let old_uri = snapshot.effective_uri().clone();
+                    let upgraded_uri = core.maybe_upgrade_hsts(old_uri.clone());
+                    if upgraded_uri != old_uri {
+                        let next_force_addr =
+                            core.redirected_force_addr(&old_uri, &upgraded_uri, force_addr);
+                        force_addr = next_force_addr;
+                        snapshot.prepare_hsts_upgrade(upgraded_uri, next_force_addr);
+                        if core.client_side_load_balancing
+                            && let Some(peers) = retry_peers.as_deref_mut()
+                        {
+                            *peers = RetryPeers::default();
+                        }
+                        replay_hsts_upgraded = true;
+                    }
+                }
             }
             let first_uri = replay_snapshot
                 .as_ref()
@@ -418,6 +438,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             current_body: body,
             current_headers,
             replay_snapshot: replay_snapshot.map(Box::new),
+            replay_hsts_upgraded,
             needs_replay_snapshot,
             redirects_remaining,
             #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -426,6 +447,8 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             recovered_421,
             retry_token,
             initial_sign_deadline,
+            pending_digest_permit: None,
+            pending_digest_deadline: None,
             phase: Phase::Init {
                 initial_error: initial_error.map(Box::new),
             },
@@ -501,8 +524,11 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
 
     fn release_terminal_state(&mut self) {
         self.retry_token = None;
+        self.pending_digest_permit = None;
+        self.pending_digest_deadline = None;
         self.current_body = None;
         self.replay_snapshot = None;
+        self.replay_hsts_upgraded = false;
         self.rejected_alias = None;
         self.recovered_421 = false;
     }
@@ -637,15 +663,23 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             )));
         };
         self.redirects_remaining = remaining.checked_sub(1);
+        self.prepare_current_hop()
+    }
 
+    fn prepare_current_hop(&mut self) -> ExecuteAction<M> {
         let PreparedHop {
             mut request,
             hop,
             finalized_cache_state,
         } = if let Some(snapshot) = self.replay_snapshot.take() {
-            let prepared = self.prepare_replay_hop(&snapshot);
-            self.replay_snapshot = Some(snapshot);
-            prepared
+            let hsts_upgraded = std::mem::take(&mut self.replay_hsts_upgraded);
+            match self.prepare_replay_hop(&snapshot, hsts_upgraded) {
+                FreshHopOutcome::Ready(prepared) => {
+                    self.replay_snapshot = Some(snapshot);
+                    prepared
+                }
+                FreshHopOutcome::Finish(action) => return action,
+            }
         } else {
             match self.prepare_fresh_hop() {
                 FreshHopOutcome::Ready(prepared) => prepared,
@@ -666,7 +700,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     }));
                     return ExecuteAction::SignRequest(Box::new(SignRequestAction {
                         signature,
-                        deadline: self.initial_sign_deadline,
+                        deadline: self.pending_digest_deadline.or(self.initial_sign_deadline),
                     }));
                 }
                 Ok(None) => {}
@@ -679,7 +713,11 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
 
     #[cold]
     #[inline(never)]
-    fn prepare_replay_hop(&mut self, snapshot: &FinalizedRequestSnapshot) -> PreparedHop<M> {
+    fn prepare_replay_hop(
+        &mut self,
+        snapshot: &FinalizedRequestSnapshot,
+        hsts_upgraded: bool,
+    ) -> FreshHopOutcome<M> {
         self.defaults_deferred = false;
         self.current_uri = snapshot.effective_uri().clone();
         self.current_headers = snapshot.headers().clone();
@@ -691,29 +729,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         );
 
         let req_body = PreparedBody::Buffered(snapshot.body_bytes());
-        let finalized_cache_state = snapshot.cache_state();
-        let cache_entry = finalized_cache_state.cache_entry();
-        let stale_if_error = finalized_cache_state.stale_if_error();
         let needs_cache_headers = self.cache_storage_enabled();
-        let cache = (needs_cache_headers || cache_entry.is_some() || stale_if_error.is_some())
-            .then(|| {
-                let request_headers = if needs_cache_headers {
-                    let mut headers = finalized_cache_state.request_headers().clone();
-                    headers.remove(COOKIE);
-                    for cookie in self.current_headers.get_all(COOKIE) {
-                        headers.append(COOKIE, cookie.clone());
-                    }
-                    headers
-                } else {
-                    HeaderMap::new()
-                };
-                Box::new(CacheHopState {
-                    entry: cache_entry,
-                    stale_if_error,
-                    request_headers,
-                    request_at: self.cache_now(),
-                })
-            });
         let mut request = snapshot.to_request(req_body);
         *request.headers_mut() = if self.redirects_remaining.is_none()
             && self.core.digest_auth.is_none()
@@ -728,17 +744,95 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 .extensions_mut()
                 .insert(AppliedCookieHeader(applied_cookie_header));
         }
+
+        let (cache, finalized_cache_state) = if hsts_upgraded {
+            // Re-evaluate the HTTP cache strictly under the upgraded HTTPS URI
+            // so cleartext cached entries or validators can never satisfy or
+            // revalidate an HTTPS retry. Strip any stale cleartext automatic
+            // signature label before cache lookup so `cache.request_headers`
+            // matches a fresh hop.
+            if let Some(ref message_signature) = self.core.message_signature
+                && let Err(error) = message_signature.remove_existing_label(request.headers_mut())
+            {
+                return FreshHopOutcome::Finish(Self::finish(Err(error)));
+            }
+            let (cache_entry, stale_if_error, applied_validators) = if needs_cache_headers {
+                let (cache_state, stale_if_error, applied_validators) =
+                    self.core.cache_lookup::<M>(
+                        &self.current_method,
+                        &self.current_uri,
+                        request.headers_mut(),
+                    );
+                let cache_entry = match cache_state {
+                    CacheLookupOutcome::Fresh(response) => {
+                        let mut response = *response;
+                        response.set_fragment(self.original_fragment.clone());
+                        return FreshHopOutcome::Finish(Self::finish(Ok(PendingResponse::ready(
+                            response,
+                            ResponseSource::CacheHit,
+                        ))));
+                    }
+                    CacheLookupOutcome::Stale(entry) => Some(entry),
+                    CacheLookupOutcome::Miss => None,
+                };
+                (cache_entry, stale_if_error, applied_validators)
+            } else {
+                (None, None, crate::cache::AppliedCacheValidators::default())
+            };
+            let cache = needs_cache_headers.then(|| {
+                Box::new(CacheHopState {
+                    entry: cache_entry,
+                    stale_if_error,
+                    request_headers: request.headers().clone(),
+                    request_at: self.cache_now(),
+                })
+            });
+            let updated_cache_state = match cache.as_deref() {
+                Some(cache) => FinalizedCacheState::new(
+                    cache.entry.clone(),
+                    cache.stale_if_error,
+                    cache.request_headers.clone(),
+                )
+                .with_applied_validators(applied_validators),
+                None => FinalizedCacheState::new(None, None, HeaderMap::new()),
+            };
+            (cache, Some(updated_cache_state))
+        } else {
+            let finalized_cache_state = snapshot.cache_state();
+            let cache_entry = finalized_cache_state.cache_entry();
+            let stale_if_error = finalized_cache_state.stale_if_error();
+            let cache = (needs_cache_headers || cache_entry.is_some() || stale_if_error.is_some())
+                .then(|| {
+                    let request_headers = if needs_cache_headers {
+                        let mut headers = finalized_cache_state.request_headers().clone();
+                        headers.remove(COOKIE);
+                        for cookie in self.current_headers.get_all(COOKIE) {
+                            headers.append(COOKIE, cookie.clone());
+                        }
+                        headers
+                    } else {
+                        HeaderMap::new()
+                    };
+                    Box::new(CacheHopState {
+                        entry: cache_entry,
+                        stale_if_error,
+                        request_headers,
+                        request_at: self.cache_now(),
+                    })
+                });
+            (cache, None)
+        };
         let body_for_replay = snapshot.stale_replay_bytes();
 
-        PreparedHop {
+        FreshHopOutcome::Ready(PreparedHop {
             request,
             hop: HopState {
                 body_for_replay,
                 body_replayability: snapshot.body_replayability(),
                 cache,
             },
-            finalized_cache_state: None,
-        }
+            finalized_cache_state,
+        })
     }
 
     fn prepare_fresh_hop(&mut self) -> FreshHopOutcome<M> {
@@ -838,8 +932,8 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             }
         }
 
-        let (cache_entry, stale_if_error) = if needs_cache_headers {
-            let (cache_state, stale_if_error) = self.core.cache_lookup::<M>(
+        let (cache_entry, stale_if_error, applied_validators) = if needs_cache_headers {
+            let (cache_state, stale_if_error, applied_validators) = self.core.cache_lookup::<M>(
                 &self.current_method,
                 &self.current_uri,
                 request.headers_mut(),
@@ -856,9 +950,9 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 CacheLookupOutcome::Stale(entry) => Some(entry),
                 CacheLookupOutcome::Miss => None,
             };
-            (cache_entry, stale_if_error)
+            (cache_entry, stale_if_error, applied_validators)
         } else {
-            (None, None)
+            (None, None, crate::cache::AppliedCacheValidators::default())
         };
         let cache = needs_cache_headers.then(|| {
             Box::new(CacheHopState {
@@ -879,6 +973,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                     None => (None, None, HeaderMap::new()),
                 };
                 FinalizedCacheState::new(entry, stale, headers)
+                    .with_applied_validators(applied_validators)
             });
 
         FreshHopOutcome::Ready(PreparedHop {
@@ -898,6 +993,11 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         mut hop: HopState,
         finalized_cache_state: Option<FinalizedCacheState>,
     ) -> ExecuteAction<M> {
+        if let Some(deadline) = self.pending_digest_deadline.take()
+            && let Err(error) = deadline.check()
+        {
+            return Self::finish(Err(error));
+        }
         if let Some(alias) = &self.rejected_alias {
             request.extensions_mut().insert(alias.clone());
         }
@@ -911,7 +1011,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         };
         let finalized_snapshot = if let Some(mut snapshot) = self.replay_snapshot.take() {
             // Only a replay of this exact hop inherits its Digest challenge.
-            snapshot.update_replay_head(&request);
+            snapshot.update_replay_state(&request, finalized_cache_state);
             Some(*snapshot)
         } else {
             finalized_cache_state.and_then(|cache_state| {
@@ -965,6 +1065,9 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             return Self::finish(Err(error));
         }
 
+        if let Some(permit) = self.pending_digest_permit.take() {
+            permit.commit();
+        }
         if let Some(cache) = hop.cache.as_deref_mut() {
             cache.request_at = self.cache_now();
         }
@@ -1109,6 +1212,31 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
 
     #[cold]
     #[inline(never)]
+    fn upgrade_digest_retry_for_hsts(
+        &mut self,
+        mut retry: DigestRetryState<'a>,
+        old_uri: Uri,
+        upgraded_uri: Uri,
+    ) -> ExecuteAction<M> {
+        let next_force_addr =
+            self.core
+                .redirected_force_addr(&old_uri, &upgraded_uri, retry.snapshot.force_addr);
+        self.force_addr = next_force_addr;
+        if let Some(peers) = self.retry_peers.as_deref_mut() {
+            *peers = RetryPeers::default();
+        }
+        retry
+            .snapshot
+            .prepare_hsts_upgrade(upgraded_uri, next_force_addr);
+        self.replay_snapshot = Some(Box::new(retry.snapshot));
+        self.replay_hsts_upgraded = true;
+        self.pending_digest_permit = retry.permit;
+        self.pending_digest_deadline = Some(retry.deadline);
+        self.prepare_current_hop()
+    }
+
+    #[cold]
+    #[inline(never)]
     fn handle_digest_drained(
         &mut self,
         result: Result<u64, AioductError>,
@@ -1120,6 +1248,16 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         }
         if let Err(error) = retry.deadline.check() {
             return Self::finish(Err(error));
+        }
+        if self.core.hsts.is_some() {
+            let old_uri = retry.snapshot.effective_uri().clone();
+            let upgraded_uri = self.core.maybe_upgrade_hsts(old_uri.clone());
+            if upgraded_uri != old_uri {
+                // Discard the cleartext 401 Digest challenge rather than
+                // carrying it across an HTTP-to-HTTPS transport boundary
+                // (RFC 6797 §8.3, RFC 9110 §11.6.1).
+                return self.upgrade_digest_retry_for_hsts(retry, old_uri, upgraded_uri);
+            }
         }
         let Some(ref digest) = self.core.digest_auth else {
             return Self::finish(Err(AioductError::Internal {

@@ -1817,7 +1817,7 @@ fn engine_builder_wires_runtime_system_time_to_cookies_and_cache_across_send_and
                 None,
             );
             let mut lookup_headers = HeaderMap::new();
-            let (CacheLookupOutcome::Fresh(hit), _) =
+            let (CacheLookupOutcome::Fresh(hit), _, _) =
                 engine
                     .inner
                     .core

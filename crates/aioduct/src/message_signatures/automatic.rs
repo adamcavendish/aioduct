@@ -79,6 +79,13 @@ impl AutomaticMessageSignature {
         })
     }
 
+    pub(crate) fn remove_existing_label(
+        &self,
+        headers: &mut HeaderMap,
+    ) -> Result<(), AioductError> {
+        headers::remove_label(headers, self.config.label())
+    }
+
     pub(crate) fn prepare_headers(
         &self,
         method: &Method,
@@ -86,7 +93,7 @@ impl AutomaticMessageSignature {
         request_target: &Uri,
         headers: &mut HeaderMap,
     ) -> Result<PreparedAutomaticMessageSignature, AioductError> {
-        headers::remove_label(headers, self.config.label())?;
+        self.remove_existing_label(headers)?;
         let base = self
             .config
             .signature_base(method, target_uri, request_target, headers)?;

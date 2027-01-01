@@ -1566,7 +1566,7 @@ pub fn run_request_flow_sequence(cfg: &FuzzFlowConfig, ops: &[FuzzFlowOp]) {
                         assert!(!cached);
                     }
                     let mut lookup_headers = HeaderMap::new();
-                    let (lookup, _) = core.cache_lookup::<SendMode>(
+                    let (lookup, _, _) = core.cache_lookup::<SendMode>(
                         &method.into_method(),
                         &parsed_uri,
                         &mut lookup_headers,

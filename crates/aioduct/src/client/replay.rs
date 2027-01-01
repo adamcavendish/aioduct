@@ -3,11 +3,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, HeaderValue};
+use http::header::{AUTHORIZATION, HOST, HeaderValue};
 use http::{HeaderMap, Method, Uri};
 use http_body::Body;
 
 use super::request_replay::ReplayableRequestHead;
+use crate::cache::AppliedCacheValidators;
 use crate::error::AioductError;
 use crate::pool::{PooledConnection, RecoveryPeers, RetryPeers};
 
@@ -56,6 +57,7 @@ pub(crate) struct FinalizedCacheState {
     cache_entry: Option<crate::cache::CachedResponse>,
     stale_if_error: Option<std::time::Duration>,
     request_headers: HeaderMap,
+    applied_validators: AppliedCacheValidators,
 }
 
 impl FinalizedCacheState {
@@ -68,7 +70,16 @@ impl FinalizedCacheState {
             cache_entry,
             stale_if_error,
             request_headers,
+            applied_validators: AppliedCacheValidators::default(),
         }
+    }
+
+    pub(crate) fn with_applied_validators(
+        mut self,
+        applied_validators: AppliedCacheValidators,
+    ) -> Self {
+        self.applied_validators = applied_validators;
+        self
     }
 
     pub(crate) fn cache_entry(&self) -> Option<crate::cache::CachedResponse> {
@@ -81,6 +92,35 @@ impl FinalizedCacheState {
 
     pub(crate) fn request_headers(&self) -> &HeaderMap {
         &self.request_headers
+    }
+
+    pub(crate) fn applied_validators(&self) -> AppliedCacheValidators {
+        self.applied_validators
+    }
+}
+
+fn reconcile_hsts_upgraded_host(headers: &mut HeaderMap, old_uri: &Uri, upgraded_uri: &Uri) {
+    let (Some(old_authority), Some(new_authority)) =
+        (old_uri.authority(), upgraded_uri.authority())
+    else {
+        return;
+    };
+    if old_authority == new_authority {
+        return;
+    }
+    let mut hosts = headers.get_all(HOST).iter();
+    let Some(existing) = hosts.next() else {
+        return;
+    };
+    if hosts.next().is_some() {
+        return;
+    }
+    if existing
+        .to_str()
+        .is_ok_and(|value| value.eq_ignore_ascii_case(old_authority.as_str()))
+        && let Ok(updated) = new_authority.as_str().parse()
+    {
+        headers.insert(HOST, updated);
     }
 }
 
@@ -187,12 +227,43 @@ impl FinalizedRequestSnapshot {
         snapshot
     }
 
-    pub(crate) fn update_replay_head<B: Body>(&mut self, request: &http::Request<B>) {
+    /// Reconcile a finalized cleartext hop snapshot after HSTS upgrades its
+    /// effective target to HTTPS (RFC 6797 §8.3).
+    ///
+    /// Drops cleartext-originated Digest challenge state and HTTP cache state
+    /// (including cache-injected conditional validators) while preserving
+    /// caller-supplied headers, and updates `Host` when port `:80` maps to
+    /// `:443` and the existing `Host` matches the pre-upgrade authority.
+    pub(crate) fn prepare_hsts_upgrade(
+        &mut self,
+        upgraded_uri: Uri,
+        next_force_addr: Option<SocketAddr>,
+    ) {
+        let old_uri = std::mem::replace(&mut self.effective_uri, upgraded_uri);
+        self.force_addr = next_force_addr;
+        if self.digest_challenge.take().is_some() {
+            self.head.headers_mut().remove(AUTHORIZATION);
+        }
+        self.cache_state
+            .applied_validators()
+            .remove_from(self.head.headers_mut());
+        self.cache_state = FinalizedCacheState::new(None, None, HeaderMap::new());
+        reconcile_hsts_upgraded_host(self.head.headers_mut(), &old_uri, &self.effective_uri);
+    }
+
+    pub(crate) fn update_replay_state<B: Body>(
+        &mut self,
+        request: &http::Request<B>,
+        cache_state: Option<FinalizedCacheState>,
+    ) {
         self.head = ReplayableRequestHead::capture(request);
         self.applied_cookie_header = request
             .extensions()
             .get::<AppliedCookieHeader>()
             .map(|applied| applied.0.clone());
+        if let Some(cache_state) = cache_state {
+            self.cache_state = cache_state;
+        }
     }
 
     pub(crate) fn with_request_head_from<B: Body>(mut self, request: &http::Request<B>) -> Self {
