@@ -1227,7 +1227,7 @@ where
             } else if let Some(goaway) = h2.sender.control().remote_goaway() {
                 DnsError::Http {
                     kind: crate::dns::DnsHttpKind::GoAway {
-                        reason: Some(goaway.error_code),
+                        reason: Some(u64::from(goaway.error_code)),
                     },
                     message: "remote peer sent GOAWAY".to_owned(),
                 }
@@ -1297,7 +1297,7 @@ pub(super) fn is_retryable_doh_error(error: &DnsError, reuse: ConnReuse) -> bool
         DnsError::Http {
             kind: crate::dns::DnsHttpKind::StreamReset { reason: Some(code) },
             ..
-        } if *code == HttpProtocolError::H2_REFUSED_STREAM => true,
+        } if *code == u64::from(HttpProtocolError::H2_REFUSED_STREAM) => true,
         DnsError::UnexpectedEof => reuse == ConnReuse::Reused,
         DnsError::Io { kind, .. } => {
             reuse == ConnReuse::Reused && super::is_retryable_reused_io_kind(*kind)

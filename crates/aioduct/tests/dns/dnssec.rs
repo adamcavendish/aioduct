@@ -1038,3 +1038,119 @@ mod blocking_dnssec {
         BlockingCompioClient
     );
 }
+
+#[cfg(feature = "doq")]
+mod doq_dnssec {
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use aioduct::dns::{
+        DnsConfig, DnsError, DnsResolver, DnssecPolicy, DnssecValidationKind, LookupSource,
+        NameServer,
+    };
+    use aioduct::{AddressFamily, Resolve, ResolveRequest, RuntimeCompletion};
+
+    use super::super::mock_tls_server::{DoqAlpnMode, MockDoqReply, MockDoqServer};
+    use super::{MockReply, SignatureMode, SignedHierarchy, TYPE_A};
+
+    macro_rules! doq_dnssec_test {
+        ($fn_name:ident, $runtime:ident) => {
+            #[test]
+            fn $fn_name() {
+                let hierarchy = Arc::new(SignedHierarchy::new());
+                let h = Arc::clone(&hierarchy);
+                let doq = MockDoqServer::spawn(&["dnssec.doq.test"], DoqAlpnMode::Doq, move |e| {
+                    if let Some(reply) = h.answer_chain(&e.query) {
+                        return MockDoqReply::ok(reply);
+                    }
+                    match (e.query.qname_lower.as_str(), e.query.qtype) {
+                        ("secure.example.", TYPE_A) => {
+                            MockDoqReply::ok(MockReply::noerror(h.signed_rr(
+                                &h.example,
+                                "secure.example.",
+                                TYPE_A,
+                                60,
+                                Ipv4Addr::new(192, 0, 2, 77).octets().to_vec(),
+                                SignatureMode::Valid,
+                            )))
+                        }
+                        ("bogus.example.", TYPE_A) => {
+                            MockDoqReply::ok(MockReply::noerror(h.signed_rr(
+                                &h.example,
+                                "bogus.example.",
+                                TYPE_A,
+                                60,
+                                Ipv4Addr::new(192, 0, 2, 78).octets().to_vec(),
+                                SignatureMode::Tampered,
+                            )))
+                        }
+                        _ => MockDoqReply::ok(MockReply::nxdomain_with_soa("example.", 30)),
+                    }
+                });
+
+                let cfg =
+                    DnsConfig::from_name_servers([
+                        NameServer::doq(doq.addr(), "dnssec.doq.test").unwrap()
+                    ])
+                    .with_lookup_order([LookupSource::Dns])
+                    .with_timeout(Duration::from_secs(3))
+                    .with_attempts(1)
+                    .with_cache_max_entries(0)
+                    .with_dnssec(DnssecPolicy::Validate)
+                    .with_dnssec_trust_anchors([hierarchy.root_trust_anchor()]);
+                let resolver = DnsResolver::builder()
+                    .config(cfg)
+                    .tls(doq.trusted_connector())
+                    .build()
+                    .unwrap();
+
+                aioduct::runtime::$runtime::block_on(async {
+                    let good = resolver
+                        .resolve(
+                            ResolveRequest::new("secure.example.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<aioduct::runtime::$runtime>()
+                        .await
+                        .unwrap();
+                    assert_eq!(good, vec!["192.0.2.77:443".parse::<SocketAddr>().unwrap()]);
+
+                    let bad = resolver
+                        .resolve(
+                            ResolveRequest::new("bogus.example.", 443)
+                                .with_address_family(AddressFamily::Ipv4Only),
+                        )
+                        .drive::<aioduct::runtime::$runtime>()
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        bad.dns().and_then(DnsError::dnssec_validation_kind),
+                        Some(DnssecValidationKind::SignatureVerificationFailed)
+                    );
+                })
+                .unwrap();
+
+                // Verify DNSSEC DO=1/CD=1 + EDNS(0) 128-byte DoQ padding composed cleanly!
+                let queries = doq.queries();
+                assert!(!queries.is_empty());
+                assert_eq!(doq.accepted_connections(), 1);
+                for q in &queries {
+                    assert!(q.query.dnssec_ok);
+                    assert!(q.query.cd);
+                    assert!(q.query.has_edns_padding);
+                    assert_eq!(q.query.raw_wire_len % 128, 0);
+                }
+            }
+        };
+    }
+
+    #[cfg(feature = "tokio")]
+    doq_dnssec_test!(tokio_doq_dnssec_validation, TokioRuntime);
+
+    #[cfg(feature = "smol")]
+    doq_dnssec_test!(smol_doq_dnssec_validation, SmolRuntime);
+
+    #[cfg(feature = "compio")]
+    doq_dnssec_test!(compio_doq_dnssec_validation, CompioRuntime);
+}

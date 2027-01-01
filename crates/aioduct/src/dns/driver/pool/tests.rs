@@ -3049,7 +3049,7 @@ fn reused_doh_error_policy_restricts_stream_reset_and_io_kinds() {
         assert!(is_retryable_doh_error(
             &DnsError::Http {
                 kind: DnsHttpKind::StreamReset {
-                    reason: Some(u32::from(h2::Reason::REFUSED_STREAM)),
+                    reason: Some(u64::from(u32::from(h2::Reason::REFUSED_STREAM))),
                 },
                 message: "refused".to_owned(),
             },
@@ -3068,7 +3068,7 @@ fn reused_doh_error_policy_restricts_stream_reset_and_io_kinds() {
         assert!(!is_retryable_doh_error(
             &DnsError::Http {
                 kind: DnsHttpKind::StreamReset {
-                    reason: Some(u32::from(h2::Reason::INTERNAL_ERROR)),
+                    reason: Some(u64::from(u32::from(h2::Reason::INTERNAL_ERROR))),
                 },
                 message: "internal".to_owned(),
             },
@@ -3999,6 +3999,1258 @@ fn framed_mux_and_doh_h2_timers_segment_and_survive_host_instant_max() {
             rt.run_until_stalled();
             assert_eq!(rt.pending_timers(), 0);
             assert_eq!(rt.pending_tasks(), 0);
+        });
+    }
+}
+
+#[cfg(all(
+    feature = "doq",
+    any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+))]
+mod doq_pool_tests {
+    use std::cell::RefCell;
+    use std::net::SocketAddr;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use parking_lot::Mutex;
+    use quinn_proto::{TransportConfig, VarInt};
+
+    use super::super::doq::{DoqMuxHandle, DoqSendOutcome, connect_doq, new_doq_mux};
+    use super::super::sync::ShutdownSignal;
+    use super::super::{
+        ConnReuse, DnsPoolConfig, DoqMuxSpawner, DoqPoolTarget, DoqServerKey, RetryDisposition,
+        RuntimeBucket, create_and_install_doq_mux, execute_pooled_doq,
+    };
+    use super::MemoryDuplex;
+    use crate::dns::config::{NameServer, NameServerProtocol, ValidatedTlsServerName};
+    use crate::dns::doq_proto::encode_doq_query_frame;
+    use crate::dns::driver::doq::exchange_doq_framed;
+    use crate::dns::driver::quic::EstablishedDnsQuic;
+    use crate::dns::driver::quic::virtual_quic_test::{
+        VirtualDoqAction, VirtualServerStats, VirtualUdpFabric, VirtualUdpTransport,
+        build_virtual_doq_tls, install_virtual_fabric, run_virtual_doq_server,
+    };
+    use crate::dns::{DnsError, DnsQuicKind};
+    use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+    use crate::runtime::time::MAX_SLEEP_SEGMENT;
+    use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
+
+    struct FakeSendDoqSpawner;
+
+    impl DoqMuxSpawner<MemoryDuplex, VirtualUdpTransport> for FakeSendDoqSpawner {
+        type Bucket = Arc<Mutex<RuntimeBucket<MemoryDuplex>>>;
+
+        fn install_and_spawn(
+            &mut self,
+            established: EstablishedDnsQuic<VirtualUdpTransport>,
+            bucket: &Self::Bucket,
+            key: &DoqServerKey,
+            config: DnsPoolConfig,
+            shutdown: Arc<ShutdownSignal>,
+        ) -> DoqMuxHandle {
+            let (handle, driver) =
+                create_and_install_doq_mux(established, bucket, key, config, shutdown);
+            FakeRuntime::spawn_send(driver.run());
+            handle
+        }
+    }
+
+    struct FakeLocalDoqSpawner;
+
+    impl DoqMuxSpawner<MemoryDuplex, VirtualUdpTransport> for FakeLocalDoqSpawner {
+        type Bucket = Rc<RefCell<RuntimeBucket<MemoryDuplex>>>;
+
+        fn install_and_spawn(
+            &mut self,
+            established: EstablishedDnsQuic<VirtualUdpTransport>,
+            bucket: &Self::Bucket,
+            key: &DoqServerKey,
+            config: DnsPoolConfig,
+            shutdown: Arc<ShutdownSignal>,
+        ) -> DoqMuxHandle {
+            let (handle, driver) =
+                create_and_install_doq_mux(established, bucket, key, config, shutdown);
+            FakeLocalRuntime::spawn_local(driver.run());
+            handle
+        }
+    }
+
+    /// Build a minimal valid 20-byte RFC 1035 DNS message with Message ID `0`
+    /// and a 2-character ASCII hex question label encoding `tag` (`<hex>.`).
+    fn make_doq_packet(tag: u8) -> Vec<u8> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        vec![
+            0x00,
+            0x00, // Message ID = 0 (RFC 9250 §4.2.1)
+            0x01,
+            0x00, // RD = 1
+            0x00,
+            0x01, // QDCOUNT = 1
+            0x00,
+            0x00, // ANCOUNT = 0
+            0x00,
+            0x00, // NSCOUNT = 0
+            0x00,
+            0x00, // ARCOUNT = 0
+            0x02,
+            HEX[usize::from(tag >> 4)],
+            HEX[usize::from(tag & 0x0f)],
+            0x00, // Root terminator
+            0x00,
+            0x01, // QTYPE = A
+            0x00,
+            0x01, // QCLASS = IN
+        ]
+    }
+
+    fn doq_packet_tag(payload: &[u8]) -> Option<u8> {
+        let hex = std::str::from_utf8(payload.get(13..15)?).ok()?;
+        u8::from_str_radix(hex, 16).ok()
+    }
+
+    fn framed_doq_query(tag: u8) -> Bytes {
+        let pkt = make_doq_packet(tag);
+        Bytes::from(encode_doq_query_frame(&pkt).unwrap())
+    }
+
+    fn virtual_sni() -> ValidatedTlsServerName {
+        let ns = NameServer::doq("127.0.0.1:853".parse().unwrap(), "virtual.doq.test").unwrap();
+        match ns.protocol {
+            NameServerProtocol::DoQ { tls_server_name } => (*tls_server_name).clone(),
+            _ => unreachable!("NameServer::doq always constructs NameServerProtocol::DoQ"),
+        }
+    }
+
+    #[test]
+    fn pooled_doq_coalescing_backpressure_cancellation_and_shutdown_on_fake_runtimes() {
+        // 1. Send runtime (`FakeRuntime`): 4 concurrent queries coalesce on 1 QUIC
+        //    connection with `max_in_flight_per_conn = 2`, a cancelled stream emits
+        //    `STOP_SENDING(DOQ_REQUEST_CANCELLED)`, and `ShutdownSignal` closes with
+        //    `CONNECTION_CLOSE(DOQ_NO_ERROR)`.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+            let client_tls = Arc::new(client_tls);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doq_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                |payload| {
+                    if doq_packet_tag(payload) == Some(0xee) {
+                        VirtualDoqAction::HoldForCancel
+                    } else {
+                        VirtualDoqAction::Echo
+                    }
+                },
+            ));
+
+            let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let config = DnsPoolConfig {
+                max_in_flight_per_conn: 2,
+                ..DnsPoolConfig::default()
+            };
+            let addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+            let sni = virtual_sni();
+            type TaggedDoqResult = (u8, Result<Vec<u8>, DnsError>);
+            let results: Arc<Mutex<Vec<TaggedDoqResult>>> = Arc::new(Mutex::new(Vec::new()));
+
+            for tag in 1u8..=4 {
+                let bucket = Arc::clone(&bucket);
+                let shutdown = Arc::clone(&shutdown);
+                let sni = sni.clone();
+                let tls = Arc::clone(&client_tls);
+                let results = Arc::clone(&results);
+                FakeRuntime::spawn_send(async move {
+                    let res = execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
+                        &bucket,
+                        DoqPoolTarget {
+                            server: addr,
+                            tls_server_name: &sni,
+                            tls_config: &tls,
+                        },
+                        framed_doq_query(tag),
+                        config,
+                        &shutdown,
+                        FakeSendDoqSpawner,
+                    )
+                    .await;
+                    results.lock().push((tag, res));
+                });
+            }
+
+            rt.run_until_stalled();
+            for _ in 0..10 {
+                if results.lock().len() == 4 {
+                    break;
+                }
+                rt.advance_and_drive(Duration::from_millis(10));
+            }
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 1);
+            let done = results.lock().clone();
+            assert_eq!(done.len(), 4);
+            for (tag, res) in done {
+                assert_eq!(res.unwrap(), make_doq_packet(tag));
+            }
+
+            // Submit a dangling query, wait until the server has received it on an
+            // open QUIC stream, then drop its future at block exit -> must emit
+            // STOP_SENDING(DOQ_REQUEST_CANCELLED = 0x3) without breaking the pool.
+            let queries_before_cancel = stats.queries_received.load(Ordering::SeqCst);
+            {
+                let mut held_fut =
+                    std::pin::pin!(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
+                        &bucket,
+                        DoqPoolTarget {
+                            server: addr,
+                            tls_server_name: &sni,
+                            tls_config: &client_tls,
+                        },
+                        framed_doq_query(0xee),
+                        config,
+                        &shutdown,
+                        FakeSendDoqSpawner,
+                    ));
+                assert!(rt.poll_until_stalled(held_fut.as_mut()).is_pending());
+                for _ in 0..10 {
+                    if stats.queries_received.load(Ordering::SeqCst) > queries_before_cancel {
+                        break;
+                    }
+                    rt.advance_and_drive(Duration::from_millis(10));
+                }
+                assert!(
+                    stats.queries_received.load(Ordering::SeqCst) > queries_before_cancel,
+                    "server must receive held query on an open QUIC stream before cancellation"
+                );
+            }
+            rt.run_until_stalled();
+            // Follow-up query still reuses the SAME QUIC connection after cancel.
+            let follow_up = rt
+                .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    DoqPoolTarget {
+                        server: addr,
+                        tls_server_name: &sni,
+                        tls_config: &client_tls,
+                    },
+                    framed_doq_query(9),
+                    config,
+                    &shutdown,
+                    FakeSendDoqSpawner,
+                ))
+                .unwrap();
+            assert_eq!(follow_up, make_doq_packet(9));
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 1);
+            assert!(
+                stats.has_stop_sending_code(DnsQuicKind::DOQ_REQUEST_CANCELLED),
+                "cancelled DoQ query must deliver STOP_SENDING(DOQ_REQUEST_CANCELLED)"
+            );
+
+            // Resolver shutdown triggers graceful CONNECTION_CLOSE(DOQ_NO_ERROR).
+            shutdown.trigger();
+            rt.run_until_stalled();
+            assert!(
+                stats.has_close_code(DnsQuicKind::DOQ_NO_ERROR),
+                "shutdown must flush CONNECTION_CLOSE(DOQ_NO_ERROR)"
+            );
+        });
+
+        // 2. !Send local runtime (`FakeLocalRuntime`): exercises `Rc<RefCell<RuntimeBucket>>`.
+        FakeLocalRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeLocalRuntime::spawn_local(run_virtual_doq_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                |_| VirtualDoqAction::Echo,
+            ));
+
+            let bucket = Rc::new(RefCell::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let config = DnsPoolConfig::default();
+            let addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+            let sni = virtual_sni();
+
+            for tag in [10u8, 11u8] {
+                let reply = rt
+                    .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
+                        &bucket,
+                        DoqPoolTarget {
+                            server: addr,
+                            tls_server_name: &sni,
+                            tls_config: &client_tls,
+                        },
+                        framed_doq_query(tag),
+                        config,
+                        &shutdown,
+                        FakeLocalDoqSpawner,
+                    ))
+                    .unwrap();
+                assert_eq!(reply, make_doq_packet(tag));
+            }
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 1);
+            shutdown.trigger();
+            rt.run_until_stalled();
+            assert!(stats.has_close_code(DnsQuicKind::DOQ_NO_ERROR));
+        });
+    }
+
+    #[test]
+    fn pooled_doq_respects_negotiated_server_idle_timeout_and_lru_retirement() {
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            // Server advertises 5s max_idle_timeout while client config wants 30s.
+            let (client_tls, server_cfg) =
+                build_virtual_doq_tls(Some(Duration::from_secs(5)), &[b"doq"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doq_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                |_| VirtualDoqAction::Echo,
+            ));
+
+            let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let config = DnsPoolConfig {
+                encrypted_idle_timeout: Duration::from_secs(30),
+                max_server_buckets: 1,
+                ..DnsPoolConfig::default()
+            };
+            let addr1: SocketAddr = "127.0.0.1:853".parse().unwrap();
+            let addr2: SocketAddr = "127.0.0.1:8853".parse().unwrap();
+            let sni = virtual_sni();
+
+            let r1 = rt
+                .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    DoqPoolTarget {
+                        server: addr1,
+                        tls_server_name: &sni,
+                        tls_config: &client_tls,
+                    },
+                    framed_doq_query(1),
+                    config,
+                    &shutdown,
+                    FakeSendDoqSpawner,
+                ))
+                .unwrap();
+            assert_eq!(r1, make_doq_packet(1));
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 1);
+
+            // Advance 4.5s: still well below client's 30s timeout, but past
+            // server's usable idle window (5s - 1s = 4s)! RFC 9250 §4.4 requires
+            // opening a fresh connection and retiring the stale one.
+            rt.advance_and_drive(Duration::from_millis(4_500));
+            let r2 = rt
+                .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    DoqPoolTarget {
+                        server: addr1,
+                        tls_server_name: &sni,
+                        tls_config: &client_tls,
+                    },
+                    framed_doq_query(2),
+                    config,
+                    &shutdown,
+                    FakeSendDoqSpawner,
+                ))
+                .unwrap();
+            assert_eq!(r2, make_doq_packet(2));
+            //= references/rfc/rfc9250.txt#section-4.4
+            //= type=test
+            //# When a client prepares to send a new DNS query to the server, it
+            //# SHOULD check whether the idle time is sufficiently lower than the
+            //# idle timer.  If it is, the client SHOULD send the DNS query over the
+            //# existing connection.  If not, the client SHOULD establish a new
+            //# connection and send the query over that connection.
+            assert_eq!(
+                stats.accepted_connections.load(Ordering::SeqCst),
+                2,
+                "must open a fresh DoQ connection when approaching server's negotiated max_idle_timeout"
+            );
+            assert!(
+                stats.has_close_code(DnsQuicKind::DOQ_NO_ERROR),
+                "expired DoQ connection must be retired gracefully with DOQ_NO_ERROR"
+            );
+
+            // LRU eviction (`max_server_buckets = 1`): dialing `addr2` evicts
+            // and retires `addr1`'s connection immediately.
+            stats.clear_close_codes();
+            let r3 = rt
+                .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    DoqPoolTarget {
+                        server: addr2,
+                        tls_server_name: &sni,
+                        tls_config: &client_tls,
+                    },
+                    framed_doq_query(3),
+                    config,
+                    &shutdown,
+                    FakeSendDoqSpawner,
+                ))
+                .unwrap();
+            assert_eq!(r3, make_doq_packet(3));
+            rt.run_until_stalled();
+            assert!(
+                stats.has_close_code(DnsQuicKind::DOQ_NO_ERROR),
+                "LRU-evicted DoQ connection must immediately retire with DOQ_NO_ERROR"
+            );
+
+            // Submitting to a retired handle before the driver closes must
+            // immediately reject as Retryable (never enqueuing onto a retiring
+            // connection and never terminally failing an unsent Fresh query).
+            let est = rt
+                .block_on(connect_doq::<VirtualUdpTransport>(
+                    addr1,
+                    &sni,
+                    &client_tls,
+                    Duration::from_secs(30),
+                ))
+                .unwrap();
+            let (retired_handle, retired_driver) = new_doq_mux(
+                est,
+                Duration::from_secs(30),
+                4,
+                Arc::clone(&shutdown),
+                |_| {},
+            );
+            retired_handle.retire();
+            for reuse in [ConnReuse::Fresh, ConnReuse::Reused] {
+                match rt.block_on(retired_handle.send_query(framed_doq_query(77), reuse)) {
+                    DoqSendOutcome::Failed { error, retry } => {
+                        assert_eq!(error.quic_kind(), Some(DnsQuicKind::Closed));
+                        assert_eq!(retry, RetryDisposition::Retryable);
+                    }
+                    DoqSendOutcome::Reply(_) => {
+                        panic!("retired DoqMuxHandle must reject newly submitted queries");
+                    }
+                }
+            }
+            assert_eq!(
+                retired_handle.pending_cancellations_len(),
+                0,
+                "rejected send_query on retiring handle must not enqueue phantom cancellations"
+            );
+            drop(retired_driver);
+
+            shutdown.trigger();
+            rt.run_until_stalled();
+        });
+    }
+
+    #[test]
+    fn pooled_doq_consecutive_stream_resets_and_rfc9250_unexpected_reset_code() {
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doq_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                |payload| match doq_packet_tag(payload) {
+                    // Tag 0x20: server sends RESET_STREAM(DOQ_PROTOCOL_ERROR = 0x2).
+                    // RFC 9250 §4.3.4: unexpected code on RESET_STREAM must be treated
+                    // like DOQ_UNSPECIFIED_ERROR (abandon only that stream, do NOT
+                    // abort connection with DOQ_PROTOCOL_ERROR!).
+                    Some(0x20) => VirtualDoqAction::ResetStream(DnsQuicKind::DOQ_PROTOCOL_ERROR),
+                    Some(0x21) => VirtualDoqAction::ResetStream(DnsQuicKind::DOQ_INTERNAL_ERROR),
+                    _ => VirtualDoqAction::Echo,
+                },
+            ));
+
+            let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let config = DnsPoolConfig::default();
+            let addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+            let sni = virtual_sni();
+
+            // 1. First reset carries DOQ_PROTOCOL_ERROR on RESET_STREAM -> single-stream
+            //    abandonment, connection stays alive on conn #1!
+            let err0 = rt
+                .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    DoqPoolTarget {
+                        server: addr,
+                        tls_server_name: &sni,
+                        tls_config: &client_tls,
+                    },
+                    framed_doq_query(0x20),
+                    config,
+                    &shutdown,
+                    FakeSendDoqSpawner,
+                ))
+                .unwrap_err();
+            //= references/rfc/rfc9250.txt#section-4.3.4
+            //= type=test
+            //# Because new error codes can be defined without negotiation, use of an
+            //# error code in an unexpected context or receipt of an unknown error
+            //# code MUST be treated as equivalent to DOQ_UNSPECIFIED_ERROR.
+            assert_eq!(
+                err0.quic_kind(),
+                Some(DnsQuicKind::StreamReset {
+                    code: DnsQuicKind::DOQ_PROTOCOL_ERROR,
+                })
+            );
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 1);
+            assert!(
+                !stats.has_close_code(DnsQuicKind::DOQ_PROTOCOL_ERROR),
+                "RFC 9250 §4.3.4: RESET_STREAM(DOQ_PROTOCOL_ERROR) must not abort the connection"
+            );
+
+            // 2. Seven more consecutive RESET_STREAMs hit MAX_CONSECUTIVE_STREAM_RESETS (8)
+            //    and trigger graceful close + eviction.
+            for _ in 0..7 {
+                let err = rt
+                    .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
+                        &bucket,
+                        DoqPoolTarget {
+                            server: addr,
+                            tls_server_name: &sni,
+                            tls_config: &client_tls,
+                        },
+                        framed_doq_query(0x21),
+                        config,
+                        &shutdown,
+                        FakeSendDoqSpawner,
+                    ))
+                    .unwrap_err();
+                assert_eq!(
+                    err.quic_kind(),
+                    Some(DnsQuicKind::StreamReset {
+                        code: DnsQuicKind::DOQ_INTERNAL_ERROR,
+                    })
+                );
+            }
+            rt.run_until_stalled();
+            assert!(
+                stats.has_close_code(DnsQuicKind::DOQ_NO_ERROR),
+                "reaching MAX_CONSECUTIVE_STREAM_RESETS must gracefully close connection"
+            );
+
+            // 3. Subsequent healthy query opens connection #2 and succeeds.
+            let ok = rt
+                .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    DoqPoolTarget {
+                        server: addr,
+                        tls_server_name: &sni,
+                        tls_config: &client_tls,
+                    },
+                    framed_doq_query(0x05),
+                    config,
+                    &shutdown,
+                    FakeSendDoqSpawner,
+                ))
+                .unwrap();
+            assert_eq!(ok, make_doq_packet(0x05));
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 2);
+            // 4. Inline DoQ exchange (`exchange_doq_framed`) on stream-only RESET_STREAM
+            //    must explicitly close its still-open QUIC connection with DOQ_NO_ERROR.
+            stats.clear_close_codes();
+            let inline_reset = rt
+                .block_on(exchange_doq_framed::<VirtualUdpTransport>(
+                    addr,
+                    &sni,
+                    framed_doq_query(0x21),
+                    &client_tls,
+                ))
+                .unwrap_err();
+            assert_eq!(
+                inline_reset.quic_kind(),
+                Some(DnsQuicKind::StreamReset {
+                    code: DnsQuicKind::DOQ_INTERNAL_ERROR,
+                })
+            );
+            rt.run_until_stalled();
+            assert!(
+                stats.has_close_code(DnsQuicKind::DOQ_NO_ERROR),
+                "inline DoQ exchange must send CONNECTION_CLOSE(DOQ_NO_ERROR) after stream-only reset"
+            );
+            shutdown.trigger();
+            rt.run_until_stalled();
+        });
+    }
+
+    #[test]
+    fn doq_outstanding_query_close_and_early_server_reply_send_cleanup() {
+        // 1. RFC 9250 §4.4: closing while queries are actively outstanding
+        //    (both pooled shutdown and inline cancellation) explicitly sends
+        //    `CONNECTION_CLOSE(DOQ_NO_ERROR)`.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+            let client_tls = Arc::new(client_tls);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doq_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                |_| VirtualDoqAction::HoldForCancel,
+            ));
+
+            let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+            let sni = virtual_sni();
+
+            // 1a. Pooled driver shut down while a query is actively in flight.
+            let in_flight_res = Arc::new(Mutex::new(None));
+            {
+                let bucket = Arc::clone(&bucket);
+                let shutdown = Arc::clone(&shutdown);
+                let tls = Arc::clone(&client_tls);
+                let sni = sni.clone();
+                let slot = Arc::clone(&in_flight_res);
+                FakeRuntime::spawn_send(async move {
+                    let res = execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
+                        &bucket,
+                        DoqPoolTarget {
+                            server: addr,
+                            tls_server_name: &sni,
+                            tls_config: &tls,
+                        },
+                        framed_doq_query(0x61),
+                        DnsPoolConfig::default(),
+                        &shutdown,
+                        FakeSendDoqSpawner,
+                    )
+                    .await;
+                    *slot.lock() = Some(res);
+                });
+            }
+            rt.run_until_stalled();
+            assert_eq!(stats.queries_received.load(Ordering::SeqCst), 1);
+            assert!(in_flight_res.lock().is_none());
+
+            shutdown.trigger();
+            rt.run_until_stalled();
+            assert!(
+                in_flight_res
+                    .lock()
+                    .take()
+                    .expect("in-flight query must fail on shutdown")
+                    .is_err()
+            );
+            //= references/rfc/rfc9250.txt#section-4.4
+            //= type=test
+            //# A client that has outstanding queries SHOULD close
+            //# the connection explicitly using QUIC's CONNECTION_CLOSE mechanism and
+            //# the DoQ error code DOQ_NO_ERROR.
+            assert!(
+                stats.has_close_code(DnsQuicKind::DOQ_NO_ERROR),
+                "pooled DoQ shutdown with an outstanding query must send CONNECTION_CLOSE(DOQ_NO_ERROR)"
+            );
+
+            // 1b. Inline `exchange_doq_framed` future dropped while a query is
+            //     actively outstanding triggers `CloseOnDropQuic` -> `DOQ_NO_ERROR`.
+            stats.clear_close_codes();
+            {
+                let mut inline_fut = std::pin::pin!(exchange_doq_framed::<VirtualUdpTransport>(
+                    addr,
+                    &sni,
+                    framed_doq_query(0x62),
+                    &client_tls,
+                ));
+                assert!(
+                    rt.block_on(super::poll_once(inline_fut.as_mut()))
+                        .is_pending()
+                );
+                rt.run_until_stalled();
+                assert!(
+                    rt.block_on(super::poll_once(inline_fut.as_mut()))
+                        .is_pending()
+                );
+                rt.run_until_stalled();
+                assert_eq!(stats.queries_received.load(Ordering::SeqCst), 2);
+            }
+            rt.run_until_stalled();
+            assert!(
+                stats.has_close_code(DnsQuicKind::DOQ_NO_ERROR),
+                "dropping an in-flight inline DoQ exchange must send CONNECTION_CLOSE(DOQ_NO_ERROR)"
+            );
+        });
+
+        // 2. RFC 9250 §§4.2, 4.3.1, 4.3.3: when a server replies early with FIN
+        //    while the client's send half is still flow-control blocked,
+        //    `PooledDoqHandler` must reset the unfinished send half with
+        //    `RESET_STREAM(DOQ_NO_ERROR)` instead of leaking a half-open stream,
+        //    and keep the pooled connection healthy for subsequent queries.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, mut server_cfg) =
+                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+            let mut transport = TransportConfig::default();
+            transport.initial_rtt(Duration::from_millis(10));
+            transport.keep_alive_interval(None);
+            transport.stream_receive_window(VarInt::from_u32(32));
+            server_cfg.transport_config(Arc::new(transport));
+
+            let stats = Arc::new(VirtualServerStats::default());
+            stats.set_early_reply_once(framed_doq_query(0x77).to_vec());
+            FakeRuntime::spawn_send(run_virtual_doq_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                |_| VirtualDoqAction::Echo,
+            ));
+
+            let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+            let sni = virtual_sni();
+
+            // Build a valid > 32-byte RFC 1035 DNS query (63-byte label = 81 bytes)
+            // so the 32-byte server stream receive window blocks `DoqStreamWriter`.
+            let mut large_query = vec![
+                0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 63,
+            ];
+            large_query.extend(std::iter::repeat_n(b'a', 63));
+            large_query.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+            let large_framed = Bytes::from(encode_doq_query_frame(&large_query).unwrap());
+
+            let early_reply = rt
+                .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    DoqPoolTarget {
+                        server: addr,
+                        tls_server_name: &sni,
+                        tls_config: &client_tls,
+                    },
+                    large_framed,
+                    DnsPoolConfig::default(),
+                    &shutdown,
+                    FakeSendDoqSpawner,
+                ))
+                .unwrap();
+            assert_eq!(early_reply, make_doq_packet(0x77));
+            rt.run_until_stalled();
+            assert!(
+                stats.has_client_reset_code(DnsQuicKind::DOQ_NO_ERROR),
+                "client must reset unfinished flow-control-blocked send stream with DOQ_NO_ERROR after early server reply"
+            );
+
+            // Subsequent small query (22 framed bytes <= 32-byte window) reuses conn #1 cleanly.
+            let next_reply = rt
+                .block_on(execute_pooled_doq::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    DoqPoolTarget {
+                        server: addr,
+                        tls_server_name: &sni,
+                        tls_config: &client_tls,
+                    },
+                    framed_doq_query(0x44),
+                    DnsPoolConfig::default(),
+                    &shutdown,
+                    FakeSendDoqSpawner,
+                ))
+                .unwrap();
+            assert_eq!(next_reply, make_doq_packet(0x44));
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 1);
+
+            shutdown.trigger();
+            rt.run_until_stalled();
+        });
+    }
+
+    #[test]
+    fn pooled_doq_driver_cancellation_segmentation_and_stream_credit_exhaustion() {
+        // 1. Cancelling `DoqMuxDriver::run` while an active stream is in flight
+        //    and an unsent `ConnReuse::Fresh` query sits in `handler.deferred`:
+        //    - Active stream is abandoned (RFC 9250 §4.4)
+        //    - Unsent `deferred` Fresh query gets `RetryDisposition::Retryable`
+        //      (never terminally failed!)
+        //    - `on_evict` fires and `CloseOnDropQuic` flushes `DOQ_NO_ERROR`.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doq_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                |_| VirtualDoqAction::HoldForCancel,
+            ));
+
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let evicted = Arc::new(AtomicBool::new(false));
+            let evicted_cb = Arc::clone(&evicted);
+            let addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+            let sni = virtual_sni();
+            let est = rt
+                .block_on(connect_doq::<VirtualUdpTransport>(
+                    addr,
+                    &sni,
+                    &client_tls,
+                    Duration::from_secs(30),
+                ))
+                .unwrap();
+            let (handle, driver) = new_doq_mux(
+                est,
+                Duration::from_secs(30),
+                1, // max_in_flight = 1 -> 2nd query stays in `handler.deferred`
+                Arc::clone(&shutdown),
+                move |_| evicted_cb.store(true, Ordering::SeqCst),
+            );
+
+            let active_out = Arc::new(Mutex::new(None));
+            let deferred_out = Arc::new(Mutex::new(None));
+            {
+                let h = handle.clone();
+                let slot = Arc::clone(&active_out);
+                FakeRuntime::spawn_send(async move {
+                    *slot.lock() =
+                        Some(h.send_query(framed_doq_query(0x81), ConnReuse::Fresh).await);
+                });
+            }
+            {
+                let h = handle.clone();
+                let slot = Arc::clone(&deferred_out);
+                FakeRuntime::spawn_send(async move {
+                    *slot.lock() =
+                        Some(h.send_query(framed_doq_query(0x82), ConnReuse::Fresh).await);
+                });
+            }
+
+            {
+                let mut driver_fut = std::pin::pin!(driver.run());
+                assert!(rt.poll_until_stalled(driver_fut.as_mut()).is_pending());
+                assert_eq!(stats.queries_received.load(Ordering::SeqCst), 1);
+                assert!(active_out.lock().is_none());
+                assert!(deferred_out.lock().is_none());
+                // Drop `driver_fut` directly here (simulating runtime task cancel).
+            }
+            rt.run_until_stalled();
+
+            assert!(evicted.load(Ordering::SeqCst));
+            //= references/rfc/rfc9250.txt#section-4.4
+            //= type=test
+            //# If a connection fails, all the
+            //# in-progress transactions on that connection MUST be abandoned.
+            match active_out
+                .lock()
+                .take()
+                .expect("active query must complete")
+            {
+                DoqSendOutcome::Failed { error, retry } => {
+                    assert_eq!(error.quic_kind(), Some(DnsQuicKind::Closed));
+                    assert_eq!(retry, RetryDisposition::Terminal);
+                }
+                DoqSendOutcome::Reply(_) => panic!("active query must be abandoned on cancel"),
+            }
+            match deferred_out
+                .lock()
+                .take()
+                .expect("deferred Fresh query must complete")
+            {
+                DoqSendOutcome::Failed { error, retry } => {
+                    assert_eq!(error.quic_kind(), Some(DnsQuicKind::Closed));
+                    assert_eq!(
+                        retry,
+                        RetryDisposition::Retryable,
+                        "unsent deferred Fresh query must stay Retryable when driver is cancelled"
+                    );
+                }
+                DoqSendOutcome::Reply(_) => panic!("deferred query must fail cleanly on cancel"),
+            }
+            assert!(
+                stats.has_close_code(DnsQuicKind::DOQ_NO_ERROR),
+                "cancelled driver must flush CONNECTION_CLOSE(DOQ_NO_ERROR)"
+            );
+        });
+
+        // 2. `DoqMuxDriver` `SleepUntilMono` idle timeout segments cleanly across
+        //    `MAX_SLEEP_SEGMENT` without premature eviction.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            // Server disables peer idle timeout so local `MAX_SLEEP_SEGMENT + 30s` governs.
+            let (client_tls, server_cfg) = build_virtual_doq_tls(None, &[b"doq"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doq_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                |_| VirtualDoqAction::Echo,
+            ));
+
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let evicted = Arc::new(AtomicBool::new(false));
+            let evicted_cb = Arc::clone(&evicted);
+            let addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+            let sni = virtual_sni();
+            let idle_target = MAX_SLEEP_SEGMENT + Duration::from_secs(30);
+            let est = rt
+                .block_on(connect_doq::<VirtualUdpTransport>(
+                    addr,
+                    &sni,
+                    &client_tls,
+                    idle_target,
+                ))
+                .unwrap();
+            let (handle, driver) =
+                new_doq_mux(est, idle_target, 4, Arc::clone(&shutdown), move |_| {
+                    evicted_cb.store(true, Ordering::SeqCst)
+                });
+            FakeRuntime::spawn_send(driver.run());
+            rt.run_until_stalled();
+            assert!(!evicted.load(Ordering::SeqCst));
+            assert!(handle.is_usable(FakeRuntime::now()));
+
+            // Advance by exactly MAX_SLEEP_SEGMENT (24 days): must segment
+            // cleanly without premature eviction!
+            rt.advance_and_drive(MAX_SLEEP_SEGMENT);
+            assert!(
+                !evicted.load(Ordering::SeqCst),
+                "DoqMuxDriver must not evict prematurely after one MAX_SLEEP_SEGMENT"
+            );
+            // Advance by the remaining 30s: driver retires and evicts cleanly.
+            rt.advance_and_drive(Duration::from_secs(30));
+            assert!(
+                evicted.load(Ordering::SeqCst),
+                "DoqMuxDriver must evict cleanly once composite idle deadline elapses"
+            );
+            assert!(!handle.is_usable(FakeRuntime::now()));
+        });
+
+        // 3. RFC 9250 §5.8 stream-credit exhaustion: when a server advertises
+        //    `max_concurrent_bidi_streams = 0` (no stream credit), `handle.is_usable`
+        //    flips to `false` immediately so new callers dial fresh, and cancelling
+        //    the stalled query retires and evicts the exhausted connection.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, mut server_cfg) =
+                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+            let mut transport = TransportConfig::default();
+            transport.initial_rtt(Duration::from_millis(10));
+            transport.keep_alive_interval(None);
+            transport.max_concurrent_bidi_streams(VarInt::from_u32(0));
+            server_cfg.transport_config(Arc::new(transport));
+
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doq_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                |_| VirtualDoqAction::Echo,
+            ));
+
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let evicted = Arc::new(AtomicBool::new(false));
+            let evicted_cb = Arc::clone(&evicted);
+            let addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+            let sni = virtual_sni();
+            let est = rt
+                .block_on(connect_doq::<VirtualUdpTransport>(
+                    addr,
+                    &sni,
+                    &client_tls,
+                    Duration::from_secs(30),
+                ))
+                .unwrap();
+            let (handle, driver) = new_doq_mux(
+                est,
+                Duration::from_secs(30),
+                4,
+                Arc::clone(&shutdown),
+                move |_| evicted_cb.store(true, Ordering::SeqCst),
+            );
+            FakeRuntime::spawn_send(driver.run());
+            rt.run_until_stalled();
+            assert!(handle.is_usable(FakeRuntime::now()));
+
+            {
+                let mut stalled_fut =
+                    std::pin::pin!(handle.send_query(framed_doq_query(0x91), ConnReuse::Fresh));
+                assert!(rt.poll_until_stalled(stalled_fut.as_mut()).is_pending());
+                assert!(
+                    !handle.is_usable(FakeRuntime::now()),
+                    "stream-credit-exhausted handle with zero active streams must immediately become unusable"
+                );
+                // Concurrent `send_query` racing on the exhausted handle MUST
+                // immediately reject as `Retryable` without queuing or adding
+                // phantom cancellations.
+                match rt.block_on(handle.send_query(framed_doq_query(0x92), ConnReuse::Fresh)) {
+                    DoqSendOutcome::Failed { error, retry } => {
+                        assert_eq!(error.quic_kind(), Some(DnsQuicKind::Closed));
+                        assert_eq!(retry, RetryDisposition::Retryable);
+                    }
+                    DoqSendOutcome::Reply(_) => {
+                        panic!("send_query on exhausted handle must fail fast as Retryable")
+                    }
+                }
+                assert_eq!(handle.pending_cancellations_len(), 0);
+            }
+            // Dropping the stalled query cancels it -> driver immediately retires & evicts.
+            rt.run_until_stalled();
+            assert!(
+                evicted.load(Ordering::SeqCst),
+                "exhausted DoQ driver must retire immediately once stalled query is cancelled"
+            );
+            assert!(stats.has_close_code(DnsQuicKind::DOQ_NO_ERROR));
+        });
+
+        // 4. Retiring an exhausted driver while a deferred query is still waiting
+        //    immediately releases that deferred query as `Retryable` without
+        //    waiting for `idle_timeout`, AND cancelling an active stream after
+        //    `idle_timeout` since admission still transmits `STOP_SENDING`
+        //    without prematurely tearing down a healthy pooled connection.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, mut server_cfg) =
+                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+            let mut transport = TransportConfig::default();
+            transport.initial_rtt(Duration::from_millis(10));
+            transport.keep_alive_interval(None);
+            transport.max_concurrent_bidi_streams(VarInt::from_u32(0));
+            server_cfg.transport_config(Arc::new(transport));
+
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doq_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                |_| VirtualDoqAction::Echo,
+            ));
+
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+            let sni = virtual_sni();
+            let est = rt
+                .block_on(connect_doq::<VirtualUdpTransport>(
+                    addr,
+                    &sni,
+                    &client_tls,
+                    Duration::from_secs(30),
+                ))
+                .unwrap();
+            let (handle, driver) = new_doq_mux(
+                est,
+                Duration::from_secs(30),
+                4,
+                Arc::clone(&shutdown),
+                |_| {},
+            );
+            FakeRuntime::spawn_send(driver.run());
+            rt.run_until_stalled();
+
+            let deferred_res = Arc::new(Mutex::new(None));
+            {
+                let h = handle.clone();
+                let slot = Arc::clone(&deferred_res);
+                FakeRuntime::spawn_send(async move {
+                    *slot.lock() =
+                        Some(h.send_query(framed_doq_query(0x93), ConnReuse::Fresh).await);
+                });
+            }
+            rt.run_until_stalled();
+            assert!(!handle.is_usable(FakeRuntime::now()));
+            assert!(deferred_res.lock().is_none());
+
+            // Eviction/retirement immediately unblocks the stalled deferred query.
+            handle.retire();
+            rt.run_until_stalled();
+            match deferred_res
+                .lock()
+                .take()
+                .expect("retiring an exhausted driver must immediately release deferred queries")
+            {
+                DoqSendOutcome::Failed { error, retry } => {
+                    assert_eq!(error.quic_kind(), Some(DnsQuicKind::Closed));
+                    assert_eq!(retry, RetryDisposition::Retryable);
+                }
+                DoqSendOutcome::Reply(_) => panic!("expected Retryable Closed on retired driver"),
+            }
+        });
+
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            // QUIC server idle timeout is 30s while local pool idle_timeout is 4s.
+            let (client_tls, server_cfg) =
+                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doq_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                |payload| {
+                    if doq_packet_tag(payload) == Some(0xee) {
+                        VirtualDoqAction::HoldForCancel
+                    } else {
+                        VirtualDoqAction::Echo
+                    }
+                },
+            ));
+
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let evicted = Arc::new(AtomicBool::new(false));
+            let evicted_cb = Arc::clone(&evicted);
+            let addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+            let sni = virtual_sni();
+            let est = rt
+                .block_on(connect_doq::<VirtualUdpTransport>(
+                    addr,
+                    &sni,
+                    &client_tls,
+                    Duration::from_secs(30),
+                ))
+                .unwrap();
+            let (handle, driver) = new_doq_mux(
+                est,
+                Duration::from_secs(4),
+                4,
+                Arc::clone(&shutdown),
+                move |_| evicted_cb.store(true, Ordering::SeqCst),
+            );
+            FakeRuntime::spawn_send(driver.run());
+            rt.run_until_stalled();
+
+            // Hold an active query for 5s (> 4s pool idle_timeout), then cancel it.
+            {
+                let mut held =
+                    std::pin::pin!(handle.send_query(framed_doq_query(0xee), ConnReuse::Fresh));
+                assert!(rt.poll_until_stalled(held.as_mut()).is_pending());
+                assert_eq!(stats.queries_received.load(Ordering::SeqCst), 1);
+                rt.advance_and_drive(Duration::from_secs(5));
+            }
+            rt.run_until_stalled();
+            assert!(
+                !evicted.load(Ordering::SeqCst),
+                "cancelling a long-running active stream must not immediately tear down the pooled connection"
+            );
+            assert!(
+                stats.has_stop_sending_code(DnsQuicKind::DOQ_REQUEST_CANCELLED),
+                "STOP_SENDING(DOQ_REQUEST_CANCELLED) must be transmitted before any idle teardown"
+            );
+            // Follow-up query still reuses the SAME healthy pooled connection.
+            match rt.block_on(handle.send_query(framed_doq_query(0x94), ConnReuse::Reused)) {
+                DoqSendOutcome::Reply(pkt) => assert_eq!(pkt, make_doq_packet(0x94)),
+                DoqSendOutcome::Failed { error, .. } => {
+                    panic!("healthy pooled connection must serve follow-up query, got {error:?}")
+                }
+            }
+            shutdown.trigger();
+            rt.run_until_stalled();
+        });
+
+        // 5. Retiring a connection with an active stream and a queued deferred
+        //    query MUST immediately release the unsent deferred query as
+        //    `Retryable` without opening a new stream on the retiring
+        //    connection, while allowing the active stream to finish cleanly.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doq_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                |payload| {
+                    if doq_packet_tag(payload) == Some(0xee) {
+                        VirtualDoqAction::HoldForCancel
+                    } else {
+                        VirtualDoqAction::Echo
+                    }
+                },
+            ));
+
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let evicted = Arc::new(AtomicBool::new(false));
+            let evicted_cb = Arc::clone(&evicted);
+            let addr: SocketAddr = "127.0.0.1:853".parse().unwrap();
+            let sni = virtual_sni();
+            let est = rt
+                .block_on(connect_doq::<VirtualUdpTransport>(
+                    addr,
+                    &sni,
+                    &client_tls,
+                    Duration::from_secs(30),
+                ))
+                .unwrap();
+            let (handle, driver) = new_doq_mux(
+                est,
+                Duration::from_secs(30),
+                1,
+                Arc::clone(&shutdown),
+                move |_| evicted_cb.store(true, Ordering::SeqCst),
+            );
+            FakeRuntime::spawn_send(driver.run());
+            rt.run_until_stalled();
+
+            let deferred_res = Arc::new(Mutex::new(None));
+            {
+                // Fill the sole `max_in_flight = 1` slot with an active query.
+                let mut active_fut =
+                    std::pin::pin!(handle.send_query(framed_doq_query(0xee), ConnReuse::Fresh));
+                assert!(rt.poll_until_stalled(active_fut.as_mut()).is_pending());
+                assert_eq!(stats.queries_received.load(Ordering::SeqCst), 1);
+
+                // Queue a second query into `deferred`.
+                let h = handle.clone();
+                let slot = Arc::clone(&deferred_res);
+                FakeRuntime::spawn_send(async move {
+                    *slot.lock() =
+                        Some(h.send_query(framed_doq_query(0x95), ConnReuse::Fresh).await);
+                });
+                rt.run_until_stalled();
+                assert!(deferred_res.lock().is_none());
+
+                // Retire while Stream 0 is still active: unsent deferred query
+                // MUST be released immediately as Retryable, Stream 0 stays
+                // active, and NO second stream is ever admitted.
+                handle.retire();
+                rt.run_until_stalled();
+                assert!(!evicted.load(Ordering::SeqCst));
+                match deferred_res
+                    .lock()
+                    .take()
+                    .expect("retiring driver must immediately release unsent deferred query")
+                {
+                    DoqSendOutcome::Failed { error, retry } => {
+                        assert_eq!(error.quic_kind(), Some(DnsQuicKind::Closed));
+                        assert_eq!(retry, RetryDisposition::Retryable);
+                    }
+                    DoqSendOutcome::Reply(_) => {
+                        panic!("retired driver must never admit unsent deferred queries")
+                    }
+                }
+                assert_eq!(
+                    stats.queries_received.load(Ordering::SeqCst),
+                    1,
+                    "retired driver must not open a new stream for deferred queries"
+                );
+            }
+            // Once the active stream finishes/cancels, driver retires cleanly.
+            rt.run_until_stalled();
+            assert!(evicted.load(Ordering::SeqCst));
+            assert_eq!(stats.queries_received.load(Ordering::SeqCst), 1);
+            assert!(stats.has_close_code(DnsQuicKind::DOQ_NO_ERROR));
         });
     }
 }

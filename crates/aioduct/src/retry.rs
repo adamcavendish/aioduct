@@ -679,7 +679,8 @@ mod tests {
             use std::io::ErrorKind;
 
             use crate::dns::{
-                DnsError, DnsHttpKind, DnsTlsKind, DnsWireKind, DnssecValidationKind,
+                DnsEncryptedProtocol, DnsError, DnsHttpKind, DnsQuicKind, DnsTlsKind, DnsWireKind,
+                DnssecValidationKind,
             };
 
             let server = "127.0.0.1:53".parse().unwrap();
@@ -715,6 +716,14 @@ mod tests {
                     kind: DnsHttpKind::GoAway { reason: Some(0) },
                     message: "goaway".to_owned(),
                 },
+                DnsError::Quic {
+                    kind: DnsQuicKind::TimedOut,
+                    message: "quic idle timeout".to_owned(),
+                },
+                DnsError::Quic {
+                    kind: DnsQuicKind::StreamReset { code: 0x1 },
+                    message: "DOQ_INTERNAL_ERROR".to_owned(),
+                },
             ] {
                 let err = AioductError::Dns(retryable);
                 assert!(is_retryable_error(&err), "expected retryable: {err:?}");
@@ -733,7 +742,18 @@ mod tests {
                 DnsError::InvalidServerTarget {
                     server: "0.0.0.0:53".parse().unwrap(),
                 },
-                DnsError::ForbiddenDotPort { port: 53 },
+                DnsError::ForbiddenPlaintextPort {
+                    protocol: DnsEncryptedProtocol::DoT,
+                    port: 53,
+                },
+                DnsError::ForbiddenPlaintextPort {
+                    protocol: DnsEncryptedProtocol::DoQ,
+                    port: 53,
+                },
+                DnsError::Quic {
+                    kind: DnsQuicKind::Protocol,
+                    message: "protocol error".to_owned(),
+                },
                 DnsError::Wire(DnsWireKind::EmptyName),
                 DnsError::DnssecValidation(DnssecValidationKind::SignatureVerificationFailed),
                 DnsError::DnssecValidation(DnssecValidationKind::SignatureTimeInvalid),

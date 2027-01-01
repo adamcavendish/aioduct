@@ -472,7 +472,7 @@ pub(super) fn map_h2_aioduct_error(err: AioductError) -> DnsError {
             } => DnsError::Http {
                 kind: if *origin == PeerOrigin::Remote {
                     DnsHttpKind::GoAway {
-                        reason: Some(*reason_code),
+                        reason: Some(u64::from(*reason_code)),
                     }
                 } else {
                     DnsHttpKind::Protocol
@@ -486,7 +486,7 @@ pub(super) fn map_h2_aioduct_error(err: AioductError) -> DnsError {
             } => DnsError::Http {
                 kind: if *origin == PeerOrigin::Remote {
                     DnsHttpKind::StreamReset {
-                        reason: Some(*reason_code),
+                        reason: Some(u64::from(*reason_code)),
                     }
                 } else {
                     DnsHttpKind::Protocol

@@ -1,21 +1,30 @@
 //! Internal protocol-specific TLS configuration and handshake helpers for
-//! DNS-over-TLS (RFC 7858) and DNS-over-HTTPS (RFC 8484).
+//! DNS-over-TLS (RFC 7858), DNS-over-HTTPS (RFC 8484), and DNS-over-QUIC
+//! (RFC 9250).
 //!
 //! Strictly `pub(crate)` / `pub(super)`: callers supply [`RustlsConnector`] on
 //! [`DnsResolverBuilder::tls`](crate::dns::DnsResolverBuilder::tls), and this module
 //! lazily derives ALPN-isolated `rustls::ClientConfig`s (`dot` for DoT;
-//! `h2`/`http/1.1` for DoH) while keeping plain UDP/TCP lookups free of TLS
-//! initialization cost.
+//! `h2`/`http/1.1` for DoH; `doq` for DoQ) while keeping plain UDP/TCP lookups
+//! free of TLS initialization cost.
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "dot", feature = "doh"))]
 use std::io;
+#[cfg(any(feature = "dot", feature = "doh"))]
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 
+#[cfg(any(feature = "dot", feature = "doh"))]
 use super::transport::DnsTransport;
+#[cfg(feature = "doq")]
+use crate::dns::doq_proto::DOQ_ALPN;
+#[cfg(any(feature = "dot", feature = "doh"))]
 use crate::dns::{DnsError, DnsTlsKind};
-use crate::tls::{RustlsConnector, TlsStream};
+use crate::tls::RustlsConnector;
+#[cfg(any(feature = "dot", feature = "doh"))]
+use crate::tls::TlsStream;
 
 #[cfg(feature = "dot")]
 pub(super) const DOT_ALPN: &[u8] = b"dot";
@@ -36,19 +45,23 @@ static DEFAULT_BASE_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new(
 static DEFAULT_DOT_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 #[cfg(feature = "doh")]
 static DEFAULT_DOH_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+#[cfg(feature = "doq")]
+static DEFAULT_DOQ_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
 
 fn default_base_client_config() -> &'static Arc<rustls::ClientConfig> {
     DEFAULT_BASE_CONFIG.get_or_init(|| Arc::clone(RustlsConnector::with_webpki_roots().config()))
 }
 
 /// Internal per-resolver TLS state deriving isolated `rustls::ClientConfig`s
-/// for DoT and DoH from an optional caller-supplied [`RustlsConnector`].
+/// for DoT, DoH, and DoQ from an optional caller-supplied [`RustlsConnector`].
 pub(crate) struct DnsTlsConfig {
     base: Option<Arc<rustls::ClientConfig>>,
     #[cfg(feature = "dot")]
     dot_config: OnceLock<Arc<rustls::ClientConfig>>,
     #[cfg(feature = "doh")]
     doh_config: OnceLock<Arc<rustls::ClientConfig>>,
+    #[cfg(feature = "doq")]
+    doq_config: OnceLock<Arc<rustls::ClientConfig>>,
 }
 
 impl DnsTlsConfig {
@@ -61,6 +74,8 @@ impl DnsTlsConfig {
             dot_config: OnceLock::new(),
             #[cfg(feature = "doh")]
             doh_config: OnceLock::new(),
+            #[cfg(feature = "doq")]
+            doq_config: OnceLock::new(),
         }
     }
 
@@ -72,6 +87,8 @@ impl DnsTlsConfig {
             dot_config: OnceLock::new(),
             #[cfg(feature = "doh")]
             doh_config: OnceLock::new(),
+            #[cfg(feature = "doq")]
+            doq_config: OnceLock::new(),
         }
     }
 
@@ -124,6 +141,23 @@ impl DnsTlsConfig {
             })),
         }
     }
+
+    /// Return the DoQ-isolated `rustls::ClientConfig` advertising ONLY the
+    /// `doq` ALPN token (RFC 9250 §§4.1, 8.1), with session resumption and
+    /// 0-RTT early data disabled (RFC 9250 §§7.1–7.2) and `check_selected_alpn`
+    /// enforced.
+    #[cfg(feature = "doq")]
+    pub(crate) fn doq_client_config(&self) -> Arc<rustls::ClientConfig> {
+        match &self.base {
+            None => Arc::clone(DEFAULT_DOQ_CONFIG.get_or_init(|| {
+                isolate_dns_client_config(default_base_client_config(), vec![DOQ_ALPN.to_vec()])
+            })),
+            Some(base) => Arc::clone(
+                self.doq_config
+                    .get_or_init(|| isolate_dns_client_config(base, vec![DOQ_ALPN.to_vec()])),
+            ),
+        }
+    }
 }
 
 fn isolate_dns_client_config(
@@ -141,10 +175,12 @@ fn isolate_dns_client_config(
     Arc::new(cfg)
 }
 
+#[cfg(any(feature = "dot", feature = "doh"))]
 pub(super) fn classify_rustls_in_io(err: &io::Error) -> Option<DnsTlsKind> {
     crate::error::io_error_payload::<rustls::Error>(err).map(classify_rustls_error)
 }
 
+#[cfg(any(feature = "dot", feature = "doh"))]
 fn classify_rustls_error(err: &rustls::Error) -> DnsTlsKind {
     match err {
         rustls::Error::InvalidCertificate(_)
@@ -163,6 +199,7 @@ fn classify_rustls_error(err: &rustls::Error) -> DnsTlsKind {
 /// Classify a TLS handshake `io::Error`, distinguishing genuine TLS/certificate/
 /// ALPN/SNI errors (`Tls`, permanent) from transient TCP peer drops or socket
 /// resets during handshake (`UnexpectedEof` / `Io`, transient).
+#[cfg(any(feature = "dot", feature = "doh"))]
 fn map_tls_handshake_error(err: io::Error) -> DnsError {
     if let Some(kind) = classify_rustls_in_io(&err) {
         DnsError::Tls {
@@ -191,6 +228,7 @@ fn map_tls_handshake_error(err: io::Error) -> DnsError {
 /// `client_config`.
 ///
 /// Never falls back to cleartext on failure.
+#[cfg(any(feature = "dot", feature = "doh"))]
 pub(super) async fn connect_dns_tls<T: DnsTransport>(
     server_addr: SocketAddr,
     server_name: rustls::pki_types::ServerName<'static>,
@@ -266,8 +304,39 @@ pub(super) fn verify_doh_alpn(alpn: Option<&[u8]>) -> Result<DohHttpVersion, Dns
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(feature = "dot", feature = "doh"))]
     use super::super::transport::TestAsyncIoTransport;
     use super::*;
+
+    #[cfg(feature = "doq")]
+    #[test]
+    fn doq_client_config_sets_only_doq_alpn_and_disables_resumption_and_early_data() {
+        let default_tls = DnsTlsConfig::default_lazy();
+        let other_default_tls = DnsTlsConfig::default_lazy();
+        let doq_default = default_tls.doq_client_config();
+        assert_eq!(doq_default.alpn_protocols, vec![b"doq".to_vec()]);
+        assert!(doq_default.check_selected_alpn);
+        assert!(!doq_default.enable_early_data);
+        assert!(Arc::ptr_eq(&doq_default, &default_tls.doq_client_config()));
+        assert!(Arc::ptr_eq(
+            &doq_default,
+            &other_default_tls.doq_client_config()
+        ));
+
+        let mut connector = RustlsConnector::with_webpki_roots();
+        connector.config_mut().alpn_protocols = vec![b"h2".to_vec(), b"dot".to_vec()];
+        connector.config_mut().enable_early_data = true;
+        connector.config_mut().check_selected_alpn = false;
+        let custom_tls = DnsTlsConfig::from_connector(&connector);
+        let doq_cfg = custom_tls.doq_client_config();
+        assert_eq!(doq_cfg.alpn_protocols, vec![b"doq".to_vec()]);
+        assert!(doq_cfg.check_selected_alpn);
+        assert!(!doq_cfg.enable_early_data);
+        assert_eq!(
+            format!("{:?}", doq_cfg.resumption),
+            format!("{:?}", rustls::client::Resumption::disabled())
+        );
+    }
 
     #[cfg(feature = "dot")]
     #[test]
@@ -392,6 +461,7 @@ mod tests {
         ));
     }
 
+    #[cfg(any(feature = "dot", feature = "doh"))]
     #[test]
     fn connect_dns_tls_maps_tcp_connect_failure_to_connect_error() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -416,6 +486,7 @@ mod tests {
         assert!(matches!(err, DnsError::Connect { .. }));
     }
 
+    #[cfg(any(feature = "dot", feature = "doh"))]
     #[test]
     fn map_tls_handshake_error_separates_transient_transport_drops_from_tls_failures() {
         // Raw EOF / socket reset without a rustls::Error source -> transient.

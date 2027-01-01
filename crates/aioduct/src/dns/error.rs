@@ -782,7 +782,7 @@ impl fmt::Display for DnsFramingKind {
     }
 }
 
-/// Structured reason a DNS-over-TLS or DNS-over-HTTPS TLS session failed.
+/// Structured reason an encrypted DNS TLS session (DoT, DoH, or DoQ) failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DnsTlsKind {
@@ -790,7 +790,7 @@ pub enum DnsTlsKind {
     Certificate,
     /// Peer terminated the handshake or session with a TLS alert description code.
     PeerAlert(u8),
-    /// Negotiated ALPN protocol did not satisfy the DoT or DoH requirement.
+    /// Negotiated ALPN protocol did not satisfy the DoT, DoH, or DoQ requirement.
     AlpnMismatch,
     /// TLS configuration or handshake received invalid input (such as an invalid SNI).
     InvalidInput,
@@ -806,6 +806,105 @@ impl fmt::Display for DnsTlsKind {
             Self::AlpnMismatch => f.write_str("ALPN mismatch"),
             Self::InvalidInput => f.write_str("invalid input"),
             Self::Handshake => f.write_str("handshake"),
+        }
+    }
+}
+
+/// Encrypted DNS transport protocol that forbids plaintext DNS port 53
+/// (RFC 7858 §3.1 for DoT; RFC 9250 §4.1.1 for DoQ).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DnsEncryptedProtocol {
+    /// DNS-over-TLS (RFC 7858).
+    DoT,
+    /// DNS-over-QUIC (RFC 9250).
+    DoQ,
+}
+
+impl fmt::Display for DnsEncryptedProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DoT => f.write_str("DNS-over-TLS"),
+            Self::DoQ => f.write_str("DNS-over-QUIC"),
+        }
+    }
+}
+
+/// Structured reason a DNS-over-QUIC (RFC 9250) transport session or stream
+/// failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DnsQuicKind {
+    /// QUIC handshake or idle timeout elapsed (RFC 9000 §10.1, RFC 9250 §4.4).
+    TimedOut,
+    /// Peer closed the QUIC connection with an application error code
+    /// (RFC 9250 §4.3).
+    ApplicationClose {
+        /// 62-bit QUIC application error code (for example
+        /// [`DnsQuicKind::DOQ_PROTOCOL_ERROR`]).
+        code: u64,
+    },
+    /// Peer aborted a DNS transaction stream with QUIC `RESET_STREAM`
+    /// (RFC 9250 §4.3.2).
+    StreamReset {
+        /// 62-bit QUIC application error code carried in `RESET_STREAM`.
+        code: u64,
+    },
+    /// Peer unexpectedly requested `STOP_SENDING` on a client query stream
+    /// (RFC 9250 §4.3.3).
+    StreamStopped {
+        /// 62-bit QUIC application error code carried in `STOP_SENDING`, when
+        /// still available from the transport stream state.
+        code: Option<u64>,
+    },
+    /// QUIC transport-layer error (RFC 9000 §20.1), excluding TLS crypto
+    /// errors which surface through [`DnsError::Tls`].
+    Transport {
+        /// QUIC transport error code.
+        code: u64,
+    },
+    /// Peer issued a QUIC stateless reset (RFC 9000 §10.3, RFC 9250 §4.4).
+    StatelessReset,
+    /// QUIC version negotiation failed.
+    VersionMismatch,
+    /// Local DoQ protocol violation detected in peer stream behavior
+    /// (RFC 9250 §4.3.3).
+    Protocol,
+    /// QUIC connection closed locally or exhausted connection IDs.
+    Closed,
+}
+
+impl DnsQuicKind {
+    /// RFC 9250 §4.3: No error (graceful close of connection or stream).
+    pub const DOQ_NO_ERROR: u64 = 0x0;
+    /// RFC 9250 §4.3: Internal implementation error aborting a transaction or connection.
+    pub const DOQ_INTERNAL_ERROR: u64 = 0x1;
+    /// RFC 9250 §4.3: Protocol violation forcibly aborting the connection.
+    pub const DOQ_PROTOCOL_ERROR: u64 = 0x2;
+    /// RFC 9250 §4.3: Client cancelling an outstanding DNS transaction via `STOP_SENDING`.
+    pub const DOQ_REQUEST_CANCELLED: u64 = 0x3;
+    /// RFC 9250 §4.3: Connection closed due to excessive load.
+    pub const DOQ_EXCESSIVE_LOAD: u64 = 0x4;
+    /// RFC 9250 §4.3: Unspecified error reason (and fallback for unknown error codes
+    /// per RFC 9250 §4.3.4).
+    pub const DOQ_UNSPECIFIED_ERROR: u64 = 0x5;
+}
+
+impl fmt::Display for DnsQuicKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TimedOut => f.write_str("timed out"),
+            Self::ApplicationClose { code } => write!(f, "application close (code 0x{code:x})"),
+            Self::StreamReset { code } => write!(f, "stream reset (code 0x{code:x})"),
+            Self::StreamStopped { code: Some(code) } => {
+                write!(f, "stream stopped (code 0x{code:x})")
+            }
+            Self::StreamStopped { code: None } => f.write_str("stream stopped"),
+            Self::Transport { code } => write!(f, "transport error (code 0x{code:x})"),
+            Self::StatelessReset => f.write_str("stateless reset"),
+            Self::VersionMismatch => f.write_str("version mismatch"),
+            Self::Protocol => f.write_str("protocol violation"),
+            Self::Closed => f.write_str("connection closed"),
         }
     }
 }
@@ -837,15 +936,15 @@ pub enum DnsHttpKind {
     EmptyResponseBody,
     /// Failed to construct the DoH HTTP request.
     RequestBuild,
-    /// HTTP/2 connection received `GOAWAY` from the DoH server.
+    /// HTTP connection received `GOAWAY` from the DoH server.
     GoAway {
-        /// HTTP/2 error code carried in `GOAWAY`, when available.
-        reason: Option<u32>,
+        /// HTTP error code carried in `GOAWAY`, when available.
+        reason: Option<u64>,
     },
-    /// HTTP/2 stream was reset (`RST_STREAM`) by the DoH server.
+    /// HTTP stream was reset by the DoH server.
     StreamReset {
-        /// HTTP/2 error code carried in `RST_STREAM`, when available.
-        reason: Option<u32>,
+        /// HTTP error code carried in the stream reset, when available.
+        reason: Option<u64>,
     },
     /// HTTP exchange was canceled or body upload was aborted before completion.
     Canceled,
@@ -867,12 +966,12 @@ impl fmt::Display for DnsHttpKind {
             }
             Self::EmptyResponseBody => f.write_str("empty response body"),
             Self::RequestBuild => f.write_str("request construction error"),
-            Self::GoAway { reason: Some(code) } => write!(f, "HTTP/2 GOAWAY (code {code})"),
-            Self::GoAway { reason: None } => f.write_str("HTTP/2 GOAWAY"),
+            Self::GoAway { reason: Some(code) } => write!(f, "HTTP GOAWAY (code {code})"),
+            Self::GoAway { reason: None } => f.write_str("HTTP GOAWAY"),
             Self::StreamReset { reason: Some(code) } => {
-                write!(f, "HTTP/2 stream reset (code {code})")
+                write!(f, "HTTP stream reset (code {code})")
             }
-            Self::StreamReset { reason: None } => f.write_str("HTTP/2 stream reset"),
+            Self::StreamReset { reason: None } => f.write_str("HTTP stream reset"),
             Self::Canceled => f.write_str("request canceled"),
             Self::Transport => f.write_str("HTTP transport error"),
             Self::Protocol => f.write_str("HTTP protocol error"),
@@ -1054,9 +1153,12 @@ pub enum DnsError {
         server: SocketAddr,
     },
 
-    /// DNS-over-TLS attempted to use a forbidden plaintext DNS port (RFC 7858 §3.1).
-    #[error("DNS-over-TLS must not use plaintext DNS port {port} (RFC 7858 §3.1)")]
-    ForbiddenDotPort {
+    /// Encrypted DNS transport attempted to use a forbidden plaintext DNS port
+    /// (RFC 7858 §3.1 for DoT; RFC 9250 §4.1.1 for DoQ).
+    #[error("{protocol} must not use plaintext DNS port {port}")]
+    ForbiddenPlaintextPort {
+        /// Encrypted DNS protocol that rejected the plaintext port.
+        protocol: DnsEncryptedProtocol,
         /// Forbidden plaintext DNS port number (such as `53`).
         port: u16,
     },
@@ -1080,7 +1182,7 @@ pub enum DnsError {
         rcode: u16,
     },
 
-    /// Upstream server set `TC=1` on a stream/reliable DNS transport (TCP, DoT, or DoH).
+    /// Upstream server set `TC=1` on a stream/reliable DNS transport (TCP, DoT, DoH, or DoQ).
     #[error("truncated DNS response over stream transport")]
     TruncatedTcpResponse,
 
@@ -1114,8 +1216,8 @@ pub enum DnsError {
     #[error("DNS stream framing error: {0}")]
     Framing(DnsFramingKind),
 
-    /// TLS handshake, certificate verification, or ALPN negotiation failure for DoT/DoH.
-    #[error("DNS over TLS/HTTPS {kind} error: {message}")]
+    /// TLS handshake, certificate verification, or ALPN negotiation failure for DoT/DoH/DoQ.
+    #[error("DNS TLS {kind} error: {message}")]
     Tls {
         /// Structured TLS failure category.
         kind: DnsTlsKind,
@@ -1128,6 +1230,15 @@ pub enum DnsError {
     Http {
         /// Structured DoH HTTP failure category.
         kind: DnsHttpKind,
+        /// Diagnostic error message.
+        message: String,
+    },
+
+    /// QUIC transport or protocol error on a DNS-over-QUIC exchange.
+    #[error("DNS over QUIC {kind}: {message}")]
+    Quic {
+        /// Structured QUIC failure category.
+        kind: DnsQuicKind,
         /// Diagnostic error message.
         message: String,
     },
@@ -1176,6 +1287,10 @@ impl DnsError {
                     kind: ErrorKind::TimedOut,
                     ..
                 }
+                | Self::Quic {
+                    kind: DnsQuicKind::TimedOut,
+                    ..
+                }
         )
     }
 
@@ -1216,11 +1331,20 @@ impl DnsError {
         }
     }
 
-    /// Returns the structured TLS failure kind when this is a DoT/DoH TLS
+    /// Returns the structured TLS failure kind when this is a DoT/DoH/DoQ TLS
     /// failure (unwrapping any [`DnsError::AllServersFailed`] layers).
     pub fn tls_kind(&self) -> Option<DnsTlsKind> {
         match self.leaf_failure() {
             Self::Tls { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
+    /// Returns the structured QUIC failure kind when this is a DoQ
+    /// failure (unwrapping any [`DnsError::AllServersFailed`] layers).
+    pub fn quic_kind(&self) -> Option<DnsQuicKind> {
+        match self.leaf_failure() {
+            Self::Quic { kind, .. } => Some(*kind),
             _ => None,
         }
     }
@@ -1311,11 +1435,12 @@ impl DnsError {
             leaf,
             Self::Entropy { .. }
                 | Self::InvalidServerTarget { .. }
-                | Self::ForbiddenDotPort { .. }
+                | Self::ForbiddenPlaintextPort { .. }
                 | Self::UnsupportedTransport
                 | Self::DnssecValidation(_)
                 | Self::Tls { .. }
                 | Self::Http { .. }
+                | Self::Quic { .. }
         ) {
             return true;
         }
@@ -1384,8 +1509,9 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     use super::{
-        DnsError, DnsFramingKind, DnsHttpKind, DnsRdataLengthExpectation, DnsResponseMismatchKind,
-        DnsSection, DnsTlsKind, DnsWireKind, DnssecValidationKind, rcode_name,
+        DnsEncryptedProtocol, DnsError, DnsFramingKind, DnsHttpKind, DnsQuicKind,
+        DnsRdataLengthExpectation, DnsResponseMismatchKind, DnsSection, DnsTlsKind, DnsWireKind,
+        DnssecValidationKind, rcode_name,
     };
 
     fn assert_pairwise_distinct_clone_and_display<T>(samples: &[T])
@@ -1661,6 +1787,32 @@ mod tests {
         ]);
 
         assert_pairwise_distinct_clone_and_display(&[
+            DnsEncryptedProtocol::DoT,
+            DnsEncryptedProtocol::DoQ,
+        ]);
+
+        assert_pairwise_distinct_clone_and_display(&[
+            DnsQuicKind::TimedOut,
+            DnsQuicKind::ApplicationClose { code: 0x0 },
+            DnsQuicKind::ApplicationClose { code: 0x2 },
+            DnsQuicKind::StreamReset { code: 0x1 },
+            DnsQuicKind::StreamReset { code: 0x5 },
+            DnsQuicKind::StreamStopped {
+                code: Some(DnsQuicKind::DOQ_REQUEST_CANCELLED),
+            },
+            DnsQuicKind::StreamStopped {
+                code: Some(DnsQuicKind::DOQ_UNSPECIFIED_ERROR),
+            },
+            DnsQuicKind::StreamStopped { code: None },
+            DnsQuicKind::Transport { code: 0xa },
+            DnsQuicKind::Transport { code: 0xb },
+            DnsQuicKind::StatelessReset,
+            DnsQuicKind::VersionMismatch,
+            DnsQuicKind::Protocol,
+            DnsQuicKind::Closed,
+        ]);
+
+        assert_pairwise_distinct_clone_and_display(&[
             DnsHttpKind::UnexpectedStatus { status: 400 },
             DnsHttpKind::UnexpectedStatus { status: 503 },
             DnsHttpKind::InvalidContentType,
@@ -1670,8 +1822,14 @@ mod tests {
             DnsHttpKind::EmptyResponseBody,
             DnsHttpKind::RequestBuild,
             DnsHttpKind::GoAway { reason: Some(0) },
+            DnsHttpKind::GoAway {
+                reason: Some(0x100),
+            },
             DnsHttpKind::GoAway { reason: None },
             DnsHttpKind::StreamReset { reason: Some(8) },
+            DnsHttpKind::StreamReset {
+                reason: Some(0x10b),
+            },
             DnsHttpKind::StreamReset { reason: None },
             DnsHttpKind::Canceled,
             DnsHttpKind::Transport,
@@ -1736,7 +1894,14 @@ mod tests {
             DnsError::InvalidServerTarget {
                 server: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 53),
             },
-            DnsError::ForbiddenDotPort { port: 53 },
+            DnsError::ForbiddenPlaintextPort {
+                protocol: DnsEncryptedProtocol::DoT,
+                port: 53,
+            },
+            DnsError::ForbiddenPlaintextPort {
+                protocol: DnsEncryptedProtocol::DoQ,
+                port: 53,
+            },
             DnsError::Wire(DnsWireKind::TruncatedSection {
                 section: DnsSection::Answer,
             }),
@@ -1782,6 +1947,14 @@ mod tests {
             DnsError::Http {
                 kind: DnsHttpKind::InvalidContentType,
                 message: "unavailable".to_owned(),
+            },
+            DnsError::Quic {
+                kind: DnsQuicKind::TimedOut,
+                message: "idle timeout".to_owned(),
+            },
+            DnsError::Quic {
+                kind: DnsQuicKind::ApplicationClose { code: 0x2 },
+                message: "protocol error".to_owned(),
             },
             DnsError::DnssecValidation(DnssecValidationKind::SignatureVerificationFailed),
             DnsError::DnssecValidation(DnssecValidationKind::MissingRrsig),
@@ -1893,6 +2066,29 @@ mod tests {
             }),
         };
         assert_eq!(tls_alert.tls_kind(), Some(DnsTlsKind::PeerAlert(40)));
+        assert_eq!(tls_alert.quic_kind(), None);
+
+        let quic_timeout = DnsError::AllServersFailed {
+            last_server: alt_addr,
+            last_failure: Box::new(DnsError::Quic {
+                kind: DnsQuicKind::TimedOut,
+                message: "handshake timed out".to_owned(),
+            }),
+        };
+        assert!(quic_timeout.is_timeout());
+        assert_eq!(quic_timeout.quic_kind(), Some(DnsQuicKind::TimedOut));
+        assert!(quic_timeout.is_fatal_service_binding_error(false));
+        assert!(quic_timeout.is_fatal_service_binding_error(true));
+
+        let quic_reset = DnsError::Quic {
+            kind: DnsQuicKind::StreamReset { code: 0x1 },
+            message: "internal error".to_owned(),
+        };
+        assert!(!quic_reset.is_timeout());
+        assert_eq!(
+            quic_reset.quic_kind(),
+            Some(DnsQuicKind::StreamReset { code: 0x1 })
+        );
 
         let wrapped_entropy = DnsError::AllServersFailed {
             last_server: addr,

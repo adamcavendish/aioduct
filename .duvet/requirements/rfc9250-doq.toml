@@ -1,6 +1,16 @@
-# Curated DNS-over-QUIC (RFC 9250) default port and Message ID requirements
-# tracked by Duvet.
-# References point directly to the vendored canonical RFC text in references/rfc/.
+# Curated DNS-over-QUIC (RFC 9250) and EDNS(0) padding (RFC 7830 / RFC 8467)
+# protocol, framing, privacy, and connection-management requirements tracked by
+# Duvet.
+# References point directly to the vendored canonical RFC texts in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.1"
+level = "MUST"
+quote = '''
+During connection establishment, DoQ support is indicated by selecting
+the Application-Layer Protocol Negotiation (ALPN) token "doq" in the
+crypto handshake.
+'''
 
 [[spec]]
 target = "references/rfc/rfc9250.txt#section-4.1.1"
@@ -12,6 +22,40 @@ unless there is a mutual agreement to use another port.
 '''
 
 [[spec]]
+target = "references/rfc/rfc9250.txt#section-4.1.1"
+level = "MUST"
+quote = '''
+DoQ connections MUST NOT use UDP port 53.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.2"
+level = "MUST"
+quote = '''
+The client MUST select the next available client-initiated
+bidirectional stream for each subsequent query on a QUIC connection,
+in conformance with the QUIC transport specification [RFC9000].
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.2"
+level = "MUST"
+quote = '''
+The client MUST send the DNS query over the selected stream and MUST
+indicate through the STREAM FIN mechanism that no further data will
+be sent on that stream.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.2"
+level = "MUST"
+quote = '''
+All DNS messages (queries and responses) sent over DoQ connections
+MUST be encoded as a 2-octet length field followed by the message
+content as specified in [RFC1035].
+'''
+
+[[spec]]
 target = "references/rfc/rfc9250.txt#section-4.2.1"
 level = "MUST"
 quote = '''
@@ -19,4 +63,236 @@ When sending queries over a QUIC connection, the DNS Message ID MUST
 be set to 0.  The stream mapping for DoQ allows for unambiguous
 correlation of queries and responses, so the Message ID field is not
 required.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.3.1"
+level = "MUST"
+quote = '''
+If a DoQ client wishes to cancel an outstanding
+request, it MUST issue a QUIC STOP_SENDING, and it SHOULD use the
+error code DOQ_REQUEST_CANCELLED.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.3.2"
+level = "MUST"
+quote = '''
+If a server is incapable of sending a DNS response due to an internal
+error, it SHOULD issue a QUIC RESET_STREAM frame.  The error code
+SHOULD be set to DOQ_INTERNAL_ERROR.  The corresponding DNS
+transaction MUST be abandoned.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.3.3"
+level = "SHOULD"
+quote = '''
+*  a client or server receives a message with a non-zero Message ID
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.3.3"
+level = "SHOULD"
+quote = '''
+*  a client or server receives a STREAM FIN before receiving all the
+   bytes for a message indicated in the 2-octet length field
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.3.3"
+level = "SHOULD"
+quote = '''
+*  a client receives a STREAM FIN before receiving all the expected
+   responses
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.3.3"
+level = "SHOULD"
+quote = '''
+*  a client receives a different number of responses on a stream than
+   expected (e.g., multiple responses to a query for an A record)
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.3.3"
+level = "SHOULD"
+quote = '''
+*  a client receives a STOP_SENDING request
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.3.3"
+level = "SHOULD"
+quote = '''
+*  an implementation receives a message containing the edns-tcp-
+   keepalive EDNS(0) Option [RFC7828] (see Section 5.5.2)
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.3.3"
+level = "SHOULD"
+quote = '''
+*  a client or a server attempts to open a unidirectional QUIC stream
+
+*  a server attempts to open a server-initiated bidirectional QUIC
+   stream
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.3.3"
+level = "SHOULD"
+quote = '''
+If a peer encounters such an error condition, it is considered a
+fatal error.  It SHOULD forcibly abort the connection using QUIC's
+CONNECTION_CLOSE mechanism and SHOULD use the DoQ error code
+DOQ_PROTOCOL_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.3.4"
+level = "MUST"
+quote = '''
+Because new error codes can be defined without negotiation, use of an
+error code in an unexpected context or receipt of an unknown error
+code MUST be treated as equivalent to DOQ_UNSPECIFIED_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.4"
+level = "SHOULD"
+quote = '''
+When a client prepares to send a new DNS query to the server, it
+SHOULD check whether the idle time is sufficiently lower than the
+idle timer.  If it is, the client SHOULD send the DNS query over the
+existing connection.  If not, the client SHOULD establish a new
+connection and send the query over that connection.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.4"
+level = "SHOULD"
+quote = '''
+A client that has outstanding queries SHOULD close
+the connection explicitly using QUIC's CONNECTION_CLOSE mechanism and
+the DoQ error code DOQ_NO_ERROR.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-4.4"
+level = "MUST"
+quote = '''
+If a connection fails, all the
+in-progress transactions on that connection MUST be abandoned.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9001.txt#section-8.1"
+level = "MUST"
+quote = '''
+When using ALPN, endpoints MUST immediately close a connection (see
+Section 10.2 of [QUIC-TRANSPORT]) with a no_application_protocol TLS
+alert (QUIC error code 0x0178; see Section 4.8) if an application
+protocol is not negotiated.  While [ALPN] only specifies that servers
+use this alert, QUIC clients MUST use error 0x0178 to terminate a
+connection when ALPN negotiation fails.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-5.4"
+level = "MUST"
+quote = '''
+*  If padding at the QUIC packet level is not available or not used,
+   DoQ MUST ensure that all DNS queries and responses are padded to a
+   small set of fixed sizes, using the EDNS(0) padding extension as
+   specified in [RFC7830].
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-5.5.2"
+level = "MUST"
+quote = '''
+Clients and servers MUST NOT send
+the edns-tcp-keepalive EDNS(0) Option [RFC7828] in any messages sent
+on a DoQ connection (because it is specific to the use of TCP/TLS as
+a transport).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9250.txt#section-8.1"
+level = "MUST"
+quote = '''
+The "doq" string identifies DoQ:
+
+Protocol:  DoQ
+
+Identification Sequence:  0x64 0x6F 0x71 ("doq")
+'''
+
+[[spec]]
+target = "references/rfc/rfc7830.txt#section-3"
+level = "MUST"
+quote = '''
+The "Padding" option MUST occur at most, once per OPT meta-RR (and hence,
+at most once per message).
+'''
+
+[[spec]]
+target = "references/rfc/rfc7830.txt#section-3"
+level = "SHOULD"
+quote = '''
+The PADDING octets SHOULD be set to 0x00.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7830.txt#section-3"
+level = "MUST"
+quote = '''
+PADDING
+octets of any value MUST be accepted in the messages received.
+'''
+
+[[spec]]
+target = "references/rfc/rfc7830.txt#section-4"
+level = "MUST"
+quote = '''
+However, padded DNS messages MUST NOT exceed the number of
+octets specified in the Requestor's Payload Size field encoded in the
+RR Class Field (see Sections 6.2.3 and 6.2.4 of [RFC6891]).
+'''
+
+[[spec]]
+target = "references/rfc/rfc7830.txt#section-6"
+level = "MUST"
+quote = '''
+Therefore, implementations MUST NOT use this option if the DNS
+transport is not encrypted.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8467.txt#section-3"
+level = "MUST"
+quote = '''
+Since padding will
+reduce the message space available to other EDNS(0) options, the
+"Padding" option MUST be the last EDNS(0) option applied before a DNS
+message is sent.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8467.txt#section-3"
+level = "MUST"
+quote = '''
+Transport Protocol Independence: The message size used as input to
+the various padding strategies MUST be calculated excluding the
+potential extra 2-octet length field used in TCP transport.
+'''
+
+[[spec]]
+target = "references/rfc/rfc8467.txt#section-4.1"
+level = "SHOULD"
+quote = '''
+(1)  Clients SHOULD pad queries to the closest multiple of 128
+     octets.
 '''

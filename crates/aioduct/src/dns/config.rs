@@ -80,7 +80,7 @@ const MAX_DNS_LABEL_LEN: usize = 63;
 const MAX_DNS_DOMAIN_LEN: usize = 253;
 
 /// Pre-validated TLS server name (DNS hostname or IP literal) parsed once at
-/// [`NameServer`] construction and reused across DoT/DoH TLS handshakes.
+/// [`NameServer`] construction and reused across DoT/DoH/DoQ TLS handshakes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ValidatedTlsServerName {
     canonical: String,
@@ -144,8 +144,8 @@ pub(crate) enum NameServerProtocol {
     },
     /// DNS over QUIC (RFC 9250).
     DoQ {
-        /// TLS server name (SNI / certificate identity) for verification.
-        tls_server_name: String,
+        /// Pre-validated TLS server name (SNI / certificate identity) for verification.
+        tls_server_name: Arc<ValidatedTlsServerName>,
     },
     /// Multicast DNS (RFC 6762 §5.1 one-shot over link-local UDP multicast).
     Mdns,
@@ -155,9 +155,10 @@ pub(crate) enum NameServerProtocol {
 ///
 /// Construct a UDP or TCP endpoint with [`NameServer::udp`] or
 /// [`NameServer::tcp`], or an encrypted endpoint with `NameServer::dot` (with
-/// the `dot` feature) or `NameServer::doh` (with the `doh` feature), and
-/// optionally configure whether negative answers (`NXDOMAIN` / `NODATA`) from
-/// this server are trusted via [`NameServer::with_trust_negative_responses`].
+/// the `dot` feature), `NameServer::doh` (with the `doh` feature), or
+/// `NameServer::doq` (with the `doq` feature), and optionally configure whether
+/// negative answers (`NXDOMAIN` / `NODATA`) from this server are trusted via
+/// [`NameServer::with_trust_negative_responses`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NameServer {
     /// Target socket address (IP + port) of the upstream server.
@@ -266,9 +267,47 @@ impl NameServer {
         Ok(Self::new(addr, NameServerProtocol::DoH { endpoint }))
     }
 
-    /// Create a DNS-over-QUIC name server entry.
-    pub(crate) fn doq(addr: SocketAddr, tls_server_name: String) -> Self {
-        Self::new(addr, NameServerProtocol::DoQ { tls_server_name })
+    /// Shared constructor for `NameServer::doq` and `NameServer::doq_for_test`.
+    #[cfg(any(feature = "doq", test))]
+    fn build_doq(addr: SocketAddr, tls_server_name: &str) -> Result<Self, AioductError> {
+        //= references/rfc/rfc9250.txt#section-4.1.1
+        //# DoQ connections MUST NOT use UDP port 53.
+        validate_nameserver_addr(addr, "DoQ")?;
+        if addr.port() == DEFAULT_DNS_PORT {
+            return Err(AioductError::InvalidUrl(
+                "DNS-over-QUIC must not use UDP port 53 (RFC 9250 §4.1.1)".to_owned(),
+            ));
+        }
+        let tls_server_name = Arc::new(parse_tls_server_name(tls_server_name)?);
+        Ok(Self::new(addr, NameServerProtocol::DoQ { tls_server_name }))
+    }
+
+    /// Create a DNS-over-QUIC upstream name server entry (RFC 9250).
+    ///
+    /// Requires the `doq` feature (and a `rustls` crypto provider). Connections
+    /// establish QUIC with TLS 1.3 immediately using ALPN `"doq"` and verify
+    /// the server certificate against `tls_server_name` without falling back to
+    /// cleartext DNS.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::InvalidUrl`] if `addr` has an unspecified IP,
+    /// port `0`, or port `53` (forbidden by RFC 9250 §4.1.1), or if
+    /// `tls_server_name` is empty or not a valid TLS server name (DNS name or
+    /// IP address).
+    #[cfg(feature = "doq")]
+    pub fn doq(addr: SocketAddr, tls_server_name: impl AsRef<str>) -> Result<Self, AioductError> {
+        Self::build_doq(addr, tls_server_name.as_ref())
+    }
+
+    /// Create a DNS-over-QUIC name server entry in unit tests regardless of
+    /// whether the `doq` Cargo feature is enabled.
+    #[cfg(test)]
+    pub(crate) fn doq_for_test(
+        addr: SocketAddr,
+        tls_server_name: impl AsRef<str>,
+    ) -> Result<Self, AioductError> {
+        Self::build_doq(addr, tls_server_name.as_ref())
     }
 
     /// Create the standard RFC 6762 Multicast DNS server entry targeting the
@@ -335,6 +374,11 @@ impl NameServer {
         matches!(self.protocol, NameServerProtocol::DoH { .. })
     }
 
+    /// Return `true` if this server uses DNS-over-QUIC (RFC 9250).
+    pub fn is_doq(&self) -> bool {
+        matches!(self.protocol, NameServerProtocol::DoQ { .. })
+    }
+
     /// Return `true` if this server uses a cryptographically protected DNS
     /// transport (DoT, DoH, or DoQ) per RFC 9460 §3.1.
     pub(crate) fn is_encrypted(&self) -> bool {
@@ -347,10 +391,10 @@ impl NameServer {
     }
 
     /// Return the configured TLS server name when this server uses
-    /// DNS-over-TLS (RFC 7858).
+    /// DNS-over-TLS (RFC 7858) or DNS-over-QUIC (RFC 9250).
     ///
-    /// Returns `Some` for DoT name servers and `None` for UDP, TCP, and DoH
-    /// (for DoH, the TLS certificate identity comes from the host in
+    /// Returns `Some` for DoT and DoQ name servers and `None` for UDP, TCP, and
+    /// DoH (for DoH, the TLS certificate identity comes from the host in
     /// [`Self::doh_endpoint_url`]).
     pub fn tls_server_name(&self) -> Option<&str> {
         match &self.protocol {
@@ -1670,7 +1714,7 @@ fn should_prefer_route(candidate: &DomainRoute, current: &DomainRoute) -> bool {
 /// `DnsName` rules (labels `1..=63` octets, total `<= 253` octets, ASCII
 /// letters/digits/underscore/hyphen, no leading or trailing hyphens, and
 /// non-all-numeric final label).
-#[cfg(any(not(any(feature = "dot", feature = "doh")), test))]
+#[cfg(any(not(any(feature = "dot", feature = "doh", feature = "doq")), test))]
 fn is_valid_tls_dns_name(candidate: &str) -> bool {
     #[derive(Clone, Copy)]
     enum State {
@@ -1732,7 +1776,7 @@ fn is_valid_tls_dns_name(candidate: &str) -> bool {
 }
 
 /// Parses, normalizes, and caches a validated TLS server name (DNS hostname or
-/// IP literal) once for DoT/DoH configuration.
+/// IP literal) once for DoT/DoH/DoQ configuration.
 ///
 /// Unbrackets valid IPv6 literals (`[2001:db8::1]` -> `2001:db8::1`) and
 /// strips at most one trailing dot from DNS hostnames so TLS SNI never carries
@@ -1761,12 +1805,13 @@ pub(crate) fn parse_tls_server_name(raw: &str) -> Result<ValidatedTlsServerName,
         unbracketed
     };
 
-    #[cfg(any(feature = "dot", feature = "doh"))]
+    #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
     {
         let invalid = || AioductError::InvalidUrl(format!("invalid DNS TLS server name `{raw}`"));
         match rustls::pki_types::ServerName::try_from(candidate).map_err(|_| invalid())? {
             rustls::pki_types::ServerName::IpAddress(ip) => Ok(ValidatedTlsServerName {
                 canonical: IpAddr::from(ip).to_string(),
+                #[cfg(any(feature = "dot", feature = "doh"))]
                 pki_name: rustls::pki_types::ServerName::IpAddress(ip),
             }),
             rustls::pki_types::ServerName::DnsName(dns) => {
@@ -1774,6 +1819,7 @@ pub(crate) fn parse_tls_server_name(raw: &str) -> Result<ValidatedTlsServerName,
                 let canonical = lowered.as_ref().to_owned();
                 Ok(ValidatedTlsServerName {
                     canonical,
+                    #[cfg(any(feature = "dot", feature = "doh"))]
                     pki_name: rustls::pki_types::ServerName::DnsName(lowered),
                 })
             }
@@ -1781,7 +1827,7 @@ pub(crate) fn parse_tls_server_name(raw: &str) -> Result<ValidatedTlsServerName,
         }
     }
 
-    #[cfg(not(any(feature = "dot", feature = "doh")))]
+    #[cfg(not(any(feature = "dot", feature = "doh", feature = "doq")))]
     {
         if is_valid_tls_dns_name(candidate) {
             return Ok(ValidatedTlsServerName {
@@ -2012,7 +2058,7 @@ impl Fnv1a64 {
             }
             NameServerProtocol::DoQ { tls_server_name } => {
                 self.write_u8(5);
-                self.write_str(tls_server_name);
+                self.write_str(tls_server_name.as_str());
             }
             NameServerProtocol::Mdns => self.write_u8(6),
         }
@@ -2166,19 +2212,34 @@ mod tests {
         //# MUST establish a QUIC connection to UDP port 853 on the server,
         //# unless there is a mutual agreement to use another port.
         assert_eq!(DEFAULT_DOQ_PORT, 853);
-        let doq = NameServer::doq(
+        let doq = NameServer::doq_for_test(
             SocketAddr::new("9.9.9.9".parse().unwrap(), DEFAULT_DOQ_PORT),
-            "dns.quad9.net".to_owned(),
-        );
+            "DNS.Quad9.Net.",
+        )
+        .unwrap();
         assert_eq!(doq.addr().port(), 853);
-        assert_eq!(
-            doq.protocol,
-            NameServerProtocol::DoQ {
-                tls_server_name: "dns.quad9.net".to_owned()
-            }
-        );
+        assert!(doq.is_doq());
+        assert!(!doq.is_dot());
+        assert!(!doq.is_doh());
+        assert!(doq.is_encrypted());
         assert_eq!(doq.tls_server_name(), Some("dns.quad9.net"));
         assert_eq!(doq.doh_endpoint_url(), None);
+
+        // RFC 9250 §4.1.1: DoQ must reject UDP port 53, port 0, unspecified IP, and invalid SNI.
+        assert!(NameServer::doq_for_test("9.9.9.9:53".parse().unwrap(), "dns.quad9.net").is_err());
+        assert!(NameServer::doq_for_test("9.9.9.9:0".parse().unwrap(), "dns.quad9.net").is_err());
+        assert!(NameServer::doq_for_test("0.0.0.0:853".parse().unwrap(), "dns.quad9.net").is_err());
+        assert!(NameServer::doq_for_test("9.9.9.9:853".parse().unwrap(), "bad/host").is_err());
+
+        #[cfg(feature = "doq")]
+        {
+            let pub_doq = NameServer::doq("9.9.9.9:853".parse().unwrap(), "dns.quad9.net").unwrap();
+            assert_eq!(pub_doq, doq);
+            assert!(NameServer::doq("9.9.9.9:53".parse().unwrap(), "dns.quad9.net").is_err());
+            let ip_doq =
+                NameServer::doq("[2001:db8::53]:853".parse().unwrap(), "[2001:db8::53]").unwrap();
+            assert_eq!(ip_doq.tls_server_name(), Some("2001:db8::53"));
+        }
     }
 
     #[test]
@@ -2773,7 +2834,7 @@ mod tests {
         ));
     }
 
-    #[cfg(any(feature = "dot", feature = "doh"))]
+    #[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
     #[test]
     fn pure_tls_dns_name_validator_matches_rustls_pki_types() {
         let max_label = "a".repeat(63);

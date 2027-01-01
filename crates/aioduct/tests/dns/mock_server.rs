@@ -38,6 +38,8 @@ pub(crate) enum TransportKind {
     Dot,
     #[cfg(feature = "doh")]
     Doh,
+    #[cfg(feature = "doq")]
+    Doq,
 }
 
 #[derive(Clone, Debug)]
@@ -48,6 +50,12 @@ pub(crate) struct ParsedQuery {
     pub(crate) qtype: u16,
     pub(crate) qclass: u16,
     pub(crate) has_edns0: bool,
+    #[cfg(feature = "doq")]
+    pub(crate) has_edns_padding: bool,
+    #[cfg(feature = "doq")]
+    pub(crate) has_edns_tcp_keepalive: bool,
+    #[cfg(feature = "doq")]
+    pub(crate) raw_wire_len: usize,
     #[cfg(feature = "dnssec")]
     pub(crate) ad: bool,
     #[cfg(feature = "dnssec")]
@@ -201,6 +209,8 @@ pub(crate) struct MockReply {
     pub(crate) drop_silently: bool,
     pub(crate) spoof_before_reply: Option<Ipv4Addr>,
     pub(crate) tcp_delivery: TcpDelivery,
+    pub(crate) include_edns_tcp_keepalive: bool,
+    pub(crate) edns_padding_bytes: Option<Vec<u8>>,
 }
 
 impl MockReply {
@@ -216,6 +226,8 @@ impl MockReply {
             drop_silently: false,
             spoof_before_reply: None,
             tcp_delivery: TcpDelivery::SingleWrite,
+            include_edns_tcp_keepalive: false,
+            edns_padding_bytes: None,
         }
     }
 
@@ -235,6 +247,8 @@ impl MockReply {
             drop_silently: false,
             spoof_before_reply: None,
             tcp_delivery: TcpDelivery::SingleWrite,
+            include_edns_tcp_keepalive: false,
+            edns_padding_bytes: None,
         }
     }
 
@@ -254,6 +268,8 @@ impl MockReply {
             drop_silently: false,
             spoof_before_reply: None,
             tcp_delivery: TcpDelivery::SingleWrite,
+            include_edns_tcp_keepalive: false,
+            edns_padding_bytes: None,
         }
     }
 
@@ -269,6 +285,8 @@ impl MockReply {
             drop_silently: false,
             spoof_before_reply: None,
             tcp_delivery: TcpDelivery::SingleWrite,
+            include_edns_tcp_keepalive: false,
+            edns_padding_bytes: None,
         }
     }
 
@@ -284,6 +302,8 @@ impl MockReply {
             drop_silently: false,
             spoof_before_reply: None,
             tcp_delivery: TcpDelivery::SingleWrite,
+            include_edns_tcp_keepalive: false,
+            edns_padding_bytes: None,
         }
     }
 
@@ -299,6 +319,8 @@ impl MockReply {
             drop_silently: false,
             spoof_before_reply: None,
             tcp_delivery: TcpDelivery::SingleWrite,
+            include_edns_tcp_keepalive: false,
+            edns_padding_bytes: None,
         }
     }
 
@@ -314,6 +336,8 @@ impl MockReply {
             drop_silently: true,
             spoof_before_reply: None,
             tcp_delivery: TcpDelivery::SingleWrite,
+            include_edns_tcp_keepalive: false,
+            edns_padding_bytes: None,
         }
     }
 
@@ -359,6 +383,18 @@ impl MockReply {
         self
     }
 
+    #[cfg(feature = "doq")]
+    pub(crate) fn with_edns_tcp_keepalive(mut self) -> Self {
+        self.include_edns_tcp_keepalive = true;
+        self
+    }
+
+    #[cfg(feature = "doq")]
+    pub(crate) fn with_edns_padding_bytes(mut self, bytes: Vec<u8>) -> Self {
+        self.edns_padding_bytes = Some(bytes);
+        self
+    }
+
     pub(crate) fn encode(
         &self,
         query: &ParsedQuery,
@@ -369,7 +405,8 @@ impl MockReply {
         let qname = qname_override.unwrap_or(&query.qname_raw);
         let low_rcode = self.rcode & 0x0F;
         let ext_rcode = (self.rcode >> 4) as u8;
-        let include_opt = ext_rcode != 0;
+        let include_opt =
+            ext_rcode != 0 || self.include_edns_tcp_keepalive || self.edns_padding_bytes.is_some();
 
         let mut flags: u16 = 0x8000 | 0x0400 | 0x0100 | 0x0080 | low_rcode;
         if self.tc {
@@ -403,12 +440,26 @@ impl MockReply {
             encode_record(rr, &mut out);
         }
         if include_opt {
-            // Root owner name (0), TYPE=OPT(41), CLASS=1232, TTL=[ext_rcode, 0, 0, 0], RDLEN=0
+            // Root owner name (0), TYPE=OPT(41), CLASS=1232, TTL=[ext_rcode, 0, 0, 0]
             out.push(0);
             out.extend_from_slice(&TYPE_OPT.to_be_bytes());
             out.extend_from_slice(&1232u16.to_be_bytes());
             out.extend_from_slice(&[ext_rcode, 0, 0, 0]);
-            out.extend_from_slice(&0u16.to_be_bytes());
+            let mut opt_rdata = Vec::new();
+            if self.include_edns_tcp_keepalive {
+                // RFC 7828 edns-tcp-keepalive option (code=11, len=2, timeout=100)
+                opt_rdata.extend_from_slice(&11u16.to_be_bytes());
+                opt_rdata.extend_from_slice(&2u16.to_be_bytes());
+                opt_rdata.extend_from_slice(&100u16.to_be_bytes());
+            }
+            if let Some(pad) = &self.edns_padding_bytes {
+                // RFC 7830 EDNS(0) Padding option (code=12)
+                opt_rdata.extend_from_slice(&12u16.to_be_bytes());
+                opt_rdata.extend_from_slice(&(pad.len() as u16).to_be_bytes());
+                opt_rdata.extend_from_slice(pad);
+            }
+            out.extend_from_slice(&(opt_rdata.len() as u16).to_be_bytes());
+            out.extend_from_slice(&opt_rdata);
         }
         out
     }
@@ -775,6 +826,10 @@ pub(crate) fn parse_query(
     }
 
     let mut has_edns0 = false;
+    #[cfg(feature = "doq")]
+    let mut has_edns_padding = false;
+    #[cfg(feature = "doq")]
+    let mut has_edns_tcp_keepalive = false;
     #[cfg(feature = "dnssec")]
     let mut dnssec_ok = false;
     for _ in 0..arcount {
@@ -784,6 +839,11 @@ pub(crate) fn parse_query(
         }
         let rtype = u16::from_be_bytes([packet[next], packet[next + 1]]);
         let rdlen = usize::from(u16::from_be_bytes([packet[next + 8], packet[next + 9]]));
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start + rdlen;
+        if rdata_end > packet.len() {
+            return None;
+        }
         if rtype == TYPE_OPT {
             has_edns0 = true;
             #[cfg(feature = "dnssec")]
@@ -791,11 +851,31 @@ pub(crate) fn parse_query(
                 let edns_flags = u16::from_be_bytes([packet[next + 6], packet[next + 7]]);
                 dnssec_ok = (edns_flags & 0x8000) != 0;
             }
+            #[cfg(feature = "doq")]
+            {
+                let mut opt_pos = rdata_start;
+                while opt_pos + 4 <= rdata_end {
+                    let opt_code = u16::from_be_bytes([packet[opt_pos], packet[opt_pos + 1]]);
+                    let opt_len = usize::from(u16::from_be_bytes([
+                        packet[opt_pos + 2],
+                        packet[opt_pos + 3],
+                    ]));
+                    let val_start = opt_pos + 4;
+                    let val_end = val_start + opt_len;
+                    if val_end > rdata_end {
+                        break;
+                    }
+                    if opt_code == 11 {
+                        has_edns_tcp_keepalive = true;
+                    }
+                    if opt_code == 12 && packet[val_start..val_end].iter().all(|&b| b == 0) {
+                        has_edns_padding = true;
+                    }
+                    opt_pos = val_end;
+                }
+            }
         }
-        offset = next + 10 + rdlen;
-        if offset > packet.len() {
-            return None;
-        }
+        offset = rdata_end;
     }
 
     let qname_lower = qname_raw.to_ascii_lowercase();
@@ -806,6 +886,12 @@ pub(crate) fn parse_query(
         qtype,
         qclass,
         has_edns0,
+        #[cfg(feature = "doq")]
+        has_edns_padding,
+        #[cfg(feature = "doq")]
+        has_edns_tcp_keepalive,
+        #[cfg(feature = "doq")]
+        raw_wire_len: packet.len(),
         #[cfg(feature = "dnssec")]
         ad: (flags & 0x0020) != 0,
         #[cfg(feature = "dnssec")]

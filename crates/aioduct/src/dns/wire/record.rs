@@ -224,6 +224,17 @@ impl NsecRecord {
     }
 }
 
+/// EDNS(0) `edns-tcp-keepalive` option code (RFC 7828 §3.1, forbidden on DoQ
+/// per RFC 9250 §§4.3.3, 5.5.2).
+pub(crate) const EDNS_OPT_TCP_KEEPALIVE: u16 = 11;
+
+/// EDNS(0) `Padding` option code (RFC 7830 §3, mandatory on DoQ when QUIC
+/// packet padding is unavailable per RFC 9250 §5.4).
+pub(crate) const EDNS_OPT_PADDING: u16 = 12;
+
+/// Recommended client query block-padding size in octets (RFC 8467 §4.1).
+pub(crate) const DOQ_QUERY_PADDING_BLOCK_SIZE: usize = 128;
+
 /// Single TLV option carried inside an EDNS0 OPT record (RFC 6891 §6.1.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EdnsOption {
@@ -285,6 +296,18 @@ impl OptRecord {
     pub(crate) fn with_option(mut self, option: EdnsOption) -> Self {
         self.options.push(option);
         self
+    }
+
+    /// Return `true` if this OPT record contains at least one option with
+    /// option code `code`.
+    pub(crate) fn has_option(&self, code: u16) -> bool {
+        self.options.iter().any(|opt| opt.code == code)
+    }
+
+    /// Return `true` if this OPT record contains the RFC 7828
+    /// `edns-tcp-keepalive` option (code `11`).
+    pub(crate) fn has_tcp_keepalive(&self) -> bool {
+        self.has_option(EDNS_OPT_TCP_KEEPALIVE)
     }
 }
 

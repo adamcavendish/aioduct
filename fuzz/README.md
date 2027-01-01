@@ -50,11 +50,13 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   rule strings and structure-aware domain, wildcard, and IPv4/IPv6 CIDR
   generators verifying strict port/CIDR validation, bracketed IPv6 CIDRs,
   label-boundary and IP-suffix isolation, and ASCII case-insensitivity.
-- `parse_dns_wire`: fuzzes internal `aioduct::dns::wire` (RFC 1035/1982/2181/2308/3596/3597/4034/4035/4343/5011/5155/5452/6672/6762/6840/6891/7766/9460/9461/9848)
+- `parse_dns_wire`: fuzzes internal `aioduct::dns::wire` and `aioduct::dns::doq_proto` (RFC 1035/1982/2181/2308/3596/3597/4034/4035/4343/5011/5155/5452/6672/6762/6840/6891/7766/7828/7830/8467/9250/9460/9461/9848)
   with raw wire packets (strict and resilient decode modes), raw `SVCB`/`HTTPS`
   RDATA (`check_svcb_rdata`), raw DNSSEC RDATA (`check_dnssec_rdata`: `DNSKEY`,
   `DS`, `RRSIG`, unicast `NSEC`, `NSEC3`, `NSEC3PARAM`), TCP 2-byte framed
-  streams, ASCII names, and structure-aware query/response generators verifying
+  streams, RFC 9250 DoQ stream framing / Message ID 0 / `edns-tcp-keepalive`
+  rejection / RFC 7830+8467 128-octet block padding (`check_doq_proto`), ASCII
+  names, and structure-aware query/response generators verifying
   compression pointer safety, uncompressed/compressed round-trips, uncompressed
   case-preserved `SVCB`/`HTTPS` `TargetName`s and `SvcParam` invariants
   (`mandatory`, `alpn`, `no-default-alpn`, `port`, `ipv4hint`, `ech`,

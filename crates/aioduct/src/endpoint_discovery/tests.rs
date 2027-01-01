@@ -39,7 +39,7 @@ fn discovery_preserves_io_kinds_and_only_retries_transient_failures() {
 #[test]
 fn dns_exchange_errors_are_classified_without_parsing_messages() {
     use crate::EndpointDiscoveryErrorKind::{Io, Permanent, ServFail, Timeout, Transient};
-    use crate::dns::{DnsError, DnsHttpKind, DnsWireKind};
+    use crate::dns::{DnsEncryptedProtocol, DnsError, DnsHttpKind, DnsQuicKind, DnsWireKind};
 
     let server = "127.0.0.1:53".parse().unwrap();
     let url: http::Uri = "https://infer.test/".parse().unwrap();
@@ -198,7 +198,106 @@ fn dns_exchange_errors_are_classified_without_parsing_messages() {
             false,
         ),
         (
-            AioductError::Dns(DnsError::ForbiddenDotPort { port: 53 }),
+            AioductError::Dns(DnsError::ForbiddenPlaintextPort {
+                protocol: DnsEncryptedProtocol::DoT,
+                port: 53,
+            }),
+            Permanent,
+            false,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::ForbiddenPlaintextPort {
+                protocol: DnsEncryptedProtocol::DoQ,
+                port: 53,
+            }),
+            Permanent,
+            false,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::Quic {
+                kind: DnsQuicKind::TimedOut,
+                message: "quic idle timeout".to_owned(),
+            }),
+            Timeout,
+            true,
+            true,
+        ),
+        (
+            AioductError::Dns(DnsError::Quic {
+                kind: DnsQuicKind::StatelessReset,
+                message: "stateless reset".to_owned(),
+            }),
+            Transient,
+            true,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::Quic {
+                kind: DnsQuicKind::ApplicationClose {
+                    code: DnsQuicKind::DOQ_PROTOCOL_ERROR,
+                },
+                message: "DOQ_PROTOCOL_ERROR".to_owned(),
+            }),
+            Permanent,
+            false,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::Quic {
+                kind: DnsQuicKind::StreamReset {
+                    code: DnsQuicKind::DOQ_INTERNAL_ERROR,
+                },
+                message: "DOQ_INTERNAL_ERROR".to_owned(),
+            }),
+            Transient,
+            true,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::Quic {
+                kind: DnsQuicKind::StreamReset {
+                    code: DnsQuicKind::DOQ_PROTOCOL_ERROR,
+                },
+                message: "RFC 9250 §4.3.4 unexpected RESET_STREAM code".to_owned(),
+            }),
+            Transient,
+            true,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::Quic {
+                kind: DnsQuicKind::Transport { code: 0 },
+                message: "QUIC transport NO_ERROR".to_owned(),
+            }),
+            Transient,
+            true,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::Quic {
+                kind: DnsQuicKind::Transport { code: 0x0a },
+                message: "QUIC transport PROTOCOL_VIOLATION".to_owned(),
+            }),
+            Permanent,
+            false,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::Quic {
+                kind: DnsQuicKind::StreamStopped { code: None },
+                message: "unexpected STOP_SENDING".to_owned(),
+            }),
+            Permanent,
+            false,
+            false,
+        ),
+        (
+            AioductError::Dns(DnsError::Quic {
+                kind: DnsQuicKind::Protocol,
+                message: "unexpected server stream".to_owned(),
+            }),
             Permanent,
             false,
             false,

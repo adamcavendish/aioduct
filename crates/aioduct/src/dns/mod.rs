@@ -4,9 +4,10 @@
 //! resolver executes UDP, TCP, optional Multicast DNS (RFC 6762, opt-in via
 //! [`MdnsPolicy::Rfc6762`]), optional client-side DNSSEC validation (with the
 //! `dnssec` feature, opt-in via `DnssecPolicy::Validate` and
-//! `DnssecTrustAnchor`), and (with the `dot` / `doh` features) DNS-over-TLS
-//! and DNS-over-HTTPS queries natively on `tokio`, `smol`, `compio`, and
-//! blocking clients without pulling in Tokio when another runtime is selected.
+//! `DnssecTrustAnchor`), and (with the `dot` / `doh` / `doq` features)
+//! DNS-over-TLS, DNS-over-HTTPS, and DNS-over-QUIC queries natively on
+//! `tokio`, `smol`, `compio`, and blocking clients without pulling in Tokio
+//! when another runtime is selected.
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod addr_select;
@@ -27,6 +28,12 @@ pub(crate) mod dnssec;
     all(test, not(target_arch = "wasm32"))
 ))]
 pub(crate) mod doh_response;
+#[cfg(any(
+    feature = "doq",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+pub(crate) mod doq_proto;
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
 pub(crate) mod driver;
 pub(crate) mod error;
@@ -49,8 +56,9 @@ pub use config::{DnsConfig, DomainRoute, LookupSource, MdnsPolicy, NameServer};
 #[cfg(all(feature = "dnssec", not(target_arch = "wasm32")))]
 pub use config::{DnssecPolicy, DnssecTrustAnchor};
 pub use error::{
-    DnsError, DnsFramingKind, DnsHttpKind, DnsRdataLengthExpectation, DnsResponseMismatchKind,
-    DnsSection, DnsTlsKind, DnsWireKind, DnssecValidationKind,
+    DnsEncryptedProtocol, DnsError, DnsFramingKind, DnsHttpKind, DnsQuicKind,
+    DnsRdataLengthExpectation, DnsResponseMismatchKind, DnsSection, DnsTlsKind, DnsWireKind,
+    DnssecValidationKind,
 };
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
 pub use resolver::{DnsResolver, DnsResolverBuilder};

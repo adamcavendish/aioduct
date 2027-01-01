@@ -205,6 +205,10 @@ pub mod doh_response {
     };
 }
 
+pub mod doq_proto {
+    pub use crate::dns::doq_proto::fuzz_harness::check_doq_proto;
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub mod endpoint_membership {
     pub use crate::endpoint_discovery::membership::fuzz_harness::{

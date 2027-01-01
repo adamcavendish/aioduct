@@ -73,6 +73,7 @@ pub(crate) enum Capability {
     DnsHttp3,
     Dot,
     Doh,
+    Doq,
     Json,
     Gzip,
     Brotli,
@@ -83,7 +84,7 @@ pub(crate) enum Capability {
 }
 
 impl Capability {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::Core,
         Self::Tls,
         Self::Blocking,
@@ -95,6 +96,7 @@ impl Capability {
         Self::DnsHttp3,
         Self::Dot,
         Self::Doh,
+        Self::Doq,
         Self::Json,
         Self::Gzip,
         Self::Brotli,
@@ -117,6 +119,7 @@ impl Capability {
             Self::DnsHttp3 => "dns_http3",
             Self::Dot => "dot",
             Self::Doh => "doh",
+            Self::Doq => "doq",
             Self::Json => "json",
             Self::Gzip => "gzip",
             Self::Brotli => "brotli",
@@ -140,6 +143,7 @@ impl Capability {
             "dns_http3" => Some(Self::DnsHttp3),
             "dot" => Some(Self::Dot),
             "doh" => Some(Self::Doh),
+            "doq" => Some(Self::Doq),
             "json" => Some(Self::Json),
             "gzip" => Some(Self::Gzip),
             "brotli" => Some(Self::Brotli),
@@ -164,6 +168,7 @@ impl Capability {
             Self::DnsHttp3 => &["dns", "http3", "rustls"],
             Self::Dot => &["dot"],
             Self::Doh => &["doh"],
+            Self::Doq => &["doq"],
             Self::Json => &["json"],
             Self::Gzip => &["gzip"],
             Self::Brotli => &["brotli"],
@@ -530,7 +535,7 @@ pub(crate) fn resolve_features(csv: &str) -> BTreeSet<String> {
         .map(str::to_owned)
         .collect();
 
-    if features.contains("doh") || features.contains("dot") {
+    if features.contains("doh") || features.contains("dot") || features.contains("doq") {
         features.insert("dns".to_owned());
         features.insert("rustls".to_owned());
     }
@@ -823,6 +828,14 @@ fn verify_matrix(
             {
                 violations.push(format!(
                     "{dns_suite_key}: no runnable `contract::{runtime}::doh::*` tests discovered while `doh` is enabled"
+                ));
+            }
+            if Capability::Doq.is_enabled(&config.features)
+                && has_dns_suite
+                && index.count_for(&dns_suite_key, *runtime, Capability::Doq) == 0
+            {
+                violations.push(format!(
+                    "{dns_suite_key}: no runnable `contract::{runtime}::doq::*` tests discovered while `doq` is enabled"
                 ));
             }
         }
@@ -1275,6 +1288,7 @@ mod tests {
                     | Capability::DnsHttp3
                     | Capability::Dot
                     | Capability::Doh
+                    | Capability::Doq
             ) {
                 continue;
             }
@@ -1576,6 +1590,7 @@ mod tests {
         config.features.insert("dns".to_owned());
         config.features.insert("dot".to_owned());
         config.features.insert("doh".to_owned());
+        config.features.insert("doq".to_owned());
 
         let mut dns_only_suite = valid_full_list();
         dns_only_suite.rust_suites.insert(
@@ -1602,6 +1617,11 @@ mod tests {
                 violations.iter().any(|msg| msg.contains("aioduct::dns:")
                     && msg.contains(&format!("contract::{runtime}::doh::*"))),
                 "missing doh violation for `{runtime}` in {violations:?}"
+            );
+            assert!(
+                violations.iter().any(|msg| msg.contains("aioduct::dns:")
+                    && msg.contains(&format!("contract::{runtime}::doq::*"))),
+                "missing doq violation for `{runtime}` in {violations:?}"
             );
         }
     }
@@ -1647,6 +1667,11 @@ mod tests {
         assert!(dot.contains("dns"));
         assert!(dot.contains("rustls"));
         assert!(!dot.contains("tokio"));
+
+        let doq = resolve_features("doq");
+        assert!(doq.contains("dns"));
+        assert!(doq.contains("rustls"));
+        assert!(!doq.contains("tokio"));
 
         let native_roots = resolve_features("rustls-native-roots");
         assert!(native_roots.contains("rustls"));

@@ -38,12 +38,13 @@ use crate::dns::mdns::{
 };
 use crate::dns::servers::ServerTracker;
 use crate::dns::wire::{
-    DnsClass, Header, Message, Name, NsecRecord, Opcode, OptRecord, Question, Rcode, Rdata, Record,
-    RecordType, SoaRecord, SvcParam, SvcbRecord, TcpFrameDecode, WireMode, decode_message,
-    decode_message_resilient, decode_tcp_frame, effective_ttl, encode_message,
-    encode_message_compressed, validate_response_matches_query,
+    DOQ_QUERY_PADDING_BLOCK_SIZE, DnsClass, EDNS_OPT_PADDING, Header, MAX_DNS_MESSAGE_LEN, Message,
+    Name, NsecRecord, Opcode, OptRecord, Question, Rcode, Rdata, Record, RecordType, SoaRecord,
+    SvcParam, SvcbRecord, TcpFrameDecode, WireMode, decode_message, decode_message_resilient,
+    decode_tcp_frame, effective_ttl, encode_message, encode_message_compressed,
+    validate_response_matches_query,
 };
-use crate::dns::{DnsError, DnsResponseMismatchKind};
+use crate::dns::{DnsError, DnsQuicKind, DnsResponseMismatchKind};
 use crate::endpoint_discovery::service_binding::{ServiceBindingScheme, ServiceEndpoint};
 use crate::endpoint_discovery::types::{
     EndpointFamilies, EndpointOutcome, EndpointScope, EndpointSelection, EndpointView,
@@ -2285,7 +2286,14 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                         decode_message(&packet, WireMode::Unicast).map_err(|err| {
                             format!("ExchangeMachine emitted invalid wire query: {err}")
                         })?;
-                    verify_outbound_query(&decoded_query, &transport, &qname, qtype, &cfg)?;
+                    verify_outbound_query(
+                        &decoded_query,
+                        &packet,
+                        &transport,
+                        &qname,
+                        qtype,
+                        &cfg,
+                    )?;
 
                     let edns0_used = decoded_query.edns.is_some();
                     let (edns0_retried, tcp_fallback_used) = if next_is_same_attempt_retry {
@@ -2474,21 +2482,27 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                                 enforce_0x20_for_transport(cfg.use_0x20, &cur.transport),
                             )
                         {
+                            let is_doq_forbidden_keepalive =
+                                matches!(cur.transport, QueryTransport::DoQ { .. })
+                                    && msg.has_edns_tcp_keepalive();
                             let eff_rcode = msg.rcode();
-                            let is_edns_retry = cur.edns0_used
+                            let is_edns_retry = !is_doq_forbidden_keepalive
+                                && cur.edns0_used
                                 && !cur.edns0_retried
+                                && !matches!(cur.transport, QueryTransport::DoQ { .. })
                                 && matches!(
                                     eff_rcode,
                                     Rcode::FormErr | Rcode::BadVers | Rcode::NotImp
                                 );
-                            let is_tc_fallback =
-                                matches!(eff_rcode, Rcode::NoError | Rcode::NxDomain)
-                                    && msg.header.tc
-                                    && cur.transport == QueryTransport::Udp
-                                    && !cur.tcp_fallback_used;
+                            let is_tc_fallback = !is_doq_forbidden_keepalive
+                                && matches!(eff_rcode, Rcode::NoError | Rcode::NxDomain)
+                                && msg.header.tc
+                                && cur.transport == QueryTransport::Udp
+                                && !cur.tcp_fallback_used;
                             if is_edns_retry || is_tc_fallback {
                                 next_is_same_attempt_retry = true;
-                            } else if !cur.server.trust_negative_responses
+                            } else if !is_doq_forbidden_keepalive
+                                && !cur.server.trust_negative_responses
                                 && !msg.header.tc
                                 && matches!(eff_rcode, Rcode::NoError | Rcode::NxDomain)
                                 && is_negative_msg(&msg, &qname, qtype, DnsClass::In)
@@ -2663,9 +2677,10 @@ pub fn check_structured_exchange(input: StructuredExchangeInput) -> Result<(), S
                         .as_ref()
                         .map_or(Rcode::ServFail, Message::rcode);
 
-                    // Verify EDNS0 downgrade invariant.
+                    // Verify EDNS0 downgrade invariant (suppressed on DoQ per RFC 9250 §5.4).
                     if cur.edns0_used
                         && !cur.edns0_retried
+                        && !matches!(cur.transport, QueryTransport::DoQ { .. })
                         && matches!(
                             effective_rcode,
                             Rcode::FormErr | Rcode::BadVers | Rcode::NotImp
@@ -3854,7 +3869,10 @@ fn build_name_server(spec: &FuzzServerSpec) -> Result<NameServer, String> {
             ),
         },
         FuzzServerProtocol::DoQ => NameServerProtocol::DoQ {
-            tls_server_name: "dns.example.test".to_owned(),
+            tls_server_name: Arc::new(
+                parse_tls_server_name("dns.example.test")
+                    .map_err(|err| format!("static DoQ SNI failed: {err}"))?,
+            ),
         },
     };
     Ok(
@@ -3912,6 +3930,7 @@ fn verify_permutation(order: &[usize], len: usize) -> Result<(), String> {
 
 fn verify_outbound_query(
     query: &Message,
+    packet: &[u8],
     transport: &QueryTransport,
     expected_name: &Name,
     expected_qtype: RecordType,
@@ -3958,6 +3977,59 @@ fn verify_outbound_query(
             return Err("outbound OPT DO bit disagreed with dnssec_ok".to_owned());
         }
     }
+    if matches!(transport, QueryTransport::DoQ { .. }) {
+        let Some(opt) = &query.edns else {
+            return Err(
+                "outbound DoQ query omitted mandatory EDNS(0) OPT record (RFC 9250 §5.4)"
+                    .to_owned(),
+            );
+        };
+        if query.has_edns_tcp_keepalive() {
+            return Err(
+                "outbound DoQ query included forbidden edns-tcp-keepalive (RFC 9250 §5.5.2)"
+                    .to_owned(),
+            );
+        }
+        let pad_opts: Vec<_> = opt
+            .options
+            .iter()
+            .filter(|o| o.code == EDNS_OPT_PADDING)
+            .collect();
+        if pad_opts.len() != 1 {
+            return Err(format!(
+                "outbound DoQ query must carry exactly one EDNS(0) Padding option, found {}",
+                pad_opts.len()
+            ));
+        }
+        if opt.options.last().map(|o| o.code) != Some(EDNS_OPT_PADDING) {
+            return Err(
+                "outbound DoQ query Padding option must be last EDNS(0) option (RFC 8467 §3)"
+                    .to_owned(),
+            );
+        }
+        if !pad_opts[0].data.iter().all(|&b| b == 0) {
+            return Err("outbound DoQ query Padding option contained non-zero octets".to_owned());
+        }
+        if packet.len() <= MAX_DNS_MESSAGE_LEN && packet.len() % DOQ_QUERY_PADDING_BLOCK_SIZE != 0 {
+            return Err(format!(
+                "outbound DoQ query length {} is not a {}-octet multiple (RFC 8467 §4.1)",
+                packet.len(),
+                DOQ_QUERY_PADDING_BLOCK_SIZE
+            ));
+        }
+    } else if matches!(
+        transport,
+        QueryTransport::Udp | QueryTransport::Tcp | QueryTransport::Mdns
+    ) && query
+        .edns
+        .as_ref()
+        .is_some_and(|opt| opt.has_option(EDNS_OPT_PADDING))
+    {
+        return Err(
+            "plaintext DNS query included forbidden EDNS(0) Padding option (RFC 7830 §6)"
+                .to_owned(),
+        );
+    }
     Ok(())
 }
 
@@ -3972,6 +4044,12 @@ fn verify_completed_exchange_response(
     }
     if resp.message.header.tc {
         return Err("accepted ExchangeResponse had TC=1".to_owned());
+    }
+    if resp.server.is_doq() && resp.message.has_edns_tcp_keepalive() {
+        return Err(
+            "accepted DoQ ExchangeResponse contained forbidden edns-tcp-keepalive (RFC 9250 §5.5.2)"
+                .to_owned(),
+        );
     }
     if !matches!(resp.message.rcode(), Rcode::NoError | Rcode::NxDomain) {
         return Err(format!(
@@ -4825,7 +4903,7 @@ fn other_transport(kind: QueryTransportKind) -> QueryTransportKind {
 }
 
 fn transport_error_from_u8(kind: u8) -> DnsError {
-    match kind % 7 {
+    match kind % 13 {
         0 => DnsError::Connect {
             kind: std::io::ErrorKind::ConnectionRefused,
             os_code: None,
@@ -4845,6 +4923,36 @@ fn transport_error_from_u8(kind: u8) -> DnsError {
         5 => DnsError::Http {
             kind: crate::dns::DnsHttpKind::UnexpectedStatus { status: 503 },
             message: "upstream unavailable".to_owned(),
+        },
+        6 => DnsError::Quic {
+            kind: DnsQuicKind::TimedOut,
+            message: "quic timed out".to_owned(),
+        },
+        7 => DnsError::Quic {
+            kind: DnsQuicKind::Protocol,
+            message: "doq protocol error".to_owned(),
+        },
+        8 => DnsError::Quic {
+            kind: DnsQuicKind::StreamReset {
+                code: DnsQuicKind::DOQ_INTERNAL_ERROR,
+            },
+            message: "doq stream reset".to_owned(),
+        },
+        9 => DnsError::Quic {
+            kind: DnsQuicKind::StreamStopped {
+                code: Some(DnsQuicKind::DOQ_REQUEST_CANCELLED),
+            },
+            message: "doq stream stopped".to_owned(),
+        },
+        10 => DnsError::Quic {
+            kind: DnsQuicKind::ApplicationClose {
+                code: DnsQuicKind::DOQ_PROTOCOL_ERROR,
+            },
+            message: "doq protocol close".to_owned(),
+        },
+        11 => DnsError::Quic {
+            kind: DnsQuicKind::StatelessReset,
+            message: "quic stateless reset".to_owned(),
         },
         _ => DnsError::UnsupportedTransport,
     }

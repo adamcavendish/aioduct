@@ -6,6 +6,7 @@ use aioduct::__fuzz::dns_wire::{
     StructuredWireInput, check_dnssec_rdata, check_name_from_ascii, check_raw_packet,
     check_structured_roundtrip, check_svcb_rdata, check_tcp_framing,
 };
+use aioduct::__fuzz::doq_proto::check_doq_proto;
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
 
@@ -39,6 +40,12 @@ fuzz_target!(|data: &[u8]| {
     assert!(
         tcp_res.is_ok(),
         "DNS TCP framing invariant failed: {tcp_res:?}"
+    );
+
+    let doq_res = check_doq_proto(data);
+    assert!(
+        doq_res.is_ok(),
+        "DoQ protocol framing/padding invariant failed: {doq_res:?}"
     );
 
     if let Ok(text) = std::str::from_utf8(data) {

@@ -10,8 +10,8 @@ use std::net::SocketAddr;
 
 use super::tls::{DnsTlsConfig, connect_dns_tls, verify_dot_alpn};
 use super::transport::{DnsTransport, FramedDnsQuery, framed_dns_exchange};
-use crate::dns::DnsError;
 use crate::dns::config::{DEFAULT_DNS_PORT, ValidatedTlsServerName};
+use crate::dns::{DnsEncryptedProtocol, DnsError};
 
 /// Reject cleartext DNS port 53 for DNS-over-TLS per RFC 7858 §3.1.
 pub(super) fn validate_dot_port(server_addr: SocketAddr) -> Result<(), DnsError> {
@@ -19,7 +19,8 @@ pub(super) fn validate_dot_port(server_addr: SocketAddr) -> Result<(), DnsError>
     //# Such another port MUST NOT be
     //# port 53 but MAY be from the "first-come, first-served" port range.
     if server_addr.port() == DEFAULT_DNS_PORT {
-        return Err(DnsError::ForbiddenDotPort {
+        return Err(DnsError::ForbiddenPlaintextPort {
+            protocol: DnsEncryptedProtocol::DoT,
             port: DEFAULT_DNS_PORT,
         });
     }
@@ -85,7 +86,13 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert_eq!(err_p53, DnsError::ForbiddenDotPort { port: 53 });
+            assert_eq!(
+                err_p53,
+                DnsError::ForbiddenPlaintextPort {
+                    protocol: DnsEncryptedProtocol::DoT,
+                    port: 53,
+                }
+            );
 
             // Oversized DNS payload (> 65_535) fails wire encoding before opening a socket.
             let err_frame = exchange_dot::<TestAsyncIoTransport>(

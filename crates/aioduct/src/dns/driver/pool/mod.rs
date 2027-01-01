@@ -5,8 +5,8 @@
 //! - **Built-in runtimes (`TokioRuntime`, `SmolRuntime`, `CompioRuntime`)**:
 //!   single-flight dial coalescing plus runtime-scoped background connection
 //!   drivers delivering RFC 8484 §5.2 DoH HTTP/2 multiplexing, HTTP/1.1 DoH
-//!   keep-alive, and RFC 7766 §6.2 / §7 & RFC 7858 §3.4 pipelined DoT and TCP
-//!   connection reuse.
+//!   keep-alive, RFC 9250 §4.2 / §4.4 multiplexed DoQ connection reuse, and
+//!   RFC 7766 §6.2 / §7 & RFC 7858 §3.4 pipelined DoT and TCP connection reuse.
 //!   - `TokioRuntime` buckets are scoped by `tokio::runtime::Id` with a
 //!     per-runtime drop sentinel so distinct `BlockingTokioClient` sessions or
 //!     Tokio runtimes never cross-pollinate or hang.
@@ -25,6 +25,11 @@
 
 #[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
 pub(super) mod doh;
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+pub(super) mod doq;
 #[cfg(any(
     feature = "tokio",
     feature = "smol",
@@ -61,6 +66,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Waker;
 use std::time::{Duration, Instant};
 
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+use bytes::Bytes;
 use parking_lot::Mutex;
 
 #[cfg(all(
@@ -78,6 +88,11 @@ use self::doh::{
     any(feature = "tokio", feature = "smol", feature = "compio")
 ))]
 use self::doh::{handshake_pooled_h2, send_doh_h2_request_with_guard};
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+use self::doq::{DoqMuxDriver, DoqMuxHandle, DoqSendOutcome, connect_doq, new_doq_mux};
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
 use self::framed::new_framed_mux;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
@@ -90,10 +105,24 @@ use self::sync::{DialLeaderGuard, DialOutcome, DialSlot, ShutdownSignal};
 use super::doh::MAX_DOH_RESPONSE_BYTES;
 #[cfg(feature = "dot")]
 use super::dot::validate_dot_port;
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+use super::quic::EstablishedDnsQuic;
+#[cfg(any(
+    feature = "dot",
+    feature = "doh",
+    all(
+        feature = "doq",
+        any(feature = "tokio", feature = "smol", feature = "compio", test)
+    )
+))]
+use super::tls::DnsTlsConfig;
+#[cfg(any(feature = "dot", feature = "doh"))]
+use super::tls::connect_dns_tls;
 #[cfg(feature = "dot")]
 use super::tls::verify_dot_alpn;
-#[cfg(any(feature = "dot", feature = "doh"))]
-use super::tls::{DnsTlsConfig, connect_dns_tls};
 #[cfg(feature = "doh")]
 use super::tls::{DohHttpVersion, verify_doh_alpn};
 use super::transport::{
@@ -103,10 +132,21 @@ use crate::core::time::{MonoTime, Timeline};
 use crate::dns::DnsError;
 #[cfg(feature = "doh")]
 use crate::dns::config::ValidatedDohEndpoint;
-#[cfg(feature = "dot")]
+#[cfg(any(
+    feature = "dot",
+    all(
+        feature = "doq",
+        any(feature = "tokio", feature = "smol", feature = "compio", test)
+    )
+))]
 use crate::dns::config::ValidatedTlsServerName;
 #[cfg(feature = "doh")]
 use crate::dns::doh_response::DohExchangeReply;
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+use crate::dns::doq_proto::{encode_doq_query_frame, validate_doq_port};
 use crate::dns::wire::TCP_LENGTH_PREFIX_LEN;
 #[cfg(any(feature = "dot", feature = "doh"))]
 use crate::tls::TlsStream;
@@ -189,6 +229,17 @@ pub(super) struct FramedServerKey {
     pub(super) tls_server_name: Option<Arc<str>>,
 }
 
+/// Pool lookup key for persistent RFC 9250 DNS-over-QUIC connections.
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct DoqServerKey {
+    pub(super) addr: SocketAddr,
+    pub(super) tls_server_name: Arc<str>,
+}
+
 #[cfg(feature = "tokio")]
 type TokioStream = crate::runtime::tokio_rt::TokioIo<tokio::net::TcpStream>;
 #[cfg(feature = "smol")]
@@ -202,8 +253,16 @@ type CompioStream =
 pub(crate) struct DnsPoolConfig {
     /// Idle timeout for plain DNS-over-TCP connections (RFC 7766 §6.2.3).
     pub(crate) tcp_idle_timeout: Duration,
-    /// Idle timeout for encrypted DoT / DoH connections (RFC 7858 §3.4 / RFC 8484 §5.2).
-    #[cfg(any(feature = "dot", feature = "doh"))]
+    /// Idle timeout for encrypted DoT / DoH / DoQ connections (RFC 7858 §3.4 /
+    /// RFC 8484 §5.2 / RFC 9250 §4.4).
+    #[cfg(any(
+        feature = "dot",
+        feature = "doh",
+        all(
+            feature = "doq",
+            any(feature = "tokio", feature = "smol", feature = "compio", test)
+        )
+    ))]
     pub(crate) encrypted_idle_timeout: Duration,
     /// Maximum concurrent pipelined in-flight queries per TCP or DoT connection.
     #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
@@ -224,7 +283,14 @@ impl DnsPoolConfig {
     pub(crate) const fn default_config() -> Self {
         Self {
             tcp_idle_timeout: Duration::from_secs(10),
-            #[cfg(any(feature = "dot", feature = "doh"))]
+            #[cfg(any(
+                feature = "dot",
+                feature = "doh",
+                all(
+                    feature = "doq",
+                    any(feature = "tokio", feature = "smol", feature = "compio", test)
+                )
+            ))]
             encrypted_idle_timeout: Duration::from_secs(30),
             #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
             max_in_flight_per_conn: 64,
@@ -275,6 +341,16 @@ where
     }
 }
 
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+struct DoqEntry {
+    conn: Option<DoqMuxHandle>,
+    dial: Option<Arc<DialSlot>>,
+    last_touched: u64,
+}
+
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 pub(super) struct RuntimeBucket<S>
 where
@@ -285,6 +361,8 @@ where
     doh: HashMap<DohServerKey, DohEntry<S>>,
     #[cfg(feature = "doh")]
     timeline: Option<Timeline>,
+    #[cfg(feature = "doq")]
+    doq: HashMap<DoqServerKey, DoqEntry>,
     touch_seq: u64,
     #[cfg(not(feature = "doh"))]
     _stream: std::marker::PhantomData<fn() -> S>,
@@ -302,6 +380,8 @@ where
             doh: HashMap::new(),
             #[cfg(feature = "doh")]
             timeline: None,
+            #[cfg(feature = "doq")]
+            doq: HashMap::new(),
             touch_seq: 0,
             #[cfg(not(feature = "doh"))]
             _stream: std::marker::PhantomData,
@@ -359,6 +439,32 @@ where
             .map(|(k, _)| k.clone());
         evict_key.and_then(|k| self.doh.remove(&k))
     }
+
+    #[cfg(feature = "doq")]
+    fn ensure_doq_capacity(
+        &mut self,
+        key: &DoqServerKey,
+        now: Instant,
+        max_buckets: usize,
+    ) -> Option<DoqEntry> {
+        if self.doq.contains_key(key) || self.doq.len() < max_buckets.max(1) {
+            return None;
+        }
+        let evict_key = self
+            .doq
+            .iter()
+            .filter(|(_, e)| e.dial.is_none() && e.conn.as_ref().is_none_or(|c| !c.is_usable(now)))
+            .min_by_key(|(_, e)| e.last_touched)
+            .or_else(|| {
+                self.doq
+                    .iter()
+                    .filter(|(_, e)| e.dial.is_none())
+                    .min_by_key(|(_, e)| e.last_touched)
+            })
+            .or_else(|| self.doq.iter().min_by_key(|(_, e)| e.last_touched))
+            .map(|(k, _)| k.clone());
+        evict_key.and_then(|k| self.doq.remove(&k))
+    }
 }
 
 /// Abstract lock/cell accessor unifying `Arc<Mutex<RuntimeBucket<S>>>`
@@ -399,6 +505,306 @@ where
 
     fn clone_access(&self) -> Self {
         std::rc::Rc::clone(self)
+    }
+}
+
+/// Installs a new [`DoqMuxHandle`] into its runtime bucket and spawns its
+/// [`self::doq::DoqMuxDriver`] onto the owning runtime (installing BEFORE
+/// spawning so immediate driver exit can never race ahead of bucket insertion).
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+trait DoqMuxSpawner<BucketStream, T>
+where
+    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    T: DnsTransport,
+{
+    type Bucket: BucketAccess<BucketStream>;
+
+    fn install_and_spawn(
+        &mut self,
+        established: EstablishedDnsQuic<T>,
+        bucket: &Self::Bucket,
+        key: &DoqServerKey,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> DoqMuxHandle;
+}
+
+/// Shared pooled DoQ acquisition helpers (deduplicated across Tokio, Smol, Compio).
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+enum DoqAcquire {
+    UseHandle(DoqMuxHandle),
+    WaitDial(Arc<DialSlot>),
+    LeadDial(Arc<DialSlot>),
+}
+
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+fn retire_doq_handle(handle: Option<DoqMuxHandle>) {
+    if let Some(conn) = handle {
+        conn.retire();
+    }
+}
+
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+fn retire_doq_entry(entry: Option<DoqEntry>) {
+    if let Some(evicted) = entry {
+        retire_doq_handle(evicted.conn);
+        drop(evicted.dial);
+    }
+}
+
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+fn acquire_doq_from_bucket<BucketStream, B>(
+    bucket: &B,
+    key: &DoqServerKey,
+    now: Instant,
+    config: DnsPoolConfig,
+) -> DoqAcquire
+where
+    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    B: BucketAccess<BucketStream>,
+{
+    let mut evicted_entry = None;
+    let mut expired_conn = None;
+    let decision = bucket.with_bucket(|b| {
+        let touch = b.next_touch();
+        evicted_entry = b.ensure_doq_capacity(key, now, config.max_server_buckets);
+        let entry = b.doq.entry(key.clone()).or_insert(DoqEntry {
+            conn: None,
+            dial: None,
+            last_touched: touch,
+        });
+        entry.last_touched = touch;
+
+        if let Some(handle) = &entry.conn {
+            if handle.is_usable(now) {
+                return DoqAcquire::UseHandle(handle.clone());
+            }
+            expired_conn = entry.conn.take();
+        }
+        if let Some(dial) = &entry.dial {
+            return DoqAcquire::WaitDial(Arc::clone(dial));
+        }
+        let slot = Arc::new(DialSlot::new());
+        entry.dial = Some(Arc::clone(&slot));
+        DoqAcquire::LeadDial(slot)
+    });
+    retire_doq_handle(expired_conn);
+    retire_doq_entry(evicted_entry);
+    decision
+}
+
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+fn clear_doq_dial<BucketStream, B>(bucket: &B, key: &DoqServerKey, slot_id: u64)
+where
+    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    B: BucketAccess<BucketStream>,
+{
+    let mut cleared_dial = None;
+    bucket.with_bucket(|b| {
+        if let Some(entry) = b.doq.get_mut(key)
+            && entry.dial.as_ref().is_some_and(|d| d.id() == slot_id)
+        {
+            cleared_dial = entry.dial.take();
+        }
+    });
+    drop(cleared_dial);
+}
+
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+fn evict_doq_id<BucketStream, B>(bucket: &B, key: &DoqServerKey, conn_id: u64)
+where
+    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    B: BucketAccess<BucketStream>,
+{
+    let mut evicted_conn = None;
+    bucket.with_bucket(|b| {
+        if let Some(entry) = b.doq.get_mut(key)
+            && entry.conn.as_ref().is_some_and(|c| c.id() == conn_id)
+        {
+            evicted_conn = entry.conn.take();
+        }
+    });
+    retire_doq_handle(evicted_conn);
+}
+
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+fn install_doq_handle<BucketStream, B>(
+    bucket: &B,
+    key: &DoqServerKey,
+    handle: DoqMuxHandle,
+    now: Instant,
+    config: DnsPoolConfig,
+) where
+    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    B: BucketAccess<BucketStream>,
+{
+    let mut evicted_entry = None;
+    let mut replaced_conn = None;
+    bucket.with_bucket(|b| {
+        let touch = b.next_touch();
+        evicted_entry = b.ensure_doq_capacity(key, now, config.max_server_buckets);
+        let entry = b.doq.entry(key.clone()).or_insert(DoqEntry {
+            conn: None,
+            dial: None,
+            last_touched: touch,
+        });
+        entry.last_touched = touch;
+        replaced_conn = entry.conn.replace(handle);
+    });
+    retire_doq_handle(replaced_conn);
+    retire_doq_entry(evicted_entry);
+}
+
+/// Pair a new [`DoqMuxHandle`] + [`DoqMuxDriver`] with bucket eviction wiring
+/// and install the handle into `bucket` BEFORE the caller spawns `driver.run()`.
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+fn create_and_install_doq_mux<BucketStream, T, B>(
+    established: EstablishedDnsQuic<T>,
+    bucket: &B,
+    key: &DoqServerKey,
+    config: DnsPoolConfig,
+    shutdown: Arc<ShutdownSignal>,
+) -> (DoqMuxHandle, DoqMuxDriver<T, impl FnOnce(u64) + 'static>)
+where
+    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    T: DnsTransport,
+    B: BucketAccess<BucketStream>,
+{
+    let evict_bucket = bucket.clone_access();
+    let evict_key = key.clone();
+    let (handle, driver) = new_doq_mux::<T, _>(
+        established,
+        config.encrypted_idle_timeout,
+        config.max_in_flight_per_conn,
+        shutdown,
+        move |conn_id| evict_doq_id(&evict_bucket, &evict_key, conn_id),
+    );
+    install_doq_handle(bucket, key, handle.clone(), T::now(), config);
+    (handle, driver)
+}
+
+/// Target upstream server address, SNI, and TLS configuration for a pooled
+/// RFC 9250 DoQ exchange.
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+struct DoqPoolTarget<'a> {
+    server: SocketAddr,
+    tls_server_name: &'a ValidatedTlsServerName,
+    tls_config: &'a DnsTlsConfig,
+}
+
+/// Execute one RFC 9250 DNS-over-QUIC exchange over a pooled [`RuntimeBucket`]
+/// across `Send` (`TokioRuntime`, `SmolRuntime`, `FakeRuntime`) and `!Send`
+/// (`CompioRuntime`, `FakeLocalRuntime`) runtimes with single-flight dial
+/// coalescing and concurrent stream reuse.
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+async fn execute_pooled_doq<BucketStream, T, Spawner>(
+    bucket: &Spawner::Bucket,
+    target: DoqPoolTarget<'_>,
+    framed_query: Bytes,
+    config: DnsPoolConfig,
+    shutdown: &Arc<ShutdownSignal>,
+    mut spawner: Spawner,
+) -> Result<Vec<u8>, DnsError>
+where
+    BucketStream: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
+    T: DnsTransport,
+    Spawner: DoqMuxSpawner<BucketStream, T>,
+{
+    let key = DoqServerKey {
+        addr: target.server,
+        tls_server_name: Arc::from(target.tls_server_name.as_str()),
+    };
+    let mut retried = false;
+
+    loop {
+        let (handle, reuse) = match acquire_doq_from_bucket(bucket, &key, T::now(), config) {
+            DoqAcquire::UseHandle(handle) => (handle, ConnReuse::Reused),
+            DoqAcquire::WaitDial(slot) => match slot.wait().await {
+                DialOutcome::Ready | DialOutcome::LeaderCanceled => continue,
+                #[cfg(feature = "doh")]
+                DialOutcome::NegotiatedHttp1 => continue,
+                DialOutcome::Failed(err) => return Err(err),
+            },
+            DoqAcquire::LeadDial(slot) => {
+                let clear_bucket = bucket.clone_access();
+                let clear_key = key.clone();
+                let guard = DialLeaderGuard::new(slot, move |slot_id| {
+                    clear_doq_dial(&clear_bucket, &clear_key, slot_id);
+                });
+
+                let established = match connect_doq::<T>(
+                    target.server,
+                    target.tls_server_name,
+                    target.tls_config,
+                    config.encrypted_idle_timeout,
+                )
+                .await
+                {
+                    Ok(est) => est,
+                    Err(err) => {
+                        guard.complete(DialOutcome::Failed(err.clone()));
+                        return Err(err);
+                    }
+                };
+
+                let handle = spawner.install_and_spawn(
+                    established,
+                    bucket,
+                    &key,
+                    config,
+                    Arc::clone(shutdown),
+                );
+                guard.complete(DialOutcome::Ready);
+                (handle, ConnReuse::Fresh)
+            }
+        };
+
+        match handle.send_query(framed_query.clone(), reuse).await {
+            DoqSendOutcome::Reply(reply) => return Ok(reply),
+            DoqSendOutcome::Failed { error, retry } => {
+                if retry == RetryDisposition::Retryable && !retried {
+                    evict_doq_id(bucket, &key, handle.id());
+                    retried = true;
+                    continue;
+                } else if !handle.is_usable(T::now()) {
+                    evict_doq_id(bucket, &key, handle.id());
+                }
+                return Err(error);
+            }
+        }
     }
 }
 
@@ -1568,6 +1974,62 @@ pub(super) async fn tokio_doh_exchange(
     .await
 }
 
+#[cfg(all(feature = "tokio", feature = "doq"))]
+struct TokioDoqSpawner(tokio::runtime::Handle);
+
+#[cfg(all(feature = "tokio", feature = "doq"))]
+impl DoqMuxSpawner<TokioStream, super::transport::TokioTransport> for TokioDoqSpawner {
+    type Bucket = Arc<Mutex<RuntimeBucket<TokioStream>>>;
+
+    fn install_and_spawn(
+        &mut self,
+        established: EstablishedDnsQuic<super::transport::TokioTransport>,
+        bucket: &Self::Bucket,
+        key: &DoqServerKey,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> DoqMuxHandle {
+        let (handle, driver) =
+            create_and_install_doq_mux(established, bucket, key, config, shutdown);
+        self.0.spawn(driver.run());
+        handle
+    }
+}
+
+#[cfg(all(feature = "tokio", feature = "doq"))]
+pub(super) async fn tokio_doq_exchange(
+    pool: &DnsConnPool,
+    server: SocketAddr,
+    tls_server_name: &ValidatedTlsServerName,
+    packet: &[u8],
+    tls_config: &DnsTlsConfig,
+) -> Result<Vec<u8>, DnsError> {
+    validate_doq_port(server)?;
+    let framed = Bytes::from(encode_doq_query_frame(packet)?);
+    let Some((handle, bucket)) = pool.tokio_bucket() else {
+        return super::doq::exchange_doq_framed::<super::transport::TokioTransport>(
+            server,
+            tls_server_name,
+            framed,
+            tls_config,
+        )
+        .await;
+    };
+    execute_pooled_doq::<TokioStream, super::transport::TokioTransport, _>(
+        &bucket,
+        DoqPoolTarget {
+            server,
+            tls_server_name,
+            tls_config,
+        },
+        framed,
+        pool.config,
+        &pool.shutdown,
+        TokioDoqSpawner(handle),
+    )
+    .await
+}
+
 #[cfg(feature = "smol")]
 struct SmolFramedSpawner;
 
@@ -1727,6 +2189,53 @@ pub(super) async fn smol_doh_exchange(
         pool.config,
         &pool.shutdown,
         SmolDohSpawner,
+    )
+    .await
+}
+
+#[cfg(all(feature = "smol", feature = "doq"))]
+struct SmolDoqSpawner;
+
+#[cfg(all(feature = "smol", feature = "doq"))]
+impl DoqMuxSpawner<SmolStream, super::transport::SmolTransport> for SmolDoqSpawner {
+    type Bucket = Arc<Mutex<RuntimeBucket<SmolStream>>>;
+
+    fn install_and_spawn(
+        &mut self,
+        established: EstablishedDnsQuic<super::transport::SmolTransport>,
+        bucket: &Self::Bucket,
+        key: &DoqServerKey,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> DoqMuxHandle {
+        let (handle, driver) =
+            create_and_install_doq_mux(established, bucket, key, config, shutdown);
+        smol::spawn(driver.run()).detach();
+        handle
+    }
+}
+
+#[cfg(all(feature = "smol", feature = "doq"))]
+pub(super) async fn smol_doq_exchange(
+    pool: &DnsConnPool,
+    server: SocketAddr,
+    tls_server_name: &ValidatedTlsServerName,
+    packet: &[u8],
+    tls_config: &DnsTlsConfig,
+) -> Result<Vec<u8>, DnsError> {
+    validate_doq_port(server)?;
+    let framed = Bytes::from(encode_doq_query_frame(packet)?);
+    execute_pooled_doq::<SmolStream, super::transport::SmolTransport, _>(
+        &pool.smol_bucket,
+        DoqPoolTarget {
+            server,
+            tls_server_name,
+            tls_config,
+        },
+        framed,
+        pool.config,
+        &pool.shutdown,
+        SmolDoqSpawner,
     )
     .await
 }
@@ -1908,6 +2417,62 @@ pub(super) async fn compio_doh_exchange(
         pool.config,
         &pool.shutdown,
         CompioDohSpawner,
+    )
+    .await
+}
+
+#[cfg(all(feature = "compio", feature = "doq"))]
+struct CompioDoqSpawner;
+
+#[cfg(all(feature = "compio", feature = "doq"))]
+impl DoqMuxSpawner<CompioStream, super::transport::CompioTransport> for CompioDoqSpawner {
+    type Bucket = Rc<RefCell<RuntimeBucket<CompioStream>>>;
+
+    fn install_and_spawn(
+        &mut self,
+        established: EstablishedDnsQuic<super::transport::CompioTransport>,
+        bucket: &Self::Bucket,
+        key: &DoqServerKey,
+        config: DnsPoolConfig,
+        shutdown: Arc<ShutdownSignal>,
+    ) -> DoqMuxHandle {
+        let (handle, driver) =
+            create_and_install_doq_mux(established, bucket, key, config, shutdown);
+        compio_runtime::spawn(driver.run()).detach();
+        handle
+    }
+}
+
+#[cfg(all(feature = "compio", feature = "doq"))]
+pub(super) async fn compio_doq_exchange(
+    pool: &DnsConnPool,
+    server: SocketAddr,
+    tls_server_name: &ValidatedTlsServerName,
+    packet: &[u8],
+    tls_config: &DnsTlsConfig,
+) -> Result<Vec<u8>, DnsError> {
+    validate_doq_port(server)?;
+    let framed = Bytes::from(encode_doq_query_frame(packet)?);
+    let Some(bucket) = compio_bucket(pool) else {
+        return super::doq::exchange_doq_framed::<super::transport::CompioTransport>(
+            server,
+            tls_server_name,
+            framed,
+            tls_config,
+        )
+        .await;
+    };
+    execute_pooled_doq::<CompioStream, super::transport::CompioTransport, _>(
+        &bucket,
+        DoqPoolTarget {
+            server,
+            tls_server_name,
+            tls_config,
+        },
+        framed,
+        pool.config,
+        &pool.shutdown,
+        CompioDoqSpawner,
     )
     .await
 }

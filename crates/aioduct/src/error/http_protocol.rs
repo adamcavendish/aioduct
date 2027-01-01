@@ -889,6 +889,7 @@ impl HttpProtocolError {
     /// certificate or identity verification failure.
     #[cfg(any(
         all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
+        all(feature = "doq", not(target_arch = "wasm32")),
         all(feature = "wasmtime", not(target_arch = "wasm32")),
         all(feature = "__fuzz", not(target_arch = "wasm32")),
         test

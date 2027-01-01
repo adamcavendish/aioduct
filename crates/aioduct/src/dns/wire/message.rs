@@ -10,8 +10,8 @@ use super::dnssec::{
 use super::header::{HEADER_LEN, Header, Rcode, decode_header, read_be_u16, read_be_u32};
 use super::name::Name;
 use super::record::{
-    DnsClass, EdnsOption, NsecRecord, OptRecord, Question, Rdata, Record, RecordType, SoaRecord,
-    WireMode, effective_ttl,
+    DnsClass, EDNS_OPT_PADDING, EDNS_OPT_TCP_KEEPALIVE, EdnsOption, NsecRecord, OptRecord,
+    Question, Rdata, Record, RecordType, SoaRecord, WireMode, effective_ttl,
 };
 use super::svcb::{decode_svcb_rdata, encode_svcb_rdata};
 use super::validate::negative_ttl;
@@ -129,6 +129,13 @@ impl Message {
                 soa.minimum = effective_ttl(soa.minimum).saturating_sub(age_secs);
             }
         }
+    }
+
+    /// Return `true` if this message carries an EDNS0 OPT record containing the
+    /// RFC 7828 `edns-tcp-keepalive` option (forbidden on DoQ per RFC 9250
+    /// §§4.3.3, 5.5.2).
+    pub(crate) fn has_edns_tcp_keepalive(&self) -> bool {
+        self.edns.as_ref().is_some_and(OptRecord::has_tcp_keepalive)
     }
 
     /// Normalize RFC 2181 §8 MSB-set TTLs and clamp all RR TTLs (and SOA
@@ -256,6 +263,88 @@ pub(crate) fn encode_query(
     Ok(out)
 }
 
+/// Encode a DNS [`Message`] to uncompressed wire bytes, appending an RFC 7830
+/// EDNS(0) Padding option (`OPTION-CODE = 12`, zero-filled octets) when an
+/// EDNS0 OPT record is present so the encoded wire message length aligns to a
+/// multiple of `block_size` (for example 128 octets per RFC 8467 §4.1 and
+/// RFC 9250 §5.4).
+///
+/// Mutates `message.edns` in place when padding is added so the stored query
+/// matches the transmitted wire message. Respects RFC 7830 §3 (at most one
+/// Padding option per OPT RR) and caps the padded message length at
+/// `max_payload_len.min(MAX_DNS_MESSAGE_LEN)` (for UDP callers, pass the OPT
+/// UDP payload size per RFC 7830 §4; for stream/QUIC transports such as DoQ
+/// per RFC 9250 §4.6, pass `MAX_DNS_MESSAGE_LEN`).
+pub(crate) fn encode_message_with_block_padding(
+    message: &mut Message,
+    mode: WireMode,
+    block_size: usize,
+    max_payload_len: usize,
+) -> Result<Vec<u8>, DnsError> {
+    if block_size <= 1 {
+        return encode_message(message, mode);
+    }
+    let Some(opt) = message.edns.as_ref() else {
+        return encode_message(message, mode);
+    };
+    if opt.has_option(EDNS_OPT_PADDING) {
+        return encode_message(message, mode);
+    }
+    let payload_ceiling = max_payload_len.min(MAX_DNS_MESSAGE_LEN);
+    let existing_opt_rdata_len: usize = opt.options.iter().fold(0usize, |acc, item| {
+        acc.saturating_add(4).saturating_add(item.data.len())
+    });
+
+    let unpadded = encode_message(message, mode)?;
+    //= references/rfc/rfc7830.txt#section-3
+    //# The "Padding" option MUST occur at most, once per OPT meta-RR (and hence,
+    //# at most once per message).
+    //
+    //= references/rfc/rfc7830.txt#section-4
+    //# However, padded DNS messages MUST NOT exceed the number of
+    //# octets specified in the Requestor's Payload Size field encoded in the
+    //# RR Class Field (see Sections 6.2.3 and 6.2.4 of [RFC6891]).
+    //
+    //= references/rfc/rfc8467.txt#section-3
+    //# Transport Protocol Independence: The message size used as input to
+    //# the various padding strategies MUST be calculated excluding the
+    //# potential extra 2-octet length field used in TCP transport.
+    //
+    //= references/rfc/rfc8467.txt#section-4.1
+    //# (1)  Clients SHOULD pad queries to the closest multiple of 128
+    //#      octets.
+    let min_padded_len = unpadded.len().saturating_add(4);
+    let remainder = min_padded_len % block_size;
+    let pad_len = if remainder == 0 {
+        0
+    } else {
+        block_size - remainder
+    };
+    let padded_len = min_padded_len.saturating_add(pad_len);
+    let padded_opt_rdata_len = existing_opt_rdata_len
+        .saturating_add(4)
+        .saturating_add(pad_len);
+    if padded_len > payload_ceiling || padded_opt_rdata_len > usize::from(u16::MAX) {
+        return Ok(unpadded);
+    }
+
+    if let Some(opt_mut) = message.edns.as_mut() {
+        //= references/rfc/rfc7830.txt#section-3
+        //# The PADDING octets SHOULD be set to 0x00.
+        //
+        //= references/rfc/rfc8467.txt#section-3
+        //# Since padding will
+        //# reduce the message space available to other EDNS(0) options, the
+        //# "Padding" option MUST be the last EDNS(0) option applied before a DNS
+        //# message is sent.
+        opt_mut.options.push(EdnsOption {
+            code: EDNS_OPT_PADDING,
+            data: vec![0u8; pad_len],
+        });
+    }
+    encode_message(message, mode)
+}
+
 /// Encode a DNS [`Message`] to uncompressed wire bytes, preserving exact ASCII
 /// case on every domain name.
 pub(crate) fn encode_message(message: &Message, mode: WireMode) -> Result<Vec<u8>, DnsError> {
@@ -300,6 +389,121 @@ pub(crate) fn decode_message(bytes: &[u8], mode: WireMode) -> Result<Message, Dn
 ///   lookups are not disrupted while a DNSSEC validator can reject them.
 pub(crate) fn decode_message_resilient(bytes: &[u8], mode: WireMode) -> Result<Message, DnsError> {
     decode_message_inner(bytes, mode, DecodeMode::Resilient)
+}
+
+/// Skip a wire-encoded DNS domain name starting at `cursor`, returning the
+/// offset immediately after the name (without decoding compression targets).
+fn skip_wire_name(bytes: &[u8], mut cursor: usize) -> Option<usize> {
+    let mut labels = 0usize;
+    while cursor < bytes.len() {
+        let len = bytes[cursor];
+        if len == 0 {
+            return Some(cursor + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            return (cursor + 2 <= bytes.len()).then_some(cursor + 2);
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        labels += 1;
+        if labels > 128 {
+            return None;
+        }
+        cursor = cursor.checked_add(1 + usize::from(len))?;
+    }
+    None
+}
+
+/// Skip one DNS resource-record header (name + 10-byte fixed header), returning
+/// `(rtype, rdata_start, rdata_end)` if bounded within `bytes`.
+fn skip_wire_rr_header(bytes: &[u8], cursor: usize) -> Option<(u16, usize, usize)> {
+    let after_name = skip_wire_name(bytes, cursor)?;
+    let rdata_start = after_name.checked_add(RR_FIXED_HEADER_LEN)?;
+    if rdata_start > bytes.len() {
+        return None;
+    }
+    let rtype = read_be_u16(bytes, after_name).ok()?;
+    let rdlength = usize::from(read_be_u16(bytes, after_name + 8).ok()?);
+    let rdata_end = rdata_start.checked_add(rdlength)?;
+    (rdata_end <= bytes.len()).then_some((rtype, rdata_start, rdata_end))
+}
+
+/// Zero-allocation bounded wire scanner checking whether ANY OPT pseudo-RR
+/// (`TYPE = 41`) in the Additional section carries `edns-tcp-keepalive`
+/// (`code = 11`, RFC 7828 / RFC 9250 §5.5.2), even if the message exceeds local
+/// RR caps, carries a duplicate OPT RR, sets `TC=1`, has truncated keepalive
+/// TLV data, or has malformed RDATA in another record.
+pub(crate) fn wire_has_edns_tcp_keepalive(bytes: &[u8]) -> bool {
+    if bytes.len() < HEADER_LEN {
+        return false;
+    }
+    let Ok(qdcount) = read_be_u16(bytes, 4).map(usize::from) else {
+        return false;
+    };
+    let Ok(ancount) = read_be_u16(bytes, 6).map(usize::from) else {
+        return false;
+    };
+    let Ok(nscount) = read_be_u16(bytes, 8).map(usize::from) else {
+        return false;
+    };
+    let Ok(arcount) = read_be_u16(bytes, 10).map(usize::from) else {
+        return false;
+    };
+    if arcount == 0 {
+        return false;
+    }
+
+    let mut cursor = HEADER_LEN;
+    for _ in 0..qdcount {
+        let Some(after_name) = skip_wire_name(bytes, cursor) else {
+            return false;
+        };
+        let Some(next) = after_name.checked_add(4) else {
+            return false;
+        };
+        if next > bytes.len() {
+            return false;
+        }
+        cursor = next;
+    }
+
+    for _ in 0..ancount.saturating_add(nscount) {
+        let Some((_, _, rdata_end)) = skip_wire_rr_header(bytes, cursor) else {
+            return false;
+        };
+        cursor = rdata_end;
+    }
+
+    let opt_rtype = RecordType::Opt.to_u16();
+    for _ in 0..arcount {
+        let Some((rtype, rdata_start, rdata_end)) = skip_wire_rr_header(bytes, cursor) else {
+            return false;
+        };
+        if rtype == opt_rtype {
+            let mut pos = rdata_start;
+            while rdata_end.saturating_sub(pos) >= 4 {
+                let Ok(code) = read_be_u16(bytes, pos) else {
+                    break;
+                };
+                if code == EDNS_OPT_TCP_KEEPALIVE {
+                    return true;
+                }
+                let Ok(opt_len) = read_be_u16(bytes, pos + 2).map(usize::from) else {
+                    break;
+                };
+                let Some(next_opt) = pos.checked_add(4).and_then(|p| p.checked_add(opt_len)) else {
+                    break;
+                };
+                if next_opt > rdata_end {
+                    break;
+                }
+                pos = next_opt;
+            }
+        }
+        cursor = rdata_end;
+    }
+    false
 }
 
 fn decode_message_inner(
@@ -994,6 +1198,9 @@ fn decode_opt_rdata(
             DnsRdataLengthExpectation::OptTlvPayload { expected: opt_len },
         )?;
 
+        //= references/rfc/rfc7830.txt#section-3
+        //# PADDING
+        //# octets of any value MUST be accepted in the messages received.
         options.push(EdnsOption {
             code,
             data: data_slice.to_vec(),

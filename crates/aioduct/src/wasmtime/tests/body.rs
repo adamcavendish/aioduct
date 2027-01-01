@@ -724,9 +724,28 @@ fn aioduct_error_mapping_uses_wasi_error_codes() {
     ));
     assert!(matches!(
         map_aioduct_error(crate::AioductError::Dns(
-            crate::dns::DnsError::ForbiddenDotPort { port: 53 }
+            crate::dns::DnsError::ForbiddenPlaintextPort {
+                protocol: crate::dns::DnsEncryptedProtocol::DoT,
+                port: 53,
+            }
         )),
         ErrorCode::ConfigurationError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Dns(
+            crate::dns::DnsError::ForbiddenPlaintextPort {
+                protocol: crate::dns::DnsEncryptedProtocol::DoQ,
+                port: 53,
+            }
+        )),
+        ErrorCode::ConfigurationError
+    ));
+    assert!(matches!(
+        map_aioduct_error(crate::AioductError::Dns(crate::dns::DnsError::Quic {
+            kind: crate::dns::DnsQuicKind::TimedOut,
+            message: "quic idle timeout".into(),
+        })),
+        ErrorCode::DnsTimeout
     ));
     assert!(matches!(
         map_aioduct_error(crate::AioductError::Dns(
