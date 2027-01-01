@@ -16,7 +16,7 @@ autotests = false
 default = []
 json = ["dep:serde", "dep:serde_json", "dep:serde_urlencoded"]
 charset = ["dep:encoding_rs"]
-rustls = ["dep:rustls", "dep:webpki-roots", "dep:rustls-pemfile", "dep:x509-parser"]
+rustls = ["dep:rustls", "dep:webpki-roots", "dep:x509-parser"]
 rustls-ring = ["rustls?/ring", "quinn-proto?/rustls-ring", "dep:ring"]
 rustls-aws-lc-rs = ["rustls?/aws-lc-rs", "quinn-proto?/rustls-aws-lc-rs", "dep:aws-lc-rs"]
 rustls-native-roots = ["rustls", "dep:rustls-native-certs"]
@@ -81,7 +81,6 @@ pin-project-lite.workspace = true
 scoped-tls = { workspace = true, optional = true }
 rustls = { workspace = true, features = ["std", "tls12"], optional = true }
 rustls-native-certs = { workspace = true, optional = true }
-rustls-pemfile = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
 serde_json = { workspace = true, optional = true }
 smol = { workspace = true, optional = true }

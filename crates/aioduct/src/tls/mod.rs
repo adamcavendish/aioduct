@@ -402,8 +402,9 @@ impl Certificate {
 
     /// Create one or more certificates from PEM-encoded bytes.
     pub fn from_pem(pem: &[u8]) -> Result<Vec<Self>, AioductError> {
-        let mut reader = io::BufReader::new(pem);
-        let certs = rustls_pemfile::certs(&mut reader)
+        use rustls::pki_types::pem::PemObject as _;
+
+        let certs = rustls::pki_types::CertificateDer::pem_slice_iter(pem)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(pem_parse_error)?;
         Ok(certs.into_iter().map(|der| Self { der }).collect())
@@ -415,30 +416,34 @@ impl Certificate {
     /// without certificates, private keys, unsupported PEM sections, malformed
     /// input, and certificates rustls will not accept as trust roots.
     pub fn from_pem_bundle(pem: &[u8]) -> Result<Vec<Self>, AioductError> {
+        use rustls::pki_types::pem::{PemObject as _, SectionKind};
+
         if pem.iter().all(u8::is_ascii_whitespace) {
             return Err(TlsError::PemEmpty.into());
         }
         validate_pem_bundle_sections(pem)?;
 
-        let mut reader = io::BufReader::new(pem);
         let mut certs = Vec::new();
-        while let Some(item) = rustls_pemfile::read_one(&mut reader).map_err(pem_parse_error)? {
-            match item {
-                rustls_pemfile::Item::X509Certificate(der) => {
-                    certs.push(Self { der });
+        for item in <(SectionKind, Vec<u8>)>::pem_slice_iter(pem) {
+            let (kind, der) = item.map_err(pem_parse_error)?;
+            match kind {
+                SectionKind::Certificate => {
+                    certs.push(Self {
+                        der: rustls::pki_types::CertificateDer::from(der),
+                    });
                 }
-                rustls_pemfile::Item::Pkcs1Key(_)
-                | rustls_pemfile::Item::Pkcs8Key(_)
-                | rustls_pemfile::Item::Sec1Key(_) => {
+                SectionKind::RsaPrivateKey
+                | SectionKind::PrivateKey
+                | SectionKind::EcPrivateKey => {
                     return Err(TlsError::PemPrivateKey.into());
                 }
-                rustls_pemfile::Item::SubjectPublicKeyInfo(_) => {
+                SectionKind::PublicKey => {
                     return Err(TlsError::PemUnsupportedSection("PUBLIC KEY").into());
                 }
-                rustls_pemfile::Item::Crl(_) => {
+                SectionKind::Crl => {
                     return Err(TlsError::PemUnsupportedSection("X509 CRL").into());
                 }
-                rustls_pemfile::Item::Csr(_) => {
+                SectionKind::Csr => {
                     return Err(TlsError::PemUnsupportedSection("CERTIFICATE REQUEST").into());
                 }
                 _ => {
@@ -465,8 +470,8 @@ impl Certificate {
 }
 
 #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
-fn pem_parse_error(error: io::Error) -> AioductError {
-    TlsError::from_pem_io_error(&error).into()
+fn pem_parse_error(error: rustls::pki_types::pem::Error) -> AioductError {
+    TlsError::from_pem_error(&error).into()
 }
 
 #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
@@ -559,8 +564,9 @@ pub struct Identity {
 impl Identity {
     /// Create an identity from PEM-encoded certificate chain and private key.
     pub fn from_pem(pem: &[u8]) -> Result<Self, AioductError> {
-        let mut reader = io::BufReader::new(pem);
-        let certs = rustls_pemfile::certs(&mut reader)
+        use rustls::pki_types::pem::{self, PemObject as _};
+
+        let certs = rustls::pki_types::CertificateDer::pem_slice_iter(pem)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(pem_parse_error)?;
         if certs.is_empty() {
@@ -570,15 +576,17 @@ impl Identity {
             }
             .into());
         }
-        let mut reader = io::BufReader::new(pem);
-        let key = rustls_pemfile::private_key(&mut reader)
-            .map_err(pem_parse_error)?
-            .ok_or_else(|| {
-                AioductError::from(TlsError::PemMalformed {
+        let key = match rustls::pki_types::PrivateKeyDer::from_pem_slice(pem) {
+            Ok(key) => key,
+            Err(pem::Error::NoItemsFound) => {
+                return Err(TlsError::PemMalformed {
                     kind: io::ErrorKind::InvalidData,
                     message: "no private key found in PEM".to_owned(),
-                })
-            })?;
+                }
+                .into());
+            }
+            Err(err) => return Err(pem_parse_error(err)),
+        };
         Ok(Self { certs, key })
     }
 }
@@ -601,8 +609,9 @@ impl CertificateRevocationList {
 
     /// Create one or more CRLs from PEM-encoded bytes.
     pub fn from_pem(pem: &[u8]) -> Result<Vec<Self>, AioductError> {
-        let mut reader = io::BufReader::new(pem);
-        let crls = rustls_pemfile::crls(&mut reader)
+        use rustls::pki_types::pem::PemObject as _;
+
+        let crls = rustls::pki_types::CertificateRevocationListDer::pem_slice_iter(pem)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(pem_parse_error)?;
         Ok(crls.into_iter().map(|der| Self { der }).collect())
@@ -997,6 +1006,60 @@ mod tests {
     fn crl_from_pem_empty() {
         let crls = CertificateRevocationList::from_pem(b"").unwrap();
         assert!(crls.is_empty());
+    }
+
+    #[test]
+    fn crl_from_pem_valid() {
+        let pem = b"-----BEGIN X509 CRL-----\nMAAA\n-----END X509 CRL-----\n";
+        let crls = CertificateRevocationList::from_pem(pem).unwrap();
+        assert_eq!(crls.len(), 1);
+    }
+
+    #[test]
+    fn certificate_from_pem_rejects_malformed_base64_and_missing_end() {
+        for bad in [
+            b"-----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n-----END CERTIFICATE-----\n"
+                .as_slice(),
+            b"-----BEGIN CERTIFICATE-----\nMAAA\n".as_slice(),
+        ] {
+            let err = Certificate::from_pem(bad)
+                .err()
+                .expect("malformed PEM must fail");
+            assert!(
+                matches!(
+                    err.tls(),
+                    Some(TlsError::PemMalformed {
+                        kind: io::ErrorKind::InvalidData,
+                        ..
+                    })
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn certificate_from_pem_bundle_rejects_non_cert_sections() {
+        for (pem, expected) in [
+            (
+                b"-----BEGIN PUBLIC KEY-----\nMAAA\n-----END PUBLIC KEY-----\n".as_slice(),
+                "PUBLIC KEY",
+            ),
+            (
+                b"-----BEGIN X509 CRL-----\nMAAA\n-----END X509 CRL-----\n".as_slice(),
+                "X509 CRL",
+            ),
+            (
+                b"-----BEGIN CERTIFICATE REQUEST-----\nMAAA\n-----END CERTIFICATE REQUEST-----\n"
+                    .as_slice(),
+                "CERTIFICATE REQUEST",
+            ),
+        ] {
+            let err = Certificate::from_pem_bundle(pem)
+                .err()
+                .expect("non-cert bundle must fail");
+            assert_eq!(err.tls(), Some(&TlsError::PemUnsupportedSection(expected)));
+        }
     }
 
     #[test]

@@ -77,4 +77,4 @@ jobs:
       - name: Check workspace advisories and sources
         run: cargo-deny check advisories sources
       - name: Check fuzz workspace advisories and sources
-        run: cargo-deny --manifest-path fuzz/Cargo.toml check -A advisory-not-detected advisories sources
+        run: cargo-deny --manifest-path fuzz/Cargo.toml check advisories sources

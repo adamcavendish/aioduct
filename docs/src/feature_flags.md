@@ -11,7 +11,7 @@ aioduct uses feature flags to control runtime, TLS, and serialization dependenci
 | `compio`              | compio-runtime, async-io, blocking          | Experimental | Compio runtime (io_uring / IOCP)                                                                                   |
 | `wasi-p2`             | wasi                                        | Experimental | WASI Preview 2 guest HTTP client                                                                                   |
 | `wasmtime`            | wasmtime, wasmtime-wasi, wasmtime-wasi-http | Experimental | Wasmtime host-side WASI HTTP adapter                                                                               |
-| `rustls`              | rustls, webpki-roots, rustls-pemfile        | Stable       | TLS backend via rustls; requires exactly one rustls provider                                                       |
+| `rustls`              | rustls, webpki-roots                        | Stable       | TLS backend via rustls; requires exactly one rustls provider                                                       |
 | `rustls-ring`         | rustls ring provider, `ring`                | Stable       | Ring crypto provider for rustls and `dnssec`                                                                       |
 | `rustls-aws-lc-rs`    | rustls AWS-LC provider, `aws-lc-rs`         | Stable       | AWS-LC crypto provider for rustls and `dnssec`                                                                     |
 | `rustls-native-roots` | rustls-native-certs                         | Stable       | Use OS certificate store with either rustls provider                                                               |
