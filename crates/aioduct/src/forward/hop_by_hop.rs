@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use base64::Engine as _;
 use http::header::{
     CONNECTION, CONTENT_LENGTH, HeaderMap, HeaderValue, TE, TRANSFER_ENCODING, UPGRADE,

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use super::ProxyConfig;
 
 /// An ordered chain of proxy configurations for multi-hop routing.

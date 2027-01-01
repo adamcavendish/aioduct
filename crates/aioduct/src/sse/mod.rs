@@ -1,5 +1,7 @@
 //! Server-Sent Events (SSE) stream parser (WHATWG HTML Living Standard §9.2.5–§9.2.6).
 
+#![forbid(unsafe_code)]
+
 #[cfg(not(target_arch = "wasm32"))]
 mod observation;
 #[cfg(all(not(target_arch = "wasm32"), feature = "__fuzz"))]

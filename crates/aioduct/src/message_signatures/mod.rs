@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod accept_signature;
 #[cfg(not(target_arch = "wasm32"))]
 mod automatic;

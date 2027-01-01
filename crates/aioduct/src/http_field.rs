@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::borrow::Cow;
 #[cfg(not(target_arch = "wasm32"))]
 use std::net::{IpAddr, Ipv6Addr};

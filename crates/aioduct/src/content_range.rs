@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::fmt;
 
 use http::header::{CONTENT_RANGE, CONTENT_TYPE};

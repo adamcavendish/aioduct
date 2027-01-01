@@ -119,11 +119,16 @@ check-docs-links:
 check-feature-docs:
     cargo xtask check-feature-docs
 
-# Run xtask unit tests and fast workspace documentation/feature gates
+# Verify pure Sans-IO module boundaries and root `#![forbid(unsafe_code)]`
+check-sans-io-boundaries:
+    cargo xtask check-sans-io-boundaries
+
+# Run xtask unit tests and fast workspace documentation/feature/boundary gates
 check-gates:
     cargo test -p xtask
     cargo xtask check-docs-links
     cargo xtask check-feature-docs
+    cargo xtask check-sans-io-boundaries
     cargo xtask fuzz list > /dev/null
 
 # List and validate all registered fuzz targets, committed seed directories, and dictionaries

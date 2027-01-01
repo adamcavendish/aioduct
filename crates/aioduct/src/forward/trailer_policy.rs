@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use http::header::{CONNECTION, HeaderMap, HeaderName, HeaderValue, TRAILER};
 
 use crate::error::AioductError;

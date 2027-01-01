@@ -1,6 +1,8 @@
 //! DNS membership of one origin. The owner serializes publication with admission.
 //! Polling a resolver or waiting for a refresh never requires a borrow of the table.
 
+#![forbid(unsafe_code)]
+
 mod schedule;
 pub(crate) use schedule::{NextRefresh, Schedule};
 

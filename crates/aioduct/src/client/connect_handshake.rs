@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::pin::Pin;
 
 use http::StatusCode;

@@ -1,7 +1,11 @@
 //! Per-round DNS evidence shared by resolver selection and membership publication.
 
-use super::{EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointScope};
+#![forbid(unsafe_code)]
+
 use crate::core::time::MonoTime;
+use crate::endpoint_discovery::types::{
+    EndpointAnswer, EndpointFamilies, EndpointOutcome, EndpointScope,
+};
 
 /// Buffered [`EndpointAnswer`] anchored at its exact monotonic receipt time so
 /// buffering across families or fallback probes never extends its TTL.

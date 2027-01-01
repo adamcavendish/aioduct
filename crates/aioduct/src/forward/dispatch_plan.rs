@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use http::header::{HOST, HeaderMap, HeaderName, HeaderValue};
 use http::uri::{Parts as UriParts, PathAndQuery, Scheme, Uri};
 

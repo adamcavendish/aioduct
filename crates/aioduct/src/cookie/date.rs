@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use crate::core::time::UnixTime;
 use crate::http_date::assemble_http_date;
 
