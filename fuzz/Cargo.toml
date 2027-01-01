@@ -9,6 +9,9 @@ cargo-fuzz = true
 
 [workspace]
 
+[profile.dev]
+debug = 1
+
 [profile.release]
 debug = 1
 debug-assertions = true

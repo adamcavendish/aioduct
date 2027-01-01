@@ -138,6 +138,10 @@ fuzz-check target:
 fuzz-check-all:
     cargo xtask fuzz check --all
 
+# Build all standalone nightly fuzz targets with `--dev` (ASan + debug assertions) and replay seeds
+fuzz-check-pr:
+    cargo xtask fuzz check --all --dev
+
 # Run bounded nightly fuzz exploration for a target using a temporary seeded corpus
 fuzz-explore target max_total_time="300":
     cargo xtask fuzz explore --target {{ target }} --max-total-time {{ max_total_time }}
@@ -227,7 +231,7 @@ coverage-lcov:
 
 miri_features := "tokio"
 
-# Run one Miri shard: core, platform, dns-proto, h2-proto, or h2-transport-h3
+# Run one Miri shard: core, platform, dns-proto, dnssec-validator, dnssec-referrals, h2-proto, or h2-transport-h3
 miri-shard shard:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -252,13 +256,22 @@ miri-shard shard:
             ;;
         dns-proto)
             # Use one positive `dns::` prefix plus `--skip` on excluded
-            # submodules so `libtest` scans the full crate once instead of once
-            # per DNS protocol submodule.
+            # submodules (and the two heavy DNSSEC validator shards) so
+            # `libtest` scans the full crate once and automatically covers any
+            # newly added DNS protocol submodules.
             set -- \
                 dns:: \
                 --skip dns::config:: --skip dns::driver:: --skip dns::error:: \
                 --skip dns::machine:: --skip dns::resolver:: --skip dns::servers:: \
-                --skip dns::system_conf::
+                --skip dns::system_conf:: \
+                --skip dns::dnssec::tests::validator:: \
+                --skip dns::dnssec::tests::validator_referrals_and_lifetimes::
+            ;;
+        dnssec-validator)
+            set -- dns::dnssec::tests::validator::
+            ;;
+        dnssec-referrals)
+            set -- dns::dnssec::tests::validator_referrals_and_lifetimes::
             ;;
         h2-proto)
             set -- h2_proto::
@@ -267,7 +280,7 @@ miri-shard shard:
             set -- h2_transport:: h3_proto::
             ;;
         *)
-            echo "unknown Miri shard: {{ shard }} (expected: core, platform, dns-proto, h2-proto, h2-transport-h3)" >&2
+            echo "unknown Miri shard: {{ shard }} (expected: core, platform, dns-proto, dnssec-validator, dnssec-referrals, h2-proto, h2-transport-h3)" >&2
             exit 2
             ;;
     esac
@@ -278,6 +291,8 @@ miri:
     just miri-shard core
     just miri-shard platform
     just miri-shard dns-proto
+    just miri-shard dnssec-validator
+    just miri-shard dnssec-referrals
     just miri-shard h2-proto
     just miri-shard h2-transport-h3
 

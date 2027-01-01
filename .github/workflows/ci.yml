@@ -89,29 +89,33 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - shard: tokio
+          - shard: tokio-core
             run: |
               cargo clippy -p aioduct --lib --no-default-features --features __internal-no-runtime -- -D warnings
               cargo clippy -p aioduct --lib --no-default-features --features __internal-no-runtime,doq,rustls-ring -- -D warnings
               cargo clippy -p aioduct --lib --no-default-features --features __internal-no-runtime,doh3,rustls-ring -- -D warnings
               cargo clippy -p aioduct --features tokio --all-targets -- -D warnings
               cargo clippy -p aioduct --features tokio,dns --all-targets -- -D warnings
+              cargo clippy -p aioduct --features tokio,json --all-targets -- -D warnings
+              cargo clippy -p aioduct --features tokio,rustls,rustls-ring --all-targets -- -D warnings
+          - shard: tokio-tls
+            run: |
               cargo clippy -p aioduct --features tokio,doq,rustls-ring --all-targets -- -D warnings
               cargo clippy -p aioduct --features tokio,doh3,rustls-ring --all-targets -- -D warnings
               cargo clippy -p aioduct --features tokio,dnssec,rustls-ring --all-targets -- -D warnings
-              cargo clippy -p aioduct --features tokio,rustls,rustls-ring --all-targets -- -D warnings
-              cargo clippy -p aioduct --features tokio,json --all-targets -- -D warnings
               cargo clippy -p aioduct --features tokio,rustls,rustls-ring,json --all-targets -- -D warnings
-          - shard: smol-compio
+          - shard: smol
             run: |
               cargo clippy -p aioduct --features smol --all-targets -- -D warnings
-              cargo clippy -p aioduct --features compio --all-targets -- -D warnings
               cargo clippy -p aioduct --features smol,dns --all-targets -- -D warnings
+              cargo clippy -p aioduct --features smol,dot,doh,doh3,doq,rustls-ring --all-targets -- -D warnings
+              cargo clippy -p aioduct --features smol,rustls,rustls-ring --all-targets -- -D warnings
+          - shard: compio
+            run: |
+              cargo clippy -p aioduct --features compio --all-targets -- -D warnings
               cargo clippy -p aioduct --features compio,dns --all-targets -- -D warnings
               cargo clippy -p aioduct --features compio,dnssec,rustls-aws-lc-rs --all-targets -- -D warnings
-              cargo clippy -p aioduct --features smol,dot,doh,doh3,doq,rustls-ring --all-targets -- -D warnings
               cargo clippy -p aioduct --features compio,dot,doh,doh3,doq,rustls-aws-lc-rs --all-targets -- -D warnings
-              cargo clippy -p aioduct --features smol,rustls,rustls-ring --all-targets -- -D warnings
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -191,7 +195,7 @@ jobs:
   test:
     name: Test (${{ matrix.crypto }})
     runs-on: ubuntu-latest
-    needs: [fmt, gates]
+    needs: [gates]
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
       RUSTFLAGS: -Dwarnings -C link-arg=-fuse-ld=mold
@@ -274,7 +278,6 @@ jobs:
   coverage:
     name: Coverage
     runs-on: ubuntu-latest
-    needs: [fmt, gates]
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
       RUSTFLAGS: -Dwarnings -C link-arg=-fuse-ld=mold
@@ -308,7 +311,6 @@ jobs:
   msrv:
     name: MSRV
     runs-on: ubuntu-latest
-    needs: [fmt, gates]
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@master
@@ -324,7 +326,6 @@ jobs:
   wasi:
     name: WASI-P2 tests
     runs-on: ubuntu-latest
-    needs: [fmt, gates]
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
     steps:
@@ -363,7 +364,6 @@ jobs:
   snippet-check:
     name: Site snippet build check
     runs-on: ubuntu-latest
-    needs: [fmt, gates]
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -376,7 +376,6 @@ jobs:
   cross-check:
     name: Check (${{ join(matrix.targets, ', ') }})
     runs-on: ${{ matrix.os }}
-    needs: [fmt, gates]
     strategy:
       fail-fast: false
       matrix:

@@ -28,7 +28,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [core, platform, dns-proto, h2-proto, h2-transport-h3]
+        shard:
+          - core
+          - platform
+          - dns-proto
+          - dnssec-validator
+          - dnssec-referrals
+          - h2-proto
+          - h2-transport-h3
     steps:
       - uses: actions/checkout@v6
 

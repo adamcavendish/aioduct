@@ -70,7 +70,7 @@ fn print_help() {
         "\
 Usage:
   cargo xtask fuzz list [--fuzz-dir <PATH>]
-  cargo xtask fuzz check (--target <NAME> | --all) [--fuzz-dir <PATH>]
+  cargo xtask fuzz check (--target <NAME> | --all) [--dev] [--fuzz-dir <PATH>]
   cargo xtask fuzz explore --target <NAME> --max-total-time <SECS>
                            [--corpus-dir <PATH>] [--timeout <SECS>]
                            [--rss-limit-mb <MB>] [--max-corpus-bytes <BYTES>]
@@ -114,6 +114,7 @@ struct ListArgs {
 struct CheckArgs {
     target: Option<String>,
     all: bool,
+    dev: bool,
     fuzz_dir: PathBuf,
     show_help: bool,
 }
@@ -183,6 +184,7 @@ fn parse_list_args(mut args: impl Iterator<Item = String>) -> Result<ListArgs, S
 fn parse_check_args(mut args: impl Iterator<Item = String>) -> Result<CheckArgs, String> {
     let mut target = None;
     let mut all = false;
+    let mut dev = false;
     let mut fuzz_dir = PathBuf::from(DEFAULT_FUZZ_DIR);
 
     while let Some(arg) = args.next() {
@@ -191,12 +193,14 @@ fn parse_check_args(mut args: impl Iterator<Item = String>) -> Result<CheckArgs,
                 return Ok(CheckArgs {
                     target: None,
                     all: false,
+                    dev: false,
                     fuzz_dir,
                     show_help: true,
                 });
             }
             "--target" => target = Some(next_non_empty(&mut args, &arg)?),
             "--all" => all = true,
+            "--dev" => dev = true,
             "--fuzz-dir" => fuzz_dir = PathBuf::from(next_non_empty(&mut args, &arg)?),
             other => {
                 return Err(format!(
@@ -219,6 +223,7 @@ fn parse_check_args(mut args: impl Iterator<Item = String>) -> Result<CheckArgs,
     Ok(CheckArgs {
         target,
         all,
+        dev,
         fuzz_dir,
         show_help: false,
     })
@@ -521,6 +526,12 @@ fn run_check(args: impl Iterator<Item = String>) -> Result<(), String> {
         return Ok(());
     }
 
+    let build_prefix: &[&str] = if cli.dev {
+        &["build", "--dev", "--fuzz-dir"]
+    } else {
+        &["build", "--fuzz-dir"]
+    };
+
     if cli.all {
         let targets = discover_targets(&cli.fuzz_dir)?;
         let listed = fetch_cargo_fuzz_listed_targets(&cli.fuzz_dir)?;
@@ -533,11 +544,11 @@ fn run_check(args: impl Iterator<Item = String>) -> Result<(), String> {
         }
 
         // Build every fuzz target in a single Cargo invocation.
-        run_cargo_fuzz_status(&cli.fuzz_dir, &["build", "--fuzz-dir"], &[])?;
+        run_cargo_fuzz_status(&cli.fuzz_dir, build_prefix, &[])?;
 
         for target in &targets {
             let seeds_dir = verify_target_and_seeds(&cli.fuzz_dir, target)?;
-            replay_seeds(&cli.fuzz_dir, target, &seeds_dir)?;
+            replay_seeds(&cli.fuzz_dir, target, &seeds_dir, cli.dev)?;
         }
         return Ok(());
     }
@@ -549,8 +560,8 @@ fn run_check(args: impl Iterator<Item = String>) -> Result<(), String> {
     let seeds_dir = verify_target_and_seeds(&cli.fuzz_dir, target)?;
     verify_listed_by_cargo_fuzz(&cli.fuzz_dir, target)?;
 
-    run_cargo_fuzz_status(&cli.fuzz_dir, &["build", "--fuzz-dir"], &[target])?;
-    replay_seeds(&cli.fuzz_dir, target, &seeds_dir)
+    run_cargo_fuzz_status(&cli.fuzz_dir, build_prefix, &[target])?;
+    replay_seeds(&cli.fuzz_dir, target, &seeds_dir, cli.dev)
 }
 
 fn run_explore(args: impl Iterator<Item = String>) -> Result<(), String> {
@@ -1306,7 +1317,7 @@ fn build_explore_libfuzzer_flags(
     Ok(flags)
 }
 
-fn replay_seeds(fuzz_dir: &Path, target: &str, seeds_dir: &Path) -> Result<(), String> {
+fn replay_seeds(fuzz_dir: &Path, target: &str, seeds_dir: &Path, dev: bool) -> Result<(), String> {
     let seeds_arg = path_to_str(seeds_dir)?;
     let dict = require_dictionary(fuzz_dir, target)?;
     validate_dictionary_file(&dict)?;
@@ -1314,6 +1325,11 @@ fn replay_seeds(fuzz_dir: &Path, target: &str, seeds_dir: &Path) -> Result<(), S
     let timeout_flag = format!("-timeout={DEFAULT_TIMEOUT_SECS}");
     let rss_flag = format!("-rss_limit_mb={DEFAULT_RSS_LIMIT_MB}");
 
+    let prefix: &[&str] = if dev {
+        &["run", "--dev", "--fuzz-dir"]
+    } else {
+        &["run", "--fuzz-dir"]
+    };
     let suffix = vec![
         target,
         seeds_arg,
@@ -1323,7 +1339,7 @@ fn replay_seeds(fuzz_dir: &Path, target: &str, seeds_dir: &Path) -> Result<(), S
         rss_flag.as_str(),
         dict_flag.as_str(),
     ];
-    run_cargo_fuzz_status(fuzz_dir, &["run", "--fuzz-dir"], &suffix)
+    run_cargo_fuzz_status(fuzz_dir, prefix, &suffix)
 }
 
 fn replay_seeds_captured(
@@ -1772,6 +1788,38 @@ impl Drop for TempDirGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validates_check_arguments() {
+        let all_dev = parse_check_args(["--all", "--dev"].into_iter().map(str::to_owned)).unwrap();
+        assert!(all_dev.all);
+        assert!(all_dev.dev);
+        assert!(all_dev.target.is_none());
+
+        let single = parse_check_args(
+            ["--target", "parse_forwarded", "--dev"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .unwrap();
+        assert!(!single.all);
+        assert!(single.dev);
+        assert_eq!(single.target.as_deref(), Some("parse_forwarded"));
+
+        let default_release = parse_check_args(["--all"].into_iter().map(str::to_owned)).unwrap();
+        assert!(default_release.all);
+        assert!(!default_release.dev);
+
+        assert!(parse_check_args(std::iter::empty()).is_err());
+        assert!(
+            parse_check_args(
+                ["--all", "--target", "parse_forwarded"]
+                    .into_iter()
+                    .map(str::to_owned)
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn validates_explore_and_shard_arguments() {
