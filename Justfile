@@ -278,7 +278,8 @@ miri-shard shard:
                 entropy::tests ::time::tests clock::tests \
                 runtime::read_buf::tests runtime::fake::tests \
                 proxy::socks4_proto:: proxy::socks5_proto:: proxy::connect_proto:: \
-                proxy::error::tests client::proxy_connect::handshake::
+                proxy::error::tests client::proxy_connect::handshake:: \
+                chunk_download::validator:: chunk_download::machine::
             ;;
         platform)
             # Use one positive `dns::system_conf::` prefix plus `--skip` on the

@@ -408,15 +408,15 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   `MonoTime::MAX` saturation, signed start-timestamp skew, `ActiveAttempts::Many`
   / `ActionQueue::Many` cancellation, and out-of-order/duplicate/post-terminal
   event idempotence.
-- `fuzz_chunk_download`: fuzzes `aioduct::chunk_download` across five
-  track-dispatched modes (`data[0] % 5`): (0) `validator`, range planning,
+- `fuzz_chunk_download`: fuzzes `aioduct::chunk_download` across six
+  track-dispatched modes (`data[0] % 6`): (0) `validator`, range planning,
   `HEAD`/`GET` probe classification, `206` header validation,
   `reconcile_part_encodings`, and `DownloadConfig` edge errors; (1) the
   deterministic oracle across all 7 `FuzzOracleServerMode`s, parallel
   `concurrency = 1..=4`, `RetryBudget` exhaustion/refund, mid-flight worker
   cancellation across `engine` + `parallel`, and unpolled dropped workers;
   (2) adversarial scripted responses across all 5 engine entry points and sink
-  failures; and (3)/(4) `driver.rs` end-to-end across `SendMode` and `!Send`
+  failures; (3)/(4) `driver.rs` end-to-end across `SendMode` and `!Send`
   `LocalMode` over an in-memory HTTP/1.1 `FuzzTcpTransport` connector with
   counting `ChunkEngineProvider` leases, `LeasedBody` EOF/error/early-drop
   checks, `PolicyCache`, `EngineTransport`, and `ChunkDownload` terminal
@@ -424,7 +424,16 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   verifying RFC 9110 validator, `If-Range`, range-partition, prefix
   continuation, `200`/`203` replacement, omitted `Content-Encoding`
   inheritance, `max_bytes`, byte-exact reassembly, `OutputGuard` rollback, and
-  zero leaked leases or timers.
+  zero leaked leases or timers; and (5) pure synchronous two-tier state-machine
+  fuzzing of `ChunkDownloadCoordinator` + `PartStreamMachine` across
+  `SingleBuffer`/`Chunks`/`Sink`, ground-truth byte-for-byte reassembly
+  (clean ranged, `200`/`203` full replacement, `Sink` `FallbackCompressed`,
+  and transient body retries), adversarial scripted sequences with trailing
+  drain/backoff out-of-phase event resilience, `CancelWorkers -> WorkersDrained`
+  barriers, exact `RetryBudget` withdraw/consume/refund balance on early
+  cancellation, and `PartStreamMachine` (`full_body`, `exact_body`, `ranged`
+  with prefix continuation and `ResetSubrange` retry rollback) chunk-split
+  invariance.
 - `fuzz_bandwidth_and_h3_admission`: fuzzes `aioduct::bandwidth`
   (`BandwidthLimiter`, `BandwidthBody`) under deterministic synthetic clocks and
   `aioduct::h3_admission` (`AdmissionCore`, `OpeningCore`, RFC 9114 §8

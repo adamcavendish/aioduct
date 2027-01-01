@@ -3,12 +3,11 @@
 use std::future::Future;
 use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 
 use bytes::Bytes;
-use futures_channel::oneshot;
+use futures_channel::mpsc;
 use futures_util::FutureExt;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use http::Uri;
@@ -20,18 +19,15 @@ use crate::runtime::RuntimePoll;
 use crate::runtime::task_group::TaskGroup;
 
 use super::engine::{
-    DownloadCtx, DownloadTransport, EncodedPartPolicy, FullResponseWriter, InitialPartResponse,
-    OmittedEncodingPolicy, PartOutcome, PartPolicy, PartWriter, ProbeDecision, RangedPlan,
-    StreamDisposition, is_complete_representation_status, reconcile_part_encodings,
-    stream_exact_frames,
+    CoordinatorDriver, DownloadTransport, PartWriter, WorkerPartOutcome, drain_head_response,
+    extend_fallback_vec, policy_snapshot_from_transport, reserve_fallback_vec, run_part_stream,
+    stream_body_with_machine,
 };
-use super::validator::SelectedValidator;
-use super::{
-    ChunkSink, ChunkedDownloadResult, DownloadConfig, DownloadedChunk, ExpectedChunkRange,
-    RangePlanIter, plan_ranges,
+use super::machine::{
+    CoordinatorAction, CoordinatorEvent, DeliveryMode, DownloadCompletion, DownloadConfig,
+    ExpectedChunkRange, PartId, PartStreamMachine, RangedPartSpec, RequestId,
 };
-
-const MAX_INITIAL_ASSIGNMENT_PREALLOC: usize = 64;
+use super::{ChunkSink, ChunkedDownloadResult, DownloadedChunk};
 
 /// Buffered [`PartWriter`] for one logical chunk in `download_chunks`.
 ///
@@ -100,9 +96,10 @@ impl<S: ChunkSink> PartWriter for SinkPartWriter<'_, S> {
     }
 }
 
-/// Output collector shared by multi-core (`SendMode`) and local (`LocalMode`)
-/// ranged part runners.
-trait ParallelTarget {
+/// Immutable per-worker target shared lock-free across `SendMode` or `LocalMode`
+/// ranged workers.
+trait WorkerPartTarget {
+    type PartOutput;
     type PartWriter<'a>: PartWriter
     where
         Self: 'a;
@@ -113,28 +110,16 @@ trait ParallelTarget {
         url: &Uri,
     ) -> Result<Self::PartWriter<'_>, AioductError>;
 
-    fn on_part_complete(&self, part_index: u64, offset: u64, writer: Self::PartWriter<'_>);
+    fn finish_writer(writer: Self::PartWriter<'_>, offset: u64) -> Self::PartOutput;
 }
 
-struct ChunksTarget {
-    parts: Mutex<Vec<(u64, DownloadedChunk)>>,
-}
+/// Zero-sized target for `download_chunks`: each worker allocates and fills its
+/// own `VecChunkWriter` completely lock-free and returns the finished
+/// [`DownloadedChunk`] once the part completes.
+struct ChunksWorkerTarget;
 
-impl ChunksTarget {
-    fn new() -> Self {
-        Self {
-            parts: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn into_ordered_chunks(self) -> Vec<DownloadedChunk> {
-        let mut parts = self.parts.into_inner().unwrap_or_else(|e| e.into_inner());
-        parts.sort_unstable_by_key(|(idx, _)| *idx);
-        parts.into_iter().map(|(_, chunk)| chunk).collect()
-    }
-}
-
-impl ParallelTarget for ChunksTarget {
+impl WorkerPartTarget for ChunksWorkerTarget {
+    type PartOutput = DownloadedChunk;
     type PartWriter<'a> = VecChunkWriter;
 
     fn make_writer(
@@ -145,16 +130,15 @@ impl ParallelTarget for ChunksTarget {
         VecChunkWriter::try_new(range.len(), url)
     }
 
-    fn on_part_complete(&self, part_index: u64, offset: u64, writer: Self::PartWriter<'_>) {
-        let chunk = writer.into_chunk(offset);
-        let mut guard = self.parts.lock().unwrap_or_else(|e| e.into_inner());
-        guard.push((part_index, chunk));
+    fn finish_writer(writer: Self::PartWriter<'_>, offset: u64) -> Self::PartOutput {
+        writer.into_chunk(offset)
     }
 }
 
-struct SinkTarget<S>(S);
+struct SinkWorkerTarget<S>(S);
 
-impl<S: ChunkSink> ParallelTarget for SinkTarget<S> {
+impl<S: ChunkSink> WorkerPartTarget for SinkWorkerTarget<S> {
+    type PartOutput = ();
     type PartWriter<'a>
         = SinkPartWriter<'a, S>
     where
@@ -168,165 +152,7 @@ impl<S: ChunkSink> ParallelTarget for SinkTarget<S> {
         Ok(SinkPartWriter(&self.0))
     }
 
-    fn on_part_complete(&self, _part_index: u64, _offset: u64, _writer: Self::PartWriter<'_>) {}
-}
-
-struct RangeQueue {
-    iter: RangePlanIter,
-    next_index: u64,
-}
-
-impl RangeQueue {
-    fn new(iter: RangePlanIter) -> Self {
-        Self {
-            iter,
-            next_index: 0,
-        }
-    }
-
-    fn remaining(&self) -> u64 {
-        self.iter.remaining()
-    }
-
-    fn pop(&mut self) -> Option<(u64, ExpectedChunkRange)> {
-        let range = self.iter.next()?;
-        let idx = self.next_index;
-        self.next_index += 1;
-        Some((idx, range))
-    }
-}
-
-enum WorkerSignal<B> {
-    AllDone,
-    FullReplacement {
-        resp: Box<Response<B>>,
-        attempt: u32,
-    },
-    FallbackCompressed,
-    Error(AioductError),
-}
-
-enum RangedRunOutcome<B> {
-    Completed {
-        encodings: Vec<String>,
-    },
-    FullReplacement {
-        resp: Box<Response<B>>,
-        attempt: u32,
-    },
-    FallbackCompressed,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WorkerExit {
-    Clean,
-    Panicked,
-    Aborted,
-}
-
-struct SharedParallelJob<T: DownloadTransport, Target> {
-    transport: Arc<T>,
-    url: String,
-    config: DownloadConfig,
-    probe_url: Uri,
-    validator: SelectedValidator,
-    probe_encodings: Option<Vec<String>>,
-    omitted_encoding: OmittedEncodingPolicy,
-    encoded_part: EncodedPartPolicy,
-    target: Target,
-    queue: Mutex<RangeQueue>,
-    agreed_encodings: Mutex<Option<Vec<String>>>,
-    group: TaskGroup,
-    result_tx: Mutex<Option<oneshot::Sender<WorkerSignal<T::Body>>>>,
-    active_workers: AtomicUsize,
-}
-
-impl<T: DownloadTransport, Target> SharedParallelJob<T, Target> {
-    fn signal_early(&self, signal: WorkerSignal<T::Body>) {
-        // Release the mutex before calling `send` so arbitrary wakers and
-        // dropped responses (which may release provider leases) never execute
-        // under the lock.
-        let tx = self
-            .result_tx
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(tx) = tx {
-            let _ = tx.send(signal);
-        }
-        self.group.close();
-    }
-
-    fn worker_exited(&self, exit: WorkerExit) {
-        match exit {
-            WorkerExit::Clean => {}
-            WorkerExit::Panicked => {
-                self.signal_early(WorkerSignal::Error(AioductError::ChunkDownload(
-                    ChunkDownloadError::WorkerFailure {
-                        kind: ChunkWorkerFailureKind::Panicked,
-                    },
-                )));
-            }
-            WorkerExit::Aborted => {
-                self.signal_early(WorkerSignal::Error(AioductError::ChunkDownload(
-                    ChunkDownloadError::WorkerFailure {
-                        kind: ChunkWorkerFailureKind::Cancelled,
-                    },
-                )));
-            }
-        }
-        if self.active_workers.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let tx = self
-                .result_tx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take();
-            if let Some(tx) = tx {
-                let _ = tx.send(WorkerSignal::AllDone);
-            }
-        }
-    }
-}
-
-struct WorkerDropGuard<T: DownloadTransport, Target> {
-    job: Arc<SharedParallelJob<T, Target>>,
-    finished_cleanly: bool,
-}
-
-impl<T: DownloadTransport, Target> WorkerDropGuard<T, Target> {
-    fn finish(mut self) {
-        self.finished_cleanly = true;
-    }
-}
-
-impl<T: DownloadTransport, Target> Drop for WorkerDropGuard<T, Target> {
-    fn drop(&mut self) {
-        let exit = if self.finished_cleanly {
-            WorkerExit::Clean
-        } else if thread::panicking() {
-            WorkerExit::Panicked
-        } else {
-            WorkerExit::Aborted
-        };
-        self.job.worker_exited(exit);
-    }
-}
-
-fn check_ranged_max_bytes(
-    total_size: u64,
-    max_bytes: Option<u64>,
-    probe_url: &Uri,
-) -> Result<(), AioductError> {
-    if let Some(limit) = max_bytes
-        && total_size > limit
-    {
-        return Err(AioductError::DownloadTooLarge {
-            limit_bytes: limit,
-            actual_bytes: Some(total_size),
-        }
-        .with_url(probe_url.clone()));
-    }
-    Ok(())
+    fn finish_writer(_writer: Self::PartWriter<'_>, _offset: u64) -> Self::PartOutput {}
 }
 
 fn finish_chunks_from_single_buf(buf: Vec<u8>) -> ChunkedDownloadResult {
@@ -342,720 +168,474 @@ fn finish_chunks_from_single_buf(buf: Vec<u8>) -> ChunkedDownloadResult {
     ChunkedDownloadResult { total_size, chunks }
 }
 
-fn decompress_chunks_if_needed<T: DownloadTransport>(
-    ctx: &DownloadCtx<'_, T>,
-    chunks: Vec<DownloadedChunk>,
-    total_size: u64,
-    encodings: &[String],
-    probe_url: &Uri,
-) -> Result<ChunkedDownloadResult, AioductError> {
-    if total_size == 0 || !ctx.should_decode(encodings) {
-        return Ok(ChunkedDownloadResult { total_size, chunks });
-    }
-    let effective_accept = ctx
-        .transport
-        .accept_encoding()
-        .with_max_decoded_size(ctx.config.max_bytes);
-    if chunks.len() == 1 {
-        let Some(decoded) = decompress_slice(&chunks[0].data, encodings, &effective_accept)
-            .map_err(|err| ctx.map_decoded_size_error(err, Some(probe_url)))?
-        else {
-            return Ok(ChunkedDownloadResult { total_size, chunks });
-        };
-        return Ok(finish_chunks_from_single_buf(decoded));
-    }
-    let total_usize = usize::try_from(total_size).map_err(|_| {
-        AioductError::ChunkDownload(ChunkDownloadError::SizeExceedsAddressableMemory {
-            bytes: total_size,
-        })
-        .with_url(probe_url.clone())
-    })?;
-    let mut joined = Vec::new();
-    joined.try_reserve_exact(total_usize).map_err(|e| {
-        AioductError::ChunkDownload(ChunkDownloadError::AllocationFailed {
-            message: e.to_string(),
-        })
-        .with_url(probe_url.clone())
-    })?;
-    for chunk in chunks {
-        joined.extend_from_slice(&chunk.data);
-    }
-    // `chunks` has been consumed and dropped so peak memory does not retain
-    // `chunks`, `joined`, and `decoded` simultaneously during decompression.
-    let decoded = decompress_slice(&joined, encodings, &effective_accept)
-        .map_err(|err| ctx.map_decoded_size_error(err, Some(probe_url)))?
-        .unwrap_or(joined);
-    Ok(finish_chunks_from_single_buf(decoded))
+/// Delivery-specific output hooks shared by the unified coordinator driver for
+/// both `download_chunks` and `download_to_sink` across `SendMode` and `LocalMode`.
+trait ParallelOutput<T: DownloadTransport> {
+    const DELIVERY: DeliveryMode;
+    type Result;
+    type WorkerTarget: WorkerPartTarget;
+
+    fn prepare_empty(&mut self) -> Result<(), AioductError>;
+    fn prepare_single_part_206(
+        &mut self,
+        total_size: u64,
+        probe_url: &Uri,
+    ) -> Result<(), AioductError>;
+    fn reset_full_output(&mut self);
+    fn prepare_full_output(
+        &mut self,
+        content_length: Option<u64>,
+        url: &Uri,
+    ) -> Result<(), AioductError>;
+    fn write_single_part_frame(
+        &mut self,
+        part_offset: u64,
+        object_offset: u64,
+        data: Bytes,
+    ) -> Result<(), AioductError>;
+    fn write_full_frame(&mut self, offset: u64, data: Bytes, url: &Uri)
+    -> Result<(), AioductError>;
+    fn prepare_ranged(&mut self, total_size: u64, probe_url: &Uri) -> Result<(), AioductError>;
+    fn take_worker_target(&mut self) -> Result<Self::WorkerTarget, AioductError>;
+    fn restore_worker_target(&mut self, target: Self::WorkerTarget);
+    fn worker_target_ref(&self) -> Result<&Self::WorkerTarget, AioductError>;
+    fn on_part_output(
+        &mut self,
+        part_id: PartId,
+        output: <Self::WorkerTarget as WorkerPartTarget>::PartOutput,
+    );
+    fn decompress(
+        &mut self,
+        transport: &T,
+        encodings: &[String],
+        max_bytes: Option<u64>,
+        probe_url: &Uri,
+    ) -> Result<u64, AioductError>;
+    fn into_result(self, completion: DownloadCompletion) -> Self::Result;
 }
 
-#[inline(never)]
-fn collect_full_response_chunks_with_retry<T: DownloadTransport>(
-    ctx: &DownloadCtx<'_, T>,
-    mut initial: Option<Box<Response<T::Body>>>,
-    mut attempt: u32,
-) -> impl Future<Output = Result<ChunkedDownloadResult, AioductError>> {
-    Box::pin(async move {
-        let mut buf = Vec::new();
-        loop {
-            buf.clear();
-            let resp = match initial.take() {
-                Some(resp) => *resp,
-                None => ctx.send_get(None, None, &mut attempt).await?,
+struct ChunksOutput {
+    worker_target: ChunksWorkerTarget,
+    full_buf: Vec<u8>,
+    single_part_writer: Option<VecChunkWriter>,
+    ranged_parts: Vec<(u64, DownloadedChunk)>,
+    decoded_result: Option<ChunkedDownloadResult>,
+}
+
+impl ChunksOutput {
+    fn new() -> Self {
+        Self {
+            worker_target: ChunksWorkerTarget,
+            full_buf: Vec::new(),
+            single_part_writer: None,
+            ranged_parts: Vec::new(),
+            decoded_result: None,
+        }
+    }
+
+    fn take_ordered_chunks(&mut self) -> Vec<DownloadedChunk> {
+        if let Some(writer) = self.single_part_writer.take() {
+            let chunk = writer.into_chunk(0);
+            return if chunk.data.is_empty() {
+                Vec::new()
+            } else {
+                vec![chunk]
             };
-            if !is_complete_representation_status(resp.status()) {
-                return Err(AioductError::Status(resp.status()).with_url(resp.url().clone()));
-            }
-            match ctx.collect_full_response_into_buf(resp, &mut buf).await {
-                Ok(()) => {
-                    ctx.deposit_retry_budget();
-                    return Ok(finish_chunks_from_single_buf(buf));
-                }
-                Err(StreamDisposition::Body(err)) => ctx.retry_body(err, &mut attempt).await?,
-                Err(StreamDisposition::Sink(err)) => return Err(err),
+        }
+        let mut parts = std::mem::take(&mut self.ranged_parts);
+        parts.sort_unstable_by_key(|(idx, _)| *idx);
+        parts.into_iter().map(|(_, chunk)| chunk).collect()
+    }
+}
+
+impl<T: DownloadTransport> ParallelOutput<T> for ChunksOutput {
+    const DELIVERY: DeliveryMode = DeliveryMode::Chunks;
+    type Result = ChunkedDownloadResult;
+    type WorkerTarget = ChunksWorkerTarget;
+
+    fn prepare_empty(&mut self) -> Result<(), AioductError> {
+        Ok(())
+    }
+
+    fn prepare_single_part_206(
+        &mut self,
+        total_size: u64,
+        probe_url: &Uri,
+    ) -> Result<(), AioductError> {
+        self.single_part_writer = Some(VecChunkWriter::try_new(total_size, probe_url)?);
+        Ok(())
+    }
+
+    fn reset_full_output(&mut self) {
+        self.full_buf.clear();
+        self.single_part_writer = None;
+        self.ranged_parts.clear();
+        self.decoded_result = None;
+    }
+
+    fn prepare_full_output(
+        &mut self,
+        content_length: Option<u64>,
+        url: &Uri,
+    ) -> Result<(), AioductError> {
+        reserve_fallback_vec(&mut self.full_buf, content_length, url)
+    }
+
+    fn write_single_part_frame(
+        &mut self,
+        part_offset: u64,
+        object_offset: u64,
+        data: Bytes,
+    ) -> Result<(), AioductError> {
+        let Some(writer) = self.single_part_writer.as_mut() else {
+            return Err(AioductError::Internal {
+                message: "missing SinglePart206 chunk writer",
+            });
+        };
+        writer.write_frame(part_offset, object_offset, data)
+    }
+
+    fn write_full_frame(
+        &mut self,
+        _offset: u64,
+        data: Bytes,
+        url: &Uri,
+    ) -> Result<(), AioductError> {
+        extend_fallback_vec(&mut self.full_buf, &data, url)
+    }
+
+    fn prepare_ranged(&mut self, _total_size: u64, _probe_url: &Uri) -> Result<(), AioductError> {
+        Ok(())
+    }
+
+    fn take_worker_target(&mut self) -> Result<Self::WorkerTarget, AioductError> {
+        Ok(ChunksWorkerTarget)
+    }
+
+    fn restore_worker_target(&mut self, _target: Self::WorkerTarget) {}
+
+    fn worker_target_ref(&self) -> Result<&Self::WorkerTarget, AioductError> {
+        Ok(&self.worker_target)
+    }
+
+    fn on_part_output(&mut self, part_id: PartId, output: DownloadedChunk) {
+        self.ranged_parts.push((part_id.index(), output));
+    }
+
+    fn decompress(
+        &mut self,
+        transport: &T,
+        encodings: &[String],
+        max_bytes: Option<u64>,
+        probe_url: &Uri,
+    ) -> Result<u64, AioductError> {
+        let chunks = self.take_ordered_chunks();
+        let total_size: u64 = chunks.iter().map(|c| c.data.len() as u64).sum();
+        if total_size == 0 {
+            self.decoded_result = Some(ChunkedDownloadResult { total_size, chunks });
+            return Ok(0);
+        }
+        let effective_accept = transport.accept_encoding().with_max_decoded_size(max_bytes);
+        if chunks.len() == 1 {
+            let Some(decoded) = decompress_slice(&chunks[0].data, encodings, &effective_accept)?
+            else {
+                self.decoded_result = Some(ChunkedDownloadResult { total_size, chunks });
+                return Ok(total_size);
+            };
+            let res = finish_chunks_from_single_buf(decoded);
+            let len = res.total_size;
+            self.decoded_result = Some(res);
+            return Ok(len);
+        }
+        let total_usize = usize::try_from(total_size).map_err(|_| {
+            AioductError::ChunkDownload(ChunkDownloadError::SizeExceedsAddressableMemory {
+                bytes: total_size,
+            })
+            .with_url(probe_url.clone())
+        })?;
+        let mut joined = Vec::new();
+        joined.try_reserve_exact(total_usize).map_err(|e| {
+            AioductError::ChunkDownload(ChunkDownloadError::AllocationFailed {
+                message: e.to_string(),
+            })
+            .with_url(probe_url.clone())
+        })?;
+        for chunk in chunks {
+            joined.extend_from_slice(&chunk.data);
+        }
+        // `chunks` has been consumed and dropped so peak memory does not retain
+        // `chunks`, `joined`, and `decoded` simultaneously during decompression.
+        let decoded = decompress_slice(&joined, encodings, &effective_accept)?.unwrap_or(joined);
+        let res = finish_chunks_from_single_buf(decoded);
+        let len = res.total_size;
+        self.decoded_result = Some(res);
+        Ok(len)
+    }
+
+    fn into_result(mut self, completion: DownloadCompletion) -> Self::Result {
+        if let Some(decoded) = self.decoded_result.take() {
+            return decoded;
+        }
+        match completion {
+            DownloadCompletion::Empty => ChunkedDownloadResult {
+                total_size: 0,
+                chunks: Vec::new(),
+            },
+            DownloadCompletion::Full { .. } => finish_chunks_from_single_buf(self.full_buf),
+            DownloadCompletion::Assembled { total_size } => {
+                let chunks = self.take_ordered_chunks();
+                ChunkedDownloadResult { total_size, chunks }
             }
         }
-    })
+    }
 }
 
-struct SinkFullResponseWriter<'a, S>(&'a S);
+struct SinkOutput<S> {
+    target: Option<SinkWorkerTarget<S>>,
+}
 
-impl<S: ChunkSink> FullResponseWriter for SinkFullResponseWriter<'_, S> {
-    fn on_start(
+impl<S: ChunkSink> SinkOutput<S> {
+    fn new(sink: S) -> Self {
+        Self {
+            target: Some(SinkWorkerTarget(sink)),
+        }
+    }
+
+    fn sink_ref(&self) -> Result<&S, AioductError> {
+        self.target
+            .as_ref()
+            .map(|t| &t.0)
+            .ok_or(AioductError::Internal {
+                message: "sink unavailable while ranged workers are active",
+            })
+    }
+}
+
+impl<T: DownloadTransport, S: ChunkSink> ParallelOutput<T> for SinkOutput<S> {
+    const DELIVERY: DeliveryMode = DeliveryMode::Sink;
+    type Result = u64;
+    type WorkerTarget = SinkWorkerTarget<S>;
+
+    fn prepare_empty(&mut self) -> Result<(), AioductError> {
+        self.sink_ref()?.prepare(Some(0))
+    }
+
+    fn prepare_single_part_206(
+        &mut self,
+        total_size: u64,
+        _probe_url: &Uri,
+    ) -> Result<(), AioductError> {
+        self.sink_ref()?.prepare(Some(total_size))
+    }
+
+    fn reset_full_output(&mut self) {}
+
+    fn prepare_full_output(
         &mut self,
         content_length: Option<u64>,
         _url: &Uri,
-    ) -> Result<(), StreamDisposition> {
-        self.0
-            .prepare(content_length)
-            .map_err(StreamDisposition::Sink)
+    ) -> Result<(), AioductError> {
+        self.sink_ref()?.prepare(content_length)
     }
 
-    fn on_frame(&mut self, offset: u64, data: Bytes, _url: &Uri) -> Result<(), StreamDisposition> {
-        self.0
-            .write_at(offset, data)
-            .map_err(StreamDisposition::Sink)
+    fn write_single_part_frame(
+        &mut self,
+        _part_offset: u64,
+        object_offset: u64,
+        data: Bytes,
+    ) -> Result<(), AioductError> {
+        self.sink_ref()?.write_at(object_offset, data)
     }
-}
 
-async fn collect_full_response_into_sink<T: DownloadTransport, S: ChunkSink>(
-    ctx: &DownloadCtx<'_, T>,
-    resp: Response<T::Body>,
-    sink: &S,
-) -> Result<u64, StreamDisposition> {
-    let mut writer = SinkFullResponseWriter(sink);
-    ctx.collect_full_response_with(resp, &mut writer).await
-}
+    fn write_full_frame(
+        &mut self,
+        offset: u64,
+        data: Bytes,
+        _url: &Uri,
+    ) -> Result<(), AioductError> {
+        self.sink_ref()?.write_at(offset, data)
+    }
 
-#[inline(never)]
-fn collect_full_response_sink_with_retry<T: DownloadTransport, S: ChunkSink>(
-    ctx: &DownloadCtx<'_, T>,
-    mut initial: Option<Box<Response<T::Body>>>,
-    mut attempt: u32,
-    sink: &S,
-) -> impl Future<Output = Result<u64, AioductError>> {
-    Box::pin(async move {
-        loop {
-            let resp = match initial.take() {
-                Some(resp) => *resp,
-                None => ctx.send_get(None, None, &mut attempt).await?,
-            };
-            if !is_complete_representation_status(resp.status()) {
-                return Err(AioductError::Status(resp.status()).with_url(resp.url().clone()));
-            }
-            match collect_full_response_into_sink(ctx, resp, sink).await {
-                Ok(written) => {
-                    ctx.deposit_retry_budget();
-                    return Ok(written);
-                }
-                Err(StreamDisposition::Body(err)) => ctx.retry_body(err, &mut attempt).await?,
-                Err(StreamDisposition::Sink(err)) => return Err(err),
-            }
-        }
-    })
-}
+    fn prepare_ranged(&mut self, total_size: u64, _probe_url: &Uri) -> Result<(), AioductError> {
+        self.sink_ref()?.prepare(Some(total_size))
+    }
 
-#[inline(never)]
-fn run_send_worker<T, Target>(
-    job: &SharedParallelJob<T, Target>,
-    first: (
-        u64,
-        ExpectedChunkRange,
-        Option<InitialPartResponse<T::Body>>,
-    ),
-) -> impl Future<Output = ()>
-where
-    T: DownloadTransport,
-    Target: ParallelTarget,
-{
-    Box::pin(async move {
-        let ctx = DownloadCtx {
-            transport: &*job.transport,
-            url: &job.url,
-            config: &job.config,
-        };
-        let policy = PartPolicy {
-            probe_url: &job.probe_url,
-            validator: &job.validator,
-            probe_encodings: job.probe_encodings.as_deref(),
-            omitted_encoding: job.omitted_encoding,
-            encoded_part: job.encoded_part,
-        };
-
-        let mut current = Some(first);
-        while let Some((part_idx, range, init_resp)) = current {
-            let mut writer = match job.target.make_writer(range, &job.probe_url) {
-                Ok(w) => w,
-                Err(err) => {
-                    job.signal_early(WorkerSignal::Error(err));
-                    break;
-                }
-            };
-            match ctx
-                .fetch_part_with(range, init_resp, &policy, &mut writer)
-                .await
-            {
-                Ok(PartOutcome::Completed { encodings }) => {
-                    let reconcile_res = {
-                        let mut agreed = job
-                            .agreed_encodings
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        reconcile_part_encodings(
-                            &mut agreed,
-                            encodings,
-                            job.omitted_encoding,
-                            &job.probe_url,
-                        )
-                    };
-                    if let Err(err) = reconcile_res {
-                        job.signal_early(WorkerSignal::Error(err));
-                        break;
-                    }
-                    job.target.on_part_complete(part_idx, range.start(), writer);
-                    current = job
-                        .queue
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .pop()
-                        .map(|(i, r)| (i, r, None));
-                }
-                Ok(PartOutcome::FullReplacement { resp, attempt }) => {
-                    job.signal_early(WorkerSignal::FullReplacement { resp, attempt });
-                    break;
-                }
-                Ok(PartOutcome::FallbackCompressed { encodings }) => {
-                    let reconcile_res = {
-                        let mut agreed = job
-                            .agreed_encodings
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        reconcile_part_encodings(
-                            &mut agreed,
-                            encodings,
-                            job.omitted_encoding,
-                            &job.probe_url,
-                        )
-                    };
-                    match reconcile_res {
-                        Ok(()) => job.signal_early(WorkerSignal::FallbackCompressed),
-                        Err(err) => job.signal_early(WorkerSignal::Error(err)),
-                    }
-                    break;
-                }
-                Err(err) => {
-                    job.signal_early(WorkerSignal::Error(err));
-                    break;
-                }
-            }
-        }
-    })
-}
-
-#[inline(never)]
-fn run_send_ranged_workers<R, T, Target>(
-    transport: Arc<T>,
-    url: String,
-    config: DownloadConfig,
-    plan: RangedPlan<T::Body>,
-    target: Target,
-    encoded_part: EncodedPartPolicy,
-) -> impl Future<Output = Result<(RangedRunOutcome<T::Body>, Target), AioductError>>
-where
-    R: RuntimePoll,
-    T: DownloadTransport + Send + Sync + 'static,
-    T::Body: Send + 'static,
-    T::Sleep: Send,
-    for<'a> T::RequestFut<'a>: Send,
-    Target: ParallelTarget + Send + Sync + 'static,
-    for<'a> Target::PartWriter<'a>: Send,
-{
-    Box::pin(async move {
-        let RangedPlan {
-            probe_url,
-            total_size,
-            validator,
-            initial_encodings,
-            omitted_encoding,
-            mut initial_part0,
-        } = plan;
-
-        check_ranged_max_bytes(total_size, config.max_bytes, &probe_url)?;
-
-        let concurrency = config.effective_concurrency();
-        let mut queue = RangeQueue::new(plan_ranges(total_size, config.sizing));
-        let prealloc = usize::try_from(queue.remaining())
-            .unwrap_or(usize::MAX)
-            .min(concurrency)
-            .min(MAX_INITIAL_ASSIGNMENT_PREALLOC);
-        let mut initial_assignments = Vec::with_capacity(prealloc);
-        for _ in 0..concurrency {
-            let Some(next) = queue.pop() else {
-                break;
-            };
-            initial_assignments.try_reserve(1).map_err(|e| {
-                AioductError::ChunkDownload(ChunkDownloadError::AllocationFailed {
-                    message: e.to_string(),
-                })
-                .with_url(probe_url.clone())
-            })?;
-            let init_resp = if initial_assignments.is_empty() {
-                initial_part0.take()
-            } else {
-                None
-            };
-            initial_assignments.push((next.0, next.1, init_resp));
-        }
-
-        if initial_assignments.is_empty() {
-            return Ok((
-                RangedRunOutcome::Completed {
-                    encodings: initial_encodings.unwrap_or_default(),
-                },
-                target,
-            ));
-        }
-
-        let worker_count = initial_assignments.len();
-        let group = TaskGroup::default();
-        let close_guard = group.close_on_drop();
-        let (result_tx, result_rx) = oneshot::channel();
-
-        let job = Arc::new(SharedParallelJob {
-            transport,
-            url,
-            config,
-            probe_url,
-            validator,
-            probe_encodings: initial_encodings.clone(),
-            omitted_encoding,
-            encoded_part,
-            target,
-            queue: Mutex::new(queue),
-            agreed_encodings: Mutex::new(initial_encodings),
-            group: group.clone(),
-            result_tx: Mutex::new(Some(result_tx)),
-            active_workers: AtomicUsize::new(worker_count),
-        });
-
-        for first in initial_assignments {
-            // Construct `WorkerDropGuard` *before* `group.track(async move { ... })`
-            // so it lives in the future's initial captured state and is guaranteed
-            // to run `Drop` even if `group.track` rejects it or the runtime drops
-            // the task before its first poll.
-            //
-            // Catch panics inside the worker body before returning to `GroupTask`
-            // or the runtime executor so the panic signal wins `result_tx` before
-            // `group.close()` wakes siblings and remains classified accurately on
-            // executors (`smol` / `async-task`) that drop futures after unwinding.
-            let guard = WorkerDropGuard {
-                job: Arc::clone(&job),
-                finished_cleanly: false,
-            };
-            let tracked = group.track(async move {
-                let panicked = AssertUnwindSafe(run_send_worker(&guard.job, first))
-                    .catch_unwind()
-                    .await
-                    .is_err();
-                if panicked {
-                    guard
-                        .job
-                        .signal_early(WorkerSignal::Error(AioductError::ChunkDownload(
-                            ChunkDownloadError::WorkerFailure {
-                                kind: ChunkWorkerFailureKind::Panicked,
-                            },
-                        )));
-                }
-                guard.finish();
-            });
-            if let Some(task) = tracked {
-                R::spawn_send(task);
-            }
-        }
-
-        let signal = match result_rx.await {
-            Ok(sig) => sig,
-            Err(_) => WorkerSignal::Error(AioductError::ChunkDownload(
-                ChunkDownloadError::WorkerFailure {
-                    kind: ChunkWorkerFailureKind::Aborted,
-                },
-            )),
-        };
-
-        group.close();
-        group.drained().await;
-        close_guard.disarm();
-
-        if let WorkerSignal::Error(err) = signal {
-            return Err(err);
-        }
-        let job = Arc::into_inner(job).ok_or_else(|| {
-            AioductError::ChunkDownload(ChunkDownloadError::WorkerFailure {
-                kind: ChunkWorkerFailureKind::StillActive,
-            })
-        })?;
-        match signal {
-            WorkerSignal::AllDone => {
-                let encodings = job
-                    .agreed_encodings
-                    .into_inner()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .unwrap_or_default();
-                Ok((RangedRunOutcome::Completed { encodings }, job.target))
-            }
-            WorkerSignal::FullReplacement { resp, attempt } => Ok((
-                RangedRunOutcome::FullReplacement { resp, attempt },
-                job.target,
-            )),
-            WorkerSignal::FallbackCompressed => {
-                Ok((RangedRunOutcome::FallbackCompressed, job.target))
-            }
-            WorkerSignal::Error(err) => Err(err),
-        }
-    })
-}
-
-struct LocalPartCompletion<W, B> {
-    part_idx: u64,
-    offset: u64,
-    writer: W,
-    outcome: PartOutcome<B>,
-}
-
-#[inline(never)]
-fn fetch_local_part<'a, T, Target>(
-    ctx: &'a DownloadCtx<'a, T>,
-    policy: &'a PartPolicy<'a>,
-    part_idx: u64,
-    range: ExpectedChunkRange,
-    init_resp: Option<InitialPartResponse<T::Body>>,
-    mut writer: Target::PartWriter<'a>,
-) -> impl Future<Output = Result<LocalPartCompletion<Target::PartWriter<'a>, T::Body>, AioductError>>
-where
-    T: DownloadTransport,
-    Target: ParallelTarget + 'a,
-{
-    Box::pin(async move {
-        let outcome = ctx
-            .fetch_part_with(range, init_resp, policy, &mut writer)
-            .await?;
-        Ok(LocalPartCompletion {
-            part_idx,
-            offset: range.start(),
-            writer,
-            outcome,
+    fn take_worker_target(&mut self) -> Result<Self::WorkerTarget, AioductError> {
+        self.target.take().ok_or(AioductError::Internal {
+            message: "sink target already checked out by ranged workers",
         })
-    })
+    }
+
+    fn restore_worker_target(&mut self, target: Self::WorkerTarget) {
+        self.target = Some(target);
+    }
+
+    fn worker_target_ref(&self) -> Result<&Self::WorkerTarget, AioductError> {
+        self.target.as_ref().ok_or(AioductError::Internal {
+            message: "sink target missing",
+        })
+    }
+
+    fn on_part_output(&mut self, _part_id: PartId, _output: ()) {}
+
+    fn decompress(
+        &mut self,
+        _transport: &T,
+        _encodings: &[String],
+        _max_bytes: Option<u64>,
+        _probe_url: &Uri,
+    ) -> Result<u64, AioductError> {
+        Err(AioductError::Internal {
+            message: "unexpected post-assembly Decompress action in Sink mode",
+        })
+    }
+
+    fn into_result(self, completion: DownloadCompletion) -> Self::Result {
+        match completion {
+            DownloadCompletion::Empty => 0,
+            DownloadCompletion::Full { total_size }
+            | DownloadCompletion::Assembled { total_size } => total_size,
+        }
+    }
+}
+
+// ── SendMode lock-free worker channel & drop guard ───────────────────────────
+
+enum WorkerPartEvent<B, P> {
+    Completed {
+        part_id: PartId,
+        encodings: Vec<String>,
+        part_output: P,
+    },
+    FullReplacement {
+        part_id: PartId,
+        resp: Box<Response<B>>,
+        attempt: u32,
+    },
+    FallbackCompressed {
+        part_id: PartId,
+        encodings: Vec<String>,
+    },
+    Failed {
+        part_id: PartId,
+        error: AioductError,
+    },
+}
+
+/// Immutable per-ranged-phase state shared across `SendMode` worker tasks.
+///
+/// Contains zero mutexes or atomics: each worker owns its local
+/// [`PartStreamMachine`] and reports only one completion/early-exit event back
+/// to the coordinator task.
+struct SendWorkerShared<T, Target> {
+    transport: Arc<T>,
+    target: Target,
+}
+
+struct WorkerDropGuard<B, P> {
+    part_id: PartId,
+    event_tx: mpsc::UnboundedSender<WorkerPartEvent<B, P>>,
+    finished_cleanly: bool,
+}
+
+impl<B, P> WorkerDropGuard<B, P> {
+    fn finish(mut self) {
+        self.finished_cleanly = true;
+    }
+}
+
+impl<B, P> Drop for WorkerDropGuard<B, P> {
+    fn drop(&mut self) {
+        if self.finished_cleanly {
+            return;
+        }
+        let kind = if thread::panicking() {
+            ChunkWorkerFailureKind::Panicked
+        } else {
+            ChunkWorkerFailureKind::Cancelled
+        };
+        let _ = self.event_tx.unbounded_send(WorkerPartEvent::Failed {
+            part_id: self.part_id,
+            error: AioductError::ChunkDownload(ChunkDownloadError::WorkerFailure { kind }),
+        });
+    }
 }
 
 #[inline(never)]
-fn run_local_ranged_workers<'a, T, Target>(
-    ctx: DownloadCtx<'a, T>,
-    plan: RangedPlan<T::Body>,
-    target: Target,
-    encoded_part: EncodedPartPolicy,
-) -> impl Future<Output = Result<(RangedRunOutcome<T::Body>, Target), AioductError>> + 'a
+fn run_one_send_part<T, Target>(
+    shared: Arc<SendWorkerShared<T, Target>>,
+    part_id: PartId,
+    spec: RangedPartSpec,
+    initial_resp: Option<Response<T::Body>>,
+) -> impl Future<Output = WorkerPartEvent<T::Body, Target::PartOutput>>
 where
     T: DownloadTransport,
-    Target: ParallelTarget + 'a,
+    Target: WorkerPartTarget,
 {
     Box::pin(async move {
-        let RangedPlan {
-            probe_url,
-            total_size,
-            validator,
-            initial_encodings,
-            omitted_encoding,
-            mut initial_part0,
-        } = plan;
-
-        check_ranged_max_bytes(total_size, ctx.config.max_bytes, &probe_url)?;
-
-        let policy = PartPolicy {
-            probe_url: &probe_url,
-            validator: &validator,
-            probe_encodings: initial_encodings.as_deref(),
-            omitted_encoding,
-            encoded_part,
-        };
-
-        let outcome = {
-            let concurrency = ctx.config.effective_concurrency();
-            let mut queue = RangeQueue::new(plan_ranges(total_size, ctx.config.sizing));
-            let mut in_flight = FuturesUnordered::new();
-
-            for _ in 0..concurrency {
-                let Some((part_idx, range)) = queue.pop() else {
-                    break;
-                };
-                let init_resp = if in_flight.is_empty() {
-                    initial_part0.take()
-                } else {
-                    None
-                };
-                let writer = target.make_writer(range, &probe_url)?;
-                in_flight.push(fetch_local_part::<T, Target>(
-                    &ctx, &policy, part_idx, range, init_resp, writer,
-                ));
+        let range = spec.range;
+        let mut writer = match shared.target.make_writer(range, &spec.shared.probe_url) {
+            Ok(w) => w,
+            Err(error) => {
+                drop(initial_resp);
+                return WorkerPartEvent::Failed { part_id, error };
             }
-
-            let mut agreed_encodings = initial_encodings.clone();
-            let mut early_outcome = None;
-
-            while let Some(res) = in_flight.next().await {
-                let LocalPartCompletion {
-                    part_idx,
-                    offset,
-                    writer,
-                    outcome,
-                } = res?;
-                match outcome {
-                    PartOutcome::Completed { encodings } => {
-                        reconcile_part_encodings(
-                            &mut agreed_encodings,
-                            encodings,
-                            omitted_encoding,
-                            &probe_url,
-                        )?;
-                        target.on_part_complete(part_idx, offset, writer);
-                        if let Some((next_idx, next_range)) = queue.pop() {
-                            let next_writer = target.make_writer(next_range, &probe_url)?;
-                            in_flight.push(fetch_local_part::<T, Target>(
-                                &ctx,
-                                &policy,
-                                next_idx,
-                                next_range,
-                                None,
-                                next_writer,
-                            ));
-                        }
-                    }
-                    PartOutcome::FullReplacement { resp, attempt } => {
-                        early_outcome = Some(RangedRunOutcome::FullReplacement { resp, attempt });
-                        break;
-                    }
-                    PartOutcome::FallbackCompressed { encodings } => {
-                        reconcile_part_encodings(
-                            &mut agreed_encodings,
-                            encodings,
-                            omitted_encoding,
-                            &probe_url,
-                        )?;
-                        early_outcome = Some(RangedRunOutcome::FallbackCompressed);
-                        break;
-                    }
+        };
+        match run_part_stream(&*shared.transport, spec, initial_resp, &mut writer).await {
+            Ok(WorkerPartOutcome::Completed { encodings }) => WorkerPartEvent::Completed {
+                part_id,
+                encodings,
+                part_output: Target::finish_writer(writer, range.start()),
+            },
+            Ok(WorkerPartOutcome::FullReplacement { resp, attempt }) => {
+                WorkerPartEvent::FullReplacement {
+                    part_id,
+                    resp,
+                    attempt,
                 }
             }
-
-            early_outcome.unwrap_or_else(|| RangedRunOutcome::Completed {
-                encodings: agreed_encodings.unwrap_or_default(),
-            })
-        };
-
-        Ok((outcome, target))
-    })
-}
-
-#[inline(never)]
-fn finish_single_part_206_chunks<T: DownloadTransport>(
-    ctx: &DownloadCtx<'_, T>,
-    resp: Box<Response<T::Body>>,
-    probe_url: Uri,
-    total_size: u64,
-    encodings: Vec<String>,
-    mut attempt: u32,
-) -> impl Future<Output = Result<ChunkedDownloadResult, AioductError>> {
-    Box::pin(async move {
-        let mut writer = VecChunkWriter::try_new(total_size, &probe_url)?;
-        match stream_exact_frames(*resp, total_size, 0, 0, &mut writer).await {
-            Ok(()) => {
-                ctx.deposit_retry_budget();
-                let chunks = if total_size == 0 {
-                    Vec::new()
-                } else {
-                    vec![writer.into_chunk(0)]
-                };
-                decompress_chunks_if_needed(ctx, chunks, total_size, &encodings, &probe_url)
+            Ok(WorkerPartOutcome::FallbackCompressed { encodings }) => {
+                WorkerPartEvent::FallbackCompressed { part_id, encodings }
             }
-            Err(StreamDisposition::Body(err)) => {
-                ctx.retry_body(err, &mut attempt).await?;
-                collect_full_response_chunks_with_retry(ctx, None, attempt).await
-            }
-            Err(StreamDisposition::Sink(err)) => Err(err),
+            Err(error) => WorkerPartEvent::Failed { part_id, error },
         }
     })
 }
 
-#[inline(never)]
-fn finish_single_part_206_sink<T: DownloadTransport, S: ChunkSink>(
-    ctx: &DownloadCtx<'_, T>,
-    resp: Box<Response<T::Body>>,
-    total_size: u64,
-    encodings: Vec<String>,
-    mut attempt: u32,
-    sink: &S,
-) -> impl Future<Output = Result<u64, AioductError>> {
-    Box::pin(async move {
-        if ctx.should_decode(&encodings) {
-            drop(resp);
-            ctx.deposit_retry_budget();
-            return collect_full_response_sink_with_retry(ctx, None, 0, sink).await;
-        }
-        sink.prepare(Some(total_size))?;
-        let mut writer = SinkPartWriter(sink);
-        match stream_exact_frames(*resp, total_size, 0, 0, &mut writer).await {
-            Ok(()) => {
-                ctx.deposit_retry_budget();
-                Ok(total_size)
-            }
-            Err(StreamDisposition::Body(err)) => {
-                ctx.retry_body(err, &mut attempt).await?;
-                collect_full_response_sink_with_retry(ctx, None, attempt, sink).await
-            }
-            Err(StreamDisposition::Sink(err)) => Err(err),
-        }
-    })
-}
-
-#[inline(never)]
-fn finish_ranged_chunks<T: DownloadTransport>(
-    ctx: &DownloadCtx<'_, T>,
-    total_size: u64,
-    probe_url: &Uri,
-    outcome: RangedRunOutcome<T::Body>,
-    target: ChunksTarget,
-) -> impl Future<Output = Result<ChunkedDownloadResult, AioductError>> {
-    Box::pin(async move {
-        match outcome {
-            RangedRunOutcome::Completed { encodings } => {
-                let chunks = target.into_ordered_chunks();
-                decompress_chunks_if_needed(ctx, chunks, total_size, &encodings, probe_url)
-            }
-            RangedRunOutcome::FullReplacement { resp, attempt } => {
-                drop(target);
-                collect_full_response_chunks_with_retry(ctx, Some(resp), attempt).await
-            }
-            RangedRunOutcome::FallbackCompressed => {
-                drop(target);
-                ctx.deposit_retry_budget();
-                collect_full_response_chunks_with_retry(ctx, None, 0).await
-            }
-        }
-    })
-}
-
-fn prepare_ranged_sink_plan<T: DownloadTransport, S: ChunkSink>(
-    ctx: &DownloadCtx<'_, T>,
-    plan: &RangedPlan<T::Body>,
-    sink: &S,
-) -> Result<Option<EncodedPartPolicy>, AioductError> {
-    let probe_decodable = plan
-        .initial_encodings
-        .as_deref()
-        .is_some_and(|encodings| ctx.should_decode(encodings));
-    if probe_decodable {
-        return Ok(None);
-    }
-    check_ranged_max_bytes(plan.total_size, ctx.config.max_bytes, &plan.probe_url)?;
-    sink.prepare(Some(plan.total_size))?;
-    let encoded_part = if plan.initial_encodings.is_none()
-        && !ctx.config.no_decompression
-        && !ctx.transport.accept_encoding().is_empty()
-    {
-        EncodedPartPolicy::FallbackDecodedGet
-    } else {
-        EncodedPartPolicy::StreamRaw
-    };
-    Ok(Some(encoded_part))
-}
-
-#[inline(never)]
-fn fallback_decoded_sink_from_plan<T: DownloadTransport, S: ChunkSink>(
-    ctx: &DownloadCtx<'_, T>,
-    plan: RangedPlan<T::Body>,
-    sink: &S,
-) -> impl Future<Output = Result<u64, AioductError>> {
-    Box::pin(async move {
-        let from_probe_get = plan.initial_part0.is_some();
-        drop(plan);
-        if from_probe_get {
-            ctx.deposit_retry_budget();
-        }
-        collect_full_response_sink_with_retry(ctx, None, 0, sink).await
-    })
-}
-
-#[inline(never)]
-fn finish_ranged_sink<T: DownloadTransport, S: ChunkSink>(
-    ctx: &DownloadCtx<'_, T>,
-    total_size: u64,
-    outcome: RangedRunOutcome<T::Body>,
-    sink: &S,
-) -> impl Future<Output = Result<u64, AioductError>> {
-    Box::pin(async move {
-        match outcome {
-            RangedRunOutcome::Completed { .. } => Ok(total_size),
-            RangedRunOutcome::FullReplacement { resp, attempt } => {
-                collect_full_response_sink_with_retry(ctx, Some(resp), attempt, sink).await
-            }
-            RangedRunOutcome::FallbackCompressed => {
-                ctx.deposit_retry_budget();
-                collect_full_response_sink_with_retry(ctx, None, 0, sink).await
-            }
-        }
-    })
-}
-
-/// Mode-specific ranged worker execution strategy shared by `download_chunks`
-/// and `download_to_sink` across `SendMode` (multi-core spawned workers) and
-/// `LocalMode` (`FuturesUnordered` without `Send` / `Sync` bounds).
-trait RangedStrategy<T: DownloadTransport, Target: ParallelTarget> {
+/// Mode-specific ranged worker runner shared by `download_chunks` and
+/// `download_to_sink` across `SendMode` and `LocalMode`.
+trait RangedRunner<T: DownloadTransport, Out: ParallelOutput<T>> {
     fn transport(&self) -> &T;
     fn url(&self) -> &str;
     fn config(&self) -> &DownloadConfig;
-    fn run_ranged(
-        &self,
-        plan: RangedPlan<T::Body>,
-        target: Target,
-        encoded_part: EncodedPartPolicy,
-    ) -> impl Future<Output = Result<(RangedRunOutcome<T::Body>, Target), AioductError>>;
+
+    fn run_ranged_phase<'a>(
+        &'a self,
+        driver: &'a mut CoordinatorDriver,
+        held_resp: &'a mut Option<(RequestId, Response<T::Body>)>,
+        held_replacement: &'a mut Option<Response<T::Body>>,
+        output: &'a mut Out,
+    ) -> impl Future<Output = Result<Option<CoordinatorAction>, AioductError>> + 'a;
 }
 
-struct SendRangedStrategy<R, T> {
+struct SendRangedRunner<R, T> {
     transport: Arc<T>,
     url: String,
     config: DownloadConfig,
     _runtime: PhantomData<fn() -> R>,
 }
 
-impl<R, T, Target> RangedStrategy<T, Target> for SendRangedStrategy<R, T>
+impl<R, T, Out> RangedRunner<T, Out> for SendRangedRunner<R, T>
 where
     R: RuntimePoll,
     T: DownloadTransport + Send + Sync + 'static,
     T::Body: Send + 'static,
     T::Sleep: Send,
     for<'a> T::RequestFut<'a>: Send,
-    Target: ParallelTarget + Send + Sync + 'static,
-    for<'a> Target::PartWriter<'a>: Send,
+    Out: ParallelOutput<T>,
+    Out::WorkerTarget: Send + Sync + 'static,
+    <Out::WorkerTarget as WorkerPartTarget>::PartOutput: Send + 'static,
+    for<'a> <Out::WorkerTarget as WorkerPartTarget>::PartWriter<'a>: Send,
 {
     #[inline]
     fn transport(&self) -> &T {
@@ -1072,33 +652,220 @@ where
         &self.config
     }
 
-    fn run_ranged(
-        &self,
-        plan: RangedPlan<T::Body>,
-        target: Target,
-        encoded_part: EncodedPartPolicy,
-    ) -> impl Future<Output = Result<(RangedRunOutcome<T::Body>, Target), AioductError>> {
-        run_send_ranged_workers::<R, _, _>(
-            Arc::clone(&self.transport),
-            self.url.clone(),
-            self.config.clone(),
-            plan,
-            target,
-            encoded_part,
-        )
+    #[inline(never)]
+    fn run_ranged_phase<'a>(
+        &'a self,
+        driver: &'a mut CoordinatorDriver,
+        held_resp: &'a mut Option<(RequestId, Response<T::Body>)>,
+        held_replacement: &'a mut Option<Response<T::Body>>,
+        output: &'a mut Out,
+    ) -> impl Future<Output = Result<Option<CoordinatorAction>, AioductError>> + 'a {
+        Box::pin(async move {
+            let worker_target = output.take_worker_target()?;
+            let group = TaskGroup::default();
+            let close_guard = group.close_on_drop();
+            let (event_tx, mut event_rx) = mpsc::unbounded::<
+                WorkerPartEvent<T::Body, <Out::WorkerTarget as WorkerPartTarget>::PartOutput>,
+            >();
+            let shared = Arc::new(SendWorkerShared {
+                transport: Arc::clone(&self.transport),
+                target: worker_target,
+            });
+
+            let mut channel_closed = false;
+            let deferred: Option<CoordinatorAction> = 'ranged: loop {
+                while let Some(action) = driver.machine.poll_action() {
+                    match action {
+                        CoordinatorAction::SpawnPart { part_id, spec } => {
+                            let init_resp = if spec.initial_part0.is_some() {
+                                held_resp.take().map(|(_, r)| r)
+                            } else {
+                                None
+                            };
+                            let worker_shared = Arc::clone(&shared);
+                            let tx = event_tx.clone();
+                            // Construct `WorkerDropGuard` *before* `group.track` so it
+                            // lives in the future's initial captured state and notifies
+                            // even if `group.track` rejects it or the runtime drops the
+                            // task before its first poll.
+                            //
+                            // Catch panics inside the worker body before returning to
+                            // `GroupTask` or the executor so the panic classification
+                            // wins cleanly on executors (`smol` / `async-task`) that
+                            // drop futures after unwinding.
+                            let guard = WorkerDropGuard {
+                                part_id,
+                                event_tx: tx.clone(),
+                                finished_cleanly: false,
+                            };
+                            let tracked = group.track(async move {
+                                let event = match AssertUnwindSafe(run_one_send_part(
+                                    worker_shared,
+                                    part_id,
+                                    *spec,
+                                    init_resp,
+                                ))
+                                .catch_unwind()
+                                .await
+                                {
+                                    Ok(ev) => ev,
+                                    Err(_) => WorkerPartEvent::Failed {
+                                        part_id,
+                                        error: AioductError::ChunkDownload(
+                                            ChunkDownloadError::WorkerFailure {
+                                                kind: ChunkWorkerFailureKind::Panicked,
+                                            },
+                                        ),
+                                    },
+                                };
+                                // Disarm before sending so a cross-core receiver closing
+                                // the group immediately cannot race with our drop guard.
+                                guard.finish();
+                                let _ = tx.unbounded_send(event);
+                            });
+                            if let Some(task) = tracked {
+                                R::spawn_send(task);
+                            }
+                        }
+                        CoordinatorAction::CancelWorkers => {
+                            *held_resp = None;
+                            break 'ranged Some(CoordinatorAction::CancelWorkers);
+                        }
+                        other => {
+                            break 'ranged Some(other);
+                        }
+                    }
+                }
+
+                match event_rx.next().await {
+                    Some(WorkerPartEvent::Completed {
+                        part_id,
+                        encodings,
+                        part_output,
+                    }) => {
+                        output.on_part_output(part_id, part_output);
+                        driver
+                            .machine
+                            .handle_event(CoordinatorEvent::PartCompleted { part_id, encodings });
+                    }
+                    Some(WorkerPartEvent::FullReplacement {
+                        part_id,
+                        resp,
+                        attempt,
+                    }) => {
+                        if held_replacement.is_none() {
+                            *held_replacement = Some(*resp);
+                        }
+                        driver
+                            .machine
+                            .handle_event(CoordinatorEvent::PartFullReplacement {
+                                part_id,
+                                attempt,
+                            });
+                    }
+                    Some(WorkerPartEvent::FallbackCompressed { part_id, encodings }) => {
+                        driver
+                            .machine
+                            .handle_event(CoordinatorEvent::PartFallbackCompressed {
+                                part_id,
+                                encodings,
+                            });
+                    }
+                    Some(WorkerPartEvent::Failed { part_id, error }) => {
+                        driver
+                            .machine
+                            .handle_event(CoordinatorEvent::PartFailed { part_id, error });
+                    }
+                    None => {
+                        *held_resp = None;
+                        channel_closed = true;
+                        break 'ranged None;
+                    }
+                }
+            };
+
+            // Always close & drain the worker group before leaving the ranged phase
+            // so every spawned task, provider lease, and buffered channel response is
+            // destroyed before `WorkersDrained` / `ChunkSink::prepare` / `Decompress` / return.
+            group.close();
+            drop(event_tx);
+            group.drained().await;
+            close_guard.disarm();
+            drop(event_rx);
+
+            if channel_closed {
+                return Err(AioductError::ChunkDownload(
+                    ChunkDownloadError::WorkerFailure {
+                        kind: ChunkWorkerFailureKind::Aborted,
+                    },
+                ));
+            }
+
+            let recovered = Arc::into_inner(shared).ok_or_else(|| {
+                AioductError::ChunkDownload(ChunkDownloadError::WorkerFailure {
+                    kind: ChunkWorkerFailureKind::StillActive,
+                })
+            })?;
+            output.restore_worker_target(recovered.target);
+
+            match deferred {
+                Some(CoordinatorAction::CancelWorkers) => {
+                    driver
+                        .machine
+                        .handle_event(CoordinatorEvent::WorkersDrained);
+                    Ok(None)
+                }
+                other => Ok(other),
+            }
+        })
     }
 }
 
-struct LocalRangedStrategy<'a, T> {
+struct LocalRangedRunner<'a, T> {
     transport: &'a T,
     url: &'a str,
     config: &'a DownloadConfig,
 }
 
-impl<'a, T, Target> RangedStrategy<T, Target> for LocalRangedStrategy<'a, T>
+#[inline(never)]
+fn run_one_local_part<'a, T, Target>(
+    transport: &'a T,
+    part_id: PartId,
+    spec: RangedPartSpec,
+    initial_resp: Option<Response<T::Body>>,
+    mut writer: Target::PartWriter<'a>,
+) -> impl Future<Output = WorkerPartEvent<T::Body, Target::PartOutput>> + 'a
 where
     T: DownloadTransport,
-    Target: ParallelTarget + 'a,
+    Target: WorkerPartTarget + 'a,
+{
+    Box::pin(async move {
+        let offset = spec.range.start();
+        match run_part_stream(transport, spec, initial_resp, &mut writer).await {
+            Ok(WorkerPartOutcome::Completed { encodings }) => WorkerPartEvent::Completed {
+                part_id,
+                encodings,
+                part_output: Target::finish_writer(writer, offset),
+            },
+            Ok(WorkerPartOutcome::FullReplacement { resp, attempt }) => {
+                WorkerPartEvent::FullReplacement {
+                    part_id,
+                    resp,
+                    attempt,
+                }
+            }
+            Ok(WorkerPartOutcome::FallbackCompressed { encodings }) => {
+                WorkerPartEvent::FallbackCompressed { part_id, encodings }
+            }
+            Err(error) => WorkerPartEvent::Failed { part_id, error },
+        }
+    })
+}
+
+impl<'r, T, Out> RangedRunner<T, Out> for LocalRangedRunner<'r, T>
+where
+    T: DownloadTransport,
+    Out: ParallelOutput<T>,
 {
     #[inline]
     fn transport(&self) -> &T {
@@ -1115,106 +882,390 @@ where
         self.config
     }
 
-    fn run_ranged(
-        &self,
-        plan: RangedPlan<T::Body>,
-        target: Target,
-        encoded_part: EncodedPartPolicy,
-    ) -> impl Future<Output = Result<(RangedRunOutcome<T::Body>, Target), AioductError>> {
-        let ctx = DownloadCtx {
-            transport: self.transport,
-            url: self.url,
-            config: self.config,
-        };
-        run_local_ranged_workers(ctx, plan, target, encoded_part)
+    #[inline(never)]
+    fn run_ranged_phase<'a>(
+        &'a self,
+        driver: &'a mut CoordinatorDriver,
+        held_resp: &'a mut Option<(RequestId, Response<T::Body>)>,
+        held_replacement: &'a mut Option<Response<T::Body>>,
+        output: &'a mut Out,
+    ) -> impl Future<Output = Result<Option<CoordinatorAction>, AioductError>> + 'a {
+        Box::pin(async move {
+            let mut completed_outputs: Vec<(
+                PartId,
+                <Out::WorkerTarget as WorkerPartTarget>::PartOutput,
+            )> = Vec::new();
+
+            let deferred =
+                {
+                    let target = output.worker_target_ref()?;
+                    let mut in_flight = FuturesUnordered::new();
+                    let mut exit: Option<CoordinatorAction> = None;
+
+                    'ranged: loop {
+                        while let Some(action) = driver.machine.poll_action() {
+                            match action {
+                                CoordinatorAction::SpawnPart { part_id, spec } => {
+                                    let init_resp = if spec.initial_part0.is_some() {
+                                        held_resp.take().map(|(_, r)| r)
+                                    } else {
+                                        None
+                                    };
+                                    let writer = match target
+                                        .make_writer(spec.range, &spec.shared.probe_url)
+                                    {
+                                        Ok(w) => w,
+                                        Err(error) => {
+                                            drop(init_resp);
+                                            driver.machine.handle_event(
+                                                CoordinatorEvent::PartFailed { part_id, error },
+                                            );
+                                            continue;
+                                        }
+                                    };
+                                    in_flight.push(run_one_local_part::<T, Out::WorkerTarget>(
+                                        self.transport,
+                                        part_id,
+                                        *spec,
+                                        init_resp,
+                                        writer,
+                                    ));
+                                }
+                                CoordinatorAction::CancelWorkers => {
+                                    *held_resp = None;
+                                    exit = Some(CoordinatorAction::CancelWorkers);
+                                    break 'ranged;
+                                }
+                                other => {
+                                    exit = Some(other);
+                                    break 'ranged;
+                                }
+                            }
+                        }
+
+                        match in_flight.next().await {
+                            Some(WorkerPartEvent::Completed {
+                                part_id,
+                                encodings,
+                                part_output,
+                            }) => {
+                                completed_outputs.push((part_id, part_output));
+                                driver
+                                    .machine
+                                    .handle_event(CoordinatorEvent::PartCompleted {
+                                        part_id,
+                                        encodings,
+                                    });
+                            }
+                            Some(WorkerPartEvent::FullReplacement {
+                                part_id,
+                                resp,
+                                attempt,
+                            }) => {
+                                if held_replacement.is_none() {
+                                    *held_replacement = Some(*resp);
+                                }
+                                driver.machine.handle_event(
+                                    CoordinatorEvent::PartFullReplacement { part_id, attempt },
+                                );
+                            }
+                            Some(WorkerPartEvent::FallbackCompressed { part_id, encodings }) => {
+                                driver.machine.handle_event(
+                                    CoordinatorEvent::PartFallbackCompressed { part_id, encodings },
+                                );
+                            }
+                            Some(WorkerPartEvent::Failed { part_id, error }) => {
+                                driver
+                                    .machine
+                                    .handle_event(CoordinatorEvent::PartFailed { part_id, error });
+                            }
+                            None => break 'ranged,
+                        }
+                    }
+
+                    // Exiting this lexical block drops `in_flight` synchronously,
+                    // cancelling every sibling future and releasing all leases and
+                    // the shared borrow on `output`.
+                    exit
+                };
+
+            if !matches!(deferred, Some(CoordinatorAction::CancelWorkers)) {
+                for (part_id, part_output) in completed_outputs {
+                    output.on_part_output(part_id, part_output);
+                }
+            }
+
+            match deferred {
+                Some(CoordinatorAction::CancelWorkers) => {
+                    driver
+                        .machine
+                        .handle_event(CoordinatorEvent::WorkersDrained);
+                    Ok(None)
+                }
+                other => Ok(other),
+            }
+        })
     }
 }
 
-async fn run_download_chunks_with<T, Strategy>(
-    strategy: Strategy,
-) -> Result<ChunkedDownloadResult, AioductError>
+/// Unified control-plane driver shared across `download_chunks` and
+/// `download_to_sink` in both `SendMode` and `LocalMode`.
+async fn run_parallel_download<T, Out, Runner>(
+    runner: Runner,
+    mut output: Out,
+) -> Result<Out::Result, AioductError>
 where
     T: DownloadTransport,
-    Strategy: RangedStrategy<T, ChunksTarget>,
+    Out: ParallelOutput<T>,
+    Runner: RangedRunner<T, Out>,
 {
-    strategy.config().validate()?;
-    let ctx = DownloadCtx {
-        transport: strategy.transport(),
-        url: strategy.url(),
-        config: strategy.config(),
-    };
+    let transport = runner.transport();
+    let url = runner.url();
+    let config = runner.config();
 
-    match ctx.probe_download().await? {
-        ProbeDecision::Empty => Ok(ChunkedDownloadResult {
-            total_size: 0,
-            chunks: Vec::new(),
-        }),
-        ProbeDecision::FallbackGet { initial, attempt } => {
-            collect_full_response_chunks_with_retry(&ctx, initial, attempt).await
-        }
-        ProbeDecision::SinglePart206 {
-            resp,
-            probe_url,
-            total_size,
-            encodings,
-            attempt,
-        } => {
-            finish_single_part_206_chunks(&ctx, resp, probe_url, total_size, encodings, attempt)
-                .await
-        }
-        ProbeDecision::Ranged(plan) => {
-            let probe_url = plan.probe_url.clone();
-            let total_size = plan.total_size;
-            let (outcome, target) = strategy
-                .run_ranged(*plan, ChunksTarget::new(), EncodedPartPolicy::StreamRaw)
-                .await?;
-            finish_ranged_chunks(&ctx, total_size, &probe_url, outcome, target).await
+    let mut driver = CoordinatorDriver::new(config.clone(), url.to_owned(), Out::DELIVERY);
+    driver.machine.handle_event(CoordinatorEvent::Start);
+
+    let mut held_resp: Option<(RequestId, Response<T::Body>)> = None;
+    let mut held_replacement: Option<Response<T::Body>> = None;
+    let mut pending_action: Option<CoordinatorAction> = None;
+
+    while let Some(action) = pending_action
+        .take()
+        .or_else(|| driver.machine.poll_action())
+    {
+        match action {
+            CoordinatorAction::SendHead { req_id } => {
+                let res = transport.send_head(url, config.retry.as_ref()).await;
+                let policy = policy_snapshot_from_transport(transport);
+                match res {
+                    Ok(head_resp) => {
+                        let status = head_resp.status();
+                        let resp_url = head_resp.url().clone();
+                        driver.machine.handle_event(CoordinatorEvent::HeadResponse {
+                            req_id,
+                            status,
+                            headers: head_resp.headers(),
+                            url: resp_url,
+                            now_wall: transport.wall_now(),
+                            policy,
+                        });
+                        drain_head_response(head_resp).await;
+                    }
+                    Err(error) => {
+                        driver
+                            .machine
+                            .handle_event(CoordinatorEvent::RequestFailed {
+                                req_id,
+                                error,
+                                policy: Some(policy),
+                            });
+                    }
+                }
+            }
+            CoordinatorAction::SendGet {
+                req_id,
+                opts,
+                initial_attempt,
+            } => {
+                let mut attempt = initial_attempt;
+                let res = transport
+                    .send_get(url, opts, config.retry.as_ref(), &mut attempt)
+                    .await;
+                let policy = policy_snapshot_from_transport(transport);
+                match res {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        let resp_url = resp.url().clone();
+                        driver.machine.handle_event(CoordinatorEvent::GetResponse {
+                            req_id,
+                            status,
+                            headers: resp.headers(),
+                            url: resp_url,
+                            attempt_after_send: attempt,
+                            now_wall: transport.wall_now(),
+                            now_mono: transport.mono_now(),
+                            policy: Some(policy),
+                        });
+                        held_resp = Some((req_id, resp));
+                    }
+                    Err(error) => {
+                        driver
+                            .machine
+                            .handle_event(CoordinatorEvent::RequestFailed {
+                                req_id,
+                                error,
+                                policy: Some(policy),
+                            });
+                    }
+                }
+            }
+            CoordinatorAction::DropResponse { req_id } => {
+                if held_resp.as_ref().is_some_and(|(id, _)| *id == req_id) {
+                    held_resp = None;
+                }
+            }
+            CoordinatorAction::ResetFullOutput => {
+                output.reset_full_output();
+            }
+            CoordinatorAction::PrepareEmptySink => {
+                let result = output.prepare_empty();
+                driver
+                    .machine
+                    .handle_event(CoordinatorEvent::Prepared { result });
+            }
+            CoordinatorAction::PrepareSinglePart206 {
+                total_size,
+                probe_url,
+            } => {
+                let result = output.prepare_single_part_206(total_size, &probe_url);
+                driver
+                    .machine
+                    .handle_event(CoordinatorEvent::Prepared { result });
+            }
+            CoordinatorAction::PrepareFullOutput {
+                content_length,
+                url: resp_url,
+            } => {
+                let result = output.prepare_full_output(content_length, &resp_url);
+                driver
+                    .machine
+                    .handle_event(CoordinatorEvent::Prepared { result });
+            }
+            CoordinatorAction::StreamSinglePart206 {
+                req_id,
+                total_size,
+                probe_url,
+            } => {
+                let Some((_, resp)) = held_resp.take().filter(|(id, _)| *id == req_id) else {
+                    return Err(AioductError::Internal {
+                        message: "missing held SinglePart206 response",
+                    });
+                };
+                let machine = PartStreamMachine::exact_body(total_size, probe_url);
+                let outcome = stream_body_with_machine(resp, machine, |p_off, o_off, data| {
+                    output.write_single_part_frame(p_off, o_off, data)
+                })
+                .await;
+                driver
+                    .machine
+                    .handle_event(CoordinatorEvent::BodyStreamFinished {
+                        req_id,
+                        outcome,
+                        now_mono: transport.mono_now(),
+                    });
+            }
+            CoordinatorAction::StreamFullBody {
+                req_id,
+                url: resp_url,
+                max_bytes,
+                client_max_decoded_size,
+            } => {
+                let Some((_, resp)) = held_resp.take().filter(|(id, _)| *id == req_id) else {
+                    return Err(AioductError::Internal {
+                        message: "missing held full-body response",
+                    });
+                };
+                let machine = PartStreamMachine::full_body(
+                    max_bytes,
+                    client_max_decoded_size,
+                    url.to_owned(),
+                    resp_url.clone(),
+                );
+                let outcome = stream_body_with_machine(resp, machine, |_, o_off, data| {
+                    output.write_full_frame(o_off, data, &resp_url)
+                })
+                .await;
+                driver
+                    .machine
+                    .handle_event(CoordinatorEvent::BodyStreamFinished {
+                        req_id,
+                        outcome,
+                        now_mono: transport.mono_now(),
+                    });
+            }
+            CoordinatorAction::PrepareRanged {
+                total_size,
+                probe_url,
+            } => {
+                let result = output.prepare_ranged(total_size, &probe_url);
+                let prep_ok = result.is_ok();
+                driver
+                    .machine
+                    .handle_event(CoordinatorEvent::Prepared { result });
+                if !prep_ok {
+                    continue;
+                }
+                pending_action = runner
+                    .run_ranged_phase(
+                        &mut driver,
+                        &mut held_resp,
+                        &mut held_replacement,
+                        &mut output,
+                    )
+                    .await?;
+            }
+            CoordinatorAction::SpawnPart { .. } => {
+                return Err(AioductError::Internal {
+                    message: "unexpected SpawnPart outside ranged phase",
+                });
+            }
+            CoordinatorAction::CancelWorkers => {
+                held_resp = None;
+                driver
+                    .machine
+                    .handle_event(CoordinatorEvent::WorkersDrained);
+            }
+            CoordinatorAction::InspectHeldReplacement { req_id, attempt } => {
+                let Some(resp) = held_replacement.take() else {
+                    return Err(AioductError::Internal {
+                        message: "missing held full-replacement response",
+                    });
+                };
+                let status = resp.status();
+                let resp_url = resp.url().clone();
+                driver.machine.handle_event(CoordinatorEvent::GetResponse {
+                    req_id,
+                    status,
+                    headers: resp.headers(),
+                    url: resp_url,
+                    attempt_after_send: attempt,
+                    now_wall: transport.wall_now(),
+                    now_mono: transport.mono_now(),
+                    policy: None,
+                });
+                held_resp = Some((req_id, resp));
+            }
+            CoordinatorAction::RetryBudget(effect) => {
+                driver.execute_budget_effect(effect, transport.mono_now());
+            }
+            CoordinatorAction::ScheduleTimer { timer_id, deadline } => {
+                transport.sleep_until(deadline).await;
+                let now = transport.mono_now().max(deadline);
+                driver.machine.handle_event(CoordinatorEvent::TimerFired {
+                    timer_id,
+                    now_mono: now,
+                });
+            }
+            CoordinatorAction::Decompress {
+                encodings,
+                max_bytes,
+                probe_url,
+            } => {
+                let result = output.decompress(transport, &encodings, max_bytes, &probe_url);
+                driver
+                    .machine
+                    .handle_event(CoordinatorEvent::DecompressFinished { result });
+            }
+            CoordinatorAction::Finish(result) => {
+                return result.map(|completion| output.into_result(completion));
+            }
         }
     }
-}
 
-async fn run_download_to_sink_with<T, S, Strategy>(
-    strategy: Strategy,
-    sink: S,
-) -> Result<u64, AioductError>
-where
-    T: DownloadTransport,
-    S: ChunkSink,
-    Strategy: RangedStrategy<T, SinkTarget<S>>,
-{
-    strategy.config().validate()?;
-    let ctx = DownloadCtx {
-        transport: strategy.transport(),
-        url: strategy.url(),
-        config: strategy.config(),
-    };
-
-    match ctx.probe_download().await? {
-        ProbeDecision::Empty => {
-            sink.prepare(Some(0))?;
-            Ok(0)
-        }
-        ProbeDecision::FallbackGet { initial, attempt } => {
-            collect_full_response_sink_with_retry(&ctx, initial, attempt, &sink).await
-        }
-        ProbeDecision::SinglePart206 {
-            resp,
-            total_size,
-            encodings,
-            attempt,
-            ..
-        } => finish_single_part_206_sink(&ctx, resp, total_size, encodings, attempt, &sink).await,
-        ProbeDecision::Ranged(plan) => {
-            let Some(encoded_part) = prepare_ranged_sink_plan(&ctx, &plan, &sink)? else {
-                return fallback_decoded_sink_from_plan(&ctx, *plan, &sink).await;
-            };
-            let total_size = plan.total_size;
-            let (outcome, target) = strategy
-                .run_ranged(*plan, SinkTarget(sink), encoded_part)
-                .await?;
-            finish_ranged_sink(&ctx, total_size, outcome, &target.0).await
-        }
-    }
+    Err(AioductError::Internal {
+        message: "parallel chunk download coordinator exited without Finish action",
+    })
 }
 
 pub(super) async fn run_download_chunks_send<R, T>(
@@ -1229,12 +1280,15 @@ where
     T::Sleep: Send,
     for<'a> T::RequestFut<'a>: Send,
 {
-    run_download_chunks_with(SendRangedStrategy::<R, T> {
-        transport,
-        url,
-        config,
-        _runtime: PhantomData,
-    })
+    run_parallel_download(
+        SendRangedRunner::<R, T> {
+            transport,
+            url,
+            config,
+            _runtime: PhantomData,
+        },
+        ChunksOutput::new(),
+    )
     .await
 }
 
@@ -1246,11 +1300,14 @@ pub(super) async fn run_download_chunks_local<T>(
 where
     T: DownloadTransport,
 {
-    run_download_chunks_with(LocalRangedStrategy {
-        transport,
-        url,
-        config,
-    })
+    run_parallel_download(
+        LocalRangedRunner {
+            transport,
+            url,
+            config,
+        },
+        ChunksOutput::new(),
+    )
     .await
 }
 
@@ -1268,14 +1325,14 @@ where
     for<'a> T::RequestFut<'a>: Send,
     S: ChunkSink + Send + Sync + 'static,
 {
-    run_download_to_sink_with(
-        SendRangedStrategy::<R, T> {
+    run_parallel_download(
+        SendRangedRunner::<R, T> {
             transport,
             url,
             config,
             _runtime: PhantomData,
         },
-        sink,
+        SinkOutput::new(sink),
     )
     .await
 }
@@ -1290,13 +1347,13 @@ where
     T: DownloadTransport,
     S: ChunkSink,
 {
-    run_download_to_sink_with(
-        LocalRangedStrategy {
+    run_parallel_download(
+        LocalRangedRunner {
             transport,
             url,
             config,
         },
-        sink,
+        SinkOutput::new(sink),
     )
     .await
 }
