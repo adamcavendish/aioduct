@@ -39,7 +39,7 @@ use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, map_connect_error};
 use crate::core::time::{MonoTime, Timeline};
 use crate::dns::config::ValidatedTlsServerName;
-use crate::dns::doq_proto::{
+use crate::dns::proto::doq::{
     DOQ_ALPN, DoqStreamDecoder, DoqStreamViolation, encode_doq_query_frame, validate_doq_port,
 };
 use crate::dns::{DnsError, DnsQuicKind};

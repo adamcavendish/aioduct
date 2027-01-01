@@ -109,8 +109,6 @@ use self::framed::{FramedMuxHandle, FramedSendOutcome};
 use self::sync::next_pool_id;
 #[cfg(any(feature = "tokio", feature = "smol", feature = "compio", test))]
 use self::sync::{DialLeaderGuard, DialOutcome, DialSlot, ShutdownSignal};
-#[cfg(feature = "dot")]
-use super::dot::validate_dot_port;
 #[cfg(all(
     any(feature = "doq", feature = "doh3"),
     any(feature = "tokio", feature = "smol", feature = "compio", test)
@@ -152,19 +150,6 @@ use crate::dns::config::ValidatedDohEndpoint;
     )
 ))]
 use crate::dns::config::ValidatedTlsServerName;
-#[cfg(any(
-    feature = "doh",
-    all(
-        feature = "doh3",
-        any(feature = "tokio", feature = "smol", feature = "compio", test)
-    )
-))]
-use crate::dns::doh_response::{DohExchangeReply, MAX_DOH_RESPONSE_BYTES};
-#[cfg(all(
-    feature = "doq",
-    any(feature = "tokio", feature = "smol", feature = "compio", test)
-))]
-use crate::dns::doq_proto::{encode_doq_query_frame, validate_doq_port};
 pub(super) use crate::dns::proto::ConnReuse;
 #[cfg(any(
     feature = "doh",
@@ -175,21 +160,6 @@ pub(super) use crate::dns::proto::ConnReuse;
     feature = "__fuzz"
 ))]
 pub(super) use crate::dns::proto::RetryDisposition;
-use crate::dns::proto::framed::is_retryable_framed_close;
-#[cfg(any(
-    feature = "doh",
-    all(feature = "dns", feature = "__fuzz"),
-    all(
-        any(feature = "doq", feature = "doh3"),
-        any(feature = "tokio", feature = "smol", feature = "compio", test)
-    )
-))]
-pub(super) use crate::dns::proto::is_retryable_reused_io_kind;
-#[cfg(any(feature = "dot", feature = "doh"))]
-use crate::tls::TlsStream;
-
-/// Pool eviction action for a multiplexed HTTP/2 DoH connection after a
-/// request failure.
 #[cfg(any(
     all(
         feature = "doh",
@@ -197,11 +167,25 @@ use crate::tls::TlsStream;
     ),
     all(feature = "dns", feature = "__fuzz")
 ))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum H2ConnAction {
-    Keep,
-    Evict,
-}
+pub(super) use crate::dns::proto::doh::H2ConnAction;
+#[cfg(any(
+    feature = "doh",
+    all(
+        feature = "doh3",
+        any(feature = "tokio", feature = "smol", feature = "compio", test)
+    )
+))]
+use crate::dns::proto::doh::{DohExchangeReply, MAX_DOH_RESPONSE_BYTES};
+#[cfg(all(
+    feature = "doq",
+    any(feature = "tokio", feature = "smol", feature = "compio", test)
+))]
+use crate::dns::proto::doq::{encode_doq_query_frame, validate_doq_port};
+use crate::dns::proto::framed::is_retryable_framed_close;
+#[cfg(feature = "dot")]
+use crate::dns::proto::framed::validate_dot_port;
+#[cfg(any(feature = "dot", feature = "doh"))]
+use crate::tls::TlsStream;
 
 /// Whether a DoH checkout should coalesce onto an in-flight dial or start a
 /// fresh dial immediately (after observing an HTTP/1.1 peer).

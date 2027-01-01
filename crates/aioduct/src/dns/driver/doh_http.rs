@@ -26,12 +26,12 @@ use http_body_util::Full;
 
 use crate::core::time::{MonoTime, Timeline};
 use crate::dns::config::ValidatedDohEndpoint;
-use crate::dns::doh_response::{
+use crate::dns::driver::engine::{MonoDeadline, SleepUntilMono};
+use crate::dns::driver::transport::DnsTransport;
+use crate::dns::proto::doh::{
     DOH_MEDIA_TYPE, DohExchangeReply, MAX_DOH_RESPONSE_BYTES, append_bounded_dns_chunk,
     finalize_doh_reply, validate_doh_response_head,
 };
-use crate::dns::driver::engine::{MonoDeadline, SleepUntilMono};
-use crate::dns::driver::transport::DnsTransport;
 use crate::dns::{DnsError, DnsHttpKind, DnsWireKind};
 use crate::error::{AioductError, HttpProtocolError, PeerOrigin};
 use crate::h2_proto::settings::LocalSettings;

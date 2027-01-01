@@ -45,8 +45,6 @@ const REGISTERED_TARGETS: &[SansIoTarget] = &[
     SansIoTarget::strict("dns/cache"),
     SansIoTarget::strict("dns/config.rs"),
     SansIoTarget::strict("dns/dnssec"),
-    SansIoTarget::strict("dns/doh_response.rs"),
-    SansIoTarget::strict("dns/doq_proto.rs"),
     SansIoTarget::strict("dns/hosts.rs"),
     SansIoTarget::strict("dns/machine"),
     SansIoTarget::strict("dns/mdns.rs"),

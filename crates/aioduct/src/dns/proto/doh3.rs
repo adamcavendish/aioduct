@@ -15,13 +15,13 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method};
 
-#[cfg(any(feature = "doh3", test))]
-use crate::dns::DnsQuicKind;
-use crate::dns::config::ValidatedDohEndpoint;
-use crate::dns::doh_response::{
+use super::doh::{
     DOH_MEDIA_TYPE, DohExchangeReply, MAX_DOH_RESPONSE_BYTES, append_bounded_dns_chunk,
     finalize_doh_reply, validate_doh_response_head,
 };
+use super::{ConnReuse, QUIC_TRANSPORT_NO_ERROR, RetryDisposition, is_retryable_reused_io_kind};
+use crate::dns::DnsQuicKind;
+use crate::dns::config::ValidatedDohEndpoint;
 use crate::dns::{DnsError, DnsHttpKind, DnsWireKind};
 use crate::error::http_protocol::format_h3_code;
 #[cfg(any(feature = "doh3", test))]
@@ -49,6 +49,75 @@ pub(crate) const DOH3_ALPN: &[u8] = b"h3";
 #[cfg(any(feature = "doh3", test))]
 pub(crate) fn encode_doh3_control_preface() -> Bytes {
     LocalSettings::default().encode_control_stream_preface()
+}
+
+/// Classify whether a DoH3 connection-level failure on an in-flight stream
+/// permits one transparent retry on a fresh QUIC + HTTP/3 connection.
+///
+/// Unprocessed `GOAWAY` (`stream_id >= last_stream_id`, RFC 9114 §5.2) and
+/// `RESET_STREAM(H3_REQUEST_REJECTED = 0x010b)` (RFC 9114 §8.1) are marked
+/// [`RetryDisposition::Retryable`] directly at the event site regardless of
+/// [`ConnReuse`].
+pub(crate) fn classify_doh3_connection_retry(
+    error: &DnsError,
+    reuse: ConnReuse,
+) -> RetryDisposition {
+    if reuse != ConnReuse::Reused {
+        return RetryDisposition::Terminal;
+    }
+    match error {
+        DnsError::UnexpectedEof => RetryDisposition::Retryable,
+        DnsError::Io { kind, .. } if is_retryable_reused_io_kind(*kind) => {
+            RetryDisposition::Retryable
+        }
+        DnsError::Quic { kind, .. } => match kind {
+            DnsQuicKind::TimedOut
+            | DnsQuicKind::StatelessReset
+            | DnsQuicKind::Closed
+            | DnsQuicKind::Transport {
+                code: QUIC_TRANSPORT_NO_ERROR,
+            } => RetryDisposition::Retryable,
+            DnsQuicKind::Protocol
+            | DnsQuicKind::VersionMismatch
+            | DnsQuicKind::StreamReset { .. }
+            | DnsQuicKind::StreamStopped { .. }
+            | DnsQuicKind::ApplicationClose { .. }
+            | DnsQuicKind::Transport { .. } => RetryDisposition::Terminal,
+        },
+        DnsError::Http { kind, .. } => match kind {
+            // Includes graceful peer `CONNECTION_CLOSE(H3_NO_ERROR)` and
+            // RFC 9114 §8 unknown/GREASE closes racing a reused DoH3 request.
+            DnsHttpKind::Transport => RetryDisposition::Retryable,
+            DnsHttpKind::UnexpectedStatus { .. }
+            | DnsHttpKind::InvalidContentType
+            | DnsHttpKind::UnsupportedContentEncoding
+            | DnsHttpKind::InvalidContentLength
+            | DnsHttpKind::ResponseTooLarge { .. }
+            | DnsHttpKind::EmptyResponseBody
+            | DnsHttpKind::RequestBuild
+            | DnsHttpKind::GoAway { .. }
+            | DnsHttpKind::StreamReset { .. }
+            | DnsHttpKind::Canceled
+            | DnsHttpKind::Protocol => RetryDisposition::Terminal,
+        },
+        DnsError::NoNameServers
+        | DnsError::TimedOut
+        | DnsError::Entropy { .. }
+        | DnsError::InvalidServerTarget { .. }
+        | DnsError::ForbiddenPlaintextPort { .. }
+        | DnsError::Wire(_)
+        | DnsError::MalformedResponse(_)
+        | DnsError::ResponseMismatch(_)
+        | DnsError::ServerRcode { .. }
+        | DnsError::TruncatedTcpResponse
+        | DnsError::Connect { .. }
+        | DnsError::Io { .. }
+        | DnsError::Framing(_)
+        | DnsError::Tls { .. }
+        | DnsError::DnssecValidation(_)
+        | DnsError::UnsupportedTransport
+        | DnsError::AllServersFailed { .. } => RetryDisposition::Terminal,
+    }
 }
 
 /// Convert a connection-fatal [`H3ConnectionClose`] into a structured
@@ -588,11 +657,11 @@ impl Doh3ConnectionState {
 pub(crate) mod fuzz_harness {
     use bytes::Bytes;
 
+    use super::super::doh::DohExchangeReply;
     use super::{
         Doh3ConnectionState, Doh3ResponseDecoder, Doh3StreamRejection, encode_doh3_request,
     };
     use crate::dns::config::parse_doh_endpoint_url;
-    use crate::dns::doh_response::DohExchangeReply;
 
     /// Fuzz RFC 8484 DoH3 request encoding, chunk-invariant HTTP/3 response
     /// decoding, and peer unidirectional control/QPACK stream state transitions
@@ -1138,6 +1207,71 @@ mod tests {
         assert_eq!(
             goaway.http_kind(),
             Some(DnsHttpKind::GoAway { reason: None })
+        );
+    }
+
+    #[test]
+    fn classify_doh3_connection_retry_distinguishes_graceful_vs_protocol_and_reset() {
+        let h3_no_error = map_doh3_quic_error(DnsError::Quic {
+            kind: DnsQuicKind::ApplicationClose {
+                code: H3ErrorCode::H3_NO_ERROR.value(),
+            },
+            message: "idle close".to_owned(),
+        });
+        assert_eq!(
+            classify_doh3_connection_retry(&h3_no_error, ConnReuse::Reused),
+            RetryDisposition::Retryable
+        );
+        assert_eq!(
+            classify_doh3_connection_retry(&h3_no_error, ConnReuse::Fresh),
+            RetryDisposition::Terminal
+        );
+
+        let transport_no_error = DnsError::Quic {
+            kind: DnsQuicKind::Transport { code: 0 },
+            message: "QUIC NO_ERROR".to_owned(),
+        };
+        assert_eq!(
+            classify_doh3_connection_retry(&transport_no_error, ConnReuse::Reused),
+            RetryDisposition::Retryable
+        );
+        assert_eq!(
+            classify_doh3_connection_retry(&transport_no_error, ConnReuse::Fresh),
+            RetryDisposition::Terminal
+        );
+
+        let stateless_reset = DnsError::Quic {
+            kind: DnsQuicKind::StatelessReset,
+            message: "reset".to_owned(),
+        };
+        assert_eq!(
+            classify_doh3_connection_retry(&stateless_reset, ConnReuse::Reused),
+            RetryDisposition::Retryable
+        );
+
+        for code in [
+            H3ErrorCode::H3_EXCESSIVE_LOAD.value(),
+            H3ErrorCode::H3_INTERNAL_ERROR.value(),
+            H3ErrorCode::H3_FRAME_ERROR.value(),
+            H3ErrorCode::H3_VERSION_FALLBACK.value(),
+        ] {
+            let app_close = map_doh3_quic_error(DnsError::Quic {
+                kind: DnsQuicKind::ApplicationClose { code },
+                message: "app close".to_owned(),
+            });
+            assert_eq!(
+                classify_doh3_connection_retry(&app_close, ConnReuse::Reused),
+                RetryDisposition::Terminal
+            );
+        }
+
+        let bad_status = DnsError::Http {
+            kind: DnsHttpKind::UnexpectedStatus { status: 503 },
+            message: "503".to_owned(),
+        };
+        assert_eq!(
+            classify_doh3_connection_retry(&bad_status, ConnReuse::Reused),
+            RetryDisposition::Terminal
         );
     }
 }

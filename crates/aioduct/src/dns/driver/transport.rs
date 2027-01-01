@@ -22,11 +22,11 @@ use crate::dns::addr_select::{
 use crate::dns::config::ValidatedDohEndpoint;
 #[cfg(any(feature = "dot", feature = "doq"))]
 use crate::dns::config::ValidatedTlsServerName;
-#[cfg(any(feature = "doh", feature = "doh3"))]
-use crate::dns::doh_response::DohExchangeReply;
 use crate::dns::mdns::{
     DEFAULT_MDNS_PORT, MDNS_IP_TTL, MDNS_MAX_RECV_BUF_LEN, MdnsInterfaceSnapshot,
 };
+#[cfg(any(feature = "doh", feature = "doh3"))]
+use crate::dns::proto::doh::DohExchangeReply;
 pub(super) use crate::dns::proto::framed::FramedDnsQuery;
 use crate::dns::wire::{TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame};
 

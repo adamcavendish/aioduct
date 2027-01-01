@@ -19,9 +19,9 @@ use std::sync::{Arc, OnceLock};
 #[cfg(any(feature = "dot", feature = "doh"))]
 use super::transport::DnsTransport;
 #[cfg(feature = "doh3")]
-use crate::dns::doh3_proto::DOH3_ALPN;
+use crate::dns::proto::doh3::DOH3_ALPN;
 #[cfg(feature = "doq")]
-use crate::dns::doq_proto::DOQ_ALPN;
+use crate::dns::proto::doq::DOQ_ALPN;
 #[cfg(any(feature = "dot", feature = "doh"))]
 use crate::dns::{DnsError, DnsTlsKind};
 use crate::tls::RustlsConnector;

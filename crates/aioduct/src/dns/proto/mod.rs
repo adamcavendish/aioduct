@@ -7,9 +7,38 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(
+    feature = "doh",
+    feature = "doh3",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+pub(crate) mod doh;
+#[cfg(any(
+    feature = "doh3",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+pub(crate) mod doh3;
+#[cfg(any(
+    feature = "doq",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+pub(crate) mod doq;
 pub(crate) mod framed;
 
 use std::io::ErrorKind;
+
+/// RFC 9000 §20.1 QUIC transport `NO_ERROR` close code (`0x00`), shared by DoQ
+/// and DoH3 connection retry classifiers.
+#[cfg(any(
+    feature = "doq",
+    feature = "doh3",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+const QUIC_TRANSPORT_NO_ERROR: u64 = 0x0;
 
 /// Whether a pooled DNS exchange is using a freshly dialed connection or a
 /// reused/coalesced connection.
@@ -32,7 +61,7 @@ pub(crate) enum RetryDisposition {
 /// server). Deliberately excludes permanent local errors (`PermissionDenied`,
 /// `InvalidInput`), post-handshake TLS protocol errors (`InvalidData`), and
 /// timeouts so real failures are never masked.
-pub(crate) fn is_retryable_reused_io_kind(kind: ErrorKind) -> bool {
+fn is_retryable_reused_io_kind(kind: ErrorKind) -> bool {
     matches!(
         kind,
         ErrorKind::ConnectionReset

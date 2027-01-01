@@ -45,8 +45,6 @@ use crate::dns::config::ValidatedDohEndpoint;
 #[cfg(any(feature = "dot", feature = "doq"))]
 use crate::dns::config::ValidatedTlsServerName;
 use crate::dns::config::{CurrentSystemConfig, NameServer};
-#[cfg(any(feature = "doh", feature = "doh3"))]
-use crate::dns::doh_response::DohExchangeReply;
 use crate::dns::machine::exchange::{LookupTime, QueryTransport, QueryTransportKind};
 use crate::dns::machine::lookup::{
     ExchangeId, LookupAction, LookupEvent, LookupMachine, LookupMode, LookupResult, RouteProbeId,
@@ -55,6 +53,8 @@ use crate::dns::machine::lookup::{
 use crate::dns::mdns::{
     MDNS_IPV4_ADDR, MDNS_IPV6_ADDR, MDNS_MAX_RECV_BUF_LEN, MdnsInterfaceSnapshot, MdnsSourceScope,
 };
+#[cfg(any(feature = "doh", feature = "doh3"))]
+use crate::dns::proto::doh::DohExchangeReply;
 use crate::dns::resolver::{DnsResolverState, ResolverClock};
 use crate::dns::system_conf::mdns_if::enumerate_mdns_interfaces;
 use crate::endpoint_discovery::service_binding::{ServiceBindingAnswer, ServiceBindingQuery};

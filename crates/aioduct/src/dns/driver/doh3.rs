@@ -1,6 +1,6 @@
 //! Runtime-agnostic inline DNS-over-HTTP/3 (RFC 8484 over RFC 9114 / RFC 9204)
 //! exchange driver and shared DoH3 QUIC stream helpers built over
-//! [`super::quic`] and [`crate::dns::doh3_proto`].
+//! [`super::quic`] and [`crate::dns::proto::doh3`].
 //!
 //! Enforces every RFC 8484 and RFC 9114 client requirement uniformly across
 //! `TokioRuntime`, `SmolRuntime`, `CompioRuntime`, custom `RuntimeCompletion`
@@ -42,8 +42,8 @@ use super::tls::DnsTlsConfig;
 use super::transport::{DnsTransport, map_connect_error};
 use crate::core::time::{MonoTime, Timeline};
 use crate::dns::config::ValidatedDohEndpoint;
-use crate::dns::doh_response::{DohExchangeReply, MAX_DOH_RESPONSE_BYTES};
-use crate::dns::doh3_proto::{
+use crate::dns::proto::doh::{DohExchangeReply, MAX_DOH_RESPONSE_BYTES};
+use crate::dns::proto::doh3::{
     DOH3_ALPN, Doh3ConnectionState, Doh3ResponseDecoder, Doh3StreamRejection,
     encode_doh3_control_preface, encode_doh3_request, h3_goaway_error, h3_stream_reset_error,
     map_doh3_quic_error, map_h3_connection_close_to_dns_error,

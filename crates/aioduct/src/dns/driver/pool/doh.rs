@@ -71,25 +71,6 @@ use super::{ConnReuse, RetryDisposition};
 use crate::core::time::{MonoTime, Timeline};
 use crate::dns::DnsError;
 use crate::dns::config::ValidatedDohEndpoint;
-use crate::dns::doh_response::DohExchangeReply;
-#[cfg(any(
-    feature = "tokio",
-    feature = "smol",
-    feature = "compio",
-    test,
-    feature = "__fuzz"
-))]
-use crate::dns::doh_response::{
-    append_bounded_dns_chunk, finalize_doh_reply, validate_doh_response_head,
-};
-#[cfg(any(
-    feature = "tokio",
-    feature = "smol",
-    feature = "compio",
-    test,
-    feature = "__fuzz"
-))]
-use crate::dns::driver::doh_http::MAX_CONSECUTIVE_DOH_BODY_FRAMES;
 use crate::dns::driver::doh_http::{
     ConnDriveState, DOH_HTTP1_MAX_BUF_BYTES, DOH_HTTP1_MAX_HEADER_BYTES, DOH_HTTP2_WINDOW_BYTES,
     DohHttpVersion, build_doh_request, collect_doh_h2_response_body, collect_doh_response_body,
@@ -103,7 +84,9 @@ use crate::dns::driver::doh_http::{
     test,
     feature = "__fuzz"
 ))]
-use crate::dns::driver::doh_http::{DnsTransportH2Clock, doh_h2_pool_local_settings};
+use crate::dns::driver::doh_http::{
+    DnsTransportH2Clock, MAX_CONSECUTIVE_DOH_BODY_FRAMES, doh_h2_pool_local_settings,
+};
 #[cfg(any(
     feature = "tokio",
     feature = "smol",
@@ -113,6 +96,7 @@ use crate::dns::driver::doh_http::{DnsTransportH2Clock, doh_h2_pool_local_settin
 ))]
 use crate::dns::driver::engine::{MonoDeadline, SleepUntilMono};
 use crate::dns::driver::transport::DnsTransport;
+use crate::dns::proto::doh::{DohExchangeReply, classify_doh_retry, classify_h2_pre_header_retry};
 #[cfg(any(
     feature = "tokio",
     feature = "smol",
@@ -120,8 +104,11 @@ use crate::dns::driver::transport::DnsTransport;
     test,
     feature = "__fuzz"
 ))]
-use crate::error::Http2ErrorScope;
-use crate::error::{AioductError, HttpProtocolError, PeerOrigin};
+use crate::dns::proto::doh::{
+    DohRequestPhase, H2ConnState, append_bounded_dns_chunk, classify_h2_error, finalize_doh_reply,
+    validate_doh_response_head,
+};
+use crate::error::AioductError;
 #[cfg(any(
     feature = "tokio",
     feature = "smol",
@@ -644,177 +631,6 @@ where
     }
 }
 
-/// Classify whether a pre-header [`AioductError`] from a pooled or inline
-/// HTTP/2 DoH request allows a transparent one-shot retry.
-fn classify_h2_pre_header_retry(
-    err: &AioductError,
-    proven_unprocessed: bool,
-    reuse: ConnReuse,
-) -> RetryDisposition {
-    match err.unwrap_context() {
-        AioductError::Tls(_) => RetryDisposition::Terminal,
-        AioductError::HttpProtocol(protocol) => match protocol {
-            HttpProtocolError::Http2GoAway { origin, .. } => {
-                if *origin == PeerOrigin::Remote
-                    && (proven_unprocessed || reuse == ConnReuse::Reused)
-                {
-                    RetryDisposition::Retryable
-                } else {
-                    RetryDisposition::Terminal
-                }
-            }
-            HttpProtocolError::Http2Reset {
-                origin,
-                reason_code,
-                ..
-            } => {
-                // RFC 9113 §8.7: only remote REFUSED_STREAM prior to any
-                // response headers (`proven_unprocessed`) guarantees zero
-                // server processing; other single-stream resets stay Terminal.
-                if *origin == PeerOrigin::Remote
-                    && *reason_code == HttpProtocolError::H2_REFUSED_STREAM
-                    && proven_unprocessed
-                {
-                    RetryDisposition::Retryable
-                } else {
-                    RetryDisposition::Terminal
-                }
-            }
-            HttpProtocolError::Http2Protocol { .. } => {
-                // If a reused connection already failed on an earlier stream
-                // before our request was ever opened (`proven_unprocessed`),
-                // retrying on a fresh connection is safe.
-                if reuse == ConnReuse::Reused && proven_unprocessed {
-                    RetryDisposition::Retryable
-                } else {
-                    RetryDisposition::Terminal
-                }
-            }
-            HttpProtocolError::HeaderTooLarge { .. }
-            | HttpProtocolError::Parse { .. }
-            | HttpProtocolError::Protocol { .. } => RetryDisposition::Terminal,
-            HttpProtocolError::Io { kind, .. } => {
-                if reuse == ConnReuse::Reused
-                    && (proven_unprocessed || super::is_retryable_reused_io_kind(*kind))
-                {
-                    RetryDisposition::Retryable
-                } else {
-                    RetryDisposition::Terminal
-                }
-            }
-            HttpProtocolError::ConnectionClosed { .. }
-            | HttpProtocolError::IncompleteMessage { .. }
-            | HttpProtocolError::Canceled { .. }
-            | HttpProtocolError::Timeout { .. } => {
-                if reuse == ConnReuse::Reused {
-                    RetryDisposition::Retryable
-                } else {
-                    RetryDisposition::Terminal
-                }
-            }
-            _ => RetryDisposition::Terminal,
-        },
-        AioductError::Io(io_err) => {
-            if reuse == ConnReuse::Reused
-                && (proven_unprocessed || super::is_retryable_reused_io_kind(io_err.kind()))
-            {
-                RetryDisposition::Retryable
-            } else {
-                RetryDisposition::Terminal
-            }
-        }
-        _ => RetryDisposition::Terminal,
-    }
-}
-
-#[cfg(any(
-    feature = "tokio",
-    feature = "smol",
-    feature = "compio",
-    test,
-    feature = "__fuzz"
-))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum H2ConnState {
-    Open,
-    Closed,
-}
-
-#[cfg(any(
-    feature = "tokio",
-    feature = "smol",
-    feature = "compio",
-    test,
-    feature = "__fuzz"
-))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum DohRequestPhase {
-    BeforeHeaders,
-    AfterHeaders,
-}
-
-#[cfg(any(
-    feature = "tokio",
-    feature = "smol",
-    feature = "compio",
-    test,
-    feature = "__fuzz"
-))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct H2ErrorDisposition {
-    pub(super) retry: RetryDisposition,
-    pub(super) conn: H2ConnAction,
-}
-
-/// Classify whether an [`AioductError`] from a pooled HTTP/2 DoH request should
-/// evict the shared H2 connection and/or allow a transparent one-shot retry.
-#[cfg(any(
-    feature = "tokio",
-    feature = "smol",
-    feature = "compio",
-    test,
-    feature = "__fuzz"
-))]
-pub(super) fn classify_h2_error(
-    err: &AioductError,
-    proven_unprocessed: bool,
-    conn_state: H2ConnState,
-    reuse: ConnReuse,
-    phase: DohRequestPhase,
-) -> H2ErrorDisposition {
-    let conn_action = match conn_state {
-        H2ConnState::Closed => H2ConnAction::Evict,
-        H2ConnState::Open => H2ConnAction::Keep,
-    };
-    let retry = match phase {
-        DohRequestPhase::BeforeHeaders => {
-            classify_h2_pre_header_retry(err, proven_unprocessed, reuse)
-        }
-        DohRequestPhase::AfterHeaders => RetryDisposition::Terminal,
-    };
-    let evict = match err.unwrap_context() {
-        AioductError::Tls(_) | AioductError::Io(_) => true,
-        AioductError::HttpProtocol(protocol) => !matches!(
-            protocol,
-            HttpProtocolError::Http2Reset { .. }
-                | HttpProtocolError::HeaderTooLarge { .. }
-                | HttpProtocolError::Http2Protocol {
-                    scope: Http2ErrorScope::Stream,
-                    ..
-                }
-        ),
-        _ => false,
-    };
-    H2ErrorDisposition {
-        retry,
-        conn: if evict {
-            H2ConnAction::Evict
-        } else {
-            conn_action
-        },
-    }
-}
-
 /// Extract `(error, proven_unprocessed)` from an [`H2SendOutcome`].
 ///
 /// Both `PreSubmitRejected` and `Recovered` guarantee that zero wire stream was
@@ -1055,14 +871,11 @@ where
         })
         .await;
         if conn_state.done || !h1.sender.is_ready() {
-            let retry = if probe_err
+            let retry = probe_err
                 .as_ref()
-                .is_none_or(|err| is_retryable_doh_error(err, reuse))
-            {
-                RetryDisposition::Retryable
-            } else {
-                RetryDisposition::Terminal
-            };
+                .map_or(RetryDisposition::Retryable, |err| {
+                    classify_doh_retry(err, reuse)
+                });
             return DohSendOutcome::failed(probe_err.unwrap_or(DnsError::UnexpectedEof), retry);
         }
     }
@@ -1085,11 +898,7 @@ where
     {
         Ok(response) => response,
         Err(error) => {
-            let retry = if is_retryable_doh_error(&error, reuse) {
-                RetryDisposition::Retryable
-            } else {
-                RetryDisposition::Terminal
-            };
+            let retry = classify_doh_retry(&error, reuse);
             return DohSendOutcome::failed(error, retry);
         }
     };
@@ -1260,10 +1069,8 @@ where
         Err(error) => {
             let retry = if let Some((raw_err, proven_unprocessed)) = send_error {
                 classify_h2_pre_header_retry(&raw_err, proven_unprocessed, reuse)
-            } else if is_retryable_doh_error(&error, reuse) {
-                RetryDisposition::Retryable
             } else {
-                RetryDisposition::Terminal
+                classify_doh_retry(&error, reuse)
             };
             return DohSendOutcome::failed(error, retry);
         }
@@ -1284,30 +1091,6 @@ where
     };
 
     DohSendOutcome::Reply((reply, keep))
-}
-
-pub(super) fn is_retryable_doh_error(error: &DnsError, reuse: ConnReuse) -> bool {
-    match error {
-        // RFC 9113 §§6.8 & 8.7: remote peer GOAWAY and REFUSED_STREAM guarantee
-        // the server did not process the stream, even on a freshly dialed conn.
-        DnsError::Http {
-            kind: crate::dns::DnsHttpKind::GoAway { .. },
-            ..
-        } => true,
-        DnsError::Http {
-            kind: crate::dns::DnsHttpKind::StreamReset { reason: Some(code) },
-            ..
-        } if *code == u64::from(HttpProtocolError::H2_REFUSED_STREAM) => true,
-        DnsError::UnexpectedEof => reuse == ConnReuse::Reused,
-        DnsError::Io { kind, .. } => {
-            reuse == ConnReuse::Reused && super::is_retryable_reused_io_kind(*kind)
-        }
-        DnsError::Http {
-            kind: crate::dns::DnsHttpKind::Canceled | crate::dns::DnsHttpKind::Transport,
-            ..
-        } => reuse == ConnReuse::Reused,
-        _ => false,
-    }
 }
 
 #[cfg(feature = "__fuzz")]
@@ -1334,11 +1117,11 @@ pub(crate) mod fuzz_harness {
     use crate::core::time::Timeline;
     use crate::dns::DnsError;
     use crate::dns::config::{ValidatedDohEndpoint, parse_doh_endpoint_url};
-    use crate::dns::doh_response::MAX_DOH_RESPONSE_BYTES;
     use crate::dns::driver::doh_http::DOH_HTTP1_MAX_HEADER_BYTES;
     use crate::dns::driver::pool::FramedDnsQuery;
     use crate::dns::driver::pool::sync::ShutdownSignal;
     use crate::dns::driver::transport::DnsTransport;
+    use crate::dns::proto::doh::MAX_DOH_RESPONSE_BYTES;
 
     const H2_CLIENT_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     const H2_FRAME_DATA: u8 = 0x0;
@@ -2291,14 +2074,13 @@ pub(crate) mod fuzz_harness {
         assert_ne!(handle_id, 0);
         let mut driver_fut = Box::pin(driver);
         let mut driver_done = false;
-        type BoxedStreamFut = Pin<
-            Box<dyn Future<Output = DohSendOutcome<crate::dns::doh_response::DohExchangeReply>>>,
-        >;
+        type BoxedStreamFut =
+            Pin<Box<dyn Future<Output = DohSendOutcome<crate::dns::proto::doh::DohExchangeReply>>>>;
         let mut streams: Vec<BoxedStreamFut> = Vec::new();
         let mut last_sid = 0u32;
 
         let verify_outcome =
-            |out: DohSendOutcome<crate::dns::doh_response::DohExchangeReply>| match out {
+            |out: DohSendOutcome<crate::dns::proto::doh::DohExchangeReply>| match out {
                 DohSendOutcome::Reply(reply) => {
                     assert!(
                         !reply.packet.is_empty() && reply.packet.len() <= MAX_DOH_RESPONSE_BYTES,
@@ -2538,121 +2320,7 @@ pub(crate) mod fuzz_harness {
 mod unit_tests {
     use std::io;
 
-    use super::{
-        ConnReuse, DohRequestPhase, H2ConnAction, H2ConnState, RetryDisposition, classify_h2_error,
-    };
-    use crate::error::{AioductError, Http2ErrorScope, HttpProtocolError};
-
-    #[test]
-    fn classify_h2_error_covers_tls_protocol_io_and_fallback_variants() {
-        // TLS error is always Terminal + Evict.
-        let tls = AioductError::Tls(crate::tls::TlsError::Handshake {
-            message: "hs".to_owned(),
-        });
-        let d = classify_h2_error(
-            &tls,
-            true,
-            H2ConnState::Open,
-            ConnReuse::Reused,
-            DohRequestPhase::BeforeHeaders,
-        );
-        assert_eq!(d.retry, RetryDisposition::Terminal);
-        assert_eq!(d.conn, H2ConnAction::Evict);
-
-        // HeaderTooLarge keeps an open connection, while Http2Protocol evicts it.
-        let htl = AioductError::HttpProtocol(HttpProtocolError::HeaderTooLarge {
-            version: None,
-            message: "big".to_owned(),
-        });
-        let d_htl = classify_h2_error(
-            &htl,
-            false,
-            H2ConnState::Open,
-            ConnReuse::Reused,
-            DohRequestPhase::BeforeHeaders,
-        );
-        assert_eq!(d_htl.retry, RetryDisposition::Terminal);
-        assert_eq!(d_htl.conn, H2ConnAction::Keep);
-
-        let stream_proto = AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
-            scope: Http2ErrorScope::Stream,
-            reason_code: HttpProtocolError::H2_PROTOCOL_ERROR,
-            message: "stream error".to_owned(),
-        });
-        let d_stream_proto = classify_h2_error(
-            &stream_proto,
-            false,
-            H2ConnState::Open,
-            ConnReuse::Reused,
-            DohRequestPhase::BeforeHeaders,
-        );
-        assert_eq!(d_stream_proto.retry, RetryDisposition::Terminal);
-        assert_eq!(d_stream_proto.conn, H2ConnAction::Keep);
-
-        let proto = AioductError::HttpProtocol(HttpProtocolError::Http2Protocol {
-            scope: Http2ErrorScope::Connection,
-            reason_code: HttpProtocolError::H2_PROTOCOL_ERROR,
-            message: "p".to_owned(),
-        });
-        let d_proto = classify_h2_error(
-            &proto,
-            false,
-            H2ConnState::Open,
-            ConnReuse::Reused,
-            DohRequestPhase::BeforeHeaders,
-        );
-        assert_eq!(d_proto.retry, RetryDisposition::Terminal);
-        assert_eq!(d_proto.conn, H2ConnAction::Evict);
-
-        // Unmatched HttpProtocolError (e.g. BodyWriteAborted) -> Terminal + Evict.
-        let bwa = AioductError::HttpProtocol(HttpProtocolError::BodyWriteAborted {
-            message: "aborted".to_owned(),
-        });
-        let d_bwa = classify_h2_error(
-            &bwa,
-            false,
-            H2ConnState::Open,
-            ConnReuse::Reused,
-            DohRequestPhase::BeforeHeaders,
-        );
-        assert_eq!(d_bwa.retry, RetryDisposition::Terminal);
-        assert_eq!(d_bwa.conn, H2ConnAction::Evict);
-
-        // AioductError::Io retryable on reused/before-headers vs terminal on fresh or after-headers.
-        let io_rst =
-            AioductError::from_io_ref(&io::Error::new(io::ErrorKind::ConnectionReset, "rst"));
-        let d_retry = classify_h2_error(
-            &io_rst,
-            false,
-            H2ConnState::Open,
-            ConnReuse::Reused,
-            DohRequestPhase::BeforeHeaders,
-        );
-        assert_eq!(d_retry.retry, RetryDisposition::Retryable);
-        assert_eq!(d_retry.conn, H2ConnAction::Evict);
-
-        let d_fresh = classify_h2_error(
-            &io_rst,
-            false,
-            H2ConnState::Open,
-            ConnReuse::Fresh,
-            DohRequestPhase::BeforeHeaders,
-        );
-        assert_eq!(d_fresh.retry, RetryDisposition::Terminal);
-        assert_eq!(d_fresh.conn, H2ConnAction::Evict);
-
-        // Non-transport AioductError fallback -> Terminal + conn_action.
-        let other = AioductError::InvalidUrl("bad".to_owned());
-        let d_other = classify_h2_error(
-            &other,
-            false,
-            H2ConnState::Open,
-            ConnReuse::Reused,
-            DohRequestPhase::BeforeHeaders,
-        );
-        assert_eq!(d_other.retry, RetryDisposition::Terminal);
-        assert_eq!(d_other.conn, H2ConnAction::Keep);
-    }
+    use super::{ConnReuse, RetryDisposition};
 
     #[test]
     fn execute_doh_inline_h2_reusable_handles_goaway_reset_and_idle_eof() {
