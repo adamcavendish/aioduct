@@ -14,7 +14,7 @@ use std::collections::VecDeque;
 use std::convert::{Infallible, identity};
 use std::fs::File;
 use std::future::{Future, poll_fn};
-use std::io::{self, BufReader};
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::pin::Pin;
@@ -1198,8 +1198,7 @@ fn load_certs(path: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'stati
         return Ok(vec![rustls::pki_types::CertificateDer::from(raw)]);
     }
     let cert_file = File::open(Path::new(path)).map_err(|e| format!("open cert {path}: {e}"))?;
-    let mut cert_reader = BufReader::new(cert_file);
-    rustls_pemfile::certs(&mut cert_reader)
+    <rustls::pki_types::CertificateDer<'static> as rustls::pki_types::pem::PemObject>::pem_reader_iter(cert_file)
         .collect::<Result<_, _>>()
         .map_err(|e| format!("parse certs {path}: {e}"))
 }
@@ -1222,10 +1221,13 @@ fn load_cert_and_key(
     } else {
         let key_file =
             File::open(Path::new(key_path)).map_err(|e| format!("open key {key_path}: {e}"))?;
-        let mut key_reader = BufReader::new(key_file);
-        rustls_pemfile::private_key(&mut key_reader)
-            .map_err(|e| format!("parse key {key_path}: {e}"))?
-            .ok_or_else(|| "no private key found in PEM".to_owned())?
+        match <rustls::pki_types::PrivateKeyDer<'static> as rustls::pki_types::pem::PemObject>::from_pem_reader(key_file) {
+            Ok(key) => key,
+            Err(rustls::pki_types::pem::Error::NoItemsFound) => {
+                return Err("no private key found in PEM".to_owned());
+            }
+            Err(e) => return Err(format!("parse key {key_path}: {e}")),
+        }
     };
     Ok((certs, key))
 }

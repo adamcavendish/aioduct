@@ -265,9 +265,13 @@ impl TlsError {
     }
 
     #[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
-    pub(crate) fn from_pem_io_error(error: &io::Error) -> Self {
+    pub(crate) fn from_pem_error(error: &rustls::pki_types::pem::Error) -> Self {
+        let kind = match error {
+            rustls::pki_types::pem::Error::Io(io_err) => io_err.kind(),
+            _ => io::ErrorKind::InvalidData,
+        };
         Self::PemMalformed {
-            kind: error.kind(),
+            kind,
             message: error.to_string(),
         }
     }
