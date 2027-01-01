@@ -15,14 +15,18 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Method};
 
+#[cfg(test)]
+use super::doh::MAX_DOH_RESPONSE_BYTES;
 use super::doh::{
-    DOH_MEDIA_TYPE, DohExchangeReply, MAX_DOH_RESPONSE_BYTES, append_bounded_dns_chunk,
-    finalize_doh_reply, validate_doh_response_head,
+    DOH_MEDIA_TYPE, DohExchangeReply, append_bounded_dns_chunk, finalize_doh_reply,
+    validate_doh_query_packet_len, validate_doh_response_head,
 };
 use super::{ConnReuse, QUIC_TRANSPORT_NO_ERROR, RetryDisposition, is_retryable_reused_io_kind};
 use crate::dns::DnsQuicKind;
+#[cfg(test)]
+use crate::dns::DnsWireKind;
 use crate::dns::config::ValidatedDohEndpoint;
-use crate::dns::{DnsError, DnsHttpKind, DnsWireKind};
+use crate::dns::{DnsError, DnsHttpKind};
 use crate::error::http_protocol::format_h3_code;
 #[cfg(any(feature = "doh3", test))]
 use crate::error::http_protocol::is_recognized_h3_failure_code;
@@ -206,12 +210,7 @@ pub(crate) fn encode_doh3_request(
     packet: &[u8],
     peer_max_field_section_size: Option<u64>,
 ) -> Result<Bytes, DnsError> {
-    if packet.len() > MAX_DOH_RESPONSE_BYTES {
-        return Err(DnsError::Wire(DnsWireKind::MessageTooLarge {
-            len: packet.len(),
-            max: MAX_DOH_RESPONSE_BYTES,
-        }));
-    }
+    validate_doh_query_packet_len(packet)?;
 
     //= references/rfc/rfc8484.txt#section-4.1
     //# When using the POST method, the DNS query is included as the message

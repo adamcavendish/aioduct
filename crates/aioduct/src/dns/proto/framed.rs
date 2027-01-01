@@ -110,6 +110,14 @@ impl FramedDnsQuery {
         self.txid
     }
 
+    /// Returns `true` when `reply` carries at least a 2-octet DNS Message ID
+    /// matching this query's encoded Message ID. Truncated or mismatched
+    /// responses indicate a desynchronized peer stream that must be dropped
+    /// rather than returned to an idle pool.
+    pub(crate) fn matches_reply_txid(&self, reply: &[u8]) -> bool {
+        reply.len() >= 2 && u16::from_be_bytes([reply[0], reply[1]]) == self.txid
+    }
+
     fn into_parts(self) -> (Vec<u8>, u16) {
         (self.frame, self.txid)
     }
@@ -2361,6 +2369,10 @@ mod tests {
         );
         let min_valid = FramedDnsQuery::encode(&[0x12, 0x34]).unwrap();
         assert_eq!(min_valid.txid(), 0x1234);
+        assert!(min_valid.matches_reply_txid(&[0x12, 0x34, 0x81, 0x80]));
+        assert!(!min_valid.matches_reply_txid(&[0x12, 0x35, 0x81, 0x80]));
+        assert!(!min_valid.matches_reply_txid(&[0x12]));
+        assert!(!min_valid.matches_reply_txid(&[]));
         assert_eq!(min_valid.as_bytes(), &[0x00, 0x02, 0x12, 0x34]);
         assert_eq!(min_valid.into_bytes(), vec![0x00, 0x02, 0x12, 0x34]);
 
