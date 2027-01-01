@@ -60,7 +60,8 @@ relevant to your change before handing off:
 
 - Formatting and lints: `just fmt-check`, `just clippy`, `just clippy-all`
 - Workspace gates: `just check-docs-links`, `just check-feature-docs`,
-  `just check-test-matrix`, `just check-test-matrix-all`
+  `just check-sans-io-boundaries`, `just check-test-matrix`,
+  `just check-test-matrix-all`
 - RFC traceability: `just duvet-check`
 - Docs and MSRV: `just doc-check`, `just book`, `just msrv`
 - Suites: `just test-all`, `just test-wasi-p2`, `just miri`

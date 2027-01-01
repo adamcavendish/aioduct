@@ -276,6 +276,7 @@ check the rest.
 | Lints, `missing_docs`, no panics in library | `just clippy`, `just clippy-all` (`-D warnings`)                                |
 | Rustdoc warnings and links                  | `just doc-check` (`RUSTDOCFLAGS=-Dwarnings`)                                    |
 | Multi-runtime contract symmetry & leakage   | `just check-test-matrix`, `just check-test-matrix-all` (`cargo xtask`)          |
+| Pure Sans-IO boundaries & zero-unsafe roots | `just check-sans-io-boundaries` (`cargo xtask`)                                 |
 | Functional and unit suites                  | `just test-all`, `just test-wasi-p2`                                            |
 | RFC clause traceability                     | `just duvet-check`                                                              |
 | Unsafe soundness (covered modules)          | `just miri`                                                                     |

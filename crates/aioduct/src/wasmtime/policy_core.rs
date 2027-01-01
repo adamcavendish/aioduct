@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use http::header::{AUTHORIZATION, CONTENT_LENGTH, COOKIE, HeaderName, PROXY_AUTHORIZATION};
 use http::{HeaderMap, Uri};
 

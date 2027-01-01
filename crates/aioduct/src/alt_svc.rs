@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::borrow::Cow;
 use std::collections::VecDeque;
 #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]

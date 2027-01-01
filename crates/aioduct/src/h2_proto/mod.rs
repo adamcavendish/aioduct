@@ -6,6 +6,8 @@
 //! and zero `unsafe` code so every state transition and wire parser can be
 //! verified deterministically under unit tests, fuzzers, and Miri.
 
+#![forbid(unsafe_code)]
+
 pub(crate) mod client;
 pub(crate) mod flow_control;
 pub(crate) mod frame;

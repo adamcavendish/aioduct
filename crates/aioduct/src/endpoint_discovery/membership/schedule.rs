@@ -1,5 +1,7 @@
 //! Refresh attempts can move a retry deadline, never a confirmation's expiry.
 
+#![forbid(unsafe_code)]
+
 use std::time::Duration;
 
 use super::{Confirmation, Member, Membership, RoundResult};

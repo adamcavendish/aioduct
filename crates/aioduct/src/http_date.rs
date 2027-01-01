@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 #[cfg(any(test, feature = "__fuzz"))]
 use std::time::SystemTime;
 

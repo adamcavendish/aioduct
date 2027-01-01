@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::net::IpAddr;
 
 /// Strip any `?query` or `#fragment` suffix from a request target per RFC 6265 §5.1.4.

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use http::Uri;
 use http::uri::Scheme;
 

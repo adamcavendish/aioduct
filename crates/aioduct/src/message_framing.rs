@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 #[cfg(all(test, feature = "tokio"))]
 use std::pin::Pin;
 #[cfg(all(test, feature = "tokio"))]

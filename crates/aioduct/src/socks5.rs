@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::io;
 #[cfg(test)]
 use std::io::{Read, Write};

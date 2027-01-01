@@ -1,0 +1,3243 @@
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+const AIODUCT_SRC_REL: &str = "crates/aioduct/src";
+
+#[derive(Clone, Copy, Debug)]
+struct SansIoTarget {
+    /// Path relative to `crates/aioduct/src/`, either a `.rs` file or a
+    /// directory module rooted at `mod.rs`.
+    rel_path: &'static str,
+    /// Permit `std::time::Instant` and `std::time::SystemTime` type references
+    /// strictly for pure value conversions (`core/time.rs`). Ambient clock
+    /// reads (`::now`, `::elapsed`, `.elapsed()`) remain unconditionally
+    /// forbidden.
+    allow_std_time_types: bool,
+}
+
+impl SansIoTarget {
+    const fn strict(rel_path: &'static str) -> Self {
+        Self {
+            rel_path,
+            allow_std_time_types: false,
+        }
+    }
+
+    const fn allowing_std_time_types(rel_path: &'static str) -> Self {
+        Self {
+            rel_path,
+            allow_std_time_types: true,
+        }
+    }
+}
+
+/// Pure Sans-IO modules whose production code must remain free of `unsafe`,
+/// ambient clocks, ambient entropy, async runtimes, and OS I/O.
+const REGISTERED_TARGETS: &[SansIoTarget] = &[
+    // Core deterministic time and PRNG primitives
+    SansIoTarget::allowing_std_time_types("core/time.rs"),
+    SansIoTarget::strict("core/entropy.rs"),
+    // DNS pure Sans-IO state machines, wire codecs, cache, DNSSEC, and config parsers
+    SansIoTarget::strict("dns/addr_select.rs"),
+    SansIoTarget::strict("dns/cache"),
+    SansIoTarget::strict("dns/config.rs"),
+    SansIoTarget::strict("dns/dnssec"),
+    SansIoTarget::strict("dns/doh_response.rs"),
+    SansIoTarget::strict("dns/doq_proto.rs"),
+    SansIoTarget::strict("dns/hosts.rs"),
+    SansIoTarget::strict("dns/machine"),
+    SansIoTarget::strict("dns/mdns.rs"),
+    SansIoTarget::strict("dns/servers.rs"),
+    SansIoTarget::strict("dns/system_conf/macos_resolver.rs"),
+    SansIoTarget::strict("dns/system_conf/nsswitch.rs"),
+    SansIoTarget::strict("dns/system_conf/resolv_conf.rs"),
+    SansIoTarget::strict("dns/system_conf/windows_parse.rs"),
+    SansIoTarget::strict("dns/wire"),
+    // HTTP/2, HTTP/3, QUIC state, Happy Eyeballs, and SSE pure Sans-IO engines
+    SansIoTarget::strict("h2_proto"),
+    SansIoTarget::strict("h3_proto"),
+    SansIoTarget::strict("happy_eyeballs/machine.rs"),
+    SansIoTarget::strict("quic/driver_state.rs"),
+    SansIoTarget::strict("sse"),
+    // Endpoint discovery and RFC 9460 service-binding planning
+    SansIoTarget::strict("client/proxy_connect/policy.rs"),
+    SansIoTarget::strict("client/service_binding.rs"),
+    SansIoTarget::strict("endpoint_discovery/membership/schedule.rs"),
+    SansIoTarget::strict("endpoint_discovery/service_binding.rs"),
+    SansIoTarget::strict("endpoint_discovery/types.rs"),
+    SansIoTarget::strict("runtime/endpoint_resolution/evidence.rs"),
+    // Forwarding, proxy planning, and Wasmtime pure policy cores
+    SansIoTarget::strict("forward/dispatch_plan.rs"),
+    SansIoTarget::strict("forward/hop_by_hop.rs"),
+    SansIoTarget::strict("forward/request_target.rs"),
+    SansIoTarget::strict("forward/scheme.rs"),
+    SansIoTarget::strict("forward/trailer_policy.rs"),
+    SansIoTarget::strict("proxy/chain.rs"),
+    SansIoTarget::strict("proxy/config.rs"),
+    SansIoTarget::strict("proxy/dispatch_route.rs"),
+    SansIoTarget::strict("proxy/establishment_plan.rs"),
+    SansIoTarget::strict("wasmtime/policy_core.rs"),
+    // Pure HTTP parsing, validation, signatures, caching, cookies, redirects, retry, and crypto
+    SansIoTarget::strict("cache/headers.rs"),
+    SansIoTarget::strict("cache/policy.rs"),
+    SansIoTarget::strict("chunk_download/validator.rs"),
+    SansIoTarget::strict("content_range.rs"),
+    SansIoTarget::strict("cookie/date.rs"),
+    SansIoTarget::strict("cookie/matching.rs"),
+    SansIoTarget::strict("cookie/parse.rs"),
+    SansIoTarget::strict("digest_fields.rs"),
+    SansIoTarget::strict("forwarded.rs"),
+    SansIoTarget::strict("h2_h3_field_policy.rs"),
+    SansIoTarget::strict("http_date.rs"),
+    SansIoTarget::strict("http_field.rs"),
+    SansIoTarget::strict("link.rs"),
+    SansIoTarget::strict("message_framing.rs"),
+    SansIoTarget::strict("message_signatures"),
+    SansIoTarget::strict("problem.rs"),
+    SansIoTarget::strict("redirect.rs"),
+    SansIoTarget::strict("retry.rs"),
+    SansIoTarget::strict("sha256.rs"),
+    SansIoTarget::strict("structured_fields"),
+];
+
+pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut root = PathBuf::from(".");
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_help();
+                return Ok(());
+            }
+            "--root" => {
+                let value = args
+                    .next()
+                    .filter(|val| !val.is_empty())
+                    .ok_or_else(|| "flag `--root` requires a non-empty path".to_owned())?;
+                root = PathBuf::from(value);
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument `{other}` (run `--help` for usage)"
+                ));
+            }
+        }
+    }
+
+    let summary = check_repo_boundaries(&root, REGISTERED_TARGETS)?;
+    println!(
+        "verified {} pure Sans-IO targets ({} production files)",
+        summary.targets_checked, summary.files_checked
+    );
+    Ok(())
+}
+
+fn print_help() {
+    eprintln!(
+        "\
+Usage: cargo xtask check-sans-io-boundaries [--root <PATH>]
+
+Verify that every registered pure Sans-IO module under `crates/aioduct/src/`:
+  1. Exists on disk with no duplicate or overlapping registry entries.
+  2. Explicitly declares `#![forbid(unsafe_code)]` as a leading root attribute.
+  3. Contains no `unsafe`, ambient clocks, ambient entropy, async runtimes,
+     OS/FFI crates, OS I/O, `#[path]`, `include!`, or unscanned external
+     submodules in production code (excluding `#[cfg(test)]`,
+     `#[cfg(feature = \"__fuzz\")]`, and test/fuzz files)."
+    );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct BoundaryCheckSummary {
+    targets_checked: usize,
+    files_checked: usize,
+}
+
+struct ResolvedTarget {
+    target: SansIoTarget,
+    root_file: PathBuf,
+    files: Vec<PathBuf>,
+}
+
+fn check_repo_boundaries(
+    root: &Path,
+    targets: &[SansIoTarget],
+) -> Result<BoundaryCheckSummary, String> {
+    let src_root = root.join(AIODUCT_SRC_REL);
+    let mut violations = Vec::new();
+
+    validate_target_registry(targets, &mut violations);
+
+    let mut resolved_targets = Vec::with_capacity(targets.len());
+    let mut all_scanned_files = BTreeSet::new();
+
+    for &target in targets {
+        if let Some(resolved) = resolve_target(&src_root, target, &mut violations)? {
+            for file in &resolved.files {
+                all_scanned_files.insert(file.clone());
+            }
+            resolved_targets.push(resolved);
+        }
+    }
+
+    let mut files_checked = 0usize;
+    for resolved in &resolved_targets {
+        for file in &resolved.files {
+            let content = fs::read_to_string(file)
+                .map_err(|err| format!("failed to read `{}`: {err}", file.display()))?;
+            let display_file = file
+                .strip_prefix(root)
+                .unwrap_or(file)
+                .to_string_lossy()
+                .replace('\\', "/");
+
+            let tokens = tokenize_rust(&content);
+            let prod_tokens = filter_production_tokens(&tokens);
+            files_checked += 1;
+
+            if *file == resolved.root_file && !has_root_forbid_unsafe_code(&prod_tokens) {
+                violations.push(format!(
+                    "{display_file}:1: missing leading root `#![forbid(unsafe_code)]` attribute"
+                ));
+            }
+
+            let file_mod_path = file_module_path(&src_root, file);
+            let ctx = ScanContext {
+                src_root: &src_root,
+                display_file: &display_file,
+                target: resolved.target,
+                scanned_files: &all_scanned_files,
+            };
+            scan_production_tokens(&ctx, &file_mod_path, &prod_tokens, &mut violations);
+        }
+    }
+
+    if violations.is_empty() {
+        Ok(BoundaryCheckSummary {
+            targets_checked: targets.len(),
+            files_checked,
+        })
+    } else {
+        violations.sort();
+        violations.dedup();
+        Err(format!(
+            "Sans-IO boundary check failed with {} violation(s):\n  - {}",
+            violations.len(),
+            violations.join("\n  - ")
+        ))
+    }
+}
+
+fn validate_target_registry(targets: &[SansIoTarget], violations: &mut Vec<String>) {
+    let mut normalized: BTreeMap<String, &'static str> = BTreeMap::new();
+    let mut dir_prefixes: Vec<String> = Vec::new();
+
+    for target in targets {
+        let rel = target.rel_path.trim_end_matches('/');
+        if rel.is_empty()
+            || Path::new(rel)
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            violations.push(format!(
+                "{AIODUCT_SRC_REL}/{}:1: invalid registry path",
+                target.rel_path
+            ));
+            continue;
+        }
+        if normalized.insert(rel.to_owned(), target.rel_path).is_some() {
+            violations.push(format!(
+                "{AIODUCT_SRC_REL}/{rel}:1: duplicate registered Sans-IO target"
+            ));
+            continue;
+        }
+        if !rel.ends_with(".rs") {
+            dir_prefixes.push(rel.to_owned());
+        }
+    }
+
+    for dir in &dir_prefixes {
+        let prefix = format!("{dir}/");
+        for other in normalized.keys() {
+            if other != dir && other.starts_with(&prefix) {
+                violations.push(format!(
+                    "{AIODUCT_SRC_REL}/{other}:1: registered Sans-IO target overlaps directory target `{dir}`"
+                ));
+            }
+        }
+    }
+}
+
+fn resolve_target(
+    src_root: &Path,
+    target: SansIoTarget,
+    violations: &mut Vec<String>,
+) -> Result<Option<ResolvedTarget>, String> {
+    let target_path = src_root.join(target.rel_path);
+    let display_target = format!("{AIODUCT_SRC_REL}/{}", target.rel_path);
+
+    if target.rel_path.ends_with(".rs") {
+        if !target_path.is_file() {
+            violations.push(format!(
+                "{display_target}:1: registered Sans-IO file does not exist"
+            ));
+            return Ok(None);
+        }
+        return Ok(Some(ResolvedTarget {
+            target,
+            root_file: target_path.clone(),
+            files: vec![target_path],
+        }));
+    }
+
+    if !target_path.is_dir() {
+        violations.push(format!(
+            "{display_target}:1: registered Sans-IO directory does not exist"
+        ));
+        return Ok(None);
+    }
+    let mod_rs = target_path.join("mod.rs");
+    if !mod_rs.is_file() {
+        violations.push(format!(
+            "{display_target}/mod.rs:1: registered Sans-IO directory is missing `mod.rs`"
+        ));
+        return Ok(None);
+    }
+    let mut collected = Vec::new();
+    collect_production_rs_files(&target_path, &mut collected)?;
+    collected.sort();
+    Ok(Some(ResolvedTarget {
+        target,
+        root_file: mod_rs,
+        files: collected,
+    }))
+}
+
+fn file_module_path(src_root: &Path, file: &Path) -> Vec<String> {
+    let rel = file.strip_prefix(src_root).unwrap_or(file);
+    let mut parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => os.to_str().map(str::to_owned),
+            _ => None,
+        })
+        .collect();
+
+    if let Some(last) = parts.pop() {
+        if last == "mod.rs" || last == "lib.rs" {
+            // Directory module or crate root keeps its parent segments.
+        } else if let Some(stem) = last.strip_suffix(".rs") {
+            parts.push(stem.to_owned());
+        } else {
+            parts.push(last);
+        }
+    }
+
+    parts
+}
+
+fn collect_production_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|err| format!("failed to read directory `{}`: {err}", dir.display()))?;
+
+    for entry in entries {
+        let entry =
+            entry.map_err(|err| format!("failed to read entry in `{}`: {err}", dir.display()))?;
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+
+        if path.is_dir() {
+            if is_skipped_test_or_fuzz_dir(name) {
+                continue;
+            }
+            collect_production_rs_files(&path, out)?;
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+            && !is_skipped_test_or_fuzz_file(name)
+        {
+            out.push(path);
+        }
+    }
+
+    Ok(())
+}
+
+fn is_skipped_test_or_fuzz_dir(name: &str) -> bool {
+    name == "tests"
+        || name.ends_with("_tests")
+        || name.starts_with("tests_")
+        || name.contains("fuzz_harness")
+}
+
+fn is_skipped_test_or_fuzz_file(name: &str) -> bool {
+    name == "tests.rs"
+        || name.ends_with("_tests.rs")
+        || name.starts_with("tests_")
+        || name.contains("fuzz_harness")
+}
+
+// ── Zero-dependency Rust lexer ───────────────────────────────────────────────
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TokenKind {
+    Ident { text: String, raw: bool },
+    Str(String),
+    Char,
+    Number,
+    Lifetime,
+    ColonColon,
+    Punct(char),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Token {
+    kind: TokenKind,
+    line: usize,
+}
+
+impl Token {
+    fn is_punct(&self, expected: char) -> bool {
+        self.kind == TokenKind::Punct(expected)
+    }
+
+    fn is_keyword(&self, expected: &str) -> bool {
+        matches!(&self.kind, TokenKind::Ident { text, raw: false } if text == expected)
+    }
+
+    fn ident_text(&self) -> Option<&str> {
+        match &self.kind {
+            TokenKind::Ident { text, .. } => Some(text.as_str()),
+            _ => None,
+        }
+    }
+}
+
+fn tokenize_rust(src: &str) -> Vec<Token> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut tokens = Vec::new();
+
+    while i < len {
+        let b = bytes[i];
+
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+
+        // Line comment (`// ...`)
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Nested block comment (`/* ... /* ... */ ... */`)
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let mut depth = 1usize;
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'\n' {
+                    line += 1;
+                    i += 1;
+                } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+
+        // Raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`)
+        if let Some((content, next_i, next_line)) = try_lex_raw_string(src, i, line) {
+            tokens.push(Token {
+                kind: TokenKind::Str(content),
+                line,
+            });
+            i = next_i;
+            line = next_line;
+            continue;
+        }
+
+        // Raw identifier (`r#ident`)
+        if b == b'r'
+            && bytes.get(i + 1) == Some(&b'#')
+            && let Some(first) = src[i + 2..].chars().next()
+            && is_ident_start(first)
+        {
+            let start = i + 2;
+            let end = scan_ident_end(src, start);
+            tokens.push(Token {
+                kind: TokenKind::Ident {
+                    text: src[start..end].to_owned(),
+                    raw: true,
+                },
+                line,
+            });
+            i = end;
+            continue;
+        }
+
+        // Normal, byte, or C string literal (`"..."`, `b"..."`, `c"..."`)
+        if b == b'"' || ((b == b'b' || b == b'c') && bytes.get(i + 1) == Some(&b'"')) {
+            let start_line = line;
+            let quote_idx = if b == b'"' { i } else { i + 1 };
+            let (content, next_i, next_line) = lex_quoted_string(src, quote_idx, line);
+            tokens.push(Token {
+                kind: TokenKind::Str(content),
+                line: start_line,
+            });
+            i = next_i;
+            line = next_line;
+            continue;
+        }
+
+        // Byte character literal (`b'x'`, `b'\''`, `b'\x7f'`)
+        if b == b'b'
+            && bytes.get(i + 1) == Some(&b'\'')
+            && let Some(next_i) = try_lex_char_literal(src, i + 1)
+        {
+            tokens.push(Token {
+                kind: TokenKind::Char,
+                line,
+            });
+            i = next_i;
+            continue;
+        }
+
+        // Character literal, raw lifetime (`'r#ident`), or lifetime (`'a`, `'static`)
+        if b == b'\'' {
+            if let Some(next_i) = try_lex_char_literal(src, i) {
+                tokens.push(Token {
+                    kind: TokenKind::Char,
+                    line,
+                });
+                i = next_i;
+                continue;
+            }
+            if bytes.get(i + 1) == Some(&b'r')
+                && bytes.get(i + 2) == Some(&b'#')
+                && let Some(first) = src[i + 3..].chars().next()
+                && is_ident_start(first)
+            {
+                let end = scan_ident_end(src, i + 3);
+                tokens.push(Token {
+                    kind: TokenKind::Lifetime,
+                    line,
+                });
+                i = end;
+                continue;
+            }
+            if let Some(first) = src[i + 1..].chars().next()
+                && is_ident_start(first)
+            {
+                let end = scan_ident_end(src, i + 1);
+                tokens.push(Token {
+                    kind: TokenKind::Lifetime,
+                    line,
+                });
+                i = end;
+                continue;
+            }
+            tokens.push(Token {
+                kind: TokenKind::Punct('\''),
+                line,
+            });
+            i += 1;
+            continue;
+        }
+
+        // Numeric literal (`0xdead_beef_u64`, `1.5e-3f64`, `42usize`, `123suffix`)
+        if b.is_ascii_digit() {
+            let end = scan_number_end(src, i);
+            tokens.push(Token {
+                kind: TokenKind::Number,
+                line,
+            });
+            i = end;
+            continue;
+        }
+
+        // Double colon `::`
+        if b == b':' && bytes.get(i + 1) == Some(&b':') {
+            tokens.push(Token {
+                kind: TokenKind::ColonColon,
+                line,
+            });
+            i += 2;
+            continue;
+        }
+
+        // Identifier or non-ASCII / punctuation char
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
+        }
+        if is_ident_start(ch) {
+            let end = scan_ident_end(src, i);
+            tokens.push(Token {
+                kind: TokenKind::Ident {
+                    text: src[i..end].to_owned(),
+                    raw: false,
+                },
+                line,
+            });
+            i = end;
+            continue;
+        }
+
+        tokens.push(Token {
+            kind: TokenKind::Punct(ch),
+            line,
+        });
+        i += ch.len_utf8();
+    }
+
+    tokens
+}
+
+fn is_ident_start(ch: char) -> bool {
+    ch == '_' || ch.is_alphabetic()
+}
+
+fn is_ident_continue(ch: char) -> bool {
+    ch == '_' || ch.is_alphanumeric()
+}
+
+fn scan_ident_end(src: &str, start: usize) -> usize {
+    let mut end = start;
+    for ch in src[start..].chars() {
+        if is_ident_continue(ch) {
+            end += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
+}
+
+fn scan_number_end(src: &str, start: usize) -> usize {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+
+    let is_radix = bytes[i] == b'0'
+        && matches!(
+            bytes.get(i + 1),
+            Some(b'x' | b'X' | b'o' | b'O' | b'b' | b'B')
+        );
+    if is_radix {
+        let is_hex = matches!(bytes[i + 1], b'x' | b'X');
+        i += 2;
+        while i < len {
+            let b = bytes[i];
+            if b == b'_' || b.is_ascii_digit() || (is_hex && b.is_ascii_hexdigit()) {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+    } else {
+        while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            i += 1;
+        }
+        // Decimal fraction only when `.` is followed by an ASCII digit (avoids
+        // consuming `..` range operators or `.method()` calls on integers).
+        if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            i += 2;
+            while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                i += 1;
+            }
+        }
+        // Optional decimal float exponent (`e` / `E`, optional `+`/`-`, digits).
+        if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            let mut exp = i + 1;
+            if matches!(bytes.get(exp), Some(b'+' | b'-')) {
+                exp += 1;
+            }
+            if bytes.get(exp).is_some_and(u8::is_ascii_digit) {
+                i = exp + 1;
+                while i < len && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    // Consume any attached literal suffix (`u64`, `usize`, `f64`, custom suffix).
+    if let Some(ch) = src[i..].chars().next()
+        && is_ident_start(ch)
+    {
+        i = scan_ident_end(src, i);
+    }
+
+    i
+}
+
+fn try_lex_raw_string(src: &str, start: usize, mut line: usize) -> Option<(String, usize, usize)> {
+    let bytes = src.as_bytes();
+    let r_pos = match bytes[start] {
+        b'r' => start,
+        b'b' | b'c' if bytes.get(start + 1) == Some(&b'r') => start + 1,
+        _ => return None,
+    };
+
+    let mut pos = r_pos + 1;
+    while bytes.get(pos) == Some(&b'#') {
+        pos += 1;
+    }
+    if bytes.get(pos) != Some(&b'"') {
+        return None;
+    }
+    let hash_count = pos - (r_pos + 1);
+    let content_start = pos + 1;
+    let mut i = content_start;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            let mut matched = 0usize;
+            while matched < hash_count && bytes.get(i + 1 + matched) == Some(&b'#') {
+                matched += 1;
+            }
+            if matched == hash_count {
+                let content = src[content_start..i].to_owned();
+                return Some((content, i + 1 + hash_count, line));
+            }
+        }
+        i += 1;
+    }
+
+    Some((src[content_start..].to_owned(), bytes.len(), line))
+}
+
+fn lex_quoted_string(src: &str, quote_idx: usize, mut line: usize) -> (String, usize, usize) {
+    let bytes = src.as_bytes();
+    let mut i = quote_idx + 1;
+    let mut out = String::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 1;
+            if let Some(escaped) = src[i..].chars().next() {
+                if escaped == '\n' {
+                    line += 1;
+                }
+                out.push(escaped);
+                i += escaped.len_utf8();
+            }
+            continue;
+        }
+        if b == b'"' {
+            i += 1;
+            break;
+        }
+        if b == b'\n' {
+            line += 1;
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        if let Some(ch) = src[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    (out, i, line)
+}
+
+fn try_lex_char_literal(src: &str, quote_idx: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if bytes.get(quote_idx) != Some(&b'\'') {
+        return None;
+    }
+
+    let next_idx = quote_idx + 1;
+    if bytes.get(next_idx) == Some(&b'\\') {
+        let mut i = next_idx + 1;
+        // Skip the first escaped character (handles `'\''` and `'\\'`).
+        let escaped = src[i..].chars().next()?;
+        if escaped == '\n' || escaped == '\r' {
+            return None;
+        }
+        i += escaped.len_utf8();
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\'' => return Some(i + 1),
+                b'\n' | b'\r' => return None,
+                _ => i += 1,
+            }
+        }
+        return None;
+    }
+
+    let ch = src[next_idx..].chars().next()?;
+    if ch == '\'' || ch == '\n' || ch == '\r' {
+        return None;
+    }
+    let close_idx = next_idx + ch.len_utf8();
+    (bytes.get(close_idx) == Some(&b'\'')).then_some(close_idx + 1)
+}
+
+// ── Test/fuzz `#[cfg(...)]` filtering ────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CfgTruth {
+    /// Always false in production builds (`test` or `feature = "__fuzz"`).
+    False,
+    /// Always true in production builds (e.g. `not(test)`).
+    True,
+    /// Depends on target or non-fuzz feature flags.
+    Unknown,
+}
+
+fn filter_production_tokens(tokens: &[Token]) -> Vec<Token> {
+    let mut out = Vec::with_capacity(tokens.len());
+    filter_slice(tokens, 0, tokens.len(), true, &mut out);
+    out
+}
+
+fn filter_slice(
+    tokens: &[Token],
+    mut i: usize,
+    end: usize,
+    allow_inner_cfg: bool,
+    out: &mut Vec<Token>,
+) {
+    let mut at_start = allow_inner_cfg;
+
+    while i < end {
+        // Leading inner attributes `#![...]` are only valid at the top of a
+        // file or non-macro `{ ... }` block before any non-inner-attribute token.
+        if at_start
+            && tokens[i].is_punct('#')
+            && i + 2 < end
+            && tokens[i + 1].is_punct('!')
+            && tokens[i + 2].is_punct('[')
+        {
+            let attr_end = skip_balanced(tokens, i + 2, end, '[', ']');
+            if attr_end > i + 3 && tokens[attr_end - 1].is_punct(']') {
+                if is_test_or_fuzz_cfg_attr(&tokens[i + 3..attr_end - 1]) {
+                    return;
+                }
+                out.extend_from_slice(&tokens[i..attr_end]);
+                i = attr_end;
+                continue;
+            }
+            at_start = false;
+            out.push(tokens[i].clone());
+            i += 1;
+            continue;
+        }
+
+        at_start = false;
+
+        // Outer attribute `#[...]`
+        if tokens[i].is_punct('#') && i + 1 < end && tokens[i + 1].is_punct('[') {
+            let attr_end = skip_balanced(tokens, i + 1, end, '[', ']');
+            if attr_end > i + 2 && tokens[attr_end - 1].is_punct(']') {
+                if is_test_or_fuzz_cfg_attr(&tokens[i + 2..attr_end - 1]) {
+                    i = skip_annotated_construct(tokens, attr_end, end);
+                    continue;
+                }
+                out.extend_from_slice(&tokens[i..attr_end]);
+                i = attr_end;
+                continue;
+            }
+            out.push(tokens[i].clone());
+            i += 1;
+            continue;
+        }
+
+        // Recurse into `{ ... }` blocks so inner `#![cfg(test)]` only disables
+        // the enclosing non-macro block, never sibling items or macro callers.
+        if tokens[i].is_punct('{') {
+            let preceded_by_macro = out.last().is_some_and(|t| t.is_punct('!'))
+                || (out.len() >= 3
+                    && out[out.len() - 3].is_keyword("macro_rules")
+                    && out[out.len() - 2].is_punct('!'));
+            let block_end = skip_balanced(tokens, i, end, '{', '}');
+            out.push(tokens[i].clone());
+            if block_end > i + 1 && tokens[block_end - 1].is_punct('}') {
+                filter_slice(tokens, i + 1, block_end - 1, !preceded_by_macro, out);
+                out.push(tokens[block_end - 1].clone());
+            } else {
+                filter_slice(tokens, i + 1, block_end, !preceded_by_macro, out);
+            }
+            i = block_end;
+            continue;
+        }
+
+        // Recurse into `(...)` and `[...]` with inner attributes disabled so
+        // macro arguments such as `stringify!(#![cfg(test)])` cannot abort the
+        // enclosing block and outer `#[cfg(test)]` cannot escape past `)` / `]`.
+        if tokens[i].is_punct('(') || tokens[i].is_punct('[') {
+            let open = if tokens[i].is_punct('(') { '(' } else { '[' };
+            let close = if open == '(' { ')' } else { ']' };
+            let group_end = skip_balanced(tokens, i, end, open, close);
+            out.push(tokens[i].clone());
+            if group_end > i + 1 && tokens[group_end - 1].is_punct(close) {
+                filter_slice(tokens, i + 1, group_end - 1, false, out);
+                out.push(tokens[group_end - 1].clone());
+            } else {
+                filter_slice(tokens, i + 1, group_end, false, out);
+            }
+            i = group_end;
+            continue;
+        }
+
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+}
+
+fn is_test_or_fuzz_cfg_attr(attr_tokens: &[Token]) -> bool {
+    if attr_tokens.len() < 3 || !attr_tokens[0].is_keyword("cfg") || !attr_tokens[1].is_punct('(') {
+        return false;
+    }
+    let close = skip_balanced(attr_tokens, 1, attr_tokens.len(), '(', ')');
+    if close <= 2 || !attr_tokens[close - 1].is_punct(')') {
+        return false;
+    }
+    let (val, _) = eval_cfg_predicate(&attr_tokens[2..close - 1], 0);
+    val == CfgTruth::False
+}
+
+fn eval_cfg_predicate(tokens: &[Token], idx: usize) -> (CfgTruth, usize) {
+    let Some(first) = tokens.get(idx) else {
+        return (CfgTruth::Unknown, idx);
+    };
+    let Some(name) = first.ident_text() else {
+        return (CfgTruth::Unknown, idx + 1);
+    };
+
+    if matches!(name, "all" | "any" | "not") && tokens.get(idx + 1).is_some_and(|t| t.is_punct('('))
+    {
+        let mut cursor = idx + 2;
+        let mut args = Vec::new();
+        while cursor < tokens.len() && !tokens[cursor].is_punct(')') {
+            let (arg_val, next) = eval_cfg_predicate(tokens, cursor);
+            args.push(arg_val);
+            cursor = if next > cursor { next } else { cursor + 1 };
+            if tokens.get(cursor).is_some_and(|t| t.is_punct(',')) {
+                cursor += 1;
+            }
+        }
+        if tokens.get(cursor).is_some_and(|t| t.is_punct(')')) {
+            cursor += 1;
+        }
+
+        let result = match name {
+            "not" => match args.first().copied().unwrap_or(CfgTruth::Unknown) {
+                CfgTruth::True => CfgTruth::False,
+                CfgTruth::False => CfgTruth::True,
+                CfgTruth::Unknown => CfgTruth::Unknown,
+            },
+            "all" => {
+                if args.contains(&CfgTruth::False) {
+                    CfgTruth::False
+                } else if !args.is_empty() && args.iter().all(|&v| v == CfgTruth::True) {
+                    CfgTruth::True
+                } else {
+                    CfgTruth::Unknown
+                }
+            }
+            "any" => {
+                if args.contains(&CfgTruth::True) {
+                    CfgTruth::True
+                } else if !args.is_empty() && args.iter().all(|&v| v == CfgTruth::False) {
+                    CfgTruth::False
+                } else {
+                    CfgTruth::Unknown
+                }
+            }
+            _ => CfgTruth::Unknown,
+        };
+        return (result, cursor);
+    }
+
+    if name == "test" {
+        return (CfgTruth::False, idx + 1);
+    }
+
+    if tokens.get(idx + 1).is_some_and(|t| t.is_punct('=')) {
+        let val = if name == "feature"
+            && let Some(Token {
+                kind: TokenKind::Str(feature),
+                ..
+            }) = tokens.get(idx + 2)
+            && feature == "__fuzz"
+        {
+            CfgTruth::False
+        } else {
+            CfgTruth::Unknown
+        };
+        return (val, (idx + 3).min(tokens.len()));
+    }
+
+    // Consume balanced `(...)` after any unknown predicate (e.g. `foo(test)`)
+    // so tokens inside cannot leak into an outer `all(...)` / `any(...)`.
+    if tokens.get(idx + 1).is_some_and(|t| t.is_punct('(')) {
+        let close = skip_balanced(tokens, idx + 1, tokens.len(), '(', ')');
+        return (CfgTruth::Unknown, close);
+    }
+
+    (CfgTruth::Unknown, idx + 1)
+}
+
+fn skip_annotated_construct(tokens: &[Token], mut i: usize, end: usize) -> usize {
+    // Skip chained outer attributes (`#[doc(hidden)]`, `#[allow(...)]`, etc.).
+    while i + 1 < end && tokens[i].is_punct('#') && tokens[i + 1].is_punct('[') {
+        i = skip_balanced(tokens, i + 1, end, '[', ']');
+    }
+    if i >= end {
+        return end;
+    }
+
+    // Peek past visibility and item qualifiers to classify the construct.
+    let mut head = i;
+    if head < end && tokens[head].is_keyword("pub") {
+        head += 1;
+        if head < end && tokens[head].is_punct('(') {
+            head = skip_balanced(tokens, head, end, '(', ')');
+        }
+    }
+    let mut saw_extern = false;
+    while head < end {
+        if tokens[head].is_keyword("default")
+            || tokens[head].is_keyword("async")
+            || tokens[head].is_keyword("unsafe")
+        {
+            head += 1;
+            continue;
+        }
+        if tokens[head].is_keyword("extern") {
+            saw_extern = true;
+            head += 1;
+            if head < end && matches!(tokens[head].kind, TokenKind::Str(_)) {
+                head += 1;
+            }
+            continue;
+        }
+        break;
+    }
+
+    #[derive(Clone, Copy)]
+    enum SkipKind {
+        SemicolonItem,
+        BlockOrSemicolonItem,
+        MemberOrStmt,
+    }
+
+    let kind = if head < end {
+        if tokens[head].is_keyword("use")
+            || tokens[head].is_keyword("type")
+            || tokens[head].is_keyword("static")
+            || tokens[head].is_keyword("let")
+            || (saw_extern && tokens[head].is_keyword("crate"))
+        {
+            SkipKind::SemicolonItem
+        } else if tokens[head].is_keyword("const") {
+            let is_const_block_or_fn = tokens.get(head + 1).is_some_and(|t| {
+                t.is_keyword("fn")
+                    || t.is_keyword("unsafe")
+                    || t.is_keyword("extern")
+                    || t.is_punct('{')
+            });
+            if is_const_block_or_fn {
+                SkipKind::BlockOrSemicolonItem
+            } else {
+                SkipKind::SemicolonItem
+            }
+        } else if tokens[head].is_keyword("fn")
+            || tokens[head].is_keyword("mod")
+            || tokens[head].is_keyword("struct")
+            || tokens[head].is_keyword("enum")
+            || tokens[head].is_keyword("union")
+            || tokens[head].is_keyword("trait")
+            || tokens[head].is_keyword("impl")
+            || tokens[head].is_keyword("macro_rules")
+            || tokens[head].is_punct('{')
+        {
+            SkipKind::BlockOrSemicolonItem
+        } else {
+            SkipKind::MemberOrStmt
+        }
+    } else {
+        SkipKind::MemberOrStmt
+    };
+
+    // Generic angle-bracket depth is tracked only for `BlockOrSemicolonItem`,
+    // where `<...>` before the item body is unambiguously generic syntax.
+    let mut angle_depth = 0usize;
+
+    while i < end {
+        // Skip two-character arrows and comparisons (`->`, `=>`, `<=`, `>=`) so
+        // their `<` / `>` characters do not corrupt generic scanning.
+        if (tokens[i].is_punct('-') || tokens[i].is_punct('='))
+            && i + 1 < end
+            && tokens[i + 1].is_punct('>')
+        {
+            i += 2;
+            continue;
+        }
+        if (tokens[i].is_punct('<') || tokens[i].is_punct('>'))
+            && i + 1 < end
+            && tokens[i + 1].is_punct('=')
+        {
+            i += 2;
+            continue;
+        }
+
+        if tokens[i].is_punct('<') {
+            match kind {
+                SkipKind::BlockOrSemicolonItem => {
+                    angle_depth += 1;
+                    i += 1;
+                }
+                SkipKind::MemberOrStmt => {
+                    if let Some(after_generics) = try_skip_type_generics(tokens, i, end) {
+                        i = after_generics;
+                    } else {
+                        i += 1;
+                    }
+                }
+                SkipKind::SemicolonItem => {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if tokens[i].is_punct('>') {
+            if matches!(kind, SkipKind::BlockOrSemicolonItem) {
+                angle_depth = angle_depth.saturating_sub(1);
+            }
+            i += 1;
+            continue;
+        }
+
+        if tokens[i].is_punct('(') {
+            i = skip_balanced(tokens, i, end, '(', ')');
+            continue;
+        }
+        if tokens[i].is_punct('[') {
+            i = skip_balanced(tokens, i, end, '[', ']');
+            continue;
+        }
+        if tokens[i].is_punct('{') {
+            i = skip_balanced(tokens, i, end, '{', '}');
+            match kind {
+                SkipKind::SemicolonItem => continue,
+                SkipKind::BlockOrSemicolonItem => {
+                    if angle_depth > 0 {
+                        // Const-generic expression `{ 1 }` inside `<...>` is not
+                        // the item body.
+                        continue;
+                    }
+                    return i;
+                }
+                SkipKind::MemberOrStmt => {
+                    if i < end && tokens[i].is_keyword("else") {
+                        i += 1;
+                        continue;
+                    }
+                    if i < end && (tokens[i].is_punct(',') || tokens[i].is_punct(';')) {
+                        i += 1;
+                    }
+                    return i;
+                }
+            }
+        }
+        if tokens[i].is_punct(';') {
+            return i + 1;
+        }
+        if matches!(kind, SkipKind::MemberOrStmt) {
+            if tokens[i].is_punct(',') {
+                return i + 1;
+            }
+            if tokens[i].is_punct('}') || tokens[i].is_punct(')') || tokens[i].is_punct(']') {
+                return i;
+            }
+        }
+        i += 1;
+    }
+
+    end
+}
+
+/// Bounded lookahead for generic argument lists `<...>` inside `MemberOrStmt`
+/// (e.g., `HashMap<String, Instant>` or `Box<dyn Fn(u8) -> Instant>`).
+///
+/// Returns `Some(next_idx)` only when a balanced closing `>` exists without
+/// crossing expression/delimiter tokens that cannot appear directly in type
+/// generics, so comparisons like `#[cfg(test)] a < b,` never swallow following
+/// production items.
+fn try_skip_type_generics(tokens: &[Token], start: usize, end: usize) -> Option<usize> {
+    if !tokens.get(start).is_some_and(|t| t.is_punct('<')) {
+        return None;
+    }
+
+    let mut depth = 1usize;
+    let mut cursor = start + 1;
+
+    while cursor < end && depth > 0 {
+        let tok = &tokens[cursor];
+
+        // `->` is valid inside `Fn(...) -> R` trait bounds.
+        if tok.is_punct('-') && cursor + 1 < end && tokens[cursor + 1].is_punct('>') {
+            cursor += 2;
+            continue;
+        }
+
+        // `=>`, `==`, `<=`, `>=` cannot appear directly inside type generics.
+        if cursor + 1 < end {
+            let next = &tokens[cursor + 1];
+            if (tok.is_punct('=') && (next.is_punct('>') || next.is_punct('=')))
+                || ((tok.is_punct('<') || tok.is_punct('>')) && next.is_punct('='))
+            {
+                return None;
+            }
+        }
+
+        // Delimiters, single `:`, and `.` cannot appear directly inside generic arguments.
+        if tok.is_punct(';')
+            || tok.is_punct('}')
+            || tok.is_punct(')')
+            || tok.is_punct(']')
+            || tok.is_punct(':')
+            || tok.is_punct('.')
+        {
+            return None;
+        }
+
+        // Control-flow keywords cannot appear directly inside type generics.
+        if matches!(
+            tok.ident_text(),
+            Some(
+                "if" | "else"
+                    | "match"
+                    | "loop"
+                    | "while"
+                    | "return"
+                    | "break"
+                    | "continue"
+                    | "let"
+            )
+        ) && !matches!(tok.kind, TokenKind::Ident { raw: true, .. })
+        {
+            return None;
+        }
+
+        if tok.is_punct('(') {
+            // Allow tuple types and `Fn`/`FnMut`/`FnOnce`/`fn` signatures, but
+            // reject ordinary function calls `ident(...)` like `a < foo(1)`.
+            if cursor > start + 1
+                && let Some(prev_ident) = tokens[cursor - 1].ident_text()
+                && !matches!(prev_ident, "Fn" | "FnMut" | "FnOnce" | "fn")
+            {
+                return None;
+            }
+            let next = skip_balanced(tokens, cursor, end, '(', ')');
+            if next <= cursor + 1 || !tokens[next - 1].is_punct(')') {
+                return None;
+            }
+            cursor = next;
+            continue;
+        }
+
+        if tok.is_punct('[') {
+            let next = skip_balanced(tokens, cursor, end, '[', ']');
+            if next <= cursor + 1 || !tokens[next - 1].is_punct(']') {
+                return None;
+            }
+            cursor = next;
+            continue;
+        }
+
+        if tok.is_punct('{') {
+            let next = skip_balanced(tokens, cursor, end, '{', '}');
+            if next <= cursor + 1 || !tokens[next - 1].is_punct('}') {
+                return None;
+            }
+            cursor = next;
+            continue;
+        }
+
+        if tok.is_punct('<') {
+            depth += 1;
+            cursor += 1;
+            continue;
+        }
+
+        if tok.is_punct('>') {
+            depth -= 1;
+            cursor += 1;
+            continue;
+        }
+
+        cursor += 1;
+    }
+
+    if depth != 0 {
+        return None;
+    }
+
+    // Reject comparison tails like `a < b, c > d` or `a < b, c > 0` where the
+    // closing `>` is immediately followed by an expression operand rather than
+    // a delimiter or type continuation.
+    if let Some(after) = tokens.get(cursor) {
+        let is_value_operand = matches!(
+            after.kind,
+            TokenKind::Number | TokenKind::Str(_) | TokenKind::Char | TokenKind::Punct('(')
+        ) || (after.ident_text().is_some()
+            && !after.is_keyword("as")
+            && !after.is_keyword("where"));
+        if is_value_operand {
+            return None;
+        }
+    }
+
+    Some(cursor)
+}
+
+fn skip_balanced(tokens: &[Token], start: usize, end: usize, open: char, close: char) -> usize {
+    let mut depth = 1usize;
+    let mut i = start + 1;
+    while i < end && depth > 0 {
+        if tokens[i].is_punct(open) {
+            depth += 1;
+        } else if tokens[i].is_punct(close) {
+            depth -= 1;
+        }
+        i += 1;
+    }
+    i
+}
+
+// ── Leading `#![forbid(unsafe_code)]` check ──────────────────────────────────
+
+fn has_root_forbid_unsafe_code(tokens: &[Token]) -> bool {
+    let mut i = 0usize;
+
+    while i + 2 < tokens.len()
+        && tokens[i].is_punct('#')
+        && tokens[i + 1].is_punct('!')
+        && tokens[i + 2].is_punct('[')
+    {
+        let attr_end = skip_balanced(tokens, i + 2, tokens.len(), '[', ']');
+        if attr_end <= i + 3 || !tokens[attr_end - 1].is_punct(']') {
+            return false;
+        }
+        if is_forbid_unsafe_code_attr(&tokens[i + 3..attr_end - 1]) {
+            return true;
+        }
+        i = attr_end;
+    }
+
+    false
+}
+
+fn is_forbid_unsafe_code_attr(attr_tokens: &[Token]) -> bool {
+    if attr_tokens.len() < 4
+        || !attr_tokens[0].is_keyword("forbid")
+        || !attr_tokens[1].is_punct('(')
+    {
+        return false;
+    }
+    let close = skip_balanced(attr_tokens, 1, attr_tokens.len(), '(', ')');
+    if close <= 2 || !attr_tokens[close - 1].is_punct(')') || close != attr_tokens.len() {
+        return false;
+    }
+
+    attr_tokens[2..close - 1]
+        .split(|tok| tok.is_punct(','))
+        .any(|item| item.len() == 1 && item[0].is_keyword("unsafe_code"))
+}
+
+// ── Production boundary rule scanner ─────────────────────────────────────────
+
+struct ScanContext<'a> {
+    src_root: &'a Path,
+    display_file: &'a str,
+    target: SansIoTarget,
+    scanned_files: &'a BTreeSet<PathBuf>,
+}
+
+#[derive(Debug)]
+struct UsePath {
+    segments: Vec<String>,
+    aliased: bool,
+    line: usize,
+}
+
+fn scan_production_tokens(
+    ctx: &ScanContext<'_>,
+    file_mod_path: &[String],
+    tokens: &[Token],
+    violations: &mut Vec<String>,
+) {
+    let display_file = ctx.display_file;
+    let target = ctx.target;
+    let len = tokens.len();
+
+    let mut mod_stack = file_mod_path.to_vec();
+    let mut brace_pushed_mod: Vec<bool> = Vec::new();
+    let mut pending_inline_mod: Option<String> = None;
+    let mut i = 0usize;
+
+    while i < len {
+        // Track inline `mod name { ... }` nesting for accurate `super::` and
+        // nested external `mod` resolution.
+        if tokens[i].is_punct('{') {
+            if let Some(name) = pending_inline_mod.take() {
+                mod_stack.push(name);
+                brace_pushed_mod.push(true);
+            } else {
+                brace_pushed_mod.push(false);
+            }
+            i += 1;
+            continue;
+        }
+        if tokens[i].is_punct('}') {
+            if brace_pushed_mod.pop() == Some(true) {
+                mod_stack.pop();
+            }
+            i += 1;
+            continue;
+        }
+
+        // Check outer attributes for `#[path = ...]` / `#[cfg_attr(..., path = ...)]`
+        // and Rust 2024 `#[unsafe(...)]` attributes.
+        if tokens[i].is_punct('#') && i + 1 < len && tokens[i + 1].is_punct('[') {
+            let attr_end = skip_balanced(tokens, i + 1, len, '[', ']');
+            if attr_end > i + 2 && tokens[attr_end - 1].is_punct(']') {
+                let inner = &tokens[i + 2..attr_end - 1];
+                if attr_contains_path_override(inner) {
+                    violations.push(format!(
+                        "{display_file}:{}: forbidden `#[path]` attribute in pure Sans-IO module",
+                        tokens[i].line
+                    ));
+                }
+                for tok in inner {
+                    if tok.is_keyword("unsafe") {
+                        violations.push(format!(
+                            "{display_file}:{}: forbidden `unsafe` in pure Sans-IO module",
+                            tok.line
+                        ));
+                    }
+                }
+                i = attr_end;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Check inner `#![...]` attributes for `unsafe(...)` before skipping.
+        if tokens[i].is_punct('#')
+            && i + 2 < len
+            && tokens[i + 1].is_punct('!')
+            && tokens[i + 2].is_punct('[')
+        {
+            let attr_end = skip_balanced(tokens, i + 2, len, '[', ']');
+            if attr_end > i + 3 && tokens[attr_end - 1].is_punct(']') {
+                for tok in &tokens[i + 3..attr_end - 1] {
+                    if tok.is_keyword("unsafe") {
+                        violations.push(format!(
+                            "{display_file}:{}: forbidden `unsafe` in pure Sans-IO module",
+                            tok.line
+                        ));
+                    }
+                }
+                i = attr_end;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Production `mod <ident>;` / inline `mod <ident> { ... }`
+        if tokens[i].is_keyword("mod")
+            && let Some(name_tok) = tokens.get(i + 1)
+            && let Some(mod_name) = name_tok.ident_text()
+        {
+            if tokens.get(i + 2).is_some_and(|t| t.is_punct(';')) {
+                check_external_mod(ctx, &mod_stack, mod_name, name_tok.line, violations);
+                i += 3;
+                continue;
+            }
+            if tokens.get(i + 2).is_some_and(|t| t.is_punct('{')) {
+                pending_inline_mod = Some(mod_name.to_owned());
+                i += 2;
+                continue;
+            }
+        }
+
+        // Parse full `use` statements (including nested grouped trees) while
+        // ignoring Rust 2024 precise capturing `use<'a>`.
+        if tokens[i].is_keyword("use")
+            && tokens.get(i + 1).is_some_and(|next| {
+                matches!(
+                    next.kind,
+                    TokenKind::ColonColon | TokenKind::Ident { .. } | TokenKind::Punct('{')
+                )
+            })
+        {
+            i += 1;
+            let mut paths = Vec::new();
+            parse_use_tree(tokens, &mut i, &[], &mut paths);
+            if tokens.get(i).is_some_and(|t| t.is_punct(';')) {
+                i += 1;
+            }
+            for path in &paths {
+                check_use_path(display_file, &mod_stack, path, target, violations);
+            }
+            continue;
+        }
+
+        // `extern crate <name> [as <alias>]`
+        if tokens[i].is_keyword("extern")
+            && tokens.get(i + 1).is_some_and(|t| t.is_keyword("crate"))
+            && let Some(crate_tok) = tokens.get(i + 2)
+            && let Some(name) = crate_tok.ident_text()
+        {
+            if name == "std" {
+                violations.push(format!(
+                    "{display_file}:{}: forbidden `extern crate std` in pure Sans-IO module",
+                    crate_tok.line
+                ));
+            } else if let Some(reason) = forbidden_crate_reason(name) {
+                violations.push(format!("{display_file}:{}: {reason}", crate_tok.line));
+            }
+            i += 3;
+            continue;
+        }
+
+        // Keyword `unsafe`
+        if tokens[i].is_keyword("unsafe") {
+            violations.push(format!(
+                "{display_file}:{}: forbidden `unsafe` in pure Sans-IO module",
+                tokens[i].line
+            ));
+            i += 1;
+            continue;
+        }
+
+        // In `allow_std_time_types` modules (`core/time.rs`), forbid ANY
+        // `.elapsed()` call and ANY `::now` / `::elapsed` associated call
+        // (covers `<Instant>::now()`, `Self::now()`, type aliases, etc.).
+        if target.allow_std_time_types {
+            if tokens[i].is_punct('.')
+                && tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.ident_text() == Some("elapsed"))
+                && tokens.get(i + 2).is_some_and(|t| t.is_punct('('))
+            {
+                violations.push(format!(
+                    "{display_file}:{}: forbidden ambient clock read `.elapsed()`",
+                    tokens[i + 1].line
+                ));
+                i += 3;
+                continue;
+            }
+            if tokens[i].kind == TokenKind::ColonColon
+                && let Some(member_tok) = tokens.get(i + 1)
+                && let Some(member) = member_tok.ident_text()
+                && matches!(member, "now" | "elapsed")
+            {
+                violations.push(format!(
+                    "{display_file}:{}: forbidden ambient clock call `::{member}`",
+                    member_tok.line
+                ));
+                i += 2;
+                continue;
+            }
+        }
+
+        let Some(ident) = tokens[i].ident_text() else {
+            i += 1;
+            continue;
+        };
+        let line = tokens[i].line;
+
+        // `include!(...)` macro invocation
+        if ident == "include" && tokens.get(i + 1).is_some_and(|t| t.is_punct('!')) {
+            violations.push(format!(
+                "{display_file}:{line}: forbidden `include!` macro in pure Sans-IO module"
+            ));
+            i += 2;
+            continue;
+        }
+
+        match ident {
+            "Instant" => {
+                if has_assoc_member(tokens, i, "now") {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden ambient monotonic clock `Instant::now`"
+                    ));
+                    i += 3;
+                    continue;
+                }
+                if has_assoc_member(tokens, i, "elapsed") {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden ambient monotonic clock `Instant::elapsed`"
+                    ));
+                    i += 3;
+                    continue;
+                }
+                if !target.allow_std_time_types {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden platform clock type `std::time::Instant`"
+                    ));
+                }
+            }
+            "SystemTime" => {
+                if has_assoc_member(tokens, i, "now") {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden ambient wall clock `SystemTime::now`"
+                    ));
+                    i += 3;
+                    continue;
+                }
+                if has_assoc_member(tokens, i, "elapsed") {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden ambient wall clock `SystemTime::elapsed`"
+                    ));
+                    i += 3;
+                    continue;
+                }
+                if !target.allow_std_time_types {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden platform clock type `std::time::SystemTime`"
+                    ));
+                }
+            }
+            "RandomState" => {
+                violations.push(format!(
+                    "{display_file}:{line}: forbidden ambient entropy `RandomState`"
+                ));
+            }
+            "TcpStream" | "TcpListener" | "UdpSocket" | "UnixStream" | "UnixListener"
+            | "UnixDatagram" => {
+                violations.push(format!(
+                    "{display_file}:{line}: forbidden OS socket I/O `{ident}`"
+                ));
+            }
+            "crate" if tokens[i].is_keyword("crate") => {
+                if let Some(member) = assoc_member_ident(tokens, i)
+                    && let Some(reason) = forbidden_crate_module_reason(member)
+                {
+                    violations.push(format!("{display_file}:{line}: {reason}"));
+                    i += 3;
+                    continue;
+                }
+            }
+            "super" if tokens[i].is_keyword("super") => {
+                if tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.kind == TokenKind::ColonColon)
+                {
+                    let (chain, super_prefix_end) = collect_super_path_chain(tokens, i);
+                    let chain_refs: Vec<&str> = chain.iter().map(String::as_str).collect();
+                    if let Some(resolved) = resolve_crate_path(&mod_stack, &chain_refs)
+                        && let Some(first) = resolved.first()
+                        && let Some(reason) = forbidden_crate_module_reason(first)
+                    {
+                        violations.push(format!("{display_file}:{line}: {reason} (via `super::`)"));
+                    }
+                    // Advance only past the leading `super::` segments so tail
+                    // tokens (e.g. `Instant::now`) are still scanned.
+                    i = super_prefix_end;
+                    continue;
+                }
+            }
+            "std" => {
+                if let Some(member) = assoc_member_ident(tokens, i) {
+                    match member {
+                        "fs" => {
+                            violations.push(format!(
+                                "{display_file}:{line}: forbidden filesystem I/O `std::fs`"
+                            ));
+                            i += 3;
+                            continue;
+                        }
+                        "process" => {
+                            violations.push(format!(
+                                "{display_file}:{line}: forbidden process I/O `std::process`"
+                            ));
+                            i += 3;
+                            continue;
+                        }
+                        "env" => {
+                            violations.push(format!(
+                                "{display_file}:{line}: forbidden process environment I/O `std::env`"
+                            ));
+                            i += 3;
+                            continue;
+                        }
+                        "thread" => {
+                            violations.push(format!(
+                                "{display_file}:{line}: forbidden OS threading `std::thread`"
+                            ));
+                            i += 3;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "thread" => {
+                if let Some(member) = assoc_member_ident(tokens, i)
+                    && matches!(member, "sleep" | "spawn")
+                {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden OS threading `thread::{member}`"
+                    ));
+                    i += 3;
+                    continue;
+                }
+            }
+            "io" => {
+                if let Some(member) = assoc_member_ident(tokens, i)
+                    && matches!(member, "stdin" | "stdout" | "stderr")
+                {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden standard stream I/O `io::{member}`"
+                    ));
+                    i += 3;
+                    continue;
+                }
+            }
+            other
+                if tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.kind == TokenKind::ColonColon) =>
+            {
+                if let Some(reason) = forbidden_crate_reason(other) {
+                    violations.push(format!("{display_file}:{line}: {reason}"));
+                }
+            }
+            _ => {}
+        }
+
+        i += 1;
+    }
+}
+
+fn attr_contains_path_override(inner: &[Token]) -> bool {
+    if inner.len() >= 2 && inner[0].is_keyword("path") && inner[1].is_punct('=') {
+        return true;
+    }
+    if inner.len() >= 4 && inner[0].is_keyword("cfg_attr") && inner[1].is_punct('(') {
+        return inner
+            .windows(2)
+            .any(|w| w[0].is_keyword("path") && w[1].is_punct('='));
+    }
+    false
+}
+
+fn check_external_mod(
+    ctx: &ScanContext<'_>,
+    mod_stack: &[String],
+    mod_name: &str,
+    line: usize,
+    violations: &mut Vec<String>,
+) {
+    let as_rs = format!("{mod_name}.rs");
+    if is_skipped_test_or_fuzz_dir(mod_name) || is_skipped_test_or_fuzz_file(&as_rs) {
+        violations.push(format!(
+            "{}:{line}: production `mod {mod_name};` references skipped test/fuzz module name",
+            ctx.display_file
+        ));
+        return;
+    }
+
+    let mut mod_dir = ctx.src_root.to_path_buf();
+    for seg in mod_stack {
+        mod_dir.push(seg);
+    }
+    let file_candidate = mod_dir.join(&as_rs);
+    let dir_candidate = mod_dir.join(mod_name).join("mod.rs");
+
+    if !ctx.scanned_files.contains(&file_candidate) && !ctx.scanned_files.contains(&dir_candidate) {
+        violations.push(format!(
+            "{}:{line}: production `mod {mod_name};` resolves outside scanned Sans-IO files",
+            ctx.display_file
+        ));
+    }
+}
+
+fn collect_super_path_chain(tokens: &[Token], start: usize) -> (Vec<String>, usize) {
+    let mut segments = Vec::new();
+    let mut cursor = start;
+    let mut super_prefix_end = start;
+
+    while let Some(tok) = tokens.get(cursor) {
+        let Some(seg) = tok.ident_text() else {
+            break;
+        };
+        let is_leading_super = seg == "super" && segments.iter().all(|s| s == "super");
+        segments.push(seg.to_owned());
+        cursor += 1;
+        if tokens
+            .get(cursor)
+            .is_some_and(|t| t.kind == TokenKind::ColonColon)
+        {
+            cursor += 1;
+            if is_leading_super {
+                super_prefix_end = cursor;
+            }
+            continue;
+        }
+        break;
+    }
+
+    if super_prefix_end == start {
+        super_prefix_end = start + 1;
+    }
+    (segments, super_prefix_end)
+}
+
+fn resolve_crate_path(module_path: &[String], segments: &[&str]) -> Option<Vec<String>> {
+    match segments.first().copied() {
+        Some("crate") => Some(segments[1..].iter().map(|s| (*s).to_owned()).collect()),
+        Some("super") => {
+            let super_count = segments.iter().take_while(|&&s| s == "super").count();
+            if super_count > module_path.len() {
+                return None;
+            }
+            let mut resolved = module_path[..module_path.len() - super_count].to_vec();
+            for &seg in &segments[super_count..] {
+                if seg != "self" {
+                    resolved.push(seg.to_owned());
+                }
+            }
+            Some(resolved)
+        }
+        _ => None,
+    }
+}
+
+fn assoc_member_ident(tokens: &[Token], idx: usize) -> Option<&str> {
+    tokens
+        .get(idx + 1)
+        .filter(|t| t.kind == TokenKind::ColonColon)?;
+    tokens.get(idx + 2).and_then(Token::ident_text)
+}
+
+fn has_assoc_member(tokens: &[Token], idx: usize, member: &str) -> bool {
+    assoc_member_ident(tokens, idx) == Some(member)
+}
+
+fn parse_use_tree(tokens: &[Token], i: &mut usize, prefix: &[String], out: &mut Vec<UsePath>) {
+    let mut current = prefix.to_vec();
+
+    if prefix.is_empty()
+        && tokens
+            .get(*i)
+            .is_some_and(|t| t.kind == TokenKind::ColonColon)
+    {
+        *i += 1;
+    }
+
+    while let Some(tok) = tokens.get(*i) {
+        if tok.is_punct('{') {
+            *i += 1;
+            while *i < tokens.len() && !tokens[*i].is_punct('}') {
+                let before = *i;
+                parse_use_tree(tokens, i, &current, out);
+                if tokens.get(*i).is_some_and(|t| t.is_punct(',')) {
+                    *i += 1;
+                } else if *i == before {
+                    break;
+                }
+            }
+            if tokens.get(*i).is_some_and(|t| t.is_punct('}')) {
+                *i += 1;
+            }
+            return;
+        }
+        if tok.is_punct('*') {
+            let line = tok.line;
+            *i += 1;
+            current.push("*".to_owned());
+            out.push(UsePath {
+                segments: current,
+                aliased: false,
+                line,
+            });
+            return;
+        }
+        if let Some(seg) = tok.ident_text() {
+            let line = tok.line;
+            let seg = seg.to_owned();
+            *i += 1;
+            if !(seg == "self" && !current.is_empty()) {
+                current.push(seg);
+            }
+            if tokens
+                .get(*i)
+                .is_some_and(|t| t.kind == TokenKind::ColonColon)
+            {
+                *i += 1;
+                continue;
+            }
+            let mut aliased = false;
+            if tokens.get(*i).is_some_and(|t| t.is_keyword("as")) {
+                aliased = true;
+                *i += 1;
+                if *i < tokens.len() {
+                    *i += 1;
+                }
+            }
+            if !current.is_empty() {
+                out.push(UsePath {
+                    segments: current,
+                    aliased,
+                    line,
+                });
+            }
+            return;
+        }
+        break;
+    }
+}
+
+fn check_use_path(
+    display_file: &str,
+    module_path: &[String],
+    path: &UsePath,
+    target: SansIoTarget,
+    violations: &mut Vec<String>,
+) {
+    let segs: Vec<&str> = path.segments.iter().map(String::as_str).collect();
+    let line = path.line;
+
+    if let Some(&first) = segs.first()
+        && let Some(reason) = forbidden_crate_reason(first)
+    {
+        violations.push(format!("{display_file}:{line}: {reason}"));
+        return;
+    }
+
+    // Forbid glob and aliased root imports from `crate` and `super`.
+    if segs == ["crate", "*"] {
+        violations.push(format!(
+            "{display_file}:{line}: forbidden glob import `crate::*`"
+        ));
+        return;
+    }
+    if segs.len() >= 2
+        && segs.last() == Some(&"*")
+        && segs[..segs.len() - 1].iter().all(|&s| s == "super")
+    {
+        violations.push(format!(
+            "{display_file}:{line}: forbidden glob import `{}::*`",
+            segs[..segs.len() - 1].join("::")
+        ));
+        return;
+    }
+    if path.aliased && (segs == ["crate"] || segs.iter().all(|&s| s == "super")) {
+        violations.push(format!(
+            "{display_file}:{line}: forbidden aliased module-root import `{}`",
+            segs.join("::")
+        ));
+        return;
+    }
+
+    // Resolve `crate::...` and `super::...` against this file's crate-relative
+    // module path so relative imports cannot bypass `clock`/`entropy`/`runtime`.
+    if let Some(resolved) = resolve_crate_path(module_path, &segs)
+        && let Some(first) = resolved.first()
+    {
+        if first == "*" {
+            violations.push(format!(
+                "{display_file}:{line}: forbidden glob import of crate root"
+            ));
+            return;
+        }
+        if let Some(reason) = forbidden_crate_module_reason(first) {
+            let suffix = if segs.first() == Some(&"super") {
+                " (via `super::`)"
+            } else {
+                ""
+            };
+            violations.push(format!("{display_file}:{line}: {reason}{suffix}"));
+            return;
+        }
+    }
+
+    if segs.first() == Some(&"core") && segs.len() >= 2 {
+        match segs[1] {
+            "*" => {
+                violations.push(format!(
+                    "{display_file}:{line}: forbidden glob import `core::*`"
+                ));
+                return;
+            }
+            "include" => {
+                violations.push(format!(
+                    "{display_file}:{line}: forbidden `include!` import `core::include`"
+                ));
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    if segs.first() == Some(&"std") {
+        if segs.len() == 1 {
+            if path.aliased {
+                violations.push(format!(
+                    "{display_file}:{line}: forbidden aliased `std` import"
+                ));
+                return;
+            }
+        } else {
+            match segs[1] {
+                "*" => {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden glob import `std::*`"
+                    ));
+                    return;
+                }
+                "include" => {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden `include!` import `std::include`"
+                    ));
+                    return;
+                }
+                "fs" => {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden filesystem I/O `std::fs`"
+                    ));
+                    return;
+                }
+                "process" => {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden process I/O `std::process`"
+                    ));
+                    return;
+                }
+                "env" => {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden process environment I/O `std::env`"
+                    ));
+                    return;
+                }
+                "thread" => {
+                    violations.push(format!(
+                        "{display_file}:{line}: forbidden OS threading `std::thread`"
+                    ));
+                    return;
+                }
+                "io" => {
+                    if segs.get(2) == Some(&"*") {
+                        violations.push(format!(
+                            "{display_file}:{line}: forbidden glob import `std::io::*`"
+                        ));
+                        return;
+                    }
+                    if let Some(&item) = segs.get(2)
+                        && matches!(item, "stdin" | "stdout" | "stderr")
+                    {
+                        violations.push(format!(
+                            "{display_file}:{line}: forbidden standard stream I/O `io::{item}`"
+                        ));
+                        return;
+                    }
+                }
+                "time" => {
+                    if segs.len() == 2 && path.aliased {
+                        violations.push(format!(
+                            "{display_file}:{line}: forbidden aliased `std::time` import"
+                        ));
+                        return;
+                    }
+                    if segs.get(2) == Some(&"*") {
+                        violations.push(format!(
+                            "{display_file}:{line}: forbidden glob import `std::time::*`"
+                        ));
+                        return;
+                    }
+                    if let Some(&item) = segs.get(2)
+                        && matches!(item, "Instant" | "SystemTime")
+                    {
+                        if !target.allow_std_time_types {
+                            violations.push(format!(
+                                "{display_file}:{line}: forbidden platform clock import `std::time::{item}`"
+                            ));
+                        } else if path.aliased {
+                            violations.push(format!(
+                                "{display_file}:{line}: forbidden aliased platform clock import `std::time::{item}`"
+                            ));
+                        }
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for pair in segs.windows(2) {
+        if pair[0] == "thread" && matches!(pair[1], "sleep" | "spawn" | "*") {
+            violations.push(format!(
+                "{display_file}:{line}: forbidden OS threading `thread::{}`",
+                pair[1]
+            ));
+            return;
+        }
+        if pair[0] == "io" && matches!(pair[1], "stdin" | "stdout" | "stderr") {
+            violations.push(format!(
+                "{display_file}:{line}: forbidden standard stream I/O `io::{}`",
+                pair[1]
+            ));
+            return;
+        }
+    }
+
+    for &seg in &segs {
+        match seg {
+            "RandomState" => {
+                violations.push(format!(
+                    "{display_file}:{line}: forbidden ambient entropy `RandomState`"
+                ));
+                return;
+            }
+            "TcpStream" | "TcpListener" | "UdpSocket" | "UnixStream" | "UnixListener"
+            | "UnixDatagram" => {
+                violations.push(format!(
+                    "{display_file}:{line}: forbidden OS socket I/O `{seg}`"
+                ));
+                return;
+            }
+            "Instant" | "SystemTime" if !target.allow_std_time_types => {
+                violations.push(format!(
+                    "{display_file}:{line}: forbidden platform clock import `std::time::{seg}`"
+                ));
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn forbidden_crate_module_reason(module: &str) -> Option<&'static str> {
+    match module {
+        "clock" => Some("forbidden ambient clock module `crate::clock`"),
+        "entropy" => Some("forbidden ambient entropy module `crate::entropy`"),
+        "runtime" => Some("forbidden runtime module `crate::runtime`"),
+        _ => None,
+    }
+}
+
+fn forbidden_crate_reason(name: &str) -> Option<String> {
+    match name {
+        "getrandom" => Some("forbidden ambient entropy `getrandom`".to_owned()),
+        "tokio" => Some("forbidden async runtime `tokio`".to_owned()),
+        other if other.starts_with("tokio_") => Some(format!("forbidden async runtime `{other}`")),
+        "smol" => Some("forbidden async runtime `smol`".to_owned()),
+        "compio" => Some("forbidden async runtime `compio`".to_owned()),
+        other if other.starts_with("compio_") => Some(format!("forbidden async runtime `{other}`")),
+        "async_io" => Some("forbidden async reactor `async_io`".to_owned()),
+        "async_net" => Some("forbidden async networking `async_net`".to_owned()),
+        "wasi" => Some("forbidden WASI I/O crate `wasi`".to_owned()),
+        "blocking" => Some("forbidden blocking threadpool crate `blocking`".to_owned()),
+        "socket2" => Some("forbidden OS socket crate `socket2`".to_owned()),
+        "quinn_udp" => Some("forbidden OS UDP socket crate `quinn_udp`".to_owned()),
+        "rustls_native_certs" => {
+            Some("forbidden OS certificate store crate `rustls_native_certs`".to_owned())
+        }
+        "wasmtime" => Some("forbidden Wasmtime runtime crate `wasmtime`".to_owned()),
+        other if other.starts_with("wasmtime_") => {
+            Some(format!("forbidden Wasmtime runtime crate `{other}`"))
+        }
+        "libc" => Some("forbidden OS/FFI crate `libc`".to_owned()),
+        "windows_sys" => Some("forbidden OS/FFI crate `windows_sys`".to_owned()),
+        "system_configuration" => {
+            Some("forbidden macOS system configuration crate `system_configuration`".to_owned())
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn temp_repo_root(label: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "aioduct-xtask-sans-io-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(AIODUCT_SRC_REL)).unwrap();
+        dir
+    }
+
+    fn write_src(root: &Path, rel: &str, content: &str) {
+        let path = root.join(AIODUCT_SRC_REL).join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn real_repository_passes_sans_io_boundaries() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("xtask lives directly under the workspace root");
+        let summary = check_repo_boundaries(repo_root, REGISTERED_TARGETS)
+            .expect("registered pure Sans-IO modules in repository must pass boundary check");
+        assert_eq!(summary.targets_checked, REGISTERED_TARGETS.len());
+        assert!(summary.files_checked >= REGISTERED_TARGETS.len());
+    }
+
+    #[test]
+    fn catches_missing_forbid_unsafe_code_and_rejects_macro_or_nested_forbid() {
+        let root = temp_repo_root("missing-forbid");
+        write_src(
+            &root,
+            "commented.rs",
+            "// #![forbid(unsafe_code)]\npub fn ok() -> usize { 1 }\n",
+        );
+        write_src(
+            &root,
+            "nested/mod.rs",
+            "mod child { #![forbid(unsafe_code)] }\npub fn ok() -> usize { 1 }\n",
+        );
+        write_src(
+            &root,
+            "macro_spoof.rs",
+            "const FAKE: &str = stringify!(#![forbid(unsafe_code)]);\npub fn ok() -> usize { 1 }\n",
+        );
+        write_src(
+            &root,
+            "scoped_lint.rs",
+            "#![forbid(foo::unsafe_code)]\npub fn ok() -> usize { 1 }\n",
+        );
+
+        let targets = [
+            SansIoTarget::strict("commented.rs"),
+            SansIoTarget::strict("nested"),
+            SansIoTarget::strict("macro_spoof.rs"),
+            SansIoTarget::strict("scoped_lint.rs"),
+        ];
+        let err = check_repo_boundaries(&root, &targets).unwrap_err();
+        for rel in [
+            "commented.rs",
+            "nested/mod.rs",
+            "macro_spoof.rs",
+            "scoped_lint.rs",
+        ] {
+            assert!(
+                err.contains(&format!(
+                    "crates/aioduct/src/{rel}:1: missing leading root `#![forbid(unsafe_code)]` attribute"
+                )),
+                "missing error for `{rel}` in:\n{err}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn accepts_multi_lint_and_trailing_comma_root_forbid_unsafe_code() {
+        let root = temp_repo_root("multi-lint-forbid");
+        write_src(
+            &root,
+            "multi.rs",
+            "#![allow(dead_code)]\n#![forbid(missing_docs, clippy::unwrap_used, unsafe_code,)]\npub fn ok() -> usize { 1 }\n",
+        );
+        write_src(
+            &root,
+            "trailing.rs",
+            "#![forbid(unsafe_code,)]\npub fn ok() -> usize { 1 }\n",
+        );
+
+        let targets = [
+            SansIoTarget::strict("multi.rs"),
+            SansIoTarget::strict("trailing.rs"),
+        ];
+        let summary = check_repo_boundaries(&root, &targets).unwrap();
+        assert_eq!(summary.targets_checked, 2);
+        assert_eq!(summary.files_checked, 2);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macro_argument_inner_cfg_test_cannot_silence_following_production_code() {
+        let root = temp_repo_root("macro-inner-cfg");
+        write_src(
+            &root,
+            "macro_bypass.rs",
+            "\
+#![forbid(unsafe_code)]
+
+const S1: &str = stringify!(#![cfg(test)]);
+
+fn f() {
+    let _ = stringify!(#![cfg(test)]);
+    let _ = stringify! { #![cfg(test)] Instant::now() };
+    let _ = std::time::Instant::now();
+}
+",
+        );
+
+        let targets = [SansIoTarget::strict("macro_bypass.rs")];
+        let err = check_repo_boundaries(&root, &targets).unwrap_err();
+        assert!(
+            err.contains("macro_bypass.rs:7: forbidden ambient monotonic clock `Instant::now`"),
+            "{err}"
+        );
+        assert!(
+            err.contains("macro_bypass.rs:8: forbidden ambient monotonic clock `Instant::now`"),
+            "{err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cfg_test_on_crate_path_and_const_block_does_not_swallow_production_code() {
+        let root = temp_repo_root("crate-and-const-block");
+        write_src(
+            &root,
+            "no_swallow.rs",
+            "\
+#![forbid(unsafe_code)]
+
+#[cfg(test)]
+crate::some_macro! {
+    let _ = Instant::now();
+}
+
+fn after_crate_macro() {
+    let _ = tokio::runtime::Runtime::new();
+}
+
+fn const_block_case() {
+    #[cfg(test)]
+    const {
+        let _ = Instant::now();
+    }
+    let _ = std::fs::read(\"secret\");
+}
+",
+        );
+
+        let targets = [SansIoTarget::strict("no_swallow.rs")];
+        let err = check_repo_boundaries(&root, &targets).unwrap_err();
+        assert!(
+            err.contains("no_swallow.rs:9: forbidden async runtime `tokio`"),
+            "{err}"
+        );
+        assert!(
+            err.contains("no_swallow.rs:17: forbidden filesystem I/O `std::fs`"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("Instant::now"),
+            "#[cfg(test)] constructs should be skipped:\n{err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn handles_unclosed_attributes_at_eof_without_panicking() {
+        let root = temp_repo_root("unclosed-eof");
+        for (name, content) in [
+            ("unclosed_inner.rs", "#!["),
+            ("unclosed_outer.rs", "#["),
+            ("unclosed_inner_cfg.rs", "#![cfg("),
+            ("unclosed_outer_cfg.rs", "#[cfg("),
+            ("unclosed_forbid.rs", "#![forbid(unsafe_code"),
+        ] {
+            write_src(&root, name, content);
+            let targets = [SansIoTarget::strict(name)];
+            let err = check_repo_boundaries(&root, &targets).unwrap_err();
+            assert!(
+                err.contains("missing leading root `#![forbid(unsafe_code)]`"),
+                "{err}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catches_super_relative_paths_resolving_to_clock_entropy_or_runtime() {
+        let root = temp_repo_root("super-paths");
+        write_src(
+            &root,
+            "leaf.rs",
+            "\
+#![forbid(unsafe_code)]
+
+use super::clock::MonoClock;
+use super::entropy::random_u64;
+use super::runtime::RuntimePoll;
+
+fn exprs() {
+    let _ = super::clock::MonoClock::system();
+    let _ = super::runtime::fake::FakeRuntime::new();
+}
+",
+        );
+        write_src(
+            &root,
+            "nested/deep.rs",
+            "\
+#![forbid(unsafe_code)]
+
+use super::super::clock::MonoClock;
+
+mod inner {
+    use super::super::super::entropy::random_u64;
+    fn f() {
+        let _ = super::super::super::runtime::RuntimePoll;
+    }
+}
+",
+        );
+        write_src(
+            &root,
+            "core/sibling.rs",
+            "\
+#![forbid(unsafe_code)]
+
+// Resolves to `crate::core::entropy`, NOT `crate::entropy` — must pass.
+use super::entropy::SplitMix64;
+pub fn ok() -> SplitMix64 { SplitMix64::new(0) }
+",
+        );
+
+        let err = check_repo_boundaries(
+            &root,
+            &[
+                SansIoTarget::strict("leaf.rs"),
+                SansIoTarget::strict("nested/deep.rs"),
+            ],
+        )
+        .unwrap_err();
+        for expected in [
+            "leaf.rs:3: forbidden ambient clock module `crate::clock` (via `super::`)",
+            "leaf.rs:4: forbidden ambient entropy module `crate::entropy` (via `super::`)",
+            "leaf.rs:5: forbidden runtime module `crate::runtime` (via `super::`)",
+            "leaf.rs:8: forbidden ambient clock module `crate::clock` (via `super::`)",
+            "leaf.rs:9: forbidden runtime module `crate::runtime` (via `super::`)",
+            "nested/deep.rs:3: forbidden ambient clock module `crate::clock` (via `super::`)",
+            "nested/deep.rs:6: forbidden ambient entropy module `crate::entropy` (via `super::`)",
+            "nested/deep.rs:8: forbidden runtime module `crate::runtime` (via `super::`)",
+        ] {
+            assert!(err.contains(expected), "missing `{expected}` in:\n{err}");
+        }
+
+        let ok = check_repo_boundaries(&root, &[SansIoTarget::strict("core/sibling.rs")]).unwrap();
+        assert_eq!(ok.files_checked, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catches_std_thread_aliasing_and_glob_import_bypasses() {
+        let root = temp_repo_root("alias-glob");
+        write_src(
+            &root,
+            "bypass.rs",
+            "\
+#![forbid(unsafe_code)]
+
+extern crate std as s_ext;
+use std as s;
+use std::{self as s2};
+use std::*;
+use std::thread;
+use std::thread::*;
+use std::io::*;
+use crate::*;
+use super::*;
+
+fn f() {
+    let _ = std::thread::current();
+    let _ = thread::spawn(|| {});
+}
+",
+        );
+
+        let err = check_repo_boundaries(&root, &[SansIoTarget::strict("bypass.rs")]).unwrap_err();
+        for expected in [
+            "bypass.rs:3: forbidden `extern crate std`",
+            "bypass.rs:4: forbidden aliased `std` import",
+            "bypass.rs:5: forbidden aliased `std` import",
+            "bypass.rs:6: forbidden glob import `std::*`",
+            "bypass.rs:7: forbidden OS threading `std::thread`",
+            "bypass.rs:8: forbidden OS threading `std::thread`",
+            "bypass.rs:9: forbidden glob import `std::io::*`",
+            "bypass.rs:10: forbidden glob import `crate::*`",
+            "bypass.rs:11: forbidden glob import `super::*`",
+            "bypass.rs:14: forbidden OS threading `std::thread`",
+            "bypass.rs:15: forbidden OS threading `thread::spawn`",
+        ] {
+            assert!(err.contains(expected), "missing `{expected}` in:\n{err}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scoped_time_exception_catches_ufcs_aliases_self_now_and_time_module_alias() {
+        let root = temp_repo_root("time-exception");
+        write_src(
+            &root,
+            "core/time.rs",
+            "\
+#![forbid(unsafe_code)]
+
+use std::time::{Duration, Instant, SystemTime};
+
+pub(crate) fn convert(a: Instant, b: Instant, s: SystemTime) -> (Duration, SystemTime) {
+    (a.saturating_duration_since(b), s)
+}
+",
+        );
+
+        let targets = [SansIoTarget::allowing_std_time_types("core/time.rs")];
+        let summary = check_repo_boundaries(&root, &targets).unwrap();
+        assert_eq!(summary.targets_checked, 1);
+        assert_eq!(summary.files_checked, 1);
+
+        write_src(
+            &root,
+            "core/time.rs",
+            "\
+#![forbid(unsafe_code)]
+
+use std::time as t;
+use std::time::{self as t2, Duration, Instant as MyClock, SystemTime};
+
+type I = Instant;
+
+struct S;
+impl S {
+    fn bad(a: MyClock) {
+        let _ = Instant::now();
+        let _ = SystemTime::now();
+        let _ = <Instant>::now();
+        let _ = I::now();
+        let _ = Self::now();
+        let _ = a.elapsed();
+        let _ = Instant::elapsed(&a);
+        let _ = <SystemTime>::elapsed(&SystemTime::UNIX_EPOCH);
+    }
+}
+",
+        );
+        let err = check_repo_boundaries(&root, &targets).unwrap_err();
+        for expected in [
+            "core/time.rs:3: forbidden aliased `std::time` import",
+            "core/time.rs:4: forbidden aliased `std::time` import",
+            "core/time.rs:4: forbidden aliased platform clock import `std::time::Instant`",
+            "core/time.rs:11: forbidden ambient monotonic clock `Instant::now`",
+            "core/time.rs:12: forbidden ambient wall clock `SystemTime::now`",
+            "core/time.rs:13: forbidden ambient clock call `::now`",
+            "core/time.rs:14: forbidden ambient clock call `::now`",
+            "core/time.rs:15: forbidden ambient clock call `::now`",
+            "core/time.rs:16: forbidden ambient clock read `.elapsed()`",
+            "core/time.rs:17: forbidden ambient monotonic clock `Instant::elapsed`",
+            "core/time.rs:18: forbidden ambient clock call `::elapsed`",
+        ] {
+            assert!(err.contains(expected), "missing `{expected}` in:\n{err}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catches_path_attribute_include_macro_and_unscanned_or_test_named_external_mod() {
+        let root = temp_repo_root("mod-path-include");
+        write_src(
+            &root,
+            "single.rs",
+            "\
+#![forbid(unsafe_code)]
+
+#[path = \"../clock/coarse.rs\"]
+mod sneaky;
+
+#[cfg_attr(unix, path = \"../clock/coarse.rs\")]
+mod sneaky_cfg;
+
+mod unscanned_child;
+
+fn bad() {
+    include!(\"../clock/coarse.rs\");
+}
+",
+        );
+        write_src(
+            &root,
+            "dirmod/mod.rs",
+            "\
+#![forbid(unsafe_code)]
+
+mod tests;
+mod extra_tests;
+mod fuzz_harness;
+",
+        );
+
+        let err = check_repo_boundaries(
+            &root,
+            &[
+                SansIoTarget::strict("single.rs"),
+                SansIoTarget::strict("dirmod"),
+            ],
+        )
+        .unwrap_err();
+        for expected in [
+            "single.rs:3: forbidden `#[path]` attribute",
+            "single.rs:4: production `mod sneaky;` resolves outside scanned Sans-IO files",
+            "single.rs:6: forbidden `#[path]` attribute",
+            "single.rs:9: production `mod unscanned_child;` resolves outside scanned Sans-IO files",
+            "single.rs:12: forbidden `include!` macro",
+            "dirmod/mod.rs:3: production `mod tests;` references skipped test/fuzz module name",
+            "dirmod/mod.rs:4: production `mod extra_tests;` references skipped test/fuzz module name",
+            "dirmod/mod.rs:5: production `mod fuzz_harness;` references skipped test/fuzz module name",
+        ] {
+            assert!(err.contains(expected), "missing `{expected}` in:\n{err}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catches_flat_and_grouped_forbidden_imports_and_calls() {
+        let root = temp_repo_root("forbidden-imports");
+        write_src(
+            &root,
+            "bad.rs",
+            "\
+#![forbid(unsafe_code)]
+
+use std::collections::hash_map::RandomState;
+use std::time::{Duration, Instant};
+use std::time::{self, SystemTime as Wall};
+use std::{fs::File, net::{IpAddr, TcpStream, UdpSocket}, process::Command, thread::sleep};
+use crate::{clock::MonoClock, entropy::random_u64, runtime::RuntimePoll};
+use tokio::task::spawn;
+use smol::Timer;
+use compio_runtime::Runtime;
+use async_io::Timer as AsyncIoTimer;
+use async_net::TcpListener;
+use getrandom::fill;
+
+fn bad_calls() {
+    let _ = Instant::now();
+    let _ = SystemTime::now();
+    let _ = crate::clock::MonoClock::system();
+    let _ = tokio::runtime::Runtime::new();
+    let _ = std::fs::read(\"x\");
+    let _ = std::process::Command::new(\"x\");
+    std::thread::sleep(Duration::from_secs(1));
+    unsafe {}
+}
+",
+        );
+
+        let err = check_repo_boundaries(&root, &[SansIoTarget::strict("bad.rs")]).unwrap_err();
+        for expected in [
+            "bad.rs:3: forbidden ambient entropy `RandomState`",
+            "bad.rs:4: forbidden platform clock import `std::time::Instant`",
+            "bad.rs:5: forbidden platform clock import `std::time::SystemTime`",
+            "bad.rs:6: forbidden filesystem I/O `std::fs`",
+            "bad.rs:6: forbidden OS socket I/O `TcpStream`",
+            "bad.rs:6: forbidden OS socket I/O `UdpSocket`",
+            "bad.rs:6: forbidden process I/O `std::process`",
+            "bad.rs:6: forbidden OS threading `std::thread`",
+            "bad.rs:7: forbidden ambient clock module `crate::clock`",
+            "bad.rs:7: forbidden ambient entropy module `crate::entropy`",
+            "bad.rs:7: forbidden runtime module `crate::runtime`",
+            "bad.rs:8: forbidden async runtime `tokio`",
+            "bad.rs:9: forbidden async runtime `smol`",
+            "bad.rs:10: forbidden async runtime `compio_runtime`",
+            "bad.rs:11: forbidden async reactor `async_io`",
+            "bad.rs:12: forbidden async networking `async_net`",
+            "bad.rs:13: forbidden ambient entropy `getrandom`",
+            "bad.rs:16: forbidden ambient monotonic clock `Instant::now`",
+            "bad.rs:17: forbidden ambient wall clock `SystemTime::now`",
+            "bad.rs:18: forbidden ambient clock module `crate::clock`",
+            "bad.rs:19: forbidden async runtime `tokio`",
+            "bad.rs:20: forbidden filesystem I/O `std::fs`",
+            "bad.rs:21: forbidden process I/O `std::process`",
+            "bad.rs:22: forbidden OS threading `std::thread`",
+            "bad.rs:23: forbidden `unsafe` in pure Sans-IO module",
+        ] {
+            assert!(err.contains(expected), "missing `{expected}` in:\n{err}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catches_extended_os_io_env_unix_sockets_stdio_and_runtime_crates() {
+        let root = temp_repo_root("extended-bans");
+        write_src(
+            &root,
+            "bad.rs",
+            "\
+#![forbid(unsafe_code)]
+
+use std::env::var;
+use std::io::{stdin, stdout, stderr};
+use std::os::unix::net::{UnixStream, UnixListener, UnixDatagram};
+use wasi::http;
+use blocking::unblock;
+use socket2::Socket;
+use quinn_udp::UdpSocketState;
+use rustls_native_certs::load_native_certs;
+use wasmtime::Engine;
+use wasmtime_wasi::WasiCtx;
+use tokio_util::sync::CancellationToken;
+use libc::c_int;
+use windows_sys::Win32;
+use system_configuration::core_foundation;
+
+fn bad_calls() {
+    let _ = std::env::args();
+    let _ = std::io::stdin();
+    let _ = io::stdout();
+    let _ = io::stderr();
+    let _ = UnixStream::connect(\"/tmp/s\");
+    let _ = blocking::unblock(|| {});
+    let _ = libc::getpid();
+}
+",
+        );
+
+        let err = check_repo_boundaries(&root, &[SansIoTarget::strict("bad.rs")]).unwrap_err();
+        for expected in [
+            "bad.rs:3: forbidden process environment I/O `std::env`",
+            "bad.rs:4: forbidden standard stream I/O `io::stdin`",
+            "bad.rs:4: forbidden standard stream I/O `io::stdout`",
+            "bad.rs:4: forbidden standard stream I/O `io::stderr`",
+            "bad.rs:5: forbidden OS socket I/O `UnixStream`",
+            "bad.rs:5: forbidden OS socket I/O `UnixListener`",
+            "bad.rs:5: forbidden OS socket I/O `UnixDatagram`",
+            "bad.rs:6: forbidden WASI I/O crate `wasi`",
+            "bad.rs:7: forbidden blocking threadpool crate `blocking`",
+            "bad.rs:8: forbidden OS socket crate `socket2`",
+            "bad.rs:9: forbidden OS UDP socket crate `quinn_udp`",
+            "bad.rs:10: forbidden OS certificate store crate `rustls_native_certs`",
+            "bad.rs:11: forbidden Wasmtime runtime crate `wasmtime`",
+            "bad.rs:12: forbidden Wasmtime runtime crate `wasmtime_wasi`",
+            "bad.rs:13: forbidden async runtime `tokio_util`",
+            "bad.rs:14: forbidden OS/FFI crate `libc`",
+            "bad.rs:15: forbidden OS/FFI crate `windows_sys`",
+            "bad.rs:16: forbidden macOS system configuration crate `system_configuration`",
+            "bad.rs:19: forbidden process environment I/O `std::env`",
+            "bad.rs:20: forbidden standard stream I/O `io::stdin`",
+            "bad.rs:21: forbidden standard stream I/O `io::stdout`",
+            "bad.rs:22: forbidden standard stream I/O `io::stderr`",
+            "bad.rs:23: forbidden OS socket I/O `UnixStream`",
+            "bad.rs:24: forbidden blocking threadpool crate `blocking`",
+            "bad.rs:25: forbidden OS/FFI crate `libc`",
+        ] {
+            assert!(err.contains(expected), "missing `{expected}` in:\n{err}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn handles_complex_cfg_test_generics_let_else_and_if_else_chains() {
+        let root = temp_repo_root("complex-cfg-test");
+        write_src(
+            &root,
+            "complex.rs",
+            "\
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+
+struct S {
+    #[cfg(test)]
+    map: HashMap<String, Instant>,
+    #[cfg(test)]
+    arr: [u8; { 1 }],
+    ok: usize,
+}
+
+#[cfg(test)]
+fn const_generic<const N: usize = { 1 }>() -> Result<HashMap<String, Instant>, ()> {
+    let _ = Instant::now();
+    Ok(HashMap::new())
+}
+
+#[cfg(test)]
+impl Trait<{ 1 }> for S {
+    fn run() {
+        let _ = Instant::now();
+    }
+}
+
+pub fn f(cond: bool, opt: Option<usize>) -> usize {
+    #[cfg(test)]
+    let x = {
+        let _ = Instant::now();
+        1
+    };
+
+    #[cfg(test)]
+    let Some(_v) = opt else {
+        let _ = SystemTime::now();
+        return 0;
+    };
+
+    #[cfg(test)]
+    if cond && 1 < 2 {
+        let _ = Instant::now();
+    } else if 2 < 3 {
+        let _ = SystemTime::now();
+    } else {
+        let _ = tokio::runtime::Runtime::new();
+    }
+
+    let _ = (cond, opt);
+    1
+}
+",
+        );
+
+        let summary = check_repo_boundaries(&root, &[SansIoTarget::strict("complex.rs")]).unwrap();
+        assert_eq!(summary.files_checked, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn handles_raw_lifetimes_numeric_literals_fuzz_dirs_and_unknown_cfg_predicates() {
+        let root = temp_repo_root("lexer-and-cfg-edge-cases");
+        write_src(
+            &root,
+            "edge/mod.rs",
+            "\
+#![forbid(unsafe_code)]
+
+pub fn lifetimes_and_numbers<'r#unsafe, 'r#tokio>(x: &'r#unsafe [u8]) -> usize {
+    let _a = 0xdead_beef_u64;
+    let _b = 1_000usize;
+    let _c = 1.5e-3f64;
+    let _d = 0..10;
+    let _e = 123unsafe;
+    x.len()
+}
+
+#[cfg(all(foo(test), unix))]
+fn unknown_cfg_predicate_not_skipped() {
+    let _ = std::time::Instant::now();
+}
+",
+        );
+        write_src(
+            &root,
+            "edge/my_fuzz_harness/support.rs",
+            "use std::time::Instant;\nfn f() { let _ = Instant::now(); }\n",
+        );
+
+        let err = check_repo_boundaries(&root, &[SansIoTarget::strict("edge")]).unwrap_err();
+        assert!(
+            err.contains("edge/mod.rs:14: forbidden ambient monotonic clock `Instant::now`"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("unsafe"),
+            "raw lifetime `'r#unsafe` or numeric suffix `123unsafe` false-positived:\n{err}"
+        );
+        assert!(
+            !err.contains("my_fuzz_harness"),
+            "fuzz_harness subdir should be skipped:\n{err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_duplicate_and_overlapping_registry_targets() {
+        let root = temp_repo_root("registry-overlap");
+        write_src(&root, "dir/mod.rs", "#![forbid(unsafe_code)]\nmod sub;\n");
+        write_src(&root, "dir/sub.rs", "#![forbid(unsafe_code)]\n");
+
+        let targets = [
+            SansIoTarget::strict("dir"),
+            SansIoTarget::strict("dir"),
+            SansIoTarget::strict("dir/sub.rs"),
+        ];
+        let err = check_repo_boundaries(&root, &targets).unwrap_err();
+        assert!(
+            err.contains("crates/aioduct/src/dir:1: duplicate registered Sans-IO target"),
+            "{err}"
+        );
+        assert!(
+            err.contains(
+                "crates/aioduct/src/dir/sub.rs:1: registered Sans-IO target overlaps directory target `dir`"
+            ),
+            "{err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catches_stale_paths_and_missing_mod_rs() {
+        let root = temp_repo_root("stale-paths");
+        fs::create_dir_all(root.join(AIODUCT_SRC_REL).join("empty_dir")).unwrap();
+
+        let targets = [
+            SansIoTarget::strict("missing.rs"),
+            SansIoTarget::strict("missing_dir"),
+            SansIoTarget::strict("empty_dir"),
+        ];
+        let err = check_repo_boundaries(&root, &targets).unwrap_err();
+        assert!(
+            err.contains("missing.rs:1: registered Sans-IO file does not exist"),
+            "{err}"
+        );
+        assert!(
+            err.contains("missing_dir:1: registered Sans-IO directory does not exist"),
+            "{err}"
+        );
+        assert!(
+            err.contains("empty_dir/mod.rs:1: registered Sans-IO directory is missing `mod.rs`"),
+            "{err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignores_comments_strings_char_literals_cfg_test_fuzz_and_test_files() {
+        let root = temp_repo_root("no-false-positives");
+        write_src(
+            &root,
+            "clean/mod.rs",
+            r####"//! Docs mentioning Instant::now(), tokio::spawn, crate::clock::MonoClock, unsafe.
+
+#![forbid(unsafe_code)]
+
+/* outer comment
+   /* nested block comment:
+      use std::time::Instant;
+      use tokio::net::TcpStream;
+   */
+   still inside block comment: SystemTime::now() RandomState getrandom::fill
+*/
+
+#[cfg(any(test, feature = "__fuzz"))]
+use std::time::SystemTime;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use std::time::Instant;
+
+struct Holder<'a> {
+    data: &'a [u8],
+    #[cfg(test)]
+    debug_clock: Instant,
+}
+
+pub fn clean_iter<'a>(h: &'a Holder<'a>) -> impl Iterator<Item = &'a u8> + use<'a> {
+    let _s1 = "Instant::now() \"tokio::spawn\" crate::clock::MonoClock";
+    let _s2 = r#"std::time::SystemTime RandomState unsafe {}"#;
+    let _s3 = br##"compio::runtime::Runtime std::fs::read"##;
+    let _c1 = '"';
+    let _c2 = '\'';
+    let _c3 = b'\'';
+    let _c4 = '/';
+    h.data.iter()
+}
+
+#[cfg(any(test, feature = "__fuzz"))]
+fn test_or_fuzz_helper() {
+    let _ = SystemTime::now();
+}
+
+#[cfg(feature = "__fuzz")]
+#[doc(hidden)]
+pub(crate) mod fuzz_harness {
+    use std::time::SystemTime;
+    pub fn run() {
+        let _ = SystemTime::now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+    use tokio::runtime::Runtime;
+
+    #[test]
+    fn smoke() {
+        let _ = Instant::now();
+        let _ = Runtime::new();
+    }
+}
+"####,
+        );
+        write_src(
+            &root,
+            "clean/tests.rs",
+            "use std::time::Instant;\nfn t() { let _ = Instant::now(); }\n",
+        );
+        write_src(&root, "clean/foo_tests.rs", "use tokio::net::TcpStream;\n");
+        write_src(
+            &root,
+            "clean/tests/helper.rs",
+            "use crate::clock::MonoClock;\n",
+        );
+        write_src(
+            &root,
+            "clean/fuzz_harness.rs",
+            "use std::time::SystemTime;\n",
+        );
+
+        let targets = [SansIoTarget::strict("clean")];
+        let summary = check_repo_boundaries(&root, &targets).unwrap();
+        assert_eq!(summary.targets_checked, 1);
+        assert_eq!(summary.files_checked, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn does_not_skip_cfg_that_can_be_active_in_production() {
+        let root = temp_repo_root("prod-cfg");
+        write_src(
+            &root,
+            "prod_cfg.rs",
+            "\
+#![forbid(unsafe_code)]
+
+#[cfg(any(test, feature = \"tokio\"))]
+use tokio::net::TcpStream;
+
+#[cfg(not(test))]
+fn prod_only() {
+    let _ = std::time::Instant::now();
+}
+",
+        );
+
+        let targets = [SansIoTarget::strict("prod_cfg.rs")];
+        let err = check_repo_boundaries(&root, &targets).unwrap_err();
+        assert!(
+            err.contains("prod_cfg.rs:4: forbidden async runtime `tokio`"),
+            "{err}"
+        );
+        assert!(
+            err.contains("prod_cfg.rs:8: forbidden ambient monotonic clock `Instant::now`"),
+            "{err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scopes_inner_cfg_test_to_enclosing_module_block() {
+        let root = temp_repo_root("inner-cfg-block");
+        write_src(
+            &root,
+            "mixed.rs",
+            "\
+#![forbid(unsafe_code)]
+
+use std::time::*;
+extern crate tokio;
+
+#[cfg(test)]
+const TEST_ONLY_BLOCK_INIT: usize = {
+    let _ = Instant::now();
+    1
+};
+
+mod inner_tests {
+    #![cfg(test)]
+    use crate::clock::MonoClock;
+    fn ignored() {
+        let _ = MonoClock::system();
+    }
+}
+
+fn after_inner_tests() {
+    let _ = crate::entropy::random_u64();
+}
+",
+        );
+
+        let targets = [SansIoTarget::strict("mixed.rs")];
+        let err = check_repo_boundaries(&root, &targets).unwrap_err();
+        assert!(
+            err.contains("mixed.rs:3: forbidden glob import `std::time::*`"),
+            "{err}"
+        );
+        assert!(
+            err.contains("mixed.rs:4: forbidden async runtime `tokio`"),
+            "{err}"
+        );
+        assert!(
+            err.contains("mixed.rs:21: forbidden ambient entropy module `crate::entropy`"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("MonoClock"),
+            "inner #![cfg(test)] leaked:\n{err}"
+        );
+        assert!(
+            !err.contains("Instant::now"),
+            "#[cfg(test)] const block leaked:\n{err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cfg_test_comparison_does_not_swallow_following_items_while_preserving_type_generics() {
+        let root = temp_repo_root("bounded-generics");
+        write_src(
+            &root,
+            "bounded.rs",
+            "\
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+
+struct Holder {
+    #[cfg(test)]
+    map: HashMap<String, Instant>,
+    #[cfg(test)]
+    callback: Box<dyn Fn(u8) -> Instant>,
+    ok: usize,
+}
+
+fn comparisons(a: usize, b: usize, c: usize, d: usize) {
+    let _tup = (
+        #[cfg(test)]
+        a < b,
+        Instant::now(),
+    );
+    let _tup2 = (
+        #[cfg(test)]
+        a < b,
+        c > d,
+        SystemTime::now(),
+    );
+    let _arr = [
+        #[cfg(test)]
+        a < b,
+        tokio::runtime::Runtime::new(),
+    ];
+    let _lit = S {
+        #[cfg(test)]
+        flag: a < b,
+        bad: std::fs::read(\"secret\"),
+    };
+    let _m = match a {
+        #[cfg(test)]
+        _ if a < b => 1,
+        _ => std::process::Command::new(\"sh\"),
+    };
+    let _ = (a, b, c, d);
+}
+",
+        );
+
+        let err = check_repo_boundaries(&root, &[SansIoTarget::strict("bounded.rs")]).unwrap_err();
+        for expected in [
+            "bounded.rs:17: forbidden ambient monotonic clock `Instant::now`",
+            "bounded.rs:23: forbidden ambient wall clock `SystemTime::now`",
+            "bounded.rs:28: forbidden async runtime `tokio`",
+            "bounded.rs:33: forbidden filesystem I/O `std::fs`",
+            "bounded.rs:38: forbidden process I/O `std::process`",
+        ] {
+            assert!(err.contains(expected), "missing `{expected}` in:\n{err}");
+        }
+        assert!(
+            !err.contains("bounded.rs:7") && !err.contains("bounded.rs:9"),
+            "#[cfg(test)] generic fields caused false positive:\n{err}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catches_rust_2024_unsafe_attributes_and_aliased_include_imports() {
+        let root = temp_repo_root("unsafe-attr-and-include-import");
+        write_src(
+            &root,
+            "attrs_and_include.rs",
+            "\
+#![forbid(unsafe_code)]
+
+use core::include as inc;
+use std::include as inc2;
+use core::*;
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn bad_sym() {}
+
+#[cfg_attr(unix, unsafe(export_name = \"sneaky\"))]
+pub fn bad_cfg_attr() {}
+",
+        );
+
+        let err = check_repo_boundaries(&root, &[SansIoTarget::strict("attrs_and_include.rs")])
+            .unwrap_err();
+        for expected in [
+            "attrs_and_include.rs:3: forbidden `include!` import `core::include`",
+            "attrs_and_include.rs:4: forbidden `include!` import `std::include`",
+            "attrs_and_include.rs:5: forbidden glob import `core::*`",
+            "attrs_and_include.rs:7: forbidden `unsafe` in pure Sans-IO module",
+            "attrs_and_include.rs:10: forbidden `unsafe` in pure Sans-IO module",
+        ] {
+            assert!(err.contains(expected), "missing `{expected}` in:\n{err}");
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

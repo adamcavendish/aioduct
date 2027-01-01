@@ -1,6 +1,7 @@
 mod docs_links;
 mod feature_docs;
 mod fuzz;
+mod sans_io_boundaries;
 mod test_matrix;
 
 use std::env;
@@ -61,6 +62,7 @@ fn main() -> ExitCode {
         "check-test-matrix" => test_matrix::run(args),
         "check-docs-links" => docs_links::run(args),
         "check-feature-docs" => feature_docs::run(args),
+        "check-sans-io-boundaries" => sans_io_boundaries::run(args),
         "fuzz" => fuzz::run(args),
         "-h" | "--help" | "help" => {
             print_usage();
@@ -88,10 +90,11 @@ fn print_usage() {
 Usage: cargo xtask <COMMAND> [OPTIONS]
 
 Commands:
-  check-test-matrix    Verify multi-runtime contract test symmetry and discovery invariants
-  check-docs-links     Verify local Markdown links in user, contributor, and agent documentation
-  check-feature-docs   Verify public Cargo features match docs/src/feature_flags.md
-  fuzz                 Build, replay seeds, or run bounded nightly cargo-fuzz exploration
+  check-test-matrix         Verify multi-runtime contract test symmetry and discovery invariants
+  check-docs-links          Verify local Markdown links in user, contributor, and agent documentation
+  check-feature-docs        Verify public Cargo features match docs/src/feature_flags.md
+  check-sans-io-boundaries  Verify pure Sans-IO module isolation and root `#![forbid(unsafe_code)]`
+  fuzz                      Build, replay seeds, or run bounded nightly cargo-fuzz exploration
 
 Run `cargo xtask <COMMAND> --help` for command-specific options."
     );

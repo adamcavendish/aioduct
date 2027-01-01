@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use http::HeaderMap;
 
 /// A parsed HTTP `Link` header entry (RFC 8288).
