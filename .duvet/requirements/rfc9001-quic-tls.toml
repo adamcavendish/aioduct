@@ -3,6 +3,16 @@
 # References point directly to the vendored canonical RFC text in references/rfc/.
 
 [[spec]]
+target = "references/rfc/rfc9001.txt#section-4.6"
+level = "MUST"
+quote = '''
+To ensure that the same information is available to both endpoints,
+all information used to establish 0-RTT comes from the same
+connection.  Endpoints cannot selectively disregard information that
+might alter the sending or processing of 0-RTT.
+'''
+
+[[spec]]
 target = "references/rfc/rfc9001.txt#section-4.8"
 quote = '''
 A TLS alert is converted into a QUIC connection error.  The

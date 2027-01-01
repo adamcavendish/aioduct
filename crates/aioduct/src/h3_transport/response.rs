@@ -638,6 +638,12 @@ impl ReceiveBody {
                 }
                 Err(error) => {
                     self.complete = true;
+                    if self.stream.was_zero_rtt_rejected() {
+                        self.write_progress.mark_zero_rtt_rejected();
+                        if let Some(lease) = &self.lease {
+                            lease.zero_rtt_rejected();
+                        }
+                    }
                     if let Some(sender) = self.response.take() {
                         let _ = sender.send(Err(prefer_driver_error(
                             H3Operation::ReceiveResponse,
@@ -673,7 +679,7 @@ impl Drop for ReceiveBody {
                 Poll::Ready(Ok(Some(_)) | Err(_)) | Poll::Pending => {}
             }
         }
-        if !self.complete {
+        if !self.complete && !self.stream.was_zero_rtt_rejected() {
             self.stream.stop_sending(H3ErrorCode::H3_REQUEST_CANCELLED);
         }
     }
@@ -717,7 +723,6 @@ impl Receiving {
             url,
         }
     }
-
     pub(super) fn finish<M: crate::mode::ExecutionMode>(
         &mut self,
         response: http::Response<()>,

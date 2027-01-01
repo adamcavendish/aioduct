@@ -32,6 +32,38 @@ pub(crate) enum BodyReplayability {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FreshConnectionRequired;
 
+/// Marks a request that must not initiate HTTP/3 0-RTT early data or
+/// automatic `425 Too Early` recovery (RFC 8470 §§4, 5.2).
+///
+/// Inserted by `ForwardBuilder` (so intermediaries do not silently initiate
+/// 0-RTT on forwarded requests and preserve `Early-Data: 1` / `425`
+/// passthrough) and by automatic 1-RTT retries after 0-RTT rejection or
+/// `425 Too Early`.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ForbidZeroRtt;
+
+/// Returns `true` when `request` is eligible to be sent in HTTP/3 0-RTT early
+/// data per RFC 8470 §4 and RFC 9110 §9.2.1: safe method (`GET`, `HEAD`,
+/// `OPTIONS`, `TRACE`), reproducible body (`Empty` or `Replayable`), and not
+/// carrying [`ForbidZeroRtt`].
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(crate) fn request_eligible_for_h3_zero_rtt<B>(
+    request: &http::Request<B>,
+    body_replayability: BodyReplayability,
+) -> bool {
+    if request.extensions().get::<ForbidZeroRtt>().is_some() {
+        return false;
+    }
+    if !body_replayability.can_reproduce() {
+        return false;
+    }
+    matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE
+    )
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct AppliedCookieHeader(pub(crate) HeaderValue);
 
@@ -366,6 +398,10 @@ pub(crate) struct FinalizedRequestState {
     /// The attempt reserved for a 421 recovery retry (coalesced or `Alt-Svc`)
     /// and any coalesced alias to avoid thereafter.
     recovered_421: Option<Recovered421>,
+    /// RFC 8470 §5.2: once `425 Too Early` triggers a configured retry, all
+    /// subsequent retry attempts MUST NOT be sent in QUIC 0-RTT early data.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    forbid_zero_rtt: bool,
     method: Method,
     body: BodyReplayability,
     snapshot: Option<FinalizedRequestSnapshot>,
@@ -391,6 +427,8 @@ impl FinalizedRequestState {
             snapshot: None,
             pending_replay: None,
             recovered_421: None,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            forbid_zero_rtt: false,
             retry_attempt: 0,
             pending_retry_eligibility: false,
             pending_retry_reservation: None,
@@ -450,6 +488,16 @@ impl FinalizedRequestState {
 
     pub(crate) fn is_421_recovered(&self) -> bool {
         self.recovered_421.is_some()
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) fn record_forbid_zero_rtt(&mut self) {
+        self.forbid_zero_rtt = true;
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) fn forbids_zero_rtt(&self) -> bool {
+        self.forbid_zero_rtt
     }
 
     pub(crate) fn rejected_alias(&self) -> Option<Arc<crate::pool::RejectedAlias>> {

@@ -263,8 +263,7 @@ cancels the detached send stream. Incoming response trailers are decoded and
 delivered as `http_body::Frame::trailers(...)` (and exposed through
 `Response::into_body()` or `BodyStream::trailers()`), while malformed trailers
 or trailers on contentless responses (`HEAD`, `204`, `205`, `304`) fail with
-`H3_MESSAGE_ERROR`. Extended CONNECT and 0-RTT remain fail-closed or deferred
-as described in the
+`H3_MESSAGE_ERROR`. Extended CONNECT remains fail-closed as described in the
 [HTTP/3 limitations](http3.md#deferred-protocol-capabilities).
 
 ## Proxy Route Consistency

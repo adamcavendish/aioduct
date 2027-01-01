@@ -64,6 +64,11 @@ where
         response_observer,
     } = task;
 
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    request
+        .extensions_mut()
+        .insert(crate::client::ForbidZeroRtt);
+
     sign_final_forward_request::<M>(&client.core, &full_uri, &mut request, sign_final_request)
         .await?;
     let execution = client

@@ -13,8 +13,6 @@ use crate::error::AioductError;
 #[cfg(feature = "http3")]
 use crate::error::{HttpProtocolError, HttpProtocolVersion};
 #[cfg(feature = "http3")]
-use crate::h3_transport::H3Acquisition;
-#[cfg(feature = "http3")]
 use crate::http_field::is_ip_literal;
 use crate::mode::ExecutionMode;
 use crate::observer::AttemptObserver;
@@ -39,7 +37,7 @@ use super::super::dispatch_common::{
 };
 use super::super::proxy_connect::ProxyMode;
 #[cfg(feature = "http3")]
-use super::super::replay::BodyReplayability;
+use super::super::replay::{BodyReplayability, request_eligible_for_h3_zero_rtt};
 use super::super::replay::{RequestReplayPolicy, StaleReplayBudget};
 use super::super::resolve::ServiceBindingLookupOutcome;
 #[cfg(feature = "http3")]
@@ -53,7 +51,10 @@ use super::super::service_binding::{
 };
 use super::super::{AttemptTimeouts, HttpEngineInner};
 #[cfg(feature = "http3")]
-use super::h3::{SendAcquiredH3Context, ServiceBindingH3Attempt, ServiceBindingH3Context, reroute};
+use super::h3::{
+    AcquiredH3, SendAcquiredH3Context, SendAcquiredH3Outcome, ServiceBindingH3Attempt,
+    ServiceBindingH3Context, reroute,
+};
 
 /// Metadata describing the active `Alt-Svc` alternative authority during
 /// RFC 9460 §9.3 reconciliation.
@@ -630,7 +631,13 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         #[cfg(feature = "http3")]
         let mut alt_svc_err: Option<AioductError> = None;
 
-        'candidates: for cand in candidates {
+        #[cfg(feature = "http3")]
+        let total_candidates = candidates.len();
+        'candidates: for (cand_idx, cand) in candidates.iter().enumerate() {
+            #[cfg(feature = "http3")]
+            let has_more_candidates = cand_idx + 1 < total_candidates;
+            #[cfg(not(feature = "http3"))]
+            let _ = cand_idx;
             let cand_key = cand.pool_key(context.base_pool_key);
             #[cfg(feature = "http3")]
             let mut reuse = context.can_use_pooled_connection && !state.fresh_after_pooled_recovery;
@@ -652,6 +659,10 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                         let alt_match_key = alt_svc_target.map(|target| target.match_key);
 
                         loop {
+                            let allow_zero_rtt = request_eligible_for_h3_zero_rtt(
+                                &request,
+                                context.body_replayability,
+                            );
                             let attempt =
                                 Box::pin(self.try_establish_service_binding_h3_candidate(
                                     ServiceBindingH3Context {
@@ -662,6 +673,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                                         endpoint,
                                         direct: context.direct,
                                         reuse,
+                                        allow_zero_rtt,
                                         alias_tls: reuse.then_some(context.alias_tls).flatten(),
                                         excluded: context.excluded,
                                         pool_miss_recorded: &mut state.pool_miss_recorded,
@@ -670,38 +682,12 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                                 ))
                                 .await?;
 
-                            match attempt {
+                            let acquired = match attempt {
                                 ServiceBindingH3Attempt::Fresh(conn) => {
-                                    let outcome = Box::pin(self.send_acquired_h3(
-                                        H3Acquisition::Fresh(*conn),
-                                        request,
-                                        SendAcquiredH3Context {
-                                            pool_key: cand_key,
-                                            alt_svc_match_key:
-                                                cand.is_alt_svc.then_some(alt_match_key).flatten(),
-                                            used_alt_svc: cand.is_alt_svc,
-                                            allow_h3_version_fallback:
-                                                allow_opportunistic_h3_fallback,
-                                            original_uri: context.original_uri,
-                                            replay_body: context.replay_body,
-                                            timeouts: context.timeouts,
-                                            write_timeout: context.write_timeout,
-                                            first_byte_timeout: context.first_byte_timeout,
-                                            sign_stale_retries: context.sign_stale_retries,
-                                            body_replayability: context.body_replayability,
-                                            replay_policy: context.replay_policy,
-                                            attempt_observer: context.attempt_observer,
-                                            budget: context.budget,
-                                            retry_peers: context.retry_peers.as_deref_mut(),
-                                            recovery: state.recovery,
-                                            capture_retry_after_receipt:
-                                                context.capture_retry_after_receipt,
-                                            capture_cache_request_time:
-                                                context.capture_cache_request_time,
-                                        },
-                                    ))
-                                    .await?;
-                                    return Ok(CandidateDispatchOutcome::Done(Box::new(outcome)));
+                                    Some(AcquiredH3::Fresh(*conn))
+                                }
+                                ServiceBindingH3Attempt::FreshZeroRtt(pending) => {
+                                    Some(AcquiredH3::FreshZeroRtt(pending))
                                 }
                                 ServiceBindingH3Attempt::Reused(conn) => {
                                     match Box::pin(self.dispatch_pooled_service_binding(
@@ -763,6 +749,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                                             reuse = false;
                                         }
                                     }
+                                    continue;
                                 }
                                 ServiceBindingH3Attempt::Reroute => {
                                     return Ok(CandidateDispatchOutcome::Done(Box::new(reroute(
@@ -813,6 +800,90 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                                         cand.port,
                                     ));
                                     break;
+                                }
+                            };
+
+                            if let Some(acquired) = acquired {
+                                match Box::pin(self.send_acquired_h3(
+                                    acquired,
+                                    request,
+                                    SendAcquiredH3Context {
+                                        pool_key: cand_key.clone(),
+                                        alt_svc_match_key:
+                                            cand.is_alt_svc.then_some(alt_match_key).flatten(),
+                                        used_alt_svc: cand.is_alt_svc,
+                                        opportunistic_h3: opportunistic_quic || has_more_candidates,
+                                        allow_h3_version_fallback: allow_opportunistic_h3_fallback,
+                                        original_uri: context.original_uri,
+                                        replay_body: context.replay_body,
+                                        timeouts: context.timeouts,
+                                        write_timeout: context.write_timeout,
+                                        first_byte_timeout: context.first_byte_timeout,
+                                        sign_stale_retries: context.sign_stale_retries,
+                                        body_replayability: context.body_replayability,
+                                        replay_policy: context.replay_policy,
+                                        attempt_observer: context.attempt_observer,
+                                        budget: context.budget,
+                                        retry_peers: context.retry_peers.as_deref_mut(),
+                                        recovery: state.recovery,
+                                        capture_retry_after_receipt:
+                                            context.capture_retry_after_receipt,
+                                        capture_cache_request_time:
+                                            context.capture_cache_request_time,
+                                    },
+                                ))
+                                .await?
+                                {
+                                    SendAcquiredH3Outcome::Done(outcome) => {
+                                        return Ok(CandidateDispatchOutcome::Done(Box::new(
+                                            outcome,
+                                        )));
+                                    }
+                                    SendAcquiredH3Outcome::PreHandshakeFallback {
+                                        request: next_request,
+                                        error,
+                                    } => {
+                                        request = next_request;
+                                        if cand.matches_authority(origin_host, origin_port)
+                                            && self.core.origin_resolves_directly(
+                                                origin_host,
+                                                &cand.dns_target,
+                                            )
+                                            && origin_h3_err.is_none()
+                                        {
+                                            origin_h3_err = Some(error.clone());
+                                        }
+                                        if let Some(target) = alt_svc_target
+                                            && cand.matches_authority(target.host, target.port)
+                                            && self.core.origin_resolves_directly(
+                                                target.host,
+                                                &cand.dns_target,
+                                            )
+                                            && alt_svc_err.is_none()
+                                        {
+                                            alt_svc_err = Some(error.clone());
+                                        }
+                                        let quic_timed_out = matches!(
+                                            error.unwrap_context(),
+                                            AioductError::ConnectTimeout
+                                                | AioductError::HttpProtocol(
+                                                    HttpProtocolError::Timeout {
+                                                        version: Some(HttpProtocolVersion::Http3),
+                                                        ..
+                                                    }
+                                                )
+                                        );
+                                        if quic_timed_out
+                                            || state.connection_deadline.check().is_err()
+                                        {
+                                            quic_connect_budget_exhausted = true;
+                                        }
+                                        failed_quic_endpoints.push(CanonicalEndpoint::new(
+                                            &cand.canonical_host,
+                                            cand.port,
+                                        ));
+                                        break;
+                                    }
                                 }
                             }
                         }

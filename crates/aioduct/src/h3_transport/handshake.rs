@@ -21,18 +21,22 @@ use crate::QuicConnectErrorKind;
 use crate::quic::driver_state::Driver;
 use crate::quic::driver_state::{DriverTermination, MappedConnectionClose};
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::quic::{LocalQuicConnecting, LocalQuicConnection, QuicConnecting, QuicConnection};
+use crate::quic::{
+    LocalQuicConnecting, LocalQuicConnection, QuicConnecting, QuicConnection, QuicZeroRttAccepted,
+};
 use crate::{
     AioductError, HttpProtocolError, HttpProtocolVersion, QuicCloseKind, QuicDriverErrorKind,
 };
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) trait ModeQuicConnecting:
-    Future<Output = Result<Self::Connection, ConnectionError>> + Unpin
+    Future<Output = Result<Self::Connection, ConnectionError>> + Unpin + Sized
 {
     type Connection: AsQuicConnection;
 
     fn driver(&self) -> &Driver;
+
+    fn into_0rtt(self) -> Result<(Self::Connection, QuicZeroRttAccepted), Self>;
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -41,6 +45,10 @@ impl ModeQuicConnecting for QuicConnecting {
 
     fn driver(&self) -> &Driver {
         QuicConnecting::driver(self)
+    }
+
+    fn into_0rtt(self) -> Result<(Self::Connection, QuicZeroRttAccepted), Self> {
+        QuicConnecting::into_0rtt(self)
     }
 }
 
@@ -51,6 +59,20 @@ impl ModeQuicConnecting for LocalQuicConnecting {
     fn driver(&self) -> &Driver {
         LocalQuicConnecting::driver(self)
     }
+
+    fn into_0rtt(self) -> Result<(Self::Connection, QuicZeroRttAccepted), Self> {
+        LocalQuicConnecting::into_0rtt(self)
+    }
+}
+
+/// Outcome of establishing a QUIC connection when 0-RTT early data is enabled.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) enum ConnectedQuicHandshake<Conn> {
+    ZeroRtt {
+        connection: Conn,
+        accepted: QuicZeroRttAccepted,
+    },
+    OneRtt(Conn),
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -66,7 +88,7 @@ pub(super) async fn finish_connect<C: ModeQuicConnecting>(
                 connection.as_quic().close_reason(),
             ))),
             None => {
-                verify_h3_alpn(connection.as_quic())?;
+                verify_h3_alpn(connection.as_quic()).map_err(AioductError::HttpProtocol)?;
                 Ok(connection)
             }
         },
@@ -83,8 +105,41 @@ pub(super) async fn finish_connect<C: ModeQuicConnecting>(
     }
 }
 
+/// Attempt to promote `connecting` into a 0-RTT connection immediately; falls
+/// back transparently to 1-RTT [`finish_connect`] when 0-RTT keys are absent
+/// or already rejected.
 #[cfg(all(feature = "http3", feature = "rustls"))]
-fn verify_h3_alpn(connection: &QuicConnection) -> Result<(), AioductError> {
+pub(super) async fn finish_connect_0rtt<C: ModeQuicConnecting>(
+    connecting: C,
+) -> Result<ConnectedQuicHandshake<C::Connection>, AioductError> {
+    match connecting.into_0rtt() {
+        Ok((connection, accepted)) => {
+            let driver = connection.as_quic().driver().clone();
+            if let Some(exit) = driver.outcome() {
+                connection.as_quic().close(
+                    quinn_proto::VarInt::from_u32(HttpProtocolError::H3_NO_ERROR as u32),
+                    b"H3 0-RTT driver exited",
+                );
+                return Err(AioductError::HttpProtocol(lifecycle::setup_driver_cause(
+                    &exit,
+                    connection.as_quic().close_reason(),
+                )));
+            }
+            Ok(ConnectedQuicHandshake::ZeroRtt {
+                connection,
+                accepted,
+            })
+        }
+        Err(connecting) => finish_connect(connecting)
+            .await
+            .map(ConnectedQuicHandshake::OneRtt),
+    }
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) fn check_h3_alpn(
+    connection: &QuicConnection,
+) -> Result<(), crate::h3_proto::error::H3ConnectionClose> {
     //= references/rfc/rfc9114.txt#section-3.2
     //# During connection establishment, HTTP/3 support is indicated by
     //# selecting the ALPN token "h3" in the TLS handshake.
@@ -110,17 +165,22 @@ fn verify_h3_alpn(connection: &QuicConnection) -> Result<(), AioductError> {
     // (0x0178) when ALPN negotiation fails; `quinn_proto::Connection::close`
     // emits application-layer close frames, so fail closed with
     // `H3_GENERAL_PROTOCOL_ERROR` (0x101).
+    Err(crate::h3_proto::error::H3ConnectionClose::new(
+        crate::h3_proto::error::H3ErrorCode::H3_GENERAL_PROTOCOL_ERROR,
+        message,
+    ))
+}
+
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) fn verify_h3_alpn(connection: &QuicConnection) -> Result<(), HttpProtocolError> {
+    let Err(close) = check_h3_alpn(connection) else {
+        return Ok(());
+    };
     connection.close(
-        quinn_proto::VarInt::from_u32(HttpProtocolError::H3_GENERAL_PROTOCOL_ERROR as u32),
+        quinn_proto::VarInt::from_u32(close.code.value() as u32),
         b"unexpected ALPN",
     );
-    Err(AioductError::HttpProtocol(
-        HttpProtocolError::Http3Connection {
-            origin: crate::PeerOrigin::Local,
-            code: Some(HttpProtocolError::H3_GENERAL_PROTOCOL_ERROR),
-            message,
-        },
-    ))
+    Err(close.into_protocol_error())
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]

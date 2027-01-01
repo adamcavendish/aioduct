@@ -10,15 +10,42 @@ use std::sync::Arc;
 use futures_channel::oneshot;
 use socket2::{Domain, Protocol, Socket, Type};
 
+use super::handshake::ConnectedQuicHandshake;
 use super::lifecycle::HandshakeGuard;
+use super::zero_rtt::{ZeroRttKey, ZeroRttStore, build_zero_rtt_client_config};
 use crate::quic::driver_state::Driver;
 use crate::quic::{
     H3UdpSocket, H3UdpSocketFactory, LocalQuicConnecting, LocalQuicConnection, LocalQuicEndpoint,
-    LocalQuicRuntime, LocalUdpSocket, QuicConnecting, QuicEndpoint, QuicRuntime,
+    LocalQuicRuntime, LocalUdpSocket, QuicConnecting, QuicConnection, QuicEndpoint, QuicRuntime,
     spawn_blocking_bind, spawn_blocking_bind_local,
 };
 use crate::runtime::transport::DialTicket;
 use crate::runtime::{RuntimeLocal, RuntimePoll, TransportLifetime};
+
+/// Isolated QUIC-only TLS + transport configuration used to build per-endpoint
+/// `ClientConfig`s when HTTP/3 0-RTT is enabled.
+#[derive(Clone)]
+pub(super) struct ZeroRttEndpointConfig {
+    pub(super) base_tls: Arc<rustls::ClientConfig>,
+    pub(super) transport_config: Arc<quinn_proto::TransportConfig>,
+    pub(super) store: Arc<ZeroRttStore>,
+}
+
+impl ZeroRttEndpointConfig {
+    pub(super) fn client_config(
+        &self,
+        key: ZeroRttKey,
+        required_ticket_gen: Option<u64>,
+    ) -> Result<(quinn_proto::ClientConfig, u64), crate::AioductError> {
+        build_zero_rtt_client_config(
+            &self.base_tls,
+            &self.transport_config,
+            &self.store,
+            key,
+            required_ticket_gen,
+        )
+    }
+}
 
 /// Local address and (on Linux) interface binding options for HTTP/3 UDP sockets.
 #[derive(Clone, Copy, Debug, Default)]
@@ -162,6 +189,21 @@ pub(crate) fn connect_endpoint(
         .map_err(|error| map_connect_error(endpoint.driver(), error))
 }
 
+/// Initiate an outbound QUIC connection on `endpoint`, optionally overriding
+/// the endpoint's default [`quinn_proto::ClientConfig`].
+pub(super) fn connect_endpoint_with(
+    endpoint: &QuicEndpoint,
+    config_override: Option<quinn_proto::ClientConfig>,
+    addr: SocketAddr,
+    name: &str,
+) -> Result<QuicConnecting, crate::AioductError> {
+    let result = match config_override {
+        Some(config) => endpoint.connect_with(config, addr, name),
+        None => endpoint.connect(addr, name),
+    };
+    result.map_err(|error| map_connect_error(endpoint.driver(), error))
+}
+
 /// Initiate an outbound thread-local QUIC connection on `endpoint`, translating
 /// connect errors (or any already-recorded endpoint driver failure) into
 /// `AioductError`.
@@ -170,9 +212,22 @@ pub(crate) fn connect_local_endpoint(
     addr: SocketAddr,
     name: &str,
 ) -> Result<LocalQuicConnecting, crate::AioductError> {
-    endpoint
-        .connect(addr, name)
-        .map_err(|error| map_connect_error(endpoint.driver(), error))
+    connect_local_endpoint_with(endpoint, None, addr, name)
+}
+
+/// Initiate an outbound thread-local QUIC connection on `endpoint`, optionally
+/// overriding the endpoint's default [`quinn_proto::ClientConfig`].
+pub(super) fn connect_local_endpoint_with(
+    endpoint: &LocalQuicEndpoint,
+    config_override: Option<quinn_proto::ClientConfig>,
+    addr: SocketAddr,
+    name: &str,
+) -> Result<LocalQuicConnecting, crate::AioductError> {
+    let result = match config_override {
+        Some(config) => endpoint.connect_with(config, addr, name),
+        None => endpoint.connect(addr, name),
+    };
+    result.map_err(|error| map_connect_error(endpoint.driver(), error))
 }
 
 enum SharedSlot {
@@ -206,6 +261,7 @@ pub struct SharedEndpoints {
     ipv6: parking_lot::Mutex<SharedSlot>,
     runtime: Arc<dyn QuicRuntime>,
     client: quinn_proto::ClientConfig,
+    pub(super) zero_rtt: Option<ZeroRttEndpointConfig>,
     pub(super) max_field_section_size: u64,
     pub(super) sni_enabled: bool,
 }
@@ -220,6 +276,7 @@ impl SharedEndpoints {
         Self::bind_with_factory(
             runtime,
             config,
+            None,
             UdpBindOptions::from_local(local),
             None,
             crate::http3::DEFAULT_MAX_FIELD_SECTION_SIZE,
@@ -230,6 +287,7 @@ impl SharedEndpoints {
     pub(super) fn bind_with_factory(
         runtime: Arc<dyn QuicRuntime>,
         config: &quinn_proto::ClientConfig,
+        zero_rtt: Option<ZeroRttEndpointConfig>,
         bind: UdpBindOptions<'_>,
         socket_factory: Option<&dyn H3UdpSocketFactory>,
         max_field_section_size: u64,
@@ -264,6 +322,7 @@ impl SharedEndpoints {
             ipv6: parking_lot::Mutex::new(ipv6),
             runtime,
             client: config.clone(),
+            zero_rtt,
             max_field_section_size,
             sni_enabled,
         })
@@ -339,10 +398,39 @@ impl SharedEndpoints {
         ticket: DialTicket,
         addr: SocketAddr,
         server_name: &str,
+        config_override: Option<quinn_proto::ClientConfig>,
     ) -> Result<HandshakeGuard, crate::AioductError> {
+        match self
+            .connect_with_mode::<R>(ticket, addr, server_name, config_override, false)
+            .await?
+        {
+            ConnectedQuicHandshake::OneRtt(guard) => Ok(guard),
+            ConnectedQuicHandshake::ZeroRtt { connection, .. } => Ok(connection),
+        }
+    }
+
+    pub(super) async fn connect_0rtt<R: RuntimePoll>(
+        &self,
+        ticket: DialTicket,
+        addr: SocketAddr,
+        server_name: &str,
+        config: quinn_proto::ClientConfig,
+    ) -> Result<ConnectedQuicHandshake<HandshakeGuard<QuicConnection>>, crate::AioductError> {
+        self.connect_with_mode::<R>(ticket, addr, server_name, Some(config), true)
+            .await
+    }
+
+    async fn connect_with_mode<R: RuntimePoll>(
+        &self,
+        ticket: DialTicket,
+        addr: SocketAddr,
+        server_name: &str,
+        config_override: Option<quinn_proto::ClientConfig>,
+        attempt_0rtt: bool,
+    ) -> Result<ConnectedQuicHandshake<HandshakeGuard<QuicConnection>>, crate::AioductError> {
         let endpoint = self.for_addr(addr)?;
         let (lifetime, returned) = ticket.start()?;
-        let connecting = connect_endpoint(&endpoint, addr, server_name);
+        let connecting = connect_endpoint_with(&endpoint, config_override, addr, server_name);
         let _ = returned.send(());
         let connecting = match connecting {
             Ok(connecting) => connecting,
@@ -360,8 +448,25 @@ impl SharedEndpoints {
             driver.handles_disposed().await;
             lifetime.finish(Ok(()));
         });
-        let connection = super::finish_connect(connecting).await?;
-        Ok(HandshakeGuard::new(connection))
+        if attempt_0rtt {
+            match super::handshake::finish_connect_0rtt(connecting).await? {
+                ConnectedQuicHandshake::ZeroRtt {
+                    connection,
+                    accepted,
+                } => Ok(ConnectedQuicHandshake::ZeroRtt {
+                    connection: HandshakeGuard::new(connection),
+                    accepted,
+                }),
+                ConnectedQuicHandshake::OneRtt(connection) => Ok(ConnectedQuicHandshake::OneRtt(
+                    HandshakeGuard::new(connection),
+                )),
+            }
+        } else {
+            let connection = super::finish_connect(connecting).await?;
+            Ok(ConnectedQuicHandshake::OneRtt(HandshakeGuard::new(
+                connection,
+            )))
+        }
     }
 }
 
@@ -395,7 +500,36 @@ impl super::ExclusiveConfig {
         ticket: DialTicket,
         addr: SocketAddr,
         server_name: &str,
+        config_override: Option<quinn_proto::ClientConfig>,
     ) -> Result<HandshakeGuard, crate::AioductError> {
+        match self
+            .connect_with_mode::<R>(ticket, addr, server_name, config_override, false)
+            .await?
+        {
+            ConnectedQuicHandshake::OneRtt(guard) => Ok(guard),
+            ConnectedQuicHandshake::ZeroRtt { connection, .. } => Ok(connection),
+        }
+    }
+
+    pub(super) async fn connect_0rtt<R: RuntimePoll>(
+        &self,
+        ticket: DialTicket,
+        addr: SocketAddr,
+        server_name: &str,
+        config: quinn_proto::ClientConfig,
+    ) -> Result<ConnectedQuicHandshake<HandshakeGuard<QuicConnection>>, crate::AioductError> {
+        self.connect_with_mode::<R>(ticket, addr, server_name, Some(config), true)
+            .await
+    }
+
+    async fn connect_with_mode<R: RuntimePoll>(
+        &self,
+        ticket: DialTicket,
+        addr: SocketAddr,
+        server_name: &str,
+        config_override: Option<quinn_proto::ClientConfig>,
+        attempt_0rtt: bool,
+    ) -> Result<ConnectedQuicHandshake<HandshakeGuard<QuicConnection>>, crate::AioductError> {
         self.runtime.ensure_spawn_context()?;
         let receipt = BindReceipt(Some(ticket.start()?));
         let bind_ip = local_bind_ip(self.local, addr);
@@ -412,7 +546,8 @@ impl super::ExclusiveConfig {
                 receipt,
             )
         };
-        let endpoint = ExclusiveEndpoint::from_socket(self.runtime.clone(), &self.client, socket?);
+        let client_cfg = config_override.as_ref().unwrap_or(&self.client);
+        let endpoint = ExclusiveEndpoint::from_socket(self.runtime.clone(), client_cfg, socket?);
         let (mut lifetime, returned) = receipt
             .0
             .take()
@@ -432,9 +567,25 @@ impl super::ExclusiveConfig {
             lifetime.finish(endpoint.dispose(driver.as_ref()).await);
         });
         let _ = returned.send(());
-        Ok(HandshakeGuard::new(
-            super::finish_connect(connecting?).await?,
-        ))
+        let connecting = connecting?;
+        if attempt_0rtt {
+            match super::handshake::finish_connect_0rtt(connecting).await? {
+                ConnectedQuicHandshake::ZeroRtt {
+                    connection,
+                    accepted,
+                } => Ok(ConnectedQuicHandshake::ZeroRtt {
+                    connection: HandshakeGuard::new(connection),
+                    accepted,
+                }),
+                ConnectedQuicHandshake::OneRtt(connection) => Ok(ConnectedQuicHandshake::OneRtt(
+                    HandshakeGuard::new(connection),
+                )),
+            }
+        } else {
+            Ok(ConnectedQuicHandshake::OneRtt(HandshakeGuard::new(
+                super::finish_connect(connecting).await?,
+            )))
+        }
     }
 }
 
@@ -529,6 +680,7 @@ pub struct LocalSharedEndpoints {
     ipv6: RefCell<LocalSharedSlot>,
     runtime: Rc<dyn LocalQuicRuntime>,
     client: quinn_proto::ClientConfig,
+    pub(super) zero_rtt: Option<ZeroRttEndpointConfig>,
     pub(super) max_field_section_size: u64,
     pub(super) sni_enabled: bool,
 }
@@ -537,6 +689,7 @@ impl LocalSharedEndpoints {
     pub(super) fn bind_with_factory(
         runtime: Rc<dyn LocalQuicRuntime>,
         config: &quinn_proto::ClientConfig,
+        zero_rtt: Option<ZeroRttEndpointConfig>,
         bind: UdpBindOptions<'_>,
         socket_factory: Option<&dyn H3UdpSocketFactory>,
         max_field_section_size: u64,
@@ -577,6 +730,7 @@ impl LocalSharedEndpoints {
             ipv6: RefCell::new(ipv6),
             runtime,
             client: config.clone(),
+            zero_rtt,
             max_field_section_size,
             sni_enabled,
         })
@@ -664,10 +818,41 @@ impl LocalSharedEndpoints {
         ticket: DialTicket,
         addr: SocketAddr,
         server_name: &str,
+        config_override: Option<quinn_proto::ClientConfig>,
     ) -> Result<HandshakeGuard<LocalQuicConnection>, crate::AioductError> {
+        match self
+            .connect_with_mode::<R>(ticket, addr, server_name, config_override, false)
+            .await?
+        {
+            ConnectedQuicHandshake::OneRtt(guard) => Ok(guard),
+            ConnectedQuicHandshake::ZeroRtt { connection, .. } => Ok(connection),
+        }
+    }
+
+    pub(super) async fn connect_0rtt<R: RuntimeLocal>(
+        &self,
+        ticket: DialTicket,
+        addr: SocketAddr,
+        server_name: &str,
+        config: quinn_proto::ClientConfig,
+    ) -> Result<ConnectedQuicHandshake<HandshakeGuard<LocalQuicConnection>>, crate::AioductError>
+    {
+        self.connect_with_mode::<R>(ticket, addr, server_name, Some(config), true)
+            .await
+    }
+
+    async fn connect_with_mode<R: RuntimeLocal>(
+        &self,
+        ticket: DialTicket,
+        addr: SocketAddr,
+        server_name: &str,
+        config_override: Option<quinn_proto::ClientConfig>,
+        attempt_0rtt: bool,
+    ) -> Result<ConnectedQuicHandshake<HandshakeGuard<LocalQuicConnection>>, crate::AioductError>
+    {
         let endpoint = self.for_addr(addr)?;
         let (lifetime, returned) = ticket.start()?;
-        let connecting = connect_local_endpoint(&endpoint, addr, server_name);
+        let connecting = connect_local_endpoint_with(&endpoint, config_override, addr, server_name);
         let _ = returned.send(());
         let connecting = match connecting {
             Ok(connecting) => connecting,
@@ -683,8 +868,25 @@ impl LocalSharedEndpoints {
             driver.handles_disposed().await;
             lifetime.finish(Ok(()));
         });
-        let connection = super::finish_connect(connecting).await?;
-        Ok(HandshakeGuard::new(connection))
+        if attempt_0rtt {
+            match super::handshake::finish_connect_0rtt(connecting).await? {
+                ConnectedQuicHandshake::ZeroRtt {
+                    connection,
+                    accepted,
+                } => Ok(ConnectedQuicHandshake::ZeroRtt {
+                    connection: HandshakeGuard::new(connection),
+                    accepted,
+                }),
+                ConnectedQuicHandshake::OneRtt(connection) => Ok(ConnectedQuicHandshake::OneRtt(
+                    HandshakeGuard::new(connection),
+                )),
+            }
+        } else {
+            let connection = super::finish_connect(connecting).await?;
+            Ok(ConnectedQuicHandshake::OneRtt(HandshakeGuard::new(
+                connection,
+            )))
+        }
     }
 }
 
@@ -694,7 +896,38 @@ impl super::LocalExclusiveConfig {
         ticket: DialTicket,
         addr: SocketAddr,
         server_name: &str,
+        config_override: Option<quinn_proto::ClientConfig>,
     ) -> Result<HandshakeGuard<LocalQuicConnection>, crate::AioductError> {
+        match self
+            .connect_with_mode::<R>(ticket, addr, server_name, config_override, false)
+            .await?
+        {
+            ConnectedQuicHandshake::OneRtt(guard) => Ok(guard),
+            ConnectedQuicHandshake::ZeroRtt { connection, .. } => Ok(connection),
+        }
+    }
+
+    pub(super) async fn connect_0rtt<R: RuntimeLocal>(
+        &self,
+        ticket: DialTicket,
+        addr: SocketAddr,
+        server_name: &str,
+        config: quinn_proto::ClientConfig,
+    ) -> Result<ConnectedQuicHandshake<HandshakeGuard<LocalQuicConnection>>, crate::AioductError>
+    {
+        self.connect_with_mode::<R>(ticket, addr, server_name, Some(config), true)
+            .await
+    }
+
+    async fn connect_with_mode<R: RuntimeLocal>(
+        &self,
+        ticket: DialTicket,
+        addr: SocketAddr,
+        server_name: &str,
+        config_override: Option<quinn_proto::ClientConfig>,
+        attempt_0rtt: bool,
+    ) -> Result<ConnectedQuicHandshake<HandshakeGuard<LocalQuicConnection>>, crate::AioductError>
+    {
         self.runtime.ensure_spawn_context()?;
         let receipt = BindReceipt(Some(ticket.start()?));
         let bind_ip = local_bind_ip(self.local, addr);
@@ -718,8 +951,9 @@ impl super::LocalExclusiveConfig {
                 receipt,
             )
         };
+        let client_cfg = config_override.as_ref().unwrap_or(&self.client);
         let endpoint =
-            LocalExclusiveEndpoint::from_socket(Rc::clone(&self.runtime), &self.client, socket?);
+            LocalExclusiveEndpoint::from_socket(Rc::clone(&self.runtime), client_cfg, socket?);
         let (mut lifetime, returned) = receipt
             .0
             .take()
@@ -739,9 +973,25 @@ impl super::LocalExclusiveConfig {
             lifetime.finish(endpoint.dispose(driver.as_ref()).await);
         });
         let _ = returned.send(());
-        Ok(HandshakeGuard::new(
-            super::finish_connect(connecting?).await?,
-        ))
+        let connecting = connecting?;
+        if attempt_0rtt {
+            match super::handshake::finish_connect_0rtt(connecting).await? {
+                ConnectedQuicHandshake::ZeroRtt {
+                    connection,
+                    accepted,
+                } => Ok(ConnectedQuicHandshake::ZeroRtt {
+                    connection: HandshakeGuard::new(connection),
+                    accepted,
+                }),
+                ConnectedQuicHandshake::OneRtt(connection) => Ok(ConnectedQuicHandshake::OneRtt(
+                    HandshakeGuard::new(connection),
+                )),
+            }
+        } else {
+            Ok(ConnectedQuicHandshake::OneRtt(HandshakeGuard::new(
+                super::finish_connect(connecting).await?,
+            )))
+        }
     }
 }
 
@@ -875,6 +1125,7 @@ mod tests {
         let config = super::super::ExclusiveConfig {
             runtime: Arc::new(RuntimePollQuic::<TokioRuntime>::new()),
             client: super::super::quic_client_config(tls.config().clone()).unwrap(),
+            zero_rtt: None,
             local: Some(Ipv4Addr::LOCALHOST.into()),
             #[cfg(target_os = "linux")]
             interface: None,
@@ -890,6 +1141,7 @@ mod tests {
             ticket,
             (Ipv4Addr::LOCALHOST, 443).into(),
             "localhost",
+            None,
         ));
         assert!(futures_util::poll!(&mut connect).is_pending());
         let local = ready.await.unwrap();

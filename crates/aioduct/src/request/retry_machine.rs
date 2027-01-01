@@ -340,11 +340,15 @@ impl<M: ExecutionMode> RetryMachine<M> {
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
             let next = state.try_start_configured_retry();
-            if let Some(attempt) = next
-                && misdirected_421
-            {
-                state.record_421_recovery(attempt, rejected);
-                self.recovery_timeouts = Some(timeouts);
+            if let Some(attempt) = next {
+                if misdirected_421 {
+                    state.record_421_recovery(attempt, rejected);
+                    self.recovery_timeouts = Some(timeouts);
+                }
+                #[cfg(all(feature = "http3", feature = "rustls"))]
+                if resp.status() == StatusCode::TOO_EARLY {
+                    state.record_forbid_zero_rtt();
+                }
             }
             next
         } else {

@@ -587,6 +587,16 @@ impl QuicEndpoint {
         server_name: &str,
     ) -> Result<QuicConnecting, ConnectError> {
         let config = self.handle.0.resolve_default_client_config()?;
+        self.connect_with(config, addr, server_name)
+    }
+
+    /// Initiate an outbound QUIC connection using an explicit [`ClientConfig`].
+    pub(crate) fn connect_with(
+        &self,
+        config: ClientConfig,
+        addr: SocketAddr,
+        server_name: &str,
+    ) -> Result<QuicConnecting, ConnectError> {
         let now = self.runtime.now();
         let (connecting, conn_shared) =
             self.handle.0.connect_core(now, config, addr, server_name)?;
@@ -759,6 +769,17 @@ impl LocalQuicEndpoint {
         server_name: &str,
     ) -> Result<LocalQuicConnecting, ConnectError> {
         let config = self.handle.0.resolve_default_client_config()?;
+        self.connect_with(config, addr, server_name)
+    }
+
+    /// Initiate an outbound thread-local QUIC connection using an explicit
+    /// [`ClientConfig`].
+    pub(crate) fn connect_with(
+        &self,
+        config: ClientConfig,
+        addr: SocketAddr,
+        server_name: &str,
+    ) -> Result<LocalQuicConnecting, ConnectError> {
         let now = self.runtime.now();
         let (connecting, conn_shared) =
             self.handle.0.connect_core(now, config, addr, server_name)?;

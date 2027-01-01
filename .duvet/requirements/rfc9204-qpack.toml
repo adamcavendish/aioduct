@@ -3,6 +3,17 @@
 # References point directly to the vendored canonical RFC text in references/rfc/.
 
 [[spec]]
+target = "references/rfc/rfc9204.txt#section-3.2.3"
+level = "MUST"
+quote = '''
+If the remembered value is non-zero, the server MUST
+send the same non-zero value in its SETTINGS frame.  If it specifies
+any other value, or omits SETTINGS_QPACK_MAX_TABLE_CAPACITY from
+SETTINGS, the encoder must treat this as a connection error of type
+QPACK_DECODER_STREAM_ERROR.
+'''
+
+[[spec]]
 target = "references/rfc/rfc9204.txt#section-4.3.1"
 level = "MUST"
 quote = '''

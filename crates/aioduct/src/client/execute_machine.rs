@@ -283,6 +283,8 @@ pub(super) struct ExecuteMachine<'a, B, M: ExecutionMode = SendMode> {
     cache_alt_svc_enabled: bool,
     rejected_alias: Option<Arc<RejectedAlias>>,
     recovered_421: bool,
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    forbid_zero_rtt: bool,
     retry_token: Option<Recovery421RetryToken>,
     initial_sign_deadline: Option<DispatchDeadline>,
     pending_digest_permit: Option<RetryEligibilityPermit<'a>>,
@@ -310,9 +312,15 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             mut retry_peers,
         } = input;
 
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let mut forbid_zero_rtt = false;
         let ((mut replay_snapshot, retry_token), rejected_alias, recovered_421) = finalized_request
             .map(|state| {
                 let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+                #[cfg(all(feature = "http3", feature = "rustls"))]
+                {
+                    forbid_zero_rtt = state.forbids_zero_rtt();
+                }
                 (
                     state.take_replay(),
                     state.rejected_alias(),
@@ -444,6 +452,8 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             cache_alt_svc_enabled: core.tls.as_ref().is_none_or(|tls| tls.config().enable_sni),
             rejected_alias,
             recovered_421,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            forbid_zero_rtt,
             retry_token,
             initial_sign_deadline,
             pending_digest_permit: None,
@@ -1002,6 +1012,12 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         }
         if self.recovered_421 {
             request.extensions_mut().insert(super::replay::Recovery421);
+        }
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        if self.forbid_zero_rtt {
+            request
+                .extensions_mut()
+                .insert(super::replay::ForbidZeroRtt);
         }
         let replay_bytes_for_stale = if self.core.redirect_policy.is_none() {
             hop.body_for_replay.take()

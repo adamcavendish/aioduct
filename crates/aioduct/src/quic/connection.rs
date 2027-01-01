@@ -39,7 +39,7 @@ use super::endpoint::{EndpointCore, LocalUdpSocket, QuicDatagram};
 use super::runtime::{BoxUnitFuture, LocalBoxUnitFuture, LocalQuicRuntime, QuicRuntime};
 use super::stream::{
     FinishRejection, QuicChunk, QuicRecvStream, QuicSendStream, ReadRejection, RecvState,
-    WriteRejection,
+    StoppedRejection, WriteRejection,
 };
 use super::udp::ecn_from_proto;
 use super::udp_api::{H3UdpSender, H3UdpSocket};
@@ -135,6 +135,24 @@ impl fmt::Debug for ConnectionShared {
     }
 }
 
+/// 0-RTT early-data lifecycle for a QUIC connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZeroRttState {
+    /// Normal 1-RTT connection (0-RTT keys were not available on connect).
+    None,
+    /// 0-RTT keys loaded; awaiting `Event::Connected` for server acceptance decision.
+    Pending,
+    /// `Event::Connected` completed with `accepted_0rtt() == true`.
+    Accepted,
+    /// `Event::Connected` completed with `accepted_0rtt() == false`; `quinn-proto`
+    /// has cleared all 0-RTT client streams and reset `next[dir] = 0`.
+    Rejected,
+}
+
+/// Stream map key separating 0-RTT streams (`true`) from 1-RTT / server-initiated
+/// streams (`false`) so `StreamId` reuse after 0-RTT rejection never collides.
+type StreamKey = (StreamId, bool);
+
 struct ConnState {
     conn: Connection,
     bridge: QuinnInstantBridge,
@@ -143,6 +161,7 @@ struct ConnState {
     overflowed_close: Option<(MonoTime, Instant)>,
     inbox: VecDeque<ConnectionEvent>,
     connected: bool,
+    zero_rtt_state: ZeroRttState,
     pending_close: Option<(VarInt, Bytes)>,
     close_reason: Option<ConnectionError>,
     endpoint_lost: bool,
@@ -151,14 +170,15 @@ struct ConnState {
     pending_attachment: Option<BoxUnitFuture>,
     next_waiter_id: u64,
     handshake_waiter: Option<Waker>,
+    zero_rtt_waiters: HashMap<u64, Waker>,
     closed_waiters: HashMap<u64, Waker>,
     open_bi_waiters: HashMap<u64, Waker>,
     open_uni_waiters: HashMap<u64, Waker>,
     accept_bi_waiters: HashMap<u64, Waker>,
     accept_uni_waiters: HashMap<u64, Waker>,
-    send_writable: HashMap<StreamId, Waker>,
-    send_stopped: HashMap<StreamId, Vec<(u64, Waker)>>,
-    recv_readable: HashMap<StreamId, Waker>,
+    send_writable: HashMap<StreamKey, Waker>,
+    send_stopped: HashMap<StreamKey, Vec<(u64, Waker)>>,
+    recv_readable: HashMap<StreamKey, Waker>,
 }
 
 impl ConnState {
@@ -169,16 +189,49 @@ impl ConnState {
             || self.pending_close.is_some()
     }
 
+    #[inline]
+    fn is_rejected_0rtt_stream(&self, is_0rtt: bool) -> bool {
+        is_0rtt && self.zero_rtt_state == ZeroRttState::Rejected
+    }
+
     fn alloc_waiter_id(&mut self) -> u64 {
         let id = self.next_waiter_id;
         self.next_waiter_id = id.wrapping_add(1);
         id
     }
 
+    fn take_zero_rtt_stream_waiters(&mut self, out: &mut Vec<Waker>) {
+        self.send_writable.retain(|&(_, is_0rtt), waker| {
+            if is_0rtt {
+                out.push(waker.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.send_stopped.retain(|&(_, is_0rtt), list| {
+            if is_0rtt {
+                out.extend(list.drain(..).map(|(_, w)| w));
+                false
+            } else {
+                true
+            }
+        });
+        self.recv_readable.retain(|&(_, is_0rtt), waker| {
+            if is_0rtt {
+                out.push(waker.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
+
     fn take_all_waiters(&mut self, out: &mut Vec<Waker>) {
         if let Some(w) = self.handshake_waiter.take() {
             out.push(w);
         }
+        out.extend(self.zero_rtt_waiters.drain().map(|(_, w)| w));
         out.extend(self.closed_waiters.drain().map(|(_, w)| w));
         out.extend(self.open_bi_waiters.drain().map(|(_, w)| w));
         out.extend(self.open_uni_waiters.drain().map(|(_, w)| w));
@@ -205,12 +258,12 @@ impl ConnState {
         }
     }
 
-    fn remove_stopped_waiter(&mut self, stream_id: StreamId, waiter_id: u64) -> Option<Waker> {
-        let list = self.send_stopped.get_mut(&stream_id)?;
+    fn remove_stopped_waiter(&mut self, key: StreamKey, waiter_id: u64) -> Option<Waker> {
+        let list = self.send_stopped.get_mut(&key)?;
         let pos = list.iter().position(|(id, _)| *id == waiter_id)?;
         let (_, removed) = list.swap_remove(pos);
         if list.is_empty() {
-            self.send_stopped.remove(&stream_id);
+            self.send_stopped.remove(&key);
         }
         Some(removed)
     }
@@ -232,7 +285,10 @@ impl ConnectionShared {
     pub(super) fn send_stopped_waiter_count(&self, stream_id: Option<StreamId>) -> usize {
         let state = self.state.lock();
         match stream_id {
-            Some(id) => state.send_stopped.get(&id).map_or(0, Vec::len),
+            Some(id) => {
+                state.send_stopped.get(&(id, false)).map_or(0, Vec::len)
+                    + state.send_stopped.get(&(id, true)).map_or(0, Vec::len)
+            }
             None => state.send_stopped.len(),
         }
     }
@@ -378,9 +434,23 @@ impl ConnectionShared {
                     Event::HandshakeDataReady => {}
                     Event::Connected => {
                         state.connected = true;
+                        if state.zero_rtt_state == ZeroRttState::Pending {
+                            if state.conn.accepted_0rtt() {
+                                state.zero_rtt_state = ZeroRttState::Accepted;
+                            } else {
+                                state.zero_rtt_state = ZeroRttState::Rejected;
+                                state.take_zero_rtt_stream_waiters(&mut wakers);
+                            }
+                        }
                         if let Some(w) = state.handshake_waiter.take() {
                             wakers.push(w);
                         }
+                        wakers.extend(state.zero_rtt_waiters.drain().map(|(_, w)| w));
+                        // 1-RTT completion applies the peer's full transport
+                        // parameters (and resets stream counters on 0-RTT
+                        // rejection) without emitting `StreamEvent::Available`.
+                        wakers.extend(state.open_bi_waiters.drain().map(|(_, w)| w));
+                        wakers.extend(state.open_uni_waiters.drain().map(|(_, w)| w));
                     }
                     Event::ConnectionLost { reason } => {
                         // A real protocol close decoded from buffered datagrams
@@ -406,25 +476,48 @@ impl ConnectionShared {
                         wakers.extend(state.open_uni_waiters.drain().map(|(_, w)| w));
                     }
                     Event::Stream(StreamEvent::Readable { id }) => {
-                        if let Some(w) = state.recv_readable.remove(&id) {
+                        if let Some(w) = state.recv_readable.remove(&(id, false)) {
+                            wakers.push(w);
+                        }
+                        if state.zero_rtt_state != ZeroRttState::Rejected
+                            && let Some(w) = state.recv_readable.remove(&(id, true))
+                        {
                             wakers.push(w);
                         }
                     }
                     Event::Stream(StreamEvent::Writable { id }) => {
-                        if let Some(w) = state.send_writable.remove(&id) {
+                        if let Some(w) = state.send_writable.remove(&(id, false)) {
+                            wakers.push(w);
+                        }
+                        if state.zero_rtt_state != ZeroRttState::Rejected
+                            && let Some(w) = state.send_writable.remove(&(id, true))
+                        {
                             wakers.push(w);
                         }
                     }
                     Event::Stream(StreamEvent::Stopped { id, .. }) => {
-                        if let Some(w) = state.send_writable.remove(&id) {
+                        if let Some(w) = state.send_writable.remove(&(id, false)) {
                             wakers.push(w);
                         }
-                        if let Some(list) = state.send_stopped.remove(&id) {
+                        if let Some(list) = state.send_stopped.remove(&(id, false)) {
                             wakers.extend(list.into_iter().map(|(_, w)| w));
+                        }
+                        if state.zero_rtt_state != ZeroRttState::Rejected {
+                            if let Some(w) = state.send_writable.remove(&(id, true)) {
+                                wakers.push(w);
+                            }
+                            if let Some(list) = state.send_stopped.remove(&(id, true)) {
+                                wakers.extend(list.into_iter().map(|(_, w)| w));
+                            }
                         }
                     }
                     Event::Stream(StreamEvent::Finished { id }) => {
-                        if let Some(list) = state.send_stopped.remove(&id) {
+                        if let Some(list) = state.send_stopped.remove(&(id, false)) {
+                            wakers.extend(list.into_iter().map(|(_, w)| w));
+                        }
+                        if state.zero_rtt_state != ZeroRttState::Rejected
+                            && let Some(list) = state.send_stopped.remove(&(id, true))
+                        {
                             wakers.extend(list.into_iter().map(|(_, w)| w));
                         }
                     }
@@ -558,13 +651,22 @@ impl ConnectionShared {
     pub(super) fn poll_send_write(
         &self,
         id: StreamId,
+        is_0rtt: bool,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, WriteRejection>> {
+        let key = (id, is_0rtt);
         let (outcome, old_waker, wake) = {
             let mut state = self.state.lock();
-            if let Some(err) = state.close_reason.clone() {
-                let removed = state.send_writable.remove(&id);
+            if state.is_rejected_0rtt_stream(is_0rtt) {
+                let removed = state.send_writable.remove(&key);
+                (
+                    Poll::Ready(Err(WriteRejection::ZeroRttRejected)),
+                    removed,
+                    false,
+                )
+            } else if let Some(err) = state.close_reason.clone() {
+                let removed = state.send_writable.remove(&key);
                 (
                     Poll::Ready(Err(WriteRejection::ConnectionLost(err))),
                     removed,
@@ -577,13 +679,13 @@ impl ConnectionShared {
                         (Poll::Ready(Ok(n)), None, true)
                     }
                     Err(WriteError::Blocked) => {
-                        let old = state.send_writable.insert(id, cx.waker().clone());
+                        let old = state.send_writable.insert(key, cx.waker().clone());
                         // Wake driver so DATA_BLOCKED / STREAM_DATA_BLOCKED can flush.
                         state.needs_drive = true;
                         (Poll::Pending, old, true)
                     }
                     Err(WriteError::Stopped(code)) => {
-                        let removed = state.send_writable.remove(&id);
+                        let removed = state.send_writable.remove(&key);
                         (
                             Poll::Ready(Err(WriteRejection::Stopped(code))),
                             removed,
@@ -591,7 +693,7 @@ impl ConnectionShared {
                         )
                     }
                     Err(WriteError::ClosedStream) => {
-                        let removed = state.send_writable.remove(&id);
+                        let removed = state.send_writable.remove(&key);
                         (
                             Poll::Ready(Err(WriteRejection::ClosedStream)),
                             removed,
@@ -608,16 +710,24 @@ impl ConnectionShared {
         outcome
     }
 
-    pub(super) fn finish_send_stream(&self, id: StreamId) -> Result<(), FinishRejection> {
+    pub(super) fn finish_send_stream(
+        &self,
+        id: StreamId,
+        is_0rtt: bool,
+    ) -> Result<(), FinishRejection> {
         let result = {
             let mut state = self.state.lock();
-            match state.conn.send_stream(id).finish() {
-                Ok(()) => {
-                    state.needs_drive = true;
-                    Ok(())
+            if state.is_rejected_0rtt_stream(is_0rtt) {
+                Err(FinishRejection::ZeroRttRejected)
+            } else {
+                match state.conn.send_stream(id).finish() {
+                    Ok(()) => {
+                        state.needs_drive = true;
+                        Ok(())
+                    }
+                    Err(FinishError::ClosedStream) => Err(FinishRejection::ClosedStream),
+                    Err(FinishError::Stopped(code)) => Err(FinishRejection::Stopped(code)),
                 }
-                Err(FinishError::ClosedStream) => Err(FinishRejection::ClosedStream),
-                Err(FinishError::Stopped(code)) => Err(FinishRejection::Stopped(code)),
             }
         };
         if result.is_ok() {
@@ -629,21 +739,27 @@ impl ConnectionShared {
     pub(super) fn reset_send_stream(
         &self,
         id: StreamId,
+        is_0rtt: bool,
         locally_reset: &AtomicBool,
         error_code: VarInt,
     ) -> bool {
+        let key = (id, is_0rtt);
         let (sent, old_writable, stopped_wakers) = {
             let mut state = self.state.lock();
-            let old_writable = state.send_writable.remove(&id);
-            let sent = match state.conn.send_stream(id).reset(error_code) {
-                Ok(()) => {
-                    state.needs_drive = true;
-                    locally_reset.store(true, Ordering::Release);
-                    true
+            let old_writable = state.send_writable.remove(&key);
+            let sent = if state.is_rejected_0rtt_stream(is_0rtt) {
+                false
+            } else {
+                match state.conn.send_stream(id).reset(error_code) {
+                    Ok(()) => {
+                        state.needs_drive = true;
+                        locally_reset.store(true, Ordering::Release);
+                        true
+                    }
+                    Err(_) => false,
                 }
-                Err(_) => false,
             };
-            let stopped_wakers = state.send_stopped.remove(&id);
+            let stopped_wakers = state.send_stopped.remove(&key);
             (sent, old_writable, stopped_wakers)
         };
         drop(old_writable);
@@ -658,11 +774,12 @@ impl ConnectionShared {
         sent
     }
 
-    pub(super) fn drop_send_stream(&self, id: StreamId) {
+    pub(super) fn drop_send_stream(&self, id: StreamId, is_0rtt: bool) {
+        let key = (id, is_0rtt);
         let (old_writable, wake) = {
             let mut state = self.state.lock();
-            let old_writable = state.send_writable.remove(&id);
-            let wake = if state.close_reason.is_some() {
+            let old_writable = state.send_writable.remove(&key);
+            let wake = if state.close_reason.is_some() || state.is_rejected_0rtt_stream(is_0rtt) {
                 false
             } else {
                 match state.conn.send_stream(id).finish() {
@@ -695,51 +812,64 @@ impl ConnectionShared {
     pub(super) fn poll_send_stopped(
         &self,
         id: StreamId,
+        is_0rtt: bool,
         locally_reset: &AtomicBool,
         waiter_id: &mut Option<u64>,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<VarInt>, ConnectionError>> {
+    ) -> Poll<Result<Option<VarInt>, StoppedRejection>> {
+        let key = (id, is_0rtt);
         let (outcome, old_waker) = {
             let mut state = self.state.lock();
-            match state.conn.send_stream(id).stopped() {
-                Ok(Some(code)) => {
-                    let removed = waiter_id
-                        .take()
-                        .and_then(|wid| state.remove_stopped_waiter(id, wid));
-                    (Poll::Ready(Ok(Some(code))), removed)
-                }
-                // `quinn-proto` returns `Err(ClosedStream)` only when the send
-                // stream has been fully acknowledged and removed (or reset ACKed),
-                // even if the connection subsequently closed.
-                Err(_) => {
-                    let removed = waiter_id
-                        .take()
-                        .and_then(|wid| state.remove_stopped_waiter(id, wid));
-                    (Poll::Ready(Ok(None)), removed)
-                }
-                Ok(None) if locally_reset.load(Ordering::Acquire) => {
-                    let removed = waiter_id
-                        .take()
-                        .and_then(|wid| state.remove_stopped_waiter(id, wid));
-                    (Poll::Ready(Ok(None)), removed)
-                }
-                Ok(None) => {
-                    if let Some(err) = state.close_reason.clone() {
+            if state.is_rejected_0rtt_stream(is_0rtt) {
+                let removed = waiter_id
+                    .take()
+                    .and_then(|wid| state.remove_stopped_waiter(key, wid));
+                (Poll::Ready(Err(StoppedRejection::ZeroRttRejected)), removed)
+            } else {
+                match state.conn.send_stream(id).stopped() {
+                    Ok(Some(code)) => {
                         let removed = waiter_id
                             .take()
-                            .and_then(|wid| state.remove_stopped_waiter(id, wid));
-                        (Poll::Ready(Err(err)), removed)
-                    } else {
-                        let wid = *waiter_id.get_or_insert_with(|| state.alloc_waiter_id());
-                        let list = state.send_stopped.entry(id).or_default();
-                        let old =
-                            if let Some((_, existing)) = list.iter_mut().find(|(k, _)| *k == wid) {
+                            .and_then(|wid| state.remove_stopped_waiter(key, wid));
+                        (Poll::Ready(Ok(Some(code))), removed)
+                    }
+                    // `quinn-proto` returns `Err(ClosedStream)` only when the send
+                    // stream has been fully acknowledged and removed (or reset ACKed),
+                    // even if the connection subsequently closed.
+                    Err(_) => {
+                        let removed = waiter_id
+                            .take()
+                            .and_then(|wid| state.remove_stopped_waiter(key, wid));
+                        (Poll::Ready(Ok(None)), removed)
+                    }
+                    Ok(None) if locally_reset.load(Ordering::Acquire) => {
+                        let removed = waiter_id
+                            .take()
+                            .and_then(|wid| state.remove_stopped_waiter(key, wid));
+                        (Poll::Ready(Ok(None)), removed)
+                    }
+                    Ok(None) => {
+                        if let Some(err) = state.close_reason.clone() {
+                            let removed = waiter_id
+                                .take()
+                                .and_then(|wid| state.remove_stopped_waiter(key, wid));
+                            (
+                                Poll::Ready(Err(StoppedRejection::ConnectionLost(err))),
+                                removed,
+                            )
+                        } else {
+                            let wid = *waiter_id.get_or_insert_with(|| state.alloc_waiter_id());
+                            let list = state.send_stopped.entry(key).or_default();
+                            let old = if let Some((_, existing)) =
+                                list.iter_mut().find(|(k, _)| *k == wid)
+                            {
                                 Some(std::mem::replace(existing, cx.waker().clone()))
                             } else {
                                 list.push((wid, cx.waker().clone()));
                                 None
                             };
-                        (Poll::Pending, old)
+                            (Poll::Pending, old)
+                        }
                     }
                 }
             }
@@ -748,74 +878,89 @@ impl ConnectionShared {
         outcome
     }
 
-    pub(super) fn cancel_send_stopped(&self, id: StreamId, waiter_id: u64) {
-        let removed = self.state.lock().remove_stopped_waiter(id, waiter_id);
+    pub(super) fn cancel_send_stopped(&self, id: StreamId, is_0rtt: bool, waiter_id: u64) {
+        let removed = self
+            .state
+            .lock()
+            .remove_stopped_waiter((id, is_0rtt), waiter_id);
         drop(removed);
     }
 
     pub(super) fn poll_recv_chunk(
         &self,
         id: StreamId,
+        is_0rtt: bool,
         recv_state: &mut RecvState,
         cx: &mut Context<'_>,
         max_length: usize,
     ) -> Poll<Result<Option<QuicChunk>, ReadRejection>> {
+        let key = (id, is_0rtt);
         let (outcome, old_waker, should_transmit) = {
             let mut state = self.state.lock();
-            let read_result = match state.conn.recv_stream(id).read(true) {
-                Err(err) => Err(err),
-                Ok(mut chunks) => {
-                    let next = chunks.next(max_length);
-                    let should_transmit = chunks.finalize().should_transmit();
-                    Ok((next, should_transmit))
-                }
-            };
-            match read_result {
-                Err(ReadableError::ClosedStream | ReadableError::IllegalOrderedRead) => {
-                    let removed = state.recv_readable.remove(&id);
-                    let err = match state.close_reason.clone() {
-                        Some(cause) => {
-                            *recv_state = RecvState::ConnectionLost(cause.clone());
-                            ReadRejection::ConnectionLost(cause)
-                        }
-                        None => {
-                            *recv_state = RecvState::Stopped;
-                            ReadRejection::ClosedStream
-                        }
-                    };
-                    (Poll::Ready(Err(err)), removed, false)
-                }
-                Ok((next, should_transmit)) => {
-                    let (outcome, old_waker) = match next {
-                        Ok(Some(chunk)) => (Poll::Ready(Ok(Some(chunk))), None),
-                        Ok(None) => {
-                            *recv_state = RecvState::Eof;
-                            let removed = state.recv_readable.remove(&id);
-                            (Poll::Ready(Ok(None)), removed)
-                        }
-                        Err(ReadError::Blocked) => {
-                            if let Some(cause) = state.close_reason.clone() {
-                                *recv_state = RecvState::ConnectionLost(cause.clone());
-                                let removed = state.recv_readable.remove(&id);
-                                (
-                                    Poll::Ready(Err(ReadRejection::ConnectionLost(cause))),
-                                    removed,
-                                )
-                            } else {
-                                let old = state.recv_readable.insert(id, cx.waker().clone());
-                                (Poll::Pending, old)
-                            }
-                        }
-                        Err(ReadError::Reset(code)) => {
-                            *recv_state = RecvState::Reset(code);
-                            let removed = state.recv_readable.remove(&id);
-                            (Poll::Ready(Err(ReadRejection::Reset(code))), removed)
-                        }
-                    };
-                    if should_transmit {
-                        state.needs_drive = true;
+            if state.is_rejected_0rtt_stream(is_0rtt) {
+                *recv_state = RecvState::ZeroRttRejected;
+                let removed = state.recv_readable.remove(&key);
+                (
+                    Poll::Ready(Err(ReadRejection::ZeroRttRejected)),
+                    removed,
+                    false,
+                )
+            } else {
+                let read_result = match state.conn.recv_stream(id).read(true) {
+                    Err(err) => Err(err),
+                    Ok(mut chunks) => {
+                        let next = chunks.next(max_length);
+                        let should_transmit = chunks.finalize().should_transmit();
+                        Ok((next, should_transmit))
                     }
-                    (outcome, old_waker, should_transmit)
+                };
+                match read_result {
+                    Err(ReadableError::ClosedStream | ReadableError::IllegalOrderedRead) => {
+                        let removed = state.recv_readable.remove(&key);
+                        let err = match state.close_reason.clone() {
+                            Some(cause) => {
+                                *recv_state = RecvState::ConnectionLost(cause.clone());
+                                ReadRejection::ConnectionLost(cause)
+                            }
+                            None => {
+                                *recv_state = RecvState::Stopped;
+                                ReadRejection::ClosedStream
+                            }
+                        };
+                        (Poll::Ready(Err(err)), removed, false)
+                    }
+                    Ok((next, should_transmit)) => {
+                        let (outcome, old_waker) = match next {
+                            Ok(Some(chunk)) => (Poll::Ready(Ok(Some(chunk))), None),
+                            Ok(None) => {
+                                *recv_state = RecvState::Eof;
+                                let removed = state.recv_readable.remove(&key);
+                                (Poll::Ready(Ok(None)), removed)
+                            }
+                            Err(ReadError::Blocked) => {
+                                if let Some(cause) = state.close_reason.clone() {
+                                    *recv_state = RecvState::ConnectionLost(cause.clone());
+                                    let removed = state.recv_readable.remove(&key);
+                                    (
+                                        Poll::Ready(Err(ReadRejection::ConnectionLost(cause))),
+                                        removed,
+                                    )
+                                } else {
+                                    let old = state.recv_readable.insert(key, cx.waker().clone());
+                                    (Poll::Pending, old)
+                                }
+                            }
+                            Err(ReadError::Reset(code)) => {
+                                *recv_state = RecvState::Reset(code);
+                                let removed = state.recv_readable.remove(&key);
+                                (Poll::Ready(Err(ReadRejection::Reset(code))), removed)
+                            }
+                        };
+                        if should_transmit {
+                            state.needs_drive = true;
+                        }
+                        (outcome, old_waker, should_transmit)
+                    }
                 }
             }
         };
@@ -830,37 +975,49 @@ impl ConnectionShared {
     pub(super) fn stop_recv_stream(
         &self,
         id: StreamId,
+        is_0rtt: bool,
         recv_state: &mut RecvState,
         error_code: VarInt,
     ) -> bool {
         if !matches!(recv_state, RecvState::Open) {
             return false;
         }
-        let (sent, old_waker) = {
+        let key = (id, is_0rtt);
+        let (sent, old_waker, rejected) = {
             let mut state = self.state.lock();
-            let old_waker = state.recv_readable.remove(&id);
-            let sent = match state.conn.recv_stream(id).stop(error_code) {
-                Ok(()) => {
-                    state.needs_drive = true;
-                    true
-                }
-                Err(_) => false,
-            };
-            (sent, old_waker)
+            let old_waker = state.recv_readable.remove(&key);
+            if state.is_rejected_0rtt_stream(is_0rtt) {
+                (false, old_waker, true)
+            } else {
+                let sent = match state.conn.recv_stream(id).stop(error_code) {
+                    Ok(()) => {
+                        state.needs_drive = true;
+                        true
+                    }
+                    Err(_) => false,
+                };
+                (sent, old_waker, false)
+            }
         };
         drop(old_waker);
-        *recv_state = RecvState::Stopped;
+        *recv_state = if rejected {
+            RecvState::ZeroRttRejected
+        } else {
+            RecvState::Stopped
+        };
         if sent {
             self.driver_waker.wake();
         }
         sent
     }
 
-    pub(super) fn drop_recv_stream(&self, id: StreamId, recv_state: &RecvState) {
+    pub(super) fn drop_recv_stream(&self, id: StreamId, is_0rtt: bool, recv_state: &RecvState) {
+        let key = (id, is_0rtt);
         let (old_waker, wake) = {
             let mut state = self.state.lock();
-            let old_waker = state.recv_readable.remove(&id);
+            let old_waker = state.recv_readable.remove(&key);
             let wake = if state.close_reason.is_none()
+                && !state.is_rejected_0rtt_stream(is_0rtt)
                 && matches!(recv_state, RecvState::Open)
                 && state.conn.recv_stream(id).stop(VarInt::from_u32(0)).is_ok()
             {
@@ -882,7 +1039,7 @@ impl ConnectionShared {
         dir: Dir,
         waiter_id: &mut Option<u64>,
         cx: &mut Context<'_>,
-    ) -> Poll<Result<StreamId, ConnectionError>> {
+    ) -> Poll<Result<(StreamId, bool), ConnectionError>> {
         let (outcome, old_waker, wake_driver) = {
             let mut state = self.state.lock();
             if let Some(err) = state.close_reason.clone() {
@@ -891,11 +1048,13 @@ impl ConnectionShared {
                     .and_then(|id| state.open_waiters_mut(dir).remove(&id));
                 (Poll::Ready(Err(err)), removed, false)
             } else if let Some(id) = state.conn.streams().open(dir) {
+                let is_0rtt =
+                    state.zero_rtt_state == ZeroRttState::Pending && state.conn.is_handshaking();
                 let removed = waiter_id
                     .take()
                     .and_then(|wid| state.open_waiters_mut(dir).remove(&wid));
                 state.needs_drive = true;
-                (Poll::Ready(Ok(id)), removed, true)
+                (Poll::Ready(Ok((id, is_0rtt))), removed, true)
             } else {
                 let wid = *waiter_id.get_or_insert_with(|| state.alloc_waiter_id());
                 let old = state.open_waiters_mut(dir).insert(wid, cx.waker().clone());
@@ -1026,6 +1185,11 @@ impl QuicConnecting {
         endpoint: Weak<EndpointCore>,
         driver: Driver,
     ) -> (Self, Arc<ConnectionShared>) {
+        let zero_rtt_state = if conn.has_0rtt() {
+            ZeroRttState::Pending
+        } else {
+            ZeroRttState::None
+        };
         let shared = Arc::new(ConnectionShared {
             handle,
             endpoint,
@@ -1038,6 +1202,7 @@ impl QuicConnecting {
                 overflowed_close: None,
                 inbox: VecDeque::new(),
                 connected: false,
+                zero_rtt_state,
                 pending_close: None,
                 close_reason: None,
                 endpoint_lost: false,
@@ -1046,6 +1211,7 @@ impl QuicConnecting {
                 pending_attachment: None,
                 next_waiter_id: 1,
                 handshake_waiter: None,
+                zero_rtt_waiters: HashMap::new(),
                 closed_waiters: HashMap::new(),
                 open_bi_waiters: HashMap::new(),
                 open_uni_waiters: HashMap::new(),
@@ -1072,6 +1238,31 @@ impl QuicConnecting {
     /// Return the connection driver's lifecycle tracker.
     pub(crate) fn driver(&self) -> &Driver {
         &self.shared.driver
+    }
+
+    /// Promote this connecting handshake into a 0-RTT [`QuicConnection`] plus
+    /// a [`QuicZeroRttAccepted`] completion future when 0-RTT early data is
+    /// available and has not already failed or been rejected.
+    #[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(dead_code))]
+    pub(crate) fn into_0rtt(mut self) -> Result<(QuicConnection, QuicZeroRttAccepted), Self> {
+        let eligible = {
+            let state = self.shared.state.lock();
+            state.close_reason.is_none()
+                && state.conn.has_0rtt()
+                && state.zero_rtt_state != ZeroRttState::Rejected
+        };
+        if !eligible {
+            return Err(self);
+        }
+        let Some(handles) = self.handles.take() else {
+            return Err(self);
+        };
+        let accepted = QuicZeroRttAccepted {
+            handles: Arc::clone(&handles),
+            waiter_id: None,
+        };
+        let conn = QuicConnection { handles };
+        Ok((conn, accepted))
     }
 }
 
@@ -1137,6 +1328,28 @@ impl LocalQuicConnecting {
     /// Return the connection driver's lifecycle tracker.
     pub(crate) fn driver(&self) -> &Driver {
         self.inner.driver()
+    }
+
+    /// Promote this connecting handshake into a 0-RTT [`LocalQuicConnection`]
+    /// plus a [`QuicZeroRttAccepted`] completion future when 0-RTT is available.
+    pub(crate) fn into_0rtt(self) -> Result<(LocalQuicConnection, QuicZeroRttAccepted), Self> {
+        let Self {
+            inner,
+            local_attachment,
+        } = self;
+        match inner.into_0rtt() {
+            Ok((conn, accepted)) => Ok((
+                LocalQuicConnection {
+                    inner: conn,
+                    local_attachment,
+                },
+                accepted,
+            )),
+            Err(inner) => Err(Self {
+                inner,
+                local_attachment,
+            }),
+        }
     }
 }
 
@@ -1210,6 +1423,23 @@ impl QuicConnection {
     /// Return the terminal [`ConnectionError`] if this connection has already closed.
     pub(crate) fn close_reason(&self) -> Option<ConnectionError> {
         self.shared().state.lock().close_reason.clone()
+    }
+
+    /// Return `true` once the 1-RTT QUIC TLS handshake has completed.
+    #[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(dead_code))]
+    pub(crate) fn is_connected(&self) -> bool {
+        self.shared().state.lock().connected
+    }
+
+    /// Return a future resolving to `Ok(true)` if 0-RTT was accepted, `Ok(false)`
+    /// if 0-RTT was rejected (or never used), or `Err(ConnectionError)` if the
+    /// connection closed before the handshake completed.
+    #[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(dead_code))]
+    pub(crate) fn zero_rtt_accepted(&self) -> QuicZeroRttAccepted {
+        QuicZeroRttAccepted {
+            handles: Arc::clone(&self.handles),
+            waiter_id: None,
+        }
     }
 
     /// Wait until this QUIC connection closes and return the [`ConnectionError`].
@@ -1378,6 +1608,16 @@ impl LocalQuicConnection {
         self.inner.close_reason()
     }
 
+    /// Return `true` once the 1-RTT QUIC TLS handshake has completed.
+    pub(crate) fn is_connected(&self) -> bool {
+        self.inner.is_connected()
+    }
+
+    /// Return a future resolving when the 0-RTT handshake completes.
+    pub(crate) fn zero_rtt_accepted(&self) -> QuicZeroRttAccepted {
+        self.inner.zero_rtt_accepted()
+    }
+
     /// Wait until this QUIC connection closes and return the [`ConnectionError`].
     pub(crate) fn closed(&self) -> QuicClosed {
         self.inner.closed()
@@ -1425,6 +1665,76 @@ impl LocalQuicConnection {
     #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     pub(crate) fn set_send_window(&self, send_window: u64) {
         self.inner.set_send_window(send_window);
+    }
+}
+
+/// Future resolving when the QUIC TLS handshake completes on a 0-RTT
+/// connection, yielding `Ok(true)` if the peer accepted 0-RTT early data,
+/// `Ok(false)` if 0-RTT was rejected (the connection continues at 1-RTT), or
+/// `Err(ConnectionError)` if the connection closed before handshake completion.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub(crate) struct QuicZeroRttAccepted {
+    handles: Arc<ConnectionHandles>,
+    waiter_id: Option<u64>,
+}
+
+impl Future for QuicZeroRttAccepted {
+    type Output = Result<bool, ConnectionError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let (outcome, old_waker) = {
+            let mut state = this.handles.state.lock();
+            match state.zero_rtt_state {
+                ZeroRttState::Accepted => {
+                    let removed = this
+                        .waiter_id
+                        .take()
+                        .and_then(|id| state.zero_rtt_waiters.remove(&id));
+                    (Poll::Ready(Ok(true)), removed)
+                }
+                ZeroRttState::Rejected => {
+                    let removed = this
+                        .waiter_id
+                        .take()
+                        .and_then(|id| state.zero_rtt_waiters.remove(&id));
+                    (Poll::Ready(Ok(false)), removed)
+                }
+                ZeroRttState::None if state.connected => {
+                    let removed = this
+                        .waiter_id
+                        .take()
+                        .and_then(|id| state.zero_rtt_waiters.remove(&id));
+                    (Poll::Ready(Ok(false)), removed)
+                }
+                ZeroRttState::Pending | ZeroRttState::None => {
+                    if let Some(err) = state.close_reason.clone() {
+                        let removed = this
+                            .waiter_id
+                            .take()
+                            .and_then(|id| state.zero_rtt_waiters.remove(&id));
+                        (Poll::Ready(Err(err)), removed)
+                    } else {
+                        let id = *this
+                            .waiter_id
+                            .get_or_insert_with(|| state.alloc_waiter_id());
+                        let old = state.zero_rtt_waiters.insert(id, cx.waker().clone());
+                        (Poll::Pending, old)
+                    }
+                }
+            }
+        };
+        drop(old_waker);
+        outcome
+    }
+}
+
+impl Drop for QuicZeroRttAccepted {
+    fn drop(&mut self) {
+        if let Some(id) = self.waiter_id.take() {
+            let removed = self.handles.state.lock().zero_rtt_waiters.remove(&id);
+            drop(removed);
+        }
     }
 }
 
@@ -1486,10 +1796,10 @@ impl Future for QuicOpenBi {
         let this = self.get_mut();
         this.handles
             .poll_open_id(Dir::Bi, &mut this.waiter_id, cx)
-            .map_ok(|id| {
+            .map_ok(|(id, is_0rtt)| {
                 (
-                    QuicSendStream::new(id, Arc::clone(&this.handles)),
-                    QuicRecvStream::new(id, Arc::clone(&this.handles)),
+                    QuicSendStream::new(id, is_0rtt, Arc::clone(&this.handles)),
+                    QuicRecvStream::new(id, is_0rtt, Arc::clone(&this.handles)),
                 )
             })
     }
@@ -1518,7 +1828,7 @@ impl Future for QuicOpenUni {
         let this = self.get_mut();
         this.handles
             .poll_open_id(Dir::Uni, &mut this.waiter_id, cx)
-            .map_ok(|id| QuicSendStream::new(id, Arc::clone(&this.handles)))
+            .map_ok(|(id, is_0rtt)| QuicSendStream::new(id, is_0rtt, Arc::clone(&this.handles)))
     }
 }
 
@@ -1548,8 +1858,8 @@ impl QuicAcceptBi {
             .poll_accept_id(Dir::Bi, &mut self.waiter_id, cx)
             .map_ok(|id| {
                 (
-                    QuicSendStream::new(id, Arc::clone(&self.handles)),
-                    QuicRecvStream::new(id, Arc::clone(&self.handles)),
+                    QuicSendStream::new(id, false, Arc::clone(&self.handles)),
+                    QuicRecvStream::new(id, false, Arc::clone(&self.handles)),
                 )
             })
     }
@@ -1579,7 +1889,7 @@ impl QuicAcceptUni {
     ) -> Poll<Result<QuicRecvStream, ConnectionError>> {
         self.handles
             .poll_accept_id(Dir::Uni, &mut self.waiter_id, cx)
-            .map_ok(|id| QuicRecvStream::new(id, Arc::clone(&self.handles)))
+            .map_ok(|id| QuicRecvStream::new(id, false, Arc::clone(&self.handles)))
     }
 }
 

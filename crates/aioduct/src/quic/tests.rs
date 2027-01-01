@@ -3418,6 +3418,415 @@ fn manual_quic_handshake_succeeds_from_far_future_mono_time_origin() {
     assert!(client_conn.close_reason().is_none());
 }
 
+#[test]
+fn deterministic_0rtt_accept_and_reject_stream_id_reuse_and_waiter_wakeup() {
+    crate::tls::install_default_crypto_provider();
+    let cert = aioduct_test_server::tls::generate_self_signed(&["localhost"]);
+    let provider = crate::tls::crypto_provider();
+
+    let make_server_cfg = |max_early_data_size: u32| {
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert_der.clone()], cert.key_der.clone_key())
+            .unwrap();
+        server_tls.alpn_protocols = vec![b"h3".to_vec()];
+        server_tls.max_early_data_size = max_early_data_size;
+        let quic_server =
+            quinn_proto::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap();
+        let mut cfg = ServerConfig::with_crypto(Arc::new(quic_server));
+        let mut transport = TransportConfig::default();
+        transport.initial_rtt(Duration::from_millis(10));
+        transport.stream_receive_window(VarInt::from_u32(4096));
+        // Cap concurrent streams to 1 so Conn 3 exhausts 0-RTT stream credit
+        // after opening one bi and one uni stream, exercising `Event::Connected`
+        // waking parked `open_bi_waiters` and `open_uni_waiters`.
+        transport.max_concurrent_bidi_streams(VarInt::from_u32(1));
+        transport.max_concurrent_uni_streams(VarInt::from_u32(1));
+        cfg.transport_config(Arc::new(transport));
+        cfg
+    };
+
+    let shared_session_store: Arc<dyn rustls::client::ClientSessionStore> =
+        Arc::new(rustls::client::ClientSessionMemoryCache::new(32));
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert_der.clone()).unwrap();
+    let mut base_client_tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    base_client_tls.alpn_protocols = vec![b"h3".to_vec()];
+    base_client_tls.resumption =
+        rustls::client::Resumption::store(Arc::clone(&shared_session_store));
+    let make_client_cfg = |enable_early_data: bool| {
+        let mut client_tls = base_client_tls.clone();
+        client_tls.enable_early_data = enable_early_data;
+        let quic_client =
+            quinn_proto::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
+        let mut cfg = ClientConfig::new(Arc::new(quic_client));
+        let mut transport = TransportConfig::default();
+        transport.initial_rtt(Duration::from_millis(10));
+        transport.stream_receive_window(VarInt::from_u32(4096));
+        // Cap concurrent streams to 1 so Conn 3 exhausts 0-RTT stream credit
+        // after opening one bi and one uni stream, exercising `Event::Connected`
+        // waking parked `open_bi_waiters` and `open_uni_waiters`.
+        transport.max_concurrent_bidi_streams(VarInt::from_u32(1));
+        transport.max_concurrent_uni_streams(VarInt::from_u32(1));
+        cfg.transport_config(Arc::new(transport));
+        cfg
+    };
+
+    let rt_inner = ManualQuicRuntime::new();
+    let rt: Arc<dyn QuicRuntime> = Arc::new(ArcManualRuntime(Arc::clone(&rt_inner)));
+    let client_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43201).into();
+    let server_addr: SocketAddr = (IpAddr::V4(Ipv4Addr::LOCALHOST), 43243).into();
+    let client_sock = VirtualUdpSocket::new(client_addr);
+
+    let mut client_ep = QuicEndpoint::new_with_rng_seed(
+        EndpointConfig::default(),
+        Arc::clone(&client_sock) as Arc<dyn H3UdpSocket>,
+        rt,
+        Some([71u8; 32]),
+    );
+    client_ep.set_default_client_config(make_client_cfg(false));
+
+    let mut server_ep = Endpoint::new(
+        Arc::new(EndpointConfig::default()),
+        Some(Arc::new(make_server_cfg(u32::MAX))),
+        false,
+        Some([73u8; 32]),
+    );
+    let mut server_conn = None;
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // 1. Connection 1 completes at 1-RTT and receives a 0-RTT-capable NewSessionTicket.
+    {
+        let mut connecting = std::pin::pin!(
+            client_ep
+                .connect_with(make_client_cfg(false), server_addr, "localhost")
+                .unwrap()
+        );
+        let conn1 = loop {
+            pump_client_and_proto_server(
+                &rt_inner,
+                &client_sock,
+                server_addr,
+                &mut server_ep,
+                &mut server_conn,
+            );
+            if let Poll::Ready(res) = connecting.as_mut().poll(&mut cx) {
+                break res.unwrap();
+            }
+            rt_inner.advance(Duration::from_millis(5));
+        };
+        assert!(conn1.is_connected());
+        // Pump a few rounds so the server's post-handshake NewSessionTicket is delivered.
+        for _ in 0..8 {
+            pump_client_and_proto_server(
+                &rt_inner,
+                &client_sock,
+                server_addr,
+                &mut server_ep,
+                &mut server_conn,
+            );
+            rt_inner.advance(Duration::from_millis(5));
+        }
+        conn1.close(VarInt::from_u32(0), b"warmed");
+        drop(conn1);
+        for _ in 0..4 {
+            pump_client_and_proto_server(
+                &rt_inner,
+                &client_sock,
+                server_addr,
+                &mut server_ep,
+                &mut server_conn,
+            );
+            rt_inner.advance(Duration::from_millis(5));
+        }
+        server_conn = None;
+    }
+
+    // 2. Connection 2 enters 0-RTT and is accepted by the server.
+    {
+        let connecting = client_ep
+            .connect_with(make_client_cfg(true), server_addr, "localhost")
+            .unwrap();
+        let (conn2, accepted2) = connecting
+            .into_0rtt()
+            .expect("warmed TLS 1.3 ticket must enable 0-RTT");
+        assert!(!conn2.is_connected());
+
+        let (mut send0, recv0) = match std::pin::pin!(conn2.open_bi()).poll(&mut cx) {
+            Poll::Ready(Ok(pair)) => pair,
+            other => panic!("expected immediate 0-RTT bi stream, got {other:?}"),
+        };
+        assert!(send0.is_0rtt());
+        assert!(recv0.is_0rtt());
+        assert_eq!(send0.id(), quinn_proto::StreamId::from(VarInt::from_u32(0)));
+
+        assert_eq!(
+            Pin::new(&mut send0).poll_write(&mut cx, b"early-hello"),
+            Poll::Ready(Ok(11))
+        );
+        send0.finish().unwrap();
+
+        let mut accepted2 = std::pin::pin!(accepted2);
+        let accepted = loop {
+            pump_client_and_proto_server(
+                &rt_inner,
+                &client_sock,
+                server_addr,
+                &mut server_ep,
+                &mut server_conn,
+            );
+            if let Poll::Ready(res) = accepted2.as_mut().poll(&mut cx) {
+                break res.unwrap();
+            }
+            rt_inner.advance(Duration::from_millis(5));
+        };
+        assert!(
+            accepted,
+            "server with max_early_data_size=u32::MAX must accept 0-RTT"
+        );
+        assert!(conn2.is_connected());
+        let (_, sconn) = server_conn.as_mut().unwrap();
+        assert!(sconn.has_0rtt());
+        let sid = sconn
+            .streams()
+            .accept(quinn_proto::Dir::Bi)
+            .expect("server must observe 0-RTT stream 0");
+        let mut received = Vec::new();
+        {
+            let mut recv = sconn.recv_stream(sid);
+            let mut chunks = recv.read(true).unwrap();
+            while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+                received.extend_from_slice(&chunk.bytes);
+            }
+        }
+        assert_eq!(received, b"early-hello");
+        drop((send0, recv0));
+        conn2.close(VarInt::from_u32(0), b"done-accept");
+        drop(conn2);
+        for _ in 0..4 {
+            pump_client_and_proto_server(
+                &rt_inner,
+                &client_sock,
+                server_addr,
+                &mut server_ep,
+                &mut server_conn,
+            );
+            rt_inner.advance(Duration::from_millis(5));
+        }
+        server_conn = None;
+    }
+
+    // 3. Server rejects 0-RTT (max_early_data_size = 0): parked 0-RTT waiters wake
+    //    with ZeroRttRejected, and dropping old rejected 0-RTT StreamId(0)/StreamId(2)
+    //    AFTER opening recycled 1-RTT StreamId(0)/StreamId(2) must be a no-op!
+    server_ep.set_server_config(Some(Arc::new(make_server_cfg(0))));
+    {
+        let connecting = client_ep
+            .connect_with(make_client_cfg(true), server_addr, "localhost")
+            .unwrap();
+        let (conn3, accepted3) = connecting
+            .into_0rtt()
+            .expect("second ticket must enable 0-RTT attempt");
+
+        let (mut old_send0, mut old_recv0) = match std::pin::pin!(conn3.open_bi()).poll(&mut cx) {
+            Poll::Ready(Ok(pair)) => pair,
+            other => panic!("expected immediate 0-RTT bi stream, got {other:?}"),
+        };
+        let mut old_uni2 = match std::pin::pin!(conn3.open_uni()).poll(&mut cx) {
+            Poll::Ready(Ok(s)) => s,
+            other => panic!("expected immediate 0-RTT uni stream, got {other:?}"),
+        };
+        assert!(old_send0.is_0rtt() && old_recv0.is_0rtt() && old_uni2.is_0rtt());
+        assert_eq!(
+            old_send0.id(),
+            quinn_proto::StreamId::from(VarInt::from_u32(0))
+        );
+        assert_eq!(
+            old_uni2.id(),
+            quinn_proto::StreamId::from(VarInt::from_u32(2))
+        );
+        assert_eq!(
+            Pin::new(&mut old_send0).poll_write(&mut cx, b"discarded-0rtt"),
+            Poll::Ready(Ok(14))
+        );
+        assert_eq!(
+            Pin::new(&mut old_uni2).poll_write(&mut cx, &[0x00, 0x04, 0x00]),
+            Poll::Ready(Ok(3))
+        );
+
+        // Park BOTH a `recv.poll_read_chunk` waiter and a `send.stopped()` waiter on
+        // the 0-RTT stream before rejection arrives.
+        let recv_flag = Arc::new(FlagWaker::default());
+        let recv_waker = Waker::from(Arc::clone(&recv_flag));
+        let mut recv_cx = Context::from_waker(&recv_waker);
+        assert!(
+            Pin::new(&mut old_recv0)
+                .poll_read_chunk(&mut recv_cx, 1024)
+                .is_pending()
+        );
+
+        let stop_flag = Arc::new(FlagWaker::default());
+        let stop_waker = Waker::from(Arc::clone(&stop_flag));
+        let mut stop_cx = Context::from_waker(&stop_waker);
+        let mut old_stopped = std::pin::pin!(old_send0.stopped());
+        assert!(old_stopped.as_mut().poll(&mut stop_cx).is_pending());
+
+        // Park BOTH `open_bi()` and `open_uni()` while 0-RTT stream credit is
+        // exhausted (limit = 1). `Event::Connected` must wake both waiters when
+        // 1-RTT resets stream counters without emitting `StreamEvent::Available`.
+        let open_bi_flag = Arc::new(FlagWaker::default());
+        let open_bi_waker = Waker::from(Arc::clone(&open_bi_flag));
+        let mut open_bi_cx = Context::from_waker(&open_bi_waker);
+        let mut parked_open_bi = std::pin::pin!(conn3.open_bi());
+        assert!(parked_open_bi.as_mut().poll(&mut open_bi_cx).is_pending());
+
+        let open_uni_flag = Arc::new(FlagWaker::default());
+        let open_uni_waker = Waker::from(Arc::clone(&open_uni_flag));
+        let mut open_uni_cx = Context::from_waker(&open_uni_waker);
+        let mut parked_open_uni = std::pin::pin!(conn3.open_uni());
+        assert!(parked_open_uni.as_mut().poll(&mut open_uni_cx).is_pending());
+
+        let mut accepted3 = std::pin::pin!(accepted3);
+        let accepted = loop {
+            pump_client_and_proto_server(
+                &rt_inner,
+                &client_sock,
+                server_addr,
+                &mut server_ep,
+                &mut server_conn,
+            );
+            if let Poll::Ready(res) = accepted3.as_mut().poll(&mut cx) {
+                break res.unwrap();
+            }
+            rt_inner.advance(Duration::from_millis(5));
+        };
+        assert!(
+            !accepted,
+            "server with max_early_data_size=0 must reject 0-RTT"
+        );
+        assert!(conn3.is_connected());
+        assert!(
+            recv_flag.0.load(Ordering::Acquire),
+            "0-RTT rejection must wake parked recv_readable waiter"
+        );
+        assert!(
+            stop_flag.0.load(Ordering::Acquire),
+            "0-RTT rejection must wake parked send_stopped waiter"
+        );
+        assert!(
+            open_bi_flag.0.load(Ordering::Acquire),
+            "Event::Connected must wake parked open_bi waiter"
+        );
+        assert!(
+            open_uni_flag.0.load(Ordering::Acquire),
+            "Event::Connected must wake parked open_uni waiter"
+        );
+        assert!(matches!(
+            Pin::new(&mut old_recv0).poll_read_chunk(&mut cx, 1024),
+            Poll::Ready(Err(ReadRejection::ZeroRttRejected))
+        ));
+        assert!(matches!(
+            old_stopped.as_mut().poll(&mut cx),
+            Poll::Ready(Err(super::StoppedRejection::ZeroRttRejected))
+        ));
+        assert!(matches!(
+            Pin::new(&mut old_send0).poll_write(&mut cx, b"more"),
+            Poll::Ready(Err(WriteRejection::ZeroRttRejected))
+        ));
+
+        // Complete the woken parked `open_bi()` and `open_uni()` futures into
+        // recycled 1-RTT StreamId(0) and StreamId(2) BEFORE dropping/resetting
+        // the old rejected 0-RTT handles that share those exact numeric IDs!
+        let (mut new_send0, mut new_recv0) = match parked_open_bi.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(pair)) => pair,
+            other => panic!("expected recycled 1-RTT bi stream 0, got {other:?}"),
+        };
+        let mut new_uni2 = match parked_open_uni.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(s)) => s,
+            other => panic!("expected recycled 1-RTT uni stream 2, got {other:?}"),
+        };
+        assert!(!new_send0.is_0rtt() && !new_recv0.is_0rtt() && !new_uni2.is_0rtt());
+        assert_eq!(new_send0.id(), old_send0.id());
+        assert_eq!(new_uni2.id(), old_uni2.id());
+
+        // Explicitly reset, stop, and drop the OLD rejected 0-RTT handles.
+        let _ = old_send0.reset(VarInt::from_u32(0x10c));
+        let _ = old_recv0.stop(VarInt::from_u32(0x10c));
+        let _ = old_uni2.reset(VarInt::from_u32(0x10c));
+        drop((old_stopped, old_send0, old_recv0, old_uni2));
+
+        // Recycled 1-RTT StreamId(0) and StreamId(2) must still work cleanly!
+        assert_eq!(
+            Pin::new(&mut new_uni2).poll_write(&mut cx, &[0x00, 0x04, 0x00]),
+            Poll::Ready(Ok(3))
+        );
+        assert_eq!(
+            Pin::new(&mut new_send0).poll_write(&mut cx, b"1rtt-retry-ok"),
+            Poll::Ready(Ok(13))
+        );
+        new_send0.finish().unwrap();
+
+        for _ in 0..8 {
+            pump_client_and_proto_server(
+                &rt_inner,
+                &client_sock,
+                server_addr,
+                &mut server_ep,
+                &mut server_conn,
+            );
+            rt_inner.advance(Duration::from_millis(5));
+        }
+
+        let (_, sconn) = server_conn.as_mut().unwrap();
+        assert!(!sconn.has_0rtt());
+        let sid_bi = sconn
+            .streams()
+            .accept(quinn_proto::Dir::Bi)
+            .expect("server must receive recycled 1-RTT bi stream 0");
+        assert_eq!(sid_bi, new_send0.id());
+        let mut bi_data = Vec::new();
+        {
+            let mut recv = sconn.recv_stream(sid_bi);
+            let mut chunks = recv.read(true).unwrap();
+            while let Ok(Some(chunk)) = chunks.next(usize::MAX) {
+                bi_data.extend_from_slice(&chunk.bytes);
+            }
+        }
+        assert_eq!(bi_data, b"1rtt-retry-ok");
+        sconn.send_stream(sid_bi).write(b"1rtt-reply").unwrap();
+        sconn.send_stream(sid_bi).finish().unwrap();
+
+        let sid_uni = sconn
+            .streams()
+            .accept(quinn_proto::Dir::Uni)
+            .expect("server must receive recycled 1-RTT uni stream 2");
+        assert_eq!(sid_uni, new_uni2.id());
+
+        for _ in 0..8 {
+            pump_client_and_proto_server(
+                &rt_inner,
+                &client_sock,
+                server_addr,
+                &mut server_ep,
+                &mut server_conn,
+            );
+            rt_inner.advance(Duration::from_millis(5));
+        }
+        let reply = match Pin::new(&mut new_recv0).poll_read_chunk(&mut cx, 1024) {
+            Poll::Ready(Ok(Some(chunk))) => chunk.bytes,
+            other => panic!("expected 1-RTT reply on recycled stream 0, got {other:?}"),
+        };
+        assert_eq!(&reply[..], b"1rtt-reply");
+        drop((new_send0, new_recv0, new_uni2, conn3));
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 #[should_panic(expected = "MonoClock must match the driving RuntimeCompletion")]

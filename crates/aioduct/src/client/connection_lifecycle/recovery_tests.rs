@@ -71,6 +71,10 @@ async fn assert_recovered_request(
             Err(PooledSendOutcome::Failed(error)) => {
                 panic!("closed pooled dispatcher did not return the exact request: {error}")
             }
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            Err(PooledSendOutcome::ZeroRttRejected) => {
+                panic!("unexpected 0-RTT rejection on H1/H2 pooled dispatcher")
+            }
         };
 
         assert_eq!(
@@ -474,6 +478,10 @@ async fn pooled_h1_failure_after_serialization_does_not_recover_request() {
             panic!("request was recovered after its body reached the transport")
         }
         Ok(_) => panic!("server closed without sending a response"),
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        Err(PooledSendOutcome::ZeroRttRejected) => {
+            panic!("unexpected 0-RTT rejection on H1 pooled dispatcher")
+        }
     }
     assert_eq!(pooled.requests_served(), 1);
     server.await.unwrap();

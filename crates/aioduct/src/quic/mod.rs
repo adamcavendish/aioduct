@@ -82,7 +82,7 @@ pub(crate) use compio_udp::{CompioUdpCloseHandle, CompioUdpSocket};
 #[allow(unused_imports)] // Local types exposed for thread-local HTTP/3 transport and tests.
 pub(crate) use connection::{
     LocalQuicConnecting, LocalQuicConnection, QuicAcceptBi, QuicAcceptUni, QuicClosed,
-    QuicConnecting, QuicConnection,
+    QuicConnecting, QuicConnection, QuicOpenUni, QuicZeroRttAccepted,
 };
 #[cfg(all(
     not(target_arch = "wasm32"),
@@ -111,7 +111,7 @@ pub(crate) use runtime::{
 #[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(unused_imports))]
 pub(crate) use stream::{
     FinishRejection, QuicChunk, QuicRecvStream, QuicSendStream, QuicStopped, ReadRejection,
-    WriteRejection,
+    StoppedRejection, WriteRejection,
 };
 #[cfg(all(test, feature = "compio", feature = "http3", feature = "rustls"))]
 pub(crate) use udp::wrap_async_io_udp_socket;

@@ -193,6 +193,10 @@ pub(super) enum PooledSendOutcome<B> {
         error: AioductError,
         request: Box<http::Request<B>>,
     },
+    /// QUIC rejected 0-RTT early data and discarded all 0-RTT streams on this
+    /// connection; the underlying 1-RTT connection can still serve a retry.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    ZeroRttRejected,
     Failed(AioductError),
 }
 
@@ -202,6 +206,11 @@ impl<B> PooledSendOutcome<B> {
             Self::PreSubmitRejected { error, .. }
             | Self::Recovered { error, .. }
             | Self::Failed(error) => error,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            Self::ZeroRttRejected => AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                code: None,
+                message: "HTTP/3 0-RTT early data rejected by peer".to_owned(),
+            }),
         }
     }
 }
@@ -522,6 +531,32 @@ impl<B: 'static> HttpEngineCore<B> {
             return (first, notify);
         }
         (conn, notify)
+    }
+
+    /// Attach exchange accounting and split out the initiating stream sender
+    /// for an unconfirmed 0-RTT HTTP/3 connection without publishing `base`
+    /// into the shared pool or spawning its watcher yet.
+    ///
+    /// Keeps the budget temporarily reusable so an early-data rejection can
+    /// recycle the first permit and acquire a 1-RTT retry permit before
+    /// publication (even when `no_connection_reuse` is set).
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) fn prepare_deferred_multiplex(
+        &self,
+        key: &PoolKey,
+        mut conn: PooledConnection<B>,
+    ) -> (PooledConnection<B>, PooledConnection<B>) {
+        self.pool.attach_exchange_budget(key, &mut conn, true);
+        let permit = conn.take_active_stream_permit();
+        let first = conn
+            .clone_multiplex_sender(permit)
+            .unwrap_or_else(|| unreachable!("only H2/H3 senders are shared"));
+        // Transfer active-slot ownership exclusively to `first` (matching
+        // `share_multiplex`) so dropping an unpublished or non-reusable `base`
+        // never double-decrements `inner.active[key]`.
+        conn.pool = std::sync::Weak::new();
+        conn.key = None;
+        (first, conn)
     }
 
     pub(super) fn checkin_connection(
@@ -1100,6 +1135,9 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
                     crate::h3_transport::H3SendOutcome::Recovered { error, request } => {
                         PooledSendOutcome::Recovered { error, request }
                     }
+                    crate::h3_transport::H3SendOutcome::ZeroRttRejected => {
+                        PooledSendOutcome::ZeroRttRejected
+                    }
                     crate::h3_transport::H3SendOutcome::Failed(error) => {
                         PooledSendOutcome::Failed(error)
                     }
@@ -1197,6 +1235,9 @@ impl HttpEngineCore<crate::body::BoxBodyLocal> {
                 .map_err(|outcome| match outcome {
                     crate::h3_transport::H3SendOutcome::Recovered { error, request } => {
                         PooledSendOutcome::Recovered { error, request }
+                    }
+                    crate::h3_transport::H3SendOutcome::ZeroRttRejected => {
+                        PooledSendOutcome::ZeroRttRejected
                     }
                     crate::h3_transport::H3SendOutcome::Failed(error) => {
                         PooledSendOutcome::Failed(error)

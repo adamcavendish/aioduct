@@ -22,6 +22,7 @@ mod request_streaming;
 mod retry_evidence;
 mod socket_factory;
 mod transport_progress;
+mod zero_rtt;
 
 // Abandoned handshakes drain for multiple probe timeouts. Use a loopback
 // RTT while still waiting for the real driver and socket disposal signals.

@@ -56,6 +56,7 @@ pub(crate) struct H3BuildInputs<'a> {
     has_max_connections_per_key: bool,
     h3_config: Option<&'a crate::http3::Http3Config>,
     h3_udp_socket_factory: Option<Arc<dyn crate::H3UdpSocketFactory>>,
+    h3_zero_rtt: bool,
 }
 
 /// Mode-specific assembly hooks used by [`HttpEngineBuilder::build_inner`].
@@ -109,6 +110,7 @@ impl<R: RuntimePoll> BuildEngineMode<R> for SendMode {
             inputs.has_max_connections_per_key,
             inputs.h3_config,
             inputs.h3_udp_socket_factory,
+            inputs.h3_zero_rtt,
         )?))
     }
 }
@@ -149,6 +151,7 @@ impl<R: RuntimeLocal> BuildEngineMode<R> for LocalMode {
             inputs.has_max_connections_per_key,
             inputs.h3_config,
             inputs.h3_udp_socket_factory,
+            inputs.h3_zero_rtt,
         )?))
     }
 }
@@ -583,16 +586,8 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
             http2.validate()?;
         }
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        {
-            if let Some(h3_config) = &self.h3_config {
-                h3_config.validate()?;
-            }
-            if self.h3_zero_rtt {
-                return Err(AioductError::Unsupported(
-                    "HTTP/3 0-RTT is not supported: peer settings and early-data rejection cannot yet be validated"
-                        .to_owned(),
-                ));
-            }
+        if let Some(h3_config) = &self.h3_config {
+            h3_config.validate()?;
         }
         #[cfg(unix)]
         {
@@ -693,6 +688,7 @@ impl<R, C, M: ExecutionMode> HttpEngineBuilderInner<R, C, M> {
             has_max_connections_per_key: self.pool_max_connections_per_key.is_some(),
             h3_config: self.h3_config.as_ref(),
             h3_udp_socket_factory: self.h3_udp_socket_factory,
+            h3_zero_rtt: self.h3_zero_rtt,
         })?;
 
         let accept_encoding_header = self.accept_encoding.header_value();

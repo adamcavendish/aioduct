@@ -22,6 +22,7 @@ fn build_quic_endpoint(tls: Arc<rustls::ClientConfig>, local: IpAddr) -> QuicEnd
         false,
         Some(&config),
         None,
+        false,
     )
     .unwrap() else {
         unreachable!()

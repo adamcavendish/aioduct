@@ -6,7 +6,7 @@ thin multi-runtime QUIC async driver directly over
 [quinn-proto](https://crates.io/crates/quinn-proto) and
 [quinn-udp](https://crates.io/crates/quinn-udp) — with no runtime dependency on
 the upstream `quinn` or `h3` crates. Unsupported higher-level protocol features
-(such as extended CONNECT and 0-RTT) fail closed explicitly.
+(such as extended CONNECT) fail closed explicitly.
 
 The Tokio-only
 [`http3-streaming-upload`](https://github.com/adamcavendish/aioduct/tree/main/examples/tokio/http3-streaming-upload)
@@ -496,25 +496,51 @@ with `AioductError::Unsupported`.
 
 ## 0-RTT (Early Data)
 
-Aioduct does not currently send HTTP/3 requests as 0-RTT early data. The
-`h3_zero_rtt` setter remains available for compatibility, but enabling it fails
-client construction with `AioductError::Unsupported`:
+Enable HTTP/3 0-RTT (early data) for repeat QUIC connections by calling
+`.h3_zero_rtt(true)` alongside `.http3(true)` or `.alt_svc_h3(true)`
+([RFC 8470](https://www.rfc-editor.org/rfc/rfc8470),
+[RFC 9001 §4.6](https://www.rfc-editor.org/rfc/rfc9001#section-4.6),
+[RFC 9114 §7.2.4.2](https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.2),
+[RFC 9204 §3.2.3](https://www.rfc-editor.org/rfc/rfc9204#section-3.2.3)):
 
 ```rust,no_run
 use aioduct::TokioClient;
 
-let result = TokioClient::builder()
+let _client = TokioClient::builder()
     .http3(true)
     .h3_zero_rtt(true)
-    .build();
-
-assert!(matches!(result, Err(aioduct::AioductError::Unsupported(_))));
+    .build()?;
 # Ok::<(), aioduct::AioductError>(())
 ```
 
-This fails closed because a correct implementation must validate remembered
-peer SETTINGS and handle early-data rejection without weakening the request
-replay policy. Leave 0-RTT disabled, which is the default.
+Key safety and protocol guarantees:
+
+- **Automatic request gating (RFC 8470 §4, RFC 9110 §9.2.1)** — only safe,
+  replayable requests (`GET`, `HEAD`, `OPTIONS`, `TRACE` with an empty or
+  buffered body) are sent in 0-RTT. Unsafe methods (`POST`, `PUT`, `DELETE`,
+  `PATCH`, `CONNECT`, custom methods), streaming one-shot bodies, and forwarded
+  requests (`ForwardBuilder`) always use 1-RTT. Direct origin requests do not
+  emit `Early-Data: 1` (RFC 8470 §5.1).
+- **Private until 1-RTT confirmation** — an unconfirmed 0-RTT QUIC connection is
+  kept out of the shared connection pool and SAN coalescing index until the
+  1-RTT handshake, `h3` ALPN verification, and post-handshake `SETTINGS`
+  validation complete, preventing concurrent unsafe requests from entering 0-RTT.
+- **Isolated QUIC session and `SETTINGS` cache (RFC 9001 §4.6, RFC 9114 §7.2.4.2,
+  RFC 9204 §3.2.3)** — TLS 1.3 resumption tickets (`max_early_data_size ==
+  u32::MAX`) and validated peer HTTP/3 `SETTINGS` are stored in a bounded
+  QUIC-only cache keyed by `(sni, target_host, target_port)` and isolated from
+  TCP TLS session caches. Incompatible post-handshake `SETTINGS` reductions or
+  compatibility checks close the connection with `H3_SETTINGS_ERROR` (`0x109`) or
+  `QPACK_DECODER_STREAM_ERROR` (`0x202`) and invalidate the cached entry.
+- **Transparent 1-RTT recovery (RFC 8470 §5.2)** — if the peer rejects 0-RTT
+  early data or replies with `425 Too Early` to a request sent in early data,
+  aioduct performs one automatic zero-backoff 1-RTT retry (reusing the confirmed
+  1-RTT connection, re-signing RFC 9421 message signatures, honoring request,
+  connect, and first-byte deadlines, and without consuming
+  `RetryConfig::max_retries`). Non-0-RTT `425 Too Early` responses and forwarded
+  `425` responses are returned directly without auto-retrying.
+- **Clean no-op without HTTP/3** — calling `.h3_zero_rtt(true)` without
+  `.http3(true)` or `.alt_svc_h3(true)` leaves HTTP/3 disabled and succeeds.
 
 ## Request Upload Lifecycle
 
@@ -663,9 +689,6 @@ The following capabilities remain intentionally deferred and fail closed:
   authority fails closed until forwarding parity work lifts the boundary.
 - **Extended CONNECT** — HTTP/3 CONNECT and forwarded HTTP/3 extended CONNECT
   metadata (RFC 9220) are rejected before opening a request stream.
-- **0-RTT** — `h3_zero_rtt(true)` is retained for API compatibility, but
-  building that client returns `AioductError::Unsupported`. Validating remembered peer
-  SETTINGS is required before this can be safe.
 
 ## Transport Tuning and Custom UDP Sockets
 

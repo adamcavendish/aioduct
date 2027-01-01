@@ -73,35 +73,56 @@ async fn builder_http3_enable_sets_prefer_and_endpoint() {
 
 #[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
 #[tokio::test]
-async fn builder_http3_0rtt_fails_closed_for_any_setter_order() {
+async fn builder_http3_0rtt_enables_for_any_setter_order_and_is_noop_without_h3() {
     install_crypto();
     let after_http3 = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .http3(true)
         .h3_zero_rtt(true)
-        .build();
-    let after_http3 = match after_http3 {
-        Err(error) => error,
-        Ok(_) => panic!("enabling HTTP/3 0-RTT must fail closed"),
-    };
+        .build()
+        .expect("http3(true) followed by h3_zero_rtt(true) should succeed");
     assert!(
-        matches!(&after_http3, crate::error::AioductError::Unsupported(message) if message.contains("0-RTT")),
-        "unexpected error: {after_http3:?}"
+        after_http3
+            .inner
+            .h3_endpoint
+            .as_ref()
+            .is_some_and(crate::h3_transport::Endpoints::has_zero_rtt)
     );
 
     let before_http3 = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .h3_zero_rtt(true)
         .http3(true)
-        .build();
-    let before_http3 = match before_http3 {
-        Err(error) => error,
-        Ok(_) => panic!("enabling HTTP/3 0-RTT must fail closed"),
-    };
+        .build()
+        .expect("h3_zero_rtt(true) followed by http3(true) should succeed");
     assert!(
-        matches!(&before_http3, crate::error::AioductError::Unsupported(message) if message.contains("0-RTT")),
-        "unexpected error: {before_http3:?}"
+        before_http3
+            .inner
+            .h3_endpoint
+            .as_ref()
+            .is_some_and(crate::h3_transport::Endpoints::has_zero_rtt)
     );
+
+    let with_alt_svc = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .tls(crate::tls::RustlsConnector::with_webpki_roots())
+        .alt_svc_h3(true)
+        .h3_zero_rtt(true)
+        .build()
+        .expect("alt_svc_h3(true) + h3_zero_rtt(true) should succeed");
+    assert!(
+        with_alt_svc
+            .inner
+            .h3_endpoint
+            .as_ref()
+            .is_some_and(crate::h3_transport::Endpoints::has_zero_rtt)
+    );
+
+    let without_h3 = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        .tls(crate::tls::RustlsConnector::with_webpki_roots())
+        .h3_zero_rtt(true)
+        .build()
+        .expect("h3_zero_rtt(true) without HTTP/3 enabled should be a clean no-op");
+    assert!(without_h3.inner.h3_endpoint.is_none());
 }
 
 #[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]

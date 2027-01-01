@@ -79,6 +79,8 @@ mod response;
     feature = "rustls"
 ))]
 pub(crate) mod test_peer;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(crate) mod zero_rtt;
 
 #[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
 pub(crate) use request::send_on_h3;
@@ -87,8 +89,9 @@ pub(crate) use request::send_on_h3;
 pub(crate) use request::send_on_h3_local;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) use request::{
-    H3ReplayEvidence, H3SendOutcome, connection_is_unusable, is_endpoint_failure, replay_evidence,
-    send_request, send_request_local, send_request_pooled, send_request_pooled_local,
+    H3ReplayEvidence, H3SendOutcome, SentInEarlyData, connection_is_unusable, is_endpoint_failure,
+    replay_evidence, send_request, send_request_local, send_request_pooled,
+    send_request_pooled_local,
 };
 #[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
 pub(crate) use transport_impl::connect_h3;
@@ -106,10 +109,12 @@ use transport_impl::prepare_h3_with_group;
 pub(crate) use transport_impl::quic_client_config;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) use transport_impl::{
-    DialTarget, Endpoints, ExclusiveConfig, H3Acquisition, H3Connection, H3SendRequest,
-    LocalEndpoints, LocalExclusiveConfig, connect_h3_addrs, connect_h3_addrs_local,
+    DialTarget, Endpoints, ExclusiveConfig, FreshZeroRttH3, H3Acquisition, H3Connection,
+    H3SendRequest, LocalEndpoints, LocalExclusiveConfig, connect_h3_addrs, connect_h3_addrs_local,
     permits_tcp_fallback, transport_addr, validate_sni_for_host,
 };
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(crate) use zero_rtt::{ZeroRttKey, ZeroRttStore};
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 mod transport_impl {
@@ -160,6 +165,35 @@ mod transport_impl {
 
         pub(crate) fn admission_closed(&self) -> impl std::future::Future<Output = ()> + use<B> {
             self.admission.clone().closed()
+        }
+
+        pub(crate) fn is_quic_connected(&self) -> bool {
+            self.send_request
+                .clone_raw()
+                .is_ok_and(|raw| raw.is_quic_connected())
+        }
+
+        pub(crate) fn wait_quic_connected(
+            &self,
+        ) -> Result<crate::quic::QuicZeroRttAccepted, AioductError> {
+            let raw = self.send_request.clone_raw()?;
+            Ok(raw.wait_quic_connected())
+        }
+
+        pub(crate) async fn wait_1rtt_ready(&self) -> Result<bool, AioductError> {
+            let raw = self.send_request.clone_raw()?;
+            raw.wait_1rtt_ready()
+                .await
+                .map_err(AioductError::HttpProtocol)
+        }
+
+        pub(crate) fn peer_certificates(
+            &self,
+        ) -> Option<Vec<rustls::pki_types::CertificateDer<'static>>> {
+            self.send_request
+                .clone_raw()
+                .ok()
+                .and_then(|raw| raw.peer_certificates())
         }
 
         #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
@@ -405,6 +439,7 @@ mod transport_impl {
         }
     }
 
+    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     pub(super) async fn prepare_h3_with_group<M: H3TransportMode>(
         handshake: lifecycle::HandshakeGuard<M::QuicConn>,
         observation: Option<ConnectionObservationOwner>,
@@ -413,12 +448,38 @@ mod transport_impl {
         clock: MonoClock,
         created_at: MonoTime,
     ) -> Result<PreparedH3Connection<M>, AioductError> {
+        prepare_h3_with_group_and_zero_rtt(
+            handshake,
+            observation,
+            tasks,
+            max_field_section_size,
+            clock,
+            created_at,
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn prepare_h3_with_group_and_zero_rtt<M: H3TransportMode>(
+        handshake: lifecycle::HandshakeGuard<M::QuicConn>,
+        observation: Option<ConnectionObservationOwner>,
+        tasks: TaskGroup,
+        max_field_section_size: u64,
+        clock: MonoClock,
+        created_at: MonoTime,
+        zero_rtt: Option<connection::ZeroRttDriverConfig>,
+    ) -> Result<PreparedH3Connection<M>, AioductError> {
         let driver_connection = handshake.connection.clone();
         let quic = lifecycle::AsQuicConnection::as_quic(&driver_connection);
         let lifecycle = lifecycle::LifecycleHandle::<M::BoxBody>::new(quic.driver().clone(), tasks);
         let result = lifecycle::until_driver_ends(
             &lifecycle.core.driver,
-            connection::H3ClientDriver::new(quic, max_field_section_size, clock),
+            connection::H3ClientDriver::new_with_zero_rtt(
+                quic,
+                max_field_section_size,
+                clock,
+                zero_rtt,
+            ),
         )
         .await;
         let (driver, send_request) = result
@@ -457,6 +518,7 @@ mod transport_impl {
     pub struct ExclusiveConfig {
         pub(super) runtime: Arc<dyn crate::quic::QuicRuntime>,
         pub(super) client: quinn_proto::ClientConfig,
+        pub(super) zero_rtt: Option<endpoint::ZeroRttEndpointConfig>,
         pub(super) local: Option<IpAddr>,
         #[cfg(target_os = "linux")]
         pub(crate) interface: Option<String>,
@@ -473,6 +535,7 @@ mod transport_impl {
     pub struct LocalExclusiveConfig {
         pub(super) runtime: Rc<dyn crate::quic::LocalQuicRuntime>,
         pub(super) client: quinn_proto::ClientConfig,
+        pub(super) zero_rtt: Option<endpoint::ZeroRttEndpointConfig>,
         pub(super) local: Option<IpAddr>,
         #[cfg(target_os = "linux")]
         pub(crate) interface: Option<String>,
@@ -530,6 +593,18 @@ mod transport_impl {
             }
         }
 
+        fn zero_rtt_config(&self) -> Option<&endpoint::ZeroRttEndpointConfig> {
+            match self {
+                Self::Shared(shared) => shared.zero_rtt.as_ref(),
+                Self::Exclusive(config) => config.zero_rtt.as_ref(),
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn has_zero_rtt(&self) -> bool {
+            self.zero_rtt_config().is_some()
+        }
+
         pub(crate) fn families(&self) -> (bool, bool) {
             match self {
                 Self::Shared(shared) => (shared.has_ipv4, shared.has_ipv6),
@@ -567,9 +642,14 @@ mod transport_impl {
                 finite,
                 None,
                 None,
+                false,
             )
         }
 
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "internal HTTP/3 endpoint builder inputs"
+        )]
         pub(crate) fn new_with<R: RuntimePoll>(
             clock: LazyMonoClock,
             tls: Arc<rustls::ClientConfig>,
@@ -577,6 +657,7 @@ mod transport_impl {
             finite: bool,
             h3_config: Option<&crate::http3::Http3Config>,
             socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
+            zero_rtt: bool,
         ) -> Result<Self, AioductError> {
             validate_udp_bind_options(&bind, socket_factory.is_some())?;
             let max_field_section_size = h3_config.map_or(
@@ -584,7 +665,12 @@ mod transport_impl {
                 crate::http3::Http3Config::resolved_max_field_section_size,
             );
             let sni_enabled = tls.enable_sni;
-            let client = quic_client_config_with(tls, h3_config)?;
+            let (client, base_tls, transport_config) = quic_client_config_parts(tls, h3_config)?;
+            let zero_rtt_cfg = zero_rtt.then(|| endpoint::ZeroRttEndpointConfig {
+                base_tls,
+                transport_config,
+                store: Arc::new(ZeroRttStore::new()),
+            });
             bind.local = bind.local.map(|ip| ip.to_canonical());
             let runtime: Arc<dyn crate::quic::QuicRuntime> =
                 Arc::new(crate::quic::RuntimePollQuic::<R>::with_clock(clock));
@@ -592,6 +678,7 @@ mod transport_impl {
                 Ok(Self::Exclusive(ExclusiveConfig {
                     runtime,
                     client,
+                    zero_rtt: zero_rtt_cfg,
                     local: bind.local,
                     #[cfg(target_os = "linux")]
                     interface: bind.interface.map(str::to_owned),
@@ -606,6 +693,7 @@ mod transport_impl {
                 Ok(Self::Shared(Box::new(SharedEndpoints::bind_with_factory(
                     runtime,
                     &client,
+                    zero_rtt_cfg,
                     bind,
                     socket_factory.as_deref(),
                     max_field_section_size,
@@ -628,6 +716,18 @@ mod transport_impl {
                 Self::Shared(shared) => shared.sni_enabled,
                 Self::Exclusive(config) => config.sni_enabled,
             }
+        }
+
+        fn zero_rtt_config(&self) -> Option<&endpoint::ZeroRttEndpointConfig> {
+            match self {
+                Self::Shared(shared) => shared.zero_rtt.as_ref(),
+                Self::Exclusive(config) => config.zero_rtt.as_ref(),
+            }
+        }
+
+        #[cfg(test)]
+        pub(crate) fn has_zero_rtt(&self) -> bool {
+            self.zero_rtt_config().is_some()
         }
 
         pub(crate) fn families(&self) -> (bool, bool) {
@@ -665,9 +765,14 @@ mod transport_impl {
                 finite,
                 None,
                 None,
+                false,
             )
         }
 
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "internal local HTTP/3 endpoint builder inputs"
+        )]
         pub(crate) fn new_with<R: RuntimeLocal>(
             clock: LazyMonoClock,
             tls: Arc<rustls::ClientConfig>,
@@ -675,6 +780,7 @@ mod transport_impl {
             finite: bool,
             h3_config: Option<&crate::http3::Http3Config>,
             socket_factory: Option<Arc<dyn H3UdpSocketFactory>>,
+            zero_rtt: bool,
         ) -> Result<Self, AioductError> {
             validate_udp_bind_options(&bind, socket_factory.is_some())?;
             let max_field_section_size = h3_config.map_or(
@@ -682,7 +788,12 @@ mod transport_impl {
                 crate::http3::Http3Config::resolved_max_field_section_size,
             );
             let sni_enabled = tls.enable_sni;
-            let client = quic_client_config_with(tls, h3_config)?;
+            let (client, base_tls, transport_config) = quic_client_config_parts(tls, h3_config)?;
+            let zero_rtt_cfg = zero_rtt.then(|| endpoint::ZeroRttEndpointConfig {
+                base_tls,
+                transport_config,
+                store: Arc::new(ZeroRttStore::new()),
+            });
             bind.local = bind.local.map(|ip| ip.to_canonical());
             let runtime: Rc<dyn crate::quic::LocalQuicRuntime> =
                 Rc::new(crate::quic::RuntimeLocalQuic::<R>::with_clock(clock));
@@ -690,6 +801,7 @@ mod transport_impl {
                 Ok(Self::Exclusive(LocalExclusiveConfig {
                     runtime,
                     client,
+                    zero_rtt: zero_rtt_cfg,
                     local: bind.local,
                     #[cfg(target_os = "linux")]
                     interface: bind.interface.map(str::to_owned),
@@ -705,6 +817,7 @@ mod transport_impl {
                     LocalSharedEndpoints::bind_with_factory(
                         runtime,
                         &client,
+                        zero_rtt_cfg,
                         bind,
                         socket_factory.as_deref(),
                         max_field_section_size,
@@ -720,11 +833,24 @@ mod transport_impl {
         pub(crate) server_name: &'a str,
         pub(crate) is_current: F,
         pub(crate) deadline: DispatchDeadline,
+        pub(crate) zero_rtt_key: Option<ZeroRttKey>,
+        pub(crate) allow_zero_rtt: bool,
+    }
+
+    /// Private, unconfirmed 0-RTT HTTP/3 connection awaiting 1-RTT handshake
+    /// completion (`Event::Connected` + `verify_h3_alpn`) before publication
+    /// into the shared pool and `san_index`.
+    pub(crate) struct FreshZeroRttH3<B = BoxBodySend> {
+        pub(crate) pooled: PooledConnection<B>,
+        pub(crate) retain_peer_chain: bool,
+        pub(crate) zero_rtt_key: ZeroRttKey,
+        pub(crate) zero_rtt_store: Arc<ZeroRttStore>,
     }
 
     /// Only a fresh sender still needs publication and an exchange tracker.
     pub(crate) enum H3Acquisition<B = BoxBodySend> {
         Fresh(PooledConnection<B>),
+        FreshZeroRtt(Box<FreshZeroRttH3<B>>),
         Reuse(PooledConnection<B>),
     }
 
@@ -783,6 +909,8 @@ mod transport_impl {
             server_name: target.server_name,
             is_current: &target.is_current as &(dyn Fn() -> bool + Send + Sync),
             deadline: target.deadline,
+            zero_rtt_key: target.zero_rtt_key,
+            allow_zero_rtt: target.allow_zero_rtt,
         };
         connect_h3_addrs_erased::<R>(
             endpoints,
@@ -844,17 +972,72 @@ mod transport_impl {
             );
         }
         let server_name = target.server_name;
+        let zero_rtt_cfg = endpoints.zero_rtt_config();
+        let mut active_zero_rtt: Option<ActiveZeroRtt> = None;
         let connected = if member.is_some() {
-            let connect = |ticket, addr| async move {
-                // A failed attempt and its successor can share one outer poll.
-                // Check after the observer callback, before touching the socket.
-                target.deadline.check()?;
-                match endpoints {
-                    Endpoints::Shared(shared) => {
-                        shared.connect::<R>(ticket, addr, server_name).await
-                    }
-                    Endpoints::Exclusive(config) => {
-                        config.connect::<R>(ticket, addr, server_name).await
+            let allow_0rtt_once = std::sync::atomic::AtomicBool::new(target.allow_zero_rtt);
+            let connect = |ticket, addr: SocketAddr| {
+                let allow_0rtt = allow_0rtt_once.swap(false, std::sync::atomic::Ordering::AcqRel);
+                let zcfg = zero_rtt_cfg.cloned();
+                async move {
+                    // A failed attempt and its successor can share one outer poll.
+                    // Check after the observer callback, before touching the socket.
+                    target.deadline.check()?;
+                    match plan_member_dial(zcfg, server_name, addr, allow_0rtt)? {
+                        MemberDialPlan::ZeroRtt {
+                            cfg,
+                            store,
+                            key,
+                            conn_gen,
+                            remembered_settings,
+                        } => {
+                            let outcome = match endpoints {
+                                Endpoints::Shared(shared) => {
+                                    shared
+                                        .connect_0rtt::<R>(ticket, addr, server_name, cfg)
+                                        .await?
+                                }
+                                Endpoints::Exclusive(config) => {
+                                    config
+                                        .connect_0rtt::<R>(ticket, addr, server_name, cfg)
+                                        .await?
+                                }
+                            };
+                            Ok(match outcome {
+                                handshake::ConnectedQuicHandshake::ZeroRtt {
+                                    connection,
+                                    accepted,
+                                } => (
+                                    connection,
+                                    Some(ActiveZeroRtt {
+                                        store,
+                                        key,
+                                        conn_gen,
+                                        active: Some((remembered_settings, accepted)),
+                                    }),
+                                ),
+                                handshake::ConnectedQuicHandshake::OneRtt(connection) => (
+                                    connection,
+                                    Some(ActiveZeroRtt {
+                                        store,
+                                        key,
+                                        conn_gen,
+                                        active: None,
+                                    }),
+                                ),
+                            })
+                        }
+                        MemberDialPlan::OneRtt { cfg, meta } => {
+                            let connection = match endpoints {
+                                Endpoints::Shared(shared) => {
+                                    shared.connect::<R>(ticket, addr, server_name, cfg).await?
+                                }
+                                Endpoints::Exclusive(config) => {
+                                    config.connect::<R>(ticket, addr, server_name, cfg).await?
+                                }
+                            };
+                            Ok((connection, meta))
+                        }
                     }
                 }
             };
@@ -872,7 +1055,8 @@ mod transport_impl {
                 pin!(race).await
             };
             match outcome {
-                Ok(BalancedDial::Connected(handshake, candidate, addr)) => {
+                Ok(BalancedDial::Connected((handshake, zrtt), candidate, addr)) => {
+                    active_zero_rtt = zrtt;
                     Ok(Some(((handshake, candidate), addr)))
                 }
                 Ok(BalancedDial::Reuse(sender)) => {
@@ -892,47 +1076,170 @@ mod transport_impl {
                 R::spawn_send(observe.run());
                 Ok::<_, io::Error>((candidate, ticket))
             };
-            match endpoints {
-                // An older dial can win before the race first polls the next address.
-                // On a shared endpoint, start its record in the dial itself.
-                Endpoints::Shared(shared) => {
-                    crate::happy_eyeballs::race_while_classified_send::<R, _, _, _, _>(
-                        &addrs,
-                        TransportKind::Quic,
-                        observation
-                            .as_ref()
-                            .map(|o| o as &dyn crate::observer::ConnectAttemptObserver),
-                        || std::future::ready(Ok(())),
-                        route_is_current,
-                        |(), addr, started| async move {
-                            let (candidate, ticket) = start().await?;
-                            let connection = started
-                                .observe(shared.connect::<R>(ticket, addr, server_name))
-                                .await?;
-                            Ok((connection, candidate))
-                        },
-                        classify_quic_attempt,
-                    )
-                    .await
+            let mut fallback_addrs: Option<Vec<SocketAddr>> = None;
+            let mut single_0rtt_result: Option<
+                Result<Option<ConnectedQuic<SendMode>>, AioductError>,
+            > = None;
+
+            // Single-target 0-RTT fast path (RFC 8470 §4: never race 0-RTT
+            // across multiple addresses simultaneously).
+            if target.allow_zero_rtt
+                && let (Some(zcfg), Some(zkey)) = (zero_rtt_cfg, target.zero_rtt_key.as_ref())
+                && let Some(dial_info) = zcfg.store.lookup_for_dial(zkey)
+            {
+                let chosen = dial_info
+                    .last_addr
+                    .filter(|addr| addrs.contains(addr))
+                    .unwrap_or(addrs[0]);
+                if !route_is_current() {
+                    dials.release_unstarted();
+                    return Ok(None);
                 }
-                Endpoints::Exclusive(config) => {
-                    crate::happy_eyeballs::race_while_classified_send::<R, _, _, _, _>(
-                        &addrs,
-                        TransportKind::Quic,
-                        observation
-                            .as_ref()
-                            .map(|o| o as &dyn crate::observer::ConnectAttemptObserver),
-                        start,
-                        route_is_current,
-                        |(candidate, ticket), addr, started| async move {
-                            let connection = started
-                                .observe(config.connect::<R>(ticket, addr, server_name))
-                                .await?;
-                            Ok((connection, candidate))
+                target.deadline.check()?;
+                let (cfg, conn_gen) =
+                    zcfg.client_config(zkey.clone(), Some(dial_info.ticket_gen))?;
+                let attempt = async {
+                    let (candidate, ticket) = start().await?;
+                    let outcome = match endpoints {
+                        Endpoints::Shared(shared) => {
+                            shared
+                                .connect_0rtt::<R>(ticket, chosen, server_name, cfg)
+                                .await?
+                        }
+                        Endpoints::Exclusive(config) => {
+                            config
+                                .connect_0rtt::<R>(ticket, chosen, server_name, cfg)
+                                .await?
+                        }
+                    };
+                    Ok::<_, AioductError>((outcome, candidate))
+                }
+                .await;
+                match attempt {
+                    Ok((
+                        handshake::ConnectedQuicHandshake::ZeroRtt {
+                            connection,
+                            accepted,
                         },
-                        classify_quic_attempt,
-                    )
-                    .await
+                        candidate,
+                    )) => {
+                        active_zero_rtt = Some(ActiveZeroRtt {
+                            store: Arc::clone(&zcfg.store),
+                            key: zkey.clone(),
+                            conn_gen,
+                            active: Some((dial_info.remembered_settings, accepted)),
+                        });
+                        single_0rtt_result = Ok(Some(((connection, candidate), chosen))).into();
+                    }
+                    Ok((handshake::ConnectedQuicHandshake::OneRtt(connection), candidate)) => {
+                        active_zero_rtt = Some(ActiveZeroRtt {
+                            store: Arc::clone(&zcfg.store),
+                            key: zkey.clone(),
+                            conn_gen,
+                            active: None,
+                        });
+                        single_0rtt_result = Ok(Some(((connection, candidate), chosen))).into();
+                    }
+                    Err(error) => {
+                        zcfg.store.clear_last_addr(zkey);
+                        let remaining: Vec<SocketAddr> =
+                            addrs.iter().copied().filter(|&a| a != chosen).collect();
+                        if handshake::is_candidate_retryable(&error) && !remaining.is_empty() {
+                            fallback_addrs = Some(remaining);
+                        } else {
+                            single_0rtt_result = Some(Err(error));
+                        }
+                    }
+                }
+            }
+
+            if let Some(result) = single_0rtt_result {
+                result
+            } else {
+                let dial_addrs: &[SocketAddr] = fallback_addrs.as_deref().unwrap_or(&addrs);
+                let zkey_ref = target.zero_rtt_key.as_ref();
+                let make_1rtt_cfg = || -> Result<
+                    (Option<quinn_proto::ClientConfig>, Option<ActiveZeroRtt>),
+                    AioductError,
+                > {
+                    match (zero_rtt_cfg, zkey_ref) {
+                        (Some(zcfg), Some(zkey)) => {
+                            let (cfg, conn_gen) = zcfg.client_config(zkey.clone(), None)?;
+                            Ok((
+                                Some(cfg),
+                                Some(ActiveZeroRtt {
+                                    store: Arc::clone(&zcfg.store),
+                                    key: zkey.clone(),
+                                    conn_gen,
+                                    active: None,
+                                }),
+                            ))
+                        }
+                        _ => Ok((None, None)),
+                    }
+                };
+                let raced = match endpoints {
+                    // An older dial can win before the race first polls the next address.
+                    // On a shared endpoint, start its record in the dial itself.
+                    Endpoints::Shared(shared) => {
+                        crate::happy_eyeballs::race_while_classified_send::<R, _, _, _, _>(
+                            dial_addrs,
+                            TransportKind::Quic,
+                            observation
+                                .as_ref()
+                                .map(|o| o as &dyn crate::observer::ConnectAttemptObserver),
+                            || std::future::ready(Ok(())),
+                            route_is_current,
+                            |(), addr, started| async move {
+                                let (cfg_override, meta) = make_1rtt_cfg()?;
+                                let (candidate, ticket) = start().await?;
+                                let connection = started
+                                    .observe(shared.connect::<R>(
+                                        ticket,
+                                        addr,
+                                        server_name,
+                                        cfg_override,
+                                    ))
+                                    .await?;
+                                Ok((connection, candidate, meta))
+                            },
+                            classify_quic_attempt,
+                        )
+                        .await
+                    }
+                    Endpoints::Exclusive(config) => {
+                        crate::happy_eyeballs::race_while_classified_send::<R, _, _, _, _>(
+                            dial_addrs,
+                            TransportKind::Quic,
+                            observation
+                                .as_ref()
+                                .map(|o| o as &dyn crate::observer::ConnectAttemptObserver),
+                            start,
+                            route_is_current,
+                            |(candidate, ticket), addr, started| async move {
+                                let (cfg_override, meta) = make_1rtt_cfg()?;
+                                let connection = started
+                                    .observe(config.connect::<R>(
+                                        ticket,
+                                        addr,
+                                        server_name,
+                                        cfg_override,
+                                    ))
+                                    .await?;
+                                Ok((connection, candidate, meta))
+                            },
+                            classify_quic_attempt,
+                        )
+                        .await
+                    }
+                };
+                match raced {
+                    Ok(Some(((connection, candidate, meta), addr))) => {
+                        active_zero_rtt = meta;
+                        Ok(Some(((connection, candidate), addr)))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(error),
                 }
             }
         };
@@ -944,6 +1251,7 @@ mod transport_impl {
             target.deadline,
             endpoints.max_field_section_size(),
             retain_peer_chain,
+            active_zero_rtt,
             observation,
             on_quic_complete,
         )
@@ -972,6 +1280,8 @@ mod transport_impl {
             server_name: target.server_name,
             is_current: &target.is_current as &dyn Fn() -> bool,
             deadline: target.deadline,
+            zero_rtt_key: target.zero_rtt_key,
+            allow_zero_rtt: target.allow_zero_rtt,
         };
         connect_h3_addrs_local_erased::<R>(
             endpoints,
@@ -1031,15 +1341,70 @@ mod transport_impl {
             );
         }
         let server_name = target.server_name;
+        let zero_rtt_cfg = endpoints.zero_rtt_config();
+        let mut active_zero_rtt: Option<ActiveZeroRtt> = None;
         let connected = if member.is_some() {
-            let connect = |ticket, addr| async move {
-                target.deadline.check()?;
-                match endpoints {
-                    LocalEndpoints::Shared(shared) => {
-                        shared.connect::<R>(ticket, addr, server_name).await
-                    }
-                    LocalEndpoints::Exclusive(config) => {
-                        config.connect::<R>(ticket, addr, server_name).await
+            let allow_0rtt_once = std::cell::Cell::new(target.allow_zero_rtt);
+            let connect = |ticket, addr: SocketAddr| {
+                let allow_0rtt = allow_0rtt_once.replace(false);
+                let zcfg = zero_rtt_cfg.cloned();
+                async move {
+                    target.deadline.check()?;
+                    match plan_member_dial(zcfg, server_name, addr, allow_0rtt)? {
+                        MemberDialPlan::ZeroRtt {
+                            cfg,
+                            store,
+                            key,
+                            conn_gen,
+                            remembered_settings,
+                        } => {
+                            let outcome = match endpoints {
+                                LocalEndpoints::Shared(shared) => {
+                                    shared
+                                        .connect_0rtt::<R>(ticket, addr, server_name, cfg)
+                                        .await?
+                                }
+                                LocalEndpoints::Exclusive(config) => {
+                                    config
+                                        .connect_0rtt::<R>(ticket, addr, server_name, cfg)
+                                        .await?
+                                }
+                            };
+                            Ok(match outcome {
+                                handshake::ConnectedQuicHandshake::ZeroRtt {
+                                    connection,
+                                    accepted,
+                                } => (
+                                    connection,
+                                    Some(ActiveZeroRtt {
+                                        store,
+                                        key,
+                                        conn_gen,
+                                        active: Some((remembered_settings, accepted)),
+                                    }),
+                                ),
+                                handshake::ConnectedQuicHandshake::OneRtt(connection) => (
+                                    connection,
+                                    Some(ActiveZeroRtt {
+                                        store,
+                                        key,
+                                        conn_gen,
+                                        active: None,
+                                    }),
+                                ),
+                            })
+                        }
+                        MemberDialPlan::OneRtt { cfg, meta } => {
+                            let connection = match endpoints {
+                                LocalEndpoints::Shared(shared) => {
+                                    shared.connect::<R>(ticket, addr, server_name, cfg).await?
+                                }
+                                LocalEndpoints::Exclusive(config) => {
+                                    config.connect::<R>(ticket, addr, server_name, cfg).await?
+                                }
+                            };
+                            Ok((connection, meta))
+                        }
                     }
                 }
             };
@@ -1057,7 +1422,8 @@ mod transport_impl {
                 pin!(race).await
             };
             match outcome {
-                Ok(BalancedDial::Connected(handshake, candidate, addr)) => {
+                Ok(BalancedDial::Connected((handshake, zrtt), candidate, addr)) => {
+                    active_zero_rtt = zrtt;
                     Ok(Some(((handshake, candidate), addr)))
                 }
                 Ok(BalancedDial::Reuse(sender)) => {
@@ -1076,45 +1442,166 @@ mod transport_impl {
                 R::spawn_local(observe.run());
                 Ok::<_, io::Error>((candidate, ticket))
             };
-            match endpoints {
-                LocalEndpoints::Shared(shared) => {
-                    crate::happy_eyeballs::race_while_classified::<R, _, _, _, _>(
-                        &addrs,
-                        TransportKind::Quic,
-                        observation
-                            .as_ref()
-                            .map(|o| o as &dyn crate::observer::ConnectAttemptObserver),
-                        || std::future::ready(Ok(())),
-                        route_is_current,
-                        |(), addr, started| async move {
-                            let (candidate, ticket) = start().await?;
-                            let connection = started
-                                .observe(shared.connect::<R>(ticket, addr, server_name))
-                                .await?;
-                            Ok((connection, candidate))
-                        },
-                        classify_quic_attempt,
-                    )
-                    .await
+            let mut fallback_addrs: Option<Vec<SocketAddr>> = None;
+            let mut single_0rtt_result: Option<
+                Result<Option<ConnectedQuic<LocalMode>>, AioductError>,
+            > = None;
+
+            if target.allow_zero_rtt
+                && let (Some(zcfg), Some(zkey)) = (zero_rtt_cfg, target.zero_rtt_key.as_ref())
+                && let Some(dial_info) = zcfg.store.lookup_for_dial(zkey)
+            {
+                let chosen = dial_info
+                    .last_addr
+                    .filter(|addr| addrs.contains(addr))
+                    .unwrap_or(addrs[0]);
+                if !route_is_current() {
+                    dials.release_unstarted();
+                    return Ok(None);
                 }
-                LocalEndpoints::Exclusive(config) => {
-                    crate::happy_eyeballs::race_while_classified::<R, _, _, _, _>(
-                        &addrs,
-                        TransportKind::Quic,
-                        observation
-                            .as_ref()
-                            .map(|o| o as &dyn crate::observer::ConnectAttemptObserver),
-                        start,
-                        route_is_current,
-                        |(candidate, ticket), addr, started| async move {
-                            let connection = started
-                                .observe(config.connect::<R>(ticket, addr, server_name))
-                                .await?;
-                            Ok((connection, candidate))
+                target.deadline.check()?;
+                let (cfg, conn_gen) =
+                    zcfg.client_config(zkey.clone(), Some(dial_info.ticket_gen))?;
+                let attempt = async {
+                    let (candidate, ticket) = start().await?;
+                    let outcome = match endpoints {
+                        LocalEndpoints::Shared(shared) => {
+                            shared
+                                .connect_0rtt::<R>(ticket, chosen, server_name, cfg)
+                                .await?
+                        }
+                        LocalEndpoints::Exclusive(config) => {
+                            config
+                                .connect_0rtt::<R>(ticket, chosen, server_name, cfg)
+                                .await?
+                        }
+                    };
+                    Ok::<_, AioductError>((outcome, candidate))
+                }
+                .await;
+                match attempt {
+                    Ok((
+                        handshake::ConnectedQuicHandshake::ZeroRtt {
+                            connection,
+                            accepted,
                         },
-                        classify_quic_attempt,
-                    )
-                    .await
+                        candidate,
+                    )) => {
+                        active_zero_rtt = Some(ActiveZeroRtt {
+                            store: Arc::clone(&zcfg.store),
+                            key: zkey.clone(),
+                            conn_gen,
+                            active: Some((dial_info.remembered_settings, accepted)),
+                        });
+                        single_0rtt_result = Some(Ok(Some(((connection, candidate), chosen))));
+                    }
+                    Ok((handshake::ConnectedQuicHandshake::OneRtt(connection), candidate)) => {
+                        active_zero_rtt = Some(ActiveZeroRtt {
+                            store: Arc::clone(&zcfg.store),
+                            key: zkey.clone(),
+                            conn_gen,
+                            active: None,
+                        });
+                        single_0rtt_result = Some(Ok(Some(((connection, candidate), chosen))));
+                    }
+                    Err(error) => {
+                        zcfg.store.clear_last_addr(zkey);
+                        let remaining: Vec<SocketAddr> =
+                            addrs.iter().copied().filter(|&a| a != chosen).collect();
+                        if handshake::is_candidate_retryable(&error) && !remaining.is_empty() {
+                            fallback_addrs = Some(remaining);
+                        } else {
+                            single_0rtt_result = Some(Err(error));
+                        }
+                    }
+                }
+            }
+
+            if let Some(result) = single_0rtt_result {
+                result
+            } else {
+                let dial_addrs: &[SocketAddr] = fallback_addrs.as_deref().unwrap_or(&addrs);
+                let zkey_ref = target.zero_rtt_key.as_ref();
+                let make_1rtt_cfg = || -> Result<
+                    (Option<quinn_proto::ClientConfig>, Option<ActiveZeroRtt>),
+                    AioductError,
+                > {
+                    match (zero_rtt_cfg, zkey_ref) {
+                        (Some(zcfg), Some(zkey)) => {
+                            let (cfg, conn_gen) = zcfg.client_config(zkey.clone(), None)?;
+                            Ok((
+                                Some(cfg),
+                                Some(ActiveZeroRtt {
+                                    store: Arc::clone(&zcfg.store),
+                                    key: zkey.clone(),
+                                    conn_gen,
+                                    active: None,
+                                }),
+                            ))
+                        }
+                        _ => Ok((None, None)),
+                    }
+                };
+                let raced = match endpoints {
+                    LocalEndpoints::Shared(shared) => {
+                        crate::happy_eyeballs::race_while_classified::<R, _, _, _, _>(
+                            dial_addrs,
+                            TransportKind::Quic,
+                            observation
+                                .as_ref()
+                                .map(|o| o as &dyn crate::observer::ConnectAttemptObserver),
+                            || std::future::ready(Ok(())),
+                            route_is_current,
+                            |(), addr, started| async move {
+                                let (cfg_override, meta) = make_1rtt_cfg()?;
+                                let (candidate, ticket) = start().await?;
+                                let connection = started
+                                    .observe(shared.connect::<R>(
+                                        ticket,
+                                        addr,
+                                        server_name,
+                                        cfg_override,
+                                    ))
+                                    .await?;
+                                Ok((connection, candidate, meta))
+                            },
+                            classify_quic_attempt,
+                        )
+                        .await
+                    }
+                    LocalEndpoints::Exclusive(config) => {
+                        crate::happy_eyeballs::race_while_classified::<R, _, _, _, _>(
+                            dial_addrs,
+                            TransportKind::Quic,
+                            observation
+                                .as_ref()
+                                .map(|o| o as &dyn crate::observer::ConnectAttemptObserver),
+                            start,
+                            route_is_current,
+                            |(candidate, ticket), addr, started| async move {
+                                let (cfg_override, meta) = make_1rtt_cfg()?;
+                                let connection = started
+                                    .observe(config.connect::<R>(
+                                        ticket,
+                                        addr,
+                                        server_name,
+                                        cfg_override,
+                                    ))
+                                    .await?;
+                                Ok((connection, candidate, meta))
+                            },
+                            classify_quic_attempt,
+                        )
+                        .await
+                    }
+                };
+                match raced {
+                    Ok(Some(((connection, candidate, meta), addr))) => {
+                        active_zero_rtt = meta;
+                        Ok(Some(((connection, candidate), addr)))
+                    }
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(error),
                 }
             }
         };
@@ -1126,6 +1613,7 @@ mod transport_impl {
             target.deadline,
             endpoints.max_field_section_size(),
             retain_peer_chain,
+            active_zero_rtt,
             observation,
             on_quic_complete,
         )
@@ -1148,6 +1636,68 @@ mod transport_impl {
         SocketAddr,
     );
 
+    struct ActiveZeroRtt {
+        store: Arc<ZeroRttStore>,
+        key: ZeroRttKey,
+        conn_gen: u64,
+        active: Option<(
+            crate::h3_proto::settings::PeerSettings,
+            crate::quic::QuicZeroRttAccepted,
+        )>,
+    }
+
+    enum MemberDialPlan {
+        ZeroRtt {
+            cfg: quinn_proto::ClientConfig,
+            store: Arc<ZeroRttStore>,
+            key: ZeroRttKey,
+            conn_gen: u64,
+            remembered_settings: crate::h3_proto::settings::PeerSettings,
+        },
+        OneRtt {
+            cfg: Option<quinn_proto::ClientConfig>,
+            meta: Option<ActiveZeroRtt>,
+        },
+    }
+
+    fn plan_member_dial(
+        zcfg: Option<endpoint::ZeroRttEndpointConfig>,
+        server_name: &str,
+        addr: SocketAddr,
+        allow_0rtt: bool,
+    ) -> Result<MemberDialPlan, AioductError> {
+        let Some(zcfg) = zcfg else {
+            return Ok(MemberDialPlan::OneRtt {
+                cfg: None,
+                meta: None,
+            });
+        };
+        let key = ZeroRttKey::new(server_name, &addr.ip().to_string(), addr.port());
+        let dial_info = allow_0rtt
+            .then(|| zcfg.store.lookup_for_dial(&key))
+            .flatten();
+        let (cfg, conn_gen) =
+            zcfg.client_config(key.clone(), dial_info.map(|info| info.ticket_gen))?;
+        Ok(match dial_info {
+            Some(info) => MemberDialPlan::ZeroRtt {
+                cfg,
+                store: zcfg.store,
+                key,
+                conn_gen,
+                remembered_settings: info.remembered_settings,
+            },
+            None => MemberDialPlan::OneRtt {
+                cfg: Some(cfg),
+                meta: Some(ActiveZeroRtt {
+                    store: zcfg.store,
+                    key,
+                    conn_gen,
+                    active: None,
+                }),
+            },
+        })
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "shared post-QUIC HTTP/3 setup and publication across SendMode and LocalMode"
@@ -1160,6 +1710,7 @@ mod transport_impl {
         deadline: DispatchDeadline,
         max_field_section_size: u64,
         retain_peer_chain: bool,
+        active_zero_rtt: Option<ActiveZeroRtt>,
         observation: Option<ConnectionObservationOwner>,
         on_quic_complete: impl FnOnce(),
     ) -> Result<Option<H3Acquisition<M::BoxBody>>, AioductError> {
@@ -1182,17 +1733,38 @@ mod transport_impl {
                 crate::observer::ConnectionEstablishmentPhase::QuicConnect,
             );
         }
-        let peer_certs =
-            lifecycle::AsQuicConnection::as_quic(&handshake.connection).peer_certificates();
-        let leaf_cert = peer_certs
-            .as_deref()
-            .and_then(|chain| chain.first())
-            .map(|cert| cert.as_ref().to_vec());
-        let tls_info = Arc::new(crate::tls::TlsInfo::from_quic(leaf_cert));
-        let peer_chain = if retain_peer_chain {
-            peer_certs.map(Arc::from)
+        let is_zero_rtt = active_zero_rtt
+            .as_ref()
+            .is_some_and(|info| info.active.is_some());
+        let zero_rtt_meta = active_zero_rtt
+            .as_ref()
+            .map(|info| (Arc::clone(&info.store), info.key.clone()));
+        let zero_rtt_driver_cfg = active_zero_rtt.map(|info| connection::ZeroRttDriverConfig {
+            store: info.store,
+            key: info.key,
+            conn_gen: info.conn_gen,
+            remote_addr: addr,
+            active: info.active,
+        });
+
+        let (tls_info, peer_chain) = if is_zero_rtt {
+            // Defer `tls_info` and `peer_chain` publication until 1-RTT
+            // confirmation completes.
+            (None, None)
         } else {
-            None
+            let peer_certs =
+                lifecycle::AsQuicConnection::as_quic(&handshake.connection).peer_certificates();
+            let leaf_cert = peer_certs
+                .as_deref()
+                .and_then(|chain| chain.first())
+                .map(|cert| cert.as_ref().to_vec());
+            let tls_info = Some(Arc::new(crate::tls::TlsInfo::from_quic(leaf_cert)));
+            let peer_chain = if retain_peer_chain {
+                peer_certs.map(Arc::from)
+            } else {
+                None
+            };
+            (tls_info, peer_chain)
         };
         // Ordinary Alt-Svc freshness only governs the start of a dial. A managed
         // route must also survive H3 setup and the final observer callback.
@@ -1202,13 +1774,14 @@ mod transport_impl {
         let id = candidate.physical_id();
         let clock = dials.clock_for_runtime::<R>();
         let result = {
-            let setup = pin!(prepare_h3_with_group::<M>(
+            let setup = pin!(prepare_h3_with_group_and_zero_rtt::<M>(
                 handshake,
                 observation,
                 candidate.group(),
                 max_field_section_size,
                 clock,
                 clock.now(),
+                zero_rtt_driver_cfg,
             ));
             let mut setup = pin!(dials.while_current::<R, _>(id, deadline, setup));
             poll_fn(|cx| {
@@ -1238,7 +1811,7 @@ mod transport_impl {
                 drop(candidate);
                 return Err(error);
             }
-            prepared.pooled.tls_info = Some(tls_info);
+            prepared.pooled.tls_info = tls_info;
             prepared.pooled.peer_chain = peer_chain;
             prepared.pooled.remote_addr = Some(addr);
             // Attaching claims the first exchange under the publication lock.
@@ -1247,7 +1820,19 @@ mod transport_impl {
             // `H3_NO_ERROR` and never fabricate a `QuicDriver::Stopped` failure.
             if candidate.attach(&mut prepared.pooled) {
                 match prepared.activate() {
-                    Ok(Some(pooled)) => return Ok(Some(H3Acquisition::Fresh(pooled))),
+                    Ok(Some(pooled)) => {
+                        if is_zero_rtt && let Some((zero_rtt_store, zero_rtt_key)) = zero_rtt_meta {
+                            return Ok(Some(H3Acquisition::FreshZeroRtt(Box::new(
+                                FreshZeroRttH3 {
+                                    pooled,
+                                    retain_peer_chain,
+                                    zero_rtt_key,
+                                    zero_rtt_store,
+                                },
+                            ))));
+                        }
+                        return Ok(Some(H3Acquisition::Fresh(pooled)));
+                    }
                     Ok(None) => {}
                     Err(error) => {
                         dials.quic_setup_failed(id, &error);
@@ -1309,17 +1894,13 @@ mod transport_impl {
         //= references/rfc/rfc9001.txt#section-8.1
         //# Unless another mechanism is used for agreeing on an application
         //# protocol, endpoints MUST use ALPN for this purpose.
-        if config.alpn_protocols.len() == 1
-            && config.alpn_protocols[0] == b"h3"
-            && !config.enable_early_data
-        {
-            return config;
-        }
         let mut config = (*config).clone();
         config.alpn_protocols = vec![b"h3".to_vec()];
-        // Defense-in-depth: HTTP/3 0-RTT is unsupported until peer SETTINGS
-        // persistence and rejection handling exist (RFC 9114 §7.2.4).
+        // Keep the baseline QUIC ClientConfig 1-RTT-only and isolated from any
+        // TCP TLS ClientSessionStore (RFC 9001 §4.6). 0-RTT dials override
+        // this config with a per-endpoint QUIC-only ZeroRttStore session store.
         config.enable_early_data = false;
+        config.resumption = rustls::client::Resumption::disabled();
         Arc::new(config)
     }
 
@@ -1327,13 +1908,20 @@ mod transport_impl {
     pub(crate) fn quic_client_config(
         tls_config: Arc<rustls::ClientConfig>,
     ) -> Result<quinn_proto::ClientConfig, AioductError> {
-        quic_client_config_with(tls_config, None)
+        quic_client_config_parts(tls_config, None).map(|(cfg, _, _)| cfg)
     }
 
-    fn quic_client_config_with(
+    fn quic_client_config_parts(
         tls_config: Arc<rustls::ClientConfig>,
         h3_config: Option<&crate::http3::Http3Config>,
-    ) -> Result<quinn_proto::ClientConfig, AioductError> {
+    ) -> Result<
+        (
+            quinn_proto::ClientConfig,
+            Arc<rustls::ClientConfig>,
+            Arc<quinn_proto::TransportConfig>,
+        ),
+        AioductError,
+    > {
         let mut transport_config = quinn_proto::TransportConfig::default();
         match h3_config {
             Some(config) => config.apply(&mut transport_config)?,
@@ -1342,19 +1930,21 @@ mod transport_impl {
                     .keep_alive_interval(Some(crate::http3::DEFAULT_KEEP_ALIVE_INTERVAL));
             }
         }
+        let transport_config = Arc::new(transport_config);
 
         let tls_config = ensure_h3_alpn(tls_config);
-        let quic_config = quinn_proto::crypto::rustls::QuicClientConfig::try_from(tls_config)
-            .map_err(|e| {
-                AioductError::Tls(crate::tls::TlsError::InvalidConfig {
-                    message: e.to_string(),
-                })
-            })?;
+        let quic_config =
+            quinn_proto::crypto::rustls::QuicClientConfig::try_from(Arc::clone(&tls_config))
+                .map_err(|e| {
+                    AioductError::Tls(crate::tls::TlsError::InvalidConfig {
+                        message: e.to_string(),
+                    })
+                })?;
 
         let mut client_config = quinn_proto::ClientConfig::new(Arc::new(quic_config));
-        client_config.transport_config(Arc::new(transport_config));
+        client_config.transport_config(Arc::clone(&transport_config));
 
-        Ok(client_config)
+        Ok((client_config, tls_config, transport_config))
     }
 
     #[cfg(test)]
@@ -1404,11 +1994,15 @@ mod transport_impl {
         }
 
         #[test]
-        fn ensure_h3_alpn_reuses_arc_when_already_h3_only_and_no_early_data() {
+        fn ensure_h3_alpn_clones_and_isolates_resumption_even_when_already_h3_only() {
             let config = make_rustls_config(&[b"h3"]);
             let original_ptr = Arc::as_ptr(&config);
             let result = ensure_h3_alpn(config);
-            assert_eq!(Arc::as_ptr(&result), original_ptr);
+            // Always clone so baseline QUIC never shares a TCP TLS
+            // ClientSessionStore (RFC 9001 §4.6).
+            assert_ne!(Arc::as_ptr(&result), original_ptr);
+            assert_eq!(result.alpn_protocols, vec![b"h3".to_vec()]);
+            assert!(!result.enable_early_data);
         }
 
         #[test]
@@ -1549,6 +2143,7 @@ mod transport_impl {
                 ticket,
                 (std::net::Ipv4Addr::LOCALHOST, 443).into(),
                 "localhost",
+                None,
             ));
             let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
             let err = match std::future::Future::poll(connect.as_mut(), &mut cx) {

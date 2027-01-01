@@ -46,13 +46,25 @@ pub(crate) enum H3ReplayEvidence {
     Ambiguous,
 }
 
+/// Internal response extension marker stamped when an HTTP/3 request stream
+/// was opened in QUIC 0-RTT early data, stripped by dispatch before returning
+/// the response to the caller (RFC 8470 §5.2).
+#[cfg(all(feature = "http3", feature = "rustls"))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SentInEarlyData;
+
 /// Outcome of a pooled HTTP/3 send failure, carrying an unsent request back
-/// when the stream failed cleanly during `OpenRequest`.
+/// when the stream failed cleanly during `OpenRequest` or reporting 0-RTT
+/// rejection for automatic 1-RTT recovery.
 pub(crate) enum H3SendOutcome<B = BoxBodySend> {
     Recovered {
         error: AioductError,
         request: Box<Request<B>>,
     },
+    /// The server rejected QUIC 0-RTT early data; the connection remains open
+    /// at 1-RTT and the caller should perform automatic 1-RTT recovery.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    ZeroRttRejected,
     Failed(AioductError),
 }
 
@@ -63,6 +75,8 @@ impl<B> std::fmt::Debug for H3SendOutcome<B> {
                 .debug_struct("Recovered")
                 .field("error", error)
                 .finish_non_exhaustive(),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            Self::ZeroRttRejected => f.write_str("ZeroRttRejected"),
             Self::Failed(error) => f.debug_tuple("Failed").field(error).finish(),
         }
     }
@@ -72,6 +86,11 @@ impl<B> H3SendOutcome<B> {
     pub(crate) fn into_error(self) -> AioductError {
         match self {
             Self::Recovered { error, .. } | Self::Failed(error) => error,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            Self::ZeroRttRejected => AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                code: None,
+                message: "HTTP/3 0-RTT early data rejected by peer".to_owned(),
+            }),
         }
     }
 }
@@ -139,6 +158,7 @@ impl Drop for UploadControlGuard {
 struct UploadFailure {
     operation: Option<H3Operation>,
     error: AioductError,
+    zero_rtt_rejected: bool,
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -157,6 +177,7 @@ enum UploadCompletion {
 enum UploadInterruption {
     PeerStopped(H3Operation, H3ErrorCode),
     Cancelled,
+    ZeroRttRejected,
     Transport(H3Operation, HttpProtocolError),
     Failed(AioductError),
 }
@@ -603,13 +624,21 @@ where
                 registration: handoff,
             }) => {
                 drop(handoff);
+                if write_progress.was_zero_rtt_rejected() {
+                    return Err(H3SendOutcome::ZeroRttRejected);
+                }
                 Err(prefer_driver_error(
                     H3Operation::OpenRequest,
                     error,
                     &lifecycle,
                 ))
             }
-            Err(error) => Err(error),
+            Err(error) => {
+                if write_progress.was_zero_rtt_rejected() {
+                    return Err(H3SendOutcome::ZeroRttRejected);
+                }
+                Err(error)
+            }
         };
         let (opened, body, connection_owner, lease, handoff) = match opening_result {
             Ok(opened) => opened,
@@ -633,6 +662,7 @@ where
             recv,
             stream_id,
             first_headers: started,
+            sent_in_early_data,
         } = opened;
         let failure_ctx = ExchangeFailureContext {
             stream_id: Some(stream_id),
@@ -663,6 +693,7 @@ where
         );
         enum ExchangeOutcome {
             Response(http::Response<()>),
+            ZeroRttRejected,
             Failure {
                 operation: H3Operation,
                 error: AioductError,
@@ -708,6 +739,7 @@ where
                             return Poll::Ready(RequestProgress::Upload(Err(UploadFailure {
                                 operation: Some(H3Operation::SendData),
                                 error: AioductError::HttpProtocol(cause),
+                                zero_rtt_rejected: false,
                             })));
                         }
                         if lifecycle.tasks.is_closing() {
@@ -725,6 +757,7 @@ where
                                 message: "HTTP/3 upload supervision ended without a result"
                                     .to_owned(),
                             }),
+                            zero_rtt_rejected: false,
                         })));
                     }
                     Poll::Pending => {}
@@ -738,20 +771,35 @@ where
 
             match progress {
                 RequestProgress::Response(Ok(response)) => ExchangeOutcome::Response(response),
-                RequestProgress::Response(Err(error)) => ExchangeOutcome::Failure {
-                    operation: H3Operation::ReceiveResponse,
-                    error,
-                },
+                RequestProgress::Response(Err(error)) => {
+                    if write_progress.was_zero_rtt_rejected() {
+                        ExchangeOutcome::ZeroRttRejected
+                    } else {
+                        ExchangeOutcome::Failure {
+                            operation: H3Operation::ReceiveResponse,
+                            error,
+                        }
+                    }
+                }
                 RequestProgress::Upload(Ok(())) => {
                     // Keep polling the same response future. Restarting a pending read
                     // can lose the wakeup that delivers the response headers.
                     match (&mut receive_response).await {
                         Ok(response) => ExchangeOutcome::Response(response),
-                        Err(error) => ExchangeOutcome::Failure {
-                            operation: H3Operation::ReceiveResponse,
-                            error,
-                        },
+                        Err(error) => {
+                            if write_progress.was_zero_rtt_rejected() {
+                                ExchangeOutcome::ZeroRttRejected
+                            } else {
+                                ExchangeOutcome::Failure {
+                                    operation: H3Operation::ReceiveResponse,
+                                    error,
+                                }
+                            }
+                        }
                     }
+                }
+                RequestProgress::Upload(Err(failure)) if failure.zero_rtt_rejected => {
+                    ExchangeOutcome::ZeroRttRejected
                 }
                 RequestProgress::Upload(Err(failure)) => {
                     let buffered = if failure.error.http_protocol().is_some_and(|protocol| {
@@ -806,10 +854,30 @@ where
         };
 
         match outcome {
-            ExchangeOutcome::Response(response) => receive_response
-                .finish::<M>(response, started, clock)
-                .map_err(H3SendOutcome::Failed),
+            ExchangeOutcome::Response(response) => {
+                let mut finished = receive_response
+                    .finish::<M>(response, started, clock)
+                    .map_err(H3SendOutcome::Failed)?;
+                if sent_in_early_data {
+                    finished.extensions_mut().insert(SentInEarlyData);
+                }
+                Ok(finished)
+            }
+            ExchangeOutcome::ZeroRttRejected => {
+                if let Some(lease) = &_exchange_lease {
+                    lease.zero_rtt_rejected();
+                }
+                drop(receive_response);
+                Err(H3SendOutcome::ZeroRttRejected)
+            }
             ExchangeOutcome::Failure { operation, error } => {
+                if write_progress.was_zero_rtt_rejected() {
+                    if let Some(lease) = &_exchange_lease {
+                        lease.zero_rtt_rejected();
+                    }
+                    drop(receive_response);
+                    return Err(H3SendOutcome::ZeroRttRejected);
+                }
                 drop(receive_response);
                 let saw_interim = write_progress.saw_interim();
                 Err(Box::pin(failure_ctx.finish_send_failure::<M::BoxBody>(
@@ -1147,10 +1215,15 @@ where
                         H3ErrorCode(code.into_inner()),
                     )),
                     Ok(None) => Ok(UploadCompletion::Delivered),
-                    Err(error) => Err(UploadInterruption::Transport(
-                        H3Operation::SendData,
-                        stopped.resolve_error(error),
-                    )),
+                    Err(crate::quic::StoppedRejection::ZeroRttRejected) => {
+                        Err(UploadInterruption::ZeroRttRejected)
+                    }
+                    Err(crate::quic::StoppedRejection::ConnectionLost(error)) => {
+                        Err(UploadInterruption::Transport(
+                            H3Operation::SendData,
+                            stopped.resolve_error(error),
+                        ))
+                    }
                 });
             }
             cancelled
@@ -1175,6 +1248,18 @@ where
                 );
             }
             return true;
+        }
+        Err(UploadInterruption::ZeroRttRejected) => {
+            drop(stream);
+            let _ = result.send(Err(UploadFailure {
+                operation: Some(H3Operation::SendData),
+                error: AioductError::HttpProtocol(HttpProtocolError::Http3Stream {
+                    code: None,
+                    message: "HTTP/3 0-RTT early data rejected by peer".to_owned(),
+                }),
+                zero_rtt_rejected: true,
+            }));
+            return false;
         }
         Err(UploadInterruption::Cancelled) => {
             //= references/rfc/rfc9114.txt#section-4.1.1
@@ -1223,6 +1308,7 @@ where
                 Err(UploadFailure {
                     operation: Some(operation),
                     error: AioductError::HttpProtocol(map_h3_stream_reset(code.value())),
+                    zero_rtt_rejected: false,
                 })
             } else {
                 Ok(())
@@ -1233,6 +1319,7 @@ where
             Err(UploadFailure {
                 operation: Some(operation),
                 error: AioductError::HttpProtocol(protocol),
+                zero_rtt_rejected: false,
             })
         }
         Err(UploadInterruption::Failed(error)) => {
@@ -1240,6 +1327,7 @@ where
             Err(UploadFailure {
                 operation: None,
                 error,
+                zero_rtt_rejected: false,
             })
         }
     };
@@ -1376,6 +1464,7 @@ fn map_stream_write_result(
 ) -> Result<(), UploadInterruption> {
     result.map_err(|error| match error {
         StreamWriteRejection::PeerStopped(code) => UploadInterruption::PeerStopped(operation, code),
+        StreamWriteRejection::ZeroRttRejected => UploadInterruption::ZeroRttRejected,
         StreamWriteRejection::Transport(protocol) => {
             UploadInterruption::Transport(operation, protocol)
         }
