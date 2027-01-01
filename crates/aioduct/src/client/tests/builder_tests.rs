@@ -1,7 +1,5 @@
-#![cfg(feature = "tokio")]
-
 use super::super::*;
-use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
+use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 use http::header::USER_AGENT;
 
 #[cfg(feature = "rustls")]
@@ -11,7 +9,7 @@ pub(super) fn install_crypto() {
 
 #[tokio::test]
 async fn builder_no_default_headers() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .no_default_headers()
         .build()
         .unwrap();
@@ -20,7 +18,7 @@ async fn builder_no_default_headers() {
 
 #[tokio::test]
 async fn builder_user_agent_sets_valid_value() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .user_agent("valid-agent/1.0")
         .build()
         .unwrap();
@@ -29,7 +27,7 @@ async fn builder_user_agent_sets_valid_value() {
 
 #[tokio::test]
 async fn client_method_helpers() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::new();
     assert!(client.get("http://example.com").is_ok());
     assert!(client.head("http://example.com").is_ok());
     assert!(client.post("http://example.com").is_ok());
@@ -45,13 +43,13 @@ async fn client_method_helpers() {
 
 #[tokio::test]
 async fn client_invalid_url() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::new();
     assert!(client.get("not a url").is_err());
 }
 
 #[tokio::test]
 async fn builder_tcp_fast_open() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tcp_fast_open(true)
         .build()
         .unwrap();
@@ -60,7 +58,7 @@ async fn builder_tcp_fast_open() {
 
 #[tokio::test]
 async fn builder_tcp_fast_open_disabled() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tcp_fast_open(false)
         .build()
         .unwrap();
@@ -69,7 +67,7 @@ async fn builder_tcp_fast_open_disabled() {
 
 #[tokio::test]
 async fn builder_http2_max_concurrent_reset_streams() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .http2_max_concurrent_reset_streams(17)
         .build()
         .unwrap();
@@ -79,8 +77,8 @@ async fn builder_http2_max_concurrent_reset_streams() {
 
 #[tokio::test]
 async fn builder_hsts() {
-    let store = crate::hsts::HstsStore::for_runtime::<TokioRuntime>();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let store = crate::hsts::HstsStore::for_runtime::<DevPollRuntime>();
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .hsts(store)
         .build()
         .unwrap();
@@ -90,8 +88,8 @@ async fn builder_hsts() {
 
 #[tokio::test]
 async fn builder_cache() {
-    let cache = crate::cache::HttpCache::for_runtime::<TokioRuntime>();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let cache = crate::cache::HttpCache::for_runtime::<DevPollRuntime>();
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .cache(cache)
         .build()
         .unwrap();
@@ -102,7 +100,7 @@ async fn builder_cache() {
 #[tokio::test]
 async fn builder_cookie_jar() {
     let jar = crate::cookie::CookieJar::new();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .cookie_jar(jar)
         .build()
         .unwrap();
@@ -111,7 +109,7 @@ async fn builder_cookie_jar() {
 
 #[tokio::test]
 async fn builder_timeout() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
@@ -120,7 +118,7 @@ async fn builder_timeout() {
 
 #[tokio::test]
 async fn builder_connect_timeout() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .connect_timeout(Duration::from_secs(5))
         .build()
         .unwrap();
@@ -134,7 +132,7 @@ async fn builder_connect_timeout() {
 async fn builder_default_headers() {
     let mut headers = http::HeaderMap::new();
     headers.insert("x-custom", "value".parse().unwrap());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .default_headers(headers)
         .build()
         .unwrap();
@@ -143,7 +141,7 @@ async fn builder_default_headers() {
 
 #[tokio::test]
 async fn builder_retry() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .retry(crate::retry::RetryConfig::default())
         .build()
         .unwrap();
@@ -152,7 +150,7 @@ async fn builder_retry() {
 
 #[tokio::test]
 async fn builder_max_download_speed() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .max_download_speed(1024 * 1024)
         .build()
         .unwrap();
@@ -161,7 +159,7 @@ async fn builder_max_download_speed() {
 
 #[tokio::test]
 async fn builder_digest_auth() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .digest_auth("user", "pass")
         .build()
         .unwrap();
@@ -170,14 +168,14 @@ async fn builder_digest_auth() {
 
 #[tokio::test]
 async fn builder_debug() {
-    let builder = HttpEngineSend::<TokioRuntime, TcpConnector>::builder();
+    let builder = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder();
     let dbg = format!("{builder:?}");
     assert!(dbg.contains("HttpEngineBuilder"));
 }
 
 #[tokio::test]
 async fn builder_pool_idle_timeout() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .pool_idle_timeout(Duration::from_secs(30))
         .build()
         .unwrap();
@@ -189,7 +187,7 @@ async fn builder_pool_idle_timeout() {
 
 #[tokio::test]
 async fn builder_pool_max_lifetime() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .pool_max_lifetime(Duration::from_secs(120))
         .build()
         .unwrap();
@@ -201,7 +199,7 @@ async fn builder_pool_max_lifetime() {
 
 #[test]
 fn builder_rejects_zero_exchange_limit_at_build() {
-    let err = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let err = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .pool_max_in_flight_requests_per_connection(4)
         .pool_max_in_flight_requests_per_connection(0)
         .build()
@@ -216,7 +214,7 @@ fn builder_rejects_zero_exchange_limit_at_build() {
 
 #[tokio::test]
 async fn builder_pool_max_in_flight_requests_per_connection() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .pool_max_in_flight_requests_per_connection(0)
         .pool_max_in_flight_requests_per_connection(4)
         .build()
@@ -228,7 +226,7 @@ async fn builder_pool_max_in_flight_requests_per_connection() {
 
 #[tokio::test]
 async fn builder_pool_max_in_flight_requests_per_connection_defaults_by_protocol() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .build()
         .unwrap();
     let pool = &client.inner.core.pool;
@@ -240,7 +238,7 @@ async fn builder_pool_max_in_flight_requests_per_connection_defaults_by_protocol
 async fn builder_proxy_shorthand() {
     use crate::proxy::ProxyConfig;
     let config = ProxyConfig::http("http://proxy:8080").unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .proxy(config)
         .build()
         .unwrap();
@@ -249,7 +247,7 @@ async fn builder_proxy_shorthand() {
 
 #[tokio::test]
 async fn builder_user_agent_invalid_errors_on_build() {
-    let err = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let err = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .user_agent("bad\x00agent")
         .build()
         .unwrap_err();
@@ -260,7 +258,7 @@ async fn builder_user_agent_invalid_errors_on_build() {
 #[tokio::test]
 async fn builder_tls_explicit_passthrough() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .build()
         .unwrap();
@@ -271,7 +269,7 @@ async fn builder_tls_explicit_passthrough() {
 #[tokio::test]
 async fn builder_tls_version_constraints_only() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .min_tls_version(crate::tls::TlsVersion::Tls1_2)
         .build()
         .unwrap();
@@ -282,7 +280,7 @@ async fn builder_tls_version_constraints_only() {
 #[tokio::test]
 async fn builder_tls_max_version_only() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .max_tls_version(crate::tls::TlsVersion::Tls1_3)
         .build()
         .unwrap();
@@ -293,7 +291,7 @@ async fn builder_tls_max_version_only() {
 #[tokio::test]
 async fn builder_tls_min_and_max() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .min_tls_version(crate::tls::TlsVersion::Tls1_2)
         .max_tls_version(crate::tls::TlsVersion::Tls1_3)
         .build()
@@ -307,7 +305,7 @@ async fn builder_tls_extra_root_certs() {
     install_crypto();
     let ca = rcgen::generate_simple_self_signed(vec!["test.local".into()]).unwrap();
     let cert = crate::tls::Certificate::from_der(ca.cert.der().to_vec());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .add_root_certificates(&[cert])
         .build()
         .unwrap();
@@ -320,7 +318,7 @@ async fn builder_tls_extra_root_certs_with_version() {
     install_crypto();
     let ca = rcgen::generate_simple_self_signed(vec!["test.local".into()]).unwrap();
     let cert = crate::tls::Certificate::from_der(ca.cert.der().to_vec());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .add_root_certificates(&[cert])
         .min_tls_version(crate::tls::TlsVersion::Tls1_3)
         .build()
@@ -336,7 +334,7 @@ async fn builder_tls_identity() {
     let mut pem = ca.cert.pem();
     pem.push_str(&ca.signing_key.serialize_pem());
     let id = crate::tls::Identity::from_pem(pem.as_bytes()).unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .identity(id)
         .build()
         .unwrap();
@@ -347,7 +345,7 @@ async fn builder_tls_identity() {
 #[tokio::test]
 async fn builder_tls_danger_accept_invalid_certs() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .danger_accept_invalid_certs()
         .build()
         .unwrap();
@@ -358,7 +356,7 @@ async fn builder_tls_danger_accept_invalid_certs() {
 #[tokio::test]
 async fn builder_tls_danger_accept_invalid_hostnames() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .danger_accept_invalid_hostnames(true)
         .build()
         .unwrap();
@@ -369,7 +367,7 @@ async fn builder_tls_danger_accept_invalid_hostnames() {
 #[tokio::test]
 async fn builder_tls_sni_disabled() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls_sni(false)
         .build()
         .unwrap();
@@ -381,7 +379,7 @@ async fn builder_tls_sni_disabled() {
 #[tokio::test]
 async fn builder_tls_sni_enabled_is_noop() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls_sni(true)
         .build()
         .unwrap();
@@ -393,7 +391,7 @@ async fn builder_tls_sni_enabled_is_noop() {
 #[tokio::test]
 async fn builder_tls_explicit_with_sni_disabled() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .tls_sni(false)
         .build()
@@ -411,7 +409,7 @@ fn apply_default_headers_fills_missing() {
     default_headers.insert("x-custom", "default".parse().unwrap());
     default_headers.insert("x-extra", "added".parse().unwrap());
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .default_headers(default_headers)
         .build()
         .unwrap();
@@ -437,7 +435,7 @@ fn hsts_store_marks_host_for_upgrade() {
     );
     store.store_from_response("example.com", &sts_headers);
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .system_hsts(store)
         .build()
         .unwrap();
@@ -446,7 +444,7 @@ fn hsts_store_marks_host_for_upgrade() {
 
 #[test]
 fn hsts_does_not_upgrade_unknown_host() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .with_hsts()
         .build()
         .unwrap();
@@ -455,7 +453,7 @@ fn hsts_does_not_upgrade_unknown_host() {
 
 #[test]
 fn bandwidth_limiter_accessor() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .max_download_speed(1024 * 1024)
         .build()
         .unwrap();
@@ -464,13 +462,13 @@ fn bandwidth_limiter_accessor() {
 
 #[test]
 fn bandwidth_limiter_accessor_none() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::new();
     assert!(client.bandwidth_limiter().is_none());
 }
 
 #[test]
 fn default_timeout_accessor() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
@@ -482,13 +480,13 @@ fn default_timeout_accessor() {
 
 #[test]
 fn default_timeout_accessor_none() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::new();
     assert_eq!(client.inner.default_timeout(), None);
 }
 
 #[test]
 fn default_retry_accessor() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .retry(crate::retry::RetryConfig::default())
         .build()
         .unwrap();
@@ -497,13 +495,13 @@ fn default_retry_accessor() {
 
 #[test]
 fn default_retry_accessor_none() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::new();
     assert!(client.inner.default_retry().is_none());
 }
 
 #[tokio::test]
 async fn execute_rejects_http_when_https_only() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .https_only(true)
         .build()
         .unwrap();
@@ -517,7 +515,11 @@ async fn execute_rejects_http_when_https_only() {
                 body: None,
                 version: None,
                 timeouts: crate::client::AttemptTimeouts::with_clock(
-                    client.inner.core.clock.clock_for_runtime::<TokioRuntime>(),
+                    client
+                        .inner
+                        .core
+                        .clock
+                        .clock_for_runtime::<DevPollRuntime>(),
                     None,
                     None,
                 ),
@@ -545,7 +547,7 @@ async fn execute_rejects_http_when_https_only() {
 
 #[tokio::test]
 async fn execute_allows_https_when_https_only() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .https_only(true)
         // Reach DNS after the HTTPS-only gate without depending on the network.
         .resolver(crate::runtime::StaticResolver::new(None))
@@ -561,7 +563,11 @@ async fn execute_allows_https_when_https_only() {
                 body: None,
                 version: None,
                 timeouts: crate::client::AttemptTimeouts::with_clock(
-                    client.inner.core.clock.clock_for_runtime::<TokioRuntime>(),
+                    client
+                        .inner
+                        .core
+                        .clock
+                        .clock_for_runtime::<DevPollRuntime>(),
                     None,
                     None,
                 ),
@@ -595,7 +601,7 @@ fn builder_tls_identity_with_version_constraints() {
     let mut pem = ca.cert.pem();
     pem.push_str(&ca.signing_key.serialize_pem());
     let id = crate::tls::Identity::from_pem(pem.as_bytes()).unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .identity(id)
         .min_tls_version(crate::tls::TlsVersion::Tls1_3)
         .build()
@@ -612,7 +618,7 @@ fn builder_tls_identity_with_extra_roots_and_version() {
     let mut pem = ca.cert.pem();
     pem.push_str(&ca.signing_key.serialize_pem());
     let id = crate::tls::Identity::from_pem(pem.as_bytes()).unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .add_root_certificates(&[cert])
         .identity(id)
         .min_tls_version(crate::tls::TlsVersion::Tls1_2)
@@ -628,7 +634,7 @@ fn builder_tls_danger_invalid_hostnames_with_extra_roots() {
     install_crypto();
     let ca = rcgen::generate_simple_self_signed(vec!["test.local".into()]).unwrap();
     let cert = crate::tls::Certificate::from_der(ca.cert.der().to_vec());
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .add_root_certificates(&[cert])
         .danger_accept_invalid_hostnames(true)
         .build()
@@ -640,7 +646,7 @@ fn builder_tls_danger_invalid_hostnames_with_extra_roots() {
 #[test]
 fn builder_tls_danger_invalid_hostnames_with_version_constraints() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .danger_accept_invalid_hostnames(true)
         .min_tls_version(crate::tls::TlsVersion::Tls1_2)
         .build()
@@ -656,7 +662,7 @@ fn builder_tls_danger_invalid_hostnames_with_identity() {
     let mut pem = ca.cert.pem();
     pem.push_str(&ca.signing_key.serialize_pem());
     let id = crate::tls::Identity::from_pem(pem.as_bytes()).unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .identity(id)
         .danger_accept_invalid_hostnames(true)
         .build()
@@ -667,7 +673,7 @@ fn builder_tls_danger_invalid_hostnames_with_identity() {
 #[test]
 fn builder_static_resolver_setup() {
     let addr: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .resolve("example.com", addr)
         .build()
         .unwrap();
@@ -678,7 +684,7 @@ fn builder_static_resolver_setup() {
 fn builder_static_resolver_with_custom_resolver_fallback() {
     use std::net::SocketAddr;
     let addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .resolver(|_request: crate::ResolveRequest| async {
             Ok(vec!["127.0.0.1:80".parse().unwrap()])
         })
@@ -692,7 +698,7 @@ fn builder_static_resolver_with_custom_resolver_fallback() {
 fn builder_static_resolver_multiple_hosts() {
     let addr1: std::net::SocketAddr = "127.0.0.1:8080".parse().unwrap();
     let addr2: std::net::SocketAddr = "127.0.0.1:9090".parse().unwrap();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .resolve("example.com", addr1)
         .resolve("other.com", addr2)
         .build()
@@ -706,7 +712,7 @@ fn builder_tls_sni_disabled_without_explicit_tls() {
     install_crypto();
     // Verifies the `needs_sni_update` path where no TLS connector is set yet
     // and the fallback creates a webpki_roots connector before disabling SNI.
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls_sni(false)
         .build()
         .unwrap();
@@ -719,7 +725,7 @@ fn builder_tls_sni_disabled_without_explicit_tls() {
 fn builder_tls_version_only_creates_versioned_connector() {
     install_crypto();
     // Tests the path where only version constraints are set, no extra certs/identity/crls.
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .min_tls_version(crate::tls::TlsVersion::Tls1_3)
         .max_tls_version(crate::tls::TlsVersion::Tls1_3)
         .build()
@@ -733,7 +739,7 @@ fn builder_tls_no_config_uses_default_webpki() {
     install_crypto();
     // Tests the final else branch: no tls, no version constraints, no extra config,
     // no needs_configured -> with_webpki_roots fallback.
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .build()
         .unwrap();
     assert!(client.inner.core.tls.is_some());
@@ -745,7 +751,7 @@ fn builder_tls_no_config_uses_default_webpki() {
 async fn is_stale_hyper_canceled() {
     // Create an h1 connection and drop the server side to get a canceled error
     let (client_io, _server_io) = tokio::io::duplex(1024);
-    let io = crate::runtime::tokio_rt::TokioIo::new(client_io);
+    let io = aioduct_test_server::TokioIo::new(client_io);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
         .expect("handshake");
@@ -806,7 +812,7 @@ fn maybe_upgrade_hsts_upgrades_known_host() {
     );
     store.store_from_response("upgrade.example.com", &sts_headers);
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .system_hsts(store)
         .build()
         .unwrap();
@@ -839,7 +845,7 @@ fn maybe_upgrade_hsts_upgrades_known_host() {
 
 #[test]
 fn maybe_upgrade_hsts_does_not_upgrade_unknown_host() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .with_hsts()
         .build()
         .unwrap();
@@ -859,7 +865,7 @@ fn maybe_upgrade_hsts_does_not_downgrade_https() {
     );
     store.store_from_response("secure.example.com", &sts_headers);
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .system_hsts(store)
         .build()
         .unwrap();
@@ -872,7 +878,7 @@ fn maybe_upgrade_hsts_does_not_downgrade_https() {
 
 #[test]
 fn maybe_upgrade_hsts_no_hsts_store_is_noop() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .build()
         .unwrap();
     let uri: Uri = "http://example.com/".parse().unwrap();
@@ -888,7 +894,7 @@ fn apply_default_headers_does_not_overwrite() {
     default_headers.insert("x-custom", "default-value".parse().unwrap());
     default_headers.insert("x-other", "other-value".parse().unwrap());
 
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .default_headers(default_headers)
         .build()
         .unwrap();
@@ -906,7 +912,7 @@ fn apply_default_headers_does_not_overwrite() {
 
 #[test]
 fn apply_default_headers_adds_accept_encoding() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .build()
         .unwrap();
     let mut headers = http::HeaderMap::new();
@@ -919,7 +925,7 @@ fn apply_default_headers_adds_accept_encoding() {
 
 #[test]
 fn apply_default_headers_does_not_overwrite_accept_encoding() {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .build()
         .unwrap();
     let mut headers = http::HeaderMap::new();

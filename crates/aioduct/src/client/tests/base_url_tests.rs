@@ -130,35 +130,34 @@ fn extract_fragment_matches_url_parser_across_edge_cases() {
     }
 }
 
-#[cfg(feature = "tokio")]
 mod builder_validation {
     use crate::client::HttpEngineSend;
-    use crate::runtime::TokioRuntime;
-    use crate::runtime::tokio_rt::TcpConnector;
+    use crate::runtime::fake::{FakeRuntime, NoopSendConnector};
 
     #[test]
     fn rejects_non_http_scheme() {
         let result =
-            HttpEngineSend::<TokioRuntime, TcpConnector>::builder().base_url("ftp://host/path");
+            HttpEngineSend::<FakeRuntime, NoopSendConnector>::builder().base_url("ftp://host/path");
         assert!(result.is_err(), "ftp base_url should be rejected");
     }
 
     #[test]
     fn rejects_base_without_host() {
         // `http://` has no host (the parser errors with "empty host").
-        let result = HttpEngineSend::<TokioRuntime, TcpConnector>::builder().base_url("http://");
+        let result =
+            HttpEngineSend::<FakeRuntime, NoopSendConnector>::builder().base_url("http://");
         assert!(result.is_err(), "hostless base_url should be rejected");
     }
 
     #[test]
     fn accepts_http_and_https() {
         assert!(
-            HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+            HttpEngineSend::<FakeRuntime, NoopSendConnector>::builder()
                 .base_url("http://example.com/")
                 .is_ok()
         );
         assert!(
-            HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+            HttpEngineSend::<FakeRuntime, NoopSendConnector>::builder()
                 .base_url("https://example.com/v1/")
                 .is_ok()
         );

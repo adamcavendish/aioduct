@@ -672,54 +672,63 @@ mod tests {
         });
     }
 
-    #[cfg(feature = "tokio")]
-    #[tokio::test]
-    async fn run_proxy_step_distinguishes_ready_results_from_deadline_expiry() {
-        use crate::runtime::TokioRuntime;
+    #[test]
+    fn run_proxy_step_distinguishes_ready_results_from_deadline_expiry() {
+        use crate::runtime::fake::FakeRuntime;
 
-        let deadline =
-            AttemptTimeouts::for_runtime::<TokioRuntime>(Some(Duration::from_millis(200)), None)
+        FakeRuntime::enter(|rt| {
+            rt.block_on(async {
+                let deadline = AttemptTimeouts::for_runtime::<FakeRuntime>(
+                    Some(Duration::from_millis(200)),
+                    None,
+                )
                 .start_connection();
-        let ready_ok = deadline
-            .run_proxy_step::<TokioRuntime, _, _, AioductError>(async { Ok::<_, AioductError>(42) })
-            .await;
-        assert!(matches!(ready_ok, ProxyStepResult::Ready(Ok(42))));
+                let ready_ok = deadline
+                    .run_proxy_step::<FakeRuntime, _, _, AioductError>(async {
+                        Ok::<_, AioductError>(42)
+                    })
+                    .await;
+                assert!(matches!(ready_ok, ProxyStepResult::Ready(Ok(42))));
 
-        let inner_timeout = deadline
-            .run_proxy_step::<TokioRuntime, _, (), AioductError>(async {
-                Err(AioductError::Timeout)
-            })
-            .await;
-        assert!(matches!(
-            inner_timeout,
-            ProxyStepResult::Ready(Err(AioductError::Timeout))
-        ));
+                let inner_timeout = deadline
+                    .run_proxy_step::<FakeRuntime, _, (), AioductError>(async {
+                        Err(AioductError::Timeout)
+                    })
+                    .await;
+                assert!(matches!(
+                    inner_timeout,
+                    ProxyStepResult::Ready(Err(AioductError::Timeout))
+                ));
 
-        let expired_connect =
-            AttemptTimeouts::for_runtime::<TokioRuntime>(Some(Duration::from_millis(10)), None)
+                let expired_connect = AttemptTimeouts::for_runtime::<FakeRuntime>(
+                    Some(Duration::from_millis(10)),
+                    None,
+                )
                 .start_connection();
-        let connect_expired = expired_connect
-            .run_proxy_step::<TokioRuntime, _, (), AioductError>(std::future::pending())
-            .await;
-        assert!(matches!(
-            connect_expired,
-            ProxyStepResult::DeadlineExpired(AioductError::ConnectTimeout)
-        ));
+                let connect_expired = expired_connect
+                    .run_proxy_step::<FakeRuntime, _, (), AioductError>(std::future::pending())
+                    .await;
+                assert!(matches!(
+                    connect_expired,
+                    ProxyStepResult::DeadlineExpired(AioductError::ConnectTimeout)
+                ));
 
-        let expired_request =
-            AttemptTimeouts::for_runtime::<TokioRuntime>(None, Some(Duration::ZERO))
-                .start_connection();
-        let polled = std::sync::atomic::AtomicBool::new(false);
-        let request_expired = expired_request
-            .run_proxy_step::<TokioRuntime, _, (), AioductError>(async {
-                polled.store(true, std::sync::atomic::Ordering::SeqCst);
-                Ok(())
-            })
-            .await;
-        assert!(matches!(
-            request_expired,
-            ProxyStepResult::DeadlineExpired(AioductError::Timeout)
-        ));
-        assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
+                let expired_request =
+                    AttemptTimeouts::for_runtime::<FakeRuntime>(None, Some(Duration::ZERO))
+                        .start_connection();
+                let polled = std::sync::atomic::AtomicBool::new(false);
+                let request_expired = expired_request
+                    .run_proxy_step::<FakeRuntime, _, (), AioductError>(async {
+                        polled.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .await;
+                assert!(matches!(
+                    request_expired,
+                    ProxyStepResult::DeadlineExpired(AioductError::Timeout)
+                ));
+                assert!(!polled.load(std::sync::atomic::Ordering::SeqCst));
+            });
+        });
     }
 }

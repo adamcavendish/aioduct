@@ -1,9 +1,11 @@
 use super::*;
 use std::time::Duration;
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 #[tokio::test]
 async fn version_fallback_keeps_the_h1_first_byte_deadline_after_a_stale_checkout() {
+    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
+
     let (quic, h3_count) = version_fallback_peer().await;
     let (pooled, observer) = h1_closed_after_checkout().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -33,7 +35,7 @@ async fn version_fallback_keeps_the_h1_first_byte_deadline_after_a_stale_checkou
     assert_eq!(engine.pool_stats().stale_reuse_retries, 1);
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 fn advertise_quic(core: &Core, origin: &Uri, peer: std::net::SocketAddr) {
     let mut headers = http::HeaderMap::new();
     headers.insert(
@@ -43,7 +45,7 @@ fn advertise_quic(core: &Core, origin: &Uri, peer: std::net::SocketAddr) {
     core.cache_alt_svc(origin, &headers, std::time::Duration::ZERO);
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 #[tokio::test]
 async fn version_fallback_exact_h1_return_expires_queued_and_assigned_dials() {
     for assigned in [false, true] {
@@ -56,8 +58,10 @@ async fn version_fallback_exact_h1_return_expires_queued_and_assigned_dials() {
     }
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 async fn check_expired_h1_ticket(assigned: bool) {
+    use crate::runtime::TokioRuntime;
+
     let (quic, h3) = version_fallback_peer().await;
     let (addr, _, tcp) = aioduct_test_server::tls::tls_server_with(
         &[b"h2", b"http/1.1"],
@@ -132,7 +136,7 @@ async fn check_expired_h1_ticket(assigned: bool) {
     assert_eq!(engine.pool_stats().waiters, 0);
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 async fn poll_to_h1_queue(
     pool: &crate::pool::ConnectionPool<BoxBodySend>,
     mut request: std::pin::Pin<&mut impl Future>,
@@ -250,7 +254,7 @@ async fn local_exact_h1_recovery_keeps_the_first_byte_deadline() {
 
 #[tokio::test]
 async fn exact_h1_recovery_keeps_the_first_byte_deadline() {
-    check_send_h1_dns::<TokioRuntime, TcpConnector>().await;
+    check_send_h1_dns::<DevPollRuntime, DevTcpConnector>().await;
 }
 
 #[cfg(feature = "smol")]
@@ -306,7 +310,7 @@ async fn exact_h1_recovery_stops_a_parked_proxy_handshake_at_the_first_byte_dead
         ProxyRoute::proxied(proxy.route_identity()),
     );
     let (pooled, observer) = h1_closed_after_checkout().await;
-    let engine = crate::TokioClient::builder()
+    let engine = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .observer(observer)
         .proxy(proxy)
         .pool_max_connections_per_key(1)

@@ -1,9 +1,7 @@
-#![cfg(all(test, feature = "tokio"))]
-
 use crate::client::HttpEngineSend;
-use crate::runtime::tokio_rt::TokioRuntime;
+use crate::runtime::fake::{FakeRuntime, NoopSendConnector};
 
-fn test_client() -> HttpEngineSend<TokioRuntime, crate::runtime::tokio_rt::TcpConnector> {
+fn test_client() -> HttpEngineSend<FakeRuntime, NoopSendConnector> {
     HttpEngineSend::new()
 }
 

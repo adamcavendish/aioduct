@@ -1,12 +1,12 @@
-#[cfg(all(test, any(feature = "tokio", feature = "compio", feature = "rustls")))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use std::future::Future;
-#[cfg(all(test, any(feature = "tokio", feature = "compio", feature = "rustls")))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use std::marker::PhantomData;
 use std::task::Poll;
 
 #[cfg(all(test, feature = "compio"))]
 use super::RuntimeLocal;
-#[cfg(all(test, any(feature = "tokio", feature = "rustls")))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use super::RuntimePoll;
 
 // A blocking session's executor stops between calls. A task on another
@@ -38,20 +38,20 @@ impl Session {
 
 /// Send executor for hyper's HTTP/2 test servers — spawns onto a work-stealing
 /// pool.
-#[cfg(all(test, any(feature = "tokio", feature = "rustls")))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) struct PollExecutor<R>(PhantomData<fn() -> R>);
 
-#[cfg(all(test, any(feature = "tokio", feature = "rustls")))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 impl<R> Clone for PollExecutor<R> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-#[cfg(all(test, any(feature = "tokio", feature = "rustls")))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 impl<R> Copy for PollExecutor<R> {}
 
-#[cfg(all(test, any(feature = "tokio", feature = "rustls")))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 impl<R, F> hyper::rt::Executor<F> for PollExecutor<R>
 where
     R: RuntimePoll,
@@ -63,7 +63,7 @@ where
 }
 
 /// Create a [`PollExecutor`] for the given runtime.
-#[cfg(all(test, any(feature = "tokio", feature = "rustls")))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn poll_executor<R: RuntimePoll>() -> PollExecutor<R> {
     PollExecutor(PhantomData)
 }

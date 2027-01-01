@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
 
+use aioduct_test_server::TokioIo;
 use bytes::Bytes;
 use futures_channel::mpsc;
 use http_body_util::{BodyExt, Full, StreamBody};
@@ -15,7 +16,7 @@ use crate::body::{BoxBodyLocal, BoxBodySend};
 use crate::pool::{ConnectionPool, PoolKey, PooledConnection};
 use crate::response::{Response, ResponseBody};
 use crate::runtime::task_group::TaskGroup;
-use crate::runtime::tokio_rt::{TokioIo, TokioRuntime};
+use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
 
 type BoxSendTask = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -173,7 +174,7 @@ async fn send_h1_response_finishes_outside_establishing_runtime_when_upload_lags
     );
 
     let returns = SendH1Returns::default();
-    let deferred = returns.sender::<TokioRuntime>();
+    let deferred = returns.sender::<DevPollRuntime>();
     let resp = exchange.attach_body(resp, Some(deferred), false);
 
     // Consume the response body on an OS thread with NO Tokio runtime context.
@@ -455,7 +456,7 @@ async fn send_h1_body_drop_after_final_frame_defers_pending_checkin() {
     .await;
 
     let returns = SendH1Returns::default();
-    let deferred = returns.sender::<TokioRuntime>();
+    let deferred = returns.sender::<DevPollRuntime>();
     let mut body = exchange.attach_body(resp, Some(deferred), true).into_body();
     let frame = body.frame().await.unwrap().unwrap();
     assert_eq!(frame.into_data().unwrap(), Bytes::from_static(b"done"));
@@ -495,7 +496,7 @@ async fn send_h1_body_drop_after_final_frame_defers_pending_checkin() {
 //# message corresponding to this request.
 #[tokio::test]
 async fn h1_request_close_closes_without_checkin_even_when_response_says_keep_alive() {
-    let client = crate::HttpEngine::<TokioRuntime, crate::runtime::tokio_rt::TcpConnector>::new();
+    let client = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
     let (resp, exchange, _pool, key, _group, _body_tx, driver, server) = setup_gated_h1_exchange(
         b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\ndone",
     )
@@ -537,7 +538,7 @@ async fn h1_request_close_closes_without_checkin_even_when_response_says_keep_al
 //# client SHOULD NOT assume that they will be processed by the server.
 #[tokio::test]
 async fn h1_response_close_closes_without_checkin_even_when_upload_is_unfinished() {
-    let client = crate::HttpEngine::<TokioRuntime, crate::runtime::tokio_rt::TcpConnector>::new();
+    let client = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::new();
     let (resp, exchange, _pool, key, _group, _body_tx, driver, server) = setup_gated_h1_exchange(
         b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone",
     )

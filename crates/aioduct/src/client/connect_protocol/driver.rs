@@ -764,7 +764,7 @@ impl<R, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
 }
 
 impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    #[cfg(test)]
     pub(in crate::client) async fn connect_plaintext_with_hint<S>(
         &self,
         stream: S,
@@ -804,7 +804,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         }
     }
 
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    #[cfg(test)]
     pub(crate) async fn connect_h1<S>(
         &self,
         stream: S,
@@ -835,7 +835,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         M::handshake_h1_with_observation(stream, observation, group, &self.core.clock)
     }
 
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    #[cfg(test)]
     pub(in crate::client) async fn connect_h2_prior_knowledge<S>(
         &self,
         stream: S,
@@ -918,7 +918,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         )
     }
 
-    #[cfg(all(test, feature = "rustls", any(feature = "tokio", feature = "compio")))]
+    #[cfg(all(test, feature = "rustls"))]
     pub(in crate::client) async fn connect_tls<S>(
         &self,
         tcp_stream: S,
