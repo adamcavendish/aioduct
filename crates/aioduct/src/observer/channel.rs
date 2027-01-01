@@ -59,6 +59,10 @@ pub enum ChannelHandoffMode {
     Http2Connect,
     /// A successful HTTP/2 CONNECT stream with :protocol.
     Http2ExtendedConnect,
+    /// A successful HTTP/3 CONNECT tunnel without :protocol (RFC 9114 §4.4).
+    Http3Connect,
+    /// A successful HTTP/3 CONNECT stream with :protocol (RFC 9220 §3).
+    Http3ExtendedConnect,
 }
 
 /// Accepted response metadata, borrowed during a handoff callback.

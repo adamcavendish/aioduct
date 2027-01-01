@@ -1037,6 +1037,7 @@ async fn candidate_handle_disposal<R: RuntimePoll>(exclusive: bool) {
             &http::HeaderMap::new(),
             None,
             None,
+            None,
         )
         .unwrap();
         let opened = sender

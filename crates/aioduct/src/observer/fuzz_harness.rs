@@ -2056,11 +2056,13 @@ pub fn check_observer_value_helpers(input: &FuzzValueHelperInput) {
 
     let status = make_status(status_code);
     let handoff = ChannelHandoffInfo {
-        mode: match method_kind % 4 {
+        mode: match method_kind % 6 {
             0 => ChannelHandoffMode::Http1Upgrade,
             1 => ChannelHandoffMode::Http1Connect,
             2 => ChannelHandoffMode::Http2Connect,
-            _ => ChannelHandoffMode::Http2ExtendedConnect,
+            3 => ChannelHandoffMode::Http2ExtendedConnect,
+            4 => ChannelHandoffMode::Http3Connect,
+            _ => ChannelHandoffMode::Http3ExtendedConnect,
         },
         protocol: if raw_authority.is_empty() {
             None

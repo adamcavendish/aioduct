@@ -2246,7 +2246,7 @@ pub fn run_in_memory_h3_connection_sequence(ops: &[FuzzInMemConnOp]) {
                 };
                 let (tx, rx) = futures_channel::oneshot::channel();
                 let mut opening_body = OpeningBody::prepare(req, Some(tx));
-                let encoded = encode_request_headers(&method, &uri, &headers, Some(0), cap);
+                let encoded = encode_request_headers(&method, &uri, &headers, None, Some(0), cap);
                 if encoded.is_err() {
                     opening_body.discard();
                     continue;

@@ -26,6 +26,12 @@ mod h3;
     feature = "rustls",
     any(feature = "tokio", feature = "smol", feature = "compio")
 ))]
+mod h3_connect;
+#[cfg(all(
+    feature = "http3",
+    feature = "rustls",
+    any(feature = "tokio", feature = "smol", feature = "compio")
+))]
 mod h3_rejection;
 #[cfg(all(
     feature = "http3",

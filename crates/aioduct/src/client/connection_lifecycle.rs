@@ -481,7 +481,10 @@ impl<B: 'static> HttpEngineCore<B> {
         resp.status() == http::StatusCode::SWITCHING_PROTOCOLS
             || (*method == http::Method::CONNECT
                 && resp.status().is_success()
-                && resp.version() != http::Version::HTTP_2)
+                && !matches!(
+                    resp.version(),
+                    http::Version::HTTP_2 | http::Version::HTTP_3
+                ))
     }
 
     fn should_skip_checkin<RB>(resp: &Response<RB>, method: &http::Method) -> bool {
@@ -1001,30 +1004,35 @@ impl<B: 'static> HttpEngineCore<B> {
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-struct PreparedH3Send {
+struct PreparedH3SendHead {
     body_size: u64,
     metrics: std::sync::Arc<crate::pool::connection::ConnectionMetrics>,
-    lease: Option<std::sync::Arc<crate::pool::H3Lease>>,
+    is_connect: bool,
+    is_extended_connect: bool,
+    observed_handoff_request: Option<crate::upgrade::HandoffRequest>,
 }
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl<B: http_body::Body<Data = bytes::Bytes, Error = AioductError> + 'static> HttpEngineCore<B> {
-    fn prepare_h3_send(
+    fn prepare_h3_send_head(
         conn: &mut PooledConnection<B>,
         request: &mut http::Request<B>,
         url: &Uri,
-    ) -> Result<PreparedH3Send, PooledSendOutcome<B>> {
+    ) -> Result<PreparedH3SendHead, PooledSendOutcome<B>> {
         let _ = Self::finalize_deferred_request_headers(request, conn)
             .map_err(PooledSendOutcome::Failed)?;
         let _ = Self::prepare_request_target_for_connection(request, conn, url)
             .map_err(PooledSendOutcome::Failed)?;
 
+        let protocol = request.extensions().get::<crate::Protocol>();
         // Validate the final HTTP/3 request head before emitting attempt
-        // observations or opening a QUIC stream (RFC 9114 §§3.1.2, 4.2, 4.3.1).
+        // observations or opening a QUIC stream (RFC 9114 §§3.1.2, 4.2, 4.3.1,
+        // 4.4; RFC 9220 §3).
         crate::h3_proto::headers::validate_h3_request_head(
             request.method(),
             request.uri(),
             request.headers(),
+            protocol,
             http_body::Body::size_hint(request.body()).exact(),
         )
         .map_err(PooledSendOutcome::Failed)?;
@@ -1044,36 +1052,65 @@ impl<B: http_body::Body<Data = bytes::Bytes, Error = AioductError> + 'static> Ht
             .or_else(|| http_body::Body::size_hint(request.body()).exact())
             .unwrap_or(0);
         let metrics = conn.metrics.clone();
+        let is_connect = request.method() == http::Method::CONNECT;
+        let is_extended_connect = is_connect && protocol.is_some();
 
         Self::start_observed_attempt(request, url);
+        let observed_handoff_request = crate::upgrade::HandoffRequest::capture(request);
 
-        let lease = match conn.take_active_stream_permit() {
+        Ok(PreparedH3SendHead {
+            body_size,
+            metrics,
+            is_connect,
+            is_extended_connect,
+            observed_handoff_request,
+        })
+    }
+
+    fn take_h3_lease(
+        conn: &mut PooledConnection<B>,
+    ) -> Option<std::sync::Arc<crate::pool::H3Lease>> {
+        match conn.take_active_stream_permit() {
             Some(crate::pool::ActiveStreamPermit::H3(lease)) => Some(lease),
             permit => {
                 conn.active_stream_permit = permit;
                 None
             }
-        };
-
-        Ok(PreparedH3Send {
-            body_size,
-            metrics,
-            lease,
-        })
+        }
     }
 
     fn finish_h3_send<RB>(
         conn: &mut PooledConnection<B>,
-        result: &Result<Response<RB>, PooledSendOutcome<B>>,
+        is_connect: bool,
+        observed_handoff_request: Option<crate::upgrade::HandoffRequest>,
+        result: &mut Result<Response<RB>, PooledSendOutcome<B>>,
     ) {
-        if let Ok(response) = result
+        if let (Ok(response), Some(handoff_req)) = (result.as_mut(), observed_handoff_request)
+            && let Some(metadata) = crate::upgrade::HandoffMetadata::selected(
+                &handoff_req,
+                response.version(),
+                response.status(),
+                response.headers(),
+                || conn.metrics.association(),
+            )
+        {
+            response.extensions_mut().insert(metadata);
+        }
+
+        //= references/rfc/rfc9110.txt#section-9.3.6
+        //# A server MUST NOT send any Transfer-Encoding or Content-Length header
+        //# fields in a 2xx (Successful) response to CONNECT.  A client MUST
+        //# ignore any Content-Length or Transfer-Encoding header fields received
+        //# in a successful response to CONNECT.
+        if let Ok(response) = result.as_ref()
+            && !(is_connect && response.status().is_success())
             && let Some(length) = response.content_length()
         {
             conn.record_bytes_received(length);
         }
 
         #[cfg(feature = "tracing")]
-        if let Ok(response) = result {
+        if let Ok(response) = result.as_ref() {
             tracing::trace!(status = response.status().as_u16(), "http.send.done");
         }
     }
@@ -1113,15 +1150,23 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
         >,
     > {
         Box::pin(async move {
-            let PreparedH3Send {
+            let PreparedH3SendHead {
                 body_size,
                 metrics,
-                lease,
-            } = Self::prepare_h3_send(conn, &mut request, &url)?;
+                is_connect,
+                is_extended_connect,
+                observed_handoff_request,
+            } = Self::prepare_h3_send_head(conn, &mut request, &url)?;
+            if is_extended_connect {
+                ensure_h3_extended_connect_supported(conn)
+                    .await
+                    .map_err(PooledSendOutcome::Failed)?;
+            }
+            let lease = Self::take_h3_lease(conn);
             let HttpConnection::H3(sender) = &mut conn.conn else {
                 unreachable!("HTTP/3 connection changed during dispatch")
             };
-            let result = if enable_recovery {
+            let mut result = if enable_recovery {
                 crate::h3_transport::send_request_pooled::<R, _>(
                     sender,
                     request,
@@ -1154,7 +1199,7 @@ impl HttpEngineCore<crate::body::BoxBodySend> {
                 .await
                 .map_err(PooledSendOutcome::Failed)
             };
-            Self::finish_h3_send(conn, &result);
+            Self::finish_h3_send(conn, is_connect, observed_handoff_request, &mut result);
             result
         })
     }
@@ -1214,15 +1259,23 @@ impl HttpEngineCore<crate::body::BoxBodyLocal> {
         enable_recovery: bool,
     ) -> LocalH3SendFuture<'a> {
         Box::pin(async move {
-            let PreparedH3Send {
+            let PreparedH3SendHead {
                 body_size,
                 metrics,
-                lease,
-            } = Self::prepare_h3_send(conn, &mut request, &url)?;
+                is_connect,
+                is_extended_connect,
+                observed_handoff_request,
+            } = Self::prepare_h3_send_head(conn, &mut request, &url)?;
+            if is_extended_connect {
+                ensure_h3_extended_connect_supported(conn)
+                    .await
+                    .map_err(PooledSendOutcome::Failed)?;
+            }
+            let lease = Self::take_h3_lease(conn);
             let HttpConnection::H3(sender) = &mut conn.conn else {
                 unreachable!("HTTP/3 connection changed during dispatch")
             };
-            let result = if enable_recovery {
+            let mut result = if enable_recovery {
                 crate::h3_transport::send_request_pooled_local::<R, _>(
                     sender,
                     request,
@@ -1255,7 +1308,7 @@ impl HttpEngineCore<crate::body::BoxBodyLocal> {
                 .await
                 .map_err(PooledSendOutcome::Failed)
             };
-            Self::finish_h3_send(conn, &result);
+            Self::finish_h3_send(conn, is_connect, observed_handoff_request, &mut result);
             result
         })
     }
@@ -1370,6 +1423,32 @@ async fn ensure_h2_extended_connect_supported<B>(
     }
 }
 
+//= references/rfc/rfc8441.txt#section-3
+//# Upon receipt of SETTINGS_ENABLE_CONNECT_PROTOCOL with a value of 1, a
+//# client MAY use the Extended CONNECT as defined in this document when
+//# creating new streams.
+//
+//= references/rfc/rfc9220.txt#section-3
+//# The semantics of the pseudo-header fields and setting are identical
+//# to those in HTTP/2 as defined in [RFC8441].  Appendix A.3 of [HTTP/3]
+//# requires that HTTP/3 settings be registered separately for HTTP/3.
+//# The SETTINGS_ENABLE_CONNECT_PROTOCOL value is 0x08 (decimal 8), as in
+//# HTTP/2.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+async fn ensure_h3_extended_connect_supported<B>(
+    conn: &PooledConnection<B>,
+) -> Result<(), AioductError> {
+    let HttpConnection::H3(sender) = &conn.conn else {
+        return Ok(());
+    };
+    match sender.wait_connect_protocol().await {
+        Some(true) | None => Ok(()),
+        Some(false) => Err(AioductError::Unsupported(
+            "HTTP/3 peer did not advertise SETTINGS_ENABLE_CONNECT_PROTOCOL=1".to_owned(),
+        )),
+    }
+}
+
 //= references/rfc/rfc9110.txt#section-9.3.6
 //# CONNECT uses a special form of request target, unique to this method,
 //# consisting of only the host and port number of the tunnel
@@ -1414,6 +1493,11 @@ fn connect_authority_target(request_uri: &Uri, full_uri: &Uri) -> Result<String,
     }
 
     let port = match authority.port_u16() {
+        Some(0) => {
+            return Err(AioductError::InvalidUrl(format!(
+                "invalid port 0 in CONNECT authority `{authority}`"
+            )));
+        }
         Some(port) => port,
         None if authority.as_str() != authority.host() => {
             return Err(AioductError::InvalidUrl(format!(
@@ -1454,7 +1538,7 @@ fn prepare_h1_request_target<B>(
             .is_some()
         {
             return Err(AioductError::Unsupported(
-                "extended CONNECT requires HTTP/2".to_owned(),
+                "extended CONNECT requires HTTP/2 or HTTP/3".to_owned(),
             ));
         }
         let authority = connect_authority_target(request.uri(), full_uri)?;
@@ -1500,12 +1584,12 @@ fn prepare_h2_or_h3_request_target<B>(
         //#    :scheme and :path pseudo-header fields of the target URI (see
         //#    Section 5) MUST also be included.
         if let Some(protocol) = request.extensions().get::<crate::http2::Protocol>() {
-            if version != http::Version::HTTP_2 {
+            if !matches!(version, http::Version::HTTP_2 | http::Version::HTTP_3) {
                 return Err(AioductError::Unsupported(
-                    "HTTP/3 extended CONNECT is not supported".to_owned(),
+                    "extended CONNECT requires HTTP/2 or HTTP/3".to_owned(),
                 ));
             }
-            if !crate::forward::is_valid_token(protocol.as_str().as_bytes()) {
+            if !crate::http_field::is_token(protocol.as_str()) {
                 return Err(AioductError::InvalidHeader(
                     "extended CONNECT :protocol must be a non-empty HTTP token".to_owned(),
                 ));
@@ -1533,7 +1617,9 @@ fn prepare_h2_or_h3_request_target<B>(
                     "extended CONNECT requires :scheme, :authority, and :path".to_owned(),
                 ));
             }
-            crate::forward::validate_h2_authority_and_host(request.uri(), request.headers())?;
+            if version == http::Version::HTTP_2 {
+                crate::forward::validate_h2_authority_and_host(request.uri(), request.headers())?;
+            }
             return Ok(());
         }
         //= references/rfc/rfc9113.txt#section-8.5

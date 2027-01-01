@@ -4,10 +4,12 @@ use std::time::Duration;
 
 use crate::error::AioductError;
 
-/// Value for the HTTP/2 Extended CONNECT `:protocol` pseudo-header (RFC 8441).
+/// Value for the HTTP/2 (RFC 8441) and HTTP/3 (RFC 9220) Extended CONNECT
+/// `:protocol` pseudo-header.
 ///
-/// Insert into a `CONNECT` request's [`http::Extensions`] to initiate an
-/// Extended CONNECT stream (for example, `Protocol::from_static("websocket")`).
+/// Pass to `RequestBuilder::protocol` (or insert into a forwarded `CONNECT`
+/// request's [`http::Extensions`]) to initiate an Extended CONNECT stream (for
+/// example, `Protocol::from_static("websocket")`).
 ///
 /// When forwarding requests from a `hyper` HTTP/2 server, bridge
 /// `hyper::ext::Protocol` by converting via `Protocol::from(proto.as_str())`.

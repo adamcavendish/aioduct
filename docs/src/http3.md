@@ -5,8 +5,8 @@ HTTP/3 + QPACK protocol engine (RFC 9114 / RFC 9204) and a
 thin multi-runtime QUIC async driver directly over
 [quinn-proto](https://crates.io/crates/quinn-proto) and
 [quinn-udp](https://crates.io/crates/quinn-udp) — with no runtime dependency on
-the upstream `quinn` or `h3` crates. Unsupported higher-level protocol features
-(such as extended CONNECT) fail closed explicitly.
+the upstream `quinn` or `h3` crates. Plain HTTP/3 `CONNECT` (RFC 9114 §4.4) and
+Extended `CONNECT` (RFC 9220) tunnels are supported across all native runtimes.
 
 The Tokio-only
 [`http3-streaming-upload`](https://github.com/adamcavendish/aioduct/tree/main/examples/tokio/http3-streaming-upload)
@@ -673,13 +673,61 @@ The code gives no assurance about prior application processing. A buffered
 `POST`, a one-shot body, or a request requiring HTTP/3 returns the peer error.
 [RFC 9114 §8.1](https://www.rfc-editor.org/rfc/rfc9114#section-8.1)
 
+## HTTP/3 CONNECT and Extended CONNECT (RFC 9114 §4.4, RFC 9220)
+
+aioduct supports both plain HTTP/3 `CONNECT` tunnels (RFC 9114 §4.4) and
+RFC 9220 Extended `CONNECT` tunnels (for example, WebSockets over HTTP/3)
+across `TokioRuntime`, `SmolRuntime`, and `CompioRuntime` (`LocalMode`):
+
+```rust,no_run
+use aioduct::TokioClient;
+use http::{Method, Version};
+
+# async fn example() -> Result<(), aioduct::AioductError> {
+let client = TokioClient::with_http3()?;
+let resp = client
+    .request(Method::CONNECT, "https://example.com/ws")?
+    .protocol("websocket")
+    .version(Version::HTTP_3)
+    .send()
+    .await?;
+
+assert!(resp.status().is_success());
+let _tunnel = resp.upgrade().await?;
+# Ok(())
+# }
+```
+
+- **Capability gating (RFC 9220 §3)** — before opening an Extended `CONNECT`
+  stream, aioduct waits for the server's initial `SETTINGS` frame and verifies
+  `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1` (`0x08`). Peers that omit the setting
+  or advertise `0` fail with `AioductError::Unsupported` before opening a
+  stream while leaving the pooled QUIC connection reusable; invalid setting
+  values close the connection with `H3_SETTINGS_ERROR` (`0x109`).
+- **Stream framing and lifecycle (RFC 9114 §4.4, RFC 9220 §3)** — plain
+  `CONNECT` omits `:scheme` and `:path` and sends an explicit `host:port`
+  `:authority`. Any `2xx` response switches the stream into bidirectional
+  `DATA`-framed tunnel mode (ignoring any `Content-Length` header per
+  RFC 9110 §9.3.6) and exposes it through `Response::upgrade().await?` while
+  keeping the multiplexed QUIC connection reusable for sibling requests.
+  Receiving `HEADERS` (trailers) after `2xx` closes the connection with
+  `H3_FRAME_UNEXPECTED` (`0x105`); orderly shutdown sends QUIC `FIN`, early
+  cancellation resets with `H3_REQUEST_CANCELLED` (`0x10c`), and peer
+  `H3_CONNECT_ERROR` (`0x10f`) surfaces as `io::ErrorKind::ConnectionReset`.
+- **Observability & forwarding** — `Observer` reports
+  `ChannelHandoffMode::Http3Connect` and
+  `ChannelHandoffMode::Http3ExtendedConnect`. `ForwardBuilder` supports plain
+  HTTP/3 `CONNECT` and cross-version `H2 ↔ H3` Extended `CONNECT` forwarding.
+  `CONNECT` requests never use 0-RTT early data or opportunistic `Alt-Svc` H3.
+
 ## Deferred Protocol Capabilities
 
 The built-in HTTP/3 protocol engine enforces RFC 9114 framing, control-stream
 and peer QPACK unidirectional-stream validation (RFC 9204), bounded pre-decode
 header allocation, end-to-end request and response trailers (including strict
 field validation and `ForwardBuilder` parity), QPACK `NeverIndexed` (`N=1`)
-encoding for sensitive headers, and exact `GOAWAY` `last_stream_id` visibility
+encoding for sensitive headers, plain and Extended `CONNECT` tunnels
+(RFC 9114 §4.4, RFC 9220), and exact `GOAWAY` `last_stream_id` visibility
 (`HttpProtocolError::h3_last_stream_id()`, proving streams with
 `stream_id >= last_stream_id` unprocessed under RFC 9114 §5.2).
 
@@ -687,8 +735,8 @@ The following capabilities remain intentionally deferred and fail closed:
 
 - **Authority-free `OPTIONS *` forwarding** — forwarded `OPTIONS *` without
   authority fails closed until forwarding parity work lifts the boundary.
-- **Extended CONNECT** — HTTP/3 CONNECT and forwarded HTTP/3 extended CONNECT
-  metadata (RFC 9220) are rejected before opening a request stream.
+- **HTTP/3 Datagrams & MASQUE (`CONNECT-UDP` / Capsules)** — RFC 9297 HTTP
+  Datagrams/Capsules and RFC 9298 `CONNECT-UDP` proxying are not yet implemented.
 
 ## Transport Tuning and Custom UDP Sockets
 

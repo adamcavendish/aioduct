@@ -105,6 +105,7 @@ pub(crate) struct ExecuteInput<'a, M: ExecutionMode = SendMode> {
     pub(crate) bypass_cache: bool,
     pub(crate) force_addr: Option<SocketAddr>,
     pub(crate) protocol_hint: ProtocolHint,
+    pub(crate) extended_connect_protocol: Option<crate::Protocol>,
     pub(crate) automatic_content_digest: bool,
     pub(crate) original_fragment: Option<String>,
     pub(crate) finalized_request: Option<&'a Mutex<FinalizedRequestState>>,
@@ -266,6 +267,7 @@ pub(super) struct ExecuteMachine<'a, B, M: ExecutionMode = SendMode> {
     defaults_deferred: bool,
     force_addr: Option<SocketAddr>,
     protocol_hint: ProtocolHint,
+    extended_connect_protocol: Option<crate::Protocol>,
     automatic_content_digest: bool,
     original_fragment: Option<String>,
     finalized_request: Option<&'a Mutex<FinalizedRequestState>>,
@@ -306,6 +308,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             bypass_cache,
             mut force_addr,
             protocol_hint,
+            extended_connect_protocol,
             automatic_content_digest,
             mut original_fragment,
             finalized_request,
@@ -435,6 +438,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             defaults_deferred,
             force_addr,
             protocol_hint,
+            extended_connect_protocol,
             automatic_content_digest,
             original_fragment,
             finalized_request,
@@ -892,6 +896,11 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
         if let Some(version) = self.version {
             *request.version_mut() = version;
         }
+        if self.current_method == Method::CONNECT
+            && let Some(protocol) = &self.extended_connect_protocol
+        {
+            request.extensions_mut().insert(protocol.clone());
+        }
 
         let needs_cache_headers = self.cache_storage_enabled();
         let skip_framing_strip = if self.defaults_deferred {
@@ -927,7 +936,7 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
             request.headers_mut().remove(TRANSFER_ENCODING);
             request.headers_mut().remove(CONTENT_LENGTH);
         }
-        if self.automatic_content_digest {
+        if self.automatic_content_digest && self.current_method != Method::CONNECT {
             let digest_body = match request.body() {
                 PreparedBody::Empty => ContentDigestBody::None,
                 PreparedBody::Buffered(bytes) => ContentDigestBody::Buffered(bytes.clone()),
@@ -1495,14 +1504,16 @@ impl<'a, B, M: ExecutionMode> ExecuteMachine<'a, B, M> {
                 final_resp.set_fragment(self.original_fragment.take());
                 let awaiting_handoff = final_resp.status() == StatusCode::SWITCHING_PROTOCOLS
                     || (self.current_method == Method::CONNECT && final_resp.status().is_success());
-                let needs_decompress = !self.no_decompression
+                let needs_decompress = !awaiting_handoff
+                    && !self.no_decompression
                     && !self.core.accept_encoding.is_empty()
                     && self.current_method != Method::HEAD
                     && final_resp.headers().contains_key(CONTENT_ENCODING);
-                let processing = (needs_decompress
-                    || self.read_timeout.is_some()
-                    || self.core.bandwidth_limiter.is_some()
-                    || cache_storage_enabled)
+                let processing = (!awaiting_handoff
+                    && (needs_decompress
+                        || self.read_timeout.is_some()
+                        || self.core.bandwidth_limiter.is_some()
+                        || cache_storage_enabled))
                     .then(|| {
                         let (request_headers, cache_receipt) = if cache_storage_enabled {
                             let (request_headers, request_at) = hop.cache.map_or_else(
@@ -1897,6 +1908,7 @@ pub(crate) mod fuzz_harness {
             bypass_cache: cfg.bypass_cache,
             force_addr: None,
             protocol_hint: ProtocolHint::Auto,
+            extended_connect_protocol: None,
             automatic_content_digest: cfg.automatic_content_digest,
             original_fragment: cfg.original_fragment.clone(),
             finalized_request: Some(&finalized_state),

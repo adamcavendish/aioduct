@@ -69,10 +69,6 @@ pub(crate) fn validate_connect_authority(
     request_target::validate_connect_authority(authority)
 }
 
-pub(crate) fn is_valid_token(value: &[u8]) -> bool {
-    hop_by_hop::valid_token(value)
-}
-
 pub(crate) fn restore_h1_te_trailers(headers: &mut HeaderMap) {
     hop_by_hop::restore_h1_te_trailers(headers);
 }
@@ -713,9 +709,32 @@ where
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ForwardH3Policy {
+pub(super) enum ForwardH3Policy {
     Disabled,
+    #[cfg(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz"))]
     Enabled,
+    #[cfg(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz"))]
+    Preferred,
+}
+
+impl ForwardH3Policy {
+    #[inline]
+    pub(super) const fn allows_h3(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    #[inline]
+    pub(super) const fn prefers_h3(self) -> bool {
+        #[cfg(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz"))]
+        {
+            matches!(self, Self::Preferred)
+        }
+        #[cfg(not(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz")))]
+        {
+            let _ = self;
+            false
+        }
+    }
 }
 
 struct PreparedForwardRequest<'a, R, C, M: ExecutionMode> {
@@ -936,7 +955,7 @@ where
             self.force_h1_upgrade,
             downstream_h1_upgrade_offer,
             version_changed_by_hook,
-            h3_policy == ForwardH3Policy::Enabled,
+            h3_policy,
             true,
             downstream_connect_protocol.as_deref(),
             downstream_version,

@@ -313,6 +313,7 @@ pub(crate) fn decode_request_headers(payload: &[u8]) -> Result<Request<()>, Stri
     let mut scheme: Option<http::uri::Scheme> = None;
     let mut authority: Option<http::uri::Authority> = None;
     let mut path: Option<http::uri::PathAndQuery> = None;
+    let mut protocol: Option<hyper::ext::Protocol> = None;
     let mut headers = HeaderMap::new();
     let mut seen_regular = false;
 
@@ -359,6 +360,14 @@ pub(crate) fn decode_request_headers(payload: &[u8]) -> Result<Request<()>, Stri
                             .map_err(|e| format!("invalid :path: {e}"))?,
                     );
                 }
+                b":protocol" => {
+                    if protocol.is_some() {
+                        return Err("duplicate :protocol pseudo-header".to_owned());
+                    }
+                    let token = std::str::from_utf8(&value)
+                        .map_err(|e| format!("invalid :protocol UTF-8: {e}"))?;
+                    protocol = Some(hyper::ext::Protocol::from(token));
+                }
                 other => {
                     return Err(format!(
                         "unsupported request pseudo-header {:?}",
@@ -390,6 +399,9 @@ pub(crate) fn decode_request_headers(payload: &[u8]) -> Result<Request<()>, Stri
         .body(())
         .map_err(|e| format!("failed to build request: {e}"))?;
     *req.headers_mut() = headers;
+    if let Some(protocol) = protocol {
+        req.extensions_mut().insert(protocol);
+    }
     Ok(req)
 }
 

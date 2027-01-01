@@ -745,6 +745,60 @@ impl Receiving {
     }
 }
 
+/// Register an already-decoded non-`2xx` HTTP/3 `CONNECT` response stream
+/// under `lifecycle.responses` so its body streams and disposes identically to
+/// regular HTTP/3 responses.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal HTTP/3 non-2xx CONNECT response constructor"
+)]
+pub(super) fn register_post_headers_response<M: crate::mode::ExecutionMode>(
+    mut stream: H3RequestRecvStream,
+    response: http::Response<()>,
+    url: http::Uri,
+    lifecycle: &Arc<super::lifecycle::Lifecycle>,
+    connection_owner: super::ownership::Sender,
+    lease: Option<Arc<crate::pool::H3Lease>>,
+    write_progress: WriteProgress,
+    started: Option<crate::core::time::MonoTime>,
+    clock: crate::clock::MonoClock,
+) -> Response<crate::response::ResponseBody<M>> {
+    let mut peeked = None;
+    let mut complete = false;
+    if stream.expects_no_body() {
+        match stream.try_poll_next_event() {
+            Poll::Ready(Ok(None)) => {
+                complete = true;
+                if let Some(lease) = &lease {
+                    lease.response_finished();
+                }
+            }
+            Poll::Ready(Ok(Some(event))) => peeked = Some(Ok(event)),
+            Poll::Ready(Err(error)) => peeked = Some(Err(error)),
+            Poll::Pending => {}
+        }
+    }
+    let body = lifecycle.responses.register(ReceiveBody {
+        lifecycle: lifecycle.clone(),
+        stream,
+        response: None,
+        write_progress,
+        upload: None,
+        peeked,
+        complete,
+        _connection_owner: connection_owner,
+        lease,
+    });
+    let (parts, ()) = response.into_parts();
+    let mut response = Response::from_boxed(
+        http::Response::from_parts(parts, M::box_send_body(body)),
+        url,
+    );
+    crate::alt_svc::RequestTime::record(started, clock, &mut response);
+    response
+}
+
 #[cfg(all(feature = "http3", feature = "rustls"))]
 impl Future for Receiving {
     type Output = Result<http::Response<()>, AioductError>;

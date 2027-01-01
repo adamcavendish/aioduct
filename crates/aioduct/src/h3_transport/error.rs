@@ -15,7 +15,7 @@ use quinn_proto::{ConnectError, TransportError as QuinnTransportError};
 use rustls::Error as RustlsError;
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::error::io_error_contains;
+use crate::error::{AioductError, io_error_contains};
 use crate::quic::driver_state::{DriverTermination, MappedConnectionClose};
 use crate::{
     HttpProtocolError, HttpProtocolVersion, PeerOrigin, QuicCloseKind, QuicConnectErrorKind,
@@ -213,4 +213,44 @@ pub(crate) fn io_error_embeds_protocol_error(error: &io::Error) -> bool {
     io_error_contains::<RustlsError>(error)
         || io_error_contains::<QuinnConnectionError>(error)
         || io_error_contains::<QuinnTransportError>(error)
+}
+
+/// Convert an [`AioductError`] into a [`std::io::Error`] suitable for returning
+/// from [`super::H3UpgradeIo`]'s `Read`/`Write` methods.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+pub(super) fn h3_error_to_io(error: &AioductError) -> io::Error {
+    match error.unwrap_context() {
+        AioductError::HttpProtocol(HttpProtocolError::Io { kind, message, .. }) => {
+            io::Error::new(*kind, message.clone())
+        }
+        AioductError::HttpProtocol(HttpProtocolError::Timeout { .. })
+        | AioductError::Timeout
+        | AioductError::WriteTimeout => io::Error::new(io::ErrorKind::TimedOut, error.to_string()),
+        AioductError::HttpProtocol(HttpProtocolError::Http3StreamReset {
+            code: HttpProtocolError::H3_CONNECT_ERROR,
+            ..
+        }) => io::Error::new(io::ErrorKind::ConnectionReset, error.to_string()),
+        AioductError::HttpProtocol(
+            HttpProtocolError::Http3StreamReset { .. }
+            | HttpProtocolError::Http3GoAway { .. }
+            | HttpProtocolError::Http3Connection { .. },
+        ) => io::Error::new(io::ErrorKind::BrokenPipe, error.to_string()),
+        AioductError::HttpProtocol(
+            HttpProtocolError::ConnectionClosed { message }
+            | HttpProtocolError::IncompleteMessage { message },
+        ) => io::Error::new(io::ErrorKind::UnexpectedEof, message.clone()),
+        AioductError::HttpProtocol(HttpProtocolError::QuicClosed {
+            kind: QuicCloseKind::Reset,
+            ..
+        }) => io::Error::new(io::ErrorKind::ConnectionReset, error.to_string()),
+        AioductError::HttpProtocol(HttpProtocolError::QuicClosed { .. }) => {
+            io::Error::new(io::ErrorKind::BrokenPipe, error.to_string())
+        }
+        AioductError::HttpProtocol(HttpProtocolError::QuicDriver {
+            kind: QuicDriverErrorKind::Io { kind, .. },
+            ..
+        }) => io::Error::new(*kind, error.to_string()),
+        AioductError::Io(io_err) => io::Error::new(io_err.kind(), io_err.message().to_owned()),
+        other => io::Error::other(other.to_string()),
+    }
 }

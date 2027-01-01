@@ -80,6 +80,8 @@ mod response;
 ))]
 pub(crate) mod test_peer;
 #[cfg(all(feature = "http3", feature = "rustls"))]
+mod upgrade;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) mod zero_rtt;
 
 #[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
@@ -114,6 +116,8 @@ pub(crate) use transport_impl::{
     permits_tcp_fallback, transport_addr, validate_sni_for_host,
 };
 #[cfg(all(feature = "http3", feature = "rustls"))]
+pub(crate) use upgrade::H3UpgradeIo;
+#[cfg(all(feature = "http3", feature = "rustls"))]
 pub(crate) use zero_rtt::{ZeroRttKey, ZeroRttStore};
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -130,8 +134,6 @@ mod transport_impl {
         pub(super) clock: MonoClock,
         #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
         pub(super) active_streams: Arc<std::sync::atomic::AtomicUsize>,
-        #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
-        peer_settings_ready: Arc<control_sync::SignalEvent>,
     }
 
     impl<B> H3Connection<B> {
@@ -142,8 +144,6 @@ mod transport_impl {
         ) -> Self {
             #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
             let active_streams = send_request.active_streams_counter();
-            #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
-            let peer_settings_ready = send_request.peer_settings_ready();
             let control_sync = send_request.control_sync();
             let clock = send_request.clock();
             Self {
@@ -154,8 +154,6 @@ mod transport_impl {
                 clock,
                 #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
                 active_streams,
-                #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
-                peer_settings_ready,
             }
         }
 
@@ -196,9 +194,36 @@ mod transport_impl {
                 .and_then(|raw| raw.peer_certificates())
         }
 
+        /// Wait for the peer's initial HTTP/3 `SETTINGS` frame and report
+        /// whether it advertised `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`
+        /// (RFC 9220 §3).
+        ///
+        /// Returns `Some(true)` when enabled, `Some(false)` when the peer sent
+        /// `SETTINGS` without enabling Extended `CONNECT`, and `None` when the
+        /// connection closed or failed before valid `SETTINGS` arrived (so the
+        /// caller's send path can apply normal pre-submit recovery and
+        /// `GOAWAY`/protocol-error resolution).
+        pub(crate) async fn wait_connect_protocol(&self) -> Option<bool> {
+            let Ok(raw) = self.send_request.clone_raw() else {
+                return None;
+            };
+            match lifecycle::until_driver_ends(
+                &self.lifecycle.core.driver,
+                raw.wait_connect_protocol(),
+            )
+            .await
+            {
+                Ok(connection::H3ConnectProtocolState::Enabled) => Some(true),
+                Ok(connection::H3ConnectProtocolState::Disabled) => Some(false),
+                Ok(connection::H3ConnectProtocolState::Closed) | Err(_) => None,
+            }
+        }
+
         #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
         pub(super) async fn wait_peer_settings(&self) {
-            self.peer_settings_ready.wait().await;
+            if let Ok(raw) = self.send_request.clone_raw() {
+                raw.wait_peer_settings().await;
+            }
         }
     }
 
@@ -212,8 +237,6 @@ mod transport_impl {
                 clock: self.clock,
                 #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
                 active_streams: Arc::clone(&self.active_streams),
-                #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
-                peer_settings_ready: Arc::clone(&self.peer_settings_ready),
             }
         }
     }

@@ -28,7 +28,8 @@ pub use quic::{
     TokioServerRuntime, TransportConfig, VarInt, ZeroRttAccepted,
 };
 pub use server::{
-    Code, H3RequestStream, RequestResolver, ServerConnection, StreamError, encode_settings_pairs,
+    Code, H3RequestStream, RequestResolver, SETTINGS_ENABLE_CONNECT_PROTOCOL, ServerConnection,
+    StreamError, encode_settings_pairs,
 };
 
 /// Reserve a common loopback port before starting either the TLS or the QUIC peer.

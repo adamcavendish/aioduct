@@ -45,6 +45,14 @@ impl<R: 'static, C: 'static, O: crate::observer::Observer, M: ExecutionMode>
         self
     }
 
+    /// Set the `:protocol` pseudo-header for HTTP/2 (RFC 8441) or HTTP/3
+    /// (RFC 9220) Extended `CONNECT`, as in
+    /// [`RequestBuilder::protocol`](crate::RequestBuilder::protocol).
+    pub fn protocol(mut self, protocol: impl Into<crate::Protocol>) -> Self {
+        self.inner = self.inner.protocol(protocol);
+        self
+    }
+
     /// Skip observation for this logical request, before `Observer::begin`.
     pub fn disable_observation(mut self) -> Self {
         self.inner = self.inner.disable_observation();
@@ -55,6 +63,11 @@ impl<R: 'static, C: 'static, O: crate::observer::Observer, M: ExecutionMode>
     pub fn observation_context(mut self, context: O::Context) -> Self {
         self.inner = self.inner.observation_context(context);
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn build(self) -> Result<http::Request<crate::body::RequestBody<M>>, AioductError> {
+        self.inner.build()
     }
 }
 

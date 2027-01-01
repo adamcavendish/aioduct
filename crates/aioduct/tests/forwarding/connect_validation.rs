@@ -564,13 +564,14 @@ async fn non_200_h2_connect_preserves_unrelated_stream_and_reuses_connection() {
 
 #[cfg(all(feature = "rustls", feature = "http3"))]
 #[tokio::test]
-async fn forward_ordinary_connect_rejects_http3_before_io() {
+async fn forward_ordinary_connect_rejects_http3_when_disabled_or_cleartext_before_io() {
     let listener = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
-    let client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
+
+    // 1. Client without HTTP/3 enabled rejects explicit HTTP/3 ordinary CONNECT before I/O.
+    let disabled_client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
         .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
-        .http3(true)
         .build()
         .unwrap();
     let request = Request::builder()
@@ -581,7 +582,7 @@ async fn forward_ordinary_connect_rejects_http3_before_io() {
 
     let error = tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        client
+        disabled_client
             .forward(crate::forwarding::common::valid_forward_request(request))
             .upstream(
                 format!("https://127.0.0.1:{}", addr.port())
@@ -596,9 +597,43 @@ async fn forward_ordinary_connect_rejects_http3_before_io() {
     .unwrap_err();
 
     assert!(
-        matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("ordinary CONNECT")),
-        "{error:?}"
+        matches!(error, aioduct::AioductError::Unsupported(_)),
+        "expected Unsupported when HTTP/3 is disabled, got {error:?}"
     );
+
+    // 2. HTTP/3-enabled client rejects cleartext http:// ordinary CONNECT forced to HTTP/3 before I/O.
+    let h3_client: HttpEngine<TokioRuntime, TcpConnector> = HttpEngine::builder()
+        .tls(aioduct::tls::RustlsConnector::danger_accept_invalid_certs())
+        .http3(true)
+        .build()
+        .unwrap();
+    let cleartext_req = Request::builder()
+        .method(http::Method::CONNECT)
+        .uri("example.com:443")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let cleartext_err = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        h3_client
+            .forward(crate::forwarding::common::valid_forward_request(
+                cleartext_req,
+            ))
+            .upstream(
+                format!("http://127.0.0.1:{}", addr.port())
+                    .parse::<http::Uri>()
+                    .unwrap(),
+            )
+            .on_request(|parts| parts.version = http::Version::HTTP_3)
+            .send(),
+    )
+    .await
+    .expect("cleartext HTTP/3 CONNECT validation must finish before I/O")
+    .unwrap_err();
+    assert!(
+        matches!(cleartext_err, aioduct::AioductError::Unsupported(_)),
+        "expected Unsupported for cleartext HTTP/3 CONNECT, got {cleartext_err:?}"
+    );
+
     let mut packet = [0u8; 1];
     assert_eq!(
         listener.recv_from(&mut packet).unwrap_err().kind(),

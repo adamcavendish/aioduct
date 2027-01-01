@@ -527,62 +527,76 @@ where
     M: H3RequestMode<R>,
     F: FnOnce() + 'static,
 {
-    let prepared = crate::h3_proto::headers::validate_h3_request_head(
-        request.method(),
-        request.uri(),
-        request.headers(),
-        http_body::Body::size_hint(request.body()).exact(),
-    )
-    .map(|expected_length| {
-        let recovery = request
-            .extensions_mut()
-            .remove::<crate::client::DispatchDeadline>()
-            .unwrap_or_else(crate::client::DispatchDeadline::none);
-        let lifecycle = Arc::clone(&connection.lifecycle.core);
-        let admission = connection.admission.clone();
-        let control_sync = connection.control_sync.clone();
-        let connection_owner = connection.send_request.clone();
-        let retry = request
-            .extensions()
-            .get::<crate::client::RetryDispatch>()
-            .cloned();
-        let (return_to, recovered) = if enable_recovery {
-            let (tx, rx) = futures_channel::oneshot::channel();
-            (Some(tx), Some(rx))
+    let is_connect = *request.method() == http::Method::CONNECT;
+    let body_exact = http_body::Body::size_hint(request.body()).exact();
+    let connect_body_check =
+        if is_connect && !http_body::Body::is_end_stream(request.body()) && body_exact != Some(0) {
+            Err(AioductError::InvalidHeader(
+                "HTTP/3 CONNECT request must not have a non-empty request body".to_owned(),
+            ))
         } else {
-            (None, None)
+            Ok(())
         };
-        let upload = super::request_open::OpeningBody::prepare(request, return_to);
-        let clock = connection.clock;
-        clock.assert_runtime::<R>();
-        let sender = connection_owner.clone_raw();
-        let driver = lifecycle.driver.clone();
-        let write_progress = WriteProgress::with_clock(clock);
-        // Register before returning a future. A caller that never polls it must
-        // not keep the body, opener or raw sender alive after terminal cleanup.
-        let opening = connection.lifecycle.openings.open(
-            upload,
-            super::ownership::OpeningInit {
-                sender,
-                driver,
-                lease,
-                retry,
-                write_progress: write_progress.clone(),
-                connection_owner,
-            },
-        );
-        (
-            opening,
-            recovered,
-            write_progress,
-            recovery,
-            lifecycle,
-            admission,
-            control_sync,
-            expected_length,
-            clock,
-        )
-    });
+    let prepared = connect_body_check
+        .and_then(|()| {
+            crate::h3_proto::headers::validate_h3_request_head(
+                request.method(),
+                request.uri(),
+                request.headers(),
+                request.extensions().get::<crate::Protocol>(),
+                body_exact,
+            )
+        })
+        .map(|expected_length| {
+            let recovery = request
+                .extensions_mut()
+                .remove::<crate::client::DispatchDeadline>()
+                .unwrap_or_else(crate::client::DispatchDeadline::none);
+            let lifecycle = Arc::clone(&connection.lifecycle.core);
+            let admission = connection.admission.clone();
+            let control_sync = connection.control_sync.clone();
+            let connection_owner = connection.send_request.clone();
+            let retry = request
+                .extensions()
+                .get::<crate::client::RetryDispatch>()
+                .cloned();
+            let (return_to, recovered) = if enable_recovery {
+                let (tx, rx) = futures_channel::oneshot::channel();
+                (Some(tx), Some(rx))
+            } else {
+                (None, None)
+            };
+            let upload = super::request_open::OpeningBody::prepare(request, return_to);
+            let clock = connection.clock;
+            clock.assert_runtime::<R>();
+            let sender = connection_owner.clone_raw();
+            let driver = lifecycle.driver.clone();
+            let write_progress = WriteProgress::with_clock(clock);
+            // Register before returning a future. A caller that never polls it must
+            // not keep the body, opener or raw sender alive after terminal cleanup.
+            let opening = connection.lifecycle.openings.open(
+                upload,
+                super::ownership::OpeningInit {
+                    sender,
+                    driver,
+                    lease,
+                    retry,
+                    write_progress: write_progress.clone(),
+                    connection_owner,
+                },
+            );
+            (
+                opening,
+                recovered,
+                write_progress,
+                recovery,
+                lifecycle,
+                admission,
+                control_sync,
+                expected_length,
+                clock,
+            )
+        });
     async move {
         let (
             opening,
@@ -677,8 +691,64 @@ where
         // the final `H3Lease` and trigger `TaskGroup::retire()` before
         // `H3ClientDriver` drains a coalesced peer `GOAWAY` (RFC 9114 §5.2).
         // On success, this clone drops as `send_request_core` returns while
-        // the returned `Response`'s `ReceiveBody` retains its own clone.
+        // the returned `Response`'s `ReceiveBody` or `H3UpgradeIo` retains its
+        // own clone.
         let _exchange_lease = lease.clone();
+
+        if is_connect {
+            drop(body);
+            let mut pending = super::upgrade::ConnectPending::new(
+                send,
+                stopped,
+                recv,
+                &lifecycle,
+                connection_owner,
+                lease,
+                write_progress.clone(),
+            );
+            drop(handoff);
+            match pending.await_headers().await {
+                Ok(head) if head.status().is_success() => {
+                    let upgrade_io = pending.into_upgrade_io();
+                    let (parts, ()) = head.into_parts();
+                    let mut response = Response::from_boxed(
+                        http::Response::from_parts(parts, M::empty_body()),
+                        url,
+                    );
+                    response.attach_h3_upgrade(upgrade_io);
+                    crate::alt_svc::RequestTime::record(started, clock, &mut response);
+                    if sent_in_early_data {
+                        response.extensions_mut().insert(SentInEarlyData);
+                    }
+                    return Ok(response);
+                }
+                Ok(head) => {
+                    let mut response =
+                        pending.into_non_2xx_response::<M>(head, url, started, clock);
+                    if sent_in_early_data {
+                        response.extensions_mut().insert(SentInEarlyData);
+                    }
+                    return Ok(response);
+                }
+                Err(error) => {
+                    if write_progress.was_zero_rtt_rejected() {
+                        if let Some(lease) = &_exchange_lease {
+                            lease.zero_rtt_rejected();
+                        }
+                        drop(pending);
+                        return Err(H3SendOutcome::ZeroRttRejected);
+                    }
+                    drop(pending);
+                    let saw_interim = write_progress.saw_interim();
+                    return Err(Box::pin(failure_ctx.finish_send_failure::<M::BoxBody>(
+                        H3Operation::ReceiveResponse,
+                        error,
+                        saw_interim,
+                    ))
+                    .await);
+                }
+            }
+        }
 
         let (control_sender, control_receiver) = futures_channel::oneshot::channel();
         let (result_sender, mut result_receiver) = futures_channel::oneshot::channel();
@@ -2374,6 +2444,7 @@ mod tests {
             request.method(),
             request.uri(),
             request.headers(),
+            request.extensions().get::<crate::Protocol>(),
             http_body::Body::size_hint(request.body()).exact(),
         )
     }
@@ -2394,17 +2465,26 @@ mod tests {
     //# Prior to making requests for an origin whose scheme is not "https",
     //# the client MUST ensure the server is willing to serve that scheme.
     #[test]
-    fn validate_h3_request_rejects_non_https_schemes_and_connect() {
+    fn validate_h3_request_rejects_non_https_schemes_and_malformed_connect() {
         for uri in ["http://example.com/", "ftp://example.com/resource"] {
             let err = validate_h3_request(&empty_request(http::Method::GET, uri)).unwrap_err();
             assert!(matches!(err, AioductError::Unsupported(_)), "{uri}: {err}");
         }
+        // Plain CONNECT must omit :scheme and :path (authority-form only).
         let err = validate_h3_request(&empty_request(
             http::Method::CONNECT,
             "https://example.com:443",
         ))
         .unwrap_err();
-        assert!(matches!(err, AioductError::Unsupported(_)), "{err}");
+        assert!(matches!(err, AioductError::InvalidUrl(_)), "{err}");
+        assert!(
+            validate_h3_request(&empty_request(http::Method::CONNECT, "example.com:443")).is_ok()
+        );
+        // Extended CONNECT accepts https scheme + authority + path with :protocol.
+        let mut ext = empty_request(http::Method::CONNECT, "https://example.com:443/ws");
+        ext.extensions_mut()
+            .insert(crate::Protocol::from_static("websocket"));
+        assert!(validate_h3_request(&ext).is_ok());
     }
 
     //= references/rfc/rfc9114.txt#section-4.3.1

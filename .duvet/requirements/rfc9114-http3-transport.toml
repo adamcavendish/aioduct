@@ -223,6 +223,32 @@ empty.  If both fields are present, they MUST contain the same value.
 '''
 
 [[spec]]
+target = "references/rfc/rfc9114.txt#section-4.4"
+level = "MUST"
+quote = '''
+A CONNECT request MUST be constructed as follows:
+
+*  The :method pseudo-header field is set to "CONNECT"
+
+*  The :scheme and :path pseudo-header fields are omitted
+
+*  The :authority pseudo-header field contains the host and port to
+   connect to (equivalent to the authority-form of the request-target
+   of CONNECT requests; see Section 7.1 of [HTTP]).
+'''
+
+[[spec]]
+target = "references/rfc/rfc9114.txt#section-4.4"
+level = "MUST"
+quote = '''
+Once the CONNECT method has completed, only DATA frames are permitted
+to be sent on the stream.  Extension frames MAY be used if
+specifically permitted by the definition of the extension.  Receipt
+of any other known frame type MUST be treated as a connection error
+of type H3_FRAME_UNEXPECTED.
+'''
+
+[[spec]]
 target = "references/rfc/rfc9114.txt#section-4.5"
 level = "MUST"
 quote = '''

@@ -970,8 +970,23 @@ pub fn fuzz_headers_invariants(
         }
     }
     if let Ok(uri) = uri_str.parse::<Uri>() {
-        let head_res = validate_h3_request_head(&method, &uri, &header_map, exact_body_len);
-        let enc_res = encode_request_headers(&method, &uri, &header_map, exact_body_len, Some(cap));
+        let protocol = (method == Method::CONNECT && (method_idx & 0x80) != 0)
+            .then(|| crate::Protocol::from_static("websocket"));
+        let head_res = validate_h3_request_head(
+            &method,
+            &uri,
+            &header_map,
+            protocol.as_ref(),
+            exact_body_len,
+        );
+        let enc_res = encode_request_headers(
+            &method,
+            &uri,
+            &header_map,
+            protocol.as_ref(),
+            exact_body_len,
+            Some(cap),
+        );
         if head_res.is_err() {
             assert!(enc_res.is_err());
         }
@@ -1072,17 +1087,18 @@ pub fn fuzz_qpack_and_response_stream(
     split_sizes: &[u8],
 ) {
     let cap = max_field_section_size.min(64 * 1024);
-    let method = match method_idx % 4 {
+    let method = match method_idx % 5 {
         0 => Method::GET,
         1 => Method::HEAD,
         2 => Method::POST,
-        _ => Method::OPTIONS,
+        3 => Method::OPTIONS,
+        _ => Method::CONNECT,
     };
 
     let _ = decode_field_section(data, cap, |_n, _v, _s| Ok::<(), ()>(()));
     let _ = decode_response_headers(data, &method, cap);
 
-    let mut stream = ResponseStream::new(method, cap);
+    let mut stream = ResponseStream::new(method.clone(), cap);
     let mut saw_head = false;
     let mut saw_trailers = false;
     let mut offset = 0usize;
@@ -1101,11 +1117,16 @@ pub fn fuzz_qpack_and_response_stream(
                     assert_ne!(status.as_u16(), 101);
                     assert!(!saw_head);
                     assert!(stream.saw_interim());
+                    assert!(!stream.is_tunnel_active());
                 }
                 Ok(Some(ResponseEvent::Head(head))) => {
                     assert!(!saw_head);
                     assert!(!head.status().is_informational());
                     assert!(stream.has_final_headers());
+                    assert_eq!(
+                        stream.is_tunnel_active(),
+                        method == Method::CONNECT && head.status().is_success()
+                    );
                     saw_head = true;
                 }
                 Ok(Some(ResponseEvent::Data(bytes))) => {
@@ -1116,6 +1137,7 @@ pub fn fuzz_qpack_and_response_stream(
                 Ok(Some(ResponseEvent::Trailers(trailers))) => {
                     assert!(saw_head);
                     assert!(!saw_trailers);
+                    assert!(!stream.is_tunnel_active());
                     let _ = trailers.len();
                     saw_trailers = true;
                 }
@@ -1377,7 +1399,8 @@ pub fn fuzz_request_encode_roundtrip(headers: &[(String, String, bool)]) {
         }
     }
     let uri = Uri::from_static("https://example.test/path?q=1");
-    if let Ok(mut raw) = encode_request_headers(&Method::POST, &uri, &map, Some(0), Some(16 * 1024))
+    if let Ok(mut raw) =
+        encode_request_headers(&Method::POST, &uri, &map, None, Some(0), Some(16 * 1024))
     {
         let mut frame_dec = FrameDecoder::new();
         let decoded_frame = frame_dec.decode_next(&mut raw, |ft, len| -> Result<_, ()> {

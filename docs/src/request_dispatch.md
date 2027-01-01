@@ -127,8 +127,8 @@ In particular:
   `GOAWAY` `last_stream_id` boundaries (`stream_id >= last_stream_id` before
   any `1xx` interim response) provide equivalent evidence.
 - Replay preserves explicit aioduct-owned protocol metadata, including the
-  protocol information needed by HTTP/2 extended CONNECT. Arbitrary user
-  extensions are not cloned.
+  protocol information needed by HTTP/2 and HTTP/3 extended CONNECT. Arbitrary
+  user extensions are not cloned.
 
 ## Direct endpoint selection
 
@@ -216,7 +216,7 @@ following:
 - request version accepted by the selected encoder;
 - exact or negotiable upstream protocol requirements;
 - pool identity, ALPN, and connection establishment;
-- ordinary requests, HTTP/1.1 upgrades, and HTTP/2 extended CONNECT;
+- ordinary requests, HTTP/1.1 upgrades, and HTTP/2 or HTTP/3 extended CONNECT;
 - protocol-aware request and response header cleanup.
 
 HTTP/1.0, HTTP/1.1, HTTP/2, and HTTP/3 ingress can be translated to HTTP/1.1,
@@ -263,8 +263,8 @@ cancels the detached send stream. Incoming response trailers are decoded and
 delivered as `http_body::Frame::trailers(...)` (and exposed through
 `Response::into_body()` or `BodyStream::trailers()`), while malformed trailers
 or trailers on contentless responses (`HEAD`, `204`, `205`, `304`) fail with
-`H3_MESSAGE_ERROR`. Extended CONNECT remains fail-closed as described in the
-[HTTP/3 limitations](http3.md#deferred-protocol-capabilities).
+`H3_MESSAGE_ERROR`. Plain and Extended `CONNECT` tunnels over HTTP/3 are
+supported as described in [HTTP/3 CONNECT and Extended CONNECT](http3.md#http3-connect-and-extended-connect-rfc-9114-44-rfc-9220).
 
 ## Proxy Route Consistency
 
