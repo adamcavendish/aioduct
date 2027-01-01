@@ -7,6 +7,7 @@
 //! hidden clock reads.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -19,15 +20,15 @@ use super::config::{NameServer, NameServerProtocol};
 use crate::core::time::MonoTime;
 
 /// Initial backoff duration applied after a server's first consecutive failure.
-pub(crate) const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+pub const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Maximum backoff duration cap after repeated consecutive failures.
-pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(60);
+pub const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
 /// Default duration for which EDNS0 OPT records are suppressed after an
 /// upstream server rejects EDNS0 (`FORMERR`, `BADVERS`, or `NOTIMP`), allowing
 /// upgraded servers to recover automatically once the window expires.
-pub(crate) const DEFAULT_EDNS0_DISABLE_DURATION: Duration = Duration::from_secs(10 * 60);
+pub const DEFAULT_EDNS0_DISABLE_DURATION: Duration = Duration::from_secs(10 * 60);
 
 /// Neutral initial SRTT estimate used for unmeasured healthy servers when
 /// ranking by latency (`rotate == false`).
@@ -35,7 +36,7 @@ pub(crate) const DEFAULT_EDNS0_DISABLE_DURATION: Duration = Duration::from_secs(
 /// Using a moderate neutral estimate prevents an unmeasured backup server from
 /// being starved behind a slow measured primary, while keeping a fast measured
 /// primary ahead of unmeasured backups.
-pub(crate) const DEFAULT_UNMEASURED_SRTT: Duration = Duration::from_millis(50);
+pub const DEFAULT_UNMEASURED_SRTT: Duration = Duration::from_millis(50);
 
 /// Stable identity key for per-server health tracking.
 ///
@@ -43,14 +44,14 @@ pub(crate) const DEFAULT_UNMEASURED_SRTT: Duration = Duration::from_millis(50);
 /// same address maintain independent RTT, backoff, and EDNS0 state, while
 /// ignoring policy flags such as [`NameServer::trust_negative_responses`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ServerKey {
-    pub(crate) addr: SocketAddr,
-    pub(crate) protocol: NameServerProtocol,
+pub struct ServerKey {
+    pub addr: SocketAddr,
+    pub protocol: NameServerProtocol,
 }
 
 impl ServerKey {
     /// Derive a [`ServerKey`] from an upstream [`NameServer`] configuration.
-    pub(crate) fn from_server(server: &NameServer) -> Self {
+    pub fn from_server(server: &NameServer) -> Self {
         Self {
             addr: server.addr,
             protocol: server.protocol.clone(),
@@ -60,28 +61,28 @@ impl ServerKey {
 
 /// Per-server latency, failure backoff, and EDNS0 downgrade state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ServerHealth {
+pub struct ServerHealth {
     /// Exponentially weighted moving average round-trip time (`7/8 old + 1/8 sample`).
-    pub(crate) srtt: Option<Duration>,
+    pub srtt: Option<Duration>,
     /// Number of consecutive failed attempts against this server.
-    pub(crate) consecutive_failures: u32,
+    pub consecutive_failures: u32,
     /// Monotonic time until which this server is considered backed off (`now < until`).
-    pub(crate) backoff_until: Option<MonoTime>,
+    pub backoff_until: Option<MonoTime>,
     /// Monotonic time until which EDNS0 OPT records should be omitted for this server
     /// (`now < until`).
-    pub(crate) edns0_disabled_until: Option<MonoTime>,
+    pub edns0_disabled_until: Option<MonoTime>,
 }
 
 impl ServerHealth {
     /// Returns `true` if this server is currently within its failure backoff
     /// window at `now`.
-    pub(crate) fn is_backed_off(&self, now: MonoTime) -> bool {
+    pub fn is_backed_off(&self, now: MonoTime) -> bool {
         self.backoff_until.is_some_and(|until| now < until)
     }
 
     /// Returns `true` if EDNS0 OPT records should be suppressed for this server
     /// at `now`.
-    pub(crate) fn is_edns0_disabled(&self, now: MonoTime) -> bool {
+    pub fn is_edns0_disabled(&self, now: MonoTime) -> bool {
         self.edns0_disabled_until.is_some_and(|until| now < until)
     }
 }
@@ -89,7 +90,7 @@ impl ServerHealth {
 /// Pure synchronous tracker for upstream DNS server health, latency ranking,
 /// round-robin rotation, and EDNS0 fallback cooldowns.
 #[derive(Clone, Debug)]
-pub(crate) struct ServerTracker {
+pub struct ServerTracker {
     servers: HashMap<ServerKey, ServerHealth>,
     rotate_offset: usize,
     generation: u64,
@@ -105,7 +106,7 @@ impl Default for ServerTracker {
 impl ServerTracker {
     /// Create a fresh tracker at topology generation `0` with the default
     /// EDNS0 downgrade window ([`DEFAULT_EDNS0_DISABLE_DURATION`]).
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             servers: HashMap::new(),
             rotate_offset: 0,
@@ -116,13 +117,13 @@ impl ServerTracker {
 
     /// Override the EDNS0 downgrade window duration applied after an EDNS0
     /// failure.
-    pub(crate) fn with_edns0_disable_duration(mut self, duration: Duration) -> Self {
+    pub fn with_edns0_disable_duration(mut self, duration: Duration) -> Self {
         self.edns0_disable_duration = duration;
         self
     }
 
     /// Return the current topology generation tracked by this instance.
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.generation
     }
 
@@ -132,7 +133,7 @@ impl ServerTracker {
     /// When `generation` differs from the tracked generation, all stale server
     /// health records and the round-robin rotation cursor are reset so state
     /// from a previous network or VPN topology never leaks into the new one.
-    pub(crate) fn sync_generation(&mut self, generation: u64) {
+    pub fn sync_generation(&mut self, generation: u64) {
         if self.generation != generation {
             self.generation = generation;
             self.servers.clear();
@@ -142,36 +143,36 @@ impl ServerTracker {
 
     /// Clear all recorded server health state and reset the rotation cursor
     /// without altering the topology generation.
-    pub(crate) fn clear(&mut self) {
+    pub fn clear(&mut self) {
         self.servers.clear();
         self.rotate_offset = 0;
     }
 
     /// Return the number of tracked upstream servers.
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.servers.len()
     }
 
     /// Return `true` if no upstream server health entries are recorded.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.servers.is_empty()
     }
 
     /// Inspect recorded health state for `server`, if any.
-    pub(crate) fn health(&self, server: &NameServer) -> Option<&ServerHealth> {
+    pub fn health(&self, server: &NameServer) -> Option<&ServerHealth> {
         self.servers.get(&ServerKey::from_server(server))
     }
 
     /// Returns `true` if `server` is currently within its exponential backoff
     /// window at `now`.
-    pub(crate) fn is_backed_off(&self, server: &NameServer, now: MonoTime) -> bool {
+    pub fn is_backed_off(&self, server: &NameServer, now: MonoTime) -> bool {
         self.health(server)
             .is_some_and(|health| health.is_backed_off(now))
     }
 
     /// Returns `true` if EDNS0 OPT records may be advertised to `server` at
     /// `now` (i.e. not within an active EDNS0 downgrade window).
-    pub(crate) fn edns0_allowed(&self, server: &NameServer, now: MonoTime) -> bool {
+    pub fn edns0_allowed(&self, server: &NameServer, now: MonoTime) -> bool {
         !self
             .health(server)
             .is_some_and(|health| health.is_edns0_disabled(now))
@@ -182,7 +183,7 @@ impl ServerTracker {
     /// Seeds or updates the server's EWMA SRTT (`7/8 old + 1/8 sample`), clears
     /// consecutive failures and failure backoff, and clears an expired EDNS0
     /// downgrade timestamp while preserving an active downgrade window.
-    pub(crate) fn record_success(&mut self, server: &NameServer, rtt: Duration, now: MonoTime) {
+    pub fn record_success(&mut self, server: &NameServer, rtt: Duration, now: MonoTime) {
         let entry = self
             .servers
             .entry(ServerKey::from_server(server))
@@ -201,7 +202,7 @@ impl ServerTracker {
     /// Record a failed attempt against `server` at `now`, incrementing
     /// consecutive failures and applying capped exponential backoff
     /// (`1s, 2s, 4s, ..., 60s`).
-    pub(crate) fn record_failure(&mut self, server: &NameServer, now: MonoTime) {
+    pub fn record_failure(&mut self, server: &NameServer, now: MonoTime) {
         let entry = self
             .servers
             .entry(ServerKey::from_server(server))
@@ -214,7 +215,7 @@ impl ServerTracker {
     /// Record that `server` rejected EDNS0 (`FORMERR`, `BADVERS`, or `NOTIMP`)
     /// at `now`, suppressing EDNS0 OPT records for the configured downgrade
     /// window without applying failure backoff.
-    pub(crate) fn record_edns0_failure(&mut self, server: &NameServer, now: MonoTime) {
+    pub fn record_edns0_failure(&mut self, server: &NameServer, now: MonoTime) {
         //= references/rfc/rfc6891.txt#section-6.2.2
         //# If a requestor detects that the remote end does not support EDNS(0),
         //# it MAY issue queries without an OPT record.  It MAY cache this
@@ -241,7 +242,7 @@ impl ServerTracker {
     ///   `backoff_until` first (ties broken by configuration index) so a
     ///   transient outage across all servers still attempts the least-backed-off
     ///   server rather than dead-ending.
-    pub(crate) fn select_order(
+    pub fn select_order(
         &mut self,
         servers: &[NameServer],
         rotate: bool,
@@ -294,14 +295,14 @@ impl ServerTracker {
 /// `.await` points.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Default)]
-pub(crate) struct SharedServerTracker {
+pub struct SharedServerTracker {
     inner: Mutex<ServerTracker>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SharedServerTracker {
     /// Create a fresh shared server tracker.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             inner: Mutex::new(ServerTracker::new()),
         }
@@ -309,43 +310,38 @@ impl SharedServerTracker {
 
     /// Execute a short synchronous closure against the underlying
     /// [`ServerTracker`].
-    pub(crate) fn with_tracker<R>(&self, f: impl FnOnce(&mut ServerTracker) -> R) -> R {
+    pub fn with_tracker<R>(&self, f: impl FnOnce(&mut ServerTracker) -> R) -> R {
         let mut guard = self.inner.lock();
         f(&mut guard)
     }
 
     /// Synchronize topology generation under the lock.
-    pub(crate) fn sync_generation(&self, generation: u64) {
+    pub fn sync_generation(&self, generation: u64) {
         self.with_tracker(|tracker| tracker.sync_generation(generation));
     }
 
     /// Compute the ordered upstream server indices for a query at `now`.
-    pub(crate) fn select_order(
-        &self,
-        servers: &[NameServer],
-        rotate: bool,
-        now: MonoTime,
-    ) -> Vec<usize> {
+    pub fn select_order(&self, servers: &[NameServer], rotate: bool, now: MonoTime) -> Vec<usize> {
         self.with_tracker(|tracker| tracker.select_order(servers, rotate, now))
     }
 
     /// Record a successful exchange under the lock.
-    pub(crate) fn record_success(&self, server: &NameServer, rtt: Duration, now: MonoTime) {
+    pub fn record_success(&self, server: &NameServer, rtt: Duration, now: MonoTime) {
         self.with_tracker(|tracker| tracker.record_success(server, rtt, now));
     }
 
     /// Record a failed attempt under the lock.
-    pub(crate) fn record_failure(&self, server: &NameServer, now: MonoTime) {
+    pub fn record_failure(&self, server: &NameServer, now: MonoTime) {
         self.with_tracker(|tracker| tracker.record_failure(server, now));
     }
 
     /// Record an EDNS0 rejection under the lock.
-    pub(crate) fn record_edns0_failure(&self, server: &NameServer, now: MonoTime) {
+    pub fn record_edns0_failure(&self, server: &NameServer, now: MonoTime) {
         self.with_tracker(|tracker| tracker.record_edns0_failure(server, now));
     }
 
     /// Check whether EDNS0 is currently permitted for `server` at `now`.
-    pub(crate) fn edns0_allowed(&self, server: &NameServer, now: MonoTime) -> bool {
+    pub fn edns0_allowed(&self, server: &NameServer, now: MonoTime) -> bool {
         let guard = self.inner.lock();
         guard.edns0_allowed(server, now)
     }

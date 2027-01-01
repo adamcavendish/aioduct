@@ -6,14 +6,14 @@ use super::header::HEADER_LEN;
 use crate::dns::{DnsError, DnsWireKind};
 
 /// Maximum length of a single DNS label in octets (RFC 1035 §2.3.4).
-pub(crate) const MAX_LABEL_LEN: usize = 63;
+pub const MAX_LABEL_LEN: usize = 63;
 
 /// Maximum uncompressed wire length of a DNS domain name, including length
 /// octets and the terminating root octet (RFC 1035 §2.3.4).
-pub(crate) const MAX_NAME_WIRE_LEN: usize = 255;
+pub const MAX_NAME_WIRE_LEN: usize = 255;
 
 /// Upper bound on compression pointer hops followed while decoding one name.
-pub(crate) const MAX_COMPRESSION_HOPS: usize = 128;
+pub const MAX_COMPRESSION_HOPS: usize = 128;
 
 const LABEL_TYPE_MASK: u8 = 0b1100_0000;
 const LABEL_TYPE_NORMAL: u8 = 0b0000_0000;
@@ -26,13 +26,13 @@ const LABEL_TYPE_POINTER: u8 = 0b1100_0000;
 /// [`PartialEq`], [`Eq`], and [`Hash`] compare names canonically using
 /// ASCII-only case folding (RFC 1035 §3.1, RFC 4343 §3).
 #[derive(Clone)]
-pub(crate) struct Name {
+pub struct Name {
     wire: Box<[u8]>,
 }
 
 impl Name {
     /// Return the DNS root domain name (`.`).
-    pub(crate) fn root() -> Self {
+    pub fn root() -> Self {
         Self {
             wire: Box::new([0]),
         }
@@ -43,7 +43,7 @@ impl Name {
     /// Preserves original ASCII letter case for 0x20 query encoding. Rejects
     /// empty input, non-ASCII characters, empty labels (`..`, leading `.`),
     /// labels exceeding 63 octets, and total wire names exceeding 255 octets.
-    pub(crate) fn from_ascii(input: &str) -> Result<Self, DnsError> {
+    pub fn from_ascii(input: &str) -> Result<Self, DnsError> {
         if input.is_empty() {
             return Err(DnsError::Wire(DnsWireKind::EmptyName));
         }
@@ -79,9 +79,7 @@ impl Name {
     ///
     /// An empty iterator produces the root domain (`.`). Each label must have
     /// length `1..=63` and the full wire encoding must not exceed 255 octets.
-    pub(crate) fn from_labels<'a>(
-        labels: impl IntoIterator<Item = &'a [u8]>,
-    ) -> Result<Self, DnsError> {
+    pub fn from_labels<'a>(labels: impl IntoIterator<Item = &'a [u8]>) -> Result<Self, DnsError> {
         let mut buf = [0u8; MAX_NAME_WIRE_LEN];
         let mut len = 0usize;
         for label in labels {
@@ -105,7 +103,7 @@ impl Name {
     /// (`HEADER_LEN <= target < current_run_start`) plus a hop cap so pointer
     /// loops and overlapping jumps are impossible, with zero heap allocation on
     /// malformed input.
-    pub(crate) fn decode_wire(
+    pub fn decode_wire(
         packet: &[u8],
         offset: usize,
         max_end: usize,
@@ -206,7 +204,7 @@ impl Name {
     /// Decode an uncompressed DNS wire name starting at `offset` within
     /// `packet`, restricting reads to `offset..max_end` and rejecting any
     /// compression pointer (RFC 3597 §4, RFC 9460 §2.2).
-    pub(crate) fn decode_wire_uncompressed(
+    pub fn decode_wire_uncompressed(
         packet: &[u8],
         offset: usize,
         max_end: usize,
@@ -264,29 +262,29 @@ impl Name {
 
     /// Append this domain name in uncompressed wire format (preserving ASCII
     /// case) to `out`.
-    pub(crate) fn encode_uncompressed(&self, out: &mut Vec<u8>) {
+    pub fn encode_uncompressed(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.wire);
     }
 
     /// Append this domain name in canonical DNSSEC wire format: uncompressed
     /// with all ASCII uppercase letters (`0x41..=0x5A`) replaced by lowercase
     /// (`0x61..=0x7A`, RFC 4034 §6.2).
-    pub(crate) fn encode_lowercase_uncompressed(&self, out: &mut Vec<u8>) {
+    pub fn encode_lowercase_uncompressed(&self, out: &mut Vec<u8>) {
         append_wire_lowercased(&self.wire, out);
     }
 
     /// Return the underlying uncompressed wire bytes ending with `0x00`.
-    pub(crate) fn as_wire(&self) -> &[u8] {
+    pub fn as_wire(&self) -> &[u8] {
         &self.wire
     }
 
     /// Return `true` if this name is the root domain (`.`).
-    pub(crate) fn is_root(&self) -> bool {
+    pub fn is_root(&self) -> bool {
         self.wire.len() == 1 && self.wire[0] == 0
     }
 
     /// Iterate over each non-root label octet slice from leftmost to rightmost.
-    pub(crate) fn labels(&self) -> Labels<'_> {
+    pub fn labels(&self) -> Labels<'_> {
         Labels {
             wire: &self.wire,
             pos: 0,
@@ -294,7 +292,7 @@ impl Name {
     }
 
     /// Count the number of non-root labels in this domain name.
-    pub(crate) fn label_count(&self) -> usize {
+    pub fn label_count(&self) -> usize {
         self.labels().count()
     }
 
@@ -303,7 +301,7 @@ impl Name {
     ///
     /// For example, `"www.example.com."` has `3`, `"*.example.com."` has `2`,
     /// `"*."` has `0`, and `"."` has `0`.
-    pub(crate) fn dnssec_label_count(&self) -> usize {
+    pub fn dnssec_label_count(&self) -> usize {
         //= references/rfc/rfc4034.txt#section-3.1.3
         //# The value of the Labels field MUST NOT count either the null (root)
         //# label that terminates the owner name or the wildcard label (if
@@ -331,7 +329,7 @@ impl Name {
     ///   `"*.example.com."` with `labels == 2`),
     /// - `Some("*.<rightmost `labels` labels>")` (ASCII-lowercased) when
     ///   `labels < self.dnssec_label_count()`.
-    pub(crate) fn canonical_owner_for_rrsig_labels(&self, labels: u8) -> Option<Self> {
+    pub fn canonical_owner_for_rrsig_labels(&self, labels: u8) -> Option<Self> {
         //= references/rfc/rfc4034.txt#section-6.2
         //# 2.  all uppercase US-ASCII letters in the owner name of the RR are
         //#     replaced by the corresponding lowercase US-ASCII letters;
@@ -378,7 +376,7 @@ impl Name {
     /// rightmost (most significant) label first, left-justified unsigned octet
     /// comparison with ASCII uppercase folded to lowercase, and absence of an
     /// octet or label sorting before any present octet or label.
-    pub(crate) fn cmp_canonical(&self, other: &Self) -> Ordering {
+    pub fn cmp_canonical(&self, other: &Self) -> Ordering {
         //= references/rfc/rfc4034.txt#section-6.1
         //# For the purposes of DNS security, owner names are ordered by treating
         //# individual labels as unsigned left-justified octet strings.  The
@@ -429,7 +427,7 @@ impl Name {
     }
 
     /// Return an ASCII-lowercased copy of this domain name (RFC 4343 §3).
-    pub(crate) fn to_lowercase(&self) -> Self {
+    pub fn to_lowercase(&self) -> Self {
         from_wire_slice_lowercased(&self.wire)
     }
 
@@ -439,7 +437,7 @@ impl Name {
     /// Non-alphabetic bytes and label lengths are left untouched. When
     /// `entropy` has fewer bits than ASCII letters, the bit index wraps cleanly
     /// across `entropy` (or preserves the original case if `entropy` is empty).
-    pub(crate) fn apply_0x20_bits(&self, entropy: &[u8]) -> Self {
+    pub fn apply_0x20_bits(&self, entropy: &[u8]) -> Self {
         if entropy.is_empty() {
             return self.clone();
         }
@@ -474,7 +472,7 @@ impl Name {
 
     /// Compare two domain names canonically using ASCII-only case folding
     /// (RFC 1035 §3.1, RFC 4343 §3).
-    pub(crate) fn eq_ignore_ascii_case(&self, other: &Self) -> bool {
+    pub fn eq_ignore_ascii_case(&self, other: &Self) -> bool {
         //= references/rfc/rfc4343.txt#section-3
         //# According to the original DNS design decision, comparisons on name
         //# lookup for DNS queries should be case insensitive [STD13].  That is
@@ -490,14 +488,14 @@ impl Name {
 
     /// Compare two domain names byte-for-byte, preserving exact ASCII letter
     /// case for DNS 0x20 response matching.
-    pub(crate) fn eq_exact_case(&self, other: &Self) -> bool {
+    pub fn eq_exact_case(&self, other: &Self) -> bool {
         self.wire == other.wire
     }
 
     /// Return `true` when `self` is an enclosing zone of (or equal to)
     /// `target`, matching whole labels ASCII case-insensitively (RFC 1034 §3.1,
     /// RFC 2308 §5).
-    pub(crate) fn zone_of(&self, target: &Self) -> bool {
+    pub fn zone_of(&self, target: &Self) -> bool {
         if self.is_root() {
             return true;
         }
@@ -524,19 +522,19 @@ impl Name {
     }
 
     /// Return `true` when `self` lies within `zone` (`zone.zone_of(self)`).
-    pub(crate) fn is_subdomain_of(&self, zone: &Self) -> bool {
+    pub fn is_subdomain_of(&self, zone: &Self) -> bool {
         zone.zone_of(self)
     }
 
     /// Return `true` when `self` is a strict descendant of `zone`
     /// (`self.is_subdomain_of(zone) && self != zone`).
-    pub(crate) fn is_strict_subdomain_of(&self, zone: &Self) -> bool {
+    pub fn is_strict_subdomain_of(&self, zone: &Self) -> bool {
         self.wire.len() > zone.wire.len() && zone.zone_of(self)
     }
 
     /// Return the immediate parent domain name by stripping the leftmost label,
     /// or `None` if `self` is the root domain `"."`.
-    pub(crate) fn parent(&self) -> Option<Self> {
+    pub fn parent(&self) -> Option<Self> {
         let first_len = usize::from(*self.wire.first()?);
         if first_len == 0 {
             return None;
@@ -549,7 +547,7 @@ impl Name {
 
     /// Return the canonical ASCII-lowercased suffix of `self` retaining the
     /// rightmost `keep_labels` non-root labels, with at most one allocation.
-    pub(crate) fn suffix_lowercase(&self, keep_labels: usize) -> Option<Self> {
+    pub fn suffix_lowercase(&self, keep_labels: usize) -> Option<Self> {
         let skip = self.label_count().checked_sub(keep_labels)?;
         let pos = advance_wire_labels(&self.wire, skip)?;
         Some(from_wire_slice_lowercased(&self.wire[pos..]))
@@ -557,7 +555,7 @@ impl Name {
 
     /// Compute the canonical ASCII-lowercased longest common ancestor of
     /// `self` and `other` with a single allocation.
-    pub(crate) fn longest_common_ancestor(&self, other: &Self) -> Self {
+    pub fn longest_common_ancestor(&self, other: &Self) -> Self {
         let a_count = self.label_count();
         let b_count = other.label_count();
         let common = a_count.min(b_count);
@@ -585,7 +583,7 @@ impl Name {
 
     /// Prepend a single raw non-empty DNS label to `self`, enforcing RFC 1035
     /// §2.3.4 label (`1..=63`) and total wire (`<= 255`) length limits.
-    pub(crate) fn prepend_label(&self, label: &[u8]) -> Result<Self, DnsError> {
+    pub fn prepend_label(&self, label: &[u8]) -> Result<Self, DnsError> {
         if label.is_empty() {
             return Err(DnsError::Wire(DnsWireKind::EmptyLabel));
         }
@@ -621,7 +619,7 @@ impl Name {
     /// - `Ok(Some(synthesized))` if synthesis succeeds within 255 wire octets,
     /// - `Err(DnsError::Wire(DnsWireKind::NameTooLong { .. }))` if the
     ///   synthesized name exceeds 255 wire octets (RFC 6672 §3.2 `YXDOMAIN`).
-    pub(crate) fn synthesize_dname_target(
+    pub fn synthesize_dname_target(
         &self,
         dname_owner: &Self,
         dname_target: &Self,
@@ -648,7 +646,7 @@ impl Name {
 
     /// Format this domain name as an FQDN with trailing `.`, preserving ASCII
     /// case.
-    pub(crate) fn to_fqdn(&self) -> String {
+    pub fn to_fqdn(&self) -> String {
         self.to_string()
     }
 }
@@ -701,7 +699,7 @@ impl fmt::Debug for Name {
 
 /// Iterator over non-root label octet slices of a [`Name`].
 #[derive(Clone, Debug)]
-pub(crate) struct Labels<'a> {
+pub struct Labels<'a> {
     wire: &'a [u8],
     pos: usize,
 }

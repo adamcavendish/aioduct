@@ -82,7 +82,7 @@ const MAX_DNS_DOMAIN_LEN: usize = 253;
 /// Pre-validated TLS server name (DNS hostname or IP literal) parsed once at
 /// [`NameServer`] construction and reused across DoT/DoH/DoH3/DoQ TLS handshakes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ValidatedTlsServerName {
+pub struct ValidatedTlsServerName {
     canonical: String,
     #[cfg(any(feature = "dot", feature = "doh"))]
     pki_name: rustls::pki_types::ServerName<'static>,
@@ -90,14 +90,14 @@ pub(crate) struct ValidatedTlsServerName {
 
 impl ValidatedTlsServerName {
     /// Return the canonical lowercase DNS hostname or canonical IP literal.
-    pub(crate) fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         &self.canonical
     }
 
     /// Return a cloned `rustls::pki_types::ServerName<'static>` without
     /// re-parsing or re-validating on the query path.
     #[cfg(any(feature = "dot", feature = "doh"))]
-    pub(crate) fn to_pki_server_name(&self) -> rustls::pki_types::ServerName<'static> {
+    pub fn to_pki_server_name(&self) -> rustls::pki_types::ServerName<'static> {
         self.pki_name.clone()
     }
 }
@@ -106,13 +106,13 @@ impl ValidatedTlsServerName {
 /// once at [`NameServer::doh`] / [`NameServer::doh3`] construction and reused
 /// across every DoH/DoH3 exchange.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct ValidatedDohEndpoint {
-    pub(crate) normalized_url: String,
-    pub(crate) tls_server_name: ValidatedTlsServerName,
-    pub(crate) authority: String,
-    pub(crate) host_header: http::HeaderValue,
-    pub(crate) http1_uri: http::Uri,
-    pub(crate) http2_uri: http::Uri,
+pub struct ValidatedDohEndpoint {
+    pub normalized_url: String,
+    pub tls_server_name: ValidatedTlsServerName,
+    pub authority: String,
+    pub host_header: http::HeaderValue,
+    pub http1_uri: http::Uri,
+    pub http2_uri: http::Uri,
 }
 
 /// Resolved routing target for a canonical wire domain name.
@@ -128,7 +128,7 @@ pub(crate) enum DnsRouteTarget<'a> {
 
 /// Transport protocol for an upstream DNS name server.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum NameServerProtocol {
+pub enum NameServerProtocol {
     /// Standard DNS over UDP (RFC 1035 §4.2.1), with TCP fallback on truncation.
     Udp,
     /// DNS over TCP (RFC 7766).
@@ -889,28 +889,28 @@ impl DnssecTrustAnchor {
 /// Stub resolver query options parsed from system configuration or supplied
 /// explicitly.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct LookupOptions {
+pub struct LookupOptions {
     /// Minimum number of dots required before attempting an initial absolute
     /// query prior to applying search domains (`ndots`, default `1`).
-    pub(crate) ndots: u8,
+    pub ndots: u8,
     /// Per-attempt query timeout (`timeout`, default `5s`).
-    pub(crate) timeout: Duration,
+    pub timeout: Duration,
     /// Number of attempts per name server (`attempts`, default `2`).
-    pub(crate) attempts: u8,
+    pub attempts: u8,
     /// Round-robin name server selection across queries (`rotate`).
-    pub(crate) rotate: bool,
+    pub rotate: bool,
     /// Advertise EDNS0 OPT records (`edns0`, default `true`).
-    pub(crate) edns0: bool,
+    pub edns0: bool,
     /// Force TCP (`use-vc` / `usevc`) for all queries.
-    pub(crate) use_vc: bool,
+    pub use_vc: bool,
     /// Set/trust the Authenticated Data (AD) bit (`trust-ad`).
-    pub(crate) trust_ad: bool,
+    pub trust_ad: bool,
     /// Suppress AAAA queries (`no-aaaa`).
-    pub(crate) no_aaaa: bool,
+    pub no_aaaa: bool,
     /// Disable automatic system configuration reloading (`no-reload`).
-    pub(crate) no_reload: bool,
+    pub no_reload: bool,
     /// Ordered list of lookup sources (default `[Files, Dns]`).
-    pub(crate) lookup_order: Vec<LookupSource>,
+    pub lookup_order: Vec<LookupSource>,
 }
 
 impl Default for LookupOptions {
@@ -1648,11 +1648,11 @@ impl DnsConfig {
 
 /// Complete point-in-time snapshot of OS DNS configuration and hosts entries.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct SystemConfigSnapshot {
+pub struct SystemConfigSnapshot {
     /// Upstream DNS configuration and lookup options.
-    pub(crate) config: DnsConfig,
+    pub config: DnsConfig,
     /// Parsed local hosts table (`/etc/hosts` or Windows `hosts`).
-    pub(crate) hosts: HostsTable,
+    pub hosts: HostsTable,
 }
 
 impl SystemConfigSnapshot {
@@ -1671,15 +1671,15 @@ impl SystemConfigSnapshot {
 /// Atomic point-in-time snapshot of active system DNS configuration paired with
 /// its topology generation and [`EndpointView`].
 #[derive(Clone, Debug)]
-pub(crate) struct CurrentSystemConfig {
+pub struct CurrentSystemConfig {
     /// Active parsed system DNS configuration and hosts table.
-    pub(crate) snapshot: Arc<SystemConfigSnapshot>,
+    pub snapshot: Arc<SystemConfigSnapshot>,
     /// Stable view identity rotated whenever upstream `name_servers` or
     /// `domain_routes` change across a reload.
-    pub(crate) view: EndpointView,
+    pub view: EndpointView,
     /// Monotonically increasing topology generation incremented in lockstep
     /// with [`Self::view`] rotation.
-    pub(crate) generation: u64,
+    pub generation: u64,
 }
 
 /// Canonicalizes a DNS domain name or hostname according to RFC 4343 §3 (ASCII
@@ -1688,7 +1688,7 @@ pub(crate) struct CurrentSystemConfig {
 /// Strips at most one trailing `.` and rejects empty strings, leading/trailing
 /// empty labels, interior `..`, control/whitespace bytes, labels longer than 63
 /// octets, and total names longer than 253 octets.
-pub(crate) fn canonicalize_domain(raw: &str) -> Option<String> {
+pub fn canonicalize_domain(raw: &str) -> Option<String> {
     canonicalize_domain_cow(raw).map(Cow::into_owned)
 }
 
@@ -1841,7 +1841,7 @@ fn is_valid_tls_dns_name(candidate: &str) -> bool {
 /// strips at most one trailing dot from DNS hostnames so TLS SNI never carries
 /// a trailing dot (RFC 6066 §3). Rejects empty strings, multiple trailing
 /// dots, IP addresses with trailing dots, ports, paths, and invalid syntax.
-pub(crate) fn parse_tls_server_name(raw: &str) -> Result<ValidatedTlsServerName, AioductError> {
+pub fn parse_tls_server_name(raw: &str) -> Result<ValidatedTlsServerName, AioductError> {
     let unbracketed = raw
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -1911,7 +1911,7 @@ fn invalid_doh_url(context: &str, err: impl std::fmt::Display) -> AioductError {
 /// Validates and parses an `https://` DNS-over-HTTPS endpoint URL
 /// (RFC 8484 §5), rejecting non-HTTPS schemes, userinfo, fragments, port `0`,
 /// missing or invalid hosts, and malformed HTTP authorities or request targets.
-pub(crate) fn parse_doh_endpoint_url(raw: &str) -> Result<ValidatedDohEndpoint, AioductError> {
+pub fn parse_doh_endpoint_url(raw: &str) -> Result<ValidatedDohEndpoint, AioductError> {
     if raw
         .bytes()
         .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())

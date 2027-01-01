@@ -18,17 +18,17 @@ use super::validate::negative_ttl;
 use crate::dns::{DnsError, DnsRdataLengthExpectation, DnsSection, DnsWireKind};
 
 /// Maximum length of a DNS message over UDP/TCP (RFC 1035 §4.2.2).
-pub(crate) const MAX_DNS_MESSAGE_LEN: usize = u16::MAX as usize;
+pub const MAX_DNS_MESSAGE_LEN: usize = u16::MAX as usize;
 
 /// Maximum number of Question entries accepted in a single decoded message.
-pub(crate) const MAX_MESSAGE_QUESTIONS: usize = 64;
+pub const MAX_MESSAGE_QUESTIONS: usize = 64;
 
 /// Maximum total number of resource records accepted across Answer, Authority,
 /// and Additional sections in a single decoded message.
-pub(crate) const MAX_MESSAGE_RECORDS: usize = 1024;
+pub const MAX_MESSAGE_RECORDS: usize = 1024;
 
 /// Recommended default EDNS0 UDP payload size to avoid IP fragmentation.
-pub(crate) const DEFAULT_EDNS_UDP_PAYLOAD_SIZE: u16 = 1232;
+pub const DEFAULT_EDNS_UDP_PAYLOAD_SIZE: u16 = 1232;
 
 const MIN_QUESTION_WIRE_LEN: usize = 5;
 const MIN_RECORD_WIRE_LEN: usize = 11;
@@ -43,21 +43,21 @@ const MAX_COMPRESSION_TABLE_ENTRIES: usize = 512;
 
 /// Parsed or constructed DNS wire message (RFC 1035 §4.1, RFC 6891 §6.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Message {
-    pub(crate) header: Header,
-    pub(crate) questions: Vec<Question>,
-    pub(crate) answers: Vec<Record>,
-    pub(crate) authorities: Vec<Record>,
+pub struct Message {
+    pub header: Header,
+    pub questions: Vec<Question>,
+    pub answers: Vec<Record>,
+    pub authorities: Vec<Record>,
     /// Non-OPT Additional section resource records.
-    pub(crate) additionals: Vec<Record>,
+    pub additionals: Vec<Record>,
     /// Single EDNS0 OPT pseudo-RR carried in the Additional section, if any.
-    pub(crate) edns: Option<OptRecord>,
+    pub edns: Option<OptRecord>,
 }
 
 impl Message {
     /// Return the effective 12-bit RCODE combining the 4-bit header field and
     /// the 8-bit EDNS0 OPT extended RCODE (RFC 6891 §6.1.3).
-    pub(crate) fn rcode(&self) -> Rcode {
+    pub fn rcode(&self) -> Rcode {
         let Some(opt) = &self.edns else {
             return self.header.rcode;
         };
@@ -73,7 +73,7 @@ impl Message {
     /// Compute the RFC 2308 negative caching TTL for `target_name` from the
     /// Authority section SOA records, requiring SOA zone ownership and (when a
     /// Question is present) matching record class.
-    pub(crate) fn negative_ttl(&self, target_name: &Name) -> Option<u32> {
+    pub fn negative_ttl(&self, target_name: &Name) -> Option<u32> {
         let expected_class = self.questions.first().map(|question| question.qclass);
         self.authorities
             .iter()
@@ -88,7 +88,7 @@ impl Message {
     /// Subtract an HTTP `Age` header value (in seconds) from all RR TTLs and
     /// SOA `MINIMUM` fields in this response per RFC 8484 §5.1, normalizing
     /// RFC 2181 §8 MSB-set values first and saturating at zero.
-    pub(crate) fn apply_age_secs(&mut self, age_secs: u32) {
+    pub fn apply_age_secs(&mut self, age_secs: u32) {
         self.apply_age_secs_ttls_only(age_secs);
         self.apply_age_secs_soa_minimum(age_secs);
     }
@@ -96,7 +96,7 @@ impl Message {
     /// Subtract an HTTP `Age` header value (in seconds) from RR TTLs only
     /// without mutating signed `SOA` RDATA bytes (used prior to DNSSEC
     /// cryptographic verification so RFC 4034 §6.2 canonical RDATA stays intact).
-    pub(crate) fn apply_age_secs_ttls_only(&mut self, age_secs: u32) {
+    pub fn apply_age_secs_ttls_only(&mut self, age_secs: u32) {
         if age_secs == 0 {
             return;
         }
@@ -115,7 +115,7 @@ impl Message {
 
     /// Subtract an HTTP `Age` header value (in seconds) from `SOA` `MINIMUM`
     /// fields after DNSSEC verification completes.
-    pub(crate) fn apply_age_secs_soa_minimum(&mut self, age_secs: u32) {
+    pub fn apply_age_secs_soa_minimum(&mut self, age_secs: u32) {
         if age_secs == 0 {
             return;
         }
@@ -134,14 +134,14 @@ impl Message {
     /// Return `true` if this message carries an EDNS0 OPT record containing the
     /// RFC 7828 `edns-tcp-keepalive` option (forbidden on DoQ per RFC 9250
     /// §§4.3.3, 5.5.2).
-    pub(crate) fn has_edns_tcp_keepalive(&self) -> bool {
+    pub fn has_edns_tcp_keepalive(&self) -> bool {
         self.edns.as_ref().is_some_and(OptRecord::has_tcp_keepalive)
     }
 
     /// Normalize RFC 2181 §8 MSB-set TTLs and clamp all RR TTLs (and SOA
     /// `MINIMUM` fields) in this message to at most `max_ttl_secs`
     /// (for example RFC 6762 §6.7's 10-second legacy unicast cap).
-    pub(crate) fn clamp_ttl_secs(&mut self, max_ttl_secs: u32) {
+    pub fn clamp_ttl_secs(&mut self, max_ttl_secs: u32) {
         let cap = effective_ttl(max_ttl_secs);
         for record in self
             .answers
@@ -159,18 +159,18 @@ impl Message {
 
 /// Options controlling outbound DNS query construction.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct QueryOptions {
-    pub(crate) rd: bool,
-    pub(crate) cd: bool,
-    pub(crate) ad: bool,
-    pub(crate) edns: Option<OptRecord>,
-    pub(crate) mode: WireMode,
-    pub(crate) unicast_response: bool,
+pub struct QueryOptions {
+    pub rd: bool,
+    pub cd: bool,
+    pub ad: bool,
+    pub edns: Option<OptRecord>,
+    pub mode: WireMode,
+    pub unicast_response: bool,
 }
 
 impl QueryOptions {
     /// Standard recursive unicast query with EDNS0 (`1232`-byte UDP payload).
-    pub(crate) const fn standard() -> Self {
+    pub const fn standard() -> Self {
         Self {
             rd: true,
             cd: false,
@@ -182,7 +182,7 @@ impl QueryOptions {
     }
 
     /// Recursive unicast query without an EDNS0 OPT record (for EDNS0 fallback).
-    pub(crate) const fn without_edns() -> Self {
+    pub const fn without_edns() -> Self {
         Self {
             rd: true,
             cd: false,
@@ -195,7 +195,7 @@ impl QueryOptions {
 }
 
 /// Construct a standard DNS query [`Message`].
-pub(crate) fn build_query(
+pub fn build_query(
     id: u16,
     qname: Name,
     qtype: RecordType,
@@ -230,7 +230,7 @@ pub(crate) fn build_query(
 }
 
 /// Encode a single DNS query directly to wire bytes without cloning `qname`.
-pub(crate) fn encode_query(
+pub fn encode_query(
     id: u16,
     qname: &Name,
     qtype: RecordType,
@@ -275,7 +275,7 @@ pub(crate) fn encode_query(
 /// `max_payload_len.min(MAX_DNS_MESSAGE_LEN)` (for UDP callers, pass the OPT
 /// UDP payload size per RFC 7830 §4; for stream/QUIC transports such as DoQ
 /// per RFC 9250 §4.6, pass `MAX_DNS_MESSAGE_LEN`).
-pub(crate) fn encode_message_with_block_padding(
+pub fn encode_message_with_block_padding(
     message: &mut Message,
     mode: WireMode,
     block_size: usize,
@@ -347,7 +347,7 @@ pub(crate) fn encode_message_with_block_padding(
 
 /// Encode a DNS [`Message`] to uncompressed wire bytes, preserving exact ASCII
 /// case on every domain name.
-pub(crate) fn encode_message(message: &Message, mode: WireMode) -> Result<Vec<u8>, DnsError> {
+pub fn encode_message(message: &Message, mode: WireMode) -> Result<Vec<u8>, DnsError> {
     encode_message_inner(message, mode, false)
 }
 
@@ -360,10 +360,7 @@ pub(crate) fn encode_message(message: &Message, mode: WireMode) -> Result<Vec<u8
 /// `DNAME`/`NSEC` names, `RRSIG` `Signer's Name` (RFC 4034 §3.1.7),
 /// `SVCB`/`HTTPS` `TargetName`s (RFC 9460 §2.2), or opaque unknown RDATA
 /// (RFC 3597 §4).
-pub(crate) fn encode_message_compressed(
-    message: &Message,
-    mode: WireMode,
-) -> Result<Vec<u8>, DnsError> {
+pub fn encode_message_compressed(message: &Message, mode: WireMode) -> Result<Vec<u8>, DnsError> {
     encode_message_inner(message, mode, true)
 }
 
@@ -375,7 +372,7 @@ enum DecodeMode {
 
 /// Decode a DNS wire message from `bytes` under the specified [`WireMode`],
 /// rejecting any malformed `SVCB`, `HTTPS`, or unicast DNSSEC RDATA strictly.
-pub(crate) fn decode_message(bytes: &[u8], mode: WireMode) -> Result<Message, DnsError> {
+pub fn decode_message(bytes: &[u8], mode: WireMode) -> Result<Message, DnsError> {
     decode_message_inner(bytes, mode, DecodeMode::Strict)
 }
 
@@ -387,7 +384,7 @@ pub(crate) fn decode_message(bytes: &[u8], mode: WireMode) -> Result<Message, Dn
 /// - malformed `DNSKEY`, `DS`, `RRSIG`, `NSEC`, `NSEC3`, or `NSEC3PARAM` RRs
 ///   fall back to [`Rdata::Unknown`] preserving exact wire bytes so unchecked
 ///   lookups are not disrupted while a DNSSEC validator can reject them.
-pub(crate) fn decode_message_resilient(bytes: &[u8], mode: WireMode) -> Result<Message, DnsError> {
+pub fn decode_message_resilient(bytes: &[u8], mode: WireMode) -> Result<Message, DnsError> {
     decode_message_inner(bytes, mode, DecodeMode::Resilient)
 }
 
@@ -434,7 +431,7 @@ fn skip_wire_rr_header(bytes: &[u8], cursor: usize) -> Option<(u16, usize, usize
 /// (`code = 11`, RFC 7828 / RFC 9250 §5.5.2), even if the message exceeds local
 /// RR caps, carries a duplicate OPT RR, sets `TC=1`, has truncated keepalive
 /// TLV data, or has malformed RDATA in another record.
-pub(crate) fn wire_has_edns_tcp_keepalive(bytes: &[u8]) -> bool {
+pub fn wire_has_edns_tcp_keepalive(bytes: &[u8]) -> bool {
     if bytes.len() < HEADER_LEN {
         return false;
     }
@@ -1480,19 +1477,19 @@ fn encode_name(name: &Name, compressor: Option<&mut NameCompressor>, out: &mut V
 /// Closest strictly enclosing `DNAME` RRset matching an owner name in a DNS
 /// record slice (RFC 6672 §3.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ClosestDname<'a> {
+pub struct ClosestDname<'a> {
     /// Canonical lowercase owner name of the closest enclosing `DNAME` RRset.
-    pub(crate) owner: Name,
+    pub owner: Name,
     /// Distinct `DNAME` target names present at `owner`.
-    pub(crate) targets: Vec<&'a Name>,
+    pub targets: Vec<&'a Name>,
     /// Minimum TTL across matching `DNAME` records at `owner`.
-    pub(crate) min_ttl: u32,
+    pub min_ttl: u32,
 }
 
 /// Validate an RFC 6672 §3.2 / §5.3 enclosing `DNAME` redirection for `name`
 /// and check any accompanying synthesized `CNAME` targets against the
 /// synthesized canonical name.
-pub(crate) fn validate_dname_synthesis(
+pub fn validate_dname_synthesis(
     name: &Name,
     dname_owner: &Name,
     dname_targets: &[&Name],
@@ -1513,7 +1510,7 @@ pub(crate) fn validate_dname_synthesis(
 
 /// Collect all distinct `CNAME` target names for `(owner, class)` from
 /// `records`, failing closed on resilient-decoded opaque `CNAME` RDATA.
-pub(crate) fn collect_distinct_cnames<'a>(
+pub fn collect_distinct_cnames<'a>(
     records: &'a [Record],
     owner: &Name,
     class: DnsClass,
@@ -1537,7 +1534,7 @@ pub(crate) fn collect_distinct_cnames<'a>(
 /// Locate the closest strictly enclosing `DNAME` RRset for `(name, class)` in
 /// `records` (RFC 6672 §3.2), failing closed on resilient-decoded opaque
 /// `DNAME` RDATA.
-pub(crate) fn find_closest_dname<'a>(
+pub fn find_closest_dname<'a>(
     records: &'a [Record],
     name: &Name,
     class: DnsClass,

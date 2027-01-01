@@ -52,7 +52,7 @@ use crate::endpoint_discovery::types::{EndpointFamilies, EndpointView};
 ///
 /// Must be `>= 1` per RFC 9460 §2.4.2; `8` aligns with [`MAX_CNAME_HOPS`] and
 /// RFC 9460 §10.2.
-pub(crate) const MAX_SVCB_CHAIN_HOPS: usize = 8;
+pub const MAX_SVCB_CHAIN_HOPS: usize = 8;
 
 /// Cap on opportunistic Additional-section cache insertions per upstream DNS
 /// response so a bloated Additional section cannot stall lock-held cache work

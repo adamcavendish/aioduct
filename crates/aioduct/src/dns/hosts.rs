@@ -16,7 +16,7 @@ use crate::AddressFamily;
 
 /// Parsed static hostname-to-IP mapping table from a system `hosts` file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct HostsTable {
+pub struct HostsTable {
     entries: HashMap<String, Vec<IpAddr>>,
 }
 
@@ -28,7 +28,7 @@ impl HostsTable {
     /// hostnames per line, optional trailing `.`, and RFC 4343 ASCII
     /// case-insensitive matching while preserving address insertion order.
     /// Malformed lines are skipped without panicking.
-    pub(crate) fn parse(input: &str) -> Self {
+    pub fn parse(input: &str) -> Self {
         let mut entries: HashMap<String, Vec<IpAddr>> = HashMap::new();
         let input = input.strip_prefix('\u{feff}').unwrap_or(input);
 
@@ -58,24 +58,24 @@ impl HostsTable {
 
     /// Parses raw bytes from a `hosts` file using lossy UTF-8 conversion so
     /// non-UTF-8 comments or legacy encodings never fail or panic.
-    pub(crate) fn parse_lossy(bytes: &[u8]) -> Self {
+    pub fn parse_lossy(bytes: &[u8]) -> Self {
         let text = String::from_utf8_lossy(bytes);
         Self::parse(&text)
     }
 
     /// Returns `true` if no host entries were parsed.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// Returns the number of canonical hostnames present in the table.
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Looks up all IP addresses recorded for `host` in insertion order.
-    pub(crate) fn lookup_ips(&self, host: &str) -> Option<&[IpAddr]> {
+    pub fn lookup_ips(&self, host: &str) -> Option<&[IpAddr]> {
         let canonical = canonicalize_domain_cow(host)?;
         self.entries.get(canonical.as_ref()).map(Vec::as_slice)
     }
@@ -83,7 +83,7 @@ impl HostsTable {
     /// Looks up all socket addresses recorded for `host` with `port`, in
     /// insertion order.
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn lookup(&self, host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+    pub fn lookup(&self, host: &str, port: u16) -> Option<Vec<SocketAddr>> {
         let ips = self.lookup_ips(host)?;
         Some(ips.iter().map(|&ip| SocketAddr::new(ip, port)).collect())
     }
@@ -97,7 +97,7 @@ impl HostsTable {
     /// from "present only in the other address family" should inspect
     /// [`Self::lookup_ips`].
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn lookup_with_family(
+    pub fn lookup_with_family(
         &self,
         host: &str,
         port: u16,

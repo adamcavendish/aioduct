@@ -16,26 +16,26 @@ use super::svcb::encode_svcb_rdata;
 use crate::dns::{DnsError, DnsRdataLengthExpectation, DnsWireKind};
 
 /// DNSKEY Zone Key flag bit (bit 7 in RFC 4034 §2.1.1 network bit order = `0x0100`).
-pub(crate) const DNSKEY_FLAG_ZONE: u16 = 0x0100;
+pub const DNSKEY_FLAG_ZONE: u16 = 0x0100;
 
 /// DNSKEY Secure Entry Point (SEP) flag bit (bit 15 in RFC 4034 §2.1.1 = `0x0001`).
-pub(crate) const DNSKEY_FLAG_SEP: u16 = 0x0001;
+pub const DNSKEY_FLAG_SEP: u16 = 0x0001;
 
 /// DNSKEY REVOKE flag bit (bit 8 in RFC 5011 §2.1 = `0x0080`).
-pub(crate) const DNSKEY_FLAG_REVOKE: u16 = 0x0080;
+pub const DNSKEY_FLAG_REVOKE: u16 = 0x0080;
 
 /// Mandatory DNSKEY Protocol field value (`3`, RFC 4034 §2.1.2).
-pub(crate) const DNSKEY_PROTOCOL_DNSSEC: u8 = 3;
+pub const DNSKEY_PROTOCOL_DNSSEC: u8 = 3;
 
 /// DNSSEC Algorithm 1 (RSA/MD5, deprecated — special key-tag calculation per
 /// RFC 4034 Appendix B.1 and RFC 6840 §5.5).
-pub(crate) const DNSSEC_ALG_RSAMD5: u8 = 1;
+pub const DNSSEC_ALG_RSAMD5: u8 = 1;
 
 /// NSEC3 SHA-1 hash algorithm code (`1`, RFC 5155 §11).
-pub(crate) const NSEC3_HASH_SHA1: u8 = 1;
+pub const NSEC3_HASH_SHA1: u8 = 1;
 
 /// NSEC3 Opt-Out flag bit (least significant bit of `Flags`, RFC 5155 §3.1.2.1).
-pub(crate) const NSEC3_FLAG_OPT_OUT: u8 = 0x01;
+pub const NSEC3_FLAG_OPT_OUT: u8 = 0x01;
 
 const DNSKEY_HEADER_LEN: usize = 4;
 const DS_HEADER_LEN: usize = 4;
@@ -49,7 +49,7 @@ const RFC1982_HALF_SPACE: u32 = 0x8000_0000;
 
 /// Policy controlling whether an empty Type Bit Maps field is permitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TypeBitMapsPolicy {
+pub enum TypeBitMapsPolicy {
     /// RFC 4034 §4.1.2 `NSEC`: at least one window block MUST be present.
     RequireNonEmpty,
     /// RFC 5155 §3.2.1 + RFC 6840 §6.4 `NSEC3`: empty non-terminals have zero
@@ -59,34 +59,34 @@ pub(crate) enum TypeBitMapsPolicy {
 
 /// DNS Public Key (`DNSKEY`, `TYPE48`, RFC 4034 §2) record payload.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct DnskeyRecord {
+pub struct DnskeyRecord {
     /// 16-bit Flags field (bit 7 = Zone Key `0x0100`, bit 8 = Revoke `0x0080`,
     /// bit 15 = SEP `0x0001`).
-    pub(crate) flags: u16,
+    pub flags: u16,
     /// 8-bit Protocol field (MUST be `3` for signature verification per
     /// RFC 4034 §2.1.2).
-    pub(crate) protocol: u8,
+    pub protocol: u8,
     /// 8-bit DNSSEC cryptographic algorithm number (RFC 4034 §2.1.3).
-    pub(crate) algorithm: u8,
+    pub algorithm: u8,
     /// Raw algorithm-specific public key octets (RFC 4034 §2.1.4).
-    pub(crate) public_key: Vec<u8>,
+    pub public_key: Vec<u8>,
 }
 
 impl DnskeyRecord {
     /// Return `true` if the Zone Key flag (bit 7, `0x0100`) is set
     /// (RFC 4034 §2.1.1).
-    pub(crate) const fn is_zone_key(&self) -> bool {
+    pub const fn is_zone_key(&self) -> bool {
         (self.flags & DNSKEY_FLAG_ZONE) != 0
     }
 
     /// Return `true` if the Secure Entry Point (SEP) hint flag (bit 15,
     /// `0x0001`) is set (RFC 4034 §2.1.1).
-    pub(crate) const fn is_sep(&self) -> bool {
+    pub const fn is_sep(&self) -> bool {
         (self.flags & DNSKEY_FLAG_SEP) != 0
     }
 
     /// Return `true` if the RFC 5011 REVOKE flag (bit 8, `0x0080`) is set.
-    pub(crate) const fn is_revoked(&self) -> bool {
+    pub const fn is_revoked(&self) -> bool {
         (self.flags & DNSKEY_FLAG_REVOKE) != 0
     }
 
@@ -96,13 +96,13 @@ impl DnskeyRecord {
     /// Covers normal RRset signature verification eligibility; RFC 5011
     /// self-signed trust-anchor revocation checks inspect [`Self::is_revoked`]
     /// separately.
-    pub(crate) const fn is_valid_zone_signing_key(&self) -> bool {
+    pub const fn is_valid_zone_signing_key(&self) -> bool {
         self.protocol == DNSKEY_PROTOCOL_DNSSEC && self.is_zone_key() && !self.is_revoked()
     }
 
     /// Compute the 16-bit DNSSEC Key Tag per RFC 4034 Appendix B and
     /// RFC 6840 §5.5 (Algorithm 1 erratum).
-    pub(crate) fn key_tag(&self) -> u16 {
+    pub fn key_tag(&self) -> u16 {
         //= references/rfc/rfc6840.txt#section-5.5
         //# Appendix B.1 of [RFC4034] incorrectly defines the Key Tag field
         //# calculation for algorithm 1.  It correctly says that the Key Tag is
@@ -149,7 +149,7 @@ impl DnskeyRecord {
 
     /// Build the exact DS digest input (`canonical_owner || DNSKEY_RDATA`) per
     /// RFC 4034 §5.1.4.
-    pub(crate) fn ds_digest_input(&self, owner: &Name) -> Vec<u8> {
+    pub fn ds_digest_input(&self, owner: &Name) -> Vec<u8> {
         //= references/rfc/rfc4034.txt#section-5.1.4
         //# The digest is calculated by concatenating the canonical form of the
         //# fully qualified owner name of the DNSKEY RR with the DNSKEY RDATA,
@@ -164,45 +164,45 @@ impl DnskeyRecord {
 
 /// Delegation Signer (`DS`, `TYPE43`, RFC 4034 §5) record payload.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct DsRecord {
+pub struct DsRecord {
     /// Key Tag of the referenced child zone `DNSKEY` RR (RFC 4034 §5.1.1).
-    pub(crate) key_tag: u16,
+    pub key_tag: u16,
     /// Cryptographic algorithm number of the referenced `DNSKEY` RR
     /// (RFC 4034 §5.1.2).
-    pub(crate) algorithm: u8,
+    pub algorithm: u8,
     /// Digest algorithm identifier (for example `2` = SHA-256, `4` = SHA-384,
     /// RFC 4034 §5.1.3).
-    pub(crate) digest_type: u8,
+    pub digest_type: u8,
     /// Non-empty binary digest octets (RFC 4034 §5.1.4).
-    pub(crate) digest: Vec<u8>,
+    pub digest: Vec<u8>,
 }
 
 /// Resource Record Signature (`RRSIG`, `TYPE46`, RFC 4034 §3) record payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RrsigRecord {
+pub struct RrsigRecord {
     /// RR type of the covered RRset (RFC 4034 §3.1.1).
-    pub(crate) type_covered: RecordType,
+    pub type_covered: RecordType,
     /// Cryptographic signature algorithm number (RFC 4034 §3.1.2).
-    pub(crate) algorithm: u8,
+    pub algorithm: u8,
     /// Label count of the original owner name excluding root and wildcard
     /// (RFC 4034 §3.1.3).
-    pub(crate) labels: u8,
+    pub labels: u8,
     /// Original TTL of the covered RRset as signed in the authoritative zone
     /// (RFC 4034 §3.1.4).
-    pub(crate) orig_ttl: u32,
+    pub orig_ttl: u32,
     /// Signature Expiration timestamp in 32-bit RFC 1982 Unix seconds
     /// (RFC 4034 §3.1.5).
-    pub(crate) expiration: u32,
+    pub expiration: u32,
     /// Signature Inception timestamp in 32-bit RFC 1982 Unix seconds
     /// (RFC 4034 §3.1.5).
-    pub(crate) inception: u32,
+    pub inception: u32,
     /// Key Tag of the verifying `DNSKEY` RR (RFC 4034 §3.1.6).
-    pub(crate) key_tag: u16,
+    pub key_tag: u16,
     /// Owner name of the signing zone's `DNSKEY` RR (wire case preserved;
     /// lowercased during canonicalization per RFC 6840 §5.1).
-    pub(crate) signer_name: Name,
+    pub signer_name: Name,
     /// Raw algorithm-specific cryptographic signature bytes (RFC 4034 §3.1.8).
-    pub(crate) signature: Vec<u8>,
+    pub signature: Vec<u8>,
 }
 
 impl RrsigRecord {
@@ -215,7 +215,7 @@ impl RrsigRecord {
     /// so inverted `(inception > expiration)` windows on the far side of the
     /// 32-bit circle and signatures spanning `>= 2^31` seconds (~68 years) are
     /// rejected fail-closed.
-    pub(crate) const fn is_valid_at(&self, now_unix_secs: u64) -> bool {
+    pub const fn is_valid_at(&self, now_unix_secs: u64) -> bool {
         //= references/rfc/rfc4034.txt#section-3.1.5
         //# The Signature Expiration and Inception fields specify a validity
         //# period for the signature.  The RRSIG record MUST NOT be used for
@@ -234,7 +234,7 @@ impl RrsigRecord {
     /// Return the remaining seconds until [`Self::expiration`] when
     /// [`Self::is_valid_at`] holds, or `None` if expired, not yet valid, or
     /// carrying an invalid interval (used for RFC 4035 §5.3.3 TTL capping).
-    pub(crate) const fn remaining_validity_secs(&self, now_unix_secs: u64) -> Option<u32> {
+    pub const fn remaining_validity_secs(&self, now_unix_secs: u64) -> Option<u32> {
         if !self.is_valid_at(now_unix_secs) {
             return None;
         }
@@ -244,7 +244,7 @@ impl RrsigRecord {
     /// Append the canonical RRSIG RDATA prefix (18-byte header + lowercased
     /// uncompressed `signer_name`, excluding `signature`) to `out` per
     /// RFC 4034 §3.1.8.1 and RFC 6840 §5.1.
-    pub(crate) fn encode_signed_data_prefix(&self, out: &mut Vec<u8>) {
+    pub fn encode_signed_data_prefix(&self, out: &mut Vec<u8>) {
         write_rrsig_fixed_header(self, out);
         self.signer_name.encode_lowercase_uncompressed(out);
     }
@@ -252,66 +252,66 @@ impl RrsigRecord {
 
 /// Next Secure version 3 (`NSEC3`, `TYPE50`, RFC 5155 §3) record payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Nsec3Record {
+pub struct Nsec3Record {
     /// Cryptographic hash algorithm (`1` = SHA-1, RFC 5155 §3.1.1).
-    pub(crate) hash_algorithm: u8,
+    pub hash_algorithm: u8,
     /// 8-bit Flags field (LSB `0x01` = Opt-Out, RFC 5155 §3.1.2).
-    pub(crate) flags: u8,
+    pub flags: u8,
     /// Number of additional hash iterations (RFC 5155 §3.1.3).
-    pub(crate) iterations: u16,
+    pub iterations: u16,
     /// Binary salt octets (`0..=255` bytes, RFC 5155 §§3.1.4–3.1.5).
-    pub(crate) salt: Vec<u8>,
+    pub salt: Vec<u8>,
     /// Binary next hashed owner name (`1..=255` bytes, RFC 5155 §§3.1.6–3.1.7).
-    pub(crate) next_hashed_owner_name: Vec<u8>,
+    pub next_hashed_owner_name: Vec<u8>,
     /// Ordered `(window_block, bitmap)` pairs; MAY be empty for empty
     /// non-terminals (RFC 5155 §3.2.1, RFC 6840 §6.4).
-    pub(crate) type_bit_maps: Vec<(u8, Vec<u8>)>,
+    pub type_bit_maps: Vec<(u8, Vec<u8>)>,
 }
 
 impl Nsec3Record {
     /// Return `true` if the Opt-Out flag (`0x01`) is set (RFC 5155 §3.1.2.1).
-    pub(crate) const fn is_opt_out(&self) -> bool {
+    pub const fn is_opt_out(&self) -> bool {
         (self.flags & NSEC3_FLAG_OPT_OUT) != 0
     }
 
     /// Return `true` if any undefined NSEC3 flag bit (bits `0..=6`, mask
     /// `0xFE`) is set (RFC 5155 §3.1.2).
-    pub(crate) const fn has_unknown_flags(&self) -> bool {
+    pub const fn has_unknown_flags(&self) -> bool {
         (self.flags & !NSEC3_FLAG_OPT_OUT) != 0
     }
 
     /// Return `true` if `rtype`'s bit is set in this NSEC3 record's Type Bit
     /// Maps (RFC 5155 §3.2.1).
-    pub(crate) fn contains_type(&self, rtype: RecordType) -> bool {
+    pub fn contains_type(&self, rtype: RecordType) -> bool {
         type_bit_maps_contains(&self.type_bit_maps, rtype)
     }
 
     /// Return `true` if at least one non-pseudo RR type bit is set in any
     /// window block (RFC 5155 §3.2.1).
-    pub(crate) fn has_any_non_pseudo_type(&self) -> bool {
+    pub fn has_any_non_pseudo_type(&self) -> bool {
         type_bit_maps_has_non_pseudo(&self.type_bit_maps)
     }
 }
 
 /// NSEC3 Parameters (`NSEC3PARAM`, `TYPE51`, RFC 5155 §4) record payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Nsec3ParamRecord {
+pub struct Nsec3ParamRecord {
     /// Cryptographic hash algorithm (`1` = SHA-1, RFC 5155 §4.1.1).
-    pub(crate) hash_algorithm: u8,
+    pub hash_algorithm: u8,
     /// 8-bit Flags field (validators ignore records with non-zero flags per
     /// RFC 5155 §4.1.2).
-    pub(crate) flags: u8,
+    pub flags: u8,
     /// Number of additional hash iterations (RFC 5155 §4.1.3).
-    pub(crate) iterations: u16,
+    pub iterations: u16,
     /// Binary salt octets (`0..=255` bytes, RFC 5155 §§4.1.4–4.1.5).
-    pub(crate) salt: Vec<u8>,
+    pub salt: Vec<u8>,
 }
 
 /// Compare two 32-bit DNSSEC timestamps (`a <= b`) using RFC 1982 serial
 /// number arithmetic (`SERIAL_BITS = 32`).
 ///
 /// Returns `false` at the undefined `2^31` antipode so callers fail closed.
-pub(crate) const fn dnssec_serial_le(a: u32, b: u32) -> bool {
+pub const fn dnssec_serial_le(a: u32, b: u32) -> bool {
     b.wrapping_sub(a) < RFC1982_HALF_SPACE
 }
 
@@ -329,7 +329,7 @@ const fn type_bit_coords(rtype: RecordType) -> (u8, usize, u8) {
 /// Construct canonical `(window_block, bitmap)` pairs for `types` with strictly
 /// increasing window blocks and no trailing zero octets (RFC 4034 §4.1.2,
 /// RFC 5155 §3.2.1).
-pub(crate) fn build_type_bit_maps(types: &[RecordType]) -> Vec<(u8, Vec<u8>)> {
+pub fn build_type_bit_maps(types: &[RecordType]) -> Vec<(u8, Vec<u8>)> {
     let mut windows: BTreeMap<u8, Vec<u8>> = BTreeMap::new();
     for &rtype in types {
         let (window, byte_idx, bit_mask) = type_bit_coords(rtype);
@@ -345,7 +345,7 @@ pub(crate) fn build_type_bit_maps(types: &[RecordType]) -> Vec<(u8, Vec<u8>)> {
 /// Decode NSEC / NSEC3 Type Bit Maps from `bytes`, enforcing RFC 4034 §4.1.2,
 /// RFC 5155 §3.2.1, and RFC 6840 §6.4 window-order, bitmap-length (`1..=32`),
 /// and no-trailing-zero invariants.
-pub(crate) fn decode_type_bit_maps(
+pub fn decode_type_bit_maps(
     bytes: &[u8],
     rtype: RecordType,
     policy: TypeBitMapsPolicy,
@@ -431,7 +431,7 @@ pub(crate) fn decode_type_bit_maps(
 
 /// Validate canonical NSEC / NSEC3 Type Bit Maps prior to wire encoding and
 /// return their exact encoded byte length.
-pub(crate) fn validate_type_bit_maps(
+pub fn validate_type_bit_maps(
     blocks: &[(u8, Vec<u8>)],
     policy: TypeBitMapsPolicy,
 ) -> Result<usize, DnsError> {
@@ -469,7 +469,7 @@ pub(crate) fn validate_type_bit_maps(
 }
 
 /// Append pre-validated Type Bit Map blocks to `out`.
-pub(crate) fn write_type_bit_maps(blocks: &[(u8, Vec<u8>)], out: &mut Vec<u8>) {
+pub fn write_type_bit_maps(blocks: &[(u8, Vec<u8>)], out: &mut Vec<u8>) {
     for (window, bitmap) in blocks {
         out.push(*window);
         out.push(bitmap.len() as u8);
@@ -480,14 +480,14 @@ pub(crate) fn write_type_bit_maps(blocks: &[(u8, Vec<u8>)], out: &mut Vec<u8>) {
 /// Return `true` if `code` is a DNS pseudo-type, Meta-TYPE, QTYPE, or reserved
 /// RR type code that cannot exist in zone data (`TYPE0`, `OPT=41`, `128..=255`,
 /// `65535`; RFC 4034 §4.1.2, RFC 5155 §3.2.1, RFC 6895 §3.1).
-pub(crate) const fn is_pseudo_or_reserved_rtype(code: u16) -> bool {
+pub const fn is_pseudo_or_reserved_rtype(code: u16) -> bool {
     matches!(code, 0 | 41 | 128..=255 | 65535)
 }
 
 /// Return `true` if `code` is a reserved or meta/QCLASS DNS class code that
 /// cannot appear in authoritative zone RRsets (`0`, `128..=255` including
 /// `NONE=254` and `ANY=255`, `57344..=65279`, `65535`; RFC 6895 §3.2).
-pub(crate) const fn is_reserved_or_meta_class(code: u16) -> bool {
+pub const fn is_reserved_or_meta_class(code: u16) -> bool {
     matches!(code, 0 | 128..=255 | 57_344..=65_279 | 65_535)
 }
 
@@ -533,7 +533,7 @@ pub(super) const fn is_untyped_rfc4034_canonical_rtype(rtype: RecordType) -> boo
 /// Return `true` if `rtype`'s bit is set in `blocks`, ignoring pseudo-types
 /// and reserved QTYPE/Meta-TYPE codes on read per RFC 4034 §4.1.2 and
 /// RFC 5155 §3.2.1.
-pub(crate) fn type_bit_maps_contains(blocks: &[(u8, Vec<u8>)], rtype: RecordType) -> bool {
+pub fn type_bit_maps_contains(blocks: &[(u8, Vec<u8>)], rtype: RecordType) -> bool {
     if is_pseudo_or_reserved_rtype(rtype.to_u16()) {
         return false;
     }
@@ -549,7 +549,7 @@ pub(crate) fn type_bit_maps_contains(blocks: &[(u8, Vec<u8>)], rtype: RecordType
 /// block, ignoring RFC 4034 §4.1.2 / RFC 5155 §3.2.1 / RFC 6895 §3.1
 /// pseudo-types and reserved QTYPE/Meta-TYPE ranges (`TYPE0`, `OPT=41`,
 /// `128..=255`, and `65535`).
-pub(crate) fn type_bit_maps_has_non_pseudo(blocks: &[(u8, Vec<u8>)]) -> bool {
+pub fn type_bit_maps_has_non_pseudo(blocks: &[(u8, Vec<u8>)]) -> bool {
     for &(window, ref bitmap) in blocks {
         for (byte_idx, &byte) in bitmap.iter().take(MAX_TYPE_BITMAP_OCTETS).enumerate() {
             if byte == 0 {
@@ -583,7 +583,7 @@ fn ensure_rdata_len(len: usize) -> Result<(), DnsError> {
 }
 
 /// Decode `DNSKEY` (`TYPE48`) RDATA from `slice` (RFC 4034 §2.1).
-pub(crate) fn decode_dnskey_rdata(slice: &[u8]) -> Result<DnskeyRecord, DnsError> {
+pub fn decode_dnskey_rdata(slice: &[u8]) -> Result<DnskeyRecord, DnsError> {
     ensure_rdata_len(slice.len())?;
     if slice.len() < DNSKEY_HEADER_LEN {
         return Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
@@ -629,17 +629,14 @@ fn ensure_rrsig_rdata_len(record: &RrsigRecord) -> Result<(), DnsError> {
 }
 
 /// Validate and encode `DNSKEY` (`TYPE48`) RDATA to `out` (RFC 4034 §2.1).
-pub(crate) fn encode_dnskey_rdata(
-    record: &DnskeyRecord,
-    out: &mut Vec<u8>,
-) -> Result<(), DnsError> {
+pub fn encode_dnskey_rdata(record: &DnskeyRecord, out: &mut Vec<u8>) -> Result<(), DnsError> {
     ensure_rdata_len(DNSKEY_HEADER_LEN.saturating_add(record.public_key.len()))?;
     write_dnskey_rdata_unchecked(record, out);
     Ok(())
 }
 
 /// Decode `DS` (`TYPE43`) RDATA from `slice` (RFC 4034 §5.1).
-pub(crate) fn decode_ds_rdata(slice: &[u8]) -> Result<DsRecord, DnsError> {
+pub fn decode_ds_rdata(slice: &[u8]) -> Result<DsRecord, DnsError> {
     ensure_rdata_len(slice.len())?;
     if slice.len() <= DS_HEADER_LEN {
         return Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
@@ -661,7 +658,7 @@ pub(crate) fn decode_ds_rdata(slice: &[u8]) -> Result<DsRecord, DnsError> {
 }
 
 /// Validate and encode `DS` (`TYPE43`) RDATA to `out` (RFC 4034 §5.1).
-pub(crate) fn encode_ds_rdata(record: &DsRecord, out: &mut Vec<u8>) -> Result<(), DnsError> {
+pub fn encode_ds_rdata(record: &DsRecord, out: &mut Vec<u8>) -> Result<(), DnsError> {
     if record.digest.is_empty() {
         return Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
             rtype: RecordType::Ds.to_u16(),
@@ -680,7 +677,7 @@ pub(crate) fn encode_ds_rdata(record: &DsRecord, out: &mut Vec<u8>) -> Result<()
 /// Decode `RRSIG` (`TYPE46`) RDATA from `packet[rdata_start..rdata_end]`,
 /// rejecting compression pointers in `Signer's Name` per RFC 4034 §3.1.7 and
 /// RFC 3597 §4.
-pub(crate) fn decode_rrsig_rdata(
+pub fn decode_rrsig_rdata(
     packet: &[u8],
     rdata_start: usize,
     rdata_end: usize,
@@ -735,7 +732,7 @@ pub(crate) fn decode_rrsig_rdata(
 
 /// Validate and encode `RRSIG` (`TYPE46`) RDATA to `out`, preserving original
 /// ASCII case on the uncompressed `Signer's Name` (RFC 4034 §3.1.7).
-pub(crate) fn encode_rrsig_rdata(record: &RrsigRecord, out: &mut Vec<u8>) -> Result<(), DnsError> {
+pub fn encode_rrsig_rdata(record: &RrsigRecord, out: &mut Vec<u8>) -> Result<(), DnsError> {
     ensure_rrsig_rdata_len(record)?;
     //= references/rfc/rfc4034.txt#section-3.1.7
     //# A sender MUST NOT use DNS name compression on the Signer's Name field
@@ -749,7 +746,7 @@ pub(crate) fn encode_rrsig_rdata(record: &RrsigRecord, out: &mut Vec<u8>) -> Res
 /// Decode unicast `NSEC` (`TYPE47`) RDATA from `packet[rdata_start..rdata_end]`,
 /// rejecting compression pointers in `Next Domain Name` (RFC 4034 §4.1.1) and
 /// requiring non-empty canonical Type Bit Maps (RFC 4034 §4.1.2).
-pub(crate) fn decode_nsec_rdata_unicast(
+pub fn decode_nsec_rdata_unicast(
     packet: &[u8],
     rdata_start: usize,
     rdata_end: usize,
@@ -787,7 +784,7 @@ pub(crate) fn decode_nsec_rdata_unicast(
 /// Validate and encode `NSEC` (`TYPE47`) RDATA to `out` in uncompressed form,
 /// preserving exact wire case on `Next Domain Name` (RFC 4034 §4.1,
 /// RFC 6840 §5.1).
-pub(crate) fn encode_nsec_rdata_uncompressed(
+pub fn encode_nsec_rdata_uncompressed(
     record: &NsecRecord,
     out: &mut Vec<u8>,
 ) -> Result<(), DnsError> {
@@ -810,7 +807,7 @@ pub(crate) fn encode_nsec_rdata_uncompressed(
 }
 
 /// Decode `NSEC3` (`TYPE50`) RDATA from `slice` (RFC 5155 §3.2, RFC 6840 §6.4).
-pub(crate) fn decode_nsec3_rdata(slice: &[u8]) -> Result<Nsec3Record, DnsError> {
+pub fn decode_nsec3_rdata(slice: &[u8]) -> Result<Nsec3Record, DnsError> {
     ensure_rdata_len(slice.len())?;
     if slice.len() < NSEC3_FIXED_HEADER_LEN {
         return Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
@@ -873,7 +870,7 @@ pub(crate) fn decode_nsec3_rdata(slice: &[u8]) -> Result<Nsec3Record, DnsError> 
 
 /// Validate and encode `NSEC3` (`TYPE50`) RDATA to `out` (RFC 5155 §3.2,
 /// RFC 6840 §6.4).
-pub(crate) fn encode_nsec3_rdata(record: &Nsec3Record, out: &mut Vec<u8>) -> Result<(), DnsError> {
+pub fn encode_nsec3_rdata(record: &Nsec3Record, out: &mut Vec<u8>) -> Result<(), DnsError> {
     if record.salt.len() > MAX_NSEC3_LEN_FIELD {
         return Err(DnsError::Wire(DnsWireKind::Nsec3SaltTooLong {
             len: record.salt.len(),
@@ -905,7 +902,7 @@ pub(crate) fn encode_nsec3_rdata(record: &Nsec3Record, out: &mut Vec<u8>) -> Res
 }
 
 /// Decode `NSEC3PARAM` (`TYPE51`) RDATA from `slice` (RFC 5155 §4.2).
-pub(crate) fn decode_nsec3param_rdata(slice: &[u8]) -> Result<Nsec3ParamRecord, DnsError> {
+pub fn decode_nsec3param_rdata(slice: &[u8]) -> Result<Nsec3ParamRecord, DnsError> {
     ensure_rdata_len(slice.len())?;
     if slice.len() < NSEC3PARAM_FIXED_HEADER_LEN {
         return Err(DnsError::Wire(DnsWireKind::InvalidRdataLength {
@@ -937,7 +934,7 @@ pub(crate) fn decode_nsec3param_rdata(slice: &[u8]) -> Result<Nsec3ParamRecord, 
 }
 
 /// Validate and encode `NSEC3PARAM` (`TYPE51`) RDATA to `out` (RFC 5155 §4.2).
-pub(crate) fn encode_nsec3param_rdata(
+pub fn encode_nsec3param_rdata(
     record: &Nsec3ParamRecord,
     out: &mut Vec<u8>,
 ) -> Result<(), DnsError> {
@@ -969,7 +966,7 @@ pub(crate) fn encode_nsec3param_rdata(
 /// - an untyped legacy RFC 4034 §6.2 type with embedded domain names (`MX`,
 ///   `SRV`, `NAPTR`, etc.) is passed as [`Rdata::Unknown`]
 ///   ([`DnsWireKind::UnsupportedCanonicalRdata`]).
-pub(crate) fn encode_canonical_rdata(
+pub fn encode_canonical_rdata(
     class: DnsClass,
     rdata: &Rdata,
     out: &mut Vec<u8>,
@@ -1088,7 +1085,7 @@ pub(crate) fn encode_canonical_rdata(
 /// `rrsig.labels <= owner.dnssec_label_count()`, then sorts canonical RDATA
 /// octets in ascending unsigned lexicographical order and deduplicates
 /// identical canonical RRs per RFC 4034 §6.3.
-pub(crate) fn encode_rrsig_signed_data(
+pub fn encode_rrsig_signed_data(
     owner: &Name,
     class: DnsClass,
     rrsig: &RrsigRecord,

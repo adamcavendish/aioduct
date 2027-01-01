@@ -9,7 +9,7 @@ use crate::dns::{DnsError, DnsResponseMismatchKind};
 /// Checks `QR=1`, transaction `ID`, `Opcode`, `QDCOUNT == 1`, `QNAME`
 /// (distinguishing completely mismatched names from 0x20 case mismatches),
 /// `QTYPE`, and `QCLASS`.
-pub(crate) fn validate_response_matches_query(
+pub fn validate_response_matches_query(
     query: &Message,
     response: &Message,
 ) -> Result<(), DnsError> {
@@ -123,7 +123,7 @@ pub(crate) fn validate_response_matches_query(
 /// Compute the RFC 2308 §§3, 5 negative caching TTL (`min(soa.ttl, soa.minimum)`)
 /// for `target_name`, returning `None` if `soa_record` is not an SOA record or
 /// if `soa_record.name` is not an enclosing zone of `target_name`.
-pub(crate) fn negative_ttl(soa_record: &Record, target_name: &Name) -> Option<u32> {
+pub fn negative_ttl(soa_record: &Record, target_name: &Name) -> Option<u32> {
     let Rdata::Soa(soa) = &soa_record.rdata else {
         return None;
     };

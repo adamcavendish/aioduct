@@ -37,7 +37,7 @@ use crate::dns::wire::{DnskeyRecord, Name};
 
 #[cfg(any(test, feature = "__fuzz"))]
 #[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use algorithms::MockDnssecCrypto;
+pub use algorithms::MockDnssecCrypto;
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use algorithms::{DS_DIGEST_SHA1, DS_DIGEST_SHA256, DS_DIGEST_SHA384, DnssecCrypto};
 #[cfg(all(

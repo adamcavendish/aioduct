@@ -49,7 +49,8 @@ use self::plan::{
     unavailable_pinned_scope_error,
 };
 #[cfg(any(test, feature = "__fuzz"))]
-pub(crate) use self::service_binding::MAX_SVCB_CHAIN_HOPS;
+#[cfg_attr(not(test), allow(unused_imports))]
+pub use self::service_binding::MAX_SVCB_CHAIN_HOPS;
 use self::service_binding::{
     ServiceBindingPlanInit, ServiceBindingProgress, ServiceBindingSettlement, ServiceBindingTask,
     plan_service_binding,
@@ -67,7 +68,7 @@ use crate::dns::config::{CurrentSystemConfig, LookupSource, NameServer};
     all(test, not(target_arch = "wasm32"))
 ))]
 use crate::dns::dnssec::DnssecCrypto;
-pub(crate) use crate::dns::machine::exchange::LookupTime;
+pub use crate::dns::machine::exchange::LookupTime;
 use crate::dns::machine::exchange::{
     DnsRng, ExchangeConfig, ExchangeEvent, QueryTransport, QueryTransportKind,
 };
@@ -85,17 +86,17 @@ use crate::{AddressFamily, AioductError};
 
 /// Maximum cumulative CNAME links permitted in a single family resolution
 /// chain (`8` links succeed; a `9`th fails).
-pub(crate) const MAX_CNAME_HOPS: usize = 8;
+pub const MAX_CNAME_HOPS: usize = 8;
 
 /// Unique monotonic identifier correlating an in-flight sub-exchange between
 /// [`LookupAction::SendQuery`], [`LookupAction::CancelExchange`], and
 /// [`LookupEvent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct ExchangeId(pub(super) u64);
+pub struct ExchangeId(pub u64);
 
 impl ExchangeId {
     /// Returns the raw numeric identifier.
-    pub(crate) const fn as_u64(self) -> u64 {
+    pub const fn as_u64(self) -> u64 {
         self.0
     }
 }
@@ -104,32 +105,32 @@ impl ExchangeId {
 /// between [`LookupAction::ProbeRoutes`], [`LookupAction::CancelRouteProbe`],
 /// and [`LookupEvent::RouteProbed`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct RouteProbeId(pub(super) u64);
+pub struct RouteProbeId(pub u64);
 
 impl RouteProbeId {
     /// Returns the raw numeric identifier.
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) const fn as_u64(self) -> u64 {
+    pub const fn as_u64(self) -> u64 {
         self.0
     }
 
     /// Constructs a synthetic probe identifier for unit tests.
     #[cfg(all(test, feature = "dns", not(target_arch = "wasm32")))]
-    pub(crate) const fn from_raw(id: u64) -> Self {
+    pub const fn from_raw(id: u64) -> Self {
         Self(id)
     }
 }
 
 /// Extension seam for destination address ordering (for example RFC 6724 §6
 /// `ProbeRoutes` source-address selection).
-pub(crate) trait AddressSorter: Send + Sync + 'static {
+pub trait AddressSorter: Send + Sync + 'static {
     /// Sorts resolved destination socket addresses in place.
     fn sort(&self, addrs: &mut [SocketAddr]);
 }
 
 /// Zero-cost default [`AddressSorter`] preserving resolved order unchanged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct IdentityAddressSorter;
+pub struct IdentityAddressSorter;
 
 impl AddressSorter for IdentityAddressSorter {
     fn sort(&self, _addrs: &mut [SocketAddr]) {}
@@ -137,16 +138,16 @@ impl AddressSorter for IdentityAddressSorter {
 
 /// Configuration for [`LookupMachine`].
 #[derive(Clone, Default)]
-pub(crate) struct LookupMachineConfig {
+pub struct LookupMachineConfig {
     /// Default exchange wire parameters (`use_0x20`, `dnssec_ok`, `wire_mode`,
     /// `edns_udp_payload_size`). Per-lookup resolver options (`timeout`,
     /// `attempts`, `rotate`, `edns0`, `use_vc`, `trust_ad`, `ndots`, `no_aaaa`,
     /// `lookup_order`) and DNSSEC policy/trust anchors come from
     /// [`CurrentSystemConfig::snapshot`].
-    pub(crate) exchange: ExchangeConfig,
+    pub exchange: ExchangeConfig,
     /// Optional destination address sorter (default `None`, equivalent to
     /// [`IdentityAddressSorter`]).
-    pub(crate) address_sorter: Option<Arc<dyn AddressSorter>>,
+    pub address_sorter: Option<Arc<dyn AddressSorter>>,
     /// Optional DNSSEC cryptographic backend override (used by Miri and
     /// deterministic tests; production `dnssec` builds default to
     /// `DefaultDnssecCrypto` with zero heap allocation).
@@ -155,11 +156,11 @@ pub(crate) struct LookupMachineConfig {
         feature = "__fuzz",
         all(test, not(target_arch = "wasm32"))
     ))]
-    pub(crate) dnssec_crypto: Option<Arc<dyn DnssecCrypto>>,
+    pub dnssec_crypto: Option<Arc<dyn DnssecCrypto>>,
     /// Test override replacing the default RFC 6762 link-local multicast
     /// endpoint(s) with explicit mDNS target server(s).
     #[cfg(all(test, feature = "dns", not(target_arch = "wasm32")))]
-    pub(crate) mdns_servers: Option<Vec<NameServer>>,
+    pub mdns_servers: Option<Vec<NameServer>>,
 }
 
 impl fmt::Debug for LookupMachineConfig {
@@ -179,13 +180,13 @@ impl fmt::Debug for LookupMachineConfig {
 
 impl LookupMachineConfig {
     /// Overrides the base [`ExchangeConfig`] defaults.
-    pub(crate) fn with_exchange(mut self, exchange: ExchangeConfig) -> Self {
+    pub fn with_exchange(mut self, exchange: ExchangeConfig) -> Self {
         self.exchange = exchange;
         self
     }
 
     /// Attaches a custom destination [`AddressSorter`].
-    pub(crate) fn with_address_sorter(mut self, sorter: Arc<dyn AddressSorter>) -> Self {
+    pub fn with_address_sorter(mut self, sorter: Arc<dyn AddressSorter>) -> Self {
         self.address_sorter = Some(sorter);
         self
     }
@@ -197,7 +198,7 @@ impl LookupMachineConfig {
         feature = "__fuzz",
         all(test, not(target_arch = "wasm32"))
     ))]
-    pub(crate) fn with_dnssec_crypto(mut self, crypto: Arc<dyn DnssecCrypto>) -> Self {
+    pub fn with_dnssec_crypto(mut self, crypto: Arc<dyn DnssecCrypto>) -> Self {
         self.dnssec_crypto = Some(crypto);
         self
     }
@@ -210,7 +211,7 @@ impl LookupMachineConfig {
         feature = "__fuzz",
         all(test, not(target_arch = "wasm32"))
     ))]
-    pub(crate) fn effective_dnssec_crypto(&self) -> Option<&dyn DnssecCrypto> {
+    pub fn effective_dnssec_crypto(&self) -> Option<&dyn DnssecCrypto> {
         if let Some(crypto) = self.dnssec_crypto.as_deref() {
             return Some(crypto);
         }
@@ -237,7 +238,7 @@ impl LookupMachineConfig {
     /// Overrides the Multicast DNS target server list for deterministic
     /// loopback unit tests.
     #[cfg(all(test, feature = "dns", not(target_arch = "wasm32")))]
-    pub(crate) fn with_mdns_servers(mut self, servers: Vec<NameServer>) -> Self {
+    pub fn with_mdns_servers(mut self, servers: Vec<NameServer>) -> Self {
         self.mdns_servers = Some(servers);
         self
     }
@@ -247,12 +248,12 @@ impl LookupMachineConfig {
 /// [`LookupMachine`], converted at the driver boundary into public
 /// `EndpointAnswer` using the resolver's `store` clock domain.
 #[derive(Debug)]
-pub(crate) struct LookupEndpointAnswer {
-    pub(crate) scope: EndpointScope,
-    pub(crate) families: EndpointFamilies,
-    pub(crate) outcome: EndpointOutcome,
+pub struct LookupEndpointAnswer {
+    pub scope: EndpointScope,
+    pub families: EndpointFamilies,
+    pub outcome: EndpointOutcome,
     /// Expiry timestamp in the resolver's persistent `store` clock domain.
-    pub(crate) valid_until: Option<MonoTime>,
+    pub valid_until: Option<MonoTime>,
 }
 
 impl LookupEndpointAnswer {
@@ -260,7 +261,7 @@ impl LookupEndpointAnswer {
     /// by computing remaining `ttl` relative to `now` (skipping `now` when
     /// `valid_until` is `None`).
     #[cfg(any(feature = "dns", test))]
-    pub(crate) fn into_public_lazy(
+    pub fn into_public_lazy(
         self,
         now: impl FnOnce() -> MonoTime,
     ) -> crate::endpoint_discovery::types::EndpointAnswer {
@@ -281,10 +282,7 @@ impl LookupEndpointAnswer {
     /// Convert this pure `MonoTime` observation into a public `EndpointAnswer`
     /// by computing remaining `ttl` relative to `now`.
     #[cfg(test)]
-    pub(crate) fn into_public(
-        self,
-        now: MonoTime,
-    ) -> crate::endpoint_discovery::types::EndpointAnswer {
+    pub fn into_public(self, now: MonoTime) -> crate::endpoint_discovery::types::EndpointAnswer {
         self.into_public_lazy(|| now)
     }
 }
@@ -293,34 +291,34 @@ impl LookupEndpointAnswer {
 /// by [`LookupMachine`], converted at the driver boundary into public
 /// `ServiceBindingAnswer` using the resolver's `store` clock domain.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LookupServiceBindingAnswer {
-    pub(crate) endpoints: Vec<ServiceEndpoint>,
-    pub(crate) alias_target: Option<String>,
-    pub(crate) service_unavailable: bool,
+pub struct LookupServiceBindingAnswer {
+    pub endpoints: Vec<ServiceEndpoint>,
+    pub alias_target: Option<String>,
+    pub service_unavailable: bool,
     /// Expiry timestamp in the resolver's persistent `store` clock domain.
-    pub(crate) valid_until: Option<MonoTime>,
-    pub(crate) authenticated_data: bool,
-    pub(crate) additional_addresses: BTreeMap<String, Vec<IpAddr>>,
+    pub valid_until: Option<MonoTime>,
+    pub authenticated_data: bool,
+    pub additional_addresses: BTreeMap<String, Vec<IpAddr>>,
 }
 
 impl LookupServiceBindingAnswer {
     /// Construct an empty service-binding answer with no endpoints, no alias
     /// target, and no expiry.
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         Self::default()
     }
 
     /// Return `true` when this answer carries no ServiceMode endpoints, no
     /// AliasMode fallback target, and no `service_unavailable` advisory signal.
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         self.endpoints.is_empty() && self.alias_target.is_none() && !self.service_unavailable
     }
 
     /// Look up Additional-section or cached addresses for `target`
     /// (case-insensitive, with or without a trailing dot).
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn additional_addresses_for(&self, target: &str) -> &[IpAddr] {
+    pub fn additional_addresses_for(&self, target: &str) -> &[IpAddr] {
         crate::endpoint_discovery::service_binding::lookup_additional_addresses(
             &self.additional_addresses,
             target,
@@ -331,7 +329,7 @@ impl LookupServiceBindingAnswer {
     /// by computing remaining `ttl` relative to `now` (skipping `now` when
     /// `valid_until` is `None`).
     #[cfg(any(feature = "dns", test))]
-    pub(crate) fn into_public_lazy(
+    pub fn into_public_lazy(
         self,
         now: impl FnOnce() -> MonoTime,
     ) -> crate::endpoint_discovery::service_binding::ServiceBindingAnswer {
@@ -356,7 +354,7 @@ impl LookupServiceBindingAnswer {
     /// Convert this pure `MonoTime` answer into a public `ServiceBindingAnswer`
     /// by computing remaining `ttl` relative to `now`.
     #[cfg(test)]
-    pub(crate) fn into_public(
+    pub fn into_public(
         self,
         now: MonoTime,
     ) -> crate::endpoint_discovery::service_binding::ServiceBindingAnswer {
@@ -366,7 +364,7 @@ impl LookupServiceBindingAnswer {
 
 /// Terminal outcome emitted via [`LookupAction::Finish`].
 #[derive(Debug)]
-pub(crate) enum LookupResult {
+pub enum LookupResult {
     /// Result of an ordinary address resolution (`ResolveRequest`).
     Addresses(Result<Vec<SocketAddr>, AioductError>),
     /// Result of a streaming endpoint discovery lookup (`EndpointQuery`).
@@ -383,7 +381,7 @@ pub(crate) enum LookupResult {
 
 /// Action emitted by [`LookupMachine`] for the runtime I/O driver to execute.
 #[derive(Debug)]
-pub(crate) enum LookupAction {
+pub enum LookupAction {
     /// Transmit raw DNS wire `packet` (unframed; stream drivers apply 2-byte
     /// TCP length framing) to `server` via `transport`, waiting until
     /// `deadline`.
@@ -416,7 +414,7 @@ pub(crate) enum LookupAction {
 
 /// I/O or timer event fed into [`LookupMachine::handle_event`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LookupEvent<'a> {
+pub enum LookupEvent<'a> {
     /// Raw DNS wire response (deframed for stream transports) arrived for `id`.
     ExchangeResponse {
         id: ExchangeId,
@@ -477,7 +475,7 @@ pub(crate) enum LookupEvent<'a> {
 /// Pure `MonoTime`-domain lookup target passed to [`LookupMachine::new`],
 /// keeping caller relative `timeout` anchoring strictly at the driver boundary.
 #[derive(Debug)]
-pub(crate) enum LookupMode {
+pub enum LookupMode {
     /// Ordinary hostname resolution (`ResolveRequest` -> `Vec<SocketAddr>`).
     Resolve {
         host: String,
@@ -648,7 +646,7 @@ enum MachinePhase {
 /// Always `Send + 'static` so both `Send` (`tokio`, `smol`) and `!Send`
 /// (`compio`) runtime drivers can host the same machine without trait splits.
 #[derive(Debug)]
-pub(crate) struct LookupMachine {
+pub struct LookupMachine {
     mode: LookupMode,
     current: CurrentSystemConfig,
     config: LookupMachineConfig,
@@ -664,7 +662,7 @@ pub(crate) struct LookupMachine {
 impl LookupMachine {
     /// Creates an idle [`LookupMachine`] for the given [`LookupMode`] and
     /// optional monotonic overall deadline.
-    pub(crate) fn new(
+    pub fn new(
         mode: LookupMode,
         deadline: Option<MonoTime>,
         current: CurrentSystemConfig,
@@ -694,14 +692,14 @@ impl LookupMachine {
     /// transitions and latching `true` when advancing onto a protected
     /// candidate.
     #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
-    pub(crate) const fn candidate_epoch(&self) -> u64 {
+    pub const fn candidate_epoch(&self) -> u64 {
         self.candidate_epoch
     }
 
     /// Return `true` if the latest search candidate's protection state is
     /// cryptographically protected (`trust_ad`, DoT, DoH, or DoQ).
     #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
-    pub(crate) const fn current_candidate_is_protected(&self) -> bool {
+    pub const fn current_candidate_is_protected(&self) -> bool {
         self.active_candidate_protected
     }
 
@@ -722,18 +720,18 @@ impl LookupMachine {
     /// Callers should continue draining [`Self::poll_action`] until it returns
     /// `None` to observe any queued `CancelExchange`, `EmitAnswer`, and `Finish`
     /// actions.
-    pub(crate) fn is_complete(&self) -> bool {
+    pub fn is_complete(&self) -> bool {
         matches!(self.phase, MachinePhase::Completed)
     }
 
     /// Returns the overall lookup deadline, if configured.
-    pub(crate) const fn deadline(&self) -> Option<MonoTime> {
+    pub const fn deadline(&self) -> Option<MonoTime> {
         self.deadline
     }
 
     /// Returns the earliest pending timer deadline across the overall lookup
     /// deadline and all active in-flight sub-exchanges.
-    pub(crate) fn next_deadline(&self) -> Option<MonoTime> {
+    pub fn next_deadline(&self) -> Option<MonoTime> {
         match &self.phase {
             MachinePhase::Running(running) => {
                 let mut earliest = self.deadline;
@@ -761,7 +759,7 @@ impl LookupMachine {
     }
 
     /// Returns `true` if `id` corresponds to an active in-flight sub-exchange.
-    pub(crate) fn is_exchange_active(&self, id: ExchangeId) -> bool {
+    pub fn is_exchange_active(&self, id: ExchangeId) -> bool {
         match &self.phase {
             MachinePhase::Running(running) => running
                 .current_candidate
@@ -778,7 +776,7 @@ impl LookupMachine {
     /// Returns `true` if `id` corresponds to an active in-flight kernel route
     /// probe.
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn is_route_probe_active(&self, id: RouteProbeId) -> bool {
+    pub fn is_route_probe_active(&self, id: RouteProbeId) -> bool {
         match &self.phase {
             MachinePhase::ProbingRoutes(pending) => pending.id() == id,
             MachinePhase::Running(running) => {
@@ -799,7 +797,7 @@ impl LookupMachine {
     }
 
     /// Pulls the next queued [`LookupAction`] in FIFO order.
-    pub(crate) fn poll_action(&mut self) -> Option<LookupAction> {
+    pub fn poll_action(&mut self) -> Option<LookupAction> {
         self.actions.pop_front()
     }
 
@@ -808,7 +806,7 @@ impl LookupMachine {
     /// enqueueing initial actions.
     ///
     /// Calling `start` more than once is a safe no-op.
-    pub(crate) fn start(
+    pub fn start(
         &mut self,
         cache: &mut DnsCache,
         tracker: &mut ServerTracker,
@@ -1020,7 +1018,7 @@ impl LookupMachine {
     ///
     /// Events arriving before [`Self::start`], after completion, or for stale /
     /// cancelled [`ExchangeId`]s are safely ignored with zero panics.
-    pub(crate) fn handle_event(
+    pub fn handle_event(
         &mut self,
         event: LookupEvent<'_>,
         cache: &mut DnsCache,
@@ -2294,7 +2292,7 @@ fn apply_explicit_family_preference(
 /// `/etc/hosts` overrides do not falsely latch protected-DNS fail-closed
 /// semantics on pre-query deadline expiry.
 #[cfg(any(feature = "dns", test))]
-pub(crate) fn is_resolve_pre_query_protected(
+pub fn is_resolve_pre_query_protected(
     request: &ResolveRequest,
     snapshot: &SystemConfigSnapshot,
     current_view: &EndpointView,
@@ -2344,7 +2342,7 @@ pub(crate) fn is_resolve_pre_query_protected(
 /// DNS route (`DnssecPolicy::Validate`, `trust_ad`, DoT, DoH, DoH3, or DoQ) per
 /// RFC 9460 §3.1.
 #[cfg(any(feature = "dns", test))]
-pub(crate) fn is_service_binding_pre_query_protected(
+pub fn is_service_binding_pre_query_protected(
     query: &ServiceBindingQuery,
     snapshot: &SystemConfigSnapshot,
     current_view: &EndpointView,
@@ -2367,7 +2365,7 @@ pub(crate) fn is_service_binding_pre_query_protected(
 /// `dns_target` as its first lookup candidate (i.e. DNS search-list expansion
 /// does not prepend a different domain ahead of `dns_target`).
 #[cfg(all(feature = "dns", feature = "rustls"))]
-pub(crate) fn origin_resolves_directly(
+pub fn origin_resolves_directly(
     origin_host: &str,
     dns_target: &str,
     snapshot: &SystemConfigSnapshot,

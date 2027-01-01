@@ -8,10 +8,10 @@ use super::name::Name;
 use super::svcb::SvcbRecord;
 
 /// Maximum valid DNS TTL value (`2^31 - 1`, RFC 2181 §8).
-pub(crate) const MAX_TTL: u32 = 0x7FFF_FFFF;
+pub const MAX_TTL: u32 = 0x7FFF_FFFF;
 
 /// Minimum effective EDNS0 UDP payload size (RFC 6891 §6.2.3).
-pub(crate) const MIN_EDNS_UDP_PAYLOAD_SIZE: u16 = 512;
+pub const MIN_EDNS_UDP_PAYLOAD_SIZE: u16 = 512;
 
 /// Wire interpretation mode separating standard unicast DNS from Multicast DNS
 /// (RFC 6762 §§5.4, 10.2).
@@ -21,7 +21,7 @@ pub(crate) const MIN_EDNS_UDP_PAYLOAD_SIZE: u16 = 512;
 /// [`Question::unicast_response`] (`QU`) and [`Record::cache_flush`] (never for
 /// `OPT` pseudo-RRs whose class field is the UDP payload size).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum WireMode {
+pub enum WireMode {
     Unicast,
     Multicast,
 }
@@ -29,7 +29,7 @@ pub(crate) enum WireMode {
 /// DNS record type / `QTYPE` code (RFC 1035, RFC 3596, RFC 4034, RFC 5155,
 /// RFC 6891, RFC 9460).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum RecordType {
+pub enum RecordType {
     A,
     Ns,
     Cname,
@@ -53,7 +53,7 @@ pub(crate) enum RecordType {
 }
 
 impl RecordType {
-    pub(crate) const fn from_u16(raw: u16) -> Self {
+    pub const fn from_u16(raw: u16) -> Self {
         match raw {
             1 => Self::A,
             2 => Self::Ns,
@@ -89,7 +89,7 @@ impl RecordType {
         }
     }
 
-    pub(crate) const fn to_u16(self) -> u16 {
+    pub const fn to_u16(self) -> u16 {
         match self {
             Self::A => 1,
             Self::Ns => 2,
@@ -117,7 +117,7 @@ impl RecordType {
 
 /// DNS class / `QCLASS` code (RFC 1035 §§3.2.4, 3.2.5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum DnsClass {
+pub enum DnsClass {
     In,
     Ch,
     Hs,
@@ -126,7 +126,7 @@ pub(crate) enum DnsClass {
 }
 
 impl DnsClass {
-    pub(crate) const fn from_u16(raw: u16) -> Self {
+    pub const fn from_u16(raw: u16) -> Self {
         match raw {
             1 => Self::In,
             3 => Self::Ch,
@@ -136,7 +136,7 @@ impl DnsClass {
         }
     }
 
-    pub(crate) const fn to_u16(self) -> u16 {
+    pub const fn to_u16(self) -> u16 {
         match self {
             Self::In => 1,
             Self::Ch => 3,
@@ -149,17 +149,17 @@ impl DnsClass {
 
 /// Question section entry (RFC 1035 §4.1.2, RFC 6762 §5.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Question {
-    pub(crate) qname: Name,
-    pub(crate) qtype: RecordType,
-    pub(crate) qclass: DnsClass,
+pub struct Question {
+    pub qname: Name,
+    pub qtype: RecordType,
+    pub qclass: DnsClass,
     /// Multicast DNS `QU` unicast-response bit (RFC 6762 §5.4). Always `false`
     /// in [`WireMode::Unicast`].
-    pub(crate) unicast_response: bool,
+    pub unicast_response: bool,
 }
 
 impl Question {
-    pub(crate) const fn new(qname: Name, qtype: RecordType, qclass: DnsClass) -> Self {
+    pub const fn new(qname: Name, qtype: RecordType, qclass: DnsClass) -> Self {
         Self {
             qname,
             qtype,
@@ -168,7 +168,7 @@ impl Question {
         }
     }
 
-    pub(crate) const fn with_unicast_response(mut self, unicast_response: bool) -> Self {
+    pub const fn with_unicast_response(mut self, unicast_response: bool) -> Self {
         self.unicast_response = unicast_response;
         self
     }
@@ -176,33 +176,33 @@ impl Question {
 
 /// Start of Authority (SOA) record payload (RFC 1035 §3.3.13).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SoaRecord {
-    pub(crate) mname: Name,
-    pub(crate) rname: Name,
-    pub(crate) serial: u32,
-    pub(crate) refresh: u32,
-    pub(crate) retry: u32,
-    pub(crate) expire: u32,
-    pub(crate) minimum: u32,
+pub struct SoaRecord {
+    pub mname: Name,
+    pub rname: Name,
+    pub serial: u32,
+    pub refresh: u32,
+    pub retry: u32,
+    pub expire: u32,
+    pub minimum: u32,
 }
 
 /// Next Secure (`NSEC`, `TYPE47`) record payload used for RFC 4034 §4 DNSSEC
 /// authenticated denial of existence and RFC 6762 §6.1 Multicast DNS negative
 /// assertions.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct NsecRecord {
+pub struct NsecRecord {
     /// Next Domain Name field (RFC 4034 §4.1.1; ignored on reception in
     /// Multicast DNS per RFC 6762 §6.1).
-    pub(crate) next_domain_name: Name,
+    pub next_domain_name: Name,
     /// Ordered `(window_block, bitmap)` pairs where `bitmap.len()` is in
     /// `1..=32` and `window_block` is strictly increasing (RFC 4034 §4.1.2).
-    pub(crate) type_bit_maps: Vec<(u8, Vec<u8>)>,
+    pub type_bit_maps: Vec<(u8, Vec<u8>)>,
 }
 
 impl NsecRecord {
     /// Construct an [`NsecRecord`] encoding the given `types` in canonical
     /// strictly-increasing window-block order (RFC 4034 §4.1.2).
-    pub(crate) fn from_types(next_domain_name: Name, types: &[RecordType]) -> Self {
+    pub fn from_types(next_domain_name: Name, types: &[RecordType]) -> Self {
         Self {
             next_domain_name,
             type_bit_maps: build_type_bit_maps(types),
@@ -211,7 +211,7 @@ impl NsecRecord {
 
     /// Return `true` if `rtype`'s bit is set in this NSEC record's Type Bit
     /// Maps (RFC 4034 §4.1.2).
-    pub(crate) fn contains_type(&self, rtype: RecordType) -> bool {
+    pub fn contains_type(&self, rtype: RecordType) -> bool {
         type_bit_maps_contains(&self.type_bit_maps, rtype)
     }
 
@@ -219,43 +219,43 @@ impl NsecRecord {
     /// window block, ignoring RFC 4034 §4.1.2 / RFC 6895 §3.1 pseudo-types and
     /// reserved QTYPE/Meta-TYPE ranges (`TYPE0`, `OPT=41`, `128..=255`, and
     /// `65535`).
-    pub(crate) fn has_any_non_pseudo_type(&self) -> bool {
+    pub fn has_any_non_pseudo_type(&self) -> bool {
         type_bit_maps_has_non_pseudo(&self.type_bit_maps)
     }
 }
 
 /// EDNS(0) `edns-tcp-keepalive` option code (RFC 7828 §3.1, forbidden on DoQ
 /// per RFC 9250 §§4.3.3, 5.5.2).
-pub(crate) const EDNS_OPT_TCP_KEEPALIVE: u16 = 11;
+pub const EDNS_OPT_TCP_KEEPALIVE: u16 = 11;
 
 /// EDNS(0) `Padding` option code (RFC 7830 §3, mandatory on DoQ when QUIC
 /// packet padding is unavailable per RFC 9250 §5.4).
-pub(crate) const EDNS_OPT_PADDING: u16 = 12;
+pub const EDNS_OPT_PADDING: u16 = 12;
 
 /// Recommended client query block-padding size in octets (RFC 8467 §4.1).
-pub(crate) const DOQ_QUERY_PADDING_BLOCK_SIZE: usize = 128;
+pub const DOQ_QUERY_PADDING_BLOCK_SIZE: usize = 128;
 
 /// Single TLV option carried inside an EDNS0 OPT record (RFC 6891 §6.1.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct EdnsOption {
-    pub(crate) code: u16,
-    pub(crate) data: Vec<u8>,
+pub struct EdnsOption {
+    pub code: u16,
+    pub data: Vec<u8>,
 }
 
 /// EDNS0 OPT pseudo-resource record (RFC 6891 §6.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OptRecord {
-    pub(crate) udp_payload_size: u16,
-    pub(crate) extended_rcode: u8,
-    pub(crate) version: u8,
-    pub(crate) dnssec_ok: bool,
-    pub(crate) z: u16,
-    pub(crate) options: Vec<EdnsOption>,
+pub struct OptRecord {
+    pub udp_payload_size: u16,
+    pub extended_rcode: u8,
+    pub version: u8,
+    pub dnssec_ok: bool,
+    pub z: u16,
+    pub options: Vec<EdnsOption>,
 }
 
 impl OptRecord {
     /// Construct an EDNS0 version-0 OPT record with zeroed flags and no options.
-    pub(crate) const fn new(udp_payload_size: u16) -> Self {
+    pub const fn new(udp_payload_size: u16) -> Self {
         Self {
             udp_payload_size,
             extended_rcode: 0,
@@ -268,7 +268,7 @@ impl OptRecord {
 
     /// Return the effective requestor UDP payload size, clamping values below
     /// 512 octets up to 512 (RFC 6891 §6.2.3).
-    pub(crate) const fn effective_udp_payload_size(&self) -> u16 {
+    pub const fn effective_udp_payload_size(&self) -> u16 {
         //= references/rfc/rfc6891.txt#section-6.2.3
         //# Values lower than 512 MUST be treated as equal to 512.
         if self.udp_payload_size < MIN_EDNS_UDP_PAYLOAD_SIZE {
@@ -278,35 +278,35 @@ impl OptRecord {
         }
     }
 
-    pub(crate) const fn with_dnssec_ok(mut self, dnssec_ok: bool) -> Self {
+    pub const fn with_dnssec_ok(mut self, dnssec_ok: bool) -> Self {
         self.dnssec_ok = dnssec_ok;
         self
     }
 
-    pub(crate) const fn with_extended_rcode(mut self, extended_rcode: u8) -> Self {
+    pub const fn with_extended_rcode(mut self, extended_rcode: u8) -> Self {
         self.extended_rcode = extended_rcode;
         self
     }
 
-    pub(crate) const fn with_version(mut self, version: u8) -> Self {
+    pub const fn with_version(mut self, version: u8) -> Self {
         self.version = version;
         self
     }
 
-    pub(crate) fn with_option(mut self, option: EdnsOption) -> Self {
+    pub fn with_option(mut self, option: EdnsOption) -> Self {
         self.options.push(option);
         self
     }
 
     /// Return `true` if this OPT record contains at least one option with
     /// option code `code`.
-    pub(crate) fn has_option(&self, code: u16) -> bool {
+    pub fn has_option(&self, code: u16) -> bool {
         self.options.iter().any(|opt| opt.code == code)
     }
 
     /// Return `true` if this OPT record contains the RFC 7828
     /// `edns-tcp-keepalive` option (code `11`).
-    pub(crate) fn has_tcp_keepalive(&self) -> bool {
+    pub fn has_tcp_keepalive(&self) -> bool {
         self.has_option(EDNS_OPT_TCP_KEEPALIVE)
     }
 }
@@ -314,7 +314,7 @@ impl OptRecord {
 /// Parsed resource record data payload (RFC 1035, RFC 3596, RFC 3597,
 /// RFC 4034, RFC 5155, RFC 6672, RFC 9460).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Rdata {
+pub enum Rdata {
     A(Ipv4Addr),
     Aaaa(Ipv6Addr),
     /// Authoritative Name Server (`TYPE2`, RFC 1035 §3.3.11).
@@ -359,7 +359,7 @@ pub(crate) enum Rdata {
 }
 
 impl Rdata {
-    pub(crate) const fn rtype(&self) -> RecordType {
+    pub const fn rtype(&self) -> RecordType {
         match self {
             Self::A(_) => RecordType::A,
             Self::Aaaa(_) => RecordType::Aaaa,
@@ -383,7 +383,7 @@ impl Rdata {
 
     /// Return `true` if this typed RDATA variant is restricted to the Internet
     /// (`IN`) DNS class (RFC 1035 §3.4, RFC 3596 §2.1, RFC 9460 §2.1).
-    pub(crate) const fn requires_in_class(&self) -> bool {
+    pub const fn requires_in_class(&self) -> bool {
         matches!(
             self,
             Self::A(_) | Self::Aaaa(_) | Self::Svcb(_) | Self::Https(_)
@@ -392,7 +392,7 @@ impl Rdata {
 
     /// Borrow the underlying [`SvcbRecord`] when this payload is `SVCB` or
     /// `HTTPS`.
-    pub(crate) const fn as_svcb(&self) -> Option<&SvcbRecord> {
+    pub const fn as_svcb(&self) -> Option<&SvcbRecord> {
         match self {
             Self::Svcb(svcb) | Self::Https(svcb) => Some(svcb),
             _ => None,
@@ -402,7 +402,7 @@ impl Rdata {
 
 /// Normalize a 32-bit wire TTL per RFC 2181 §8: values with the MSB set
 /// (`> 2^31 - 1`) are treated as `0`.
-pub(crate) const fn effective_ttl(raw_ttl: u32) -> u32 {
+pub const fn effective_ttl(raw_ttl: u32) -> u32 {
     //= references/rfc/rfc2181.txt#section-8
     //# Implementations should treat TTL values received with the most
     //# significant bit set as if the entire value received was zero.
@@ -412,20 +412,20 @@ pub(crate) const fn effective_ttl(raw_ttl: u32) -> u32 {
 /// Resource record in the Answer, Authority, or Additional section
 /// (RFC 1035 §4.1.3, RFC 2181 §8, RFC 6762 §10.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Record {
-    pub(crate) name: Name,
-    pub(crate) class: DnsClass,
+pub struct Record {
+    pub name: Name,
+    pub class: DnsClass,
     /// Multicast DNS cache-flush bit (RFC 6762 §10.2). Always `false` in
     /// [`WireMode::Unicast`].
-    pub(crate) cache_flush: bool,
+    pub cache_flush: bool,
     /// Raw 32-bit wire TTL as received (use [`Record::ttl`] for the RFC 2181 §8
     /// effective TTL).
-    pub(crate) raw_ttl: u32,
-    pub(crate) rdata: Rdata,
+    pub raw_ttl: u32,
+    pub rdata: Rdata,
 }
 
 impl Record {
-    pub(crate) const fn new(name: Name, class: DnsClass, ttl: u32, rdata: Rdata) -> Self {
+    pub const fn new(name: Name, class: DnsClass, ttl: u32, rdata: Rdata) -> Self {
         Self {
             name,
             class,
@@ -435,22 +435,22 @@ impl Record {
         }
     }
 
-    pub(crate) const fn with_cache_flush(mut self, cache_flush: bool) -> Self {
+    pub const fn with_cache_flush(mut self, cache_flush: bool) -> Self {
         self.cache_flush = cache_flush;
         self
     }
 
-    pub(crate) const fn rtype(&self) -> RecordType {
+    pub const fn rtype(&self) -> RecordType {
         self.rdata.rtype()
     }
 
     /// Effective TTL obeying RFC 2181 §8 (MSB-set values become `0`).
-    pub(crate) const fn ttl(&self) -> u32 {
+    pub const fn ttl(&self) -> u32 {
         effective_ttl(self.raw_ttl)
     }
 
     /// Raw 32-bit TTL value as carried on the wire.
-    pub(crate) const fn raw_ttl(&self) -> u32 {
+    pub const fn raw_ttl(&self) -> u32 {
         self.raw_ttl
     }
 }
