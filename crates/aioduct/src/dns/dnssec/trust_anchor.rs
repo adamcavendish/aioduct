@@ -11,7 +11,7 @@ use super::algorithms::{DnssecCrypto, DsDigestAlgorithm};
 use crate::dns::wire::{DnsClass, DnskeyRecord, DsRecord, Name};
 
 /// IANA Root Zone KSK-2017 key tag (`20326`, RSASHA256, SHA-256).
-pub(crate) const IANA_ROOT_KSK_2017_KEY_TAG: u16 = 20326;
+pub const IANA_ROOT_KSK_2017_KEY_TAG: u16 = 20326;
 
 /// IANA Root Zone KSK-2017 SHA-256 DS digest from `data.iana.org/root-anchors/root-anchors.xml`.
 const IANA_ROOT_KSK_2017_DIGEST: [u8; 32] = [
@@ -20,7 +20,7 @@ const IANA_ROOT_KSK_2017_DIGEST: [u8; 32] = [
 ];
 
 /// IANA Root Zone KSK-2024 key tag (`38696`, RSASHA256, SHA-256).
-pub(crate) const IANA_ROOT_KSK_2024_KEY_TAG: u16 = 38696;
+pub const IANA_ROOT_KSK_2024_KEY_TAG: u16 = 38696;
 
 /// IANA Root Zone KSK-2024 SHA-256 DS digest from `data.iana.org/root-anchors/root-anchors.xml`.
 const IANA_ROOT_KSK_2024_DIGEST: [u8; 32] = [
@@ -30,7 +30,7 @@ const IANA_ROOT_KSK_2024_DIGEST: [u8; 32] = [
 
 /// Payload of a single configured DNSSEC trust anchor.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum TrustAnchorKind {
+pub enum TrustAnchorKind {
     /// Delegation Signer digest matching a zone apex `DNSKEY` (RFC 4034 §5).
     Ds(DsRecord),
     /// Direct zone apex `DNSKEY` trust anchor (RFC 4035 §5.1).
@@ -40,18 +40,18 @@ pub(crate) enum TrustAnchorKind {
 /// A single DNSSEC trust anchor binding a canonical zone apex name and DNS
 /// class (typically `IN`) to a trusted `DS` digest or `DNSKEY`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(crate) struct TrustAnchor {
+pub struct TrustAnchor {
     /// Canonical lowercase owner zone apex (for example `"."` for the DNS root).
-    pub(crate) zone: Name,
+    pub zone: Name,
     /// DNS class this trust anchor applies to (defaults to `DnsClass::In`).
-    pub(crate) class: DnsClass,
+    pub class: DnsClass,
     /// Anchor cryptographic material (`DS` or `DNSKEY`).
-    pub(crate) kind: TrustAnchorKind,
+    pub kind: TrustAnchorKind,
 }
 
 impl TrustAnchor {
     /// Construct an `IN`-class `DS`-backed trust anchor for `zone`.
-    pub(crate) fn from_ds(zone: Name, ds: DsRecord) -> Self {
+    pub fn from_ds(zone: Name, ds: DsRecord) -> Self {
         Self {
             zone: zone.to_lowercase(),
             class: DnsClass::In,
@@ -60,7 +60,7 @@ impl TrustAnchor {
     }
 
     /// Construct an `IN`-class direct `DNSKEY`-backed trust anchor for `zone`.
-    pub(crate) fn from_dnskey(zone: Name, dnskey: DnskeyRecord) -> Self {
+    pub fn from_dnskey(zone: Name, dnskey: DnskeyRecord) -> Self {
         Self {
             zone: zone.to_lowercase(),
             class: DnsClass::In,
@@ -71,7 +71,7 @@ impl TrustAnchor {
 
 /// Return the built-in `IN`-class IANA Root Zone Trust Anchors
 /// (KSK-2017 tag `20326` and KSK-2024 tag `38696`).
-pub(crate) fn iana_root_anchors() -> Vec<TrustAnchor> {
+pub fn iana_root_anchors() -> Vec<TrustAnchor> {
     let root = Name::root();
     vec![
         TrustAnchor::from_ds(
@@ -98,19 +98,19 @@ pub(crate) fn iana_root_anchors() -> Vec<TrustAnchor> {
 /// Collection of DNSSEC trust anchors indexed deterministically by
 /// `(class_code, canonical_zone)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct TrustAnchorStore {
+pub struct TrustAnchorStore {
     by_zone: BTreeMap<(u16, CanonicalName), Vec<TrustAnchor>>,
 }
 
 impl TrustAnchorStore {
     /// Construct an empty trust anchor store.
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         Self::default()
     }
 
     /// Construct a store preloaded with the `IN`-class IANA Root Zone Trust
     /// Anchors (KSK-2017 tag `20326` and KSK-2024 tag `38696`).
-    pub(crate) fn iana_root() -> Self {
+    pub fn iana_root() -> Self {
         let mut store = Self::empty();
         for anchor in iana_root_anchors() {
             store.insert(anchor);
@@ -119,7 +119,7 @@ impl TrustAnchorStore {
     }
 
     /// Insert a trust anchor into the store (ignoring exact duplicates).
-    pub(crate) fn insert(&mut self, anchor: TrustAnchor) {
+    pub fn insert(&mut self, anchor: TrustAnchor) {
         let key = (anchor.class.to_u16(), CanonicalName::new(&anchor.zone));
         let entry = self.by_zone.entry(key).or_default();
         if !entry.contains(&anchor) {
@@ -129,7 +129,7 @@ impl TrustAnchorStore {
 
     /// Look up the closest enclosing trust anchor zone for `(target, class)`
     /// (walking upward from `target` through each ancestor up to `"."`).
-    pub(crate) fn closest_enclosing(
+    pub fn closest_enclosing(
         &self,
         target: &Name,
         class: DnsClass,
@@ -148,7 +148,7 @@ impl TrustAnchorStore {
     }
 
     /// Return the exact trust anchors configured at `(zone, class)`, if any.
-    pub(crate) fn anchors_at(&self, zone: &Name, class: DnsClass) -> Option<&[TrustAnchor]> {
+    pub fn anchors_at(&self, zone: &Name, class: DnsClass) -> Option<&[TrustAnchor]> {
         self.by_zone
             .get(&(class.to_u16(), CanonicalName::new(zone)))
             .map(Vec::as_slice)
@@ -161,7 +161,7 @@ impl TrustAnchorStore {
 /// Returns `None` if `digest_type` is not a supported DS digest algorithm
 /// (`SHA-1`, `SHA-256`, or `SHA-384`).
 #[cfg(any(test, feature = "__fuzz"))]
-pub(super) fn compute_ds_digest(
+pub fn compute_ds_digest(
     crypto: &dyn DnssecCrypto,
     owner: &Name,
     dnskey: &DnskeyRecord,

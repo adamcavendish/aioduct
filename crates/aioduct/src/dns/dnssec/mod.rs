@@ -9,6 +9,7 @@
 //! `aws-lc-rs` when the `dnssec` feature is enabled on native targets.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 mod algorithms;
 #[cfg(all(
@@ -17,9 +18,6 @@ mod algorithms;
     any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
 ))]
 mod crypto;
-#[cfg(feature = "__fuzz")]
-#[doc(hidden)]
-pub(crate) mod fuzz_harness;
 mod nsec;
 mod nsec3;
 mod rrsig;
@@ -35,22 +33,41 @@ use std::sync::Arc;
 use crate::dns::DnssecValidationKind;
 use crate::dns::wire::{DnskeyRecord, Name};
 
+#[cfg(feature = "__fuzz")]
+#[allow(unused_imports)]
+pub use algorithms::*;
+#[cfg(feature = "__fuzz")]
+#[allow(unused_imports)]
+pub use nsec::*;
+#[cfg(feature = "__fuzz")]
+#[allow(unused_imports)]
+pub use nsec3::*;
+#[cfg(feature = "__fuzz")]
+#[allow(unused_imports)]
+pub use rrsig::*;
+#[cfg(feature = "__fuzz")]
+#[allow(unused_imports)]
+pub use trust_anchor::*;
+#[cfg(feature = "__fuzz")]
+#[allow(unused_imports)]
+pub use validator::*;
+
 #[cfg(any(test, feature = "__fuzz"))]
 #[cfg_attr(not(test), allow(unused_imports))]
 pub use algorithms::MockDnssecCrypto;
 #[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use algorithms::{DS_DIGEST_SHA1, DS_DIGEST_SHA256, DS_DIGEST_SHA384, DnssecCrypto};
+pub use algorithms::{DS_DIGEST_SHA1, DS_DIGEST_SHA256, DS_DIGEST_SHA384, DnssecCrypto};
 #[cfg(all(
     feature = "dnssec",
     not(target_arch = "wasm32"),
     any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
 ))]
 #[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use crypto::DefaultDnssecCrypto;
+pub use crypto::DefaultDnssecCrypto;
 #[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use trust_anchor::{TrustAnchor, TrustAnchorKind, TrustAnchorStore, iana_root_anchors};
+pub use trust_anchor::{TrustAnchor, TrustAnchorKind, TrustAnchorStore, iana_root_anchors};
 #[cfg_attr(not(test), allow(unused_imports))]
-pub(crate) use validator::{
+pub use validator::{
     DnssecAction, DnssecValidatorMachine, ValidatedAnswerKind, ValidatedResponse, ValidationInput,
     ValidationLimits, ValidationReport, ValidationScope, VerifiedZoneUpdate, ZoneTrust,
     ZoneTrustSnapshot,
@@ -58,27 +75,27 @@ pub(crate) use validator::{
 
 /// Internal alias for [`DnssecValidationKind`] used throughout the DNSSEC
 /// validation engine.
-pub(crate) type BogusReason = DnssecValidationKind;
+pub type BogusReason = DnssecValidationKind;
 
 /// Wrapper ordering [`Name`] by RFC 4034 §6.1 canonical DNS name order so
 /// validator maps and sets iterate deterministically without `HashMap`
 /// randomization.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CanonicalName(Name);
+pub struct CanonicalName(Name);
 
 impl CanonicalName {
     /// Wrap `name` in canonical ASCII-lowercased form.
-    pub(crate) fn new(name: &Name) -> Self {
+    pub fn new(name: &Name) -> Self {
         Self(name.to_lowercase())
     }
 
     /// Wrap an already-lowercased [`Name`] without cloning or re-lowercasing.
-    pub(crate) const fn from_lowercase(name: Name) -> Self {
+    pub const fn from_lowercase(name: Name) -> Self {
         Self(name)
     }
 
     /// Borrow the inner [`Name`].
-    pub(crate) const fn as_name(&self) -> &Name {
+    pub const fn as_name(&self) -> &Name {
         &self.0
     }
 }
@@ -97,7 +114,7 @@ impl PartialOrd for CanonicalName {
 
 /// Top-level RFC 4033 §5 DNSSEC security status produced by validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum SecurityStatus {
+pub enum SecurityStatus {
     /// Cryptographically authenticated back to a configured trust anchor.
     Secure(ValidatedResponse),
     /// Provably unsigned, covered by an Opt-Out NSEC3 span, using only
@@ -113,7 +130,7 @@ pub(crate) enum SecurityStatus {
 /// Structured reason a DNSSEC validation completed as `Insecure` rather than
 /// `Secure` or `Bogus`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum InsecureReason {
+pub enum InsecureReason {
     /// No trust anchor in the store covers the queried domain name.
     NoTrustAnchor,
     /// Authenticated parent NSEC/NSEC3 proof established an unsigned delegation
@@ -135,14 +152,14 @@ pub(crate) enum InsecureReason {
 /// Authenticated zone-signing `DNSKEY` set and lifetime bounds for one signed
 /// DNS zone apex.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ValidatedZoneKeys {
+pub struct ValidatedZoneKeys {
     /// Authenticated valid zone-signing DNSKEYs (`protocol == 3`, `ZONE` flag
     /// set, not revoked, supported signing algorithm).
-    pub(crate) keys: Arc<[DnskeyRecord]>,
+    pub keys: Arc<[DnskeyRecord]>,
     /// Effective clamped TTL in seconds (clamped across `DNSKEY` and parent
     /// `DS` per RFC 4035 §5.3.3).
-    pub(crate) ttl: u32,
+    pub ttl: u32,
     /// Remaining lifetime in seconds until the earliest governing signature
     /// expiration (`DNSKEY` and parent `DS`).
-    pub(crate) sig_remaining_secs: u32,
+    pub sig_remaining_secs: u32,
 }

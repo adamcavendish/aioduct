@@ -10,7 +10,8 @@ use std::time::Duration;
 use crate::dns::addr_select::AddressSelectionPolicy;
 use crate::dns::cache::{CacheScope, DEFAULT_MAX_ENTRIES};
 use crate::dns::config::{
-    DnsConfig, DnssecPolicy, DomainRoute, LookupOptions, MdnsPolicy, NameServer, NameServerProtocol,
+    DnsConfig, DnssecPolicy, DnssecTrustAnchor, DomainRoute, LookupOptions, MdnsPolicy, NameServer,
+    NameServerProtocol,
 };
 use crate::dns::hosts::HostsTable;
 use crate::dns::wire::Name;
@@ -98,6 +99,10 @@ pub fn dns_config_options(config: &DnsConfig) -> &LookupOptions {
     &config.options
 }
 
+pub fn dns_config_options_mut(config: &mut DnsConfig) -> &mut LookupOptions {
+    &mut config.options
+}
+
 pub fn dns_config_address_selection(config: &DnsConfig) -> bool {
     config.address_selection
 }
@@ -134,4 +139,19 @@ pub fn name_server_is_encrypted(server: &NameServer) -> bool {
 
 pub fn name_server_is_doq(server: &NameServer) -> bool {
     server.is_doq()
+}
+
+pub fn dns_config_with_dnssec(config: DnsConfig, policy: DnssecPolicy) -> DnsConfig {
+    config.with_dnssec(policy)
+}
+
+pub fn dns_config_with_dnssec_trust_anchors(
+    config: DnsConfig,
+    anchors: impl IntoIterator<Item = DnssecTrustAnchor>,
+) -> DnsConfig {
+    config.with_dnssec_trust_anchors(anchors)
+}
+
+pub fn dns_config_dnssec_validates_scope(config: &DnsConfig, scope: &CacheScope) -> bool {
+    config.dnssec_validates_scope(scope)
 }

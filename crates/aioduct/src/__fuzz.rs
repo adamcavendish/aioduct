@@ -235,20 +235,8 @@ pub mod dns_wire {
 }
 
 pub mod dnssec {
-    pub use crate::dns::dnssec::fuzz_harness::{
-        check_dnssec_helpers, check_dnssec_nsec_direct, check_dnssec_nsec3_direct,
-        check_dnssec_rrsig_and_dnskey_auth, check_dnssec_validator_structured,
-        check_dnssec_validator_wire,
-    };
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub mod dnssec_lookup {
-    pub use crate::dns::machine::dnssec_fuzz_harness::{
-        check_dnssec_boundary_prefix_and_referrals, check_dnssec_doh_age_and_raw_wire,
-        check_dnssec_resolve_and_failover, check_dnssec_service_binding,
-        check_zone_trust_cache_and_config,
-    };
+    pub use crate::dns::config::DnssecTrustAnchor;
+    pub use crate::dns::dnssec::*;
 }
 
 pub mod doh_response {

@@ -845,7 +845,7 @@ impl DnsCache {
         feature = "__fuzz",
         all(test, not(target_arch = "wasm32"))
     ))]
-    pub(crate) fn insert_zone_trust(
+    pub fn insert_zone_trust(
         &mut self,
         scope: &CacheScope,
         updates: &[VerifiedZoneUpdate],
@@ -925,7 +925,7 @@ impl DnsCache {
         feature = "__fuzz",
         all(test, not(target_arch = "wasm32"))
     ))]
-    pub(crate) fn zone_trust_snapshot(
+    pub fn zone_trust_snapshot(
         &mut self,
         scope: &CacheScope,
         qname: &Name,

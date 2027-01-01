@@ -9,18 +9,18 @@ use crate::dns::wire::{Name, NsecRecord, RecordType};
 /// A cryptographically authenticated `NSEC` record belonging to a verified
 /// signed zone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct VerifiedNsec<'a> {
+pub struct VerifiedNsec<'a> {
     /// Authenticated `NSEC` owner name.
-    pub(crate) owner: &'a Name,
+    pub owner: &'a Name,
     /// Authenticated `NSEC` payload.
-    pub(crate) record: &'a NsecRecord,
+    pub record: &'a NsecRecord,
     /// Effective clamped TTL in seconds from the verifying `RRSIG(NSEC)`.
-    pub(crate) ttl: u32,
+    pub ttl: u32,
 }
 
 /// Outcome of an NSEC denial-of-existence or wildcard expansion check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NsecProofOutcome {
+pub enum NsecProofOutcome {
     /// Authenticated NSEC records proved the assertion.
     Proven,
     /// Authenticated NSEC records failed to prove the assertion (or
@@ -31,7 +31,7 @@ pub(crate) enum NsecProofOutcome {
 /// Outcome of evaluating authenticated parent `NSEC` records for a `DS` query
 /// at `child_name` under signed `zone`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NsecDelegationOutcome {
+pub enum NsecDelegationOutcome {
     /// Proven unsigned (insecure) delegation at `child_name` (`NS` set, `SOA`
     /// clear, `DS` clear, `CNAME` clear per RFC 6840 §4.4).
     UnsignedDelegation,
@@ -67,7 +67,7 @@ fn is_ancestor_delegation(zone: &Name, owner: &Name, nsec: &NsecRecord) -> bool 
 /// intervals (`owner > next && next == zone && target > owner`), and
 /// single-name apex-only zones (`owner == next == zone && target strictly below
 /// zone`).
-pub(crate) fn nsec_covers(zone: &Name, owner: &Name, next: &Name, target: &Name) -> bool {
+pub fn nsec_covers(zone: &Name, owner: &Name, next: &Name, target: &Name) -> bool {
     if !target.is_subdomain_of(zone) || !owner.is_subdomain_of(zone) || !next.is_subdomain_of(zone)
     {
         return false;
@@ -141,7 +141,7 @@ fn closest_encloser_for_covering_nsec(entry: &VerifiedNsec<'_>, target: &Name) -
 
 /// Find the direct child of `encloser` along the ancestry path of `target`
 /// (`target` must be a strict subdomain of `encloser`).
-pub(crate) fn next_closer_name(target: &Name, encloser: &Name) -> Option<Name> {
+pub fn next_closer_name(target: &Name, encloser: &Name) -> Option<Name> {
     if !target.is_strict_subdomain_of(encloser) {
         return None;
     }
@@ -154,7 +154,7 @@ pub(crate) fn next_closer_name(target: &Name, encloser: &Name) -> Option<Name> {
 ///    exist and is not an ENT), and
 /// 2. At least one authenticated NSEC covers `*.<closest_encloser>` (proving no
 ///    wildcard could have synthesized `qname`).
-pub(crate) fn verify_nsec_nxdomain(
+pub fn verify_nsec_nxdomain(
     zone: &Name,
     qname: &Name,
     nsecs: &[VerifiedNsec<'_>],
@@ -246,7 +246,7 @@ fn nsec_owner_denies_type(
 ///    and `NSEC`),
 /// 3. Wildcard NODATA (`covering(qname)` + wildcard ENT or matching
 ///    `*.<closest_encloser>` without `qtype`/`CNAME`).
-pub(crate) fn verify_nsec_nodata(
+pub fn verify_nsec_nodata(
     zone: &Name,
     qname: &Name,
     qtype: RecordType,
@@ -311,7 +311,7 @@ pub(crate) fn verify_nsec_nodata(
 /// path to `qname`) does not exist — not even as an Empty Non-Terminal — which
 /// simultaneously proves `qname` does not exist and no closer wildcard exists
 /// (RFC 4592 §3.3.2).
-pub(crate) fn find_nsec_wildcard_proof_entry<'a>(
+pub fn find_nsec_wildcard_proof_entry<'a>(
     zone: &Name,
     qname: &Name,
     wildcard_source: &Name,
@@ -334,7 +334,7 @@ pub(crate) fn find_nsec_wildcard_proof_entry<'a>(
 
 /// Evaluate authenticated parent-zone `NSEC` records for a `DS` query at
 /// `child_name` under signed `zone` (RFC 4035 §5.2, RFC 6840 §4.4).
-pub(crate) fn verify_nsec_insecure_delegation(
+pub fn verify_nsec_insecure_delegation(
     zone: &Name,
     child_name: &Name,
     nsecs: &[VerifiedNsec<'_>],

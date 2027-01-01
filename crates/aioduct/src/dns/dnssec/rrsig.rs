@@ -17,32 +17,32 @@ use crate::dns::wire::{
 use crate::dns::{DnsError, DnsWireKind};
 
 /// Default maximum cryptographic signature verifications permitted per RRset.
-pub(crate) const DEFAULT_MAX_SIG_CHECKS_PER_RRSET: usize = 16;
+pub const DEFAULT_MAX_SIG_CHECKS_PER_RRSET: usize = 16;
 
 /// Default maximum cumulative cryptographic signature verifications permitted
 /// across an entire validation session (KeyTrap / CVE-2023-50387 guard).
-pub(crate) const DEFAULT_MAX_TOTAL_SIG_CHECKS: usize = 64;
+pub const DEFAULT_MAX_TOTAL_SIG_CHECKS: usize = 64;
 
 /// Default maximum distinct zone-signing DNSKEYs considered for a single zone.
-pub(crate) const DEFAULT_MAX_DNSKEYS_PER_ZONE: usize = 32;
+pub const DEFAULT_MAX_DNSKEYS_PER_ZONE: usize = 32;
 
 /// Default maximum distinct RRSIG records considered for a single RRset.
-pub(crate) const DEFAULT_MAX_RRSIGS_PER_RRSET: usize = 16;
+pub const DEFAULT_MAX_RRSIGS_PER_RRSET: usize = 16;
 
 /// Mutable cryptographic work budget carried across a validation session to
 /// prevent CPU exhaustion from colliding key tags or excessive RRSIGs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RrsigBudget {
+pub struct RrsigBudget {
     /// Maximum signature verifications allowed for any single RRset.
-    pub(crate) max_sig_checks_per_rrset: usize,
+    pub max_sig_checks_per_rrset: usize,
     /// Maximum cumulative signature verifications allowed across the session.
-    pub(crate) max_total_sig_checks: usize,
+    pub max_total_sig_checks: usize,
     /// Maximum distinct valid zone-signing DNSKEYs considered per zone.
-    pub(crate) max_dnskeys_per_zone: usize,
+    pub max_dnskeys_per_zone: usize,
     /// Maximum distinct candidate RRSIGs considered per RRset.
-    pub(crate) max_rrsigs_per_rrset: usize,
+    pub max_rrsigs_per_rrset: usize,
     /// Cumulative cryptographic verification operations performed so far.
-    pub(crate) total_sig_checks: usize,
+    pub total_sig_checks: usize,
 }
 
 impl Default for RrsigBudget {
@@ -60,7 +60,7 @@ impl Default for RrsigBudget {
 /// Controls whether wildcard-expanded signatures (`rrsig.labels <
 /// owner.dnssec_label_count()`) are permitted for the RRset being verified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WildcardPolicy {
+pub enum WildcardPolicy {
     /// Permit wildcard-expanded RRSIGs (still preferring exact-match RRSIGs
     /// first during pre-cap selection).
     Allow,
@@ -72,22 +72,18 @@ pub(crate) enum WildcardPolicy {
 
 /// Borrowed validation context grouping wall-clock time, cryptographic backend,
 /// and mutable RRSIG work budget across signature verification calls.
-pub(crate) struct VerifyCtx<'a> {
+pub struct VerifyCtx<'a> {
     /// Validation wall-clock timestamp.
-    pub(crate) now: UnixTime,
+    pub now: UnixTime,
     /// Backend-neutral cryptographic verification provider.
-    pub(crate) crypto: &'a dyn DnssecCrypto,
+    pub crypto: &'a dyn DnssecCrypto,
     /// Mutable signature verification work budget.
-    pub(crate) budget: &'a mut RrsigBudget,
+    pub budget: &'a mut RrsigBudget,
 }
 
 impl<'a> VerifyCtx<'a> {
     /// Construct a borrowed verification context.
-    pub(crate) fn new(
-        now: UnixTime,
-        crypto: &'a dyn DnssecCrypto,
-        budget: &'a mut RrsigBudget,
-    ) -> Self {
+    pub fn new(now: UnixTime, crypto: &'a dyn DnssecCrypto, budget: &'a mut RrsigBudget) -> Self {
         Self {
             now,
             crypto,
@@ -98,19 +94,19 @@ impl<'a> VerifyCtx<'a> {
 
 /// Metadata produced by verifying an RRset with a matching valid `RRSIG`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct VerifiedRrsetMeta {
+pub struct VerifiedRrsetMeta {
     /// Effective clamped TTL in seconds (RFC 4035 §5.3.3).
-    pub(crate) clamped_ttl: u32,
+    pub clamped_ttl: u32,
     /// Remaining lifetime in seconds until `rrsig.expiration` from `now`.
-    pub(crate) sig_remaining_secs: u32,
+    pub sig_remaining_secs: u32,
     /// Synthesizing wildcard owner name (`*.<closest_encloser>`) if the
     /// verified RRSIG had `labels < owner.dnssec_label_count()` (RFC 4035 §5.3.4).
-    pub(crate) wildcard_source: Option<Name>,
+    pub wildcard_source: Option<Name>,
 }
 
 /// Outcome of verifying an RRset against trusted zone `DNSKEY`s.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RrsigVerifyOutcome {
+pub enum RrsigVerifyOutcome {
     /// At least one RRSIG verified cryptographically within its validity window.
     Verified(VerifiedRrsetMeta),
     /// Verification failed closed with a structured [`BogusReason`].
@@ -119,19 +115,19 @@ pub(crate) enum RrsigVerifyOutcome {
 
 /// Authenticated `DNSKEY` RRset for a single signed zone.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct VerifiedDnskeySet {
+pub struct VerifiedDnskeySet {
     /// All valid non-revoked supported-algorithm zone-signing keys
     /// (`protocol == 3`, `ZONE` flag set, not revoked) present in the
     /// authenticated `DNSKEY` RRset.
-    pub(crate) keys: Vec<DnskeyRecord>,
+    pub keys: Vec<DnskeyRecord>,
     /// Verification metadata from the authenticating `RRSIG(DNSKEY)`.
-    pub(crate) meta: VerifiedRrsetMeta,
+    pub meta: VerifiedRrsetMeta,
 }
 
 /// Outcome of authenticating a zone's `DNSKEY` RRset against parent `DS`
 /// records or configured trust anchors.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DnskeyAuthOutcome {
+pub enum DnskeyAuthOutcome {
     /// `DNSKEY` RRset was cryptographically authenticated.
     Secure(VerifiedDnskeySet),
     /// All `DS` records / trust anchors used unsupported algorithms or digests
@@ -146,10 +142,7 @@ pub(crate) enum DnskeyAuthOutcome {
 ///
 /// Returns `Ok(remaining_secs)` when `inception <= expiration`,
 /// `inception <= now`, and `now <= expiration` in 32-bit serial arithmetic.
-pub(crate) fn check_rrsig_time_window(
-    rrsig: &RrsigRecord,
-    now: UnixTime,
-) -> Result<u32, BogusReason> {
+pub fn check_rrsig_time_window(rrsig: &RrsigRecord, now: UnixTime) -> Result<u32, BogusReason> {
     if now < UnixTime::UNIX_EPOCH {
         return Err(BogusReason::ClockBeforeUnixEpoch);
     }
@@ -215,19 +208,19 @@ fn push_candidate_rrsig<'a>(
 /// Identifies the RRset `(owner, class, rtype)` being verified against
 /// candidate `RRSIG` records.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RrsetTarget<'a> {
+pub struct RrsetTarget<'a> {
     /// Owner domain name of the RRset.
-    pub(crate) owner: &'a Name,
+    pub owner: &'a Name,
     /// DNS class of the RRset.
-    pub(crate) class: DnsClass,
+    pub class: DnsClass,
     /// Resource record type covered by the RRSIG.
-    pub(crate) rtype: RecordType,
+    pub rtype: RecordType,
 }
 
 /// Verify an RRset `(owner, class, rtype)` using candidate `RRSIG` records from
 /// `rrsig_records` and trusted zone `DNSKEY`s for `expected_zone`
 /// (RFC 4035 §§5.3.1–5.3.3, RFC 6672 §8, RFC 6840 §§5.4, 5.12).
-pub(crate) fn verify_rrset_signatures<'a, K>(
+pub fn verify_rrset_signatures<'a, K>(
     target: RrsetTarget<'_>,
     rrset: &[&Record],
     rrsig_records: &[Record],
@@ -453,7 +446,7 @@ where
 
 /// Authenticate a zone's `DNSKEY` RRset against an already-authenticated parent
 /// `DS` RRset (RFC 4035 §5.2, RFC 4509 §3, RFC 6840 §§5.2, 5.11, 6.2).
-pub(crate) fn verify_dnskey_rrset_against_ds<'a, I>(
+pub fn verify_dnskey_rrset_against_ds<'a, I>(
     zone: &Name,
     class: DnsClass,
     answer_records: &[Record],
@@ -475,7 +468,7 @@ where
 
 /// Authenticate a zone's `DNSKEY` RRset directly against configured
 /// [`TrustAnchor`]s (`DS` and/or `DNSKEY` anchors) at `(zone, class)`.
-pub(crate) fn verify_dnskey_rrset_against_trust_anchors(
+pub fn verify_dnskey_rrset_against_trust_anchors(
     zone: &Name,
     class: DnsClass,
     answer_records: &[Record],
