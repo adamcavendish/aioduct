@@ -79,6 +79,7 @@ dependencies = [
  "atomic-waker",
  "bytes",
  "http",
+ "http-body",
  "hyper",
  "libfuzzer-sys",
 ]

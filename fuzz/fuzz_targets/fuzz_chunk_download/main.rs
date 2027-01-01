@@ -1,12 +1,23 @@
 #![no_main]
+#![forbid(unsafe_code)]
+#![recursion_limit = "256"]
 
-use aioduct::__fuzz::chunk_download::{
+mod driver;
+mod invariants;
+mod machine_oracle;
+mod machine_state;
+mod oracle;
+mod runtime;
+mod types;
+
+use crate::driver::run_driver_download_scenario;
+use crate::invariants::{check_planning_and_header_invariants, check_validator_invariants};
+use crate::machine_state::run_machine_state_fuzz;
+use crate::oracle::{run_adversarial_download_scenario, run_oracle_download_scenario};
+use crate::types::{
     FuzzAdversarialScenario, FuzzBodyFault, FuzzDeliveryMode, FuzzDriverMode, FuzzDriverScenario,
     FuzzDriverServerMode, FuzzMachineScenario, FuzzOracleScenario, FuzzOracleServerMode,
     FuzzPartSizing, FuzzProbe, FuzzScriptedResponse, FuzzServerValidator, FuzzValidator,
-    check_planning_and_header_invariants, check_validator_invariants,
-    run_adversarial_download_scenario, run_driver_download_scenario, run_machine_state_fuzz,
-    run_oracle_download_scenario,
 };
 use arbitrary::Unstructured;
 use http::header::{

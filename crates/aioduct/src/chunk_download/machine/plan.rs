@@ -24,33 +24,33 @@ const DEFAULT_CONCURRENCY: usize = 4;
 
 /// Opaque identifier for a coordinator-issued HTTP request (probe or full-body `GET`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::chunk_download) struct RequestId(pub(super) u64);
+pub struct RequestId(pub(super) u64);
 
 /// Opaque identifier for a scheduled ranged logical part (`0, 1, 2, ...` in
 /// ascending byte-offset order).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(in crate::chunk_download) struct PartId(pub(super) u64);
+pub struct PartId(pub(super) u64);
 
 impl PartId {
     #[inline]
-    pub(in crate::chunk_download) const fn index(self) -> u64 {
+    pub const fn index(self) -> u64 {
         self.0
     }
 
     #[cfg(feature = "__fuzz")]
     #[inline]
-    pub(in crate::chunk_download) const fn from_raw(idx: u64) -> Self {
+    pub const fn from_raw(idx: u64) -> Self {
         Self(idx)
     }
 }
 
 /// Opaque identifier for a scheduled monotonic backoff timer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::chunk_download) struct TimerId(pub(super) u64);
+pub struct TimerId(pub(super) u64);
 
 /// Delivery mode selected by the caller's terminal download method.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::chunk_download) enum DeliveryMode {
+pub enum DeliveryMode {
     /// `download` / `download_into`: single contiguous caller-owned buffer.
     SingleBuffer,
     /// `download_chunks`: ordered `Vec<DownloadedChunk>` without upfront reassembly.
@@ -62,12 +62,12 @@ pub(in crate::chunk_download) enum DeliveryMode {
 /// Feature-independent content-coding decode capabilities snapshotted from the
 /// client's `AcceptEncoding` at the driver boundary.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::chunk_download) struct DecodeCapabilities {
-    pub(in crate::chunk_download) gzip: bool,
-    pub(in crate::chunk_download) deflate: bool,
-    pub(in crate::chunk_download) brotli: bool,
-    pub(in crate::chunk_download) zstd: bool,
-    pub(in crate::chunk_download) max_decoded_size: Option<u64>,
+pub struct DecodeCapabilities {
+    pub gzip: bool,
+    pub deflate: bool,
+    pub brotli: bool,
+    pub zstd: bool,
+    pub max_decoded_size: Option<u64>,
 }
 
 impl DecodeCapabilities {
@@ -106,9 +106,9 @@ impl DecodeCapabilities {
 /// Engine-level defaults snapshotted lazily after the first probe checkout so
 /// providers observe exactly one checkout per request.
 #[derive(Clone, Debug, Default)]
-pub(in crate::chunk_download) struct PolicySnapshot {
-    pub(in crate::chunk_download) decode: DecodeCapabilities,
-    pub(in crate::chunk_download) default_retry: Option<RetryConfig>,
+pub struct PolicySnapshot {
+    pub decode: DecodeCapabilities,
+    pub default_retry: Option<RetryConfig>,
 }
 
 /// Explicit side effect on the effective `RetryBudget`.
@@ -117,7 +117,7 @@ pub(in crate::chunk_download) struct PolicySnapshot {
 /// these effects synchronously and feed `RetryBudgetWithdrawn` back for
 /// [`Self::Withdraw`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::chunk_download) enum RetryBudgetEffect {
+pub enum RetryBudgetEffect {
     /// Attempt to withdraw one retry token; driver must report `granted`.
     Withdraw,
     /// Refund one previously withdrawn, unconsumed retry token on cancellation.
@@ -127,20 +127,20 @@ pub(in crate::chunk_download) enum RetryBudgetEffect {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::chunk_download) enum PartSizing {
+pub enum PartSizing {
     Chunks(usize),
     ChunkBytes(u64),
 }
 
 #[derive(Clone, Debug)]
-pub(in crate::chunk_download) struct DownloadConfig {
-    pub(in crate::chunk_download) probe: Probe,
-    pub(in crate::chunk_download) sizing: PartSizing,
-    pub(in crate::chunk_download) concurrency: Option<usize>,
-    pub(in crate::chunk_download) max_bytes: Option<u64>,
-    pub(in crate::chunk_download) validator: Validator,
-    pub(in crate::chunk_download) retry: Option<RetryConfig>,
-    pub(in crate::chunk_download) no_decompression: bool,
+pub struct DownloadConfig {
+    pub probe: Probe,
+    pub sizing: PartSizing,
+    pub concurrency: Option<usize>,
+    pub max_bytes: Option<u64>,
+    pub validator: Validator,
+    pub retry: Option<RetryConfig>,
+    pub no_decompression: bool,
 }
 
 impl Default for DownloadConfig {
@@ -158,7 +158,7 @@ impl Default for DownloadConfig {
 }
 
 impl DownloadConfig {
-    pub(in crate::chunk_download) fn validate(&self) -> Result<(), AioductError> {
+    pub fn validate(&self) -> Result<(), AioductError> {
         let field = match self.sizing {
             PartSizing::Chunks(0) => "chunks",
             PartSizing::ChunkBytes(0) => "chunk_bytes",
@@ -168,7 +168,7 @@ impl DownloadConfig {
         Err(AioductError::ZeroLimit { field })
     }
 
-    pub(in crate::chunk_download) fn effective_concurrency(&self) -> usize {
+    pub fn effective_concurrency(&self) -> usize {
         self.concurrency.unwrap_or(match self.sizing {
             PartSizing::Chunks(n) => n,
             PartSizing::ChunkBytes(_) => DEFAULT_CONCURRENCY,
@@ -177,7 +177,7 @@ impl DownloadConfig {
 
     /// Inclusive end offset for the initial `Probe::Get` `Range: bytes=0-{end}`
     /// header.
-    pub(in crate::chunk_download) fn probe_get_end(&self) -> u64 {
+    pub fn probe_get_end(&self) -> u64 {
         match self.sizing {
             PartSizing::Chunks(_) => 0,
             PartSizing::ChunkBytes(size) => {
@@ -194,11 +194,11 @@ impl DownloadConfig {
 
 /// Request options passed to `DownloadTransport::send_get`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct GetOptions {
-    pub(in crate::chunk_download) range: Option<HeaderValue>,
-    pub(in crate::chunk_download) if_range: Option<HeaderValue>,
-    pub(in crate::chunk_download) no_decompression: bool,
-    pub(in crate::chunk_download) max_bytes: Option<u64>,
+pub struct GetOptions {
+    pub range: Option<HeaderValue>,
+    pub if_range: Option<HeaderValue>,
+    pub no_decompression: bool,
+    pub max_bytes: Option<u64>,
 }
 
 /// Policy for a `206` part that omits `Content-Encoding` (RFC 9110 §15.3.7).
@@ -208,7 +208,7 @@ pub(crate) struct GetOptions {
 //# beyond those required because the client already has a prior response
 //# containing those header fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::chunk_download) enum OmittedEncodingPolicy {
+pub enum OmittedEncodingPolicy {
     /// Prior probe already established `Content-Encoding` and `If-Range` was
     /// sent, so an omitted `Content-Encoding` on a `206` inherits the probe's
     /// encoding list.
@@ -230,7 +230,7 @@ impl OmittedEncodingPolicy {
 /// How `PartStreamMachine` should react when a `206` part carries a decodable
 /// `Content-Encoding` while no encoding was established by the probe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::chunk_download) enum EncodedPartPolicy {
+pub enum EncodedPartPolicy {
     /// Stream raw encoded bytes into the part writer (used when reassembling
     /// into memory for post-assembly decompression or when decompression is
     /// disabled).
@@ -243,7 +243,7 @@ pub(in crate::chunk_download) enum EncodedPartPolicy {
 /// Outcome of probing a target URL with `HEAD` to choose between parallel
 /// byte-range requests and a single-`GET` fallback.
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::chunk_download) enum HeadProbe {
+pub enum HeadProbe {
     /// Target advertised `Accept-Ranges: bytes` with a positive `Content-Length`
     /// and a qualifying validator.
     Ranged {
@@ -276,7 +276,7 @@ pub(in crate::chunk_download) enum HeadProbe {
 //#
 //# to advise the client not to attempt a range request on the same
 //# request path.  The range unit "none" is reserved for this purpose.
-pub(in crate::chunk_download) fn accept_ranges_supports_bytes(headers: &HeaderMap) -> bool {
+pub fn accept_ranges_supports_bytes(headers: &HeaderMap) -> bool {
     let mut has_bytes = false;
     for token in headers
         .get_all(ACCEPT_RANGES)
@@ -305,7 +305,7 @@ pub(in crate::chunk_download) fn accept_ranges_supports_bytes(headers: &HeaderMa
 /// missing `Accept-Ranges: bytes` or `none` (RFC 9110 §14.3), missing/zero/
 /// conflicting `Content-Length` (RFC 9110 §8.6), or missing qualifying strong
 /// validator (RFC 9110 §§8.8.1, 13.1.5, 15.3.7.3) falls back to a single `GET`.
-pub(in crate::chunk_download) fn classify_head_probe(
+pub fn classify_head_probe(
     status: StatusCode,
     headers: &HeaderMap,
     validator_policy: Validator,
@@ -351,7 +351,7 @@ pub(in crate::chunk_download) fn classify_head_probe(
 /// Inclusive byte range `[start, end]` requested for a single chunk within a
 /// representation of known size `total`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::chunk_download) struct ExpectedChunkRange {
+pub struct ExpectedChunkRange {
     start: u64,
     end: u64,
     total: u64,
@@ -361,11 +361,7 @@ impl ExpectedChunkRange {
     //= references/rfc/rfc9110.txt#section-14.1.1
     //# An int-range is invalid if the last-pos value is present and less
     //# than the first-pos.
-    pub(in crate::chunk_download) fn new(
-        start: u64,
-        end: u64,
-        total: u64,
-    ) -> Result<Self, AioductError> {
+    pub fn new(start: u64, end: u64, total: u64) -> Result<Self, AioductError> {
         if start > end || end >= total {
             return Err(AioductError::ChunkDownload(
                 ChunkDownloadError::InvalidRange { start, end, total },
@@ -374,15 +370,15 @@ impl ExpectedChunkRange {
         Ok(Self { start, end, total })
     }
 
-    pub(in crate::chunk_download) fn start(self) -> u64 {
+    pub fn start(self) -> u64 {
         self.start
     }
 
-    pub(in crate::chunk_download) fn end(self) -> u64 {
+    pub fn end(self) -> u64 {
         self.end
     }
 
-    pub(in crate::chunk_download) fn total(self) -> u64 {
+    pub fn total(self) -> u64 {
         self.total
     }
 
@@ -392,7 +388,8 @@ impl ExpectedChunkRange {
     //# limit to the length of content, recipients MUST anticipate
     //# potentially large decimal numerals and prevent parsing errors due to
     //# integer conversion overflows.
-    pub(in crate::chunk_download) fn len(self) -> u64 {
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(self) -> u64 {
         // `new` guarantees `start <= end < total <= u64::MAX`, so `end - start + 1`
         // cannot overflow `u64` and is always at least 1.
         (self.end - self.start) + 1
@@ -408,7 +405,7 @@ impl ExpectedChunkRange {
     //# A
     //# client that cannot process a "multipart/byteranges" response MUST NOT
     //# generate a request that asks for multiple ranges.
-    pub(in crate::chunk_download) fn range_header_value(self) -> Result<HeaderValue, AioductError> {
+    pub fn range_header_value(self) -> Result<HeaderValue, AioductError> {
         HeaderValue::from_str(&format!("bytes={}-{}", self.start, self.end))
             .map_err(|e| AioductError::InvalidHeader(format!("invalid Range header: {e}")))
     }
@@ -416,7 +413,7 @@ impl ExpectedChunkRange {
 
 /// Lazy iterator yielding logical byte ranges for a download.
 #[derive(Clone, Copy, Debug)]
-pub(in crate::chunk_download) struct RangePlanIter {
+pub struct RangePlanIter {
     total: u64,
     count: u64,
     step: u64,
@@ -425,7 +422,7 @@ pub(in crate::chunk_download) struct RangePlanIter {
 
 impl RangePlanIter {
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(in crate::chunk_download) fn remaining(&self) -> u64 {
+    pub fn remaining(&self) -> u64 {
         self.count.saturating_sub(self.next)
     }
 }
@@ -457,7 +454,7 @@ impl Iterator for RangePlanIter {
 
 /// Yield logical parts on demand. A GET probe is a prefix of the first
 /// part, so both probe methods use the same boundaries and retry units.
-pub(in crate::chunk_download) fn plan_ranges(total: u64, sizing: PartSizing) -> RangePlanIter {
+pub fn plan_ranges(total: u64, sizing: PartSizing) -> RangePlanIter {
     let (count, step) = match sizing {
         PartSizing::Chunks(n) => {
             let count = (n as u64).min(total);
@@ -505,11 +502,11 @@ impl RangeQueue {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(in crate::chunk_download) struct ParsedSinglePart206 {
-    pub(in crate::chunk_download) first: u64,
-    pub(in crate::chunk_download) last: u64,
-    pub(in crate::chunk_download) len: u64,
-    pub(in crate::chunk_download) complete_length: Option<u64>,
+pub struct ParsedSinglePart206 {
+    pub first: u64,
+    pub last: u64,
+    pub len: u64,
+    pub complete_length: Option<u64>,
 }
 
 //= references/rfc/rfc9110.txt#section-15.3.7
@@ -605,7 +602,7 @@ fn validate_single_part_content_length(
 
 /// Validate headers of an initial `Probe::Get` `206 Partial Content` response
 /// against the requested inclusive prefix `[0, probe_end]`.
-pub(in crate::chunk_download) fn validate_probe_get_headers(
+pub fn validate_probe_get_headers(
     headers: &HeaderMap,
     probe_end: u64,
 ) -> Result<ParsedSinglePart206, AioductError> {
@@ -625,10 +622,10 @@ pub(in crate::chunk_download) fn validate_probe_get_headers(
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(in crate::chunk_download) struct ValidatedPartHeaders {
-    pub(in crate::chunk_download) last: u64,
-    pub(in crate::chunk_download) len: u64,
-    pub(in crate::chunk_download) encodings: Vec<String>,
+pub struct ValidatedPartHeaders {
+    pub last: u64,
+    pub len: u64,
+    pub encodings: Vec<String>,
 }
 
 /// Validate headers of a single-part `206 Partial Content` chunk response
@@ -639,7 +636,7 @@ pub(in crate::chunk_download) struct ValidatedPartHeaders {
 /// subrange (`first == expected.start && expected.start <= last <= expected.end`),
 /// returning the validated end offset, exact byte length, and normalized
 /// `Content-Encoding` list.
-pub(in crate::chunk_download) fn validate_part_headers(
+pub fn validate_part_headers(
     headers: &HeaderMap,
     expected: ExpectedChunkRange,
     validator: &SelectedValidator,
@@ -694,7 +691,7 @@ pub(super) fn is_complete_representation_status(status: StatusCode) -> bool {
 
 /// Reconcile a `206` part's `Content-Encoding` list against the expected
 /// representation encodings (RFC 9110 §§8.4, 15.3.7).
-pub(in crate::chunk_download) fn reconcile_part_encodings(
+pub fn reconcile_part_encodings(
     agreed: &mut Option<Vec<String>>,
     observed: Vec<String>,
     policy: OmittedEncodingPolicy,
@@ -719,7 +716,7 @@ pub(in crate::chunk_download) fn reconcile_part_encodings(
     }
 }
 
-pub(in crate::chunk_download) fn check_ranged_max_bytes(
+pub fn check_ranged_max_bytes(
     total_size: u64,
     max_bytes: Option<u64>,
     probe_url: &Uri,

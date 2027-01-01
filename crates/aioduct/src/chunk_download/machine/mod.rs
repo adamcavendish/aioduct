@@ -18,27 +18,28 @@
 //!   retries, and final decompression dispatch.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 mod coordinator;
 mod part_stream;
 mod plan;
 
-pub(super) use coordinator::{
+pub use coordinator::{
     BodyStreamOutcome, ChunkDownloadCoordinator, CoordinatorAction, CoordinatorEvent,
     DownloadCompletion,
 };
 #[cfg(feature = "__fuzz")]
-pub(super) use part_stream::RangedPhaseConfig;
-pub(super) use part_stream::{
+pub use part_stream::RangedPhaseConfig;
+pub use part_stream::{
     FrameDisposition, PartAction, PartFinish, PartStreamMachine, RangedPartSpec,
 };
-pub(crate) use plan::GetOptions;
-pub(super) use plan::{
+pub use plan::GetOptions;
+pub use plan::{
     DecodeCapabilities, DeliveryMode, DownloadConfig, ExpectedChunkRange, PartId, PartSizing,
     PolicySnapshot, RequestId, RetryBudgetEffect,
 };
 #[cfg(feature = "__fuzz")]
-pub(super) use plan::{
+pub use plan::{
     EncodedPartPolicy, HeadProbe, OmittedEncodingPolicy, accept_ranges_supports_bytes,
     classify_head_probe, plan_ranges, reconcile_part_encodings, validate_part_headers,
     validate_probe_get_headers,

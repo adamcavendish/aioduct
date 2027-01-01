@@ -219,7 +219,7 @@ pin_project! {
     /// `R`, waiting in bounded segments of at most [`MAX_SLEEP_SEGMENT`] when
     /// the target lies beyond the segment cap or outside host `Instant` range.
     #[must_use = "futures do nothing unless you `.await` or poll them"]
-    pub(crate) struct SleepUntilMono<R: RuntimeCompletion> {
+    pub struct SleepUntilMono<R: RuntimeCompletion> {
         timeline: Timeline,
         end: MonoTime,
         #[pin]

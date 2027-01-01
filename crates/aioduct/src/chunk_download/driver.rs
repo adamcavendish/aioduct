@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
+
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -61,7 +63,7 @@ impl PolicyCache {
 pin_project_lite::pin_project! {
     /// Response body wrapper that retains a checked-out [`ChunkEngineProvider::Lease`]
     /// until the body reaches end-of-stream, encounters an error, or is dropped.
-    pub(crate) struct LeasedBody<B, L> {
+    pub struct LeasedBody<B, L> {
         #[pin]
         body: B,
         lease: Option<L>,
@@ -70,7 +72,7 @@ pin_project_lite::pin_project! {
 
 impl<B, L> LeasedBody<B, L> {
     #[cfg_attr(not(feature = "__fuzz"), allow(dead_code))]
-    pub(super) fn new(body: B, lease: L) -> Self {
+    pub fn new(body: B, lease: L) -> Self {
         Self {
             body,
             lease: Some(lease),
@@ -170,7 +172,7 @@ type LocalRequestFut<'a, L> = Pin<
     >,
 >;
 
-pub(crate) struct EngineTransport<R, C, O, M: ExecutionMode, P> {
+pub struct EngineTransport<R, C, O, M: ExecutionMode, P> {
     provider: P,
     policy: PolicyCache,
     timeline: OnceLock<Timeline>,
@@ -183,7 +185,7 @@ where
     P: ChunkEngineProvider<R, C, O, M>,
 {
     #[cfg_attr(not(feature = "__fuzz"), allow(dead_code))]
-    pub(super) fn new(provider: P) -> Self {
+    pub fn new(provider: P) -> Self {
         Self {
             provider,
             policy: PolicyCache::default(),
@@ -192,7 +194,7 @@ where
         }
     }
 
-    pub(super) fn checkout(&self) -> Result<P::Lease, AioductError> {
+    pub fn checkout(&self) -> Result<P::Lease, AioductError> {
         let lease = self.provider.checkout()?;
         self.policy.record_from_engine(&lease);
         Ok(lease)
@@ -250,7 +252,7 @@ where
 }
 
 /// Mode-specific boxing hooks for [`EngineTransport`]'s [`DownloadTransport`] impl.
-pub(crate) trait ChunkDriverMode<R, C, O, P>: ExecutionMode
+pub trait ChunkDriverMode<R, C, O, P>: ExecutionMode
 where
     R: RuntimeCompletion,
     O: Observer,

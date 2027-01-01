@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![cfg_attr(feature = "__fuzz", allow(missing_docs))]
 
 use std::future::Future;
 use std::marker::PhantomData;
@@ -1268,7 +1269,7 @@ where
     })
 }
 
-pub(super) async fn run_download_chunks_send<R, T>(
+pub async fn run_download_chunks_send<R, T>(
     transport: Arc<T>,
     url: String,
     config: DownloadConfig,
@@ -1292,7 +1293,7 @@ where
     .await
 }
 
-pub(super) async fn run_download_chunks_local<T>(
+pub async fn run_download_chunks_local<T>(
     transport: &T,
     url: &str,
     config: &DownloadConfig,
@@ -1311,7 +1312,7 @@ where
     .await
 }
 
-pub(super) async fn run_download_to_sink_send<R, T, S>(
+pub async fn run_download_to_sink_send<R, T, S>(
     transport: Arc<T>,
     url: String,
     config: DownloadConfig,
@@ -1337,7 +1338,7 @@ where
     .await
 }
 
-pub(super) async fn run_download_to_sink_local<T, S>(
+pub async fn run_download_to_sink_local<T, S>(
     transport: &T,
     url: &str,
     config: &DownloadConfig,
