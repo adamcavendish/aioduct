@@ -223,3 +223,338 @@ async fn mismatched_local_socket_family_returns_addr_not_available() {
         assert!(client.pool_stats().hosts.is_empty());
     }
 }
+
+#[test]
+fn tokio_shared_h3_builds_outside_runtime_attaches_lazily_and_handles_concurrent_dials() {
+    use aioduct::tls::Certificate;
+    use aioduct_test_server::h3::h3_server_with;
+    use aioduct_test_server::peer_runtime as peers;
+    use aioduct_test_server::tls::tls_server_with;
+    use http::header::ALT_SVC;
+    use http::{Response, StatusCode, Version};
+    use http_body_util::Full;
+    use std::convert::Infallible;
+
+    assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "test must run outside any Tokio runtime context"
+    );
+
+    let ((h3_addr, h3_cert, h3_counter), (tcp_addr, tcp_cert, tcp_counter)) =
+        peers().block_on(async {
+            let h3 = h3_server_with(|req, _| {
+                (
+                    StatusCode::OK,
+                    Bytes::from(format!("lazy-tokio-h3:{}", req.uri().path())),
+                )
+            })
+            .await;
+            let alt_header = format!("h3=\":{}\"; ma=60", h3.0.port());
+            let tcp = tls_server_with(&[b"h2", b"http/1.1"], move |_req| {
+                let alt_header = alt_header.clone();
+                async move {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(ALT_SVC, alt_header)
+                            .body(Full::new(Bytes::from_static(b"lazy-tokio-tcp")))
+                            .unwrap(),
+                    )
+                }
+            })
+            .await;
+            (h3, tcp)
+        });
+
+    // Convenience constructors succeed outside Tokio.
+    let _ = aioduct::TokioClient::with_http3().unwrap();
+    let _ = aioduct::TokioClient::with_alt_svc_h3().unwrap();
+
+    // Unavailable explicit local address still fails eagerly at `.build()` outside Tokio.
+    let bad_local = "192.0.2.247".parse::<IpAddr>().unwrap();
+    if let Err(expected) = std::net::UdpSocket::bind((bad_local, 0)) {
+        let err = aioduct::TokioClient::builder()
+            .http3(true)
+            .local_address(bad_local)
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(err, aioduct::AioductError::Io(ref io_err) if io_err.kind() == expected.kind()),
+            "expected eager bind failure outside Tokio, got {err:?}"
+        );
+    }
+
+    // Build shared H3 and Alt-Svc H3 clients completely outside any Tokio runtime.
+    let h3_client = aioduct::TokioClient::builder()
+        .add_root_certificates(&[Certificate::from_der(h3_cert.to_vec())])
+        .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .http3(true)
+        .http3_config(super::loopback_quic_config())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let alt_client = aioduct::TokioClient::builder()
+        .add_root_certificates(&[
+            Certificate::from_der(h3_cert.to_vec()),
+            Certificate::from_der(tcp_cert.to_vec()),
+        ])
+        .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .alt_svc_h3(true)
+        .http3_config(super::loopback_quic_config())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // Race 6 concurrent first dials across worker threads to exercise
+    // single-flight lazy attachment on a fresh multi-thread Tokio runtime.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async move {
+        let mut tasks = Vec::new();
+        for i in 0..6 {
+            let client = h3_client.clone();
+            let url = format!("https://localhost:{}/race/{i}", h3_addr.port());
+            tasks.push(tokio::spawn(async move {
+                let resp = client.get(&url).unwrap().send().await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                assert_eq!(resp.version(), Version::HTTP_3);
+                (i, resp.text().await.unwrap())
+            }));
+        }
+        for handle in tasks {
+            let (i, body) = handle.await.unwrap();
+            assert_eq!(body, format!("lazy-tokio-h3:/race/{i}"));
+        }
+        assert_eq!(h3_counter.requests(), 6);
+
+        // Alt-Svc client built outside Tokio upgrades from H2 to H3 on demand.
+        let base = format!("https://localhost:{}", tcp_addr.port());
+        let first = alt_client
+            .get(&format!("{base}/seed"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(first.version(), Version::HTTP_2);
+        assert_eq!(first.text().await.unwrap(), "lazy-tokio-tcp");
+
+        let upgraded = alt_client
+            .get(&format!("{base}/upgraded"))
+            .unwrap()
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upgraded.version(), Version::HTTP_3);
+        assert_eq!(upgraded.text().await.unwrap(), "lazy-tokio-h3:/upgraded");
+        assert_eq!(tcp_counter.requests(), 1);
+    });
+}
+
+#[cfg(feature = "blocking")]
+#[test]
+fn blocking_tokio_client_http3_reuses_quic_connection_and_alt_svc_upgrades() {
+    use aioduct::tls::Certificate;
+    use aioduct_test_server::ConnectionCounter;
+    use aioduct_test_server::h3::ServerConnection as H3ServerConnection;
+    use aioduct_test_server::h3::quic::{
+        Endpoint, EndpointConfig, QuicServerConfig, ServerConfig, TokioServerRuntime,
+        TransportConfig,
+    };
+    use aioduct_test_server::peer_runtime as peers;
+    use aioduct_test_server::tls::{crypto_provider, generate_self_signed, tls_server_with};
+    use http::header::ALT_SVC;
+    use http::{Response, StatusCode, Version};
+    use http_body_util::Full;
+    use std::convert::Infallible;
+    use std::sync::Arc;
+
+    assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "BlockingTokioClient HTTP/3 test must run outside any Tokio runtime context"
+    );
+
+    let ((h3_addr, h3_cert, h3_counter), (tcp_addr, tcp_cert, tcp_counter)) =
+        peers().block_on(async {
+            install_crypto_provider();
+            let cert = generate_self_signed(&["localhost", "coal-b.example"]);
+            let h3_cert = cert.cert_der.clone();
+            let mut tls_cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.cert_der], cert.key_der)
+                .unwrap();
+            tls_cfg.alpn_protocols = vec![b"h3".to_vec()];
+            tls_cfg.max_early_data_size = 0;
+
+            let mut transport = TransportConfig::default();
+            transport.initial_rtt(Duration::from_millis(10));
+            let mut server_cfg =
+                ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls_cfg).unwrap()));
+            server_cfg.transport_config(Arc::new(transport));
+
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let endpoint = Endpoint::new(
+                EndpointConfig::default(),
+                Some(server_cfg),
+                socket,
+                Arc::new(TokioServerRuntime),
+            )
+            .unwrap();
+            let h3_addr = endpoint.local_addr().unwrap();
+            let h3_counter = ConnectionCounter::new();
+            let counter_srv = h3_counter.clone();
+            tokio::spawn(async move {
+                while let Some(incoming) = endpoint.accept().await {
+                    let counter_srv = counter_srv.clone();
+                    counter_srv.inc_connections();
+                    tokio::spawn(async move {
+                        let Ok(conn) = incoming.await else { return };
+                        let Ok(mut h3_conn) = H3ServerConnection::new(conn).await else {
+                            return;
+                        };
+                        while let Ok(Some(resolver)) = h3_conn.accept().await {
+                            let counter_srv = counter_srv.clone();
+                            counter_srv.inc_requests();
+                            tokio::spawn(async move {
+                                let Ok((req, mut stream)) = resolver.resolve_request().await else {
+                                    return;
+                                };
+                                while let Some(_chunk) = stream.recv_data().await.unwrap_or(None) {}
+                                let host = req.uri().host().unwrap_or_default().to_owned();
+                                let reply = format!("blocking-tokio-h3:{host}{}", req.uri().path());
+                                let _ = stream
+                                    .send_response(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(())
+                                            .unwrap(),
+                                    )
+                                    .await;
+                                let _ = stream.send_data(Bytes::from(reply)).await;
+                                let _ = stream.finish().await;
+                            });
+                        }
+                    });
+                }
+            });
+
+            let alt_header = format!("h3=\":{}\"; ma=60", h3_addr.port());
+            let tcp = tls_server_with(&[b"h2", b"http/1.1"], move |_req| {
+                let alt_header = alt_header.clone();
+                async move {
+                    Ok::<_, Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header(ALT_SVC, alt_header)
+                            .body(Full::new(Bytes::from_static(b"blocking-tokio-tcp")))
+                            .unwrap(),
+                    )
+                }
+            })
+            .await;
+
+            ((h3_addr, h3_cert, h3_counter), tcp)
+        });
+
+    // 1. Direct shared HTTP/3 BlockingTokioClient built outside Tokio reuses
+    //    one QUIC connection across sequential and SAN-coalesced requests.
+    let inner = aioduct::TokioClient::builder()
+        .add_root_certificates(&[Certificate::from_der(h3_cert.to_vec())])
+        .resolver(move |_: aioduct::ResolveRequest| async move { Ok(vec![h3_addr]) })
+        .http3(true)
+        .http3_config(super::loopback_quic_config())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let client = aioduct::BlockingTokioClient::new(inner).unwrap();
+
+    let r1 = client
+        .get(&format!("https://localhost:{}/one", h3_addr.port()))
+        .unwrap()
+        .send()
+        .unwrap();
+    assert_eq!(r1.version(), Version::HTTP_3);
+    assert_eq!(r1.text().unwrap(), "blocking-tokio-h3:localhost/one");
+
+    let r2 = client
+        .get(&format!("https://localhost:{}/two", h3_addr.port()))
+        .unwrap()
+        .send()
+        .unwrap();
+    assert_eq!(r2.version(), Version::HTTP_3);
+    assert_eq!(r2.text().unwrap(), "blocking-tokio-h3:localhost/two");
+
+    let r3 = client
+        .get(&format!("https://coal-b.example:{}/alias", h3_addr.port()))
+        .unwrap()
+        .send()
+        .unwrap();
+    assert_eq!(r3.version(), Version::HTTP_3);
+    assert_eq!(r3.text().unwrap(), "blocking-tokio-h3:coal-b.example/alias");
+    assert_eq!(h3_counter.connections(), 1);
+    assert_eq!(h3_counter.requests(), 3);
+    assert_eq!(client.inner().pool_stats().checkout_coalesced_hits, 1);
+
+    // 2. Alt-Svc BlockingTokioClient built outside Tokio upgrades H2 -> H3.
+    let alt_inner = aioduct::TokioClient::builder()
+        .add_root_certificates(&[
+            Certificate::from_der(h3_cert.to_vec()),
+            Certificate::from_der(tcp_cert.to_vec()),
+        ])
+        .alt_svc_h3(true)
+        .http3_config(super::loopback_quic_config())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let alt_client = aioduct::BlockingTokioClient::new(alt_inner).unwrap();
+    let base = format!("https://localhost:{}", tcp_addr.port());
+
+    let s1 = alt_client
+        .get(&format!("{base}/seed"))
+        .unwrap()
+        .send()
+        .unwrap();
+    assert_eq!(s1.version(), Version::HTTP_2);
+    assert_eq!(s1.text().unwrap(), "blocking-tokio-tcp");
+
+    let s2 = alt_client
+        .get(&format!("{base}/upgraded"))
+        .unwrap()
+        .send()
+        .unwrap();
+    assert_eq!(s2.version(), Version::HTTP_3);
+    assert_eq!(s2.text().unwrap(), "blocking-tokio-h3:localhost/upgraded");
+    assert_eq!(tcp_counter.requests(), 1);
+
+    // 3. Exclusive (capped) BlockingTokioClient built outside Tokio reuses QUIC cleanly.
+    let before_conns = h3_counter.connections();
+    let capped_inner = aioduct::TokioClient::builder()
+        .add_root_certificates(&[Certificate::from_der(h3_cert.to_vec())])
+        .resolve("localhost", h3_addr)
+        .pool_max_connections_per_key(1)
+        .http3(true)
+        .http3_config(super::loopback_quic_config())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let capped = aioduct::BlockingTokioClient::new(capped_inner).unwrap();
+
+    for path in ["/cap1", "/cap2"] {
+        let resp = capped
+            .get(&format!("https://localhost:{}{path}", h3_addr.port()))
+            .unwrap()
+            .send()
+            .unwrap();
+        assert_eq!(resp.version(), Version::HTTP_3);
+        assert_eq!(
+            resp.text().unwrap(),
+            format!("blocking-tokio-h3:localhost{path}")
+        );
+    }
+    assert_eq!(h3_counter.connections(), before_conns + 1);
+}

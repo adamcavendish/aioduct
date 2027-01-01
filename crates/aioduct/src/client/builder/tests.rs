@@ -643,10 +643,22 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
         any(feature = "tokio", feature = "smol")
     ))]
     {
-        fn check_h3_wiring<R: crate::runtime::RuntimePoll>(
-            run_in_context: impl FnOnce(Box<dyn FnOnce()>),
-        ) {
+        fn check_h3_wiring<R: crate::runtime::RuntimePoll>() {
             let tls = crate::tls::RustlsConnector::with_webpki_roots();
+
+            // Shared HTTP/3 endpoint builds cleanly outside any active runtime
+            // (eager OS UDP bind + lazy reactor attachment on first dial).
+            let h3_shared = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .tls(tls.clone())
+            .http3(true)
+            .http3_config(crate::http3::Http3Config::new().stream_receive_window(64 * 1024))
+            .build()
+            .expect("shared http3 build outside runtime");
+            assert!(h3_shared.inner.h3_endpoint.is_some());
+            assert!(h3_shared.inner.core.h3_enabled);
+            assert!(h3_shared.inner.core.prefer_h3);
 
             // http3(true) with custom Http3Config + finite pool (no OS UDP bind).
             let h3_preferred =
@@ -739,24 +751,23 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
             assert!(!h3_off.inner.core.prefer_h3);
 
             // Shared endpoint path exercises h3_udp_socket_factory and propagates
-            // Endpoints::new_with / M::build_h3_endpoint errors out of build_inner.
+            // Endpoints::new_with / M::build_h3_endpoint errors out of build_inner
+            // even outside any active async runtime.
             let factory = Arc::new(FailingH3SocketFactory::new());
             let factory_ref = Arc::clone(&factory);
-            run_in_context(Box::new(move || {
-                let err = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
-                    NoopSendConnector,
-                )
-                .tls(tls)
-                .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
-                .h3_udp_socket_factory(factory_ref)
-                .http3(true)
-                .build()
-                .expect_err("failing H3 UDP socket factory must propagate error");
-                assert!(
-                    matches!(err, AioductError::Io(ref io_err) if io_err.kind() == io::ErrorKind::PermissionDenied),
-                    "expected PermissionDenied Io error from custom H3 socket factory, got {err:?}"
-                );
-            }));
+            let err = HttpEngineBuilder::<R, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .tls(tls)
+            .local_address(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            .h3_udp_socket_factory(factory_ref)
+            .http3(true)
+            .build()
+            .expect_err("failing H3 UDP socket factory must propagate error");
+            assert!(
+                matches!(err, AioductError::Io(ref io_err) if io_err.kind() == io::ErrorKind::PermissionDenied),
+                "expected PermissionDenied Io error from custom H3 socket factory, got {err:?}"
+            );
             assert_eq!(
                 *factory.observed_locals.lock().expect("factory mutex"),
                 vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
@@ -764,16 +775,24 @@ fn build_inner_enforces_mode_invariants_for_coalescing_unix_socket_and_h3() {
         }
 
         #[cfg(feature = "tokio")]
-        check_h3_wiring::<crate::runtime::TokioRuntime>(|f| {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .expect("current-thread tokio runtime");
-            let _guard = rt.enter();
-            f();
-        });
+        {
+            assert!(
+                tokio::runtime::Handle::try_current().is_err(),
+                "Tokio H3 builder test must run outside any Tokio runtime"
+            );
+            check_h3_wiring::<crate::runtime::TokioRuntime>();
+            let tokio_h3 = crate::TokioClient::with_http3()
+                .expect("TokioClient::with_http3 must succeed outside Tokio runtime");
+            assert!(tokio_h3.inner.h3_endpoint.is_some());
+            assert!(tokio_h3.inner.core.prefer_h3);
+            let tokio_alt = crate::TokioClient::with_alt_svc_h3()
+                .expect("TokioClient::with_alt_svc_h3 must succeed outside Tokio runtime");
+            assert!(tokio_alt.inner.h3_endpoint.is_some());
+            assert!(!tokio_alt.inner.core.prefer_h3);
+        }
 
         #[cfg(feature = "smol")]
-        check_h3_wiring::<crate::runtime::SmolRuntime>(|f| f());
+        check_h3_wiring::<crate::runtime::SmolRuntime>();
 
         #[cfg(feature = "compio")]
         {

@@ -40,10 +40,12 @@ The supported built-in HTTP/3 setups cover all three native async runtimes —
 (`tokio::net::UdpSocket` on `TokioRuntime`, `async-io` on `SmolRuntime` and
 custom `RuntimePoll` runtimes, and native completion-based
 `compio_net::UdpSocket` on `CompioRuntime`) with zero ambient runtime sniffing.
-On `CompioClient`, shared UDP sockets bind and validate eagerly in `.build()`
-and attach lazily on the first dial inside the active Compio runtime, so
-clients can be constructed outside `compio_runtime::Runtime::block_on` and
-wrapped directly in `BlockingCompioClient`.
+On both `TokioClient` and `CompioClient`, shared OS UDP sockets bind and
+validate eagerly in `.build()` and attach lazily on the first dial inside the
+active runtime, so HTTP/3 clients can be constructed outside an async runtime
+context across all three native runtimes (`tokio`, `smol`, and `compio`) and
+wrapped directly in `BlockingTokioClient`, `BlockingSmolClient`, or
+`BlockingCompioClient`.
 
 ## Endpoint selection
 
@@ -765,11 +767,13 @@ and cannot be repeated after cleanup.
 - **QUIC runtime** — Native clients drive `quinn-proto` directly using the
   configured runtime clock, timers, and task spawner (`TokioRuntime` uses
   `tokio::net::UdpSocket`, `SmolRuntime` and custom `RuntimePoll` runtimes use
-  `async-io`, and `CompioRuntime` uses native `compio_net::UdpSocket`). Shared
-  Tokio endpoints still require an active Tokio runtime context at build time;
-  `CompioClient` validates and binds its OS UDP socket eagerly in `.build()`
-  and attaches it lazily on the first dial inside the active Compio runtime
-  (including `BlockingCompioClient`). Both `SendMode` and `LocalMode` support
-  cross-origin HTTP/3 connection coalescing. Forwarded HTTP/3 requests require a
-  configured QUIC endpoint on either mode.
+  `async-io`, and `CompioRuntime` uses native `compio_net::UdpSocket`). Both
+  `TokioClient` and `CompioClient` validate and bind shared OS UDP sockets
+  eagerly in `.build()` and attach them lazily on the first dial inside an
+  active runtime (including `BlockingTokioClient` and `BlockingCompioClient`);
+  custom `H3UdpSocketFactory` implementations that call
+  `wrap_h3_udp_socket::<TokioRuntime>` inside `bind_shared` still require an
+  active Tokio runtime when `bind_shared` runs. Both `SendMode` and `LocalMode`
+  support cross-origin HTTP/3 connection coalescing. Forwarded HTTP/3 requests
+  require a configured QUIC endpoint on either mode.
 - **rustls required today** — future TLS backend work may change the available combinations, but current HTTP/3 support composes with rustls provider features.

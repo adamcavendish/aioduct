@@ -523,9 +523,9 @@ mod transport_impl {
             }
         }
 
-        fn families(&self) -> (bool, bool) {
+        pub(crate) fn families(&self) -> (bool, bool) {
             match self {
-                Self::Shared(shared) => (shared.ipv4.is_some(), shared.ipv6.is_some()),
+                Self::Shared(shared) => (shared.has_ipv4, shared.has_ipv6),
                 Self::Exclusive(config) => (
                     config.local.is_none_or(|ip| ip.is_ipv4()),
                     config.local.is_none_or(|ip| ip.is_ipv6()),
@@ -577,7 +577,9 @@ mod transport_impl {
                     sni_enabled,
                 }))
             } else {
-                runtime.ensure_spawn_context()?;
+                // Eagerly bind and validate OS / factory UDP sockets without
+                // requiring an active Tokio runtime context; reactor wrapping
+                // and `EndpointDriver` spawning happen lazily on the first dial.
                 Ok(Self::Shared(Arc::new(SharedEndpoints::bind_with_factory(
                     runtime,
                     &client,
@@ -1426,38 +1428,113 @@ mod transport_impl {
 
         #[cfg(feature = "tokio")]
         #[test]
-        fn tokio_runtime_builds_exclusive_outside_tokio_and_rejects_shared_without_panic() {
+        fn tokio_runtime_shared_endpoints_bind_eagerly_and_attach_lazily_outside_tokio() {
             assert!(
                 tokio::runtime::Handle::try_current().is_err(),
                 "test must run outside any Tokio runtime context"
             );
-            let _runtime: Arc<dyn crate::quic::QuicRuntime> =
-                Arc::new(crate::quic::RuntimePollQuic::<crate::runtime::TokioRuntime>::new());
             let tls = make_rustls_config(&[b"h3"]);
 
-            // Shared endpoints (`finite == false`) eagerly bind Tokio UDP sockets and
-            // spawn the endpoint driver; outside Tokio this must return a clean
-            // error rather than panicking inside `tokio::spawn`.
-            let shared_err =
-                match Endpoints::new::<crate::runtime::TokioRuntime>(Arc::clone(&tls), None, false)
-                {
-                    Ok(_) => {
-                        panic!(
-                            "shared TokioRuntime HTTP/3 endpoint must fail cleanly outside Tokio"
-                        )
-                    }
-                    Err(err) => err,
-                };
+            // Shared endpoints (`finite == false`) eagerly bind OS UDP sockets
+            // and defer Tokio reactor attachment + `EndpointDriver` spawning to
+            // the first dial, so building succeeds outside Tokio.
+            let endpoints = Endpoints::new::<crate::runtime::TokioRuntime>(
+                Arc::clone(&tls),
+                Some(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+                false,
+            )
+            .expect("shared TokioRuntime HTTP/3 endpoint must bind eagerly outside Tokio");
+            assert_eq!(endpoints.families(), (true, false));
+            let Endpoints::Shared(shared) = &endpoints else {
+                unreachable!()
+            };
             assert!(
-                matches!(shared_err, AioductError::Io(_)),
-                "expected Io error outside Tokio runtime, got {shared_err:?}"
+                !shared.is_attached(true),
+                "build must not eagerly attach Tokio socket or spawn EndpointDriver"
             );
 
-            // Exclusive endpoints (`finite == true`) defer socket/driver creation to
-            // `connect()` and succeed outside Tokio.
-            let endpoints =
+            // Attempting to attach outside Tokio fails cleanly with Unsupported
+            // without panicking and preserves the pre-bound socket for later.
+            let Err(out_of_rt) = shared.for_addr((std::net::Ipv4Addr::LOCALHOST, 443).into())
+            else {
+                panic!("for_addr outside Tokio must fail cleanly");
+            };
+            assert!(
+                matches!(out_of_rt, AioductError::Io(ref err) if err.kind() == std::io::ErrorKind::Unsupported),
+                "expected Unsupported Io error outside Tokio runtime, got {out_of_rt:?}"
+            );
+            assert!(
+                !shared.is_attached(true),
+                "out-of-runtime failure must preserve pending pre-bound socket"
+            );
+
+            // Missing family still reports AddrNotAvailable immediately.
+            let Err(missing_v6) = shared.for_addr((std::net::Ipv6Addr::LOCALHOST, 443).into())
+            else {
+                panic!("IPv6 must be unavailable on IPv4-bound shared endpoint");
+            };
+            assert!(
+                matches!(missing_v6, AioductError::Io(ref err) if err.kind() == std::io::ErrorKind::AddrNotAvailable),
+                "expected AddrNotAvailable for IPv6, got {missing_v6:?}"
+            );
+
+            // Once inside a Tokio runtime, the first `for_addr` lazily attaches
+            // the pre-bound socket and reuses it across subsequent calls.
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let ep1 = shared
+                    .for_addr((std::net::Ipv4Addr::LOCALHOST, 443).into())
+                    .expect("lazy attach must succeed inside Tokio runtime");
+                assert!(shared.is_attached(true));
+                let local1 = ep1.local_addr().unwrap();
+                assert_eq!(local1.ip(), IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+                assert_ne!(local1.port(), 0);
+
+                let ep2 = shared
+                    .for_addr((std::net::Ipv4Addr::LOCALHOST, 443).into())
+                    .expect("subsequent for_addr must return attached endpoint");
+                assert_eq!(ep2.local_addr().unwrap(), local1);
+            });
+
+            // Exclusive endpoints (`finite == true`) also build outside Tokio
+            // and fail cleanly on `connect()` outside Tokio without leaking the
+            // dial ticket receipt.
+            let exclusive =
                 Endpoints::new::<crate::runtime::TokioRuntime>(tls, None, true).unwrap();
-            assert!(matches!(endpoints, Endpoints::Exclusive(_)));
+            let Endpoints::Exclusive(config) = exclusive else {
+                unreachable!()
+            };
+            let (ticket, receipt) = crate::runtime::transport::DialTicket::new();
+            let mut connect = std::pin::pin!(config.connect::<crate::runtime::TokioRuntime>(
+                ticket,
+                (std::net::Ipv4Addr::LOCALHOST, 443).into(),
+                "localhost",
+            ));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let err = match std::future::Future::poll(connect.as_mut(), &mut cx) {
+                std::task::Poll::Ready(Err(err)) => err,
+                std::task::Poll::Ready(Ok(_)) => {
+                    panic!("expected Unsupported outside Tokio, got Ok")
+                }
+                std::task::Poll::Pending => {
+                    panic!("expected immediate Unsupported outside Tokio, got Pending")
+                }
+            };
+            assert!(
+                matches!(err, AioductError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::Unsupported),
+                "expected Unsupported Io error on exclusive connect outside Tokio, got {err:?}"
+            );
+            let mut disposed = std::pin::pin!(receipt.disposed());
+            assert!(
+                matches!(
+                    std::future::Future::poll(disposed.as_mut(), &mut cx),
+                    std::task::Poll::Ready(Ok(()))
+                ),
+                "failed out-of-runtime exclusive connect must release dial receipt immediately"
+            );
         }
 
         #[cfg(feature = "smol")]
