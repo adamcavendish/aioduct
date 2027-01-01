@@ -599,7 +599,7 @@ impl<B: 'static> PooledConnection<B> {
     /// Clone the underlying send handle for H2/H3 multiplexing.
     ///
     /// Returns `None` for H1 connections (no multiplexing).
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(test)]
     pub(crate) fn clone_for_multiplex(&self) -> Option<Self> {
         self.clone_for_multiplex_with_limit(NonZeroUsize::MAX)
     }

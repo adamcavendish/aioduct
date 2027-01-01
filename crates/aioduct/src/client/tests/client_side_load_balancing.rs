@@ -1,20 +1,18 @@
-#![cfg(any(feature = "tokio", feature = "smol", feature = "compio"))]
-
-#[cfg(any(feature = "tokio", feature = "compio"))]
 use std::time::Duration;
 
 #[cfg(any(feature = "compio", feature = "blocking"))]
 use aioduct_test_server::h1::H1Server;
 
-#[cfg(any(feature = "tokio", feature = "compio"))]
-use crate::AddressFamily;
-use crate::{AioductError, ClientSideLoadBalancingConfig, NoopObserver};
+use crate::client::HttpEngineSend;
+use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+use crate::{AddressFamily, AioductError, ClientSideLoadBalancingConfig, NoopObserver};
 
-#[cfg(feature = "tokio")]
+type TestClient = HttpEngineSend<DevPollRuntime, DevTcpConnector>;
+
 #[test]
-fn tokio_validates_only_the_final_load_balancing_settings() {
+fn validates_only_the_final_load_balancing_settings() {
     let conflicting = || {
-        crate::TokioClient::builder()
+        TestClient::builder()
             .address_family(AddressFamily::Ipv6Only)
             .local_address("127.0.0.1".parse().unwrap())
     };
@@ -51,13 +49,13 @@ fn tokio_validates_only_the_final_load_balancing_settings() {
         ),
     ] {
         assert!(matches!(
-            crate::TokioClient::builder()
+            TestClient::builder()
                 .client_side_load_balancing(invalid)
                 .build(),
             Err(AioductError::ZeroLimit { field }) if field == expected
         ));
     }
-    crate::TokioClient::builder()
+    TestClient::builder()
         .client_side_load_balancing(config.clone().min_refresh_interval(Duration::ZERO))
         .observer(NoopObserver)
         .client_side_load_balancing(
@@ -71,7 +69,7 @@ fn tokio_validates_only_the_final_load_balancing_settings() {
 
     #[cfg(unix)]
     assert!(matches!(
-        crate::TokioClient::builder()
+        TestClient::builder()
             .client_side_load_balancing(Default::default())
             .unix_socket("/tmp/aioduct.sock")
             .build(),
@@ -79,7 +77,6 @@ fn tokio_validates_only_the_final_load_balancing_settings() {
     ));
 }
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
 fn check_route_error(error: AioductError, expected: &str) {
     assert!(
         matches!(error.inner().unwrap_or(&error), AioductError::Unsupported(msg)
@@ -88,12 +85,11 @@ fn check_route_error(error: AioductError, expected: &str) {
     );
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
-async fn tokio_load_balancing_uses_the_current_origin_across_requests_and_clones() {
+async fn load_balancing_uses_the_current_origin_across_requests_and_clones() {
     let (addr, counter) = aioduct_test_server::h1::h1_server().await;
     let builder = || {
-        crate::TokioClient::builder()
+        TestClient::builder()
             .base_url("http://infer.test/api/")
             .unwrap()
             .resolve("infer.test", addr)
@@ -142,12 +138,11 @@ async fn tokio_load_balancing_uses_the_current_origin_across_requests_and_clones
     assert_eq!(counter.requests(), 6);
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
-async fn tokio_load_balancing_checks_the_forward_upstream_even_when_preserving_host() {
+async fn load_balancing_checks_the_forward_upstream_even_when_preserving_host() {
     let (addr, counter) =
         aioduct_test_server::h1::h1_server_with(aioduct_test_server::h1::echo_headers).await;
-    let client = crate::TokioClient::builder()
+    let client = TestClient::builder()
         .client_side_load_balancing(Default::default())
         .resolve("jobs.test", addr)
         .build()
@@ -168,9 +163,8 @@ async fn tokio_load_balancing_checks_the_forward_upstream_even_when_preserving_h
     assert_eq!(counter.requests(), 1);
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
-async fn tokio_load_balancing_checks_the_redirect_target_after_an_ip_literal() {
+async fn load_balancing_checks_the_redirect_target_after_an_ip_literal() {
     let (addr, counter) = aioduct_test_server::h1::h1_server_with(|_| async {
         Ok(http::Response::builder()
             .status(302)
@@ -180,7 +174,7 @@ async fn tokio_load_balancing_checks_the_redirect_target_after_an_ip_literal() {
     })
     .await;
     let (next, target) = aioduct_test_server::h1::h1_server().await;
-    let client = crate::TokioClient::builder()
+    let client = TestClient::builder()
         .client_side_load_balancing(Default::default())
         .resolve("jobs.test", next)
         .build()
@@ -196,9 +190,8 @@ async fn tokio_load_balancing_checks_the_redirect_target_after_an_ip_literal() {
     assert_eq!(counter.requests(), 1);
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
-async fn tokio_load_balancing_keeps_force_addr_only_for_same_origin_redirects() {
+async fn load_balancing_keeps_force_addr_only_for_same_origin_redirects() {
     let (addr, counter) = aioduct_test_server::h1::h1_server_with(|request| async move {
         let target = match request.uri().path() {
             "/start" => "http://INFER.test:80/same",
@@ -214,7 +207,7 @@ async fn tokio_load_balancing_keeps_force_addr_only_for_same_origin_redirects() 
             .unwrap())
     })
     .await;
-    let client = crate::TokioClient::builder()
+    let client = TestClient::builder()
         .resolver(|_: crate::ResolveRequest| async { panic!("ordinary DNS must not run") })
         .client_side_load_balancing(Default::default())
         .build()
@@ -233,9 +226,8 @@ async fn tokio_load_balancing_keeps_force_addr_only_for_same_origin_redirects() 
     }
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
-async fn tokio_stale_if_error_does_not_hide_load_balancing_rejection() {
+async fn stale_if_error_does_not_hide_load_balancing_rejection() {
     let (addr, counter) = aioduct_test_server::h1::h1_server_with(|_| async {
         Ok(http::Response::builder()
             .header(http::header::CACHE_CONTROL, "max-age=0, stale-if-error=600")
@@ -246,8 +238,8 @@ async fn tokio_stale_if_error_does_not_hide_load_balancing_rejection() {
             .unwrap())
     })
     .await;
-    let cache = crate::HttpCache::for_runtime();
-    let client = crate::TokioClient::builder()
+    let cache = crate::HttpCache::for_runtime::<DevPollRuntime>();
+    let client = TestClient::builder()
         .resolver(|_: crate::ResolveRequest| async { panic!("ordinary DNS must not run") })
         .client_side_load_balancing(Default::default())
         .cache(cache.clone())
@@ -268,9 +260,8 @@ async fn tokio_stale_if_error_does_not_hide_load_balancing_rejection() {
     assert_eq!(counter.requests(), 1);
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
-async fn tokio_load_balancing_keeps_a_pin_when_a_redirect_normalizes_ipv6() {
+async fn load_balancing_keeps_a_pin_when_a_redirect_normalizes_ipv6() {
     let (addr, counter) = aioduct_test_server::h1::h1_server_with(|request| async move {
         if request.uri().path() == "/next" {
             return aioduct_test_server::h1::hello(request).await;
@@ -282,7 +273,7 @@ async fn tokio_load_balancing_keeps_a_pin_when_a_redirect_normalizes_ipv6() {
             .unwrap())
     })
     .await;
-    let client = crate::TokioClient::builder()
+    let client = TestClient::builder()
         .client_side_load_balancing(Default::default())
         .build()
         .unwrap();
@@ -297,10 +288,9 @@ async fn tokio_load_balancing_keeps_a_pin_when_a_redirect_normalizes_ipv6() {
     assert_eq!(counter.requests(), 2);
 }
 
-#[cfg(feature = "tokio")]
 #[test]
-fn tokio_load_balancing_keeps_ipv6_literals_on_the_ordinary_route() {
-    let client = crate::TokioClient::builder()
+fn load_balancing_keeps_ipv6_literals_on_the_ordinary_route() {
+    let client = TestClient::builder()
         .client_side_load_balancing(Default::default())
         .build()
         .unwrap();
@@ -317,10 +307,10 @@ fn tokio_load_balancing_keeps_ipv6_literals_on_the_ordinary_route() {
     }
 }
 
-#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[tokio::test]
-async fn tokio_managed_https_requires_an_enabled_h3_transport() {
-    let client = crate::TokioClient::builder()
+async fn managed_https_requires_an_enabled_h3_transport() {
+    let client = TestClient::builder()
         .client_side_load_balancing(Default::default())
         .build()
         .unwrap();
@@ -475,9 +465,8 @@ fn blocking_clones_honor_load_balancing() {
     );
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
-async fn tokio_withdrawal_before_first_claim_reselects_without_submitting_the_body() {
+async fn withdrawal_before_first_claim_reselects_without_submitting_the_body() {
     use std::net::SocketAddr;
     use std::sync::{Arc, Mutex};
 
@@ -563,7 +552,7 @@ async fn tokio_withdrawal_before_first_claim_reselects_without_submitting_the_bo
         let (b, second) = aioduct_test_server::h1::h1_server().await;
         let publisher = Arc::new(Mutex::new(None));
         let events = Arc::new(Mutex::new(Vec::new()));
-        let client = crate::TokioClient::builder()
+        let client = TestClient::builder()
             .client_side_load_balancing(Default::default())
             .resolve("jobs.test", a)
             .pool_max_connections_per_key(1)

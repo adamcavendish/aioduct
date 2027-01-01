@@ -7,8 +7,10 @@ mod engine_send_tests;
 mod resolve_tests;
 #[cfg(all(
     unix,
-    feature = "tokio",
-    any(feature = "smol", all(feature = "http3", feature = "rustls"))
+    any(
+        feature = "smol",
+        all(feature = "tokio", feature = "http3", feature = "rustls")
+    )
 ))]
 mod unix;
 

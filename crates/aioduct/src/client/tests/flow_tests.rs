@@ -1,5 +1,3 @@
-#![cfg(feature = "tokio")]
-
 use http::header::{
     CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_TYPE, HeaderName,
     HeaderValue, LAST_MODIFIED,
@@ -9,12 +7,12 @@ use super::super::request_flow::RedirectReplayBody;
 use super::super::*;
 #[cfg(feature = "rustls")]
 use super::builder_tests::install_crypto;
-use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
-#[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
+use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[tokio::test]
 async fn builder_http3_enable_then_disable() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .http3(true)
         .http3(false)
@@ -23,11 +21,11 @@ async fn builder_http3_enable_then_disable() {
     assert!(!client.inner.core.prefer_h3);
 }
 
-#[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[tokio::test]
 async fn builder_alt_svc_h3_enable_creates_endpoint() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .alt_svc_h3(true)
         .build()
@@ -42,11 +40,11 @@ async fn builder_alt_svc_h3_enable_creates_endpoint() {
     );
 }
 
-#[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[tokio::test]
 async fn builder_alt_svc_h3_disable_clears_endpoint_without_prefer() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .alt_svc_h3(true)
         .alt_svc_h3(false)
@@ -58,11 +56,11 @@ async fn builder_alt_svc_h3_disable_clears_endpoint_without_prefer() {
     );
 }
 
-#[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[tokio::test]
 async fn builder_http3_enable_sets_prefer_and_endpoint() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .http3(true)
         .build()
@@ -71,11 +69,11 @@ async fn builder_http3_enable_sets_prefer_and_endpoint() {
     assert!(client.inner.h3_endpoint.is_some());
 }
 
-#[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[tokio::test]
 async fn builder_http3_0rtt_enables_for_any_setter_order_and_is_noop_without_h3() {
     install_crypto();
-    let after_http3 = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let after_http3 = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .http3(true)
         .h3_zero_rtt(true)
@@ -89,7 +87,7 @@ async fn builder_http3_0rtt_enables_for_any_setter_order_and_is_noop_without_h3(
             .is_some_and(crate::h3_transport::Endpoints::has_zero_rtt)
     );
 
-    let before_http3 = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let before_http3 = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .h3_zero_rtt(true)
         .http3(true)
@@ -103,7 +101,7 @@ async fn builder_http3_0rtt_enables_for_any_setter_order_and_is_noop_without_h3(
             .is_some_and(crate::h3_transport::Endpoints::has_zero_rtt)
     );
 
-    let with_alt_svc = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let with_alt_svc = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .alt_svc_h3(true)
         .h3_zero_rtt(true)
@@ -117,7 +115,7 @@ async fn builder_http3_0rtt_enables_for_any_setter_order_and_is_noop_without_h3(
             .is_some_and(crate::h3_transport::Endpoints::has_zero_rtt)
     );
 
-    let without_h3 = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let without_h3 = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .h3_zero_rtt(true)
         .build()
@@ -125,11 +123,11 @@ async fn builder_http3_0rtt_enables_for_any_setter_order_and_is_noop_without_h3(
     assert!(without_h3.inner.h3_endpoint.is_none());
 }
 
-#[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[tokio::test]
 async fn builder_alt_svc_h3_disable_keeps_endpoint_when_prefer_h3() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .http3(true)
         .alt_svc_h3(false)
@@ -145,12 +143,12 @@ async fn builder_alt_svc_h3_disable_keeps_endpoint_when_prefer_h3() {
     );
 }
 
-#[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[tokio::test]
 async fn builder_http3_without_explicit_tls_uses_default_webpki() {
     install_crypto();
     // http3(true) without calling .tls() first succeeds using default WebPKI roots.
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .http3(true)
         .build()
         .expect("http3(true) without explicit .tls() should use default WebPKI roots");
@@ -158,11 +156,11 @@ async fn builder_http3_without_explicit_tls_uses_default_webpki() {
     assert!(client.inner.core.prefer_h3);
 }
 
-#[cfg(all(feature = "http3", feature = "rustls", feature = "tokio"))]
+#[cfg(all(feature = "http3", feature = "rustls"))]
 #[tokio::test]
 async fn builder_h3_zero_rtt_can_be_disabled_before_build() {
     install_crypto();
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .tls(crate::tls::RustlsConnector::with_webpki_roots())
         .http3(true)
         .h3_zero_rtt(true)
@@ -190,7 +188,7 @@ fn make_redirect_response(status: StatusCode, location: &str) -> crate::response
 }
 
 fn make_test_core() -> HttpEngineCore<crate::body::BoxBodySend> {
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .build()
         .unwrap();
     client.into_inner_for_test().core
@@ -753,7 +751,7 @@ fn process_redirect_unexpected_status_returns_error() {
 
 #[test]
 fn process_redirect_cross_origin_strips_sensitive_headers() {
-    let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let core = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .sensitive_header(http::header::HeaderName::from_static("x-api-key"))
         .build()
         .unwrap()
@@ -849,7 +847,7 @@ fn process_redirect_rewrites_existing_host_header() {
 
 #[test]
 fn process_redirect_with_referer_enabled() {
-    let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let core = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .referer(true)
         .build()
         .unwrap()
@@ -928,7 +926,7 @@ fn prepare_request_headers_applies_cookies() {
     );
     jar.store_from_response("example.com", "/", &cookie_headers);
 
-    let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let core = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .cookie_jar(jar)
         .build()
         .unwrap()
@@ -956,7 +954,7 @@ fn refresh_replay_headers_replaces_only_the_previous_jar_cookie() {
     );
     jar.store_from_response("example.com", "/", &first_response);
 
-    let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let core = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .cookie_jar(jar.clone())
         .build()
         .unwrap()
@@ -1129,7 +1127,7 @@ fn post_execute_stores_cookies_and_learns_hsts() {
     let jar = crate::cookie::CookieJar::new();
     let store = crate::hsts::HstsStore::new();
 
-    let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let core = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .cookie_jar(jar.clone())
         .system_hsts(store.clone())
         .build()
@@ -1194,7 +1192,7 @@ fn post_execute_stores_cookies_and_learns_hsts() {
 #[test]
 fn post_execute_ignores_hsts_over_insecure_http() {
     let store = crate::hsts::HstsStore::new();
-    let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let core = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .system_hsts(store.clone())
         .build()
         .unwrap()
@@ -1255,7 +1253,7 @@ fn post_execute_invalidates_cache_on_non_safe_method() {
         &HeaderMap::new(),
     );
 
-    let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let core = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .system_cache(cache.clone())
         .build()
         .unwrap()
@@ -1305,7 +1303,7 @@ fn post_execute_redirect_applies_hsts_upgrade() {
     );
     store.store_from_response("target.example.com", &sts_headers);
 
-    let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let core = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .system_hsts(store)
         .build()
         .unwrap()
@@ -1341,7 +1339,7 @@ fn post_execute_redirect_applies_hsts_upgrade() {
 
 #[test]
 fn post_execute_redirect_https_only_rejects_http_target() {
-    let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let core = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .https_only(true)
         .build()
         .unwrap()
@@ -1369,7 +1367,7 @@ fn post_execute_redirect_https_only_rejects_http_target() {
 
 #[test]
 fn post_execute_done_when_redirect_policy_none() {
-    let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let core = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .redirect_policy(crate::redirect::RedirectPolicy::none())
         .build()
         .unwrap()
@@ -1439,7 +1437,7 @@ async fn hsts_include_subdomains_end_to_end() {
     let store = crate::hsts::HstsStore::new();
 
     // Use localhost hostname to match the TLS cert from generate_self_signed
-    let client = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .system_hsts(store.clone())
         .add_root_certificates(&[cert])
         .danger_accept_invalid_hostnames(true)
@@ -1521,7 +1519,7 @@ fn trace_header_sensitivity_uses_scheme_and_effective_port() {
 #[test]
 fn process_redirect_strips_referer_on_https_to_http_downgrade_after_prior_hop() {
     for referer_enabled in [true, false] {
-        let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+        let core = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
             .referer(referer_enabled)
             .build()
             .unwrap()
@@ -1563,7 +1561,7 @@ fn apply_default_headers_with_preserves_multi_value_headers_when_non_empty() {
         HeaderName::from_static("x-tag"),
         HeaderValue::from_static("second"),
     );
-    let core = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let core = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .default_headers(defaults)
         .build()
         .unwrap()

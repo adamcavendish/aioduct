@@ -1740,7 +1740,6 @@ fn classify_fresh_send_result_covers_probe_confirmation_goaway_and_fatal_h2_evic
     );
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_connection() {
     let core = empty_core_for::<BoxBodySend>();
@@ -1757,10 +1756,10 @@ async fn classify_pooled_and_fresh_h2_refused_stream_recovers_without_retiring_c
     });
 
     let (sender, driver) = crate::h2_transport::handshake::<
-        crate::runtime::tokio_rt::TokioRuntime,
+        crate::runtime::test_runtime::DevPollRuntime,
         _,
         H2Body<BoxBodySend>,
-    >(crate::runtime::tokio_rt::TokioIo::new(client_io), None);
+    >(aioduct_test_server::TokioIo::new(client_io), None);
     let driver_task = tokio::spawn(driver);
     let group = TaskGroup::default();
     let mut pooled_h2 = PooledConnection::new_h2(sender);

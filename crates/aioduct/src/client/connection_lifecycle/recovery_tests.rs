@@ -1,47 +1,32 @@
 use std::future::Future as _;
-#[cfg(feature = "tokio")]
-use std::sync::Arc;
-#[cfg(any(feature = "tokio", feature = "smol"))]
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
-#[cfg(not(feature = "tokio"))]
 use aioduct_test_server::TokioIo;
-#[cfg(feature = "tokio")]
 use http_body_util::BodyExt as _;
 
 use super::*;
-#[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::body::BoxBodySend;
-#[cfg(feature = "tokio")]
 use crate::client::replay::RequestReplayPolicy;
-#[cfg(feature = "tokio")]
 use crate::client::{BodyReplayability, HttpEngineSend};
 use crate::observer::{
     ConnectionAcquisitionEvent, Interest, NoopConnectionObservation, Observer, PoolLookupResult,
     RequestInfo, RequestObservation,
 };
-use crate::pool::{PoolKey, PooledConnection};
-#[cfg(feature = "tokio")]
-use crate::pool::{ProtocolHint, ProxyRoute};
-#[cfg(feature = "tokio")]
+use crate::pool::{PoolKey, PooledConnection, ProtocolHint, ProxyRoute};
 use crate::runtime::executor::poll_executor;
-#[cfg(feature = "tokio")]
-use crate::runtime::tokio_rt::{TcpConnector, TokioIo, TokioRuntime};
+use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
 mod contract;
 
-#[cfg(feature = "tokio")]
 type Core = HttpEngineCore<BoxBodySend>;
 
-#[cfg(feature = "tokio")]
 fn test_request_body(bytes: &'static [u8]) -> BoxBodySend {
     crate::body::box_send_body(
         http_body_util::Full::new(bytes::Bytes::from_static(bytes)).map_err(|never| match never {}),
     )
 }
 
-#[cfg(feature = "tokio")]
 async fn assert_recovered_request(
     mut pooled: PooledConnection<BoxBodySend>,
     uri: http::Uri,
@@ -102,7 +87,6 @@ async fn assert_recovered_request(
     assert_eq!(pooled.requests_served(), 0);
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn pooled_h1_rejection_recovers_exact_unsent_request() {
     let (client_io, server_io) = tokio::io::duplex(8192);
@@ -120,7 +104,6 @@ async fn pooled_h1_rejection_recovers_exact_unsent_request() {
     .await;
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn pooled_h1_recovery_strips_synthesized_host_and_keeps_explicit_host() {
     let (client_io, server_io) = tokio::io::duplex(8192);
@@ -162,7 +145,6 @@ async fn pooled_h1_recovery_strips_synthesized_host_and_keeps_explicit_host() {
     assert!(request.extensions().is_empty());
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn pooled_h1_recovery_strips_synthesized_te_connection_for_h2_and_h1_retry() {
     let make_closed_h1 = || async {
@@ -201,7 +183,7 @@ async fn pooled_h1_recovery_strips_synthesized_te_connection_for_h2_and_h1_retry
 
     let (client_io, server_io) = tokio::io::duplex(65536);
     let server = tokio::spawn(async move {
-        let _ = hyper::server::conn::http2::Builder::new(poll_executor::<TokioRuntime>())
+        let _ = hyper::server::conn::http2::Builder::new(poll_executor::<DevPollRuntime>())
             .serve_connection(
                 TokioIo::new(server_io),
                 hyper::service::service_fn(
@@ -217,7 +199,7 @@ async fn pooled_h1_recovery_strips_synthesized_te_connection_for_h2_and_h1_retry
             .await;
     });
     let (h2_sender, h2_driver) = crate::h2_transport::handshake::<
-        TokioRuntime,
+        DevPollRuntime,
         _,
         crate::pool::H2Body<BoxBodySend>,
     >(TokioIo::new(client_io), None);
@@ -302,7 +284,7 @@ async fn pooled_h1_recovery_strips_synthesized_te_connection_for_h2_and_h1_retry
     assert!(request.headers().contains_key(http::header::CONNECTION));
     let (client_io, _server_io) = tokio::io::duplex(65536);
     let (h2_sender, _h2_driver) = crate::h2_transport::handshake::<
-        TokioRuntime,
+        DevPollRuntime,
         _,
         crate::pool::H2Body<BoxBodySend>,
     >(TokioIo::new(client_io), None);
@@ -314,12 +296,11 @@ async fn pooled_h1_recovery_strips_synthesized_te_connection_for_h2_and_h1_retry
     );
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn pooled_h2_rejection_recovers_exact_unsent_request() {
     let (client_io, server_io) = tokio::io::duplex(65536);
     let server = tokio::spawn(async move {
-        let _ = hyper::server::conn::http2::Builder::new(poll_executor::<TokioRuntime>())
+        let _ = hyper::server::conn::http2::Builder::new(poll_executor::<DevPollRuntime>())
             .serve_connection(
                 TokioIo::new(server_io),
                 hyper::service::service_fn(|_request| async {
@@ -332,7 +313,7 @@ async fn pooled_h2_rejection_recovers_exact_unsent_request() {
     });
 
     let (sender, connection) = crate::h2_transport::handshake::<
-        TokioRuntime,
+        DevPollRuntime,
         _,
         crate::pool::H2Body<BoxBodySend>,
     >(TokioIo::new(client_io), None);
@@ -351,7 +332,7 @@ async fn pooled_h2_rejection_recovers_exact_unsent_request() {
     // Pre-submit rejection after remote GOAWAY also marks the stream provably unprocessed.
     let (goaway_client_io, _goaway_server_io) = tokio::io::duplex(65536);
     let (goaway_sender, _goaway_driver) = crate::h2_transport::handshake::<
-        TokioRuntime,
+        DevPollRuntime,
         _,
         crate::pool::H2Body<BoxBodySend>,
     >(TokioIo::new(goaway_client_io), None);
@@ -390,7 +371,6 @@ async fn pooled_h2_rejection_recovers_exact_unsent_request() {
     server.abort();
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn remote_h2_goaway_alone_cannot_authorize_post_replay() {
     let (client_io, server_io) = tokio::io::duplex(65536);
@@ -403,7 +383,7 @@ async fn remote_h2_goaway_alone_cannot_authorize_post_replay() {
         drop(reply);
     });
     let (sender, connection) = crate::h2_transport::handshake::<
-        TokioRuntime,
+        DevPollRuntime,
         _,
         crate::pool::H2Body<BoxBodySend>,
     >(TokioIo::new(client_io), None);
@@ -435,7 +415,6 @@ async fn remote_h2_goaway_alone_cannot_authorize_post_replay() {
     server.await.unwrap();
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn pooled_h1_failure_after_serialization_does_not_recover_request() {
     use tokio::io::AsyncReadExt as _;
@@ -488,12 +467,10 @@ async fn pooled_h1_failure_after_serialization_does_not_recover_request() {
     driver.await.unwrap();
 }
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
 struct DropDispatchOnHit<D> {
     drivers: Mutex<Vec<D>>,
 }
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
 impl<D: Send + 'static> Observer for DropDispatchOnHit<D> {
     type Context = ();
     type Observation = Self;
@@ -512,7 +489,6 @@ impl<D: Send + 'static> Observer for DropDispatchOnHit<D> {
     }
 }
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
 impl<D: Send + 'static> RequestObservation for DropDispatchOnHit<D> {
     fn on_connection_acquisition(&self, event: &ConnectionAcquisitionEvent<'_>) {
         if matches!(
@@ -527,7 +503,6 @@ impl<D: Send + 'static> RequestObservation for DropDispatchOnHit<D> {
     }
 }
 
-#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn h1_closed_after_checkout<B>() -> (
     PooledConnection<B>,
     DropDispatchOnHit<impl std::any::Any + Send>,
@@ -659,7 +634,6 @@ async fn h1_closed_after_checkout_local() -> (
     )
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn exact_h2_return_from_a_second_sender_is_terminal() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -676,14 +650,14 @@ async fn exact_h2_return_from_a_second_sender_is_terminal() {
     for _ in 0..2 {
         let (io, peer) = tokio::io::duplex(65536);
         let (sender, driver) = crate::h2_transport::handshake::<
-            TokioRuntime,
+            DevPollRuntime,
             _,
             crate::pool::H2Body<BoxBodySend>,
         >(TokioIo::new(io), None);
         connections.push(PooledConnection::new_h2(sender));
         drivers.push((driver, peer));
     }
-    let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let engine = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .observer(DropDispatchOnHit {
             drivers: Mutex::new(drivers),
         })
@@ -716,7 +690,6 @@ async fn exact_h2_return_from_a_second_sender_is_terminal() {
     assert!(futures_util::poll!(Box::pin(listener.accept())).is_pending());
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -752,7 +725,7 @@ async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
     });
 
     let (pooled, observer) = h1_closed_after_checkout().await;
-    let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    let engine = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .observer(observer)
         .timeout(std::time::Duration::from_secs(5))
         .build()
@@ -796,7 +769,11 @@ async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
                 protocol_hint: ProtocolHint::Auto,
                 replay_body: None,
                 timeouts: crate::client::AttemptTimeouts::with_clock(
-                    engine.inner.core.clock.clock_for_runtime::<TokioRuntime>(),
+                    engine
+                        .inner
+                        .core
+                        .clock
+                        .clock_for_runtime::<DevPollRuntime>(),
                     Some(std::time::Duration::from_secs(5)),
                     None,
                 ),
@@ -826,6 +803,8 @@ async fn exact_h1_recovery_dispatches_one_shot_body_fresh_once() {
 #[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 #[tokio::test]
 async fn version_fallback_redials_with_http11_when_the_borrowed_sender_goes_stale() {
+    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
+
     let (quic, h3_count) = version_fallback_peer().await;
     let (origin, _, tcp) = aioduct_test_server::tls::tls_server_with(
         &[b"h2", b"http/1.1"],
@@ -884,5 +863,4 @@ async fn version_fallback_peer() -> (std::net::SocketAddr, aioduct_test_server::
     (quic, h3_count)
 }
 
-#[cfg(feature = "tokio")]
 mod first_byte;

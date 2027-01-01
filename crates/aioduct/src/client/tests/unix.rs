@@ -2,12 +2,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use aioduct_test_server::TokioIo;
 use bytes::Bytes;
 use http_body_util::Full;
 use tokio::net::UnixListener;
 
 use crate::HttpEngine;
-use crate::runtime::tokio_rt::TokioIo;
 
 struct UnixPeer {
     path: PathBuf,
@@ -92,7 +92,7 @@ async fn smol_unix_dial_inside_tokio_releases_the_only_connection_slot() {
     (&mut peer.task).await.unwrap();
 }
 
-#[cfg(all(feature = "http3", feature = "rustls"))]
+#[cfg(all(feature = "tokio", feature = "http3", feature = "rustls"))]
 #[tokio::test]
 async fn unix_route_wins_over_an_advertised_or_already_pooled_h3_service() {
     use crate::runtime::{TokioRuntime, tokio_rt::TcpConnector};

@@ -22,6 +22,8 @@ use crate::pool::{ConnectionPool, TcpAdmission, TcpReuse};
 use crate::runtime::CompioRuntime;
 #[cfg(feature = "smol")]
 use crate::runtime::SmolRuntime;
+#[cfg(feature = "tokio")]
+use crate::runtime::TokioRuntime;
 use crate::{AddressFamily, RuntimeCompletion};
 
 async fn cache_sender<R: RuntimeCompletion, B: 'static>(

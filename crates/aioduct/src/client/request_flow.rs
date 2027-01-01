@@ -242,7 +242,7 @@ impl<B> HttpEngineCore<B> {
         uri
     }
 
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(test)]
     pub(super) fn apply_default_headers(&self, headers: &mut HeaderMap) {
         self.apply_default_headers_with(headers, false);
     }

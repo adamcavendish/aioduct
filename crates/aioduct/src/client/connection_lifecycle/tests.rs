@@ -103,13 +103,12 @@ fn is_stale_body_stream_not_stale() {
 /// A hyper parse error (e.g., malformed response) is not a stale connection error.
 /// This exercises the path where a Hyper error is not canceled/closed/incomplete
 /// and has no IO source, returning false (dispatch.rs line ~110).
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn is_stale_hyper_parse_error_not_stale() {
     use tokio::io::AsyncWriteExt;
     // Create a duplex stream and send garbage HTTP response data
     let (client_io, mut server_io) = tokio::io::duplex(1024);
-    let io = crate::runtime::tokio_rt::TokioIo::new(client_io);
+    let io = aioduct_test_server::TokioIo::new(client_io);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
         .expect("handshake");
@@ -142,11 +141,10 @@ async fn is_stale_hyper_parse_error_not_stale() {
 
 // --- connection_protocol tests ---
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn connection_protocol_returns_h1_for_h1_connection() {
     use crate::pool::PooledConnection;
-    use crate::runtime::tokio_rt::TokioIo;
+    use aioduct_test_server::TokioIo;
 
     let (client_io, mut server_io) = tokio::io::duplex(1024);
     tokio::spawn(async move {
@@ -172,18 +170,18 @@ async fn connection_protocol_returns_h1_for_h1_connection() {
     assert_eq!(pooled.version(), http::Version::HTTP_11,);
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn connection_protocol_returns_h2_for_h2_connection() {
     use crate::pool::PooledConnection;
-    use crate::runtime::tokio_rt::{TokioIo, TokioRuntime};
+    use crate::runtime::test_runtime::DevPollRuntime;
+    use aioduct_test_server::TokioIo;
 
     let (client_io, server_io) = tokio::io::duplex(65536);
     tokio::spawn(async move {
         let io = TokioIo::new(server_io);
         let builder =
             hyper::server::conn::http2::Builder::new(crate::runtime::executor::poll_executor::<
-                TokioRuntime,
+                DevPollRuntime,
             >());
         let _ = builder
             .serve_connection(
@@ -199,7 +197,7 @@ async fn connection_protocol_returns_h2_for_h2_connection() {
 
     let io = TokioIo::new(client_io);
     let (sender, conn) =
-        crate::h2_transport::handshake::<TokioRuntime, _, crate::pool::H2Body<BoxBodySend>>(
+        crate::h2_transport::handshake::<DevPollRuntime, _, crate::pool::H2Body<BoxBodySend>>(
             io, None,
         );
     tokio::spawn(conn);
@@ -208,13 +206,13 @@ async fn connection_protocol_returns_h2_for_h2_connection() {
     assert_eq!(pooled.version(), http::Version::HTTP_2,);
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn checkin_connection_multiplex_clone_skips_pool() {
     use crate::client::HttpEngineSend;
     use crate::pool::{PoolKey, PooledConnection};
-    use crate::runtime::tokio_rt::{TcpConnector, TokioIo, TokioRuntime};
-    let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+    use aioduct_test_server::TokioIo;
+    let engine = HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
         .build()
         .unwrap();
 
@@ -223,7 +221,7 @@ async fn checkin_connection_multiplex_clone_skips_pool() {
         let io = TokioIo::new(server_io);
         let builder =
             hyper::server::conn::http2::Builder::new(crate::runtime::executor::poll_executor::<
-                TokioRuntime,
+                DevPollRuntime,
             >());
         let _ = builder
             .serve_connection(
@@ -239,7 +237,7 @@ async fn checkin_connection_multiplex_clone_skips_pool() {
 
     let io = TokioIo::new(client_io);
     let (sender, conn) =
-        crate::h2_transport::handshake::<TokioRuntime, _, crate::pool::H2Body<BoxBodySend>>(
+        crate::h2_transport::handshake::<DevPollRuntime, _, crate::pool::H2Body<BoxBodySend>>(
             io, None,
         );
     tokio::spawn(conn);
@@ -265,7 +263,6 @@ async fn checkin_connection_multiplex_clone_skips_pool() {
 
 /// A hyper error whose source is an IO error with ConnectionReset is a stale connection error.
 /// This exercises the path where a Hyper error has an io::Error source (dispatch.rs lines ~103-107).
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn is_stale_hyper_with_io_source_connection_reset() {
     use std::pin::Pin;
@@ -308,7 +305,7 @@ async fn is_stale_hyper_with_io_source_connection_reset() {
 
     impl Unpin for ResetOnRead {}
 
-    let io = crate::runtime::tokio_rt::TokioIo::new(ResetOnRead);
+    let io = aioduct_test_server::TokioIo::new(ResetOnRead);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
         .await
         .expect("handshake");
@@ -335,11 +332,10 @@ async fn is_stale_hyper_with_io_source_connection_reset() {
     }
 }
 
-#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn bytes_sent_uses_content_length_header_for_streaming_body() {
     use crate::pool::PooledConnection;
-    use crate::runtime::tokio_rt::TokioIo;
+    use aioduct_test_server::TokioIo;
 
     let (client_io, server_io) = tokio::io::duplex(65536);
     tokio::spawn(async move {

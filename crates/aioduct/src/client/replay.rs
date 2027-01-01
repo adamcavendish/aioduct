@@ -843,13 +843,13 @@ mod tests {
     use crate::pool::ProtocolHint;
     use http::Version;
 
-    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn cancelling_an_already_returned_hyper_request_preserves_the_421_budget() {
         use crate::body::BoxBodySend;
         use crate::client::HttpEngineCore;
         use crate::client::connection_lifecycle::PooledSendOutcome;
-        use crate::runtime::tokio_rt::{TokioIo, TokioRuntime};
+        use crate::runtime::test_runtime::DevPollRuntime;
+        use aioduct_test_server::TokioIo;
         use http_body_util::BodyExt;
 
         for (poll_result, prior_submission) in [(true, false), (false, false), (false, true)] {
@@ -862,7 +862,7 @@ mod tests {
                 );
             });
             let (sender, mut driver) = crate::h2_transport::handshake::<
-                TokioRuntime,
+                DevPollRuntime,
                 _,
                 crate::pool::H2Body<BoxBodySend>,
             >(TokioIo::new(io), None);
@@ -870,7 +870,7 @@ mod tests {
             // Drive the handshake inline until peer SETTINGS arrives, then
             // stop polling `driver` so `send` stays queued until `drop(driver)`.
             let mut wait_preface = std::pin::pin!(
-                control.wait_preface_within::<TokioRuntime>(std::time::Duration::from_secs(1))
+                control.wait_preface_within::<DevPollRuntime>(std::time::Duration::from_secs(1))
             );
             std::future::poll_fn(|cx| {
                 if let std::task::Poll::Ready(res) = wait_preface.as_mut().poll(cx) {

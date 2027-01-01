@@ -1,19 +1,19 @@
-#![cfg(all(test, feature = "tokio"))]
-#[cfg(all(test, feature = "tokio"))]
-mod tokio_tests {
+mod send_tests {
+    use aioduct_test_server::TokioIo;
+
     use crate::client::HttpEngineSend;
-    use crate::runtime::tokio_rt::{TcpConnector, TokioIo, TokioRuntime};
+    use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
     /// Helper: build a `SendMode` `HttpEngine` with default settings.
-    fn make_engine() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-        HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    fn make_engine() -> HttpEngineSend<DevPollRuntime, DevTcpConnector> {
+        HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
             .build()
             .unwrap()
     }
 
     /// Helper: build a `SendMode` `HttpEngine` for HTTP/2 tests.
-    fn make_h2_engine() -> HttpEngineSend<TokioRuntime, TcpConnector> {
-        HttpEngineSend::<TokioRuntime, TcpConnector>::builder()
+    fn make_h2_engine() -> HttpEngineSend<DevPollRuntime, DevTcpConnector> {
+        HttpEngineSend::<DevPollRuntime, DevTcpConnector>::builder()
             .build()
             .unwrap()
     }
@@ -51,7 +51,7 @@ mod tokio_tests {
         tokio::spawn(async move {
             let io = TokioIo::new(server_io);
             let builder = hyper::server::conn::http2::Builder::new(
-                crate::runtime::executor::poll_executor::<TokioRuntime>(),
+                crate::runtime::executor::poll_executor::<DevPollRuntime>(),
             );
             let _ = builder
                 .serve_connection(
@@ -129,7 +129,7 @@ mod tokio_tests {
         tokio::spawn(async move {
             let io = TokioIo::new(server_io);
             let builder = hyper::server::conn::http2::Builder::new(
-                crate::runtime::executor::poll_executor::<TokioRuntime>(),
+                crate::runtime::executor::poll_executor::<DevPollRuntime>(),
             );
             let _ = builder
                 .serve_connection(
@@ -159,7 +159,7 @@ mod tokio_tests {
         tokio::spawn(async move {
             let io = TokioIo::new(server_io);
             let builder = hyper::server::conn::http2::Builder::new(
-                crate::runtime::executor::poll_executor::<TokioRuntime>(),
+                crate::runtime::executor::poll_executor::<DevPollRuntime>(),
             );
             let _ = builder
                 .serve_connection(
@@ -223,8 +223,8 @@ mod tokio_tests {
         });
 
         let engine = make_engine();
-        let connector = TcpConnector;
-        let stream = <TcpConnector as crate::runtime::ConnectorSend>::connect(
+        let connector = DevTcpConnector;
+        let stream = <DevTcpConnector as crate::runtime::ConnectorSend>::connect(
             &connector,
             addr,
             crate::runtime::transport::test_lifetime(),
