@@ -4,14 +4,16 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use aioduct::__fuzz::socks4::{
-    FuzzSocks4AsyncSpec, FuzzSocks4ErrorKind, decode_socks4_request_roundtrip,
-    encode_socks4_request, encode_socks4a_request, parse_socks4_reply, run_socks4_async_handshake,
+    FuzzSocks4AsyncSpec, FuzzSocks4ErrorKind, check_socks4_state_machine_chunk_invariance,
+    decode_socks4_request_roundtrip, encode_socks4_request, encode_socks4a_request,
+    parse_socks4_reply, run_socks4_async_handshake,
 };
 use aioduct::__fuzz::socks5::{
     FuzzSocks5AsyncSpec, FuzzSocks5AuthMethod, FuzzSocks5BoundAddress, FuzzSocks5Dns,
-    FuzzSocks5ErrorKind, encode_connect_request, encode_username_password_request,
-    method_greeting, parse_connect_reply, parse_connect_reply_header, parse_full_handshake_replies,
-    parse_method_selection_reply, parse_username_password_reply, run_socks5_async_handshake,
+    FuzzSocks5ErrorKind, check_socks5_state_machine_chunk_invariance, encode_connect_request,
+    encode_username_password_request, method_greeting, parse_connect_reply,
+    parse_connect_reply_header, parse_full_handshake_replies, parse_method_selection_reply,
+    parse_username_password_reply, run_socks5_async_handshake,
 };
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
@@ -409,7 +411,12 @@ fn fuzz_async_socks(data: &[u8]) {
     let is_socks4a = u.arbitrary::<bool>().unwrap_or(false);
     let use_raw_reply = u.arbitrary::<bool>().unwrap_or(false);
 
-    // SOCKS4 / SOCKS4a async handshake.
+    // SOCKS4 / SOCKS4a pure state machine chunk-invariance + async handshake.
+    let split_count = u.int_in_range(0usize..=12).unwrap_or(0);
+    let mut read_splits = Vec::with_capacity(split_count);
+    for _ in 0..split_count {
+        read_splits.push(usize::from(u.int_in_range(1u8..=8).unwrap_or(1)));
+    }
     let v4_reply = if use_raw_reply {
         data[..data.len().min(32)].to_vec()
     } else {
@@ -423,12 +430,35 @@ fn fuzz_async_socks(data: &[u8]) {
         r.extend_from_slice(&ipv4.octets());
         r
     };
+    let v4_host = if u.int_in_range(0u8..=15).unwrap_or(1) == 0 {
+        format!("{host}\0nul")
+    } else {
+        host.clone()
+    };
+    let v4_auth = if u.int_in_range(0u8..=15).unwrap_or(1) == 0 {
+        Some(("bad\0user".to_owned(), "pw".to_owned()))
+    } else {
+        auth.clone()
+    };
+    let mut v4_with_tail = v4_reply.clone();
+    if append_tunnel_sentinel {
+        v4_with_tail.extend_from_slice(b"TUNNEL");
+    }
+    check_socks4_state_machine_chunk_invariance(
+        is_socks4a,
+        ipv4,
+        &v4_host,
+        port,
+        v4_auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+        &v4_with_tail,
+        &read_splits,
+    );
     run_socks4_async_handshake(FuzzSocks4AsyncSpec {
         is_socks4a,
         addr: ipv4,
-        host: host.clone(),
+        host: v4_host,
         port,
-        auth: auth.clone(),
+        auth: v4_auth,
         server_reply: v4_reply,
         append_tunnel_sentinel,
         read_chunk_cap,
@@ -442,25 +472,41 @@ fn fuzz_async_socks(data: &[u8]) {
         read_err_at,
     });
 
-    // SOCKS5 / SOCKS5h async handshake.
+    // SOCKS5 / SOCKS5h pure state machine chunk-invariance + async handshake.
     let dns = if u.arbitrary::<bool>().unwrap_or(true) {
         FuzzSocks5Dns::Remote
     } else {
         FuzzSocks5Dns::Local
     };
     let resolved_addr = match dns {
-        FuzzSocks5Dns::Local => Some(if u.arbitrary::<bool>().unwrap_or(true) {
-            IpAddr::V4(ipv4)
-        } else {
-            IpAddr::V6(ipv6)
-        }),
+        FuzzSocks5Dns::Local => {
+            if u.int_in_range(0u8..=15).unwrap_or(1) == 0 {
+                None
+            } else {
+                Some(if u.arbitrary::<bool>().unwrap_or(true) {
+                    IpAddr::V4(ipv4)
+                } else {
+                    IpAddr::V6(ipv6)
+                })
+            }
+        }
         FuzzSocks5Dns::Remote => None,
+    };
+    let v5_host = if u.int_in_range(0u8..=15).unwrap_or(1) == 0 {
+        "a".repeat(256)
+    } else {
+        host
+    };
+    let v5_auth = match u.int_in_range(0u8..=15).unwrap_or(2) {
+        0 => Some(("u".repeat(256), "p".to_owned())),
+        1 => Some(("u".to_owned(), "p".repeat(256))),
+        _ => auth,
     };
     let v5_replies = if use_raw_reply {
         data[..data.len().min(64)].to_vec()
     } else {
         let mut stream = Vec::new();
-        if use_auth {
+        if v5_auth.is_some() {
             stream.extend_from_slice(&[0x05, 0x02, 0x01, 0x00]);
         } else {
             stream.extend_from_slice(&[0x05, 0x00]);
@@ -483,12 +529,25 @@ fn fuzz_async_socks(data: &[u8]) {
         stream.extend_from_slice(&port.to_be_bytes());
         stream
     };
-    run_socks5_async_handshake(FuzzSocks5AsyncSpec {
-        host,
+    let mut v5_with_tail = v5_replies.clone();
+    if append_tunnel_sentinel {
+        v5_with_tail.extend_from_slice(b"TUNNEL");
+    }
+    check_socks5_state_machine_chunk_invariance(
+        &v5_host,
         port,
         dns,
         resolved_addr,
-        auth,
+        v5_auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+        &v5_with_tail,
+        &read_splits,
+    );
+    run_socks5_async_handshake(FuzzSocks5AsyncSpec {
+        host: v5_host,
+        port,
+        dns,
+        resolved_addr,
+        auth: v5_auth,
         server_replies: v5_replies,
         append_tunnel_sentinel,
         read_chunk_cap,

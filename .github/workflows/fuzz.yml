@@ -86,8 +86,6 @@ on:
       - "crates/aioduct/src/cookie/**"
       - "crates/aioduct/src/hsts.rs"
       - "crates/aioduct/src/netrc.rs"
-      - "crates/aioduct/src/socks4.rs"
-      - "crates/aioduct/src/socks5.rs"
       - "crates/aioduct/src/throttle.rs"
       - "crates/aioduct/src/timeout.rs"
       - "crates/aioduct/src/timeout/**"

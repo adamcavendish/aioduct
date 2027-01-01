@@ -1,6 +1,5 @@
 mod auto_tune;
 mod builder;
-mod connect_handshake;
 mod connect_protocol;
 mod connection_deadline;
 mod connection_lifecycle;
@@ -25,8 +24,6 @@ mod service_binding;
 mod tcp_dial;
 
 pub use builder::HttpEngineBuilder;
-#[cfg(feature = "__fuzz")]
-pub(crate) use connect_handshake::fuzz_harness as connect_handshake_fuzz_harness;
 pub(crate) use connection_deadline::{AttemptTimeouts, ConnectionDeadline, DispatchDeadline};
 #[cfg(feature = "__fuzz")]
 pub(crate) use connection_lifecycle::fuzz_harness as connection_lifecycle_fuzz_harness;
@@ -47,7 +44,7 @@ pub(crate) mod flow_fuzz_harness;
 #[cfg(feature = "__fuzz")]
 pub(crate) use h2_peer_settings::fuzz_harness as h2_peer_settings_fuzz_harness;
 #[cfg(feature = "__fuzz")]
-pub(crate) use proxy_connect::proxy_connect_fuzz_harness;
+pub(crate) use proxy_connect::{proxy_connect_fuzz_harness, proxy_handshake_fuzz_harness};
 #[cfg(feature = "__fuzz")]
 pub(crate) use service_binding::fuzz_harness as service_binding_fuzz_harness;
 

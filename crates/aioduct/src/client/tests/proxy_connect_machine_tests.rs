@@ -20,10 +20,9 @@ use crate::h2c_probe::{H2cProbeAction, H2cProbeCache, H2cProbeKey};
 use crate::pool::{ConnectionPool, ProtocolHint, ProxyRoute};
 use crate::proxy::{
     ProxyChain, ProxyConfig, ProxyDispatchRoute, ProxyError, ProxyEstablishmentPlan, ProxyProtocol,
-    Socks4ReplyCode, Socks5ReplyCode, SocksProtocolKind,
+    Socks4ReplyCode, Socks5Dns, Socks5ReplyCode, SocksProtocolKind,
 };
 use crate::redirect::RedirectPolicy;
-use crate::socks5::Socks5Dns;
 
 fn addr(value: &str) -> SocketAddr {
     value.parse().unwrap()

@@ -4,7 +4,8 @@ mod tests {
     use std::pin::{Pin, pin};
     use std::task::{Context, Poll, Waker};
 
-    use crate::client::connect_handshake::{do_connect_handshake, parse_connect_response};
+    use crate::client::proxy_connect::do_connect_handshake;
+    use crate::proxy::connect_proto::parse_connect_response;
 
     struct PendingAfterBytesStream {
         response: Vec<u8>,
@@ -237,7 +238,28 @@ mod tokio_tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
 
-    use crate::client::connect_handshake::do_connect_handshake;
+    use crate::client::proxy_connect::{PrefixedIo, do_connect_handshake};
+
+    async fn read_exact_hyper<S: hyper::rt::Read + Unpin>(
+        stream: &mut S,
+        buf: &mut [u8],
+    ) -> std::io::Result<()> {
+        let mut read = 0;
+        while read < buf.len() {
+            let mut rbuf = hyper::rt::ReadBuf::new(&mut buf[read..]);
+            std::future::poll_fn(|cx| Pin::new(&mut *stream).poll_read(cx, rbuf.unfilled()))
+                .await?;
+            let n = rbuf.filled().len();
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "unexpected eof",
+                ));
+            }
+            read += n;
+        }
+        Ok(())
+    }
 
     async fn handshake_with_response(response: Vec<u8>) -> Result<(), crate::AioductError> {
         let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
@@ -362,12 +384,14 @@ mod tokio_tests {
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
         let stream = crate::runtime::tokio_rt::TokioIo::new(client_io);
-        let stream = do_connect_handshake(stream, &proxy, "target.example.com:443")
+        let (stream, leftover) = do_connect_handshake(stream, &proxy, "target.example.com:443")
             .await
             .unwrap();
-        let mut inner = stream.into_inner();
+        let mut tunneled = PrefixedIo::new(leftover, stream);
         let mut tunnel_byte = [0u8; 1];
-        inner.read_exact(&mut tunnel_byte).await.unwrap();
+        read_exact_hyper(&mut tunneled, &mut tunnel_byte)
+            .await
+            .unwrap();
 
         assert_eq!(tunnel_byte, *b"X");
     }
@@ -427,12 +451,14 @@ mod tokio_tests {
 
         let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
         let stream = crate::runtime::tokio_rt::TokioIo::new(client_io);
-        let stream = do_connect_handshake(stream, &proxy, "target.example.com:443")
+        let (stream, leftover) = do_connect_handshake(stream, &proxy, "target.example.com:443")
             .await
             .unwrap();
-        let mut inner = stream.into_inner();
+        let mut tunneled = PrefixedIo::new(leftover, stream);
         let mut tunnel_byte = [0u8; 1];
-        inner.read_exact(&mut tunnel_byte).await.unwrap();
+        read_exact_hyper(&mut tunneled, &mut tunnel_byte)
+            .await
+            .unwrap();
 
         assert_eq!(tunnel_byte, *b"X");
     }
@@ -463,12 +489,14 @@ mod tokio_tests {
 
             let proxy = crate::proxy::ProxyConfig::http("http://proxy:8080").unwrap();
             let stream = crate::runtime::tokio_rt::TokioIo::new(client_io);
-            let stream = do_connect_handshake(stream, &proxy, "target.example.com:443")
+            let (stream, leftover) = do_connect_handshake(stream, &proxy, "target.example.com:443")
                 .await
                 .unwrap();
-            let mut inner = stream.into_inner();
+            let mut tunneled = PrefixedIo::new(leftover, stream);
             let mut tunnel_bytes = [0u8; 6];
-            inner.read_exact(&mut tunnel_bytes).await.unwrap();
+            read_exact_hyper(&mut tunneled, &mut tunnel_bytes)
+                .await
+                .unwrap();
             assert_eq!(&tunnel_bytes, b"TUNNEL");
         }
     }
@@ -643,16 +671,11 @@ mod tokio_tests {
             let response = b"HTTP/1.1 200 Connection Established\r\n\r\n";
             let stream = FlushTrackingStream::new(response);
 
-            let result = do_connect_handshake(stream, &proxy, "example.com:80").await;
-            assert!(
-                result.is_ok(),
-                "handshake should succeed: {:?}",
-                result.err()
-            );
-            assert!(
-                result.unwrap().was_flushed(),
-                "stream should have been flushed"
-            );
+            let (stream, leftover) = do_connect_handshake(stream, &proxy, "example.com:80")
+                .await
+                .expect("handshake should succeed");
+            assert!(leftover.is_empty(), "no trailing tunnel bytes were sent");
+            assert!(stream.was_flushed(), "stream should have been flushed");
         });
     }
 
@@ -765,7 +788,7 @@ mod tokio_tests {
 
     #[test]
     fn parse_connect_response_details_distinguishes_all_framing_error_kinds_and_ows() {
-        use crate::client::connect_handshake::parse_connect_response_details;
+        use crate::proxy::connect_proto::parse_connect_response_details;
         use crate::proxy::{ProxyConnectResponseKind, ProxyError};
 
         assert_eq!(

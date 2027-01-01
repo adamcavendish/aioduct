@@ -1,12 +1,18 @@
 mod chain;
 mod config;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod connect_proto;
+#[cfg(not(target_arch = "wasm32"))]
 mod dispatch_route;
 mod error;
 #[cfg(not(target_arch = "wasm32"))]
 mod establishment_plan;
 mod no_proxy;
 mod settings;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod socks4_proto;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod socks5_proto;
 
 pub use chain::ProxyChain;
 pub use config::ProxyConfig;
@@ -23,9 +29,15 @@ pub(crate) use config::ProxyRouteIdentity;
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(crate) use config::ProxyScheme;
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use connect_proto::{ConnectAction, ConnectHandshake};
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) use dispatch_route::{ProxyDestination, ProxyDispatchRoute};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use establishment_plan::{ProxyEndpoint, ProxyEstablishmentPlan, ProxyHopPlan};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use socks4_proto::{Socks4Action, Socks4Handshake};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use socks5_proto::{Socks5Action, Socks5Dns, Socks5Handshake};
 
 #[cfg(all(feature = "__fuzz", not(target_arch = "wasm32")))]
 #[doc(hidden)]

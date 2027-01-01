@@ -176,10 +176,6 @@ pub mod response;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod runtime;
 #[cfg(not(target_arch = "wasm32"))]
-mod socks4;
-#[cfg(not(target_arch = "wasm32"))]
-mod socks5;
-#[cfg(not(target_arch = "wasm32"))]
 mod timeout;
 /// TLS error types, configuration, and connector abstractions.
 pub mod tls;

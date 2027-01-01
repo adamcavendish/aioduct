@@ -9,9 +9,8 @@ use crate::error::{AioductError, is_retryable_endpoint_io_kind};
 use crate::pool::ProtocolHint;
 use crate::proxy::{
     ProxyAuth, ProxyConfig, ProxyEndpoint, ProxyError, ProxyEstablishmentPlan, ProxyHopPlan,
-    ProxyProtocol, ProxyScheme,
+    ProxyProtocol, ProxyScheme, Socks5Dns,
 };
-use crate::socks5::Socks5Dns;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ProxyTargetAttempt {

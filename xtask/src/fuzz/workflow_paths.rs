@@ -311,7 +311,7 @@ fn resolve_crate_module_path(
         let slice = &segments[..candidate_len];
         let mut rel_parts: Vec<&str> = slice.iter().map(String::as_str).collect();
 
-        // Handle `<mod>_fuzz_harness` sibling re-exports such as `client::connect_handshake_fuzz_harness`.
+        // Handle `<mod>_fuzz_harness` sibling re-exports such as `client::proxy_connect_fuzz_harness`.
         if let Some(last) = rel_parts.last_mut()
             && let Some(stripped) = last.strip_suffix("_fuzz_harness")
         {
