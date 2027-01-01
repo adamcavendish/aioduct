@@ -1,5 +1,5 @@
 use super::*;
-#[cfg(all(not(target_arch = "wasm32"), feature = "tokio"))]
+#[cfg(not(target_arch = "wasm32"))]
 use crate::body::BoxBodySend;
 use http::HeaderMap;
 use http::header::ACCEPT_ENCODING;
@@ -63,9 +63,9 @@ fn accept_encoding_includes_gzip() {
     );
 }
 
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_gzip_round_trip() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_gzip_round_trip() {
     use bytes::Bytes;
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -93,7 +93,9 @@ async fn maybe_decompress_gzip_round_trip() {
     assert!(!headers.contains_key(CONTENT_ENCODING));
     assert!(!headers.contains_key(CONTENT_LENGTH));
 
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert_eq!(&collected[..], b"hello gzip");
 }
 
@@ -116,9 +118,9 @@ fn accept_encoding_debug() {
 //# The "deflate" coding is a "zlib" data format [RFC1950] containing a
 //# "deflate" compressed data stream [RFC1951] that uses a combination of
 //# the Lempel-Ziv (LZ77) compression algorithm and Huffman coding.
-#[cfg(all(feature = "deflate", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_deflate_round_trip() {
+#[cfg(all(feature = "deflate", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_deflate_round_trip() {
     use bytes::Bytes;
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
@@ -146,13 +148,15 @@ async fn maybe_decompress_deflate_round_trip() {
     assert!(!headers.contains_key(CONTENT_ENCODING));
     assert!(!headers.contains_key(CONTENT_LENGTH));
 
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert_eq!(&collected[..], b"hello deflate");
 }
 
-#[cfg(all(feature = "brotli", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_brotli_round_trip() {
+#[cfg(all(feature = "brotli", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_brotli_round_trip() {
     use bytes::Bytes;
     use http::header::{CONTENT_ENCODING, CONTENT_LENGTH};
     use http_body_util::BodyExt;
@@ -179,13 +183,15 @@ async fn maybe_decompress_brotli_round_trip() {
 
     assert!(!headers.contains_key(CONTENT_ENCODING));
 
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert_eq!(&collected[..], b"hello brotli");
 }
 
-#[cfg(all(feature = "zstd", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_zstd_round_trip() {
+#[cfg(all(feature = "zstd", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_zstd_round_trip() {
     use bytes::Bytes;
     use http::header::{CONTENT_ENCODING, CONTENT_LENGTH};
     use http_body_util::BodyExt;
@@ -208,13 +214,15 @@ async fn maybe_decompress_zstd_round_trip() {
 
     assert!(!headers.contains_key(CONTENT_ENCODING));
 
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert_eq!(&collected[..], b"hello zstd");
 }
 
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_empty_gzip_body() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_empty_gzip_body() {
     use http::header::CONTENT_ENCODING;
     use http_body_util::BodyExt;
 
@@ -226,13 +234,15 @@ async fn maybe_decompress_empty_gzip_body() {
     let ae = AcceptEncoding::default();
     let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert!(collected.is_empty());
 }
 
-#[cfg(feature = "tokio")]
-#[tokio::test]
-async fn maybe_decompress_unknown_encoding_passthrough() {
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn maybe_decompress_unknown_encoding_passthrough() {
     use bytes::Bytes;
     use http::header::CONTENT_ENCODING;
     use http_body_util::BodyExt;
@@ -247,13 +257,15 @@ async fn maybe_decompress_unknown_encoding_passthrough() {
     let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     assert!(headers.contains_key(CONTENT_ENCODING));
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert_eq!(&collected[..], b"raw");
 }
 
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_gzip_disabled_passthrough() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_gzip_disabled_passthrough() {
     use bytes::Bytes;
     use http::header::CONTENT_ENCODING;
     use http_body_util::BodyExt;
@@ -272,13 +284,15 @@ async fn maybe_decompress_gzip_disabled_passthrough() {
     let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
     assert!(headers.contains_key(CONTENT_ENCODING));
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert_eq!(&collected[..], raw);
 }
 
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_gzip_finish_with_no_remaining() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_gzip_finish_with_no_remaining() {
     // Test the path where decoder.finish() returns an empty Vec (line 309)
     // This happens when all decompressed output was already flushed during
     // intermediate write_chunk + take_output calls.
@@ -304,14 +318,16 @@ async fn maybe_decompress_gzip_finish_with_no_remaining() {
     let ae = AcceptEncoding::default();
     let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert_eq!(collected.len(), 65536);
     assert!(collected.iter().all(|&b| b == b'A'));
 }
 
-#[cfg(all(feature = "deflate", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_corrupt_deflate_returns_error() {
+#[cfg(all(feature = "deflate", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_corrupt_deflate_returns_error() {
     use bytes::Bytes;
     use http::header::CONTENT_ENCODING;
     use http_body_util::BodyExt;
@@ -326,7 +342,7 @@ async fn maybe_decompress_corrupt_deflate_returns_error() {
     let ae = AcceptEncoding::default();
     let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
-    let err = result_body.collect().await.unwrap_err();
+    let err = crate::runtime::fake::block_on(result_body.collect()).unwrap_err();
     assert!(
         matches!(
             err,
@@ -342,9 +358,9 @@ async fn maybe_decompress_corrupt_deflate_returns_error() {
     );
 }
 
-#[cfg(all(feature = "brotli", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_corrupt_brotli_returns_error() {
+#[cfg(all(feature = "brotli", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_corrupt_brotli_returns_error() {
     use bytes::Bytes;
     use http::header::CONTENT_ENCODING;
     use http_body_util::BodyExt;
@@ -359,7 +375,7 @@ async fn maybe_decompress_corrupt_brotli_returns_error() {
     let ae = AcceptEncoding::default();
     let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
-    let err = result_body.collect().await.unwrap_err();
+    let err = crate::runtime::fake::block_on(result_body.collect()).unwrap_err();
     assert!(
         matches!(
             err,
@@ -375,9 +391,9 @@ async fn maybe_decompress_corrupt_brotli_returns_error() {
     );
 }
 
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_body_with_trailers_frame() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_body_with_trailers_frame() {
     // Test the path where a frame is NOT data (e.g., trailers frame)
     // This should hit line 290-291 (cx.waker().wake_by_ref() + Pending)
     use bytes::Bytes;
@@ -435,13 +451,15 @@ async fn maybe_decompress_body_with_trailers_frame() {
     let ae = AcceptEncoding::default();
     let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert_eq!(&collected[..], b"with trailers");
 }
 
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_upstream_body_error() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_upstream_body_error() {
     // Test the path where the upstream body returns an error (lines 294-296)
     use bytes::Bytes;
     use http::header::CONTENT_ENCODING;
@@ -482,13 +500,13 @@ async fn maybe_decompress_upstream_body_error() {
     let ae = AcceptEncoding::default();
     let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
-    let result = result_body.collect().await;
+    let result = crate::runtime::fake::block_on(result_body.collect());
     assert!(result.is_err(), "upstream body error should propagate");
 }
 
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_multi_encoding_with_identity() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_multi_encoding_with_identity() {
     use bytes::Bytes;
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -509,13 +527,15 @@ async fn maybe_decompress_multi_encoding_with_identity() {
     let ae = AcceptEncoding::default();
     let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert_eq!(&collected[..], b"multi-encoding");
 }
 
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_corrupt_gzip_returns_error() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_corrupt_gzip_returns_error() {
     use bytes::Bytes;
     use http::header::CONTENT_ENCODING;
     use http_body_util::BodyExt;
@@ -530,7 +550,7 @@ async fn maybe_decompress_corrupt_gzip_returns_error() {
     let ae = AcceptEncoding::default();
     let result_body = maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &ae);
 
-    let err = result_body.collect().await.unwrap_err();
+    let err = crate::runtime::fake::block_on(result_body.collect()).unwrap_err();
     assert!(
         matches!(
             err,
@@ -560,9 +580,9 @@ async fn maybe_decompress_corrupt_gzip_returns_error() {
 //# representation; the representation is defined in terms of the coded
 //# form, and all other metadata about the representation is about the
 //# coded form unless otherwise noted in the metadata definition.
-#[cfg(all(feature = "gzip", feature = "deflate", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_double_layer_deflate_then_gzip() {
+#[cfg(all(feature = "gzip", feature = "deflate", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_double_layer_deflate_then_gzip() {
     use bytes::Bytes;
     use flate2::Compression;
     use flate2::write::{GzEncoder, ZlibEncoder};
@@ -597,13 +617,15 @@ async fn maybe_decompress_double_layer_deflate_then_gzip() {
     assert!(!headers.contains_key(CONTENT_ENCODING));
     assert!(!headers.contains_key(CONTENT_LENGTH));
 
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert_eq!(&collected[..], original);
 }
 
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_partial_decode_preserves_remaining_header() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_partial_decode_preserves_remaining_header() {
     use bytes::Bytes;
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -630,7 +652,9 @@ async fn maybe_decompress_partial_decode_preserves_remaining_header() {
     let remaining = headers.get(CONTENT_ENCODING).unwrap().to_str().unwrap();
     assert_eq!(remaining, "custom-enc");
 
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert_eq!(&collected[..], b"partial test");
 }
 
@@ -640,9 +664,9 @@ async fn maybe_decompress_partial_decode_preserves_remaining_header() {
 /// When the inner body yields data that the decoder buffers without output,
 /// poll_frame should loop internally to pull more data rather than returning
 /// Pending and relying on a self-wake.
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn no_spurious_pending_on_buffered_decode() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn no_spurious_pending_on_buffered_decode() {
     use bytes::Bytes;
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -745,9 +769,9 @@ async fn no_spurious_pending_on_buffered_decode() {
     );
 }
 
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn decompress_strips_content_length() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn decompress_strips_content_length() {
     use bytes::Bytes;
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -779,7 +803,9 @@ async fn decompress_strips_content_length() {
     );
 
     // Verify the actual body content
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert_eq!(&collected[..], b"content length must go");
 }
 
@@ -1019,9 +1045,9 @@ fn decompress_bytes_truncated_brotli_errors() {
     );
 }
 
-#[cfg(all(feature = "zstd", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_truncated_zstd_errors() {
+#[cfg(all(feature = "zstd", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_truncated_zstd_errors() {
     use http_body_util::BodyExt;
 
     let plain = b"AIODUCT-ZSTD-STREAM-".repeat(40);
@@ -1036,7 +1062,7 @@ async fn maybe_decompress_truncated_zstd_errors() {
 
     let result_body =
         maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &AcceptEncoding::default());
-    let err = result_body.collect().await.unwrap_err();
+    let err = crate::runtime::fake::block_on(result_body.collect()).unwrap_err();
     assert!(
         matches!(
             err,
@@ -1052,9 +1078,9 @@ async fn maybe_decompress_truncated_zstd_errors() {
     );
 }
 
-#[cfg(all(feature = "brotli", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_truncated_brotli_errors() {
+#[cfg(all(feature = "brotli", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_truncated_brotli_errors() {
     use std::io::Write;
 
     use http_body_util::BodyExt;
@@ -1076,14 +1102,14 @@ async fn maybe_decompress_truncated_brotli_errors() {
     let result_body =
         maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &AcceptEncoding::default());
     assert!(
-        result_body.collect().await.is_err(),
+        crate::runtime::fake::block_on(result_body.collect()).is_err(),
         "truncated streaming brotli body must return an error"
     );
 }
 
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_local_mode_gzip_round_trip() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_local_mode_gzip_round_trip() {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use http_body_util::BodyExt;
@@ -1102,7 +1128,9 @@ async fn maybe_decompress_local_mode_gzip_round_trip() {
     let result_body =
         maybe_decompress::<crate::mode::LocalMode>(&mut headers, body, &AcceptEncoding::default());
     assert!(!headers.contains_key(CONTENT_ENCODING));
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert_eq!(&collected[..], b"local mode gzip body");
 }
 
@@ -1169,9 +1197,9 @@ fn parse_content_encodings_trims_http_ows_only_and_ignores_comma_only() {
     assert_eq!(parse_content_encodings(&nbsp_headers), vec!["\u{00A0}gzip"]);
 }
 
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_empty_data_frame_before_eof_succeeds() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_empty_data_frame_before_eof_succeeds() {
     use http_body_util::BodyExt;
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -1203,13 +1231,15 @@ async fn maybe_decompress_empty_data_frame_before_eof_succeeds() {
     let result_body =
         maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &AcceptEncoding::default());
 
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert!(collected.is_empty());
 }
 
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_flushes_all_data_before_trailers_and_fails_on_truncation() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_flushes_all_data_before_trailers_and_fails_on_truncation() {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use http_body_util::BodyExt;
@@ -1246,62 +1276,67 @@ async fn maybe_decompress_flushes_all_data_before_trailers_and_fails_on_truncati
         }
     }
 
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(b"payload before trailers").unwrap();
-    let compressed = encoder.finish().unwrap();
+    crate::runtime::fake::block_on(async {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(b"payload before trailers").unwrap();
+        let compressed = encoder.finish().unwrap();
 
-    // Valid gzip + trailers: every data frame must precede the trailers frame.
-    let mut headers = HeaderMap::new();
-    headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
-    let body: BoxBodySend = crate::body::box_send_body(DataThenTrailersBody {
-        state: 0,
-        data: Bytes::from(compressed.clone()),
-    });
-    let mut result_body =
-        maybe_decompress::<crate::mode::SendMode>(&mut headers, body, &AcceptEncoding::default());
-    let mut seen_trailers = false;
-    let mut data_out = Vec::new();
-    while let Some(frame) = result_body.frame().await {
-        let frame = frame.unwrap();
-        if let Ok(data) = frame.into_data() {
-            assert!(
-                !seen_trailers,
-                "decompressed data frame must never arrive after trailers"
-            );
-            data_out.extend_from_slice(&data);
-        } else {
-            seen_trailers = true;
-        }
-    }
-    assert!(seen_trailers);
-    assert_eq!(data_out, b"payload before trailers");
-
-    // Truncated gzip + trailers: decoder.finish() must error instead of emitting trailers.
-    let mut trunc_headers = HeaderMap::new();
-    trunc_headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
-    let trunc_body: BoxBodySend = crate::body::box_send_body(DataThenTrailersBody {
-        state: 0,
-        data: Bytes::copy_from_slice(&compressed[..compressed.len() / 2]),
-    });
-    let trunc_result = maybe_decompress::<crate::mode::SendMode>(
-        &mut trunc_headers,
-        trunc_body,
-        &AcceptEncoding::default(),
-    );
-    let trunc_err = trunc_result.collect().await.unwrap_err();
-    assert!(
-        matches!(
-            trunc_err,
-            crate::AioductError::BodyDecode {
-                kind: crate::BodyDecodeKind::Decompress {
-                    encoding: crate::DecompressEncoding::Gzip,
-                    ..
-                },
-                ..
+        // Valid gzip + trailers: every data frame must precede the trailers frame.
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
+        let body: BoxBodySend = crate::body::box_send_body(DataThenTrailersBody {
+            state: 0,
+            data: Bytes::from(compressed.clone()),
+        });
+        let mut result_body = maybe_decompress::<crate::mode::SendMode>(
+            &mut headers,
+            body,
+            &AcceptEncoding::default(),
+        );
+        let mut seen_trailers = false;
+        let mut data_out = Vec::new();
+        while let Some(frame) = result_body.frame().await {
+            let frame = frame.unwrap();
+            if let Ok(data) = frame.into_data() {
+                assert!(
+                    !seen_trailers,
+                    "decompressed data frame must never arrive after trailers"
+                );
+                data_out.extend_from_slice(&data);
+            } else {
+                seen_trailers = true;
             }
-        ),
-        "truncated gzip stream followed by trailers must error with BodyDecode(Gzip), got {trunc_err:?}"
-    );
+        }
+        assert!(seen_trailers);
+        assert_eq!(data_out, b"payload before trailers");
+
+        // Truncated gzip + trailers: decoder.finish() must error instead of emitting trailers.
+        let mut trunc_headers = HeaderMap::new();
+        trunc_headers.insert(CONTENT_ENCODING, "gzip".parse().unwrap());
+        let trunc_body: BoxBodySend = crate::body::box_send_body(DataThenTrailersBody {
+            state: 0,
+            data: Bytes::copy_from_slice(&compressed[..compressed.len() / 2]),
+        });
+        let trunc_result = maybe_decompress::<crate::mode::SendMode>(
+            &mut trunc_headers,
+            trunc_body,
+            &AcceptEncoding::default(),
+        );
+        let trunc_err = trunc_result.collect().await.unwrap_err();
+        assert!(
+            matches!(
+                trunc_err,
+                crate::AioductError::BodyDecode {
+                    kind: crate::BodyDecodeKind::Decompress {
+                        encoding: crate::DecompressEncoding::Gzip,
+                        ..
+                    },
+                    ..
+                }
+            ),
+            "truncated gzip stream followed by trailers must error with BodyDecode(Gzip), got {trunc_err:?}"
+        );
+    });
 }
 
 #[cfg(any(
@@ -1322,9 +1357,9 @@ fn nested_io_error_wrapping_decoded_size_exceeded_maps_to_typed_variant() {
     );
 }
 
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn maybe_decompress_unknown_outer_encoding_stops_without_decoding_inner_gzip() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn maybe_decompress_unknown_outer_encoding_stops_without_decoding_inner_gzip() {
     use http::header::CONTENT_LENGTH;
     use http_body_util::BodyExt;
 
@@ -1348,6 +1383,8 @@ async fn maybe_decompress_unknown_outer_encoding_stops_without_decoding_inner_gz
         headers.get(CONTENT_LENGTH).unwrap().to_str().unwrap(),
         raw.len().to_string()
     );
-    let collected = result_body.collect().await.unwrap().to_bytes();
+    let collected = crate::runtime::fake::block_on(result_body.collect())
+        .unwrap()
+        .to_bytes();
     assert_eq!(collected, raw);
 }

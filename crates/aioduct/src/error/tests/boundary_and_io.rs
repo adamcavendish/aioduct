@@ -50,7 +50,7 @@ fn from_io_error_routes_wrapped_rustls_error_to_tls() {
     }
 }
 
-#[cfg(all(feature = "tokio", feature = "rustls", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "rustls", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn from_hyper_error_extracts_transport_rustls_but_preserves_user_body_errors() {
     use std::io;
@@ -182,11 +182,11 @@ async fn from_hyper_error_extracts_transport_rustls_but_preserves_user_body_erro
     assert!(!err.is_tls());
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn is_closed_hyper_canceled() {
     // Create a duplex connection and drop server side to trigger a canceled hyper error
-    use crate::runtime::tokio_rt::TokioIo;
+    use aioduct_test_server::TokioIo;
 
     let (client_io, server_io) = tokio::io::duplex(1024);
     let io = TokioIo::new(client_io);
@@ -224,12 +224,12 @@ async fn is_closed_hyper_canceled() {
     );
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn is_closed_hyper_non_canceled_returns_false() {
     // Create a hyper error that is NOT canceled/closed/incomplete
     // A parse error (sending garbage) is neither canceled nor closed
-    use crate::runtime::tokio_rt::TokioIo;
+    use aioduct_test_server::TokioIo;
     use tokio::io::AsyncWriteExt;
 
     let (client_io, mut server_io) = tokio::io::duplex(1024);
@@ -265,13 +265,13 @@ async fn is_closed_hyper_non_canceled_returns_false() {
     }
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn is_connect_for_hyper_connection_error() {
     // Create a custom IO that fails with ConnectionRefused on read/write.
     // The handshake itself returns immediately; the error surfaces when we
     // drive the connection or send a request.
-    use crate::runtime::tokio_rt::TokioIo;
+    use aioduct_test_server::TokioIo;
     use std::io;
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -352,7 +352,7 @@ async fn is_connect_for_hyper_connection_error() {
     }
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn from_hyper_error_user_body_passes_through_upload_local_and_isolates_transport_errors() {
     use std::pin::Pin;
@@ -456,7 +456,7 @@ async fn from_hyper_error_user_body_passes_through_upload_local_and_isolates_tra
     );
 }
 
-#[cfg(feature = "tokio")]
+#[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn from_hyper_error_canceled_with_unexpected_eof_remains_closed_and_stale() {
     use std::pin::Pin;

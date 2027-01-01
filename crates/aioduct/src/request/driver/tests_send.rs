@@ -6,11 +6,11 @@ use http_body_util::BodyExt;
 
 use crate::HttpEngine;
 use crate::body::RequestBody;
-use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
+use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
 use super::*;
 
-fn test_client() -> HttpEngine<TokioRuntime, TcpConnector> {
+fn test_client() -> HttpEngine<DevPollRuntime, DevTcpConnector> {
     HttpEngine::new()
 }
 
@@ -672,7 +672,7 @@ async fn configured_retry_preserves_configured_request() {
     })
     .await;
 
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
         .default_headers(http::HeaderMap::from_iter([(
             http::header::HeaderName::from_static("x-finalized-request"),
             http::HeaderValue::from_static("first"),
@@ -737,7 +737,7 @@ async fn digest_retry_preserves_configured_request() {
     })
     .await;
 
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
         .digest_auth("user", "pass")
         .default_headers(http::HeaderMap::from_iter([(
             http::header::HeaderName::from_static("x-finalized-request"),
@@ -773,7 +773,7 @@ async fn unsupported_digest_challenge_does_not_mutate_finalized_retry_state() {
 
     let classified_method = Arc::new(Mutex::new(None));
     let observed_method = classified_method.clone();
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
         .digest_auth("user", "pass")
         .build()
         .unwrap();
@@ -813,7 +813,7 @@ async fn digest_retry_respects_configured_retry_count() {
             .unwrap())
     })
     .await;
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
         .digest_auth("user", "pass")
         .build()
         .unwrap();
@@ -844,7 +844,7 @@ async fn digest_retry_respects_configured_retry_budget() {
     })
     .await;
     let budget = crate::retry::RetryBudget::new(0, 0);
-    let client = HttpEngine::<TokioRuntime, TcpConnector>::builder()
+    let client = HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
         .digest_auth("user", "pass")
         .build()
         .unwrap();

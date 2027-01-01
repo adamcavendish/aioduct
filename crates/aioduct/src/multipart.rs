@@ -1569,7 +1569,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod streaming_tests {
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -1579,14 +1579,16 @@ mod streaming_tests {
 
     use super::*;
 
-    async fn collect_streaming(mp: Multipart) -> String {
-        let body = mp.into_streaming_body();
-        let collected = body.collect().await.unwrap().to_bytes();
-        String::from_utf8(collected.to_vec()).unwrap()
+    fn collect_streaming(mp: Multipart) -> String {
+        crate::runtime::fake::block_on(async {
+            let body = mp.into_streaming_body();
+            let collected = body.collect().await.unwrap().to_bytes();
+            String::from_utf8(collected.to_vec()).unwrap()
+        })
     }
 
-    #[tokio::test]
-    async fn streaming_buffered_text_field() {
+    #[test]
+    fn streaming_buffered_text_field() {
         let mp = Multipart::new().text("name", "value");
         let boundary = mp
             .content_type()
@@ -1595,7 +1597,7 @@ mod streaming_tests {
             .unwrap()
             .trim_matches('"')
             .to_owned();
-        let body = collect_streaming(mp).await;
+        let body = collect_streaming(mp);
 
         assert!(body.contains(&format!("--{boundary}\r\n")));
         assert!(body.contains("Content-Disposition: form-data; name=\"name\"\r\n"));
@@ -1603,8 +1605,8 @@ mod streaming_tests {
         assert!(body.ends_with(&format!("--{boundary}--\r\n")));
     }
 
-    #[tokio::test]
-    async fn streaming_honors_custom_boundary() {
+    #[test]
+    fn streaming_honors_custom_boundary() {
         let stream_body =
             StreamingBody::new(http_body_util::Full::new(Bytes::from("streamed-value")));
         let mp = Multipart::new()
@@ -1613,64 +1615,64 @@ mod streaming_tests {
             .part(Part::stream("field", stream_body));
         assert!(mp.has_streaming_parts());
 
-        let body = collect_streaming(mp).await;
+        let body = collect_streaming(mp);
         assert!(body.starts_with("--CustomStreamBoundary123\r\n"));
         assert!(body.ends_with("--CustomStreamBoundary123--\r\n"));
         assert!(body.contains("streamed-value"));
     }
 
-    #[tokio::test]
-    async fn streaming_file_part_with_filename_and_content_type() {
+    #[test]
+    fn streaming_file_part_with_filename_and_content_type() {
         let mp = Multipart::new().file("upload", "test.txt", "text/plain", b"contents".to_vec());
-        let body = collect_streaming(mp).await;
+        let body = collect_streaming(mp);
 
         assert!(body.contains("filename=\"test.txt\""));
         assert!(body.contains("Content-Type: text/plain\r\n"));
         assert!(body.contains("contents"));
     }
 
-    #[tokio::test]
-    async fn streaming_filename_without_content_type() {
+    #[test]
+    fn streaming_filename_without_content_type() {
         let part = Part::text("f", "v").file_name("data.bin");
         let mp = Multipart::new().part(part);
-        let body = collect_streaming(mp).await;
+        let body = collect_streaming(mp);
 
         assert!(body.contains("filename=\"data.bin\""));
         assert!(!body.contains("Content-Type:"));
     }
 
-    #[tokio::test]
-    async fn streaming_content_type_without_filename() {
+    #[test]
+    fn streaming_content_type_without_filename() {
         let part = Part::text("f", "v").mime_str("application/json");
         let mp = Multipart::new().part(part);
-        let body = collect_streaming(mp).await;
+        let body = collect_streaming(mp);
 
         assert!(body.contains("name=\"f\""));
         assert!(!body.contains("filename="));
         assert!(body.contains("Content-Type: application/json\r\n"));
     }
 
-    #[tokio::test]
-    async fn streaming_no_filename_no_content_type() {
+    #[test]
+    fn streaming_no_filename_no_content_type() {
         let mp = Multipart::new().text("plain", "hi");
-        let body = collect_streaming(mp).await;
+        let body = collect_streaming(mp);
 
         assert!(body.contains("name=\"plain\""));
         assert!(!body.contains("filename="));
         assert!(!body.contains("Content-Type:"));
     }
 
-    #[tokio::test]
-    async fn streaming_custom_headers() {
+    #[test]
+    fn streaming_custom_headers() {
         let part = Part::text("f", "v").header("X-Custom", "test-value");
         let mp = Multipart::new().part(part);
-        let body = collect_streaming(mp).await;
+        let body = collect_streaming(mp);
 
         assert!(body.contains("X-Custom: test-value\r\n"));
     }
 
-    #[tokio::test]
-    async fn streaming_multiple_buffered_parts() {
+    #[test]
+    fn streaming_multiple_buffered_parts() {
         let mp = Multipart::new().text("a", "1").text("b", "2").file(
             "c",
             "c.txt",
@@ -1684,15 +1686,15 @@ mod streaming_tests {
             .unwrap()
             .trim_matches('"')
             .to_owned();
-        let body = collect_streaming(mp).await;
+        let body = collect_streaming(mp);
 
         let boundary_count = body.matches(&format!("--{boundary}\r\n")).count();
         assert_eq!(boundary_count, 3);
         assert!(body.contains(&format!("--{boundary}--\r\n")));
     }
 
-    #[tokio::test]
-    async fn streaming_with_stream_body() {
+    #[test]
+    fn streaming_with_stream_body() {
         let data = bytes::Bytes::from("streamed data");
         let stream_body = StreamingBody::new(http_body_util::Full::new(data));
 
@@ -1700,15 +1702,15 @@ mod streaming_tests {
             .file_name("stream.bin")
             .mime_str("application/octet-stream");
         let mp = Multipart::new().part(part);
-        let body = collect_streaming(mp).await;
+        let body = collect_streaming(mp);
 
         assert!(body.contains("filename=\"stream.bin\""));
         assert!(body.contains("Content-Type: application/octet-stream\r\n"));
         assert!(body.contains("streamed data"));
     }
 
-    #[tokio::test]
-    async fn streaming_mixed_buffered_and_stream() {
+    #[test]
+    fn streaming_mixed_buffered_and_stream() {
         let stream_body = StreamingBody::new(http_body_util::Full::new(bytes::Bytes::from(
             "stream content",
         )));
@@ -1723,15 +1725,15 @@ mod streaming_tests {
             .unwrap()
             .trim_matches('"')
             .to_owned();
-        let body = collect_streaming(mp).await;
+        let body = collect_streaming(mp);
 
         assert!(body.contains("text_value"));
         assert!(body.contains("stream content"));
         assert!(body.ends_with(&format!("--{boundary}--\r\n")));
     }
 
-    #[tokio::test]
-    async fn streaming_empty_multipart() {
+    #[test]
+    fn streaming_empty_multipart() {
         let mp = Multipart::new();
         let boundary = mp
             .content_type()
@@ -1740,13 +1742,13 @@ mod streaming_tests {
             .unwrap()
             .trim_matches('"')
             .to_owned();
-        let body = collect_streaming(mp).await;
+        let body = collect_streaming(mp);
 
         assert_eq!(body, format!("--{boundary}--\r\n"));
     }
 
-    #[tokio::test]
-    async fn streaming_body_with_trailers_frame() {
+    #[test]
+    fn streaming_body_with_trailers_frame() {
         // Test the path where a streaming body returns a non-data frame (trailers).
         // The stream should skip it (continue) and eventually get the body data.
         use std::pin::Pin;
@@ -1789,7 +1791,7 @@ mod streaming_tests {
 
         let part = Part::stream("field", body);
         let mp = Multipart::new().part(part);
-        let body_out = collect_streaming(mp).await;
+        let body_out = collect_streaming(mp);
 
         assert!(
             body_out.contains("actual data"),
@@ -1797,8 +1799,8 @@ mod streaming_tests {
         );
     }
 
-    #[tokio::test]
-    async fn streaming_error_propagation() {
+    #[test]
+    fn streaming_error_propagation() {
         use std::pin::Pin;
         use std::task::{Context, Poll};
 
@@ -1822,12 +1824,12 @@ mod streaming_tests {
         let mp = Multipart::new().part(part);
         let body = mp.into_streaming_body();
 
-        let result = body.collect().await;
+        let result = crate::runtime::fake::block_on(body.collect());
         assert!(result.is_err());
     }
 
-    #[tokio::test]
-    async fn streaming_and_buffered_outputs_are_byte_identical_with_binary_and_escapes() {
+    #[test]
+    fn streaming_and_buffered_outputs_are_byte_identical_with_binary_and_escapes() {
         let binary = Bytes::from_static(b"\x00\x01\x02\r\n\xff\xfehello");
         let build = || {
             Multipart::new()
@@ -1843,17 +1845,14 @@ mod streaming_tests {
         };
 
         let buffered = build().into_bytes();
-        let streamed = build()
-            .into_streaming_body()
-            .collect()
-            .await
+        let streamed = crate::runtime::fake::block_on(build().into_streaming_body().collect())
             .unwrap()
             .to_bytes();
         assert_eq!(buffered, streamed);
     }
 
-    #[tokio::test]
-    async fn streaming_skips_empty_data_frames_and_preserves_error_variant() {
+    #[test]
+    fn streaming_skips_empty_data_frames_and_preserves_error_variant() {
         struct EmptyThenDataBody {
             step: u8,
         }
@@ -1878,49 +1877,52 @@ mod streaming_tests {
             }
         }
 
-        let mp = Multipart::new()
-            .with_boundary("SKIP_EMPTY")
-            .unwrap()
-            .part(Part::stream(
-                "s",
-                StreamingBody::new(EmptyThenDataBody { step: 0 }),
-            ));
-        let mut body = mp.into_streaming_body();
-        let mut collected = BytesMut::new();
-        while let Some(frame) = body.frame().await {
-            let data = frame.unwrap().into_data().unwrap();
-            assert!(!data.is_empty(), "stream must not yield empty data frames");
-            collected.put_slice(&data);
-        }
-        assert_eq!(
-            collected.as_ref(),
-            b"--SKIP_EMPTY\r\nContent-Disposition: form-data; name=\"s\"\r\n\r\nchunk\r\n--SKIP_EMPTY--\r\n"
-        );
-
-        // Preserves original AioductError variant without stringifying into Other.
-        struct TimeoutBody;
-        impl Body for TimeoutBody {
-            type Data = Bytes;
-            type Error = AioductError;
-
-            fn poll_frame(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
-                Poll::Ready(Some(Err(AioductError::Timeout)))
+        crate::runtime::fake::block_on(async {
+            let mp = Multipart::new()
+                .with_boundary("SKIP_EMPTY")
+                .unwrap()
+                .part(Part::stream(
+                    "s",
+                    StreamingBody::new(EmptyThenDataBody { step: 0 }),
+                ));
+            let mut body = mp.into_streaming_body();
+            let mut collected = BytesMut::new();
+            while let Some(frame) = body.frame().await {
+                let data = frame.unwrap().into_data().unwrap();
+                assert!(!data.is_empty(), "stream must not yield empty data frames");
+                collected.put_slice(&data);
             }
-        }
+            assert_eq!(
+                collected.as_ref(),
+                b"--SKIP_EMPTY\r\nContent-Disposition: form-data; name=\"s\"\r\n\r\nchunk\r\n--SKIP_EMPTY--\r\n"
+            );
 
-        let err = Multipart::new()
-            .part(Part::stream("t", StreamingBody::new(TimeoutBody)))
-            .into_streaming_body()
-            .collect()
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, AioductError::Timeout),
-            "expected Timeout error preserved directly, got {err:?}"
-        );
+            // Preserves original AioductError variant without stringifying into Other.
+            struct TimeoutBody;
+            impl Body for TimeoutBody {
+                type Data = Bytes;
+                type Error = AioductError;
+
+                fn poll_frame(
+                    self: Pin<&mut Self>,
+                    _cx: &mut Context<'_>,
+                ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>>
+                {
+                    Poll::Ready(Some(Err(AioductError::Timeout)))
+                }
+            }
+
+            let err = Multipart::new()
+                .part(Part::stream("t", StreamingBody::new(TimeoutBody)))
+                .into_streaming_body()
+                .collect()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, AioductError::Timeout),
+                "expected Timeout error preserved directly, got {err:?}"
+            );
+        });
     }
 
     #[test]

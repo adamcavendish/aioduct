@@ -5,8 +5,8 @@ mod verifier;
 pub use config::{AlpnProtocol, RustlsConnector};
 pub use stream::TlsStream;
 
-#[cfg(all(test, feature = "rustls", feature = "tokio"))]
+#[cfg(all(test, feature = "rustls"))]
 use verifier::NoVerifier;
 
-#[cfg(all(test, feature = "rustls", feature = "tokio"))]
+#[cfg(all(test, feature = "rustls"))]
 mod tests;

@@ -439,7 +439,7 @@ mod transport_impl {
         }
     }
 
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     pub(super) async fn prepare_h3_with_group<M: H3TransportMode>(
         handshake: lifecycle::HandshakeGuard<M::QuicConn>,
         observation: Option<ConnectionObservationOwner>,

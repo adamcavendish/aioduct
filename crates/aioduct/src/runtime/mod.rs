@@ -11,6 +11,8 @@ pub(crate) mod system_resolver;
 pub(crate) mod task_group;
 #[cfg(any(test, feature = "tokio", feature = "smol"))]
 pub(crate) mod tcp_transport;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod test_runtime;
 pub(crate) mod time;
 mod traits;
 pub(crate) mod transport;

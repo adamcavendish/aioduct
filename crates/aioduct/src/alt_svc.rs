@@ -1182,30 +1182,32 @@ mod tests {
         assert!(!entry.supports_h3());
     }
 
-    #[cfg(all(
-        feature = "http3",
-        feature = "rustls",
-        feature = "tokio",
-        not(target_arch = "wasm32")
-    ))]
-    #[tokio::test]
-    async fn test_cache_engine_clone_shares_state() {
-        let client = crate::TokioClient::builder().http3(true).build().unwrap();
-        let cloned = client.clone();
-        let origin = https_origin("shared.com:443");
-        let entries = vec![AltSvcEntry {
-            protocol: Version::HTTP_3,
-            host: None,
-            port: 443,
-            max_age: Duration::from_secs(3600),
-            recorded_at: client.inner.core.alt_svc_cache.now(),
-        }];
-        client
-            .inner
-            .core
-            .alt_svc_cache
-            .insert(origin.clone(), entries.into());
-        assert!(cloned.inner.core.alt_svc_cache.lookup_h3(&origin).is_some());
+    #[cfg(all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")))]
+    #[test]
+    fn test_cache_engine_clone_shares_state() {
+        use crate::runtime::fake::{FakeRuntime, NoopSendConnector};
+
+        FakeRuntime::enter(|_| {
+            let client = crate::HttpEngine::<FakeRuntime, NoopSendConnector>::builder()
+                .http3(true)
+                .build()
+                .unwrap();
+            let cloned = client.clone();
+            let origin = https_origin("shared.com:443");
+            let entries = vec![AltSvcEntry {
+                protocol: Version::HTTP_3,
+                host: None,
+                port: 443,
+                max_age: Duration::from_secs(3600),
+                recorded_at: client.inner.core.alt_svc_cache.now(),
+            }];
+            client
+                .inner
+                .core
+                .alt_svc_cache
+                .insert(origin.clone(), entries.into());
+            assert!(cloned.inner.core.alt_svc_cache.lookup_h3(&origin).is_some());
+        });
     }
 
     #[test]

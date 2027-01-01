@@ -1,6 +1,5 @@
+use aioduct_test_server::TokioIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-use crate::runtime::tokio_rt::TokioIo;
 
 use super::*;
 
@@ -49,6 +48,7 @@ async fn debug_format() {
     assert!(dbg.contains("Upgraded"));
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn async_read_write_round_trip() {
     let (mut upgraded, mut server) = upgraded_from_handshake().await;
@@ -68,6 +68,7 @@ async fn async_read_write_round_trip() {
     assert_eq!(&buf, b"pong");
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn shutdown_closes_write_side() {
     let (mut upgraded, mut server) = upgraded_from_handshake().await;
@@ -128,6 +129,7 @@ async fn hyper_write_shutdown() {
     assert_eq!(n, 0);
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_async_read_returns_data_correctly() {
     let (mut upgraded, mut server) = upgraded_from_handshake().await;
@@ -141,6 +143,7 @@ async fn tokio_async_read_returns_data_correctly() {
     assert_eq!(&buf[..n], b"test-data");
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_async_read_eof_after_server_close() {
     let (mut upgraded, server) = upgraded_from_handshake().await;

@@ -441,7 +441,7 @@ pub(crate) async fn on_upgrade_local(
     finish_upgrade_handoff(response, handoff, result)
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(test)]
 mod tests_send;
 
 #[cfg(test)]

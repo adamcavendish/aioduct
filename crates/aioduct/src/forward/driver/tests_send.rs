@@ -4,11 +4,11 @@ use http::header::HeaderValue;
 
 use crate::client::HttpEngineSend;
 use crate::pool::ProtocolHint;
-use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
+use crate::runtime::fake::{FakeRuntime, NoopSendConnector};
 
 use super::*;
 
-fn test_client() -> HttpEngineSend<TokioRuntime, TcpConnector> {
+fn test_client() -> HttpEngineSend<FakeRuntime, NoopSendConnector> {
     HttpEngineSend::new()
 }
 
@@ -185,11 +185,11 @@ fn chained_builder() {
     assert_eq!(builder.remove_headers.len(), 1);
 }
 
-#[tokio::test]
-async fn send_without_upstream_returns_error() {
+#[test]
+fn send_without_upstream_returns_error() {
     let client = test_client();
     let req = dummy_request("/path");
-    let result = ForwardBuilder::new(&client, req).send().await;
+    let result = crate::runtime::fake::block_on(ForwardBuilder::new(&client, req).send());
     assert!(result.is_err());
     match result.unwrap_err() {
         AioductError::InvalidUrl(msg) => assert!(msg.contains("no upstream")),
@@ -197,28 +197,30 @@ async fn send_without_upstream_returns_error() {
     }
 }
 
-#[tokio::test]
-async fn send_with_upstream_no_authority_returns_error() {
+#[test]
+fn send_with_upstream_no_authority_returns_error() {
     let client = test_client();
     let req = dummy_request("/path");
-    let result = ForwardBuilder::new(&client, req)
-        .upstream("/just-a-path")
-        .send()
-        .await;
+    let result = crate::runtime::fake::block_on(
+        ForwardBuilder::new(&client, req)
+            .upstream("/just-a-path")
+            .send(),
+    );
     match result.unwrap_err() {
         AioductError::InvalidUrl(msg) => assert!(msg.contains("upstream has no authority")),
         other => panic!("expected InvalidUrl, got: {other:?}"),
     }
 }
 
-#[tokio::test]
-async fn send_with_invalid_upstream_returns_recorded_error() {
+#[test]
+fn send_with_invalid_upstream_returns_recorded_error() {
     let client = test_client();
     let req = dummy_request("/path");
-    let result = ForwardBuilder::new(&client, req)
-        .upstream("http://bad host")
-        .send()
-        .await;
+    let result = crate::runtime::fake::block_on(
+        ForwardBuilder::new(&client, req)
+            .upstream("http://bad host")
+            .send(),
+    );
     match result.unwrap_err() {
         AioductError::InvalidUrl(msg) => assert!(msg.contains("invalid forward upstream")),
         other => panic!("expected InvalidUrl, got: {other:?}"),

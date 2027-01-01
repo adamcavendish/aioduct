@@ -2320,31 +2320,35 @@ fn into_http_response_overwrites_stale_age_header() {
     assert_eq!(resp.headers()[AGE], "42");
 }
 
-#[cfg(all(feature = "tokio", not(target_arch = "wasm32")))]
-#[tokio::test]
-async fn into_http_response_send_and_local_modes_preserve_body_and_age() {
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn into_http_response_send_and_local_modes_preserve_body_and_age() {
     use http_body_util::BodyExt;
 
-    let make_cached = || CachedResponse {
-        status: StatusCode::OK,
-        headers: HeaderMap::new(),
-        body: Bytes::from_static(b"cached body"),
-        age: Duration::from_secs(7),
-        captured_at: MonoTime::ZERO,
-        staleness: Duration::ZERO,
-    };
+    crate::runtime::fake::block_on(async {
+        let make_cached = || CachedResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(b"cached body"),
+            age: Duration::from_secs(7),
+            captured_at: MonoTime::ZERO,
+            staleness: Duration::ZERO,
+        };
 
-    let send_resp = make_cached().into_http_response_at::<crate::mode::SendMode>(MonoTime::ZERO);
-    assert_eq!(send_resp.status(), StatusCode::OK);
-    assert_eq!(send_resp.headers()[AGE], "7");
-    let send_bytes = send_resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&send_bytes[..], b"cached body");
+        let send_resp =
+            make_cached().into_http_response_at::<crate::mode::SendMode>(MonoTime::ZERO);
+        assert_eq!(send_resp.status(), StatusCode::OK);
+        assert_eq!(send_resp.headers()[AGE], "7");
+        let send_bytes = send_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&send_bytes[..], b"cached body");
 
-    let local_resp = make_cached().into_http_response_at::<crate::mode::LocalMode>(MonoTime::ZERO);
-    assert_eq!(local_resp.status(), StatusCode::OK);
-    assert_eq!(local_resp.headers()[AGE], "7");
-    let local_bytes = local_resp.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&local_bytes[..], b"cached body");
+        let local_resp =
+            make_cached().into_http_response_at::<crate::mode::LocalMode>(MonoTime::ZERO);
+        assert_eq!(local_resp.status(), StatusCode::OK);
+        assert_eq!(local_resp.headers()[AGE], "7");
+        let local_bytes = local_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&local_bytes[..], b"cached body");
+    });
 }
 
 #[test]

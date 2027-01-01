@@ -665,9 +665,9 @@ fn decompress_passthrough_no_encoding() {
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
-#[cfg(all(feature = "gzip", feature = "tokio"))]
-#[tokio::test]
-async fn decompress_skips_206_partial_content_and_preserves_headers() {
+#[cfg(all(feature = "gzip", not(target_arch = "wasm32")))]
+#[test]
+fn decompress_skips_206_partial_content_and_preserves_headers() {
     use std::io::Write;
 
     use flate2::Compression;
@@ -710,7 +710,7 @@ async fn decompress_skips_206_partial_content_and_preserves_headers() {
             .and_then(|v| v.to_str().ok()),
         Some(slice.len().to_string().as_str())
     );
-    let collected = resp.bytes().await.unwrap();
+    let collected = crate::runtime::fake::block_on(resp.bytes()).unwrap();
     assert_eq!(collected, slice);
 }
 
@@ -747,23 +747,21 @@ fn decompress_skips_204_and_304_and_preserves_headers() {
     }
 }
 
-#[cfg(feature = "tokio")]
 #[test]
 fn apply_read_timeout_wraps_body() {
-    use crate::runtime::tokio_rt::TokioRuntime;
+    use crate::runtime::fake::FakeRuntime;
     let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
         http_body_util::Full::new(bytes::Bytes::from("timeout")).map_err(|never| match never {}),
     ));
     let inner = http::Response::builder().body(body).unwrap();
     let resp = Response::new(inner, "http://example.com".parse().unwrap());
-    let resp = resp.apply_read_timeout::<TokioRuntime>(std::time::Duration::from_secs(5));
+    let resp = resp.apply_read_timeout::<FakeRuntime>(std::time::Duration::from_secs(5));
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
-#[cfg(feature = "tokio")]
 #[test]
 fn apply_bandwidth_limit_wraps_body() {
-    use crate::runtime::tokio_rt::TokioRuntime;
+    use crate::runtime::fake::FakeRuntime;
     let body = ResponseBody::<SendMode>::from_boxed(crate::body::box_send_body(
         http_body_util::Full::new(bytes::Bytes::from("limited")).map_err(|never| match never {}),
     ));
@@ -772,7 +770,7 @@ fn apply_bandwidth_limit_wraps_body() {
     let limiter = crate::bandwidth::BandwidthLimiter::new(1024)
         .unwrap()
         .into_attached();
-    let resp = resp.apply_bandwidth_limit::<TokioRuntime>(limiter);
+    let resp = resp.apply_bandwidth_limit::<FakeRuntime>(limiter);
     assert_eq!(resp.status(), StatusCode::OK);
 }
 
