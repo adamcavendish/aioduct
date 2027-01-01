@@ -49,6 +49,8 @@ pub(crate) mod hosts;
 pub(crate) mod machine;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod mdns;
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) mod proto;
 #[cfg(all(feature = "dns", not(target_arch = "wasm32")))]
 pub(crate) mod resolver;
 #[cfg_attr(not(test), allow(dead_code))]

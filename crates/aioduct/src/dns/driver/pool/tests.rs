@@ -1384,23 +1384,14 @@ fn framed_mux_error_classification_retry_vs_no_masking_and_bucket_lru() {
             assert_eq!(error.io_kind(), Some(bad_kind));
         }
 
-        // 5g. FramedDnsQuery shorter than 2-byte header rejected immediately.
+        // 5g. FramedDnsQuery shorter than 2-byte Message ID header rejected
+        //     at encode time before touching any connection.
         {
-            let (client, _server) = MemoryDuplex::pair();
-            let (handle, _driver) = new_framed_mux::<MemoryDuplex, FakeDnsTransport, _>(
-                client,
-                Duration::from_secs(10),
-                4,
-                Arc::clone(&shutdown),
-                |_| {},
-            );
-            let tiny = FramedDnsQuery::encode(&[0xAA]).unwrap();
-            let (error, retry) =
-                expect_framed_failed(rt.block_on(handle.send_query(tiny, ConnReuse::Fresh)));
-            assert_eq!(retry, RetryDisposition::Terminal);
             assert_eq!(
-                error,
-                DnsError::Framing(crate::dns::DnsFramingKind::QueryFrameTooShort { actual: 1 })
+                FramedDnsQuery::encode(&[0xAA]),
+                Err(DnsError::Framing(
+                    crate::dns::DnsFramingKind::QueryFrameTooShort { actual: 1 }
+                ))
             );
         }
 

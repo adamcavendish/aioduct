@@ -27,7 +27,8 @@ use crate::dns::doh_response::DohExchangeReply;
 use crate::dns::mdns::{
     DEFAULT_MDNS_PORT, MDNS_IP_TTL, MDNS_MAX_RECV_BUF_LEN, MdnsInterfaceSnapshot,
 };
-use crate::dns::wire::{TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame, encode_tcp_frame};
+pub(super) use crate::dns::proto::framed::FramedDnsQuery;
+use crate::dns::wire::{TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame};
 
 /// Maximum UDP datagram receive buffer capacity in octets (covers EDNS0 replies
 /// up to 4096 bytes while keeping per-exchange allocations bounded).
@@ -437,34 +438,6 @@ pub(super) fn map_read_error(err: io::Error) -> DnsError {
 
 fn zero_length_frame_error() -> DnsError {
     DnsError::Framing(crate::dns::DnsFramingKind::ZeroLengthFrame)
-}
-
-/// Pre-encoded 2-byte length-prefixed DNS-over-TCP/DoT query frame backed by
-/// [`encode_tcp_frame`] (RFC 1035 §4.2.2, RFC 7766 §8, RFC 7858 §3.3).
-#[derive(Clone)]
-pub(super) struct FramedDnsQuery(Vec<u8>);
-
-impl FramedDnsQuery {
-    /// Validate and encode a raw DNS wire query with its 2-byte big-endian
-    /// length prefix before opening any socket.
-    pub(super) fn encode(packet: &[u8]) -> Result<Self, DnsError> {
-        encode_tcp_frame(packet).map(Self)
-    }
-
-    pub(super) fn as_bytes(&self) -> &[u8] {
-        &self.0
-    }
-
-    #[cfg(any(
-        feature = "tokio",
-        feature = "smol",
-        feature = "compio",
-        test,
-        feature = "__fuzz"
-    ))]
-    pub(super) fn into_bytes(self) -> Vec<u8> {
-        self.0
-    }
 }
 
 /// Execute one 2-byte length-prefixed DNS exchange over any poll-based
@@ -2887,12 +2860,19 @@ mod tests {
 
     #[test]
     fn framed_dns_exchange_writes_single_frame_flushes_and_handles_split_header_short_reads() {
-        // Empty and >65535-byte queries are rejected before touching any stream;
-        // exact 1-byte and 65535-byte boundary frames encode cleanly.
+        // Empty, 1-byte (< 2-octet TXID), and >65535-byte queries are rejected
+        // before touching any stream; exact 2-byte and 65535-byte boundary
+        // frames encode cleanly.
         assert_eq!(
             FramedDnsQuery::encode(&[]).err(),
             Some(DnsError::Wire(
                 crate::dns::DnsWireKind::InvalidTcpFrameLength
+            ))
+        );
+        assert_eq!(
+            FramedDnsQuery::encode(&[0x42]).err(),
+            Some(DnsError::Framing(
+                crate::dns::DnsFramingKind::QueryFrameTooShort { actual: 1 }
             ))
         );
         assert_eq!(
@@ -2902,10 +2882,9 @@ mod tests {
                 max: usize::from(u16::MAX),
             }))
         );
-        assert_eq!(
-            FramedDnsQuery::encode(&[0x42]).unwrap().as_bytes(),
-            &[0x00, 0x01, 0x42]
-        );
+        let min_query = FramedDnsQuery::encode(&[0x42, 0x24]).unwrap();
+        assert_eq!(min_query.as_bytes(), &[0x00, 0x02, 0x42, 0x24]);
+        assert_eq!(min_query.txid(), 0x4224);
         let max_query = FramedDnsQuery::encode(&vec![0x5A; usize::from(u16::MAX)]).unwrap();
         assert_eq!(max_query.as_bytes().len(), usize::from(u16::MAX) + 2);
         assert_eq!(&max_query.as_bytes()[..2], &[0xFF, 0xFF]);

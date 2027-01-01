@@ -1,17 +1,18 @@
-//! Generic RFC 7766 §6.2 / §7 and RFC 7858 §3.4 pipelined DNS frame
-//! multiplexer for persistent DNS-over-TCP and DNS-over-TLS connections.
+//! Async I/O driver shell over [`FramedDnsMachine`] for persistent RFC 7766
+//! §6.2 / §7 and RFC 7858 §3.4 pipelined DNS-over-TCP and DNS-over-TLS
+//! connections.
 //!
-//! Drives any `hyper::rt::Read + hyper::rt::Write + Unpin + 'static` stream
-//! (plain TCP or `rustls::TlsStream`) inside a single `poll_fn` loop without
-//! splitting the stream, with `#![forbid(unsafe_code)]`, bounded concurrency,
-//! RFC 7766 §6.2.1 in-flight Message ID collision deferral, RFC 7766 §7
-//! out-of-order response demultiplexing, cancellation-safe frame draining,
-//! idle timeout eviction via `T::now` / `T::sleep_until`, and immediate
-//! shutdown when the owning [`super::DnsConnPool`] drops.
+//! All framing, RFC 7766 §6.2.1 Message ID collision deferral, RFC 7766 §7
+//! out-of-order response demultiplexing, orphan accounting, idle timeout
+//! deadlines, and RFC 7766 §6.2.4 / RFC 7858 §3.4 close/retry decisions live
+//! in the pure Sans-IO [`crate::dns::proto::framed::FramedDnsMachine`]. This
+//! module owns only the async `hyper::rt::Read + hyper::rt::Write` stream,
+//! lock-guarded submission queue, synchronous caller-drop orphan flag,
+//! [`SleepUntilMono`] timer, and [`ShutdownSubscription`].
 
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::future::{Future, poll_fn};
 use std::io;
 use std::marker::PhantomData;
@@ -24,19 +25,12 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use super::sync::{ReplySender, ShutdownSignal, ShutdownSubscription, next_pool_id, reply_channel};
-use super::{ConnReuse, RetryDisposition};
 use crate::core::time::{MonoTime, Timeline};
 use crate::dns::DnsError;
 use crate::dns::driver::engine::{MonoDeadline, SleepUntilMono};
-use crate::dns::driver::transport::{DnsTransport, FramedDnsQuery};
-use crate::dns::wire::{TCP_LENGTH_PREFIX_LEN, TcpFrameDecode, decode_tcp_frame};
-
-/// Maximum single DNS TCP/DoT frame size: 2-byte length prefix + 65,535-byte
-/// DNS wire message.
-const MAX_DNS_TCP_FRAME_BYTES: usize = TCP_LENGTH_PREFIX_LEN + (u16::MAX as usize);
-
-/// Initial read buffer size (holds typical DNS responses without reallocation).
-const INITIAL_READ_BUF_BYTES: usize = 4096;
+use crate::dns::driver::transport::{DnsTransport, map_io_error, map_read_error};
+use crate::dns::proto::framed::{FramedDnsEvent, FramedDnsMachine, FramedDnsQuery, FramedQueryId};
+use crate::dns::proto::{ConnReuse, RetryDisposition};
 
 /// Maximum consecutive ready passes inside one `poll()` before cooperatively
 /// yielding back to single-threaded executors (`CompioRuntime`, `SmolRuntime`,
@@ -65,18 +59,16 @@ const QUERY_COMPLETED: u8 = 2;
 const QUERY_ORPHANED: u8 = 3;
 
 struct PendingSend {
-    txid: u16,
-    frame: Vec<u8>,
+    query: FramedDnsQuery,
     reuse: ConnReuse,
     wire_state: Arc<AtomicU8>,
     reply: ReplySender<FramedSendOutcome>,
 }
 
-struct InFlightSlot {
-    txid: u16,
-    reuse: ConnReuse,
+struct DriverSlot {
     wire_state: Arc<AtomicU8>,
     reply: ReplySender<FramedSendOutcome>,
+    notified_orphan: bool,
 }
 
 struct MuxShared {
@@ -116,23 +108,13 @@ impl FramedMuxHandle {
         query: FramedDnsQuery,
         reuse: ConnReuse,
     ) -> FramedSendOutcome {
-        let frame = query.into_bytes();
-        if frame.len() < TCP_LENGTH_PREFIX_LEN + 2 {
-            let actual = frame.len().saturating_sub(TCP_LENGTH_PREFIX_LEN);
-            return FramedSendOutcome::Failed {
-                error: DnsError::Framing(crate::dns::DnsFramingKind::QueryFrameTooShort { actual }),
-                retry: RetryDisposition::Terminal,
-            };
-        }
-        let txid = u16::from_be_bytes([
-            frame[TCP_LENGTH_PREFIX_LEN],
-            frame[TCP_LENGTH_PREFIX_LEN + 1],
-        ]);
-
         let wire_state = Arc::new(AtomicU8::new(QUERY_QUEUED));
         let cancel_shared = Arc::clone(&self.shared);
         let cancel_wire_state = Arc::clone(&wire_state);
         let (reply_tx, reply_rx) = reply_channel(move || {
+            if cancel_wire_state.load(Ordering::Acquire) == QUERY_COMPLETED {
+                return;
+            }
             let waker = {
                 let mut shared = cancel_shared.lock();
                 if cancel_wire_state
@@ -168,14 +150,17 @@ impl FramedMuxHandle {
         let driver_waker = {
             let mut shared = self.shared.lock();
             if shared.closed || shared.orphaned_in_flight > 0 {
+                // Mark completed before dropping `reply_rx` so the cancel hook
+                // skips re-locking `self.shared` and avoids spuriously waking
+                // the driver.
+                wire_state.store(QUERY_COMPLETED, Ordering::Release);
                 return FramedSendOutcome::Failed {
                     error: DnsError::UnexpectedEof,
                     retry: RetryDisposition::Retryable,
                 };
             }
             shared.queued.push_back(PendingSend {
-                txid,
-                frame,
+                query,
                 reuse,
                 wire_state,
                 reply: reply_tx,
@@ -226,29 +211,20 @@ where
         id,
         stream,
         shared,
-        deferred: VecDeque::new(),
-        in_flight: Vec::new(),
-        write_buf: Vec::new(),
-        write_pos: 0,
-        needs_flush: false,
-        read_buf: vec![0u8; INITIAL_READ_BUF_BYTES],
-        read_filled: 0,
-        completed_replies: 0,
+        machine: FramedDnsMachine::new(MonoTime::ZERO, idle_timeout, max_in_flight),
+        slots: HashMap::new(),
         timeline,
-        last_activity: MonoTime::ZERO,
-        idle_timeout,
-        max_in_flight: max_in_flight.max(1),
         idle_sleep: None,
         shutdown: ShutdownSubscription::new(shutdown),
         on_evict: Some(on_evict),
-        finished: false,
+        closed_and_evicted: false,
         _transport: PhantomData,
     };
     (handle, driver)
 }
 
-/// Background driver owning one persistent TCP or DoT stream and multiplexing
-/// concurrent pipelined DNS exchanges over it.
+/// Background driver owning one persistent TCP or DoT stream and driving
+/// [`FramedDnsMachine`] over it.
 pub(super) struct FramedMuxDriver<S, T, E>
 where
     S: hyper::rt::Read + hyper::rt::Write + Unpin + 'static,
@@ -258,28 +234,14 @@ where
     id: u64,
     stream: S,
     shared: Arc<Mutex<MuxShared>>,
-    deferred: VecDeque<PendingSend>,
-    in_flight: Vec<InFlightSlot>,
-    write_buf: Vec<u8>,
-    write_pos: usize,
-    needs_flush: bool,
-    read_buf: Vec<u8>,
-    read_filled: usize,
-    completed_replies: usize,
+    machine: FramedDnsMachine,
+    slots: HashMap<FramedQueryId, DriverSlot>,
     timeline: Timeline,
-    last_activity: MonoTime,
-    idle_timeout: Duration,
-    max_in_flight: usize,
-    idle_sleep: Option<Pin<Box<SleepUntilMono<T>>>>,
+    idle_sleep: Option<(MonoTime, Pin<Box<SleepUntilMono<T>>>)>,
     shutdown: ShutdownSubscription,
     on_evict: Option<E>,
-    finished: bool,
+    closed_and_evicted: bool,
     _transport: PhantomData<fn() -> T>,
-}
-
-enum CloseReason {
-    Graceful,
-    Error(DnsError),
 }
 
 impl<S, T, E> FramedMuxDriver<S, T, E>
@@ -294,82 +256,88 @@ where
         poll_fn(|cx| self.poll_drive(cx)).await;
     }
 
+    fn finish_if_closed(&mut self) -> bool {
+        if self.machine.is_closed() {
+            self.drain_machine_events();
+            return true;
+        }
+        false
+    }
+
     fn poll_drive(&mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.finished {
+        if self.closed_and_evicted {
             return Poll::Ready(());
         }
 
         for pass in 0..MAX_DRIVER_PASSES {
             if self.shutdown.poll_triggered(cx) {
-                self.close_and_evict(CloseReason::Graceful);
-                return Poll::Ready(());
-            }
-
-            // If every query already written to the wire has been canceled or
-            // timed out without a reply (and no live sibling remains), close
-            // and evict immediately so a blackholed/stalled TCP/DoT connection
-            // neither leaks until idle timeout nor poisons later lookups.
-            if self.has_only_orphaned_in_flight() {
-                self.close_and_evict(CloseReason::Graceful);
+                self.machine.on_shutdown();
+                self.drain_machine_events();
                 return Poll::Ready(());
             }
 
             let mut progressed = false;
 
-            if self.admit_queued_queries(cx) {
+            if self.sync_cancellations() {
                 progressed = true;
             }
-
-            match self.poll_write_and_flush(cx) {
-                Ok(true) => progressed = true,
-                Ok(false) => {}
-                Err(err) => {
-                    self.close_and_evict(CloseReason::Error(err));
-                    return Poll::Ready(());
-                }
-            }
-
-            match self.poll_read_and_dispatch(cx) {
-                ReadOutcome::Progressed => {
-                    progressed = true;
-                    if self.has_only_orphaned_in_flight() {
-                        self.close_and_evict(CloseReason::Graceful);
-                        return Poll::Ready(());
-                    }
-                    // Completing an in-flight TXID may unblock deferred queries.
-                    if self.admit_queued_queries(cx) {
-                        progressed = true;
-                    }
-                }
-                ReadOutcome::Pending => {}
-                ReadOutcome::Close(reason) => {
-                    self.close_and_evict(reason);
-                    return Poll::Ready(());
-                }
-            }
-
-            if self.has_only_orphaned_in_flight() {
-                self.close_and_evict(CloseReason::Graceful);
+            if self.finish_if_closed() {
                 return Poll::Ready(());
             }
 
-            // Re-check queue under lock and arm driver_waker if no more work
-            // is immediately ready.
-            if self.all_live_callers_idle() {
-                let deadline = self.last_activity.saturating_add(self.idle_timeout);
-                let sleep = self.idle_sleep.get_or_insert_with(|| {
-                    Box::pin(MonoDeadline::new(self.timeline, deadline).sleep::<T>())
-                });
-                if sleep.as_mut().poll(cx).is_ready() {
-                    //= references/rfc/rfc7766.txt#section-6.2.3
-                    //# To mitigate the risk of unintentional server overload, DNS clients
-                    //# MUST take care to minimise the idle time of established DNS-over-TCP
-                    //# sessions made to any individual server.  DNS clients SHOULD close the
-                    //# TCP connection of an idle session, unless an idle timeout has been
-                    //# established using some other signalling mechanism, for example,
-                    //# [edns-tcp-keepalive].
-                    self.close_and_evict(CloseReason::Graceful);
-                    return Poll::Ready(());
+            if self.admit_queued_queries(cx) {
+                progressed = true;
+            }
+            if self.finish_if_closed() {
+                return Poll::Ready(());
+            }
+
+            if self.poll_write_and_flush(cx) {
+                progressed = true;
+            }
+            if self.machine.is_closed() {
+                return Poll::Ready(());
+            }
+
+            if self.poll_read_and_dispatch(cx) {
+                progressed = true;
+            }
+            if self.machine.is_closed() {
+                return Poll::Ready(());
+            }
+
+            if self.sync_cancellations() {
+                progressed = true;
+            }
+            if self.finish_if_closed() {
+                return Poll::Ready(());
+            }
+
+            // Completing an in-flight TXID may unblock deferred queries.
+            if self.admit_eligible_deferred() {
+                progressed = true;
+            }
+
+            // Arm, refresh, or clear idle timeout sleep per `machine.idle_deadline()`.
+            if let Some(deadline) = self.machine.idle_deadline() {
+                let rearm = self
+                    .idle_sleep
+                    .as_ref()
+                    .is_none_or(|(armed, _)| *armed != deadline);
+                if rearm {
+                    self.idle_sleep = Some((
+                        deadline,
+                        Box::pin(MonoDeadline::new(self.timeline, deadline).sleep::<T>()),
+                    ));
+                }
+                if let Some((_, sleep)) = self.idle_sleep.as_mut()
+                    && sleep.as_mut().poll(cx).is_ready()
+                {
+                    let now = self.timeline.at(T::now()).max(deadline);
+                    if self.machine.on_timeout(now) {
+                        self.drain_machine_events();
+                        return Poll::Ready(());
+                    }
                 }
             } else {
                 self.idle_sleep = None;
@@ -386,11 +354,7 @@ where
         Poll::Pending
     }
 
-    fn has_only_orphaned_in_flight(&self) -> bool {
-        !self.in_flight.is_empty() && self.in_flight.iter().all(|s| s.reply.is_canceled())
-    }
-
-    fn complete_in_flight_slot(&self, slot: &InFlightSlot) {
+    fn complete_in_flight_slot(&self, slot: &DriverSlot) {
         if slot
             .wire_state
             .compare_exchange(
@@ -408,303 +372,204 @@ where
         }
     }
 
-    /// Returns `true` when there are no live callers waiting for responses.
-    fn all_live_callers_idle(&self) -> bool {
-        self.deferred.iter().all(|q| q.reply.is_canceled())
-            && self.in_flight.iter().all(|s| s.reply.is_canceled())
-            && self.write_pos == self.write_buf.len()
-            && !self.needs_flush
+    /// Forward synchronous caller cancellations observed on atomic `wire_state`
+    /// slots into [`FramedDnsMachine::cancel`].
+    fn sync_cancellations(&mut self) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let mut progressed = false;
+        let mut canceled_pre_wire = Vec::new();
+        let mut newly_orphaned = Vec::new();
+
+        for (&id, slot) in &mut self.slots {
+            match slot.wire_state.load(Ordering::Acquire) {
+                QUERY_COMPLETED => canceled_pre_wire.push(id),
+                QUERY_ORPHANED if !slot.notified_orphan => {
+                    slot.notified_orphan = true;
+                    newly_orphaned.push(id);
+                }
+                _ => {}
+            }
+        }
+
+        for id in canceled_pre_wire {
+            if self.machine.cancel(id) {
+                progressed = true;
+            }
+            let _ = self.slots.remove(&id);
+        }
+        for id in newly_orphaned {
+            if self.machine.cancel(id) {
+                progressed = true;
+            }
+        }
+        progressed
     }
 
-    /// Pull queued queries from `self.shared` and admit non-colliding queries
-    /// into `self.write_buf` / `self.in_flight` up to `self.max_in_flight`.
+    /// Drain newly submitted queries from `self.shared`, register
+    /// `driver_waker`, enqueue valid live queries into [`FramedDnsMachine`],
+    /// and admit eligible deferred queries onto the wire.
     fn admit_queued_queries(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progressed = false;
 
-        // First drop canceled deferred queries without sending bytes on the wire.
-        let before_def = self.deferred.len();
-        self.deferred.retain(|q| !q.reply.is_canceled());
-        if self.deferred.len() != before_def {
-            progressed = true;
-        }
-
-        // Pull newly submitted queries and register driver_waker atomically.
         let mut incoming = {
             let mut shared = self.shared.lock();
             shared.driver_waker = Some(cx.waker().clone());
             std::mem::take(&mut shared.queued)
         };
 
-        // Try deferred queries first (FIFO fairness once their TXID frees up),
-        // then newly arrived queries.
-        let deferred_count = self.deferred.len();
-        for _ in 0..deferred_count {
-            let Some(query) = self.deferred.pop_front() else {
-                break;
-            };
-            if query.reply.is_canceled() {
+        while let Some(pending) = incoming.pop_front() {
+            if pending.reply.is_canceled() {
+                pending.wire_state.store(QUERY_COMPLETED, Ordering::Release);
                 progressed = true;
                 continue;
             }
-            if self.try_admit(query) {
-                progressed = true;
+            match self.machine.enqueue(pending.query, pending.reuse) {
+                Some(id) => {
+                    self.slots.insert(
+                        id,
+                        DriverSlot {
+                            wire_state: pending.wire_state,
+                            reply: pending.reply,
+                            notified_orphan: false,
+                        },
+                    );
+                }
+                None => {
+                    pending.wire_state.store(QUERY_COMPLETED, Ordering::Release);
+                    pending.reply.send(FramedSendOutcome::Failed {
+                        error: DnsError::UnexpectedEof,
+                        retry: RetryDisposition::Retryable,
+                    });
+                    progressed = true;
+                }
             }
         }
 
-        while let Some(query) = incoming.pop_front() {
-            if query.reply.is_canceled() {
-                progressed = true;
-                continue;
-            }
-            if self.try_admit(query) {
-                progressed = true;
-            }
+        if self.admit_eligible_deferred() {
+            progressed = true;
         }
-
         progressed
     }
 
-    /// Admit `query` onto the wire if capacity allows and its 16-bit Message ID
-    /// is not currently in flight on this connection (RFC 7766 §6.2.1);
-    /// otherwise park it in `self.deferred`.
-    fn try_admit(&mut self, query: PendingSend) -> bool {
-        //= references/rfc/rfc7766.txt#section-6.2.1
-        //# When sending multiple queries over a TCP connection, clients MUST NOT
-        //# reuse the DNS Message ID of an in-flight query on that connection in
-        //# order to avoid Message ID collisions.  This is especially important
-        //# if the server could be performing out-of-order processing (see
-        //# Section 7).
-        //= references/rfc/rfc7766.txt#section-6.2.1.1
-        //# In order to achieve performance on par with UDP, DNS clients SHOULD
-        //# pipeline their queries.  When a DNS client sends multiple queries to
-        //# a server, it SHOULD NOT wait for an outstanding reply before sending
-        //# the next query.
-        if self.in_flight.len() >= self.max_in_flight
-            || self.in_flight.iter().any(|slot| slot.txid == query.txid)
-        {
-            self.deferred.push_back(query);
-            return false;
+    /// Atomically promote eligible deferred queries from `QUERY_QUEUED` to
+    /// `QUERY_IN_FLIGHT` right before committing them into `FramedDnsMachine`'s
+    /// wire buffer so concurrent caller drops never race with wire admission.
+    fn admit_eligible_deferred(&mut self) -> bool {
+        let mut progressed = false;
+        while let Some(id) = self.machine.next_admittable() {
+            let can_admit = self.slots.get(&id).is_some_and(|slot| {
+                !slot.reply.is_canceled()
+                    && slot
+                        .wire_state
+                        .compare_exchange(
+                            QUERY_QUEUED,
+                            QUERY_IN_FLIGHT,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+            });
+            if can_admit {
+                let now = self.timeline.at(T::now());
+                if self.machine.admit(id, now) {
+                    progressed = true;
+                }
+            } else {
+                // Caller canceled before bytes were committed to the wire;
+                // mark `QUERY_COMPLETED` so a preempted drop hook skips
+                // locking `self.shared`.
+                if let Some(slot) = self.slots.remove(&id) {
+                    slot.wire_state.store(QUERY_COMPLETED, Ordering::Release);
+                }
+                let _ = self.machine.cancel(id);
+                progressed = true;
+            }
         }
-
-        if query
-            .wire_state
-            .compare_exchange(
-                QUERY_QUEUED,
-                QUERY_IN_FLIGHT,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            // Caller canceled before bytes were written to the wire.
-            return false;
-        }
-
-        if self.write_pos == self.write_buf.len() {
-            self.write_buf.clear();
-            self.write_pos = 0;
-        }
-        self.write_buf.extend_from_slice(&query.frame);
-        self.needs_flush = true;
-        self.in_flight.push(InFlightSlot {
-            txid: query.txid,
-            reuse: query.reuse,
-            wire_state: query.wire_state,
-            reply: query.reply,
-        });
-        self.last_activity = self.timeline.at(T::now());
-        self.idle_sleep = None;
-        true
+        progressed
     }
 
-    fn poll_write_and_flush(&mut self, cx: &mut Context<'_>) -> Result<bool, DnsError> {
+    fn poll_write_and_flush(&mut self, cx: &mut Context<'_>) -> bool {
         let mut progressed = false;
 
-        while self.write_pos < self.write_buf.len() {
-            match Pin::new(&mut self.stream).poll_write(cx, &self.write_buf[self.write_pos..]) {
-                Poll::Ready(Ok(0)) => {
-                    return Err(DnsError::Io {
-                        kind: io::ErrorKind::WriteZero,
-                        os_code: None,
-                        message: "failed to write complete DNS stream frame".to_owned(),
-                    });
-                }
+        while !self.machine.pending_write().is_empty() {
+            match Pin::new(&mut self.stream).poll_write(cx, self.machine.pending_write()) {
                 Poll::Ready(Ok(n)) => {
-                    self.write_pos += n;
+                    self.machine.on_bytes_written(n);
                     progressed = true;
+                    if self.finish_if_closed() {
+                        return true;
+                    }
                 }
                 Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Poll::Ready(Err(err)) => {
-                    return Err(crate::dns::driver::transport::map_io_error(err));
+                    self.machine.on_write_error(map_io_error(err));
+                    self.drain_machine_events();
+                    return true;
                 }
-                Poll::Pending => return Ok(progressed),
+                Poll::Pending => return progressed,
             }
         }
 
-        if self.write_pos == self.write_buf.len() && !self.write_buf.is_empty() {
-            self.write_buf.clear();
-            self.write_pos = 0;
-            if self.write_buf.capacity() > 64 * 1024 {
-                self.write_buf.shrink_to(INITIAL_READ_BUF_BYTES);
-            }
-        }
-
-        if self.needs_flush {
+        if self.machine.needs_flush() {
             loop {
                 match Pin::new(&mut self.stream).poll_flush(cx) {
                     Poll::Ready(Ok(())) => {
-                        self.needs_flush = false;
+                        self.machine.on_flushed();
                         progressed = true;
                         break;
                     }
                     Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Poll::Ready(Err(err)) => {
-                        return Err(crate::dns::driver::transport::map_io_error(err));
+                        self.machine.on_write_error(map_io_error(err));
+                        self.drain_machine_events();
+                        return true;
                     }
                     Poll::Pending => break,
                 }
             }
         }
 
-        Ok(progressed)
+        progressed
     }
 
-    fn poll_read_and_dispatch(&mut self, cx: &mut Context<'_>) -> ReadOutcome {
-        // Ensure room for at least the remaining bytes of the active frame
-        // (`drain_decoded_frames` drains every complete frame immediately after
-        // each read, so `read_buf[..read_filled]` is always incomplete here).
-        if let TcpFrameDecode::Incomplete { needed } =
-            decode_tcp_frame(&self.read_buf[..self.read_filled])
-        {
-            let target = self
-                .read_filled
-                .saturating_add(needed)
-                .min(MAX_DNS_TCP_FRAME_BYTES);
-            if self.read_buf.len() < target {
-                self.read_buf.resize(target, 0);
-            }
-        }
-
-        let read_res = loop {
-            let mut rbuf = hyper::rt::ReadBuf::new(&mut self.read_buf[self.read_filled..]);
-            match Pin::new(&mut self.stream).poll_read(cx, rbuf.unfilled()) {
-                Poll::Ready(Ok(())) => break Poll::Ready(Ok(rbuf.filled().len())),
-                Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Poll::Ready(Err(err)) => break Poll::Ready(Err(err)),
-                Poll::Pending => break Poll::Pending,
+    fn poll_read_and_dispatch(&mut self, cx: &mut Context<'_>) -> bool {
+        let read_res = {
+            let dst = self.machine.read_buffer();
+            loop {
+                let mut rbuf = hyper::rt::ReadBuf::new(dst);
+                match Pin::new(&mut self.stream).poll_read(cx, rbuf.unfilled()) {
+                    Poll::Ready(Ok(())) => break Poll::Ready(Ok(rbuf.filled().len())),
+                    Poll::Ready(Err(err)) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Poll::Ready(Err(err)) => break Poll::Ready(Err(err)),
+                    Poll::Pending => break Poll::Pending,
+                }
             }
         };
 
         match read_res {
-            Poll::Ready(Ok(0)) => {
-                // Clean peer EOF (e.g. idle timeout or close-after-reply).
-                if self.in_flight.is_empty() && self.deferred.is_empty() {
-                    return ReadOutcome::Close(CloseReason::Graceful);
-                }
-                ReadOutcome::Close(CloseReason::Error(DnsError::UnexpectedEof))
-            }
             Poll::Ready(Ok(n)) => {
-                self.read_filled += n;
-                match self.drain_decoded_frames() {
-                    None => ReadOutcome::Progressed,
-                    Some(reason) => ReadOutcome::Close(reason),
-                }
+                self.machine.on_bytes_read(n, self.timeline.at(T::now()));
+                self.drain_machine_events();
+                true
             }
             Poll::Ready(Err(err)) => {
-                if self.in_flight.is_empty() && self.deferred.is_empty() {
-                    return ReadOutcome::Close(CloseReason::Graceful);
-                }
-                let transport_err = crate::dns::driver::transport::map_read_error(err);
-                ReadOutcome::Close(CloseReason::Error(transport_err))
+                self.machine.on_read_error(map_read_error(err));
+                self.drain_machine_events();
+                true
             }
-            Poll::Pending => ReadOutcome::Pending,
+            Poll::Pending => false,
         }
     }
 
-    fn drain_decoded_frames(&mut self) -> Option<CloseReason> {
-        loop {
-            match decode_tcp_frame(&self.read_buf[..self.read_filled]) {
-                TcpFrameDecode::Ready { frame, consumed } => {
-                    let pkt = frame.to_vec();
-                    let remaining = self.read_filled - consumed;
-                    if remaining > 0 {
-                        self.read_buf.copy_within(consumed..self.read_filled, 0);
-                    }
-                    self.read_filled = remaining;
-                    if self.read_filled == 0 && self.read_buf.len() > INITIAL_READ_BUF_BYTES {
-                        self.read_buf.truncate(INITIAL_READ_BUF_BYTES);
-                        self.read_buf.shrink_to(INITIAL_READ_BUF_BYTES);
-                    }
-
-                    if let Some(close_reason) = self.dispatch_response_frame(pkt) {
-                        return Some(close_reason);
-                    }
-                }
-                TcpFrameDecode::InvalidLength => {
-                    return Some(CloseReason::Error(DnsError::Framing(
-                        crate::dns::DnsFramingKind::ZeroLengthFrame,
-                    )));
-                }
-                TcpFrameDecode::Incomplete { .. } => return None,
-            }
+    /// Mark `shared.closed = true`, invoke `on_evict` outside the lock, and
+    /// return any queries left in `shared.queued` before any caller is woken.
+    fn mark_closed_and_evict(&mut self) -> VecDeque<PendingSend> {
+        if self.closed_and_evicted {
+            return VecDeque::new();
         }
-    }
-
-    fn dispatch_response_frame(&mut self, pkt: Vec<u8>) -> Option<CloseReason> {
-        self.last_activity = self.timeline.at(T::now());
-        self.idle_sleep = None;
-
-        if self.in_flight.is_empty() {
-            // Unsolicited frame on an idle connection: close and evict cleanly.
-            return Some(CloseReason::Graceful);
-        }
-
-        //= references/rfc/rfc7766.txt#section-7
-        //# Since pipelined responses can arrive out of order, clients MUST match
-        //# responses to outstanding queries on the same TCP connection using the
-        //# Message ID.  If the response contains a question section, the client
-        //# MUST match the QNAME, QCLASS, and QTYPE fields.
-        // Because in-flight Message IDs are strictly unique per connection
-        // (RFC 7766 §6.2.1), matching by Message ID routes each response to its
-        // owning `ExchangeMachine`, which performs full RFC 5452 QNAME/0x20,
-        // QTYPE, and QCLASS verification.
-        if pkt.len() >= 2 {
-            let resp_txid = u16::from_be_bytes([pkt[0], pkt[1]]);
-            if let Some(idx) = self.in_flight.iter().position(|s| s.txid == resp_txid) {
-                let slot = self.in_flight.swap_remove(idx);
-                self.complete_in_flight_slot(&slot);
-                self.completed_replies = self.completed_replies.saturating_add(1);
-                slot.reply.send(FramedSendOutcome::Reply(pkt));
-                return None;
-            }
-        }
-
-        // Frame either truncated below 2 bytes or carried an unknown Message ID.
-        if self.in_flight.len() == 1 {
-            // Deliver to the sole in-flight waiter so `ExchangeMachine` reports
-            // the exact `MalformedResponse` / `ResponseMismatch`, then close
-            // this desynchronized connection instead of reusing it.
-            let slot = self.in_flight.remove(0);
-            self.complete_in_flight_slot(&slot);
-            slot.reply.send(FramedSendOutcome::Reply(pkt));
-            return Some(CloseReason::Graceful);
-        }
-
-        let framing_kind = if pkt.len() < 2 {
-            crate::dns::DnsFramingKind::ResponseFrameTooShort { actual: pkt.len() }
-        } else {
-            crate::dns::DnsFramingKind::UnexpectedMessageId {
-                actual: u16::from_be_bytes([pkt[0], pkt[1]]),
-            }
-        };
-        Some(CloseReason::Error(DnsError::Framing(framing_kind)))
-    }
-
-    fn close_and_evict(&mut self, reason: CloseReason) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
+        self.closed_and_evicted = true;
 
         let queued = {
             let mut shared = self.shared.lock();
@@ -714,45 +579,62 @@ where
         };
 
         // Evict from the pool bucket OUTSIDE `shared` lock so callers cannot
-        // grab this closed handle again.
+        // grab this closed handle again once woken.
         if let Some(evict) = self.on_evict.take() {
             evict(self.id);
         }
+        queued
+    }
 
-        let terminal_err = match reason {
-            CloseReason::Graceful => DnsError::UnexpectedEof,
-            CloseReason::Error(err) => err,
+    fn drain_machine_events(&mut self) {
+        // Publish closed + pool eviction BEFORE waking any caller (including a
+        // sole-waiter mismatched reply followed immediately by graceful close).
+        let extra_queued = if self.machine.is_closed() {
+            self.mark_closed_and_evict()
+        } else {
+            VecDeque::new()
         };
-        let is_close_or_io = super::is_reused_framed_close(&terminal_err);
-        let completed_any = self.completed_replies > 0;
 
-        // Queries never written to the wire are always safe to retry on a fresh
-        // connection.
-        for pending in self.deferred.drain(..).chain(queued) {
-            pending.reply.send(FramedSendOutcome::Failed {
-                error: terminal_err.clone(),
-                retry: RetryDisposition::Retryable,
-            });
+        while let Some(event) = self.machine.poll_event() {
+            match event {
+                FramedDnsEvent::Reply { id, packet } => {
+                    if let Some(slot) = self.slots.remove(&id) {
+                        self.complete_in_flight_slot(&slot);
+                        slot.reply.send(FramedSendOutcome::Reply(packet));
+                    }
+                }
+                FramedDnsEvent::OrphanReplyDrained { id } => {
+                    if let Some(slot) = self.slots.remove(&id) {
+                        self.complete_in_flight_slot(&slot);
+                    }
+                }
+                FramedDnsEvent::Failed { id, error, retry } => {
+                    if let Some(slot) = self.slots.remove(&id) {
+                        slot.wire_state.store(QUERY_COMPLETED, Ordering::Release);
+                        slot.reply.send(FramedSendOutcome::Failed { error, retry });
+                    }
+                }
+                FramedDnsEvent::Closed => {
+                    for (_, slot) in self.slots.drain() {
+                        slot.wire_state.store(QUERY_COMPLETED, Ordering::Release);
+                    }
+                }
+            }
         }
 
-        //= references/rfc/rfc7766.txt#section-6.2.4
-        //# DNS clients SHOULD retry unanswered queries if the connection closes
-        //# before receiving all outstanding responses.
-        //= references/rfc/rfc7858.txt#section-3.4
-        //# As with current DNS over TCP, clients
-        //# MUST handle abrupt closes and be prepared to reestablish connections
-        //# and/or retry queries.
-        for slot in self.in_flight.drain(..) {
-            slot.wire_state.store(QUERY_COMPLETED, Ordering::Release);
-            let retry = if is_close_or_io && (completed_any || slot.reuse == ConnReuse::Reused) {
-                RetryDisposition::Retryable
-            } else {
-                RetryDisposition::Terminal
-            };
-            slot.reply.send(FramedSendOutcome::Failed {
-                error: terminal_err.clone(),
-                retry,
-            });
+        if !extra_queued.is_empty() {
+            let terminal_err = self
+                .machine
+                .terminal_error()
+                .cloned()
+                .unwrap_or(DnsError::UnexpectedEof);
+            for pending in extra_queued {
+                pending.wire_state.store(QUERY_COMPLETED, Ordering::Release);
+                pending.reply.send(FramedSendOutcome::Failed {
+                    error: terminal_err.clone(),
+                    retry: RetryDisposition::Retryable,
+                });
+            }
         }
     }
 }
@@ -764,12 +646,7 @@ where
     E: FnOnce(u64) + 'static,
 {
     fn drop(&mut self) {
-        self.close_and_evict(CloseReason::Graceful);
+        self.machine.on_shutdown();
+        self.drain_machine_events();
     }
-}
-
-enum ReadOutcome {
-    Progressed,
-    Pending,
-    Close(CloseReason),
 }

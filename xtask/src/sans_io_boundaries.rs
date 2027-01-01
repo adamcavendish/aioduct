@@ -50,6 +50,7 @@ const REGISTERED_TARGETS: &[SansIoTarget] = &[
     SansIoTarget::strict("dns/hosts.rs"),
     SansIoTarget::strict("dns/machine"),
     SansIoTarget::strict("dns/mdns.rs"),
+    SansIoTarget::strict("dns/proto"),
     SansIoTarget::strict("dns/servers.rs"),
     SansIoTarget::strict("dns/system_conf/macos_resolver.rs"),
     SansIoTarget::strict("dns/system_conf/nsswitch.rs"),

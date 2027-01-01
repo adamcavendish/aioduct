@@ -155,6 +155,12 @@ pub mod dns_endpoint {
     };
 }
 
+pub mod dns_framed_proto {
+    pub use crate::dns::proto::framed::fuzz_harness::{
+        FuzzFramedMachineOp, run_framed_dns_machine_sequence,
+    };
+}
+
 pub mod dns_machine {
     pub use crate::dns::machine::fuzz_harness::{
         FuzzAddressFamily, FuzzDomainRouteSpec, FuzzEndpointSelection, FuzzExchangeAnswer,
