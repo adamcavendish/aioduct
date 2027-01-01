@@ -1,10 +1,11 @@
 #![no_main]
 
 use aioduct::__fuzz::chunk_download::{
-    FuzzAdversarialScenario, FuzzBodyFault, FuzzDriverMode, FuzzDriverScenario,
-    FuzzDriverServerMode, FuzzOracleScenario, FuzzOracleServerMode, FuzzPartSizing, FuzzProbe,
-    FuzzScriptedResponse, FuzzServerValidator, FuzzValidator, check_planning_and_header_invariants,
-    check_validator_invariants, run_adversarial_download_scenario, run_driver_download_scenario,
+    FuzzAdversarialScenario, FuzzBodyFault, FuzzDeliveryMode, FuzzDriverMode, FuzzDriverScenario,
+    FuzzDriverServerMode, FuzzMachineScenario, FuzzOracleScenario, FuzzOracleServerMode,
+    FuzzPartSizing, FuzzProbe, FuzzScriptedResponse, FuzzServerValidator, FuzzValidator,
+    check_planning_and_header_invariants, check_validator_invariants,
+    run_adversarial_download_scenario, run_driver_download_scenario, run_machine_state_fuzz,
     run_oracle_download_scenario,
 };
 use arbitrary::Unstructured;
@@ -489,12 +490,91 @@ fn run_track_driver(u: &mut Unstructured<'_>, mode: FuzzDriverMode) {
     run_driver_download_scenario(mode, scenario);
 }
 
+fn run_track_machine(u: &mut Unstructured<'_>) {
+    let delivery = match u.int_in_range(0..=2).unwrap_or(0) {
+        0 => FuzzDeliveryMode::SingleBuffer,
+        1 => FuzzDeliveryMode::Chunks,
+        _ => FuzzDeliveryMode::Sink,
+    };
+    let probe = pick_probe(u);
+    let sizing = pick_sizing(u, true);
+    let concurrency = u
+        .arbitrary::<bool>()
+        .unwrap_or(false)
+        .then(|| u.int_in_range(0..=4).unwrap_or(2));
+    let validator_policy = pick_validator(u);
+    let no_decompression = u.arbitrary().unwrap_or(false);
+    let max_bytes = u
+        .arbitrary::<bool>()
+        .unwrap_or(false)
+        .then(|| u.int_in_range(0u64..=256).unwrap_or(64));
+    let max_retries = u.int_in_range(0..=2).unwrap_or(1);
+    let budget_tokens = u
+        .arbitrary::<bool>()
+        .unwrap_or(true)
+        .then(|| u.int_in_range(0u32..=4).unwrap_or(2));
+    let gzip_supported = u.arbitrary().unwrap_or(true);
+    let client_max_decoded_size = u
+        .arbitrary::<bool>()
+        .unwrap_or(false)
+        .then(|| u.int_in_range(0u64..=256).unwrap_or(128));
+    let order_seed = u.arbitrary::<u64>().unwrap_or(1);
+    let early_timer_wake = u.arbitrary().unwrap_or(true);
+    let cancel_at_step = u
+        .int_in_range(0..=5)
+        .unwrap_or(1)
+        .eq(&0)
+        .then(|| u.int_in_range(0..=16).unwrap_or(4));
+    let inject_prepare_error = u.int_in_range(0..=7).unwrap_or(1) == 0;
+    let inject_sink_error_frame_idx = u
+        .int_in_range(0..=5)
+        .unwrap_or(1)
+        .eq(&0)
+        .then(|| u.int_in_range(0..=3).unwrap_or(0));
+    let inject_decompress_error = u.int_in_range(0..=5).unwrap_or(1) == 0;
+    let payload_len = u.int_in_range(0..=64).unwrap_or(16);
+    let chunk_invariance_payload = u.bytes(payload_len).unwrap_or_default().to_vec();
+    let split_len = u.int_in_range(0..=16).unwrap_or(4);
+    let chunk_invariance_splits = u.bytes(split_len).unwrap_or_default().to_vec();
+    let head_response = build_scripted_response(u, max_bytes.is_some());
+    let get_count = u.int_in_range(1..=6).unwrap_or(2);
+    let mut get_responses = Vec::with_capacity(get_count);
+    for _ in 0..get_count {
+        get_responses.push(build_scripted_response(u, max_bytes.is_some()));
+    }
+
+    let scenario = FuzzMachineScenario {
+        delivery,
+        probe,
+        sizing,
+        concurrency,
+        validator_policy,
+        no_decompression,
+        max_bytes,
+        max_retries,
+        budget_tokens,
+        gzip_supported,
+        client_max_decoded_size,
+        head_response,
+        get_responses,
+        order_seed,
+        early_timer_wake,
+        cancel_at_step,
+        inject_prepare_error,
+        inject_sink_error_frame_idx,
+        inject_decompress_error,
+        chunk_invariance_payload,
+        chunk_invariance_splits,
+    };
+    run_machine_state_fuzz(scenario);
+}
+
 fuzz_target!(|data: &[u8]| {
     if data.len() < 2 || data.len() > 4096 {
         return;
     }
 
-    let track = data[0] % 5;
+    let track = data[0] % 6;
     let mut u = Unstructured::new(&data[1..]);
 
     match track {
@@ -502,6 +582,7 @@ fuzz_target!(|data: &[u8]| {
         1 => run_track_1_oracle(&mut u),
         2 => run_track_2_adversarial(&mut u),
         3 => run_track_driver(&mut u, FuzzDriverMode::Send),
-        _ => run_track_driver(&mut u, FuzzDriverMode::Local),
+        4 => run_track_driver(&mut u, FuzzDriverMode::Local),
+        _ => run_track_machine(&mut u),
     }
 });

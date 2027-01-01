@@ -88,6 +88,7 @@ const REGISTERED_TARGETS: &[SansIoTarget] = &[
     // Pure HTTP parsing, validation, signatures, caching, cookies, redirects, retry, and crypto
     SansIoTarget::strict("cache/headers.rs"),
     SansIoTarget::strict("cache/policy.rs"),
+    SansIoTarget::strict("chunk_download/machine"),
     SansIoTarget::strict("chunk_download/validator.rs"),
     SansIoTarget::strict("content_range.rs"),
     SansIoTarget::strict("cookie/date.rs"),
