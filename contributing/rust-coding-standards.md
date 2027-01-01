@@ -102,9 +102,16 @@ See [Google's Rust function input and output guidance](https://google.github.io/
   crate attributes, `compile_error!` guards, `mod` declarations, public
   re-exports, and convenience type aliases—no inline function bodies or harness
   implementations. Place `#[doc(hidden)]` adapters (`__bench`, `__fuzz`) in
-  dedicated files and keep each parser's `#[cfg(feature = "__fuzz")]` harness
-  inside its owning subsystem (`fuzz_harness`) so internal items do not widen
-  visibility just for fuzzing.
+  dedicated files. Keep `crates/*/src` `__fuzz` code strictly limited to thin
+  `#[doc(hidden)] #[cfg(feature = "__fuzz")]` export facades and minimal
+  private-field or private-constructor shims—never scenario enums, mock
+  servers/clocks/networks, inline `mod fuzz_harness` blocks inside production
+  files, or `#[cfg(test)]` modules inside in-crate fuzz files. Put shared
+  deterministic fuzz primitives in `fuzz/src/` and scenario orchestration,
+  `Arbitrary` inputs, mocks, and oracles under `fuzz/fuzz_targets/` (single
+  file `<name>.rs` for simple parsers, or directory `<name>/main.rs` with
+  submodules when a target exceeds 1,500 lines), enforced by
+  `cargo xtask fuzz check-layout` (`just check-fuzz-layout`).
 - **Keep docs, comments, and test names in English.** Update `docs/src/*.md` on
   user-visible behavior changes and add a row to `docs/src/feature_flags.md`
   for every new feature.

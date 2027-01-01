@@ -12,6 +12,22 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
 - Rust nightly toolchain (`rustup toolchain install nightly`)
 - Pinned `cargo-fuzz 0.13.2` (`cargo install --locked --version 0.13.2 cargo-fuzz`)
 
+## Layout and Harness Boundaries
+
+- `src/` (`aioduct_fuzz_support`): small, shared deterministic primitives
+  (`ByteCursor`, `SeededRng`, `ManualClock`, `noop_waker`, `counting_waker`,
+  `poll_once`, `poll_bounded`). Keep business scenarios and protocol mocks out
+  of `src/` so editing one target only recompiles that binary.
+- `fuzz_targets/<name>.rs`: single-file targets for small, stateless parsers.
+- `fuzz_targets/<name>/main.rs` + sibling submodules: directory-based targets
+  for complex stateful machines (keep individual files at or below 1,500 lines).
+- `crates/*/src`: keep `__fuzz` strictly as thin `#[doc(hidden)]` export
+  facades and minimal private-item shims; no new inline `mod fuzz_harness`
+  blocks in production files and no `#[cfg(test)]` inside in-crate fuzz files.
+- Verify placement boundaries and ratcheted line budgets with
+  `cargo xtask fuzz check-layout` (or `just check-fuzz-layout`). Use
+  `--print-budget` when shrinking legacy ceilings after a migration.
+
 ## Targets
 
 - `parse_link_headers`: fuzzes `aioduct::link::parse_link_headers` (RFC 8288)

@@ -28,6 +28,10 @@ http = "1"
 hyper = "1"
 libfuzzer-sys = "0.4"
 
+[lib]
+name = "aioduct_fuzz_support"
+path = "src/lib.rs"
+
 [[bin]]
 name = "parse_link_headers"
 path = "fuzz_targets/parse_link_headers.rs"
