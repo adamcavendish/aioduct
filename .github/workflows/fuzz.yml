@@ -1,6 +1,17 @@
 name: Fuzz
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
+      - "xtask/src/fuzz/**"
+      - "crates/aioduct/Cargo.toml"
+      - "crates/aioduct/src/**"
+      - "crates/aioduct-cli/Cargo.toml"
+      - "crates/aioduct-cli/src/**"
+      - "crates/aioduct-dpdk-net/**"
   pull_request:
     paths:
       - "fuzz/**"
@@ -121,13 +132,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.schedule || github.ref }}
   cancel-in-progress: true
 
 jobs:
   fuzz-pr:
-    name: Fuzz seeds (PR)
-    if: github.event_name == 'pull_request'
+    name: Fuzz seeds
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -140,10 +151,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            . -> target
             fuzz -> target
-          shared-key: fuzz-nightly
-          save-if: false
+          shared-key: fuzz-pr-dev
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Cache cargo-fuzz binary
         id: cargo-fuzz-cache
         uses: actions/cache@v6
@@ -154,21 +164,20 @@ jobs:
         if: steps.cargo-fuzz-cache.outputs.cache-hit != 'true'
         run: cargo install --locked --version "${CARGO_FUZZ_VERSION}" cargo-fuzz
       - name: Build and replay committed fuzz seeds for all targets
-        run: just fuzz-check-all
+        run: just fuzz-check-pr
       - name: Upload crash artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: fuzz-artifacts-pr
+          name: fuzz-artifacts-seeds
           path: fuzz/artifacts
           if-no-files-found: warn
 
   fuzz:
     name: Fuzz (shard ${{ matrix.shard }})
     if: >-
-      github.event_name != 'pull_request' &&
-      github.event.schedule != '0 4 * * *' &&
-      inputs.run_coverage != true
+      (github.event_name == 'schedule' && github.event.schedule != '0 4 * * *') ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_coverage != true)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -251,9 +260,8 @@ jobs:
     needs: [fuzz]
     if: >-
       always() &&
-      github.event_name != 'pull_request' &&
-      github.event.schedule != '0 4 * * *' &&
-      inputs.run_coverage != true
+      ((github.event_name == 'schedule' && github.event.schedule != '0 4 * * *') ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_coverage != true))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -294,7 +302,9 @@ jobs:
 
   fuzz-coverage:
     name: Fuzz coverage (HTML)
-    if: github.event.schedule == '0 4 * * *' || inputs.run_coverage == true
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '0 4 * * *') ||
+      (github.event_name == 'workflow_dispatch' && inputs.run_coverage == true)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:

@@ -499,10 +499,10 @@ on:
         let err = verify_fuzz_workflow_paths(&root.join("fuzz")).unwrap_err();
         assert!(err.contains("does_not_exist.rs"), "{err}");
 
-        // Matching paths succeed.
+        // Matching paths succeed (including when an `on.push.paths` block precedes `pull_request`).
         fs::write(
             root.join(".github/workflows/fuzz.yml"),
-            "on:\n  pull_request:\n    paths:\n      - \"fuzz/**\"\n      - \".github/workflows/fuzz.yml\"\n      - \"xtask/src/fuzz/**\"\n      - \"crates/aioduct/src/__fuzz.rs\"\n      - \"crates/aioduct-cli/src/__fuzz.rs\"\n      - \"crates/aioduct/src/foo.rs\"\n      - \"crates/aioduct-cli/src/download/bar.rs\"\n",
+            "on:\n  push:\n    branches: [main]\n    paths:\n      - \"fuzz/**\"\n      - \"crates/aioduct/src/**\"\n  pull_request:\n    paths:\n      - \"fuzz/**\"\n      - \".github/workflows/fuzz.yml\"\n      - \"xtask/src/fuzz/**\"\n      - \"crates/aioduct/src/__fuzz.rs\"\n      - \"crates/aioduct-cli/src/__fuzz.rs\"\n      - \"crates/aioduct/src/foo.rs\"\n      - \"crates/aioduct-cli/src/download/bar.rs\"\n",
         )
         .unwrap();
         verify_fuzz_workflow_paths(&root.join("fuzz")).unwrap();

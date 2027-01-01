@@ -597,6 +597,9 @@ just fuzz-list
 # Build every target once and replay all committed seeds (`-runs=0`, validating dicts)
 just fuzz-check-all
 
+# Fast PR seed check: build with `--dev` (ASan + debug assertions) and replay all seeds
+just fuzz-check-pr
+
 # Build a single target and replay its committed seeds (`-runs=0`)
 just fuzz-check parse_digest_auth
 
