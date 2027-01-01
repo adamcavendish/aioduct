@@ -320,6 +320,30 @@ async fn lost_upload_waits_for_driver_outcome_instead_of_inventing_internal_erro
     assert_eq!(lifecycle.core.responses.active(), 0);
 }
 
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "MonoClock must match the driving RuntimeCompletion")]
+async fn send_on_h3_panics_in_debug_on_runtime_mismatch() {
+    let (_endpoint, connection, _peer) = pair::<TokioRuntime>(16).await;
+    let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
+    let request = http::Request::get("https://localhost/mismatch")
+        .body(crate::body::box_send_body(
+            http_body_util::Empty::<Bytes>::new().map_err(|never| match never {}),
+        ))
+        .unwrap();
+    let HttpConnection::H3(sender) = &mut pooled.conn else {
+        unreachable!()
+    };
+    let _ = send_on_h3::<DiscardTasks>(
+        sender,
+        request,
+        "https://localhost/mismatch".parse().unwrap(),
+        None,
+        None,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn lost_h3_driver_detaches_retained_sse_and_pending_upload() {
     let runtime = AbortableQuicRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()));

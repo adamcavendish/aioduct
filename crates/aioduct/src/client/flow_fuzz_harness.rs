@@ -298,6 +298,8 @@ fn fuzz_deterministic_random(dest: &mut [u8]) -> Result<(), AioductError> {
 fn build_empty_core() -> HttpEngineCore<()> {
     FUZZ_RNG.with(|cell| cell.set(crate::core::entropy::SplitMix64::new(FUZZ_ENTROPY_SEED)));
     let clock = crate::clock::LazyMonoClock::for_runtime::<FuzzRuntime>();
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock.clone());
     HttpEngineCore {
         clock: clock.clone(),
         pool: ConnectionPool::from_lazy_clock(clock.clone()),
@@ -355,7 +357,7 @@ fn build_empty_core() -> HttpEngineCore<()> {
         #[cfg(all(feature = "http3", feature = "rustls"))]
         prefer_h3: false,
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        alt_svc_cache: crate::alt_svc::AltSvcCache::new(),
+        alt_svc_cache,
     }
 }
 

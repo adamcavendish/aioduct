@@ -1742,6 +1742,8 @@ pub(crate) mod fuzz_harness {
         };
 
         let lazy_clock = crate::clock::LazyMonoClock::fixed(fuzz_clock);
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(lazy_clock.clone());
         HttpEngineCore {
             clock: lazy_clock.clone(),
             pool: ConnectionPool::from_lazy_clock(lazy_clock.clone()),
@@ -1804,7 +1806,7 @@ pub(crate) mod fuzz_harness {
             #[cfg(all(feature = "http3", feature = "rustls"))]
             prefer_h3: false,
             #[cfg(all(feature = "http3", feature = "rustls"))]
-            alt_svc_cache: crate::alt_svc::AltSvcCache::new(),
+            alt_svc_cache,
         }
     }
 

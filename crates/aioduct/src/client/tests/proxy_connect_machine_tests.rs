@@ -32,6 +32,8 @@ fn addr(value: &str) -> SocketAddr {
 
 fn empty_core() -> HttpEngineCore<()> {
     let clock = crate::clock::LazyMonoClock::fixed(crate::clock::MonoClock::system());
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    let alt_svc_cache = crate::alt_svc::AltSvcCache::new_with_clock(clock.clone());
     HttpEngineCore {
         clock: clock.clone(),
         pool: ConnectionPool::from_lazy_clock(clock.clone()),
@@ -89,7 +91,7 @@ fn empty_core() -> HttpEngineCore<()> {
         #[cfg(all(feature = "http3", feature = "rustls"))]
         prefer_h3: false,
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        alt_svc_cache: crate::alt_svc::AltSvcCache::new(),
+        alt_svc_cache,
     }
 }
 
