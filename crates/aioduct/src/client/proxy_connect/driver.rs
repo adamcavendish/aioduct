@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 
+use bytes::Bytes;
 use hyper::rt::{Read, Write};
 
 use crate::error::AioductError;
@@ -15,12 +16,9 @@ use crate::runtime::task_group::TaskGroup;
 use crate::runtime::{
     ConnectorLocal, ConnectorSend, RuntimeCompletion, RuntimeLocal, RuntimePoll, SocketConfig,
 };
-use crate::socks4::{socks4_handshake_async, socks4a_handshake_async};
-use crate::socks5::socks5_handshake_async;
 #[cfg(feature = "rustls")]
 use crate::tls::TlsStream;
 
-use super::super::connect_handshake::do_connect_handshake;
 use super::super::connect_protocol::ConnectProtocolMode;
 use super::super::connection_deadline::{ConnectionDeadline, DispatchDeadline, ProxyStepResult};
 use super::super::dyn_io::{DynIoLocal, DynIoSend};
@@ -29,6 +27,10 @@ use super::super::h2_peer_settings::H2PeerSettingsRequirement;
 use super::super::proxy_tls;
 use super::super::tcp_dial::TcpMode;
 use super::super::{HttpEngineCore, HttpEngineInner};
+use super::handshake::{
+    PrefixedIo, do_connect_handshake, socks4_handshake_async, socks4a_handshake_async,
+    socks5_handshake_async,
+};
 use super::machine::{
     ProxyConnectAction, ProxyConnectCandidates, ProxyConnectComplete, ProxyConnectEvent,
     ProxyConnectMachine, ProxyConnectMode, ProxyDialTarget, TlsBackendAvailability,
@@ -117,18 +119,30 @@ async fn resolve_target<R: RuntimeCompletion, B: 'static>(
 
 /// Run a single HTTP CONNECT, SOCKS4, SOCKS4a, or SOCKS5 handshake over any
 /// `hyper::rt` byte stream (`DynIoSend` or `DynIoLocal`).
-async fn negotiate_proxy_stream<S>(
-    mut stream: S,
+///
+/// For HTTP `CONNECT`, wraps the returned stream in [`PrefixedIo`] only when
+/// pipelined tunnel bytes arrived after the final `2xx` header terminator so
+/// non-pipelined handshakes incur zero extra boxing or virtual dispatch.
+async fn negotiate_proxy_stream<R, C, M>(
+    mut stream: M::ProxyStream,
     negotiation: ProxyNegotiation<'_>,
-) -> Result<S, AioductError>
+) -> Result<M::ProxyStream, AioductError>
 where
-    S: Read + Write + Unpin + 'static,
+    M: ProxyMode<R, C>,
 {
     match negotiation {
         ProxyNegotiation::HttpConnect {
             proxy,
             connect_target,
-        } => do_connect_handshake(stream, proxy, connect_target.as_ref()).await,
+        } => {
+            let (stream, leftover) =
+                do_connect_handshake(stream, proxy, connect_target.as_ref()).await?;
+            if leftover.is_empty() {
+                Ok(stream)
+            } else {
+                Ok(M::wrap_prefixed_stream(stream, leftover))
+            }
+        }
         ProxyNegotiation::Socks4Local { address, auth, .. } => {
             socks4_handshake_async(&mut stream, *address.ip(), address.port(), auth).await?;
             Ok(stream)
@@ -179,6 +193,8 @@ pub(in crate::client) trait ProxyMode<R, C>: TcpMode<R, C> {
 
     fn wrap_stream(stream: Self::Stream) -> Self::ProxyStream;
 
+    fn wrap_prefixed_stream(stream: Self::ProxyStream, prefix: Bytes) -> Self::ProxyStream;
+
     #[cfg(feature = "rustls")]
     fn wrap_tls_stream(stream: TlsStream<Self::ProxyStream>) -> Self::ProxyStream;
 }
@@ -188,6 +204,10 @@ impl<R: RuntimePoll, C: ConnectorSend> ProxyMode<R, C> for SendMode {
 
     fn wrap_stream(stream: C::Stream) -> Self::ProxyStream {
         DynIoSend::new(stream)
+    }
+
+    fn wrap_prefixed_stream(stream: Self::ProxyStream, prefix: Bytes) -> Self::ProxyStream {
+        DynIoSend::new(PrefixedIo::new(prefix, stream))
     }
 
     #[cfg(feature = "rustls")]
@@ -201,6 +221,10 @@ impl<R: RuntimeLocal, C: ConnectorLocal + Clone> ProxyMode<R, C> for LocalMode {
 
     fn wrap_stream(stream: C::Stream) -> Self::ProxyStream {
         DynIoLocal::new(stream)
+    }
+
+    fn wrap_prefixed_stream(stream: Self::ProxyStream, prefix: Bytes) -> Self::ProxyStream {
+        DynIoLocal::new(PrefixedIo::new(prefix, stream))
     }
 
     #[cfg(feature = "rustls")]
@@ -514,7 +538,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                                     ConnectionEstablishmentPhase::ProxyConnect,
                                 );
                             }
-                            negotiate_proxy_stream(stream, negotiation).await
+                            negotiate_proxy_stream::<R, C, M>(stream, negotiation).await
                         })
                         .await;
                     event = match step {
@@ -764,7 +788,10 @@ mod tests {
                 inputs.observer,
                 inputs.deadline,
             ));
-            assert_send(negotiate_proxy_stream(stream, negotiation));
+            assert_send(negotiate_proxy_stream::<R, C, SendMode>(
+                stream,
+                negotiation,
+            ));
         }
 
         fn check_local_mode<R: RuntimeLocal, C: ConnectorLocal + Clone>(
@@ -790,7 +817,10 @@ mod tests {
                 inputs.observer,
                 inputs.deadline,
             ));
-            assert_future(negotiate_proxy_stream(stream, negotiation));
+            assert_future(negotiate_proxy_stream::<R, C, LocalMode>(
+                stream,
+                negotiation,
+            ));
         }
 
         let proxy = ProxyConfig::http("http://127.0.0.1:8080").unwrap();
@@ -1228,5 +1258,154 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[test]
+    fn negotiate_proxy_stream_preserves_coalesced_connect_tunnel_bytes_in_send_and_local_modes() {
+        use std::borrow::Cow;
+        use std::collections::VecDeque;
+        use std::task::Waker;
+
+        struct ScriptedIo {
+            chunks: VecDeque<Vec<u8>>,
+            written: Vec<u8>,
+        }
+
+        impl ScriptedIo {
+            fn new(chunks: &[&[u8]]) -> Self {
+                Self {
+                    chunks: chunks.iter().map(|c| c.to_vec()).collect(),
+                    written: Vec::new(),
+                }
+            }
+        }
+
+        impl Read for ScriptedIo {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                mut buf: hyper::rt::ReadBufCursor<'_>,
+            ) -> Poll<io::Result<()>> {
+                let this = self.get_mut();
+                while let Some(front) = this.chunks.front_mut() {
+                    if front.is_empty() {
+                        this.chunks.pop_front();
+                        continue;
+                    }
+                    let n = front.len().min(buf.remaining());
+                    buf.put_slice(&front[..n]);
+                    front.drain(..n);
+                    if front.is_empty() {
+                        this.chunks.pop_front();
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl Write for ScriptedIo {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.get_mut().written.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        fn drain_all<S: Read + Unpin>(mut stream: S) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut cx = Context::from_waker(Waker::noop());
+            let mut buf = [0u8; 7];
+            loop {
+                let mut rbuf = hyper::rt::ReadBuf::new(&mut buf);
+                match Pin::new(&mut stream).poll_read(&mut cx, rbuf.unfilled()) {
+                    Poll::Ready(Ok(())) => {
+                        let filled = rbuf.filled();
+                        if filled.is_empty() {
+                            break;
+                        }
+                        out.extend_from_slice(filled);
+                    }
+                    other => panic!("unexpected poll_read result while draining: {other:?}"),
+                }
+            }
+            out
+        }
+
+        let proxy = ProxyConfig::http("http://127.0.0.1:8080").unwrap();
+        let negotiation = || ProxyNegotiation::HttpConnect {
+            proxy: &proxy,
+            connect_target: Cow::Borrowed("origin.example:443"),
+        };
+
+        // 1. SendMode: non-coalesced (empty leftover -> unwrapped stream) + coalesced trailing
+        //    bytes followed by a second tunnel chunk (PrefixedIo drains prefix then inner stream).
+        let send_no_leftover = negotiate_proxy_stream::<FakeRuntime, DummyConnector, SendMode>(
+            DynIoSend::new(ScriptedIo::new(&[
+                b"HTTP/1.1 200 Connection Established\r\n\r\n",
+                b"SUBSEQUENT-SEND",
+            ])),
+            negotiation(),
+        )
+        .now_or_never()
+        .expect("future must complete immediately")
+        .unwrap();
+        assert_eq!(drain_all(send_no_leftover), b"SUBSEQUENT-SEND");
+
+        let send_coalesced = negotiate_proxy_stream::<FakeRuntime, DummyConnector, SendMode>(
+            DynIoSend::new(ScriptedIo::new(&[
+                b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\nCOALESCED-",
+                b"REMAINDER-SEND",
+            ])),
+            negotiation(),
+        )
+        .now_or_never()
+        .expect("future must complete immediately")
+        .unwrap();
+        assert_eq!(drain_all(send_coalesced), b"COALESCED-REMAINDER-SEND");
+
+        // 2. LocalMode: non-coalesced + coalesced trailing bytes followed by a second chunk.
+        let local_no_leftover = negotiate_proxy_stream::<
+            crate::runtime::fake::FakeLocalRuntime,
+            DummyConnector,
+            LocalMode,
+        >(
+            DynIoLocal::new(ScriptedIo::new(&[
+                b"HTTP/1.1 200 Connection Established\r\n\r\n",
+                b"SUBSEQUENT-LOCAL",
+            ])),
+            negotiation(),
+        )
+        .now_or_never()
+        .expect("future must complete immediately")
+        .unwrap();
+        assert_eq!(drain_all(local_no_leftover), b"SUBSEQUENT-LOCAL");
+
+        let local_coalesced = negotiate_proxy_stream::<
+            crate::runtime::fake::FakeLocalRuntime,
+            DummyConnector,
+            LocalMode,
+        >(
+            DynIoLocal::new(ScriptedIo::new(&[
+                b"HTTP/1.1 200 OK\r\n\r\n\x16\x03\x03HEAD-",
+                b"TAIL-LOCAL",
+            ])),
+            negotiation(),
+        )
+        .now_or_never()
+        .expect("future must complete immediately")
+        .unwrap();
+        assert_eq!(drain_all(local_coalesced), b"\x16\x03\x03HEAD-TAIL-LOCAL");
     }
 }

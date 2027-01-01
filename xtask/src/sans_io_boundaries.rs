@@ -76,8 +76,12 @@ const REGISTERED_TARGETS: &[SansIoTarget] = &[
     SansIoTarget::strict("forward/trailer_policy.rs"),
     SansIoTarget::strict("proxy/chain.rs"),
     SansIoTarget::strict("proxy/config.rs"),
+    SansIoTarget::strict("proxy/connect_proto.rs"),
     SansIoTarget::strict("proxy/dispatch_route.rs"),
+    SansIoTarget::strict("proxy/error.rs"),
     SansIoTarget::strict("proxy/establishment_plan.rs"),
+    SansIoTarget::strict("proxy/socks4_proto.rs"),
+    SansIoTarget::strict("proxy/socks5_proto.rs"),
     SansIoTarget::strict("wasmtime/policy_core.rs"),
     // Pure HTTP parsing, validation, signatures, caching, cookies, redirects, retry, and crypto
     SansIoTarget::strict("cache/headers.rs"),

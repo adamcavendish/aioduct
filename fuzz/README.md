@@ -193,17 +193,22 @@ scoped solely to `fuzz/` and `.github/workflows/fuzz.yml`.
   constrained server SETTINGS validation, `SETTINGS_ENABLE_CONNECT_PROTOCOL`
   `{0, 1}` tracking and `1 -> 0` revert rejection, receive frame-size limits,
   and connection-scoped `GOAWAY` detection.
-- `parse_connect_handshake`: fuzzes internal `aioduct::client::connect_handshake`
-  (`parse_connect_response`, RFC 9110 §9.3.6 / RFC 9112 §§4–5) with raw
-  response heads and structure-aware HTTP/1.0 and HTTP/1.1 generators verifying
-  strict CRLF framing, 3-digit status-code parsing, NUL/CTL and obs-fold
-  rejection, header-count limits, and trailing-byte smuggling rejection.
-- `parse_socks_wire`: fuzzes internal `aioduct::socks4` and `aioduct::socks5`
-  wire parsers and request encoders (SOCKS4/4a, RFC 1928, RFC 1929) with raw
-  reply streams and structure-aware generators verifying SOCKS4/4a NUL-byte
-  rejection and request round-trips, SOCKS5 method-selection and RFC 1929
-  username/password auth replies, IPv4/IPv6/Domain CONNECT request/reply
-  framing, reserved-byte validation, and retryable vs. fatal error mapping.
+- `parse_connect_handshake`: fuzzes internal `aioduct::proxy::connect_proto`
+  (`ConnectHandshake`, `parse_connect_response`, RFC 9110 §9.3.6 / RFC 9112
+  §§2.2, 4) and `aioduct::client::proxy_connect::handshake`
+  (`do_connect_handshake` + `PrefixedIo`) with raw response heads and
+  structure-aware HTTP/1.0 and HTTP/1.1 generators verifying strict CRLF
+  framing, 3-digit status-code parsing, NUL/CTL and obs-fold rejection,
+  header-count limits, chunk-boundary invariance, and lossless trailing tunnel
+  byte preservation.
+- `parse_socks_wire`: fuzzes internal `aioduct::proxy::socks4_proto`,
+  `aioduct::proxy::socks5_proto`, and `aioduct::client::proxy_connect::handshake`
+  wire parsers, state machines, and request encoders (SOCKS4/4a, RFC 1928,
+  RFC 1929) with raw reply streams and structure-aware generators verifying
+  SOCKS4/4a NUL-byte rejection and request round-trips, SOCKS5 method-selection
+  and RFC 1929 username/password auth replies, IPv4/IPv6/Domain CONNECT
+  request/reply framing, reserved-byte validation, chunk-boundary invariance,
+  and retryable vs. fatal error mapping.
 - `parse_dns_endpoint`: fuzzes internal `aioduct::dns::config` DoT SNI
   (`parse_tls_server_name`) and DoH endpoint URL (`parse_doh_endpoint_url`,
   RFC 7858 / RFC 8484 §5) validators with raw inputs and structure-aware

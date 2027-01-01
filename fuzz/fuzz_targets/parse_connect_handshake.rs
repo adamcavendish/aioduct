@@ -4,7 +4,8 @@ use std::io;
 
 use aioduct::__fuzz::connect_handshake::{
     FuzzConnectAsyncSpec, MAX_CONNECT_INFORMATIONAL_RESPONSES, MAX_CONNECT_RESPONSE_HEAD,
-    MAX_CONNECT_RESPONSE_HEADERS, parse_connect_response, run_connect_async_handshake,
+    MAX_CONNECT_RESPONSE_HEADERS, check_connect_state_machine_chunk_invariance,
+    parse_connect_response, run_connect_async_handshake,
 };
 use arbitrary::Unstructured;
 use libfuzzer_sys::fuzz_target;
@@ -250,12 +251,23 @@ fn io_error_kind_from_byte(b: u8) -> io::ErrorKind {
 fn fuzz_async_connect_handshake(data: &[u8]) {
     let mut u = Unstructured::new(data);
     let mode = u.int_in_range(0u8..=5).unwrap_or(0);
+    let read_chunk_cap = match u.int_in_range(0u8..=3).unwrap_or(0) {
+        0 => 0,
+        1 => 1,
+        2 => 7,
+        _ => usize::from(u.int_in_range(1u8..=64).unwrap_or(16)),
+    };
     let write_chunk_cap = match u.int_in_range(0u8..=3).unwrap_or(0) {
         0 => 0,
         1 => 1,
         2 => 5,
         _ => usize::from(u.int_in_range(1u8..=32).unwrap_or(8)),
     };
+    let split_count = u.int_in_range(0usize..=16).unwrap_or(0);
+    let mut read_splits = Vec::with_capacity(split_count);
+    for _ in 0..split_count {
+        read_splits.push(usize::from(u.int_in_range(1u8..=32).unwrap_or(1)));
+    }
     let pending_read_mask = u.arbitrary::<u16>().unwrap_or(0);
     let pending_write_mask = u.arbitrary::<u16>().unwrap_or(0);
     let pending_flush = u.arbitrary::<bool>().unwrap_or(false);
@@ -319,12 +331,25 @@ fn fuzz_async_connect_handshake(data: &[u8]) {
         }
     };
 
+    let header_refs: Vec<(&str, &[u8])> = extra_headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_slice()))
+        .collect();
+    check_connect_state_machine_chunk_invariance(
+        "origin.example:443",
+        auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str())),
+        &header_refs,
+        &server_bytes,
+        &read_splits,
+    );
+
     run_connect_async_handshake(FuzzConnectAsyncSpec {
         target: "origin.example:443".to_owned(),
         auth,
         extra_headers,
         server_bytes,
         expected_tunnel_tail,
+        read_chunk_cap,
         write_chunk_cap,
         pending_read_mask,
         pending_write_mask,

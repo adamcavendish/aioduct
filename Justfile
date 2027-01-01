@@ -276,7 +276,9 @@ miri-shard shard:
         core)
             set -- \
                 entropy::tests ::time::tests clock::tests \
-                runtime::read_buf::tests runtime::fake::tests
+                runtime::read_buf::tests runtime::fake::tests \
+                proxy::socks4_proto:: proxy::socks5_proto:: proxy::connect_proto:: \
+                proxy::error::tests client::proxy_connect::handshake::
             ;;
         platform)
             # Use one positive `dns::system_conf::` prefix plus `--skip` on the
