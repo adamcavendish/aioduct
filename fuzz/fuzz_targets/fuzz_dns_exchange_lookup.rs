@@ -595,6 +595,36 @@ fn run_named_scenario(tag: &str, tail: &[u8]) {
                 );
             }
         }
+        "svcb-deep" => {
+            for raw in 8u8..=15 {
+                let scenario = FuzzServiceBindingScenario::from_u8(raw);
+                for (use_https, include_additionals, loop_back, alias_hops) in [
+                    (true, true, false, 0u8),
+                    (false, false, true, 1u8),
+                    (true, false, false, 2u8),
+                    (true, true, true, 3u8),
+                    (false, true, false, 4u8),
+                    (true, false, true, 5u8),
+                ] {
+                    assert_eq!(
+                        check_structured_service_binding(StructuredServiceBindingInput {
+                            seed: seed ^ u64::from(raw) ^ u64::from(alias_hops),
+                            use_https,
+                            port: if use_https { 443 } else { 53 },
+                            alias_hops,
+                            include_additionals,
+                            loop_back,
+                            trust_ad: include_additionals,
+                            no_aaaa: !use_https,
+                            cache_max_entries: if loop_back { 0 } else { 16 },
+                            stale_grace_secs: 30,
+                            scenario,
+                        }),
+                        Ok(())
+                    );
+                }
+            }
+        }
         "mdns-domains" | "mdns-subnets" | "mdns-nsec" => {
             assert_eq!(check_mdns_primitives(tail), Ok(()));
             let res = check_structured_mdns(StructuredMdnsInput {
@@ -989,13 +1019,13 @@ fn fuzz_structured_service_binding(data: &[u8]) {
     let Ok(no_aaaa) = u.arbitrary::<bool>() else {
         return;
     };
-    let Ok(cache_max_entries) = u.int_in_range(1usize..=32) else {
+    let Ok(cache_max_entries) = u.int_in_range(0usize..=32) else {
         return;
     };
     let Ok(stale_grace_secs) = u.int_in_range(0u64..=60) else {
         return;
     };
-    let Ok(raw_scenario) = u.int_in_range(0u8..=7) else {
+    let Ok(raw_scenario) = u.int_in_range(0u8..=15) else {
         return;
     };
     let res = check_structured_service_binding(StructuredServiceBindingInput {
