@@ -3,7 +3,9 @@
 
 use std::borrow::Cow;
 
-use crate::{HttpProtocolError, HttpProtocolVersion, PeerOrigin};
+use crate::HttpProtocolError;
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
+use crate::{HttpProtocolVersion, PeerOrigin};
 
 /// HTTP/3, QPACK, or HTTP Datagram 62-bit application error code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -149,6 +151,7 @@ impl H3ConnectionClose {
     }
 
     /// Convert into `aioduct`'s public value-typed [`HttpProtocolError`].
+    #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
     pub(crate) fn into_protocol_error(self) -> HttpProtocolError {
         HttpProtocolError::Http3Connection {
             origin: PeerOrigin::Local,
@@ -203,6 +206,7 @@ impl H3StreamRejection {
     }
 
     /// Convert into `aioduct`'s public [`crate::error::AioductError`].
+    #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
     pub(crate) fn into_aioduct_error(self) -> crate::error::AioductError {
         match self {
             Self::BodyFraming(message) => crate::error::AioductError::InvalidHeader(message),

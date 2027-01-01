@@ -551,6 +551,26 @@ fn encrypted_dns_transport_errors_classify_tls_permanent_and_http_by_kind() {
         ),
         (
             DnsError::Http {
+                kind: DnsHttpKind::StreamReset {
+                    reason: Some(crate::error::HttpProtocolError::H3_REQUEST_REJECTED),
+                },
+                message: "HTTP/3 request rejected".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Transient,
+            true,
+        ),
+        (
+            DnsError::Http {
+                kind: DnsHttpKind::StreamReset {
+                    reason: Some(crate::error::HttpProtocolError::H3_VERSION_FALLBACK),
+                },
+                message: "HTTP/3 version fallback".to_owned(),
+            },
+            EndpointDiscoveryErrorKind::Permanent,
+            false,
+        ),
+        (
+            DnsError::Http {
                 kind: DnsHttpKind::Canceled,
                 message: "request canceled".to_owned(),
             },

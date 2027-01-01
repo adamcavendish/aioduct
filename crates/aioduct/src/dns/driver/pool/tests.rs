@@ -4022,7 +4022,7 @@ mod doq_pool_tests {
     use super::super::doq::{DoqMuxHandle, DoqSendOutcome, connect_doq, new_doq_mux};
     use super::super::sync::ShutdownSignal;
     use super::super::{
-        ConnReuse, DnsPoolConfig, DoqMuxSpawner, DoqPoolTarget, DoqServerKey, RetryDisposition,
+        ConnReuse, DnsPoolConfig, DoqPoolTarget, DoqServerKey, QuicMuxSpawner, RetryDisposition,
         RuntimeBucket, create_and_install_doq_mux, execute_pooled_doq,
     };
     use super::MemoryDuplex;
@@ -4032,7 +4032,7 @@ mod doq_pool_tests {
     use crate::dns::driver::quic::EstablishedDnsQuic;
     use crate::dns::driver::quic::virtual_quic_test::{
         VirtualDoqAction, VirtualServerStats, VirtualUdpFabric, VirtualUdpTransport,
-        build_virtual_doq_tls, install_virtual_fabric, run_virtual_doq_server,
+        build_virtual_quic_tls, install_virtual_fabric, run_virtual_doq_server,
     };
     use crate::dns::{DnsError, DnsQuicKind};
     use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
@@ -4041,7 +4041,7 @@ mod doq_pool_tests {
 
     struct FakeSendDoqSpawner;
 
-    impl DoqMuxSpawner<MemoryDuplex, VirtualUdpTransport> for FakeSendDoqSpawner {
+    impl QuicMuxSpawner<MemoryDuplex, VirtualUdpTransport, DoqServerKey> for FakeSendDoqSpawner {
         type Bucket = Arc<Mutex<RuntimeBucket<MemoryDuplex>>>;
 
         fn install_and_spawn(
@@ -4061,7 +4061,7 @@ mod doq_pool_tests {
 
     struct FakeLocalDoqSpawner;
 
-    impl DoqMuxSpawner<MemoryDuplex, VirtualUdpTransport> for FakeLocalDoqSpawner {
+    impl QuicMuxSpawner<MemoryDuplex, VirtualUdpTransport, DoqServerKey> for FakeLocalDoqSpawner {
         type Bucket = Rc<RefCell<RuntimeBucket<MemoryDuplex>>>;
 
         fn install_and_spawn(
@@ -4135,7 +4135,7 @@ mod doq_pool_tests {
             let fabric = VirtualUdpFabric::new();
             let _scope = install_virtual_fabric(fabric.clone());
             let (client_tls, server_cfg) =
-                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"doq"]);
             let client_tls = Arc::new(client_tls);
             let stats = Arc::new(VirtualServerStats::default());
             FakeRuntime::spawn_send(run_virtual_doq_server(
@@ -4267,7 +4267,7 @@ mod doq_pool_tests {
             let fabric = VirtualUdpFabric::new();
             let _scope = install_virtual_fabric(fabric.clone());
             let (client_tls, server_cfg) =
-                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"doq"]);
             let stats = Arc::new(VirtualServerStats::default());
             FakeLocalRuntime::spawn_local(run_virtual_doq_server(
                 fabric,
@@ -4313,7 +4313,7 @@ mod doq_pool_tests {
             let _scope = install_virtual_fabric(fabric.clone());
             // Server advertises 5s max_idle_timeout while client config wants 30s.
             let (client_tls, server_cfg) =
-                build_virtual_doq_tls(Some(Duration::from_secs(5)), &[b"doq"]);
+                build_virtual_quic_tls(Some(Duration::from_secs(5)), &[b"doq"]);
             let stats = Arc::new(VirtualServerStats::default());
             FakeRuntime::spawn_send(run_virtual_doq_server(
                 fabric,
@@ -4458,7 +4458,7 @@ mod doq_pool_tests {
             let fabric = VirtualUdpFabric::new();
             let _scope = install_virtual_fabric(fabric.clone());
             let (client_tls, server_cfg) =
-                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"doq"]);
             let stats = Arc::new(VirtualServerStats::default());
             FakeRuntime::spawn_send(run_virtual_doq_server(
                 fabric,
@@ -4597,7 +4597,7 @@ mod doq_pool_tests {
             let fabric = VirtualUdpFabric::new();
             let _scope = install_virtual_fabric(fabric.clone());
             let (client_tls, server_cfg) =
-                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"doq"]);
             let client_tls = Arc::new(client_tls);
             let stats = Arc::new(VirtualServerStats::default());
             FakeRuntime::spawn_send(run_virtual_doq_server(
@@ -4698,7 +4698,7 @@ mod doq_pool_tests {
             let fabric = VirtualUdpFabric::new();
             let _scope = install_virtual_fabric(fabric.clone());
             let (client_tls, mut server_cfg) =
-                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"doq"]);
             let mut transport = TransportConfig::default();
             transport.initial_rtt(Duration::from_millis(10));
             transport.keep_alive_interval(None);
@@ -4784,7 +4784,7 @@ mod doq_pool_tests {
             let fabric = VirtualUdpFabric::new();
             let _scope = install_virtual_fabric(fabric.clone());
             let (client_tls, server_cfg) =
-                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"doq"]);
             let stats = Arc::new(VirtualServerStats::default());
             FakeRuntime::spawn_send(run_virtual_doq_server(
                 fabric,
@@ -4886,7 +4886,7 @@ mod doq_pool_tests {
             let fabric = VirtualUdpFabric::new();
             let _scope = install_virtual_fabric(fabric.clone());
             // Server disables peer idle timeout so local `MAX_SLEEP_SEGMENT + 30s` governs.
-            let (client_tls, server_cfg) = build_virtual_doq_tls(None, &[b"doq"]);
+            let (client_tls, server_cfg) = build_virtual_quic_tls(None, &[b"doq"]);
             let stats = Arc::new(VirtualServerStats::default());
             FakeRuntime::spawn_send(run_virtual_doq_server(
                 fabric,
@@ -4942,7 +4942,7 @@ mod doq_pool_tests {
             let fabric = VirtualUdpFabric::new();
             let _scope = install_virtual_fabric(fabric.clone());
             let (client_tls, mut server_cfg) =
-                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"doq"]);
             let mut transport = TransportConfig::default();
             transport.initial_rtt(Duration::from_millis(10));
             transport.keep_alive_interval(None);
@@ -5021,7 +5021,7 @@ mod doq_pool_tests {
             let fabric = VirtualUdpFabric::new();
             let _scope = install_virtual_fabric(fabric.clone());
             let (client_tls, mut server_cfg) =
-                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"doq"]);
             let mut transport = TransportConfig::default();
             transport.initial_rtt(Duration::from_millis(10));
             transport.keep_alive_interval(None);
@@ -5091,7 +5091,7 @@ mod doq_pool_tests {
             let _scope = install_virtual_fabric(fabric.clone());
             // QUIC server idle timeout is 30s while local pool idle_timeout is 4s.
             let (client_tls, server_cfg) =
-                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"doq"]);
             let stats = Arc::new(VirtualServerStats::default());
             FakeRuntime::spawn_send(run_virtual_doq_server(
                 fabric,
@@ -5165,7 +5165,7 @@ mod doq_pool_tests {
             let fabric = VirtualUdpFabric::new();
             let _scope = install_virtual_fabric(fabric.clone());
             let (client_tls, server_cfg) =
-                build_virtual_doq_tls(Some(Duration::from_secs(30)), &[b"doq"]);
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"doq"]);
             let stats = Arc::new(VirtualServerStats::default());
             FakeRuntime::spawn_send(run_virtual_doq_server(
                 fabric,
@@ -5251,6 +5251,1816 @@ mod doq_pool_tests {
             assert!(evicted.load(Ordering::SeqCst));
             assert_eq!(stats.queries_received.load(Ordering::SeqCst), 1);
             assert!(stats.has_close_code(DnsQuicKind::DOQ_NO_ERROR));
+        });
+    }
+}
+
+#[cfg(all(
+    feature = "doh3",
+    any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")
+))]
+mod doh3_pool_tests {
+    use std::cell::RefCell;
+    use std::net::SocketAddr;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use bytes::Bytes;
+    use parking_lot::Mutex;
+    use quinn_proto::{TransportConfig, TransportErrorCode, VarInt};
+
+    use super::super::doh3::{Doh3MuxHandle, Doh3SendOutcome, connect_doh3, new_doh3_mux};
+    use super::super::sync::ShutdownSignal;
+    use super::super::{
+        ConnReuse, DnsPoolConfig, Doh3PoolTarget, Doh3ServerKey, QuicMuxSpawner, RetryDisposition,
+        RuntimeBucket, create_and_install_doh3_mux, execute_pooled_doh3,
+    };
+    use super::MemoryDuplex;
+    use crate::dns::config::{ValidatedDohEndpoint, parse_doh_endpoint_url};
+    use crate::dns::driver::doh3::{doh3_transport_config, exchange_doh3};
+    use crate::dns::driver::quic::virtual_quic_test::{
+        VirtualDoh3Action, VirtualDoh3ServerOptions, VirtualServerStats, VirtualUdpFabric,
+        VirtualUdpTransport, build_virtual_quic_tls, install_virtual_fabric,
+        run_virtual_doh3_server,
+    };
+    use crate::dns::driver::quic::{
+        EstablishedDnsQuic, TLS_ALERT_NO_APPLICATION_PROTOCOL, build_dns_quic_client_config,
+        connect_dns_quic,
+    };
+    use crate::dns::{DnsHttpKind, DnsQuicKind, DnsTlsKind};
+    use crate::h3_proto::error::H3ErrorCode;
+    use crate::runtime::fake::{FakeLocalRuntime, FakeRuntime};
+    use crate::runtime::time::MAX_SLEEP_SEGMENT;
+    use crate::runtime::{RuntimeCompletion, RuntimeLocal, RuntimePoll};
+
+    struct FakeSendDoh3Spawner;
+
+    impl QuicMuxSpawner<MemoryDuplex, VirtualUdpTransport, Doh3ServerKey> for FakeSendDoh3Spawner {
+        type Bucket = Arc<Mutex<RuntimeBucket<MemoryDuplex>>>;
+
+        fn install_and_spawn(
+            &mut self,
+            established: EstablishedDnsQuic<VirtualUdpTransport>,
+            bucket: &Self::Bucket,
+            key: &Doh3ServerKey,
+            config: DnsPoolConfig,
+            shutdown: Arc<ShutdownSignal>,
+        ) -> Doh3MuxHandle {
+            let (handle, driver) =
+                create_and_install_doh3_mux(established, bucket, key, config, shutdown);
+            FakeRuntime::spawn_send(driver.run());
+            handle
+        }
+    }
+
+    struct FakeLocalDoh3Spawner;
+
+    impl QuicMuxSpawner<MemoryDuplex, VirtualUdpTransport, Doh3ServerKey> for FakeLocalDoh3Spawner {
+        type Bucket = Rc<RefCell<RuntimeBucket<MemoryDuplex>>>;
+
+        fn install_and_spawn(
+            &mut self,
+            established: EstablishedDnsQuic<VirtualUdpTransport>,
+            bucket: &Self::Bucket,
+            key: &Doh3ServerKey,
+            config: DnsPoolConfig,
+            shutdown: Arc<ShutdownSignal>,
+        ) -> Doh3MuxHandle {
+            let (handle, driver) =
+                create_and_install_doh3_mux(established, bucket, key, config, shutdown);
+            FakeLocalRuntime::spawn_local(driver.run());
+            handle
+        }
+    }
+
+    fn make_doh3_packet(tag: u8) -> Vec<u8> {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        vec![
+            0x00,
+            0x00, // Message ID = 0 (RFC 8484 §4.1)
+            0x01,
+            0x00, // RD = 1
+            0x00,
+            0x01, // QDCOUNT = 1
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x02,
+            HEX[usize::from(tag >> 4)],
+            HEX[usize::from(tag & 0x0f)],
+            0x00,
+            0x00,
+            0x01, // QTYPE = A
+            0x00,
+            0x01, // QCLASS = IN
+        ]
+    }
+
+    fn doh3_packet_tag(payload: &[u8]) -> Option<u8> {
+        let hex = std::str::from_utf8(payload.get(13..15)?).ok()?;
+        u8::from_str_radix(hex, 16).ok()
+    }
+
+    fn virtual_doh3_endpoint() -> Arc<ValidatedDohEndpoint> {
+        Arc::new(parse_doh_endpoint_url("https://virtual.doh3.test/dns-query").unwrap())
+    }
+
+    #[test]
+    fn pooled_and_inline_doh3_coalescing_grease_cancellation_and_shutdown_on_fake_runtimes() {
+        // 1. Send runtime (`FakeRuntime`): 4 concurrent queries coalesce on 1
+        //    QUIC + H3 connection with `max_in_flight_per_conn = 2`, tolerating
+        //    GREASE uni streams, GREASE control frames, 1xx interim headers,
+        //    Set-Cookie (ignored), and Age propagation; stream cancellation
+        //    emits `STOP_SENDING(H3_REQUEST_CANCELLED)`; shutdown sends `H3_NO_ERROR`.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            // Also verify PTO recovery on lost Client Initial datagram under doh3.
+            fabric.drop_next_client_packets(1);
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+            let client_tls = Arc::new(client_tls);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions {
+                    send_grease_uni_stream: true,
+                    send_grease_control_frame: true,
+                    ..VirtualDoh3ServerOptions::default()
+                },
+                None,
+                |_sid, payload| {
+                    if doh3_packet_tag(payload) == Some(0xee) {
+                        VirtualDoh3Action::HoldForCancel
+                    } else {
+                        VirtualDoh3Action::Echo {
+                            age: Some(17),
+                            send_1xx: true,
+                            send_set_cookie: true,
+                        }
+                    }
+                },
+            ));
+
+            let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+            let endpoint = virtual_doh3_endpoint();
+            let config = DnsPoolConfig {
+                max_in_flight_per_conn: 2,
+                encrypted_idle_timeout: Duration::from_secs(30),
+                ..DnsPoolConfig::default()
+            };
+
+            let results: Vec<_> = (0..4u8).map(|_| Arc::new(Mutex::new(None))).collect();
+            for (idx, slot) in results.iter().enumerate() {
+                let bucket = Arc::clone(&bucket);
+                let shutdown = Arc::clone(&shutdown);
+                let tls = Arc::clone(&client_tls);
+                let ep = Arc::clone(&endpoint);
+                let slot = Arc::clone(slot);
+                let tag = (idx + 1) as u8;
+                FakeRuntime::spawn_send(async move {
+                    let res = execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                        &bucket,
+                        Doh3PoolTarget {
+                            server: addr,
+                            endpoint: &ep,
+                            tls_config: &tls,
+                        },
+                        Bytes::from(make_doh3_packet(tag)),
+                        config,
+                        &shutdown,
+                        FakeSendDoh3Spawner,
+                    )
+                    .await;
+                    *slot.lock() = Some(res);
+                });
+            }
+
+            // Advance virtual clock across PTO so the dropped Initial recovers cleanly.
+            for _ in 0..5 {
+                rt.advance_and_drive(Duration::from_millis(500));
+                if results.iter().all(|s| s.lock().is_some()) {
+                    break;
+                }
+            }
+            for (idx, slot) in results.iter().enumerate() {
+                let reply = slot
+                    .lock()
+                    .take()
+                    .expect("pooled DoH3 query must complete")
+                    .unwrap();
+                assert_eq!(reply.packet, make_doh3_packet((idx + 1) as u8));
+                assert_eq!(reply.age_secs, 17);
+            }
+            assert_eq!(
+                stats.accepted_connections.load(Ordering::SeqCst),
+                1,
+                "4 concurrent pooled DoH3 queries must coalesce onto 1 QUIC connection"
+            );
+            assert_eq!(
+                stats.server_open_bidi_blocked.load(Ordering::SeqCst),
+                1,
+                "DoH3 client must advertise 0 server-initiated bidi streams"
+            );
+
+            // Cancel a held stream -> emits STOP_SENDING(H3_REQUEST_CANCELLED),
+            // leaving the pooled connection healthy for follow-up queries.
+            {
+                let mut cancel_fut =
+                    std::pin::pin!(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                        &bucket,
+                        Doh3PoolTarget {
+                            server: addr,
+                            endpoint: &endpoint,
+                            tls_config: &client_tls,
+                        },
+                        Bytes::from(make_doh3_packet(0xee)),
+                        config,
+                        &shutdown,
+                        FakeSendDoh3Spawner,
+                    ));
+                assert!(rt.poll_until_stalled(cancel_fut.as_mut()).is_pending());
+                assert_eq!(stats.queries_received.load(Ordering::SeqCst), 5);
+            }
+            rt.run_until_stalled();
+            assert!(
+                stats.has_stop_sending_code(H3ErrorCode::H3_REQUEST_CANCELLED.value()),
+                "cancelling an active DoH3 query must send STOP_SENDING(H3_REQUEST_CANCELLED)"
+            );
+            let follow_up = rt
+                .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    Doh3PoolTarget {
+                        server: addr,
+                        endpoint: &endpoint,
+                        tls_config: &client_tls,
+                    },
+                    Bytes::from(make_doh3_packet(0x09)),
+                    config,
+                    &shutdown,
+                    FakeSendDoh3Spawner,
+                ))
+                .unwrap();
+            assert_eq!(follow_up.packet, make_doh3_packet(0x09));
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 1);
+
+            // Shutdown closes pooled DoH3 connection with H3_NO_ERROR.
+            shutdown.trigger();
+            rt.run_until_stalled();
+            assert!(
+                stats.has_close_code(H3ErrorCode::H3_NO_ERROR.value()),
+                "pooled DoH3 shutdown must send CONNECTION_CLOSE(H3_NO_ERROR)"
+            );
+        });
+
+        // 2. Local runtime (`FakeLocalRuntime`, !Send): proves pooled + inline
+        //    DoH3 run with zero `+ Send` bounds.
+        FakeLocalRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+            let client_tls = Arc::new(client_tls);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeLocalRuntime::spawn_local(run_virtual_doh3_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions::default(),
+                None,
+                |_sid, _| VirtualDoh3Action::Echo {
+                    age: Some(5),
+                    send_1xx: false,
+                    send_set_cookie: false,
+                },
+            ));
+
+            let bucket = Rc::new(RefCell::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+            let endpoint = virtual_doh3_endpoint();
+
+            for tag in [0x11u8, 0x12u8] {
+                let reply = rt
+                    .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                        &bucket,
+                        Doh3PoolTarget {
+                            server: addr,
+                            endpoint: &endpoint,
+                            tls_config: &client_tls,
+                        },
+                        Bytes::from(make_doh3_packet(tag)),
+                        DnsPoolConfig::default(),
+                        &shutdown,
+                        FakeLocalDoh3Spawner,
+                    ))
+                    .unwrap();
+                assert_eq!(reply.packet, make_doh3_packet(tag));
+                assert_eq!(reply.age_secs, 5);
+            }
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 1);
+
+            // Inline `exchange_doh3` on `!Send` runtime also succeeds and sends H3_NO_ERROR.
+            let inline_reply = rt
+                .block_on(exchange_doh3::<VirtualUdpTransport>(
+                    addr,
+                    &endpoint,
+                    &make_doh3_packet(0x13),
+                    &client_tls,
+                ))
+                .unwrap();
+            assert_eq!(inline_reply.packet, make_doh3_packet(0x13));
+            rt.run_until_stalled();
+            assert!(stats.has_close_code(H3ErrorCode::H3_NO_ERROR.value()));
+
+            shutdown.trigger();
+            rt.run_until_stalled();
+        });
+    }
+
+    #[test]
+    fn pooled_doh3_goaway_stream_id_draining_and_reset_retry_semantics() {
+        // 1. RFC 9114 §5.2 GOAWAY(last_stream_id = 4):
+        //    - Stream 0 (< 4) drains cleanly once released
+        //    - Stream 4 (>= 4) AND unsent deferred query immediately fail as
+        //      Retryable (even on ConnReuse::Fresh)
+        //    - Retiring connection sends H3_NO_ERROR once Stream 0 completes.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            let release_held = Arc::new(AtomicBool::new(false));
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric.clone(),
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions::default(),
+                Some(Arc::clone(&release_held)),
+                |sid, _| {
+                    if sid == 0 {
+                        VirtualDoh3Action::HoldForCancel
+                    } else {
+                        // Stream 4 triggers GOAWAY(4): Stream 0 (< 4) stays
+                        // accepted while Stream 4 (>= 4) is rejected!
+                        VirtualDoh3Action::Goaway { last_stream_id: 4 }
+                    }
+                },
+            ));
+
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let evicted = Arc::new(AtomicBool::new(false));
+            let evicted_cb = Arc::clone(&evicted);
+            let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+            let endpoint = virtual_doh3_endpoint();
+            let est = rt
+                .block_on(connect_doh3::<VirtualUdpTransport>(
+                    addr,
+                    endpoint.tls_server_name.as_str(),
+                    &client_tls,
+                    Duration::from_secs(30),
+                ))
+                .unwrap();
+            assert_eq!(
+                est.proto.negotiated_alpn().as_deref(),
+                Some(b"h3".as_slice())
+            );
+            let (handle, driver) = new_doh3_mux(
+                est,
+                Duration::from_secs(30),
+                2, // max_in_flight = 2 -> queries 1 & 2 open streams 0 & 4; query 3 sits in deferred
+                Arc::clone(&shutdown),
+                move |_| evicted_cb.store(true, Ordering::SeqCst),
+            );
+            FakeRuntime::spawn_send(driver.run());
+
+            let out0 = Arc::new(Mutex::new(None));
+            let out4 = Arc::new(Mutex::new(None));
+            let out_def = Arc::new(Mutex::new(None));
+            for (tag, slot) in [(0x31u8, &out0), (0x32u8, &out4), (0x33u8, &out_def)] {
+                let h = handle.clone();
+                let ep = Arc::clone(&endpoint);
+                let slot = Arc::clone(slot);
+                FakeRuntime::spawn_send(async move {
+                    *slot.lock() = Some(
+                        h.send_query(ep, Bytes::from(make_doh3_packet(tag)), ConnReuse::Fresh)
+                            .await,
+                    );
+                });
+            }
+            rt.run_until_stalled();
+
+            // Stream 4 (>= 4) and deferred query MUST already be released as Retryable!
+            assert!(!handle.is_usable(FakeRuntime::now()));
+            assert!(
+                out0.lock().is_none(),
+                "Stream 0 (< GOAWAY 4) must stay alive while draining"
+            );
+            match out4
+                .lock()
+                .take()
+                .expect("Stream 4 (>= GOAWAY 4) must fail immediately")
+            {
+                Doh3SendOutcome::Failed { error, retry } => {
+                    assert_eq!(
+                        error.http_kind(),
+                        Some(DnsHttpKind::GoAway { reason: None })
+                    );
+                    assert_eq!(
+                        retry,
+                        RetryDisposition::Retryable,
+                        "GOAWAY-rejected Fresh stream >= last_stream_id is proven unprocessed"
+                    );
+                }
+                Doh3SendOutcome::Reply(_) => panic!("Stream 4 must be rejected by GOAWAY(4)"),
+            }
+            match out_def
+                .lock()
+                .take()
+                .expect("unsent deferred query must fail immediately on GOAWAY")
+            {
+                Doh3SendOutcome::Failed { retry, .. } => {
+                    assert_eq!(retry, RetryDisposition::Retryable);
+                }
+                Doh3SendOutcome::Reply(_) => panic!("deferred query must not run after GOAWAY"),
+            }
+
+            // Release Stream 0 -> succeeds cleanly, and retiring driver closes with H3_NO_ERROR!
+            release_held.store(true, Ordering::Release);
+            fabric.wake_server();
+            rt.run_until_stalled();
+            match out0
+                .lock()
+                .take()
+                .expect("Stream 0 must finish cleanly during GOAWAY drain")
+            {
+                Doh3SendOutcome::Reply(reply) => assert_eq!(reply.packet, make_doh3_packet(0x31)),
+                Doh3SendOutcome::Failed { error, .. } => {
+                    panic!("Stream 0 should finish cleanly during GOAWAY drain, got {error:?}")
+                }
+            }
+            assert!(evicted.load(Ordering::SeqCst));
+            assert!(stats.has_close_code(H3ErrorCode::H3_NO_ERROR.value()));
+        });
+
+        // 2. Transparent pool retry on H3_REQUEST_REJECTED (0x010b) and GOAWAY(0);
+        //    terminal non-retry on H3_VERSION_FALLBACK (0x0110) and H3_INTERNAL_ERROR,
+        //    plus MAX_CONSECUTIVE_STREAM_RESETS (8) eviction.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            let reject_once = Arc::new(AtomicBool::new(true));
+            let reject_once_bg = Arc::clone(&reject_once);
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions::default(),
+                None,
+                move |_sid, payload| match doh3_packet_tag(payload) {
+                    Some(0x41) if reject_once_bg.swap(false, Ordering::SeqCst) => {
+                        VirtualDoh3Action::ResetStream(H3ErrorCode::H3_REQUEST_REJECTED.value())
+                    }
+                    Some(0x42) => {
+                        VirtualDoh3Action::ResetStream(H3ErrorCode::H3_VERSION_FALLBACK.value())
+                    }
+                    Some(0x43) => {
+                        VirtualDoh3Action::ResetStream(H3ErrorCode::H3_INTERNAL_ERROR.value())
+                    }
+                    Some(0x45) => {
+                        VirtualDoh3Action::CloseConnection(H3ErrorCode::H3_EXCESSIVE_LOAD.value())
+                    }
+                    _ => VirtualDoh3Action::Echo {
+                        age: None,
+                        send_1xx: false,
+                        send_set_cookie: false,
+                    },
+                },
+            ));
+
+            let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+            let endpoint = virtual_doh3_endpoint();
+            let cfg = DnsPoolConfig::default();
+
+            // H3_REQUEST_REJECTED (0x010b) transparently retries once and succeeds!
+            let rejected_retried = rt
+                .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    Doh3PoolTarget {
+                        server: addr,
+                        endpoint: &endpoint,
+                        tls_config: &client_tls,
+                    },
+                    Bytes::from(make_doh3_packet(0x41)),
+                    cfg,
+                    &shutdown,
+                    FakeSendDoh3Spawner,
+                ))
+                .unwrap();
+            assert_eq!(rejected_retried.packet, make_doh3_packet(0x41));
+            assert_eq!(stats.queries_received.load(Ordering::SeqCst), 2);
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 1);
+
+            // H3_VERSION_FALLBACK (0x0110) stays Terminal (fail-closed: never silently downgrades).
+            let fallback_err = rt
+                .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    Doh3PoolTarget {
+                        server: addr,
+                        endpoint: &endpoint,
+                        tls_config: &client_tls,
+                    },
+                    Bytes::from(make_doh3_packet(0x42)),
+                    cfg,
+                    &shutdown,
+                    FakeSendDoh3Spawner,
+                ))
+                .unwrap_err();
+            assert_eq!(
+                fallback_err.http_kind(),
+                Some(DnsHttpKind::StreamReset {
+                    reason: Some(H3ErrorCode::H3_VERSION_FALLBACK.value()),
+                })
+            );
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 1);
+
+            // 7 more consecutive RESET_STREAMs (total 8) trigger MAX_CONSECUTIVE_STREAM_RESETS
+            // graceful close + eviction so the next healthy query opens Conn #2!
+            for _ in 0..7 {
+                let err = rt
+                    .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                        &bucket,
+                        Doh3PoolTarget {
+                            server: addr,
+                            endpoint: &endpoint,
+                            tls_config: &client_tls,
+                        },
+                        Bytes::from(make_doh3_packet(0x43)),
+                        cfg,
+                        &shutdown,
+                        FakeSendDoh3Spawner,
+                    ))
+                    .unwrap_err();
+                assert_eq!(
+                    err.http_kind(),
+                    Some(DnsHttpKind::StreamReset {
+                        reason: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
+                    })
+                );
+            }
+            rt.run_until_stalled();
+            assert!(stats.has_close_code(H3ErrorCode::H3_NO_ERROR.value()));
+
+            let conn2 = rt
+                .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    Doh3PoolTarget {
+                        server: addr,
+                        endpoint: &endpoint,
+                        tls_config: &client_tls,
+                    },
+                    Bytes::from(make_doh3_packet(0x44)),
+                    cfg,
+                    &shutdown,
+                    FakeSendDoh3Spawner,
+                ))
+                .unwrap();
+            assert_eq!(conn2.packet, make_doh3_packet(0x44));
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 2);
+
+            // Server CONNECTION_CLOSE(H3_EXCESSIVE_LOAD) maps to DnsHttpKind::Protocol
+            // and evicts Conn #2 so the next healthy query opens Conn #3.
+            let close_err = rt
+                .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    Doh3PoolTarget {
+                        server: addr,
+                        endpoint: &endpoint,
+                        tls_config: &client_tls,
+                    },
+                    Bytes::from(make_doh3_packet(0x45)),
+                    cfg,
+                    &shutdown,
+                    FakeSendDoh3Spawner,
+                ))
+                .unwrap_err();
+            assert_eq!(close_err.http_kind(), Some(DnsHttpKind::Protocol));
+            let conn3 = rt
+                .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    Doh3PoolTarget {
+                        server: addr,
+                        endpoint: &endpoint,
+                        tls_config: &client_tls,
+                    },
+                    Bytes::from(make_doh3_packet(0x46)),
+                    cfg,
+                    &shutdown,
+                    FakeSendDoh3Spawner,
+                ))
+                .unwrap();
+            assert_eq!(conn3.packet, make_doh3_packet(0x46));
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 3);
+            shutdown.trigger();
+            rt.run_until_stalled();
+        });
+    }
+
+    #[test]
+    fn doh3_early_stop_sending_critical_stream_push_and_alpn_0x0178() {
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let endpoint = virtual_doh3_endpoint();
+
+        // 1. RFC 9114 §4.1: server sends STOP_SENDING(H3_NO_ERROR) on request
+        //    stream while sending a complete 200 OK response (even with tight
+        //    32-byte server stream_receive_window) -> both inline and pooled succeed!
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, mut server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+            let mut transport = TransportConfig::default();
+            transport.initial_rtt(Duration::from_millis(10));
+            transport.keep_alive_interval(None);
+            transport.stream_receive_window(VarInt::from_u32(32));
+            server_cfg.transport_config(Arc::new(transport));
+
+            let early_body = make_doh3_packet(0x77);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions {
+                    early_reply_stop_sending: Some((
+                        H3ErrorCode::H3_NO_ERROR.value(),
+                        early_body.clone(),
+                    )),
+                    ..VirtualDoh3ServerOptions::default()
+                },
+                None,
+                |_, _| VirtualDoh3Action::HoldForCancel,
+            ));
+
+            // Large query (> 32 bytes) so client send half is flow-control blocked.
+            let mut large_query = vec![
+                0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 63,
+            ];
+            large_query.extend(std::iter::repeat_n(b'a', 63));
+            large_query.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+
+            let inline_ok = rt
+                .block_on(exchange_doh3::<VirtualUdpTransport>(
+                    addr,
+                    &endpoint,
+                    &large_query,
+                    &client_tls,
+                ))
+                .unwrap();
+            assert_eq!(inline_ok.packet, early_body);
+
+            let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            for _ in 0..2 {
+                let pooled_ok = rt
+                    .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                        &bucket,
+                        Doh3PoolTarget {
+                            server: addr,
+                            endpoint: &endpoint,
+                            tls_config: &client_tls,
+                        },
+                        Bytes::from(large_query.clone()),
+                        DnsPoolConfig::default(),
+                        &shutdown,
+                        FakeSendDoh3Spawner,
+                    ))
+                    .unwrap();
+                assert_eq!(pooled_ok.packet, early_body);
+            }
+            // 1 inline conn + 1 reused pooled conn = 2 total connections!
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 2);
+            rt.run_until_stalled();
+            assert!(
+                stats.client_reset_frames.load(Ordering::SeqCst) >= 2,
+                "RFC 9000 §3.5: peer STOP_SENDING on flow-control-blocked pooled DoH3 request streams must elicit RESET_STREAM frames, saw {}",
+                stats.client_reset_frames.load(Ordering::SeqCst)
+            );
+            shutdown.trigger();
+            rt.run_until_stalled();
+        });
+
+        // 2. Peer opens Push stream (0x01) -> H3_ID_ERROR (0x0108).
+        // 3. Peer closes server control stream -> H3_CLOSED_CRITICAL_STREAM (0x0104).
+        // 4. Peer sends STOP_SENDING on client control stream -> H3_CLOSED_CRITICAL_STREAM (0x0104).
+        for (label, opts, expected_close) in [
+            (
+                "server push stream",
+                VirtualDoh3ServerOptions {
+                    send_push_stream: true,
+                    ..VirtualDoh3ServerOptions::default()
+                },
+                H3ErrorCode::H3_ID_ERROR.value(),
+            ),
+            (
+                "server closed control stream",
+                VirtualDoh3ServerOptions {
+                    close_control_stream: true,
+                    ..VirtualDoh3ServerOptions::default()
+                },
+                H3ErrorCode::H3_CLOSED_CRITICAL_STREAM.value(),
+            ),
+            (
+                "peer STOP_SENDING on client control stream",
+                VirtualDoh3ServerOptions {
+                    stop_client_control_stream: true,
+                    ..VirtualDoh3ServerOptions::default()
+                },
+                H3ErrorCode::H3_CLOSED_CRITICAL_STREAM.value(),
+            ),
+        ] {
+            FakeRuntime::enter(|rt| {
+                let fabric = VirtualUdpFabric::new();
+                let _scope = install_virtual_fabric(fabric.clone());
+                let (client_tls, server_cfg) =
+                    build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+                let stats = Arc::new(VirtualServerStats::default());
+                FakeRuntime::spawn_send(run_virtual_doh3_server(
+                    fabric,
+                    server_cfg,
+                    Arc::clone(&stats),
+                    opts,
+                    None,
+                    |_, _| VirtualDoh3Action::HoldForCancel,
+                ));
+
+                let err = rt
+                    .block_on(exchange_doh3::<VirtualUdpTransport>(
+                        addr,
+                        &endpoint,
+                        &make_doh3_packet(0x55),
+                        &client_tls,
+                    ))
+                    .unwrap_err();
+                rt.run_until_stalled();
+                assert_eq!(
+                    err.http_kind(),
+                    Some(DnsHttpKind::Protocol),
+                    "{label} must fail with DnsHttpKind::Protocol, got {err:?}"
+                );
+                assert!(
+                    stats.has_close_code(expected_close),
+                    "{label} must emit CONNECTION_CLOSE(0x{expected_close:x}), saw {:?}",
+                    stats.close_codes()
+                );
+            });
+        }
+
+        // 5. RFC 9001 §8.1 ALPN mismatch ("h2" instead of "h3") -> transport
+        //    CONNECTION_CLOSE(0x0178) + DnsTlsKind::AlpnMismatch.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h2"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions::default(),
+                None,
+                |_, _| VirtualDoh3Action::HoldForCancel,
+            ));
+
+            let mut multi_alpn = (*client_tls.doh3_client_config()).clone();
+            multi_alpn.alpn_protocols = vec![b"h3".to_vec(), b"h2".to_vec()];
+            let client_cfg = build_dns_quic_client_config(
+                Arc::new(multi_alpn),
+                doh3_transport_config(Duration::from_secs(30)),
+                b"h3",
+            )
+            .unwrap();
+            let err = rt
+                .block_on(connect_dns_quic::<VirtualUdpTransport>(
+                    addr,
+                    "virtual.doh3.test",
+                    client_cfg,
+                ))
+                .err()
+                .expect("wrong ALPN `h2` must fail DoH3 handshake with AlpnMismatch");
+            rt.run_until_stalled();
+            assert_eq!(err.tls_kind(), Some(DnsTlsKind::AlpnMismatch));
+            let expected_0x0178 = u64::from(TransportErrorCode::crypto(
+                TLS_ALERT_NO_APPLICATION_PROTOCOL,
+            ));
+            assert!(
+                stats.has_transport_close_code(expected_0x0178),
+                "DoH3 ALPN mismatch must send transport CONNECTION_CLOSE(0x0178), saw {:?}",
+                stats.transport_close_codes()
+            );
+        });
+    }
+
+    #[test]
+    fn pooled_doh3_driver_cancellation_segmentation_and_stream_credit_exhaustion() {
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let endpoint = virtual_doh3_endpoint();
+
+        // 1. Direct driver cancellation: active stream is abandoned (Terminal),
+        //    unsent deferred Fresh query stays Retryable, on_evict fires, and
+        //    CloseOnDropQuic flushes H3_NO_ERROR.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions::default(),
+                None,
+                |_, _| VirtualDoh3Action::HoldForCancel,
+            ));
+
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let evicted = Arc::new(AtomicBool::new(false));
+            let evicted_cb = Arc::clone(&evicted);
+            let est = rt
+                .block_on(connect_doh3::<VirtualUdpTransport>(
+                    addr,
+                    endpoint.tls_server_name.as_str(),
+                    &client_tls,
+                    Duration::from_secs(30),
+                ))
+                .unwrap();
+            assert_eq!(
+                est.proto.negotiated_alpn().as_deref(),
+                Some(b"h3".as_slice())
+            );
+            let (handle, driver) = new_doh3_mux(
+                est,
+                Duration::from_secs(30),
+                1,
+                Arc::clone(&shutdown),
+                move |_| evicted_cb.store(true, Ordering::SeqCst),
+            );
+
+            let active_out = Arc::new(Mutex::new(None));
+            let deferred_out = Arc::new(Mutex::new(None));
+            for (tag, slot) in [(0x81u8, &active_out), (0x82u8, &deferred_out)] {
+                let h = handle.clone();
+                let ep = Arc::clone(&endpoint);
+                let slot = Arc::clone(slot);
+                FakeRuntime::spawn_send(async move {
+                    *slot.lock() = Some(
+                        h.send_query(ep, Bytes::from(make_doh3_packet(tag)), ConnReuse::Fresh)
+                            .await,
+                    );
+                });
+            }
+            {
+                let mut driver_fut = std::pin::pin!(driver.run());
+                assert!(rt.poll_until_stalled(driver_fut.as_mut()).is_pending());
+                assert_eq!(stats.queries_received.load(Ordering::SeqCst), 1);
+            }
+            rt.run_until_stalled();
+
+            assert!(evicted.load(Ordering::SeqCst));
+            match active_out
+                .lock()
+                .take()
+                .expect("active query must complete")
+            {
+                Doh3SendOutcome::Failed { error, retry } => {
+                    assert_eq!(error.quic_kind(), Some(DnsQuicKind::Closed));
+                    assert_eq!(retry, RetryDisposition::Terminal);
+                }
+                Doh3SendOutcome::Reply(_) => panic!("active query must be abandoned on cancel"),
+            }
+            match deferred_out
+                .lock()
+                .take()
+                .expect("deferred Fresh query must complete")
+            {
+                Doh3SendOutcome::Failed { error, retry } => {
+                    assert_eq!(error.quic_kind(), Some(DnsQuicKind::Closed));
+                    assert_eq!(retry, RetryDisposition::Retryable);
+                }
+                Doh3SendOutcome::Reply(_) => panic!("deferred query must fail cleanly on cancel"),
+            }
+            assert!(stats.has_close_code(H3ErrorCode::H3_NO_ERROR.value()));
+        });
+
+        // 2. SleepUntilMono segments MAX_SLEEP_SEGMENT + 30s cleanly.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) = build_virtual_quic_tls(None, &[b"h3"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions::default(),
+                None,
+                |_, _| VirtualDoh3Action::Echo {
+                    age: None,
+                    send_1xx: false,
+                    send_set_cookie: false,
+                },
+            ));
+
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let evicted = Arc::new(AtomicBool::new(false));
+            let evicted_cb = Arc::clone(&evicted);
+            let idle_target = MAX_SLEEP_SEGMENT + Duration::from_secs(30);
+            let est = rt
+                .block_on(connect_doh3::<VirtualUdpTransport>(
+                    addr,
+                    endpoint.tls_server_name.as_str(),
+                    &client_tls,
+                    idle_target,
+                ))
+                .unwrap();
+            let (handle, driver) =
+                new_doh3_mux(est, idle_target, 4, Arc::clone(&shutdown), move |_| {
+                    evicted_cb.store(true, Ordering::SeqCst)
+                });
+            FakeRuntime::spawn_send(driver.run());
+            rt.run_until_stalled();
+            assert!(!evicted.load(Ordering::SeqCst));
+            assert!(handle.is_usable(FakeRuntime::now()));
+
+            rt.advance_and_drive(MAX_SLEEP_SEGMENT);
+            assert!(
+                !evicted.load(Ordering::SeqCst),
+                "Doh3MuxDriver must not evict prematurely after one MAX_SLEEP_SEGMENT"
+            );
+            rt.advance_and_drive(Duration::from_secs(30));
+            assert!(evicted.load(Ordering::SeqCst));
+            assert!(!handle.is_usable(FakeRuntime::now()));
+        });
+
+        // 3. Stream-credit exhaustion (`max_concurrent_bidi_streams = 0`):
+        //    handle flips unusable immediately, racing queries fail fast as
+        //    Retryable without phantom cancellations, and cancelling the
+        //    stalled query retires cleanly with H3_NO_ERROR.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, mut server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+            let mut transport = TransportConfig::default();
+            transport.initial_rtt(Duration::from_millis(10));
+            transport.keep_alive_interval(None);
+            transport.max_concurrent_bidi_streams(VarInt::from_u32(0));
+            server_cfg.transport_config(Arc::new(transport));
+
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions::default(),
+                None,
+                |_, _| VirtualDoh3Action::HoldForCancel,
+            ));
+
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let evicted = Arc::new(AtomicBool::new(false));
+            let evicted_cb = Arc::clone(&evicted);
+            let est = rt
+                .block_on(connect_doh3::<VirtualUdpTransport>(
+                    addr,
+                    endpoint.tls_server_name.as_str(),
+                    &client_tls,
+                    Duration::from_secs(30),
+                ))
+                .unwrap();
+            assert_eq!(
+                est.proto.negotiated_alpn().as_deref(),
+                Some(b"h3".as_slice())
+            );
+            let (handle, driver) = new_doh3_mux(
+                est,
+                Duration::from_secs(30),
+                4,
+                Arc::clone(&shutdown),
+                move |_| evicted_cb.store(true, Ordering::SeqCst),
+            );
+            FakeRuntime::spawn_send(driver.run());
+            rt.run_until_stalled();
+            assert!(handle.is_usable(FakeRuntime::now()));
+
+            {
+                let mut stalled_fut = std::pin::pin!(handle.send_query(
+                    Arc::clone(&endpoint),
+                    Bytes::from(make_doh3_packet(0x91)),
+                    ConnReuse::Fresh
+                ));
+                assert!(rt.poll_until_stalled(stalled_fut.as_mut()).is_pending());
+                assert!(!handle.is_usable(FakeRuntime::now()));
+
+                match rt.block_on(handle.send_query(
+                    Arc::clone(&endpoint),
+                    Bytes::from(make_doh3_packet(0x92)),
+                    ConnReuse::Fresh,
+                )) {
+                    Doh3SendOutcome::Failed { error, retry } => {
+                        assert_eq!(error.quic_kind(), Some(DnsQuicKind::Closed));
+                        assert_eq!(retry, RetryDisposition::Retryable);
+                    }
+                    Doh3SendOutcome::Reply(_) => {
+                        panic!("send_query on exhausted DoH3 handle must fail fast as Retryable")
+                    }
+                }
+                assert_eq!(handle.pending_cancellations_len(), 0);
+            }
+            rt.run_until_stalled();
+            assert!(evicted.load(Ordering::SeqCst));
+            assert!(stats.has_close_code(H3ErrorCode::H3_NO_ERROR.value()));
+        });
+    }
+
+    #[test]
+    fn doh3_rfc9114_unknown_close_max_uni_zero_coalesced_goaway_post_header_reset_and_sibling_drain()
+     {
+        let addr: SocketAddr = "127.0.0.1:443".parse().unwrap();
+        let endpoint = virtual_doh3_endpoint();
+
+        // 1. Unknown / GREASE HTTP/3 CONNECTION_CLOSE codes (`0x21`, `0x40`)
+        //    map to `DnsHttpKind::Transport` (RFC 9114 §§8, 8.1) and retry
+        //    transparently on a reused pooled connection!
+        for unknown_code in [0x21u64, 0x40u64] {
+            FakeRuntime::enter(|rt| {
+                let fabric = VirtualUdpFabric::new();
+                let _scope = install_virtual_fabric(fabric.clone());
+                let (client_tls, server_cfg) =
+                    build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+                let stats = Arc::new(VirtualServerStats::default());
+                let close_once = Arc::new(AtomicBool::new(true));
+                let close_once_bg = Arc::clone(&close_once);
+                FakeRuntime::spawn_send(run_virtual_doh3_server(
+                    fabric,
+                    server_cfg,
+                    Arc::clone(&stats),
+                    VirtualDoh3ServerOptions::default(),
+                    None,
+                    move |_sid, payload| match doh3_packet_tag(payload) {
+                        Some(0x52) if close_once_bg.swap(false, Ordering::SeqCst) => {
+                            VirtualDoh3Action::CloseConnection(unknown_code)
+                        }
+                        _ => VirtualDoh3Action::Echo {
+                            age: None,
+                            send_1xx: false,
+                            send_set_cookie: false,
+                        },
+                    },
+                ));
+
+                let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+                let shutdown = Arc::new(ShutdownSignal::new());
+                let cfg = DnsPoolConfig::default();
+
+                // Warm Conn #1 so the second query checks out as `ConnReuse::Reused`.
+                let warm = rt
+                    .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                        &bucket,
+                        Doh3PoolTarget {
+                            server: addr,
+                            endpoint: &endpoint,
+                            tls_config: &client_tls,
+                        },
+                        Bytes::from(make_doh3_packet(0x51)),
+                        cfg,
+                        &shutdown,
+                        FakeSendDoh3Spawner,
+                    ))
+                    .unwrap();
+                assert_eq!(warm.packet, make_doh3_packet(0x51));
+                assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 1);
+
+                // Query on reused Conn #1 hits unknown/GREASE CONNECTION_CLOSE ->
+                // transparently retries on Conn #2 and succeeds!
+                let retried = rt
+                    .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                        &bucket,
+                        Doh3PoolTarget {
+                            server: addr,
+                            endpoint: &endpoint,
+                            tls_config: &client_tls,
+                        },
+                        Bytes::from(make_doh3_packet(0x52)),
+                        cfg,
+                        &shutdown,
+                        FakeSendDoh3Spawner,
+                    ))
+                    .unwrap();
+                assert_eq!(retried.packet, make_doh3_packet(0x52));
+                assert_eq!(
+                    stats.accepted_connections.load(Ordering::SeqCst),
+                    2,
+                    "unknown/GREASE H3 close 0x{unknown_code:x} on reused conn must retry on Conn #2"
+                );
+                shutdown.trigger();
+                rt.run_until_stalled();
+            });
+        }
+
+        // 2. Peer advertising `max_concurrent_uni_streams = 0` forbids opening
+        //    the mandatory HTTP/3 client control stream (RFC 9114 §§6.2, 6.2.1):
+        //    both inline and pooled drivers MUST fail closed with
+        //    `CONNECTION_CLOSE(H3_STREAM_CREATION_ERROR)` and send zero requests.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, mut server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+            let mut transport = TransportConfig::default();
+            transport.initial_rtt(Duration::from_millis(10));
+            transport.keep_alive_interval(None);
+            transport.max_concurrent_uni_streams(VarInt::from_u32(0));
+            server_cfg.transport_config(Arc::new(transport));
+
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions::default(),
+                None,
+                |_, _| VirtualDoh3Action::HoldForCancel,
+            ));
+
+            let inline_err = rt
+                .block_on(exchange_doh3::<VirtualUdpTransport>(
+                    addr,
+                    &endpoint,
+                    &make_doh3_packet(0x61),
+                    &client_tls,
+                ))
+                .unwrap_err();
+            rt.run_until_stalled();
+            assert_eq!(inline_err.http_kind(), Some(DnsHttpKind::Protocol));
+            assert_eq!(stats.queries_received.load(Ordering::SeqCst), 0);
+            assert!(
+                stats.has_close_code(H3ErrorCode::H3_STREAM_CREATION_ERROR.value()),
+                "inline DoH3 must close with H3_STREAM_CREATION_ERROR when uni credit == 0, saw {:?}",
+                stats.close_codes()
+            );
+
+            stats.clear_close_codes();
+            let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let pooled_err = rt
+                .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    Doh3PoolTarget {
+                        server: addr,
+                        endpoint: &endpoint,
+                        tls_config: &client_tls,
+                    },
+                    Bytes::from(make_doh3_packet(0x62)),
+                    DnsPoolConfig::default(),
+                    &shutdown,
+                    FakeSendDoh3Spawner,
+                ))
+                .unwrap_err();
+            rt.run_until_stalled();
+            assert_eq!(pooled_err.http_kind(), Some(DnsHttpKind::Protocol));
+            assert_eq!(stats.queries_received.load(Ordering::SeqCst), 0);
+            assert!(
+                stats.has_close_code(H3ErrorCode::H3_STREAM_CREATION_ERROR.value()),
+                "pooled DoH3 must close with H3_STREAM_CREATION_ERROR when uni credit == 0, saw {:?}",
+                stats.close_codes()
+            );
+            shutdown.trigger();
+            rt.run_until_stalled();
+        });
+
+        // 3. Coalesced cross-stream GOAWAY(0) + RESET_STREAM(H3_REQUEST_CANCELLED),
+        //    GOAWAY(0) + RESET_STREAM(H3_REQUEST_REJECTED), and
+        //    GOAWAY(0) + CONNECTION_CLOSE(H3_NO_ERROR) on `ConnReuse::Fresh`:
+        //    draining peer uni streams before classifying Reset/ConnectionLost
+        //    ensures RFC 9114 §5.2 GOAWAY retryability wins and Conn #2 succeeds!
+        for (label, first_action) in [
+            (
+                "GOAWAY(0) + RESET_STREAM(H3_REQUEST_CANCELLED)",
+                VirtualDoh3Action::GoawayAndReset {
+                    last_stream_id: 0,
+                    reset_code: H3ErrorCode::H3_REQUEST_CANCELLED.value(),
+                },
+            ),
+            (
+                "GOAWAY(0) + RESET_STREAM(H3_REQUEST_REJECTED)",
+                VirtualDoh3Action::GoawayAndReset {
+                    last_stream_id: 0,
+                    reset_code: H3ErrorCode::H3_REQUEST_REJECTED.value(),
+                },
+            ),
+            (
+                "GOAWAY(0) + CONNECTION_CLOSE(H3_NO_ERROR)",
+                VirtualDoh3Action::GoawayAndClose {
+                    last_stream_id: 0,
+                    close_code: H3ErrorCode::H3_NO_ERROR.value(),
+                },
+            ),
+        ] {
+            FakeRuntime::enter(|rt| {
+                let fabric = VirtualUdpFabric::new();
+                let _scope = install_virtual_fabric(fabric.clone());
+                let (client_tls, server_cfg) =
+                    build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+                let stats = Arc::new(VirtualServerStats::default());
+                let fail_first = Arc::new(AtomicBool::new(true));
+                let fail_first_bg = Arc::clone(&fail_first);
+                FakeRuntime::spawn_send(run_virtual_doh3_server(
+                    fabric,
+                    server_cfg,
+                    Arc::clone(&stats),
+                    VirtualDoh3ServerOptions::default(),
+                    None,
+                    move |_sid, _| {
+                        if fail_first_bg.swap(false, Ordering::SeqCst) {
+                            first_action
+                        } else {
+                            VirtualDoh3Action::Echo {
+                                age: None,
+                                send_1xx: false,
+                                send_set_cookie: false,
+                            }
+                        }
+                    },
+                ));
+
+                let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+                let shutdown = Arc::new(ShutdownSignal::new());
+                let ok = rt
+                    .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                        &bucket,
+                        Doh3PoolTarget {
+                            server: addr,
+                            endpoint: &endpoint,
+                            tls_config: &client_tls,
+                        },
+                        Bytes::from(make_doh3_packet(0x71)),
+                        DnsPoolConfig::default(),
+                        &shutdown,
+                        FakeSendDoh3Spawner,
+                    ))
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "{label} on Fresh conn must retry transparently on Conn #2, got {err:?}"
+                        )
+                    });
+                assert_eq!(ok.packet, make_doh3_packet(0x71));
+                assert_eq!(
+                    stats.accepted_connections.load(Ordering::SeqCst),
+                    2,
+                    "{label} must retire Conn #1 and succeed on Conn #2"
+                );
+                shutdown.trigger();
+                rt.run_until_stalled();
+            });
+        }
+
+        // 4. Post-header `RESET_STREAM(H3_REQUEST_REJECTED)` (after `200 OK`
+        //    headers already arrived) MUST NOT be retried (`RetryDisposition::Terminal`,
+        //    RFC 9114 §§4.1.1, 8.1)!
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions::default(),
+                None,
+                |_, _| VirtualDoh3Action::PostHeaderReset(H3ErrorCode::H3_REQUEST_REJECTED.value()),
+            ));
+
+            let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let err = rt
+                .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    Doh3PoolTarget {
+                        server: addr,
+                        endpoint: &endpoint,
+                        tls_config: &client_tls,
+                    },
+                    Bytes::from(make_doh3_packet(0x72)),
+                    DnsPoolConfig::default(),
+                    &shutdown,
+                    FakeSendDoh3Spawner,
+                ))
+                .unwrap_err();
+            assert_eq!(
+                err.http_kind(),
+                Some(DnsHttpKind::StreamReset {
+                    reason: Some(H3ErrorCode::H3_REQUEST_REJECTED.value()),
+                })
+            );
+            assert_eq!(
+                stats.queries_received.load(Ordering::SeqCst),
+                1,
+                "post-header H3_REQUEST_REJECTED must stay Terminal and never retry"
+            );
+            shutdown.trigger();
+            rt.run_until_stalled();
+        });
+
+        // 5. `MAX_CONSECUTIVE_STREAM_RESETS` retires Conn #1 gracefully WITHOUT
+        //    aborting a healthy active sibling stream: sibling finishes cleanly,
+        //    Conn #1 then closes with H3_NO_ERROR, and the next query opens Conn #2!
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+            let client_tls = Arc::new(client_tls);
+            let stats = Arc::new(VirtualServerStats::default());
+            let release_sibling = Arc::new(AtomicBool::new(false));
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric.clone(),
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions::default(),
+                Some(Arc::clone(&release_sibling)),
+                |_sid, payload| match doh3_packet_tag(payload) {
+                    Some(0x80) => VirtualDoh3Action::HoldForCancel,
+                    Some(0x81) => {
+                        VirtualDoh3Action::ResetStream(H3ErrorCode::H3_INTERNAL_ERROR.value())
+                    }
+                    _ => VirtualDoh3Action::Echo {
+                        age: None,
+                        send_1xx: false,
+                        send_set_cookie: false,
+                    },
+                },
+            ));
+
+            let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let cfg = DnsPoolConfig::default();
+
+            // Launch healthy sibling stream 0 (held open while 8 sibling streams reset).
+            let sibling_out = Arc::new(Mutex::new(None));
+            {
+                let bucket = Arc::clone(&bucket);
+                let shutdown = Arc::clone(&shutdown);
+                let ep = Arc::clone(&endpoint);
+                let tls = Arc::clone(&client_tls);
+                let slot = Arc::clone(&sibling_out);
+                FakeRuntime::spawn_send(async move {
+                    *slot.lock() = Some(
+                        execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                            &bucket,
+                            Doh3PoolTarget {
+                                server: addr,
+                                endpoint: &ep,
+                                tls_config: &tls,
+                            },
+                            Bytes::from(make_doh3_packet(0x80)),
+                            cfg,
+                            &shutdown,
+                            FakeSendDoh3Spawner,
+                        )
+                        .await,
+                    );
+                });
+            }
+            rt.run_until_stalled();
+            assert_eq!(stats.queries_received.load(Ordering::SeqCst), 1);
+            assert!(sibling_out.lock().is_none());
+
+            // Fire 8 consecutive RESET_STREAMs on the same pooled connection.
+            for _ in 0..8 {
+                let err = rt
+                    .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                        &bucket,
+                        Doh3PoolTarget {
+                            server: addr,
+                            endpoint: &endpoint,
+                            tls_config: &client_tls,
+                        },
+                        Bytes::from(make_doh3_packet(0x81)),
+                        cfg,
+                        &shutdown,
+                        FakeSendDoh3Spawner,
+                    ))
+                    .unwrap_err();
+                assert_eq!(
+                    err.http_kind(),
+                    Some(DnsHttpKind::StreamReset {
+                        reason: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
+                    })
+                );
+            }
+            rt.run_until_stalled();
+            // Sibling stream MUST still be alive (NOT aborted!) and Conn #1 must NOT
+            // have sent CONNECTION_CLOSE yet.
+            assert!(
+                sibling_out.lock().is_none(),
+                "MAX_CONSECUTIVE_STREAM_RESETS must retire gracefully without aborting active sibling stream"
+            );
+            assert!(
+                !stats.has_close_code(H3ErrorCode::H3_NO_ERROR.value()),
+                "retiring Conn #1 must stay open until active sibling drains"
+            );
+
+            // A new query submitted while Conn #1 is retiring immediately dials Conn #2!
+            let on_conn2 = rt
+                .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    Doh3PoolTarget {
+                        server: addr,
+                        endpoint: &endpoint,
+                        tls_config: &client_tls,
+                    },
+                    Bytes::from(make_doh3_packet(0x82)),
+                    cfg,
+                    &shutdown,
+                    FakeSendDoh3Spawner,
+                ))
+                .unwrap();
+            assert_eq!(on_conn2.packet, make_doh3_packet(0x82));
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 2);
+
+            // Release the held sibling on Conn #1 -> succeeds cleanly and Conn #1 closes!
+            release_sibling.store(true, Ordering::Release);
+            fabric.wake_server();
+            rt.run_until_stalled();
+            let sibling_reply = sibling_out
+                .lock()
+                .take()
+                .expect("sibling stream must finish cleanly")
+                .unwrap();
+            assert_eq!(sibling_reply.packet, make_doh3_packet(0x80));
+            assert!(
+                stats.has_close_code(H3ErrorCode::H3_NO_ERROR.value()),
+                "Conn #1 must flush H3_NO_ERROR once active sibling finishes"
+            );
+            shutdown.trigger();
+            rt.run_until_stalled();
+        });
+
+        // 6. Inline `exchange_doh3`:
+        //    (a) 0.5-RTT `GOAWAY(0)` sent right after server `SETTINGS` returns
+        //        `DnsHttpKind::GoAway` AND flushes `CONNECTION_CLOSE(H3_NO_ERROR)`.
+        //    (b) Tight peer `SETTINGS_MAX_FIELD_SECTION_SIZE = 64` rejects
+        //        outbound request cleanly with `DnsHttpKind::RequestBuild`
+        //        before opening a request stream.
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions {
+                    goaway_on_connect: Some(0),
+                    ..VirtualDoh3ServerOptions::default()
+                },
+                None,
+                |_, _| VirtualDoh3Action::HoldForCancel,
+            ));
+
+            let err = rt
+                .block_on(exchange_doh3::<VirtualUdpTransport>(
+                    addr,
+                    &endpoint,
+                    &make_doh3_packet(0x91),
+                    &client_tls,
+                ))
+                .unwrap_err();
+            rt.run_until_stalled();
+            assert_eq!(err.http_kind(), Some(DnsHttpKind::GoAway { reason: None }));
+            assert!(
+                stats.has_close_code(H3ErrorCode::H3_NO_ERROR.value()),
+                "inline exchange_doh3 must flush H3_NO_ERROR even after 0.5-RTT GOAWAY(0)"
+            );
+        });
+
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions {
+                    peer_max_field_section_size: Some(64),
+                    ..VirtualDoh3ServerOptions::default()
+                },
+                None,
+                |_, _| VirtualDoh3Action::HoldForCancel,
+            ));
+
+            // Use a pooled driver warmed with server SETTINGS (0.5-RTT) so the
+            // peer SETTINGS_MAX_FIELD_SECTION_SIZE=64 is guaranteed received
+            // before admitting the request (or inline when SETTINGS arrives before send).
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let est = rt
+                .block_on(connect_doh3::<VirtualUdpTransport>(
+                    addr,
+                    endpoint.tls_server_name.as_str(),
+                    &client_tls,
+                    Duration::from_secs(30),
+                ))
+                .unwrap();
+            let (handle, driver) = new_doh3_mux(
+                est,
+                Duration::from_secs(30),
+                4,
+                Arc::clone(&shutdown),
+                |_| {},
+            );
+            FakeRuntime::spawn_send(driver.run());
+            rt.run_until_stalled();
+
+            match rt.block_on(handle.send_query(
+                Arc::clone(&endpoint),
+                Bytes::from(make_doh3_packet(0x92)),
+                ConnReuse::Fresh,
+            )) {
+                Doh3SendOutcome::Failed { error, retry } => {
+                    assert_eq!(error.http_kind(), Some(DnsHttpKind::RequestBuild));
+                    assert_eq!(retry, RetryDisposition::Terminal);
+                }
+                Doh3SendOutcome::Reply(_) => {
+                    panic!("request exceeding peer SETTINGS_MAX_FIELD_SECTION_SIZE must fail")
+                }
+            }
+            assert_eq!(
+                stats.queries_received.load(Ordering::SeqCst),
+                0,
+                "request exceeding peer SETTINGS_MAX_FIELD_SECTION_SIZE must not open a stream"
+            );
+            shutdown.trigger();
+            rt.run_until_stalled();
+        });
+
+        // 7. Coalesced peer Push stream (0x01) + CONNECTION_CLOSE(H3_NO_ERROR)
+        //    on a reused pooled DoH3 connection MUST surface `DnsHttpKind::Protocol`
+        //    (terminal, non-retryable) instead of swallowing the uni-stream
+        //    protocol error as retryable `DnsHttpKind::Transport`!
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions::default(),
+                None,
+                |_sid, payload| match doh3_packet_tag(payload) {
+                    Some(0x95) => VirtualDoh3Action::PushAndClose {
+                        close_code: H3ErrorCode::H3_NO_ERROR.value(),
+                    },
+                    _ => VirtualDoh3Action::Echo {
+                        age: None,
+                        send_1xx: false,
+                        send_set_cookie: false,
+                    },
+                },
+            ));
+
+            let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let cfg = DnsPoolConfig::default();
+
+            let warm = rt
+                .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    Doh3PoolTarget {
+                        server: addr,
+                        endpoint: &endpoint,
+                        tls_config: &client_tls,
+                    },
+                    Bytes::from(make_doh3_packet(0x94)),
+                    cfg,
+                    &shutdown,
+                    FakeSendDoh3Spawner,
+                ))
+                .unwrap();
+            assert_eq!(warm.packet, make_doh3_packet(0x94));
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 1);
+
+            let err = rt
+                .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    Doh3PoolTarget {
+                        server: addr,
+                        endpoint: &endpoint,
+                        tls_config: &client_tls,
+                    },
+                    Bytes::from(make_doh3_packet(0x95)),
+                    cfg,
+                    &shutdown,
+                    FakeSendDoh3Spawner,
+                ))
+                .unwrap_err();
+            assert_eq!(
+                err.http_kind(),
+                Some(DnsHttpKind::Protocol),
+                "coalesced Push stream + H3_NO_ERROR close must classify as Protocol, got {err:?}"
+            );
+            assert_eq!(
+                stats.accepted_connections.load(Ordering::SeqCst),
+                1,
+                "coalesced Push stream violation must stay Terminal without opening Conn #2"
+            );
+            shutdown.trigger();
+            rt.run_until_stalled();
+        });
+
+        // 8. Coalesced Server Handshake Finished + CONNECTION_CLOSE
+        //    arrives with `conn.is_closed() == true` when `Event::Connected` fires:
+        //    `ClientControlStream::open_and_drive` MUST NOT misclassify `open(Dir::Uni) == None`
+        //    as `H3_STREAM_CREATION_ERROR` (`DnsHttpKind::Protocol`); both inline and
+        //    pooled drivers must preserve the peer's actual close (`APPLICATION_ERROR = 0x0c`
+        //    per RFC 9000 §10.2.3 during handshake) without sending `H3_STREAM_CREATION_ERROR`!
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions {
+                    close_on_handshake: Some(H3ErrorCode::H3_NO_ERROR.value()),
+                    ..VirtualDoh3ServerOptions::default()
+                },
+                None,
+                |_, _| VirtualDoh3Action::HoldForCancel,
+            ));
+
+            let inline_err = rt
+                .block_on(exchange_doh3::<VirtualUdpTransport>(
+                    addr,
+                    &endpoint,
+                    &make_doh3_packet(0x96),
+                    &client_tls,
+                ))
+                .unwrap_err();
+            assert_eq!(
+                inline_err.quic_kind(),
+                Some(DnsQuicKind::Transport { code: 0x0c }),
+                "inline coalesced handshake close must preserve peer close (0x0c) instead of H3_STREAM_CREATION_ERROR, got {inline_err:?}"
+            );
+            assert!(
+                !stats.has_close_code(H3ErrorCode::H3_STREAM_CREATION_ERROR.value()),
+                "must not fabricate local H3_STREAM_CREATION_ERROR when conn is already closed"
+            );
+
+            let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let pooled_err = rt
+                .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    Doh3PoolTarget {
+                        server: addr,
+                        endpoint: &endpoint,
+                        tls_config: &client_tls,
+                    },
+                    Bytes::from(make_doh3_packet(0x97)),
+                    DnsPoolConfig::default(),
+                    &shutdown,
+                    FakeSendDoh3Spawner,
+                ))
+                .unwrap_err();
+            assert_eq!(
+                pooled_err.quic_kind(),
+                Some(DnsQuicKind::Transport { code: 0x0c }),
+                "pooled coalesced handshake close must preserve peer close (0x0c) instead of H3_STREAM_CREATION_ERROR, got {pooled_err:?}"
+            );
+            assert!(
+                !stats.has_close_code(H3ErrorCode::H3_STREAM_CREATION_ERROR.value()),
+                "must not fabricate local H3_STREAM_CREATION_ERROR when conn is already closed"
+            );
+            shutdown.trigger();
+            rt.run_until_stalled();
+        });
+
+        // 9. When the 8th consecutive `RESET_STREAM` (`MAX_CONSECUTIVE_STREAM_RESETS`)
+        //    is `H3_REQUEST_REJECTED`, retirement MUST be published BEFORE waking the
+        //    caller so `execute_pooled_doh3` immediately evicts Conn #1 and retries
+        //    cleanly on Conn #2 instead of racing back onto the retiring handle!
+        FakeRuntime::enter(|rt| {
+            let fabric = VirtualUdpFabric::new();
+            let _scope = install_virtual_fabric(fabric.clone());
+            let (client_tls, server_cfg) =
+                build_virtual_quic_tls(Some(Duration::from_secs(30)), &[b"h3"]);
+            let stats = Arc::new(VirtualServerStats::default());
+            let reject_8th_once = Arc::new(AtomicBool::new(true));
+            let reject_8th_bg = Arc::clone(&reject_8th_once);
+            FakeRuntime::spawn_send(run_virtual_doh3_server(
+                fabric,
+                server_cfg,
+                Arc::clone(&stats),
+                VirtualDoh3ServerOptions::default(),
+                None,
+                move |_sid, payload| match doh3_packet_tag(payload) {
+                    Some(0x98) => {
+                        VirtualDoh3Action::ResetStream(H3ErrorCode::H3_INTERNAL_ERROR.value())
+                    }
+                    Some(0x99) if reject_8th_bg.swap(false, Ordering::SeqCst) => {
+                        VirtualDoh3Action::ResetStream(H3ErrorCode::H3_REQUEST_REJECTED.value())
+                    }
+                    _ => VirtualDoh3Action::Echo {
+                        age: None,
+                        send_1xx: false,
+                        send_set_cookie: false,
+                    },
+                },
+            ));
+
+            let bucket = Arc::new(Mutex::new(RuntimeBucket::<MemoryDuplex>::new()));
+            let shutdown = Arc::new(ShutdownSignal::new());
+            let cfg = DnsPoolConfig::default();
+
+            for _ in 0..7 {
+                let err = rt
+                    .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                        &bucket,
+                        Doh3PoolTarget {
+                            server: addr,
+                            endpoint: &endpoint,
+                            tls_config: &client_tls,
+                        },
+                        Bytes::from(make_doh3_packet(0x98)),
+                        cfg,
+                        &shutdown,
+                        FakeSendDoh3Spawner,
+                    ))
+                    .unwrap_err();
+                assert_eq!(
+                    err.http_kind(),
+                    Some(DnsHttpKind::StreamReset {
+                        reason: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
+                    })
+                );
+            }
+            assert_eq!(stats.accepted_connections.load(Ordering::SeqCst), 1);
+
+            // 8th reset is H3_REQUEST_REJECTED: Conn #1 retires BEFORE wakeup,
+            // so caller evicts Conn #1 and succeeds on fresh Conn #2!
+            let retried = rt
+                .block_on(execute_pooled_doh3::<MemoryDuplex, VirtualUdpTransport, _>(
+                    &bucket,
+                    Doh3PoolTarget {
+                        server: addr,
+                        endpoint: &endpoint,
+                        tls_config: &client_tls,
+                    },
+                    Bytes::from(make_doh3_packet(0x99)),
+                    cfg,
+                    &shutdown,
+                    FakeSendDoh3Spawner,
+                ))
+                .unwrap();
+            assert_eq!(retried.packet, make_doh3_packet(0x99));
+            assert_eq!(
+                stats.accepted_connections.load(Ordering::SeqCst),
+                2,
+                "8th reset being H3_REQUEST_REJECTED must retire Conn #1 before wakeup and retry on Conn #2"
+            );
+            shutdown.trigger();
+            rt.run_until_stalled();
         });
     }
 }

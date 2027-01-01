@@ -205,6 +205,10 @@ pub mod doh_response {
     };
 }
 
+pub mod doh3_proto {
+    pub use crate::dns::doh3_proto::fuzz_harness::check_doh3_proto;
+}
+
 pub mod doq_proto {
     pub use crate::dns::doq_proto::fuzz_harness::check_doq_proto;
 }

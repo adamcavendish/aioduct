@@ -434,6 +434,15 @@ pub(crate) enum LookupEvent<'a> {
         age_secs: u32,
         now: LookupTime,
     },
+    /// DNS-over-HTTP/3 wire response arrived for `id` with HTTP `Age` value
+    /// `age_secs` (RFC 8484 §5.1).
+    ExchangeDoh3Response {
+        id: ExchangeId,
+        from: SocketAddr,
+        packet: &'a [u8],
+        age_secs: u32,
+        now: LookupTime,
+    },
     /// Multicast DNS wire response arrived for `id` from `from` with resolved
     /// IPv6 link-local interface `scope_id` (`0` if unavailable or ambiguous).
     ExchangeMdnsResponse {
@@ -1093,6 +1102,34 @@ impl LookupMachine {
                 self.dispatch_exchange_event(
                     id,
                     ExchangeEvent::DohResponse {
+                        from,
+                        packet,
+                        age_secs,
+                        now,
+                    },
+                    StepClocks {
+                        time: now,
+                        wall: wall_now,
+                    },
+                    cache,
+                    tracker,
+                    rng,
+                );
+            }
+            LookupEvent::ExchangeDoh3Response {
+                id,
+                from,
+                packet,
+                age_secs,
+                now,
+            } => {
+                if self.deadline.is_some_and(|end| now.execution >= end) {
+                    self.expire_deadline();
+                    return;
+                }
+                self.dispatch_exchange_event(
+                    id,
+                    ExchangeEvent::Doh3Response {
                         from,
                         packet,
                         age_secs,
@@ -2304,7 +2341,7 @@ pub(crate) fn is_resolve_pre_query_protected(
 
 /// Return `true` when an RFC 9460 SVCB/HTTPS service-binding lookup
 /// (`ServiceBindingQuery`) will initially target a cryptographically protected
-/// DNS route (`DnssecPolicy::Validate`, `trust_ad`, DoT, DoH, or DoQ) per
+/// DNS route (`DnssecPolicy::Validate`, `trust_ad`, DoT, DoH, DoH3, or DoQ) per
 /// RFC 9460 §3.1.
 #[cfg(any(feature = "dns", test))]
 pub(crate) fn is_service_binding_pre_query_protected(

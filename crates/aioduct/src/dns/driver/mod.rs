@@ -11,6 +11,8 @@
 
 #[cfg(feature = "doh")]
 mod doh;
+#[cfg(feature = "doh3")]
+mod doh3;
 #[cfg(any(feature = "doh", all(feature = "dns", feature = "__fuzz")))]
 mod doh_http;
 #[cfg(feature = "doq")]
@@ -20,9 +22,9 @@ mod dot;
 mod engine;
 pub(crate) use engine::MdnsInterfaceCache;
 pub(crate) mod pool;
-#[cfg(feature = "doq")]
+#[cfg(any(feature = "doq", feature = "doh3"))]
 mod quic;
-#[cfg(any(feature = "dot", feature = "doh", feature = "doq"))]
+#[cfg(any(feature = "dot", feature = "doh", feature = "doq", feature = "doh3"))]
 pub(crate) mod tls;
 mod transport;
 #[cfg(test)]

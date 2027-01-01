@@ -111,7 +111,7 @@ All methods return `Result<RequestBuilder<'_, R, C, O, M>>` — the URL is parse
 | `bandwidth_limiter(BandwidthLimiter<R>)` / `system_bandwidth_limiter(BandwidthLimiter)` / `max_download_speed(u64)` | None | Token-bucket download bandwidth limiter (runtime-bound or cross-runtime `SystemClock`; zero fails `build()` with `ZeroLimit`) |
 | `with_default_cache()` / `with_cache_config(CacheConfig)` / `with_cache_store(impl CacheStore)` / `cache(HttpCache<R>)` / `system_cache(HttpCache)` | None | Enable HTTP response caching (client-owned/shared runtime-bound or cross-runtime `SystemClock`) |
 | `with_hsts()` / `hsts(HstsStore<R>)` / `system_hsts(HstsStore)` | None | Enable HSTS HTTP-to-HTTPS upgrade (client-owned/shared runtime-bound or cross-runtime `SystemClock`) |
-| `resolver(impl Resolve)` / `dns_resolver(DnsResolver<R>)` / `dns(DnsConfig)` / `dns_from_system()` / `dns_over_https(IpAddr, &str)` / `dns_over_tls(IpAddr, &str)` | Runtime default | Configure DNS resolution: custom or cross-runtime `DnsResolver<SystemClock>` via `resolver(...)`, shared runtime-bound `DnsResolver<R>` via `dns_resolver(...)`, or client-owned runtime-bound DNS shortcuts (`dns` / `doh` / `dot` features) |
+| `resolver(impl Resolve)` / `dns_resolver(DnsResolver<R>)` / `dns(DnsConfig)` / `dns_from_system()` / `dns_over_https(IpAddr, &str)` / `dns_over_http3(IpAddr, &str)` / `dns_over_tls(IpAddr, &str)` / `dns_over_quic(IpAddr, &str)` | Runtime default | Configure DNS resolution: custom or cross-runtime `DnsResolver<SystemClock>` via `resolver(...)`, shared runtime-bound `DnsResolver<R>` via `dns_resolver(...)`, or client-owned runtime-bound DNS shortcuts (`dns` / `doh` / `doh3` / `dot` / `doq` features) |
 
 Built engines expose borrowed access to configured stores via
 `HttpEngine::{cache, hsts, rate_limiter, bandwidth_limiter}` returning
@@ -134,8 +134,9 @@ To change the threshold, use
 `AutoTuneConfig::default().large_body_threshold(64 * 1024 * 1024)`.
 
 > `base_url(&str)` and the fallible DNS/TLS helpers (`dns_from_system()`,
-> `dns_over_https(...)`, `dns_over_tls(...)`, and
-> `add_root_certificates_pem_bundle(...)`) return `Result` because they validate
+> `dns_over_https(...)`, `dns_over_http3(...)`, `dns_over_tls(...)`,
+> `dns_over_quic(...)`, and `add_root_certificates_pem_bundle(...)`) return
+> `Result` because they validate
 > or load configuration eagerly; the other setters return `Self`. When a base URL
 > is set, a relative request URL (e.g. `client.get("users")`) resolves against it
 > per RFC 3986, while an absolute request URL overrides it.
@@ -609,8 +610,9 @@ HTTP/2, HTTP/3, and QUIC protocol/transport failures), `ChunkDownloadError`
 (parallel ranged download framing, `Content-Range`, validators, workers, and
 `ChunkSink`), `MessageSignatureError` (RFC 9421), `DnsError` (DNS resolution,
 wire, framing, DNSSEC validation via `DnssecValidationKind`, TLS/DoT, DoH via
-`DnsHttpKind`, and DoQ via `DnsQuicKind` / `DnsEncryptedProtocol` on native
-targets with the `dns` / `dnssec` / `dot` / `doh` / `doq` features), `WasiHostError` (Wasmtime host policy with the `wasmtime` feature),
+`DnsHttpKind`, and DoQ / DoH3 via `DnsQuicKind` / `DnsHttpKind` /
+`DnsEncryptedProtocol` on native targets with the `dns` / `dnssec` / `dot` /
+`doh` / `doh3` / `doq` features), `WasiHostError` (Wasmtime host policy with the `wasmtime` feature),
 and `WasiError` (WASI Preview 2 guest-side errors with the `wasi-p2` feature)
 are reachable through `AioductError::io()`, `AioductError::tls()`,
 `AioductError::proxy()`, `AioductError::http_protocol()`,
@@ -1030,7 +1032,7 @@ use aioduct::AioductError;
 // AioductError::Io(_)           — value-typed I/O errors (`IoError`: kind, raw_os_error, message)
 // AioductError::Tls(_)          — structured TLS handshake, verification, alert, ALPN, config, and PEM detail (`TlsError`)
 // AioductError::Proxy(_)        — structured proxy configuration, HTTP CONNECT, and SOCKS4/SOCKS5 detail (`ProxyError`)
-// AioductError::Dns(_)          — structured DNS resolution, wire, DNSSEC validation (`DnssecValidationKind`), and transport detail (`DnsTlsKind`, `DnsHttpKind`, `DnsQuicKind`, `DnsEncryptedProtocol`) (`dns` / `dnssec` / `dot` / `doh` / `doq` features on native targets)
+// AioductError::Dns(_)          — structured DNS resolution, wire, DNSSEC validation (`DnssecValidationKind`), and transport detail (`DnsTlsKind`, `DnsHttpKind`, `DnsQuicKind`, `DnsEncryptedProtocol`) (`dns` / `dnssec` / `dot` / `doh` / `doh3` / `doq` features on native targets)
 // AioductError::ChunkDownload(_) — structured parallel range-download framing, Content-Range, validator, worker, and sink errors (`ChunkDownloadError`)
 // AioductError::MessageSignature(_) — RFC 9421 detail payload (`MessageSignatureError`)
 // AioductError::WasiHost(_)     — WASI HTTP host setup and body/trailer policy detail (`wasmtime` feature on native targets)
@@ -1093,7 +1095,7 @@ use aioduct::AioductError;
 | `proxy()` | Returns the structured `ProxyError` detail payload, if any |
 | `http_protocol()` | Returns the structured `HttpProtocolError` detail payload, if any (`PeerOrigin`, `Http2ErrorScope`, `h2_reason_code()`, `h2_last_stream_id()`, `h3_error_code()`, `h3_last_stream_id()`, `is_remote_h2_goaway()`, `is_remote_h2_refused_stream()`, and RFC 9113 `H2_*` / RFC 9114 `H3_*` / RFC 9204 `QPACK_*` / RFC 9297 `H3_DATAGRAM_ERROR` error code constants) |
 | `chunk_download()` | Returns the structured `ChunkDownloadError` detail payload, if any |
-| `dns()` | Returns the structured `DnsError` detail payload, if any (`dns` feature on native targets; includes `DnsError::DnssecValidation(DnssecValidationKind)` for `dnssec`, `DnsError::Quic { kind: DnsQuicKind, .. }` for `doq`, and `DnsError::ForbiddenPlaintextPort { protocol: DnsEncryptedProtocol, port }` for `dot`/`doq`) |
+| `dns()` | Returns the structured `DnsError` detail payload, if any (`dns` feature on native targets; includes `DnsError::DnssecValidation(DnssecValidationKind)` for `dnssec`, `DnsError::Http { kind: DnsHttpKind, .. }` for `doh`/`doh3`, `DnsError::Quic { kind: DnsQuicKind, .. }` for `doq`/`doh3`, and `DnsError::ForbiddenPlaintextPort { protocol: DnsEncryptedProtocol, port }` for `dot`/`doq`) |
 | `message_signature()` | Returns the RFC 9421 detail payload, if any |
 | `wasi_host()` | Returns the WASI HTTP host detail payload, if any (`wasmtime` feature on native targets) |
 | `wasi()` | Returns the WASI Preview 2 HTTP detail payload, if any (`wasi-p2` feature) |

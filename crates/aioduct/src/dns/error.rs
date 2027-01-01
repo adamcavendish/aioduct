@@ -782,7 +782,7 @@ impl fmt::Display for DnsFramingKind {
     }
 }
 
-/// Structured reason an encrypted DNS TLS session (DoT, DoH, or DoQ) failed.
+/// Structured reason an encrypted DNS TLS session (DoT, DoH, DoQ, or DoH3) failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DnsTlsKind {
@@ -790,7 +790,7 @@ pub enum DnsTlsKind {
     Certificate,
     /// Peer terminated the handshake or session with a TLS alert description code.
     PeerAlert(u8),
-    /// Negotiated ALPN protocol did not satisfy the DoT, DoH, or DoQ requirement.
+    /// Negotiated ALPN protocol did not satisfy the DoT, DoH, DoQ, or DoH3 requirement.
     AlpnMismatch,
     /// TLS configuration or handshake received invalid input (such as an invalid SNI).
     InvalidInput,
@@ -830,8 +830,8 @@ impl fmt::Display for DnsEncryptedProtocol {
     }
 }
 
-/// Structured reason a DNS-over-QUIC (RFC 9250) transport session or stream
-/// failed.
+/// Structured reason a DNS-over-QUIC (RFC 9250) or DNS-over-HTTP/3 QUIC
+/// transport session or stream failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DnsQuicKind {
@@ -909,7 +909,8 @@ impl fmt::Display for DnsQuicKind {
     }
 }
 
-/// Structured reason a DNS-over-HTTPS HTTP exchange failed (RFC 8484).
+/// Structured reason a DNS-over-HTTPS or DNS-over-HTTP/3 exchange failed
+/// (RFC 8484, RFC 9114).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DnsHttpKind {
@@ -1182,7 +1183,7 @@ pub enum DnsError {
         rcode: u16,
     },
 
-    /// Upstream server set `TC=1` on a stream/reliable DNS transport (TCP, DoT, DoH, or DoQ).
+    /// Upstream server set `TC=1` on a stream/reliable DNS transport (TCP, DoT, DoH, DoQ, or DoH3).
     #[error("truncated DNS response over stream transport")]
     TruncatedTcpResponse,
 
@@ -1216,7 +1217,7 @@ pub enum DnsError {
     #[error("DNS stream framing error: {0}")]
     Framing(DnsFramingKind),
 
-    /// TLS handshake, certificate verification, or ALPN negotiation failure for DoT/DoH/DoQ.
+    /// TLS handshake, certificate verification, or ALPN negotiation failure for DoT/DoH/DoQ/DoH3.
     #[error("DNS TLS {kind} error: {message}")]
     Tls {
         /// Structured TLS failure category.
@@ -1225,16 +1226,16 @@ pub enum DnsError {
         message: String,
     },
 
-    /// HTTP protocol or transport error on a DNS-over-HTTPS exchange.
+    /// HTTP protocol or transport error on a DNS-over-HTTPS or DNS-over-HTTP/3 exchange.
     #[error("DNS over HTTPS {kind}: {message}")]
     Http {
-        /// Structured DoH HTTP failure category.
+        /// Structured DoH / DoH3 HTTP failure category.
         kind: DnsHttpKind,
         /// Diagnostic error message.
         message: String,
     },
 
-    /// QUIC transport or protocol error on a DNS-over-QUIC exchange.
+    /// QUIC transport or protocol error on a DNS-over-QUIC or DNS-over-HTTP/3 exchange.
     #[error("DNS over QUIC {kind}: {message}")]
     Quic {
         /// Structured QUIC failure category.
@@ -1322,7 +1323,7 @@ impl DnsError {
         }
     }
 
-    /// Returns the structured DoH HTTP failure kind when this is a DoH HTTP
+    /// Returns the structured DoH / DoH3 HTTP failure kind when this is an HTTP
     /// failure (unwrapping any [`DnsError::AllServersFailed`] layers).
     pub fn http_kind(&self) -> Option<DnsHttpKind> {
         match self.leaf_failure() {
@@ -1331,8 +1332,8 @@ impl DnsError {
         }
     }
 
-    /// Returns the structured TLS failure kind when this is a DoT/DoH/DoQ TLS
-    /// failure (unwrapping any [`DnsError::AllServersFailed`] layers).
+    /// Returns the structured TLS failure kind when this is a DoT/DoH/DoQ/DoH3
+    /// TLS failure (unwrapping any [`DnsError::AllServersFailed`] layers).
     pub fn tls_kind(&self) -> Option<DnsTlsKind> {
         match self.leaf_failure() {
             Self::Tls { kind, .. } => Some(*kind),
@@ -1340,8 +1341,8 @@ impl DnsError {
         }
     }
 
-    /// Returns the structured QUIC failure kind when this is a DoQ
-    /// failure (unwrapping any [`DnsError::AllServersFailed`] layers).
+    /// Returns the structured QUIC failure kind when this is a DoQ or DoH3 QUIC
+    /// transport failure (unwrapping any [`DnsError::AllServersFailed`] layers).
     pub fn quic_kind(&self) -> Option<DnsQuicKind> {
         match self.leaf_failure() {
             Self::Quic { kind, .. } => Some(*kind),

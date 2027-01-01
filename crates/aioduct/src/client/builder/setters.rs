@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
@@ -591,7 +591,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     ///     .build().unwrap();
     /// # }
     /// ```
-    pub fn resolve(self, domain: &str, addr: std::net::SocketAddr) -> Self {
+    pub fn resolve(self, domain: &str, addr: SocketAddr) -> Self {
         self.resolve_to_addrs(domain, &[addr])
     }
 
@@ -599,12 +599,24 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     ///
     /// The client will attempt connections to the provided addresses using Happy
     /// Eyeballs (RFC 8305) ordering. Multiple calls with different domains accumulate.
-    pub fn resolve_to_addrs(mut self, domain: &str, addrs: &[std::net::SocketAddr]) -> Self {
+    pub fn resolve_to_addrs(mut self, domain: &str, addrs: &[SocketAddr]) -> Self {
         self.inner
             .static_resolves
             .get_or_insert_with(Default::default)
             .insert(domain.to_owned(), addrs.to_vec());
         self
+    }
+
+    #[cfg(any(feature = "doh", feature = "doh3"))]
+    fn default_doh_endpoint_url(server_name: &str) -> Result<String, AioductError> {
+        let validated_host = crate::dns::config::parse_tls_server_name(server_name)?;
+        let normalized_host = validated_host.as_str();
+        let url_host = if normalized_host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{normalized_host}]")
+        } else {
+            normalized_host.to_owned()
+        };
+        Ok(format!("https://{url_host}/dns-query"))
     }
 
     /// Use a client-owned, runtime-bound [`DnsResolver<R>`](crate::DnsResolver)
@@ -650,16 +662,65 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         server_ip: std::net::IpAddr,
         server_name: &str,
     ) -> Result<Self, crate::error::AioductError> {
-        let validated_host = crate::dns::config::parse_tls_server_name(server_name)?;
-        let normalized_host = validated_host.as_str();
-        let url_host = if normalized_host.parse::<std::net::Ipv6Addr>().is_ok() {
-            format!("[{normalized_host}]")
-        } else {
-            normalized_host.to_owned()
-        };
-        let endpoint_url = format!("https://{url_host}/dns-query");
+        let endpoint_url = Self::default_doh_endpoint_url(server_name)?;
         let server = crate::dns::NameServer::doh(
-            std::net::SocketAddr::new(server_ip, crate::dns::config::DEFAULT_DOH_PORT),
+            SocketAddr::new(server_ip, crate::dns::config::DEFAULT_DOH_PORT),
+            endpoint_url,
+        )?;
+        let config = crate::dns::DnsConfig::from_name_servers([server]);
+        Ok(self.dns(config))
+    }
+
+    /// Use a client-owned, runtime-bound [`DnsResolver<R>`](crate::DnsResolver)
+    /// over native DNS-over-HTTP/3 (RFC 8484 over RFC 9114 HTTP/3 and QUIC)
+    /// with parallel AAAA and A queries.
+    ///
+    /// Requires the `doh3` feature (and a `rustls` crypto provider). Works
+    /// across `TokioClient`, `SmolClient`, `CompioClient`, and blocking clients
+    /// without requiring Tokio. Connects over QUIC + TLS 1.3 to `server_ip` on
+    /// UDP port 443 using ALPN `"h3"` and sends HTTP/3 `POST` queries to
+    /// `https://<server_name>/dns-query` using standard WebPKI root
+    /// certificates (independent of origin TLS settings such as
+    /// [`danger_accept_invalid_certs`](Self::danger_accept_invalid_certs)).
+    ///
+    /// Strictly fail-closed: never silently downgrades to TCP DoH or plaintext
+    /// DNS. For custom DoH3 ports, endpoint paths, fallback server lists (such
+    /// as `[NameServer::doh3(..), NameServer::doh(..)]`), or trust roots,
+    /// configure a [`DnsResolverBuilder`](crate::DnsResolverBuilder) from
+    /// [`NameServer::doh3`](crate::dns::NameServer::doh3) with
+    /// [`DnsResolverBuilder::tls`](crate::DnsResolverBuilder::tls), then pass a
+    /// cross-runtime resolver via [`resolver`](Self::resolver) or a
+    /// runtime-bound resolver via [`dns_resolver`](Self::dns_resolver).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AioductError::InvalidUrl`](crate::AioductError::InvalidUrl) if
+    /// `server_ip` is unspecified or `server_name` is empty or not a valid TLS
+    /// hostname or IP address.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # #[cfg(all(feature = "tokio", feature = "doh3"))]
+    /// # fn main() -> Result<(), aioduct::AioductError> {
+    /// let client = aioduct::TokioClient::builder()
+    ///     .dns_over_http3("1.1.1.1".parse().unwrap(), "cloudflare-dns.com")?
+    ///     .build()?;
+    /// # let _ = client;
+    /// # Ok(())
+    /// # }
+    /// # #[cfg(not(all(feature = "tokio", feature = "doh3")))]
+    /// # fn main() {}
+    /// ```
+    #[cfg(feature = "doh3")]
+    pub fn dns_over_http3(
+        self,
+        server_ip: IpAddr,
+        server_name: &str,
+    ) -> Result<Self, AioductError> {
+        let endpoint_url = Self::default_doh_endpoint_url(server_name)?;
+        let server = crate::dns::NameServer::doh3(
+            SocketAddr::new(server_ip, crate::dns::config::DEFAULT_DOH_PORT),
             endpoint_url,
         )?;
         let config = crate::dns::DnsConfig::from_name_servers([server]);
@@ -710,7 +771,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
         server_name: &str,
     ) -> Result<Self, crate::error::AioductError> {
         let server = crate::dns::NameServer::dot(
-            std::net::SocketAddr::new(server_ip, crate::dns::config::DEFAULT_DOT_PORT),
+            SocketAddr::new(server_ip, crate::dns::config::DEFAULT_DOT_PORT),
             server_name,
         )?;
         let config = crate::dns::DnsConfig::from_name_servers([server]);
@@ -758,7 +819,7 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     #[cfg(feature = "doq")]
     pub fn dns_over_quic(self, server_ip: IpAddr, server_name: &str) -> Result<Self, AioductError> {
         let server = crate::dns::NameServer::doq(
-            std::net::SocketAddr::new(server_ip, crate::dns::config::DEFAULT_DOQ_PORT),
+            SocketAddr::new(server_ip, crate::dns::config::DEFAULT_DOQ_PORT),
             server_name,
         )?;
         let config = crate::dns::DnsConfig::from_name_servers([server]);

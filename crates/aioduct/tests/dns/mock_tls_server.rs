@@ -1,8 +1,8 @@
 //! Self-signed local TLS/QUIC mock DNS-over-TLS (RFC 7858), DNS-over-HTTPS
-//! (RFC 8484), and DNS-over-QUIC (RFC 9250) test servers running on an
-//! isolated Tokio thread so every runtime (`tokio`, `smol`, `compio`,
-//! `blocking`, and custom `RuntimeCompletion`) can exercise encrypted DNS
-//! hermetically on loopback.
+//! (RFC 8484), DNS-over-HTTP/3 (RFC 8484 over RFC 9114), and DNS-over-QUIC
+//! (RFC 9250) test servers running on an isolated Tokio thread so every
+//! runtime (`tokio`, `smol`, `compio`, `blocking`, and custom
+//! `RuntimeCompletion`) can exercise encrypted DNS hermetically on loopback.
 
 use std::collections::HashMap;
 #[cfg(feature = "doh")]
@@ -12,23 +12,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
-#[cfg(feature = "doq")]
+#[cfg(any(feature = "doq", feature = "doh3"))]
 use std::time::Instant;
 
 use aioduct::tls::{Certificate, RustlsConnector};
-#[cfg(feature = "doq")]
+#[cfg(any(feature = "doq", feature = "doh3"))]
 use aioduct_test_server::h3::quic::{
     ConnectionError as QuicConnectionError, Endpoint as QuicEndpoint,
     EndpointConfig as QuicEndpointConfig, HandshakeData as QuicHandshakeData, QuicServerConfig,
     ServerConfig as QuicServerEndpointConfig, TokioServerRuntime,
     TransportConfig as QuicTransportConfig, VarInt as QuicVarInt,
 };
+#[cfg(feature = "doh3")]
+use aioduct_test_server::h3::server::{Code as H3Code, ServerConnection as H3ServerConnection};
 use aioduct_test_server::tls::{TlsCert, crypto_provider, generate_self_signed};
 #[cfg(feature = "doh")]
 use aioduct_test_server::{TokioExec, TokioIo};
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", feature = "doh3"))]
 use bytes::Bytes;
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", feature = "doh3"))]
 use http::StatusCode;
 #[cfg(feature = "doh")]
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
@@ -48,7 +50,7 @@ use tokio::sync::watch;
 #[cfg(any(feature = "dot", feature = "doh"))]
 use tokio_rustls::TlsAcceptor;
 
-#[cfg(feature = "doh")]
+#[cfg(any(feature = "doh", feature = "doh3"))]
 use super::mock_server::ReplyGate;
 #[cfg(feature = "dot")]
 use super::mock_server::TcpDelivery;
@@ -1064,8 +1066,8 @@ enum DoqServerMode {
     },
 }
 
-#[cfg(feature = "doq")]
-fn make_doq_server_config(
+#[cfg(any(feature = "doq", feature = "doh3"))]
+fn make_quic_server_config(
     cert: &TlsCert,
     alpns: &[&[u8]],
     stream_recv_window: Option<u32>,
@@ -1160,7 +1162,7 @@ impl MockDoqServer {
                 stream_recv_window, ..
             } => stream_recv_window,
         };
-        let server_cfg = make_doq_server_config(&cert, alpns, stream_recv_window);
+        let server_cfg = make_quic_server_config(&cert, alpns, stream_recv_window);
 
         let queries = Arc::new(Mutex::new(Vec::new()));
         let accepted_connections = Arc::new(AtomicUsize::new(0));
@@ -1524,6 +1526,676 @@ impl MockDoqServer {
 
 #[cfg(feature = "doq")]
 impl Drop for MockDoqServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+// ── Mock DoH3 (RFC 8484 over RFC 9114 HTTP/3) Server ─────────────────────────
+
+#[cfg(feature = "doh3")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Doh3AlpnMode {
+    H3,
+    None,
+    WrongH2,
+    WrongDoq,
+}
+
+#[cfg(feature = "doh3")]
+#[derive(Clone, Default)]
+pub(crate) struct Doh3ServerHooks {
+    pub(crate) first_conn_goaway_gate: Option<ReplyGate>,
+    pub(crate) send_push_stream_on_accept: bool,
+    pub(crate) close_control_stream_on_accept: bool,
+    pub(crate) send_grease_uni_stream: bool,
+}
+
+#[cfg(feature = "doh3")]
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedDoh3Request {
+    pub(crate) query: ParsedQuery,
+    pub(crate) method: http::Method,
+    pub(crate) path_and_query: String,
+    pub(crate) content_type: Option<String>,
+    pub(crate) accept: Option<String>,
+    pub(crate) has_cookie: bool,
+    pub(crate) has_user_agent: bool,
+    pub(crate) has_accept_language: bool,
+    pub(crate) sni: Option<String>,
+    pub(crate) alpn: Option<Vec<u8>>,
+    pub(crate) stream_id: u64,
+}
+
+#[cfg(feature = "doh3")]
+#[derive(Clone, Debug)]
+pub(crate) struct MockDoh3Response {
+    pub(crate) reply: MockReply,
+    pub(crate) status: StatusCode,
+    pub(crate) content_type: Option<String>,
+    pub(crate) content_encoding: Option<String>,
+    pub(crate) age: Option<String>,
+    pub(crate) set_cookie: Option<String>,
+    pub(crate) location: Option<String>,
+    pub(crate) split_chunks: bool,
+    pub(crate) send_1xx: bool,
+    pub(crate) stop_sending_early: bool,
+    pub(crate) empty_body: bool,
+    pub(crate) dangling_no_fin: bool,
+}
+
+#[cfg(feature = "doh3")]
+#[derive(Clone, Debug)]
+pub(crate) enum MockDoh3Reply {
+    Response(Box<MockDoh3Response>),
+    OversizedStreamed {
+        chunk_size: usize,
+        chunk_count: usize,
+    },
+    ResetStream(u64),
+    CloseConnection(u64),
+    HangBeforeHeaders,
+}
+
+#[cfg(feature = "doh3")]
+impl MockDoh3Reply {
+    pub(crate) fn ok(reply: MockReply) -> Self {
+        Self::Response(Box::new(MockDoh3Response {
+            reply,
+            status: StatusCode::OK,
+            content_type: Some("application/dns-message".to_owned()),
+            content_encoding: None,
+            age: None,
+            set_cookie: None,
+            location: None,
+            split_chunks: false,
+            send_1xx: false,
+            stop_sending_early: false,
+            empty_body: false,
+            dangling_no_fin: false,
+        }))
+    }
+
+    pub(crate) fn with_status(mut self, new_status: StatusCode) -> Self {
+        if let Self::Response(resp) = &mut self {
+            resp.status = new_status;
+        }
+        self
+    }
+
+    pub(crate) fn with_content_type(mut self, ct: Option<&str>) -> Self {
+        if let Self::Response(resp) = &mut self {
+            resp.content_type = ct.map(str::to_owned);
+        }
+        self
+    }
+
+    pub(crate) fn with_content_encoding(mut self, encoding: &str) -> Self {
+        if let Self::Response(resp) = &mut self {
+            resp.content_encoding = Some(encoding.to_owned());
+        }
+        self
+    }
+
+    pub(crate) fn with_age(mut self, value: &str) -> Self {
+        if let Self::Response(resp) = &mut self {
+            resp.age = Some(value.to_owned());
+        }
+        self
+    }
+
+    pub(crate) fn with_set_cookie(mut self, cookie: &str) -> Self {
+        if let Self::Response(resp) = &mut self {
+            resp.set_cookie = Some(cookie.to_owned());
+        }
+        self
+    }
+
+    pub(crate) fn with_location(mut self, loc: &str) -> Self {
+        if let Self::Response(resp) = &mut self {
+            resp.location = Some(loc.to_owned());
+        }
+        self
+    }
+
+    pub(crate) fn with_split_chunks(mut self) -> Self {
+        if let Self::Response(resp) = &mut self {
+            resp.split_chunks = true;
+        }
+        self
+    }
+
+    pub(crate) fn with_1xx_interim(mut self) -> Self {
+        if let Self::Response(resp) = &mut self {
+            resp.send_1xx = true;
+        }
+        self
+    }
+
+    pub(crate) fn with_stop_sending_early(mut self) -> Self {
+        if let Self::Response(resp) = &mut self {
+            resp.stop_sending_early = true;
+        }
+        self
+    }
+
+    pub(crate) fn with_empty_body(mut self) -> Self {
+        if let Self::Response(resp) = &mut self {
+            resp.empty_body = true;
+        }
+        self
+    }
+
+    pub(crate) fn with_dangling_no_fin(mut self) -> Self {
+        if let Self::Response(resp) = &mut self {
+            resp.dangling_no_fin = true;
+        }
+        self
+    }
+}
+
+#[cfg(feature = "doh3")]
+pub(crate) struct MockDoh3Server {
+    addr: SocketAddr,
+    cert_der: Vec<u8>,
+    requests: Arc<Mutex<Vec<RecordedDoh3Request>>>,
+    accepted_connections: Arc<AtomicUsize>,
+    closed_connections: Arc<AtomicUsize>,
+    observed_close_codes: Arc<Mutex<Vec<u64>>>,
+    observed_stop_sending_codes: Arc<Mutex<Vec<u64>>>,
+    max_concurrent_streams: Arc<AtomicUsize>,
+    streamed_chunks_sent: Arc<AtomicUsize>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(feature = "doh3")]
+impl MockDoh3Server {
+    pub(crate) fn spawn<F>(domains: &[&str], alpn_mode: Doh3AlpnMode, handler: F) -> Self
+    where
+        F: Fn(&RecordedDoh3Request) -> MockDoh3Reply + Send + Sync + 'static,
+    {
+        Self::spawn_with_hooks(domains, alpn_mode, Doh3ServerHooks::default(), handler)
+    }
+
+    pub(crate) fn spawn_with_hooks<F>(
+        domains: &[&str],
+        alpn_mode: Doh3AlpnMode,
+        hooks: Doh3ServerHooks,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(&RecordedDoh3Request) -> MockDoh3Reply + Send + Sync + 'static,
+    {
+        let cert = cached_self_signed(domains);
+        let cert_der = cert.cert_der.as_ref().to_vec();
+        let alpns: &[&[u8]] = match alpn_mode {
+            Doh3AlpnMode::H3 => &[b"h3"],
+            Doh3AlpnMode::None => &[],
+            Doh3AlpnMode::WrongH2 => &[b"h2"],
+            Doh3AlpnMode::WrongDoq => &[b"doq"],
+        };
+        let server_cfg = make_quic_server_config(&cert, alpns, None);
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let accepted_connections = Arc::new(AtomicUsize::new(0));
+        let closed_connections = Arc::new(AtomicUsize::new(0));
+        let observed_close_codes = Arc::new(Mutex::new(Vec::new()));
+        let observed_stop_sending_codes = Arc::new(Mutex::new(Vec::new()));
+        let max_concurrent_streams = Arc::new(AtomicUsize::new(0));
+        let streamed_chunks_sent = Arc::new(AtomicUsize::new(0));
+        let (addr_tx, addr_rx) = mpsc::channel();
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+
+        let requests_bg = Arc::clone(&requests);
+        let accepted_bg = Arc::clone(&accepted_connections);
+        let closed_bg = Arc::clone(&closed_connections);
+        let close_codes_bg = Arc::clone(&observed_close_codes);
+        let stop_codes_bg = Arc::clone(&observed_stop_sending_codes);
+        let max_concurrent_bg = Arc::clone(&max_concurrent_streams);
+        let streamed_bg = Arc::clone(&streamed_chunks_sent);
+        let handler: Arc<dyn Fn(&RecordedDoh3Request) -> MockDoh3Reply + Send + Sync> =
+            Arc::new(handler);
+
+        let join = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+
+            rt.block_on(async move {
+                let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                let addr = udp.local_addr().unwrap();
+                let endpoint = QuicEndpoint::new(
+                    QuicEndpointConfig::default(),
+                    Some(server_cfg),
+                    udp,
+                    Arc::new(TokioServerRuntime),
+                )
+                .unwrap();
+                let _ = addr_tx.send(addr);
+
+                let active_streams = Arc::new(AtomicUsize::new(0));
+
+                loop {
+                    tokio::select! {
+                        _ = &mut shutdown_rx => {
+                            endpoint.close(QuicVarInt::from_u32(0x100), b"shutdown");
+                            break;
+                        }
+                        incoming = endpoint.accept() => {
+                            let Some(incoming) = incoming else {
+                                break;
+                            };
+                            let conn_index = accepted_bg.fetch_add(1, Ordering::SeqCst);
+                            let handler = Arc::clone(&handler);
+                            let requests = Arc::clone(&requests_bg);
+                            let closed = Arc::clone(&closed_bg);
+                            let close_codes = Arc::clone(&close_codes_bg);
+                            let stop_codes = Arc::clone(&stop_codes_bg);
+                            let active_streams = Arc::clone(&active_streams);
+                            let max_concurrent = Arc::clone(&max_concurrent_bg);
+                            let streamed_chunks = Arc::clone(&streamed_bg);
+                            let hooks = hooks.clone();
+
+                            tokio::spawn(async move {
+                                let Ok(conn) = incoming.await else {
+                                    closed.fetch_add(1, Ordering::SeqCst);
+                                    return;
+                                };
+                                let peer = conn.remote_address();
+                                let (sni, alpn) = conn
+                                    .handshake_data()
+                                    .and_then(|d| d.downcast::<QuicHandshakeData>().ok())
+                                    .map(|hs| (hs.server_name, hs.protocol))
+                                    .unwrap_or((None, None));
+
+                                let conn_watch = conn.clone();
+                                let closed_watch = Arc::clone(&closed);
+                                let close_codes_watch = Arc::clone(&close_codes);
+                                tokio::spawn(async move {
+                                    let reason = conn_watch.closed().await;
+                                    if let QuicConnectionError::ApplicationClosed(app) = reason {
+                                        close_codes_watch
+                                            .lock()
+                                            .unwrap()
+                                            .push(app.error_code.into_inner());
+                                    }
+                                    closed_watch.fetch_add(1, Ordering::SeqCst);
+                                });
+
+                                let Ok(mut h3_conn) = H3ServerConnection::new(conn.clone()).await
+                                else {
+                                    return;
+                                };
+
+                                if hooks.send_grease_uni_stream {
+                                    let _ = h3_conn.open_grease_uni_stream().await;
+                                }
+                                if hooks.send_push_stream_on_accept {
+                                    let _ = h3_conn.open_push_stream().await;
+                                }
+                                if hooks.close_control_stream_on_accept {
+                                    let _ = h3_conn.finish_control_stream();
+                                }
+
+                                let goaway_gate = if conn_index == 0 {
+                                    hooks.first_conn_goaway_gate.clone()
+                                } else {
+                                    None
+                                };
+                                let mut goaway_sent = false;
+
+                                loop {
+                                    let resolver = if let Some(gate) =
+                                        goaway_gate.as_ref().filter(|_| !goaway_sent)
+                                    {
+                                        tokio::select! {
+                                            biased;
+                                            _ = gate.wait() => {
+                                                // Allow all already-accepted streams to finish
+                                                // cleanly while rejecting any subsequent stream.
+                                                let _ = h3_conn.shutdown(1).await;
+                                                goaway_sent = true;
+                                                continue;
+                                            }
+                                            accepted = h3_conn.accept() => {
+                                                match accepted {
+                                                    Ok(Some(r)) => r,
+                                                    Ok(None) | Err(_) => break,
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        match h3_conn.accept().await {
+                                            Ok(Some(r)) => r,
+                                            Ok(None) | Err(_) => break,
+                                        }
+                                    };
+
+                                    let handler = Arc::clone(&handler);
+                                    let requests = Arc::clone(&requests);
+                                    let stop_codes = Arc::clone(&stop_codes);
+                                    let active_streams = Arc::clone(&active_streams);
+                                    let max_concurrent = Arc::clone(&max_concurrent);
+                                    let streamed_chunks = Arc::clone(&streamed_chunks);
+                                    let sni = sni.clone();
+                                    let alpn = alpn.clone();
+                                    let conn_for_stream = conn.clone();
+
+                                    tokio::spawn(async move {
+                                        let cur =
+                                            active_streams.fetch_add(1, Ordering::SeqCst) + 1;
+                                        max_concurrent.fetch_max(cur, Ordering::SeqCst);
+                                        struct ActiveGuard(Arc<AtomicUsize>);
+                                        impl Drop for ActiveGuard {
+                                            fn drop(&mut self) {
+                                                self.0.fetch_sub(1, Ordering::SeqCst);
+                                            }
+                                        }
+                                        let _guard = ActiveGuard(active_streams);
+
+                                        let Ok((req, mut stream)) = resolver.resolve_request().await
+                                        else {
+                                            return;
+                                        };
+                                        let stream_id = stream.id().into_inner();
+                                        let mut body = Vec::new();
+                                        while let Ok(Some(chunk)) = stream.recv_data().await {
+                                            body.extend_from_slice(&chunk);
+                                        }
+                                        let Some(parsed) =
+                                            parse_query(&body, TransportKind::Doh3, peer)
+                                        else {
+                                            return;
+                                        };
+                                        let path_and_query = req
+                                            .uri()
+                                            .path_and_query()
+                                            .map(|pq| pq.as_str().to_owned())
+                                            .unwrap_or_else(|| "/".to_owned());
+                                        let recorded = RecordedDoh3Request {
+                                            query: parsed.clone(),
+                                            method: req.method().clone(),
+                                            path_and_query,
+                                            content_type: req
+                                                .headers()
+                                                .get(http::header::CONTENT_TYPE)
+                                                .and_then(|v| v.to_str().ok())
+                                                .map(str::to_owned),
+                                            accept: req
+                                                .headers()
+                                                .get(http::header::ACCEPT)
+                                                .and_then(|v| v.to_str().ok())
+                                                .map(str::to_owned),
+                                            has_cookie: req
+                                                .headers()
+                                                .contains_key(http::header::COOKIE),
+                                            has_user_agent: req
+                                                .headers()
+                                                .contains_key(http::header::USER_AGENT),
+                                            has_accept_language: req
+                                                .headers()
+                                                .contains_key(http::header::ACCEPT_LANGUAGE),
+                                            sni,
+                                            alpn,
+                                            stream_id,
+                                        };
+                                        requests.lock().unwrap().push(recorded.clone());
+
+                                        match handler(&recorded) {
+                                            MockDoh3Reply::Response(box_resp) => {
+                                                let MockDoh3Response {
+                                                    reply,
+                                                    status,
+                                                    content_type,
+                                                    content_encoding,
+                                                    age,
+                                                    set_cookie,
+                                                    location,
+                                                    split_chunks,
+                                                    send_1xx,
+                                                    stop_sending_early,
+                                                    empty_body,
+                                                    dangling_no_fin,
+                                                } = *box_resp;
+                                                if let Some(gate) = &reply.gate {
+                                                    gate.wait().await;
+                                                }
+                                                if reply.drop_silently {
+                                                    if let Ok(Some(code)) = stream.stopped().await {
+                                                        stop_codes
+                                                            .lock()
+                                                            .unwrap()
+                                                            .push(code.value());
+                                                    }
+                                                    return;
+                                                }
+                                                if stop_sending_early {
+                                                    stream.stop_sending(H3Code::H3_NO_ERROR);
+                                                }
+                                                if send_1xx {
+                                                    let interim = http::Response::builder()
+                                                        .status(StatusCode::EARLY_HINTS)
+                                                        .body(())
+                                                        .unwrap();
+                                                    let _ = stream.send_response(interim).await;
+                                                }
+                                                let mut builder =
+                                                    http::Response::builder().status(status);
+                                                if let Some(ct) = content_type {
+                                                    builder = builder
+                                                        .header(http::header::CONTENT_TYPE, ct);
+                                                }
+                                                if let Some(ce) = content_encoding {
+                                                    builder = builder
+                                                        .header(http::header::CONTENT_ENCODING, ce);
+                                                }
+                                                if let Some(age_val) = age {
+                                                    builder =
+                                                        builder.header(http::header::AGE, age_val);
+                                                }
+                                                if let Some(cookie) = set_cookie {
+                                                    builder = builder
+                                                        .header(http::header::SET_COOKIE, cookie);
+                                                }
+                                                if let Some(loc) = location {
+                                                    builder = builder
+                                                        .header(http::header::LOCATION, loc);
+                                                }
+                                                let resp = builder.body(()).unwrap();
+                                                if stream.send_response(resp).await.is_err() {
+                                                    return;
+                                                }
+                                                if !empty_body {
+                                                    let wire = reply.encode(&parsed, None, None);
+                                                    if split_chunks {
+                                                        for chunk in wire.chunks(7) {
+                                                            tokio::time::sleep(
+                                                                Duration::from_millis(1),
+                                                            )
+                                                            .await;
+                                                            if stream
+                                                                .send_data(Bytes::copy_from_slice(
+                                                                    chunk,
+                                                                ))
+                                                                .await
+                                                                .is_err()
+                                                            {
+                                                                return;
+                                                            }
+                                                        }
+                                                    } else if stream
+                                                        .send_data(Bytes::from(wire))
+                                                        .await
+                                                        .is_err()
+                                                    {
+                                                        return;
+                                                    }
+                                                }
+                                                if dangling_no_fin {
+                                                    if let Ok(Some(code)) = stream.stopped().await {
+                                                        stop_codes
+                                                            .lock()
+                                                            .unwrap()
+                                                            .push(code.value());
+                                                    }
+                                                    return;
+                                                }
+                                                let _ = stream.finish().await;
+                                            }
+                                            MockDoh3Reply::OversizedStreamed {
+                                                chunk_size,
+                                                chunk_count,
+                                            } => {
+                                                let resp = http::Response::builder()
+                                                    .status(StatusCode::OK)
+                                                    .header(
+                                                        http::header::CONTENT_TYPE,
+                                                        "application/dns-message",
+                                                    )
+                                                    .body(())
+                                                    .unwrap();
+                                                if stream.send_response(resp).await.is_err() {
+                                                    return;
+                                                }
+                                                for idx in 0..chunk_count {
+                                                    if idx > 0 {
+                                                        tokio::time::sleep(
+                                                            Duration::from_millis(2),
+                                                        )
+                                                        .await;
+                                                    }
+                                                    let chunk = Bytes::from(vec![0x5Au8; chunk_size]);
+                                                    if stream.send_data(chunk).await.is_err() {
+                                                        return;
+                                                    }
+                                                    streamed_chunks.fetch_add(1, Ordering::SeqCst);
+                                                }
+                                                let _ = stream.finish().await;
+                                            }
+                                            MockDoh3Reply::ResetStream(code) => {
+                                                stream.stop_stream(H3Code::new(code));
+                                            }
+                                            MockDoh3Reply::CloseConnection(code) => {
+                                                conn_for_stream.close(
+                                                    QuicVarInt::from_u64(code)
+                                                        .unwrap_or(QuicVarInt::MAX),
+                                                    b"mock doh3 close",
+                                                );
+                                            }
+                                            MockDoh3Reply::HangBeforeHeaders => {
+                                                if let Ok(Some(code)) = stream.stopped().await {
+                                                    stop_codes
+                                                        .lock()
+                                                        .unwrap()
+                                                        .push(code.value());
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+        });
+
+        let addr = addr_rx.recv().unwrap();
+        Self {
+            addr,
+            cert_der,
+            requests,
+            accepted_connections,
+            closed_connections,
+            observed_close_codes,
+            observed_stop_sending_codes,
+            max_concurrent_streams,
+            streamed_chunks_sent,
+            shutdown_tx: Some(shutdown_tx),
+            join: Some(join),
+        }
+    }
+
+    pub(crate) fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub(crate) fn trusted_connector(&self) -> RustlsConnector {
+        connector_trusting(&self.cert_der)
+    }
+
+    pub(crate) fn cert_der(&self) -> &[u8] {
+        &self.cert_der
+    }
+
+    pub(crate) fn requests(&self) -> Vec<RecordedDoh3Request> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    pub(crate) fn accepted_connections(&self) -> usize {
+        self.accepted_connections.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn closed_connections(&self) -> usize {
+        self.closed_connections.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn max_concurrent_streams(&self) -> usize {
+        self.max_concurrent_streams.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn streamed_chunks_sent(&self) -> usize {
+        self.streamed_chunks_sent.load(Ordering::SeqCst)
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if pred() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub(crate) fn has_close_code(&self, expected_code: u64) -> bool {
+        self.observed_close_codes
+            .lock()
+            .unwrap()
+            .contains(&expected_code)
+    }
+
+    #[cfg(feature = "blocking")]
+    pub(crate) fn wait_for_closed_connections(&self, min_closed: usize, timeout: Duration) -> bool {
+        Self::wait_until(timeout, || self.closed_connections() >= min_closed)
+    }
+
+    pub(crate) fn wait_for_close_code(&self, expected_code: u64, timeout: Duration) -> bool {
+        Self::wait_until(timeout, || self.has_close_code(expected_code))
+    }
+
+    pub(crate) fn wait_for_stop_sending_code(&self, expected_code: u64, timeout: Duration) -> bool {
+        Self::wait_until(timeout, || {
+            self.observed_stop_sending_codes
+                .lock()
+                .unwrap()
+                .contains(&expected_code)
+        })
+    }
+}
+
+#[cfg(feature = "doh3")]
+impl Drop for MockDoh3Server {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());

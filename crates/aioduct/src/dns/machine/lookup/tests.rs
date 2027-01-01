@@ -7928,3 +7928,62 @@ fn divergent_execution_and_store_clocks_anchor_cache_ttl_and_deadlines_separatel
     let stale_addrs = expect_finish_addresses(drain_actions(&mut stale_machine)).unwrap();
     assert_eq!(stale_addrs, vec!["192.0.2.88:443".parse().unwrap()]);
 }
+
+#[test]
+fn doh3_lookup_age_deduction_and_pre_query_service_binding_protection() {
+    let doh3_srv = NameServer::doh3_for_test(
+        "192.0.2.43:443".parse().unwrap(),
+        "https://dns.doh3.example/dns-query",
+    )
+    .unwrap();
+    let mut env = TestEnv::new(true)
+        .with_servers(vec![doh3_srv.clone()])
+        .with_cache_config(DnsCacheConfig::default().with_max_entries(64));
+
+    // RFC 9460 §3.1: DoH3 routes are cryptographically protected for HTTPS pre-query checks.
+    assert!(is_service_binding_pre_query_protected(
+        &ServiceBindingQuery::https("app.example.com", 443),
+        &env.snapshot,
+        &env.view,
+    ));
+
+    let mut eq = endpoint_query("aged-doh3.example.com.");
+    eq.address_family = AddressFamily::Ipv4Only;
+    let (mut machine, acts) = env.start_endpoints(eq);
+    let sent = take_single_query(acts);
+    assert!(matches!(sent.transport, QueryTransport::DoH3 { .. }));
+    let wire = encode_reply(
+        &sent.message,
+        Rcode::NoError,
+        false,
+        vec![a_rr("aged-doh3.example.com.", 60, "192.0.2.143")],
+        Vec::new(),
+    );
+    machine.handle_event(
+        LookupEvent::ExchangeDoh3Response {
+            id: sent.id,
+            from: doh3_srv.addr,
+            packet: &wire,
+            age_secs: 20,
+            now: LookupTime::same(env.now),
+        },
+        &mut env.cache,
+        &mut env.tracker,
+        &mut env.rng,
+        env.wall_now,
+    );
+    let answer = expect_single_answer_and_finish(drain_actions(&mut machine));
+    assert_eq!(
+        answer.valid_until,
+        Some(env.now.plus(Duration::from_secs(40)))
+    );
+    assert!(matches!(
+        answer.outcome,
+        EndpointOutcome::Addresses(ref addrs)
+            if addrs == &["192.0.2.143:8443".parse::<SocketAddr>().unwrap()]
+    ));
+    assert_eq!(
+        answer.into_public(env.now).ttl,
+        Some(Duration::from_secs(40))
+    );
+}

@@ -197,6 +197,39 @@ impl ServerConnection {
         self.control_send.write_all(&frame).await?;
         Ok(())
     }
+
+    /// Abruptly finish (`FIN`) the server control stream to exercise client
+    /// `H3_CLOSED_CRITICAL_STREAM` enforcement (RFC 9114 §6.2.1).
+    pub fn finish_control_stream(&mut self) -> Result<(), StreamError> {
+        self.control_send.finish().map_err(|_| StreamError::Closed)
+    }
+
+    /// Open a server-initiated Push unidirectional stream (`0x01`) to exercise
+    /// client `H3_ID_ERROR` enforcement when no `MAX_PUSH_ID` was sent
+    /// (RFC 9114 §§6.2.2, 7.2.7).
+    pub async fn open_push_stream(&self) -> Result<(), StreamError> {
+        let mut send = self
+            .conn
+            .open_uni()
+            .await
+            .map_err(StreamError::Connection)?;
+        send.write_all(&[0x01, 0x00]).await?;
+        Ok(())
+    }
+
+    /// Open a server-initiated GREASE unidirectional stream (`0x21`) so clients
+    /// can prove RFC 9114 §6.2.3 unknown unidirectional stream tolerance.
+    pub async fn open_grease_uni_stream(&self) -> Result<(), StreamError> {
+        let mut send = self
+            .conn
+            .open_uni()
+            .await
+            .map_err(StreamError::Connection)?;
+        send.write_all(&[0x21, b'g', b'r', b'e', b'a', b's', b'e'])
+            .await?;
+        send.finish().map_err(|_| StreamError::Closed)?;
+        Ok(())
+    }
 }
 
 async fn drive_peer_uni_streams(conn: Connection) {
@@ -416,5 +449,14 @@ impl H3RequestStream {
     /// Send QUIC `RESET_STREAM(code)` to abort sending the server response stream.
     pub fn stop_stream(&mut self, code: Code) {
         let _ = self.send.reset(code.into());
+    }
+
+    /// Wait for the peer to send `STOP_SENDING` on the server's response stream.
+    pub async fn stopped(&mut self) -> Result<Option<Code>, StreamError> {
+        match self.send.stopped().await {
+            Ok(Some(code)) => Ok(Some(Code::from(code))),
+            Ok(None) => Ok(None),
+            Err(err) => Err(StreamError::Connection(err)),
+        }
     }
 }

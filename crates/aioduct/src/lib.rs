@@ -214,6 +214,7 @@ mod alt_svc;
 mod h3_admission;
 #[cfg(any(
     all(feature = "http3", feature = "rustls", not(target_arch = "wasm32")),
+    all(feature = "doh3", not(target_arch = "wasm32")),
     feature = "__fuzz",
     test
 ))]

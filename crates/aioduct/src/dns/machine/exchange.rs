@@ -162,9 +162,14 @@ pub(crate) enum QueryTransport {
         /// Pre-validated TLS server name (SNI / certificate identity) for verification.
         tls_server_name: Arc<ValidatedTlsServerName>,
     },
-    /// DNS over HTTPS (RFC 8484).
+    /// DNS over HTTPS (RFC 8484, HTTP/2 or HTTP/1.1 over TLS).
     DoH {
         /// Pre-validated HTTPS endpoint URL, SNI, authority, and HTTP/1.1 + HTTP/2 URIs.
+        endpoint: Arc<ValidatedDohEndpoint>,
+    },
+    /// DNS over HTTP/3 (RFC 8484 over RFC 9114 HTTP/3 and QUIC).
+    DoH3 {
+        /// Pre-validated HTTPS endpoint URL, SNI, authority, and HTTP/3 request URI.
         endpoint: Arc<ValidatedDohEndpoint>,
     },
     /// DNS over QUIC (RFC 9250).
@@ -184,6 +189,7 @@ impl QueryTransport {
             Self::Tcp => QueryTransportKind::Tcp,
             Self::DoT { .. } => QueryTransportKind::DoT,
             Self::DoH { .. } => QueryTransportKind::DoH,
+            Self::DoH3 { .. } => QueryTransportKind::DoH3,
             Self::DoQ { .. } => QueryTransportKind::DoQ,
             Self::Mdns => QueryTransportKind::Mdns,
         }
@@ -195,17 +201,20 @@ impl QueryTransport {
     }
 
     /// Returns `true` for connected stream/request-response transports
-    /// (`Tcp`, `DoT`, `DoH`, `DoQ`).
+    /// (`Tcp`, `DoT`, `DoH`, `DoH3`, `DoQ`).
     pub(crate) fn is_stream(&self) -> bool {
         self.kind().is_stream()
     }
 
     /// Returns `true` for transports whose outer framing/stream layer provides
     /// unambiguous query/response correlation with DNS Message ID `0` and
-    /// without DNS 0x20 QNAME case randomization (DoH per RFC 8484 §4.1;
-    /// DoQ per RFC 9250 §4.2.1).
+    /// without DNS 0x20 QNAME case randomization (DoH and DoH3 per RFC 8484
+    /// §4.1; DoQ per RFC 9250 §4.2.1).
     pub(crate) const fn uses_zero_message_id(&self) -> bool {
-        matches!(self, Self::DoH { .. } | Self::DoQ { .. })
+        matches!(
+            self,
+            Self::DoH { .. } | Self::DoH3 { .. } | Self::DoQ { .. }
+        )
     }
 
     /// Select the initial [`QueryTransport`] for `server` given `use_vc` and
@@ -240,6 +249,9 @@ impl QueryTransport {
             NameServerProtocol::DoH { endpoint } => Self::DoH {
                 endpoint: Arc::clone(endpoint),
             },
+            NameServerProtocol::DoH3 { endpoint } => Self::DoH3 {
+                endpoint: Arc::clone(endpoint),
+            },
             NameServerProtocol::DoQ { tls_server_name } => Self::DoQ {
                 tls_server_name: Arc::clone(tls_server_name),
             },
@@ -255,6 +267,7 @@ pub(crate) enum QueryTransportKind {
     Tcp,
     DoT,
     DoH,
+    DoH3,
     DoQ,
     Mdns,
 }
@@ -266,7 +279,7 @@ impl QueryTransportKind {
     }
 
     /// Returns `true` for connected stream/request-response transports
-    /// (`Tcp`, `DoT`, `DoH`, `DoQ`).
+    /// (`Tcp`, `DoT`, `DoH`, `DoH3`, `DoQ`).
     pub(crate) const fn is_stream(self) -> bool {
         !self.is_datagram()
     }
@@ -372,6 +385,14 @@ pub(crate) enum ExchangeEvent<'a> {
     /// A DNS-over-HTTPS wire message arrived from `from` with an HTTP `Age`
     /// header value `age_secs` (RFC 8484 §5.1) at `now`.
     DohResponse {
+        from: SocketAddr,
+        packet: &'a [u8],
+        age_secs: u32,
+        now: LookupTime,
+    },
+    /// A DNS-over-HTTP/3 wire message arrived from `from` with an HTTP `Age`
+    /// header value `age_secs` (RFC 8484 §5.1) at `now`.
+    Doh3Response {
         from: SocketAddr,
         packet: &'a [u8],
         age_secs: u32,
@@ -581,6 +602,21 @@ impl ExchangeMachine {
                 from,
                 0,
                 QueryTransportKind::DoH,
+                packet,
+                age_secs,
+                now,
+                tracker,
+                rng,
+            ),
+            ExchangeEvent::Doh3Response {
+                from,
+                packet,
+                age_secs,
+                now,
+            } => self.handle_response(
+                from,
+                0,
+                QueryTransportKind::DoH3,
                 packet,
                 age_secs,
                 now,
@@ -6214,5 +6250,252 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, DnsError::TimedOut);
         assert!(tracker.is_backed_off(&s2, store_t0.plus(Duration::from_secs(2))));
+    }
+
+    #[test]
+    fn doh3_exchange_zero_id_no_padding_age_deduction_mismatch_edns_downgrade_and_failover() {
+        let t0 = MonoTime::ZERO;
+        let s1 = NameServer::doh3_for_test(
+            "192.0.2.43:443".parse().unwrap(),
+            "https://doh3-primary.example.test/dns-query",
+        )
+        .unwrap();
+        let s2 = NameServer::doh3_for_test(
+            "198.51.100.43:443".parse().unwrap(),
+            "https://doh3-backup.example.test/dns-query",
+        )
+        .unwrap();
+        let mut tracker = ServerTracker::new();
+        let mut rng = SeededDnsRng::new(8484);
+
+        // 1. Happy path + Age TTL deduction + mismatched transport rejection +
+        //    Message ID 0 + no 0x20 + no forced 128-byte EDNS0 padding.
+        let mut cfg = ExchangeConfig::default();
+        cfg.options.attempts = 1;
+        let mut machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone()],
+            cfg.clone(),
+            None,
+        );
+        let (server, transport, packet, _) =
+            expect_send(machine.start(&mut tracker, &mut rng, LookupTime::same(t0)));
+        assert_eq!(server, s1);
+        assert!(matches!(transport, QueryTransport::DoH3 { .. }));
+        let query = decode_message(&packet, WireMode::Unicast).unwrap();
+        assert_eq!(
+            query.header.id, 0,
+            "DoH3 queries should use DNS Message ID 0 (RFC 8484 §4.1)"
+        );
+        assert!(
+            query.questions[0].qname.eq_exact_case(&example_name()),
+            "DoH3 queries do not use 0x20 case randomization"
+        );
+        let opt = query.edns.as_ref().expect("EDNS0 OPT should be present");
+        assert!(
+            !opt.options.iter().any(|o| o.code == 12),
+            "DoH3 must not force EDNS(0) padding (matches DoH)"
+        );
+
+        let reply_wire = build_matching_response(
+            &packet,
+            Rcode::NoError,
+            false,
+            vec![a_record(&example_name(), Ipv4Addr::new(192, 0, 2, 84), 60)],
+            Vec::new(),
+            None,
+        );
+
+        // Stray UDP response and mismatched DoH response must be ignored!
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::Response {
+                        from: s1.addr,
+                        transport: QueryTransportKind::Udp,
+                        packet: &reply_wire,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(5))),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none()
+        );
+        assert!(
+            machine
+                .handle_event(
+                    ExchangeEvent::DohResponse {
+                        from: s1.addr,
+                        packet: &reply_wire,
+                        age_secs: 0,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(6))),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .is_none(),
+            "DoH event must not satisfy an in-flight DoH3 attempt"
+        );
+
+        // Matching DoH3 response with `Age: 25` deducts 25s from answer TTL (60 -> 35).
+        let resp = expect_complete(
+            machine
+                .handle_event(
+                    ExchangeEvent::Doh3Response {
+                        from: s1.addr,
+                        packet: &reply_wire,
+                        age_secs: 25,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(12))),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resp.server, s1);
+        assert_eq!(resp.message.answers[0].ttl(), 35);
+
+        // 2. EDNS0 downgrade on FORMERR works over DoH3 (same as DoH).
+        let mut edns_machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone()],
+            cfg.clone(),
+            None,
+        );
+        let (_, tr1, pkt1, _) = expect_send(edns_machine.start(
+            &mut tracker,
+            &mut rng,
+            LookupTime::same(t0.plus(Duration::from_millis(20))),
+        ));
+        assert!(matches!(tr1, QueryTransport::DoH3 { .. }));
+        let formerr =
+            build_matching_response(&pkt1, Rcode::FormErr, false, Vec::new(), Vec::new(), None);
+        let (retry_srv, retry_tr, pkt2, _) = expect_send(
+            edns_machine
+                .handle_event(
+                    ExchangeEvent::Doh3Response {
+                        from: s1.addr,
+                        packet: &formerr,
+                        age_secs: 0,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(25))),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(retry_srv, s1);
+        assert!(matches!(retry_tr, QueryTransport::DoH3 { .. }));
+        assert!(
+            decode_message(&pkt2, WireMode::Unicast)
+                .unwrap()
+                .edns
+                .is_none(),
+            "DoH3 FORMERR must downgrade EDNS0 for retry"
+        );
+
+        // 3. TC=1 on DoH3 fails cleanly as TruncatedTcpResponse (never falls back to TCP/UDP).
+        let tc_wire = build_matching_response(
+            &pkt2,
+            Rcode::NoError,
+            true,
+            vec![a_record(&example_name(), Ipv4Addr::new(192, 0, 2, 85), 60)],
+            Vec::new(),
+            None,
+        );
+        let tc_err = expect_complete(
+            edns_machine
+                .handle_event(
+                    ExchangeEvent::Doh3Response {
+                        from: s1.addr,
+                        packet: &tc_wire,
+                        age_secs: 0,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(30))),
+                    },
+                    &mut tracker,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                tc_err,
+                DnsError::AllServersFailed { ref last_failure, .. }
+                    if matches!(**last_failure, DnsError::TruncatedTcpResponse)
+            ),
+            "TC=1 over DoH3 must fail with TruncatedTcpResponse, got {tc_err:?}"
+        );
+
+        // 4. Ordered failover on H3_VERSION_FALLBACK (0x0110) from primary DoH3 to
+        //    secondary server (fail-closed per server, explicit list failover).
+        let mut tracker2 = ServerTracker::new();
+        let mut failover_machine = ExchangeMachine::new(
+            example_name(),
+            RecordType::A,
+            DnsClass::In,
+            vec![s1.clone(), s2.clone()],
+            cfg,
+            None,
+        );
+        let (first_srv, first_tr, _, _) =
+            expect_send(failover_machine.start(&mut tracker2, &mut rng, LookupTime::same(t0)));
+        assert_eq!(first_srv, s1);
+        assert!(matches!(first_tr, QueryTransport::DoH3 { .. }));
+
+        let (second_srv, second_tr, second_pkt, _) = expect_send(
+            failover_machine
+                .handle_event(
+                    ExchangeEvent::TransportError {
+                        server: s1.addr,
+                        transport: QueryTransportKind::DoH3,
+                        error: DnsError::Http {
+                            kind: crate::dns::DnsHttpKind::StreamReset {
+                                reason: Some(0x0110),
+                            },
+                            message: "H3_VERSION_FALLBACK".to_owned(),
+                        },
+                        now: LookupTime::same(t0.plus(Duration::from_millis(10))),
+                    },
+                    &mut tracker2,
+                    &mut rng,
+                )
+                .unwrap(),
+        );
+        assert_eq!(second_srv, s2);
+        assert!(matches!(second_tr, QueryTransport::DoH3 { .. }));
+        let backup_wire = build_matching_response(
+            &second_pkt,
+            Rcode::NoError,
+            false,
+            vec![a_record(
+                &example_name(),
+                Ipv4Addr::new(198, 51, 100, 84),
+                60,
+            )],
+            Vec::new(),
+            None,
+        );
+        let failover_ok = expect_complete(
+            failover_machine
+                .handle_event(
+                    ExchangeEvent::Doh3Response {
+                        from: s2.addr,
+                        packet: &backup_wire,
+                        age_secs: 0,
+                        now: LookupTime::same(t0.plus(Duration::from_millis(20))),
+                    },
+                    &mut tracker2,
+                    &mut rng,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(failover_ok.server, s2);
     }
 }

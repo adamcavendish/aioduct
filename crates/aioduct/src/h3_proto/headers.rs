@@ -227,6 +227,7 @@ pub(crate) fn encode_validated_request_headers(
 /// Validate outgoing HTTP/3 request trailers against [`H2H3FieldPolicy`] and
 /// the peer's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §§4.2,
 /// 4.2.2, 4.3; RFC 9110 §6.5).
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
 pub(crate) fn validate_h3_request_trailers(
     trailers: &HeaderMap,
     peer_max_field_section_size: Option<u64>,
@@ -253,6 +254,7 @@ pub(crate) fn validate_h3_request_trailers(
 /// `HEADERS` frame (`0x01` + length + QPACK payload), enforcing
 /// [`H2H3FieldPolicy`] and the peer's advertised
 /// `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §§4.1, 4.2, 4.2.2).
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
 pub(crate) fn encode_request_trailers(
     trailers: &HeaderMap,
     peer_max_field_section_size: Option<u64>,

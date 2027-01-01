@@ -2,8 +2,8 @@
 default:
     @just --list
 
-all_features_ring := "json,charset,rustls,rustls-ring,rustls-native-roots,dns,dnssec,dot,doh,doq,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
-all_features_aws_lc_rs := "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,dns,dnssec,dot,doh,doq,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
+all_features_ring := "json,charset,rustls,rustls-ring,rustls-native-roots,dns,dnssec,dot,doh,doh3,doq,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
+all_features_aws_lc_rs := "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,dns,dnssec,dot,doh,doh3,doq,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
 wasmtime_features_smol_ring := "wasmtime,smol,rustls,rustls-ring"
 wasmtime_features_compio_ring := "wasmtime,compio,rustls,rustls-ring"
 
@@ -37,6 +37,7 @@ msrv:
 clippy:
     cargo clippy -p aioduct --lib --no-default-features --features __internal-no-runtime -- -D warnings
     cargo clippy -p aioduct --lib --no-default-features --features __internal-no-runtime,doq,rustls-ring -- -D warnings
+    cargo clippy -p aioduct --lib --no-default-features --features __internal-no-runtime,doh3,rustls-ring -- -D warnings
     cargo clippy -p aioduct --features tokio              --all-targets -- -D warnings
     cargo clippy -p aioduct --features smol               --all-targets -- -D warnings
     cargo clippy -p aioduct --features compio             --all-targets -- -D warnings
@@ -46,8 +47,9 @@ clippy:
     cargo clippy -p aioduct --features compio,dns         --all-targets -- -D warnings
     cargo clippy -p aioduct --features compio,dnssec,rustls-aws-lc-rs --all-targets -- -D warnings
     cargo clippy -p aioduct --features tokio,doq,rustls-ring         --all-targets -- -D warnings
-    cargo clippy -p aioduct --features smol,dot,doh,doq,rustls-ring   --all-targets -- -D warnings
-    cargo clippy -p aioduct --features compio,dot,doh,doq,rustls-aws-lc-rs --all-targets -- -D warnings
+    cargo clippy -p aioduct --features tokio,doh3,rustls-ring        --all-targets -- -D warnings
+    cargo clippy -p aioduct --features smol,dot,doh,doh3,doq,rustls-ring   --all-targets -- -D warnings
+    cargo clippy -p aioduct --features compio,dot,doh,doh3,doq,rustls-aws-lc-rs --all-targets -- -D warnings
     cargo clippy -p aioduct --features tokio,rustls,rustls-ring       --all-targets -- -D warnings
     cargo clippy -p aioduct --features smol,rustls,rustls-ring        --all-targets -- -D warnings
     cargo clippy -p aioduct --features tokio,json         --all-targets -- -D warnings

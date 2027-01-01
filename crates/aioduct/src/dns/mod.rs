@@ -4,10 +4,10 @@
 //! resolver executes UDP, TCP, optional Multicast DNS (RFC 6762, opt-in via
 //! [`MdnsPolicy::Rfc6762`]), optional client-side DNSSEC validation (with the
 //! `dnssec` feature, opt-in via `DnssecPolicy::Validate` and
-//! `DnssecTrustAnchor`), and (with the `dot` / `doh` / `doq` features)
-//! DNS-over-TLS, DNS-over-HTTPS, and DNS-over-QUIC queries natively on
-//! `tokio`, `smol`, `compio`, and blocking clients without pulling in Tokio
-//! when another runtime is selected.
+//! `DnssecTrustAnchor`), and (with the `dot` / `doh` / `doq` / `doh3`
+//! features) DNS-over-TLS, DNS-over-HTTPS, DNS-over-QUIC, and DNS-over-HTTP/3
+//! queries natively on `tokio`, `smol`, `compio`, and blocking clients without
+//! pulling in Tokio when another runtime is selected.
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod addr_select;
@@ -23,7 +23,14 @@ pub(crate) mod config;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) mod dnssec;
 #[cfg(any(
+    feature = "doh3",
+    feature = "__fuzz",
+    all(test, not(target_arch = "wasm32"))
+))]
+pub(crate) mod doh3_proto;
+#[cfg(any(
     feature = "doh",
+    feature = "doh3",
     feature = "__fuzz",
     all(test, not(target_arch = "wasm32"))
 ))]
