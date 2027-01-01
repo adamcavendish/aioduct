@@ -649,6 +649,9 @@ pub(super) fn classify_pooled_send_result<B: 'static, M: ExecutionMode>(
 ) -> Result<PooledSendDecision<B, M>, AioductError> {
     match result {
         Ok(mut resp) => {
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            resp.extensions_mut()
+                .remove::<crate::h3_transport::SentInEarlyData>();
             //= references/rfc/rfc9113.txt#section-9.1.1
             //# A server that does not wish clients to reuse connections can indicate
             //# that it is not authoritative for a request by sending a 421

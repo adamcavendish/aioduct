@@ -1426,13 +1426,25 @@ impl<R, C, O, M: ExecutionMode> HttpEngineBuilder<R, C, O, M> {
     }
 
     #[cfg(all(feature = "http3", feature = "rustls"))]
-    /// Request HTTP/3 0-RTT (early data) for repeat connections.
+    /// Enable or disable HTTP/3 0-RTT (early data) for repeat QUIC connections
+    /// (RFC 8470, RFC 9001 §4.6, RFC 9114 §7.2.4.2, RFC 9204 §3.2.3).
     ///
-    /// HTTP/3 0-RTT is not currently supported. Setting `enable` to `true`
-    /// causes [`build`](Self::build) to return
-    /// [`AioductError::Unsupported`](crate::error::AioductError::Unsupported). Aioduct must
-    /// retain and validate the peer's remembered HTTP/3 settings and handle
-    /// early-data rejection before it can safely send 0-RTT requests.
+    /// When enabled alongside [`http3`](Self::http3) or [`alt_svc_h3`](Self::alt_svc_h3):
+    /// - Only safe, replayable requests (`GET`, `HEAD`, `OPTIONS`, `TRACE` with
+    ///   an empty or buffered body) are sent in 0-RTT; unsafe methods,
+    ///   streaming/one-shot bodies, and forwarded requests (`ForwardBuilder`)
+    ///   always use 1-RTT.
+    /// - Direct origin requests do not emit an `Early-Data: 1` header
+    ///   (RFC 8470 §5.1).
+    /// - QUIC TLS 1.3 resumption tickets and remembered peer HTTP/3 `SETTINGS`
+    ///   are stored in a bounded QUIC-only cache isolated from TCP TLS sessions,
+    ///   and post-handshake peer `SETTINGS` are validated per RFC 9114 §7.2.4.2
+    ///   and RFC 9204 §3.2.3.
+    /// - Early-data rejection or a `425 Too Early` response to a request sent in
+    ///   0-RTT is automatically retried once at 1-RTT without backoff.
+    ///
+    /// Has no effect unless HTTP/3 is also enabled via [`http3`](Self::http3) or
+    /// [`alt_svc_h3`](Self::alt_svc_h3).
     pub fn h3_zero_rtt(mut self, enable: bool) -> Self {
         self.inner.h3_zero_rtt = enable;
         self

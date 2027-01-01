@@ -97,6 +97,8 @@ impl Pair {
                 addrs,
                 server_name: "localhost",
                 is_current,
+                zero_rtt_key: None,
+                allow_zero_rtt: false,
             },
             /* retain_peer_chain */ false,
             None,
@@ -304,6 +306,8 @@ async fn tokio_h3_cancelled_fifo_waiter_leaves_the_backup_eligible_at_cap_one() 
             addrs: &addresses,
             server_name: "localhost",
             is_current: || true,
+            zero_rtt_key: None,
+            allow_zero_rtt: false,
         },
         /* retain_peer_chain */ false,
         None,
@@ -407,6 +411,7 @@ async fn tokio_h3_crypto_error_aborts_the_race_with_another_peer_pending() {
             cap != 0,
             Some(&config),
             None,
+            false,
         )
         .unwrap();
         let (result, _held) = timeout(
@@ -496,6 +501,7 @@ async fn tokio_h3_incompatible_family_releases_the_only_slot_for_a_compatible_me
         /* finite */ true,
         Some(&config),
         None,
+        false,
     )
     .unwrap();
     let addrs = [v6.address, service.a.address];
@@ -508,6 +514,8 @@ async fn tokio_h3_incompatible_family_releases_the_only_slot_for_a_compatible_me
             addrs: &addrs,
             server_name: "localhost",
             is_current: || true,
+            zero_rtt_key: None,
+            allow_zero_rtt: false,
         },
         /* retain_peer_chain */ false,
         None,
@@ -958,6 +966,7 @@ async fn tokio_h3_certificate_failure_never_falls_back_to_a_warm_sender() {
         /* finite */ true,
         Some(&config),
         None,
+        false,
     )
     .unwrap();
     let addresses = [pair.service.a.address, pair.b.address];
@@ -1036,6 +1045,7 @@ async fn tokio_h3_incompatible_first_family_can_still_claim_the_only_warm_sender
         /* finite */ true,
         Some(&config),
         None,
+        false,
     )
     .unwrap();
     let result = h3_transport::connect_h3_addrs::<TokioRuntime>(
@@ -1047,6 +1057,8 @@ async fn tokio_h3_incompatible_first_family_can_still_claim_the_only_warm_sender
             addrs: &[v6.address, service.a.address],
             server_name: "localhost",
             is_current: || true,
+            zero_rtt_key: None,
+            allow_zero_rtt: false,
         },
         /* retain_peer_chain */ false,
         None,

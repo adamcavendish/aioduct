@@ -380,6 +380,16 @@ pub(super) trait DispatchTransportMode<R: RuntimeCompletion>:
         can_use_pooled_connection: bool,
     ) -> PooledConnection<Self::BoxBody>;
 
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn publish_deferred_multiplex(
+        core: &HttpEngineCore<Self::BoxBody>,
+        key: &PoolKey,
+        base: PooledConnection<Self::BoxBody>,
+        first: &PooledConnection<Self::BoxBody>,
+        active: &mut ActiveReservation<Self::BoxBody>,
+        can_use_pooled_connection: bool,
+    );
+
     #[cfg(test)]
     fn share_and_spawn_multiplex(
         core: &HttpEngineCore<Self::BoxBody>,
@@ -605,6 +615,30 @@ impl<R: RuntimePoll> DispatchTransportMode<R> for SendMode {
         first
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[inline]
+    fn publish_deferred_multiplex(
+        core: &HttpEngineCore<Self::BoxBody>,
+        key: &PoolKey,
+        mut base: PooledConnection<Self::BoxBody>,
+        first: &PooledConnection<Self::BoxBody>,
+        active: &mut ActiveReservation<Self::BoxBody>,
+        can_use_pooled_connection: bool,
+    ) {
+        let notify = core.pool.watch_exchanges(key, &base);
+        if can_use_pooled_connection {
+            base.pool = std::sync::Weak::new();
+            base.key = None;
+            core.checkin_connection(key.clone(), base);
+            core.pool.ensure_reaper::<R>();
+        } else {
+            base.withdraw_unshared_multiplex();
+            drop(base);
+        }
+        active.established(first);
+        R::spawn_send(notify);
+    }
+
     #[cfg(test)]
     #[inline]
     fn share_and_spawn_multiplex(
@@ -783,6 +817,30 @@ impl<R: RuntimeLocal> DispatchTransportMode<R> for LocalMode {
             core.pool.ensure_reaper_local::<R>();
         }
         first
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    #[inline]
+    fn publish_deferred_multiplex(
+        core: &HttpEngineCore<Self::BoxBody>,
+        key: &PoolKey,
+        mut base: PooledConnection<Self::BoxBody>,
+        first: &PooledConnection<Self::BoxBody>,
+        active: &mut ActiveReservation<Self::BoxBody>,
+        can_use_pooled_connection: bool,
+    ) {
+        let notify = core.pool.watch_exchanges(key, &base);
+        if can_use_pooled_connection {
+            base.pool = std::sync::Weak::new();
+            base.key = None;
+            core.checkin_connection(key.clone(), base);
+            core.pool.ensure_reaper_local::<R>();
+        } else {
+            base.withdraw_unshared_multiplex();
+            drop(base);
+        }
+        active.established(first);
+        R::spawn_local(notify);
     }
 
     #[cfg(test)]
@@ -1033,9 +1091,13 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         if result.is_ok() {
             M::finish_send_ok(&mut send_guard);
         }
-        if matches!(result, Err(PooledSendOutcome::Failed(_)))
-            && let Some(clock) = first_byte_timeout
-        {
+        let should_clear_first_byte = match &result {
+            Err(PooledSendOutcome::Failed(_)) => true,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            Err(PooledSendOutcome::ZeroRttRejected) => true,
+            _ => false,
+        };
+        if should_clear_first_byte && let Some(clock) = first_byte_timeout {
             clock.clear();
         }
         result

@@ -505,44 +505,59 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
             "expected http3.max_idle_timeout InvalidConfig, got {err:?}"
         );
 
-        // Deferred builder_error takes precedence over h3_zero_rtt.
+        // Deferred builder_error still fails when h3_zero_rtt is enabled.
         let err = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
             NoopSendConnector,
         )
         .user_agent("invalid\r\nagent")
         .h3_zero_rtt(true)
         .build()
-        .expect_err("deferred builder_error must precede h3_zero_rtt");
+        .expect_err("deferred builder_error must still fail build");
         assert!(matches!(err, AioductError::InvalidHeader(_)));
 
-        // h3_zero_rtt takes precedence over both build_resolver and build_pool errors.
-        let zero_rtt_builder =
+        // h3_zero_rtt(true) without http3(true) / alt_svc_h3(true) is a clean no-op.
+        let noop_send =
             HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
                 NoopSendConnector,
             )
             .h3_zero_rtt(true)
-            .client_side_load_balancing(
-                ClientSideLoadBalancingConfig::default().refresh_interval(Duration::ZERO),
-            )
-            .pool_max_in_flight_requests_per_connection(0);
-        #[cfg(unix)]
-        let zero_rtt_builder = zero_rtt_builder.unix_socket("/tmp/aioduct-h3-precedence.sock");
-        let err = zero_rtt_builder
             .build()
-            .expect_err("h3_zero_rtt must precede resolver and pool validation");
-        assert!(
-            matches!(err, AioductError::Unsupported(ref msg) if msg.contains("0-RTT")),
-            "expected HTTP/3 0-RTT Unsupported error, got {err:?}"
-        );
+            .expect("h3_zero_rtt(true) without http3 should be a no-op");
+        assert!(noop_send.inner.h3_endpoint.is_none());
 
-        // Disabling h3_zero_rtt clears the error.
-        let ok = HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
-            NoopSendConnector,
-        )
-        .h3_zero_rtt(true)
-        .h3_zero_rtt(false)
-        .build();
-        assert!(ok.is_ok(), "disabling h3_zero_rtt should succeed: {ok:?}");
+        // Enabling h3_zero_rtt alongside http3(true) configures 0-RTT on the H3 endpoint,
+        // and disabling it clears 0-RTT.
+        let enabled_send =
+            HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .http3(true)
+            .h3_zero_rtt(true)
+            .build()
+            .expect("http3(true) + h3_zero_rtt(true) should succeed");
+        assert!(
+            enabled_send
+                .inner
+                .h3_endpoint
+                .as_ref()
+                .is_some_and(crate::h3_transport::Endpoints::has_zero_rtt)
+        );
+        let disabled_send =
+            HttpEngineBuilder::<FakeRuntime, NoopSendConnector, NoopObserver, SendMode>::new(
+                NoopSendConnector,
+            )
+            .http3(true)
+            .h3_zero_rtt(true)
+            .h3_zero_rtt(false)
+            .build()
+            .expect("disabling h3_zero_rtt should succeed");
+        assert!(
+            !disabled_send
+                .inner
+                .h3_endpoint
+                .as_ref()
+                .is_some_and(crate::h3_transport::Endpoints::has_zero_rtt)
+        );
 
         // Direct internal invariant: both SendMode and LocalMode build_h3_endpoint
         // reject enabled=true without TLS.
@@ -557,6 +572,7 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
                 has_max_connections_per_key: false,
                 h3_config: None,
                 h3_udp_socket_factory: None,
+                h3_zero_rtt: false,
             });
         assert!(
             matches!(
@@ -578,6 +594,7 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
                 has_max_connections_per_key: false,
                 h3_config: None,
                 h3_udp_socket_factory: None,
+                h3_zero_rtt: false,
             },
         );
         assert!(
@@ -590,17 +607,35 @@ fn build_inner_enforces_validation_and_error_precedence_in_both_modes() {
             "expected TlsError::ConnectorNotConfigured for LocalMode"
         );
 
-        let local_zero_rtt = HttpEngineBuilder::<
+        // LocalMode parity: h3_zero_rtt(true) without http3 is a no-op, and with
+        // http3(true) enables 0-RTT on the local H3 endpoint.
+        let local_noop = HttpEngineBuilder::<
             FakeLocalRuntime,
             LocalNoopConnector,
             NoopObserver,
             LocalMode,
         >::new(LocalNoopConnector::default())
         .h3_zero_rtt(true)
-        .build();
+        .build()
+        .expect("LocalMode h3_zero_rtt(true) without http3 should be a no-op");
+        assert!(local_noop.inner.h3_endpoint.is_none());
+
+        let local_enabled = HttpEngineBuilder::<
+            FakeLocalRuntime,
+            LocalNoopConnector,
+            NoopObserver,
+            LocalMode,
+        >::new(LocalNoopConnector::default())
+        .http3(true)
+        .h3_zero_rtt(true)
+        .build()
+        .expect("LocalMode http3(true) + h3_zero_rtt(true) should succeed");
         assert!(
-            matches!(local_zero_rtt, Err(AioductError::Unsupported(_))),
-            "LocalMode h3_zero_rtt(true) must return Unsupported, got {local_zero_rtt:?}"
+            local_enabled
+                .inner
+                .h3_endpoint
+                .as_ref()
+                .is_some_and(crate::h3_transport::LocalEndpoints::has_zero_rtt)
         );
     }
 }

@@ -29,6 +29,7 @@ use crate::{Http3Config, PoolLimitKind, ProxyConfig, Response, SseEvent, TokioCl
 fn fresh(result: H3Acquisition) -> Connection {
     match result {
         H3Acquisition::Fresh(conn) => conn,
+        H3Acquisition::FreshZeroRtt(fresh) => fresh.pooled,
         H3Acquisition::Reuse(_) => panic!("unexpected warm sender"),
     }
 }
@@ -146,6 +147,8 @@ impl Service {
                     addrs: &[self.a.address],
                     server_name: "localhost",
                     is_current: || true,
+                    zero_rtt_key: None,
+                    allow_zero_rtt: false,
                 },
                 /* retain_peer_chain */ false,
                 None,
@@ -238,6 +241,8 @@ async fn tokio_managed_h3_expired_setup_cannot_claim_the_first_exchange() {
                 addrs: &[service.a.address],
                 server_name: "localhost",
                 is_current: || true,
+                zero_rtt_key: None,
+                allow_zero_rtt: false,
             },
             /* retain_peer_chain */ false,
             None,
@@ -275,6 +280,8 @@ async fn tokio_h3_withdrawal_during_route_check_reselects_before_quic() {
                     pool.publish_members(&service.key.origin, &[]);
                     true
                 },
+                zero_rtt_key: None,
+                allow_zero_rtt: false,
             },
             /* retain_peer_chain */ false,
             None,
@@ -304,6 +311,8 @@ async fn tokio_h3_dial_cannot_spend_a_reservation_on_another_address() {
             addrs: &[other],
             server_name: "localhost",
             is_current: || panic!("the route has no authorized address to dial"),
+            zero_rtt_key: None,
+            allow_zero_rtt: false,
         },
         /* retain_peer_chain */ false,
         None,
@@ -351,6 +360,8 @@ async fn tokio_h3_reservation_ignores_ipv6_flowinfo_but_requires_the_same_scope_
                     checked.store(true, Ordering::Relaxed);
                     false
                 },
+                zero_rtt_key: None,
+                allow_zero_rtt: false,
             },
             /* retain_peer_chain */ false,
             None,
@@ -653,6 +664,8 @@ async fn tokio_h3_parked_handshake_wakes_on_removal_or_shortened_cutoff() {
                 addrs: &addresses,
                 server_name: "localhost",
                 is_current: || true,
+                zero_rtt_key: None,
+                allow_zero_rtt: false,
             },
             /* retain_peer_chain */ false,
             None,

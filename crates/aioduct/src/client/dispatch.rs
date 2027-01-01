@@ -16,7 +16,7 @@ use http::Request;
 
 use crate::error::AioductError;
 #[cfg(all(feature = "http3", feature = "rustls"))]
-use crate::h3_transport::{H3Acquisition, permits_tcp_fallback};
+use crate::h3_transport::permits_tcp_fallback;
 use crate::mode::ExecutionMode;
 #[cfg(any(unix, all(feature = "http3", feature = "rustls")))]
 use crate::observer;
@@ -42,6 +42,8 @@ use super::dispatch_common::{
 use super::dispatch_machine::{DispatchRouteInput, DispatchRoutePlan};
 use super::execute_driver::DispatchRequestContext;
 use super::proxy_connect::ProxyMode;
+#[cfg(all(feature = "http3", feature = "rustls"))]
+use super::replay::request_eligible_for_h3_zero_rtt;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 use super::service_binding::{CanonicalEndpoint, request_allows_opportunistic_h3};
 use super::tcp_dial::TcpMode;
@@ -420,8 +422,6 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
         // Keep discovery active until the sender has been published or consumed.
         let mut _activity;
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let mut acquired_h3 = None;
-        #[cfg(all(feature = "http3", feature = "rustls"))]
         let mut alt_svc_fell_back_opportunistically = false;
         #[cfg(all(feature = "http3", feature = "rustls"))]
         let mut failed_alt_svc_quic: Option<CanonicalEndpoint> = None;
@@ -437,6 +437,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                 _activity = direct.discover(lookup).await?;
                 connection_deadline.check()?;
                 let advertised = h3_alt_svc.is_some();
+                let opportunistic_balanced_h3 = advertised;
                 let admission = self
                     .balanced_admission(
                         &direct,
@@ -452,7 +453,7 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     // Pool limits and discovery errors keep their own semantics.
                     Err(error) if advertised && permits_tcp_fallback(&error) => Err(error),
                     Err(error) => return Err(error),
-                    Ok(TcpAdmission::Reuse(conn)) => Ok(Some(H3Acquisition::Reuse(conn))),
+                    Ok(TcpAdmission::Reuse(conn)) => Ok(Some(h3::AcquiredH3::Reuse(conn))),
                     Ok(TcpAdmission::Dial(mut dials, active)) => {
                         let origin = &pool_key.origin;
                         let current =
@@ -471,11 +472,14 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                         // rechecks the selected generation and each backup.
                         let addrs: Vec<_> = _activity
                             .with_members(|members| members.map(|member| member.address).collect());
+                        let allow_zero_rtt =
+                            request_eligible_for_h3_zero_rtt(&request, body_replayability);
                         let dial = direct.prepare_h3_dial::<M>(
                             &pool_key,
                             endpoint,
                             &addrs,
                             advertised,
+                            allow_zero_rtt,
                             connection_deadline,
                         );
                         Box::pin(self.dial_h3(
@@ -489,11 +493,51 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     }
                 };
                 match result {
-                    Ok(Some(H3Acquisition::Reuse(conn))) => pooled_connection = Some(conn),
-                    Ok(Some(fresh @ H3Acquisition::Fresh(_))) => {
+                    Ok(Some(h3::AcquiredH3::Reuse(conn))) => pooled_connection = Some(conn),
+                    Ok(Some(
+                        fresh @ (h3::AcquiredH3::Fresh(_) | h3::AcquiredH3::FreshZeroRtt(_)),
+                    )) => {
                         self.core.pool.record_checkout_miss();
-                        acquired_h3 = Some(fresh);
-                        break None;
+                        match Box::pin(self.send_acquired_h3(
+                            fresh,
+                            request,
+                            h3::SendAcquiredH3Context {
+                                pool_key: pool_key.clone(),
+                                alt_svc_match_key: None,
+                                used_alt_svc: advertised,
+                                opportunistic_h3: opportunistic_balanced_h3,
+                                allow_h3_version_fallback,
+                                original_uri,
+                                replay_body,
+                                timeouts,
+                                write_timeout,
+                                first_byte_timeout,
+                                sign_stale_retries,
+                                body_replayability,
+                                replay_policy,
+                                attempt_observer,
+                                budget: stale_replay_budget,
+                                retry_peers: retry_peers.as_deref_mut(),
+                                recovery,
+                                capture_retry_after_receipt,
+                                capture_cache_request_time,
+                            },
+                        ))
+                        .await?
+                        {
+                            h3::SendAcquiredH3Outcome::Done(outcome) => return Ok(outcome),
+                            h3::SendAcquiredH3Outcome::PreHandshakeFallback {
+                                request: fallback_req,
+                                ..
+                            } => {
+                                request = fallback_req;
+                                connection_deadline.request.check()?;
+                                connection_deadline = timeouts.start_connection_for(recovery);
+                                h3_alt_svc = None;
+                                pool_key.h3_endpoint = None;
+                                continue;
+                            }
+                        }
                     }
                     Ok(None) => {
                         return Ok(h3::reroute(
@@ -830,11 +874,13 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                         Err(error) => return Err(error),
                     },
                 };
+                let allow_zero_rtt = request_eligible_for_h3_zero_rtt(&request, body_replayability);
                 let dial = direct.prepare_h3_dial::<M>(
                     &pool_key,
                     endpoint,
                     &addrs,
                     used_alt_svc,
+                    allow_zero_rtt,
                     connection_deadline,
                 );
                 let key_ref = &pool_key;
@@ -845,8 +891,8 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                     connection_observation,
                     move || route_is_current(key_ref),
                 ));
-                acquired_h3 = match connect.await {
-                    Ok(Some(acquired)) => Some(acquired),
+                let acquired = match connect.await {
+                    Ok(Some(acquired)) => acquired,
                     Ok(None) => {
                         return Ok(h3::reroute(
                             request,
@@ -881,16 +927,14 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                         return Err(error);
                     }
                 };
-            }
-
-            if let Some(acquired) = acquired_h3 {
-                return Box::pin(self.send_acquired_h3(
+                match Box::pin(self.send_acquired_h3(
                     acquired,
                     request,
                     h3::SendAcquiredH3Context {
-                        pool_key,
+                        pool_key: pool_key.clone(),
                         alt_svc_match_key: None,
-                        used_alt_svc: h3_alt_svc.is_some(),
+                        used_alt_svc,
+                        opportunistic_h3,
                         allow_h3_version_fallback,
                         original_uri,
                         replay_body,
@@ -908,7 +952,18 @@ impl<R: RuntimeCompletion, C, M: ExecutionMode> HttpEngineInner<R, C, M> {
                         capture_cache_request_time,
                     },
                 ))
-                .await;
+                .await?
+                {
+                    h3::SendAcquiredH3Outcome::Done(outcome) => return Ok(outcome),
+                    h3::SendAcquiredH3Outcome::PreHandshakeFallback {
+                        request: fallback_req,
+                        ..
+                    } => {
+                        request = fallback_req;
+                        begin_opportunistic_tcp_fallback(&mut connection_deadline)?;
+                        break 'h3_dispatch;
+                    }
+                }
             }
         }
 

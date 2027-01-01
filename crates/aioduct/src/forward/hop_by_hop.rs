@@ -749,6 +749,12 @@ pub(crate) fn strip_hop_by_hop_with_policy(
         headers.remove(*name);
     }
     for name in trailer_policy.connection_names() {
+        //= references/rfc/rfc8470.txt#section-5.1
+        //# An intermediary MUST NOT remove this header field if it is present in
+        //# a request.  Early-Data MUST NOT appear in a Connection header field.
+        if name.as_str().eq_ignore_ascii_case("early-data") {
+            continue;
+        }
         headers.remove(name);
     }
 }

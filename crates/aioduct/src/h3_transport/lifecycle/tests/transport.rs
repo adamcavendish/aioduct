@@ -770,7 +770,8 @@ async fn cancelled_shared_dial_waits_for_the_unpolled_quic_driver() {
         ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
     let shared = SharedEndpoints::bind(runtime.clone(), &config, Some(remote.ip())).unwrap();
     let (ticket, receipt) = crate::runtime::transport::DialTicket::new();
-    let mut candidate = Box::pin(shared.connect::<PausedH3Runtime>(ticket, remote, "localhost"));
+    let mut candidate =
+        Box::pin(shared.connect::<PausedH3Runtime>(ticket, remote, "localhost", None));
     assert!(futures_util::poll!(&mut candidate).is_pending());
     drop(candidate);
     // This current-thread runtime has not polled the QUIC driver since connect() spawned it.
@@ -989,6 +990,7 @@ async fn candidate_handle_disposal<R: RuntimePoll>(exclusive: bool) {
         Endpoints::Exclusive(ExclusiveConfig {
             runtime: client_runtime,
             client: config,
+            zero_rtt: None,
             local: Some(remote.ip()),
             #[cfg(target_os = "linux")]
             interface: None,
@@ -1005,8 +1007,10 @@ async fn candidate_handle_disposal<R: RuntimePoll>(exclusive: bool) {
         let (ticket, receipt) = DialTicket::new();
         let connect = async {
             match &endpoints {
-                Endpoints::Exclusive(ep) => ep.connect::<R>(ticket, remote, "localhost").await,
-                Endpoints::Shared(ep) => ep.connect::<R>(ticket, remote, "localhost").await,
+                Endpoints::Exclusive(ep) => {
+                    ep.connect::<R>(ticket, remote, "localhost", None).await
+                }
+                Endpoints::Shared(ep) => ep.connect::<R>(ticket, remote, "localhost", None).await,
             }
         };
         let (connected, server) = futures_util::future::join(connect, async {

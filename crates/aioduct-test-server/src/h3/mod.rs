@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use bytes::{Buf, Bytes};
 use http::{Request, Response, StatusCode};
-use rustls::pki_types::CertificateDer;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::net::{TcpListener, UdpSocket as TokioUdpSocket};
 
 use crate::ConnectionCounter;
@@ -25,9 +25,11 @@ use crate::tls::{crypto_provider, generate_self_signed, install_crypto_provider}
 pub use quic::{
     Connecting, Connection, Endpoint, EndpointConfig, HandshakeData, Incoming, QuicServerConfig,
     RecvStream, SendStream, ServerConfig, ServerRuntime, ServerUdpSender, ServerUdpSocket,
-    TokioServerRuntime, TransportConfig, VarInt,
+    TokioServerRuntime, TransportConfig, VarInt, ZeroRttAccepted,
 };
-pub use server::{Code, H3RequestStream, RequestResolver, ServerConnection, StreamError};
+pub use server::{
+    Code, H3RequestStream, RequestResolver, ServerConnection, StreamError, encode_settings_pairs,
+};
 
 /// Reserve a common loopback port before starting either the TLS or the QUIC peer.
 pub async fn bind_tcp_and_udp() -> (TcpListener, TokioUdpSocket) {
@@ -81,29 +83,45 @@ async fn h3_server_on_erased(
     h3_server_on_socket_erased(UdpSocket::bind(bind).unwrap(), handler).await
 }
 
-/// Bind a QUIC peer whose test controls when to accept or refuse each handshake.
-pub fn server_endpoint(
-    socket: UdpSocket,
+/// Build a QUIC `ServerConfig` for `"h3"` using the provided certificate, private
+/// key, transport config, and `max_early_data_size` (`u32::MAX` enables 0-RTT,
+/// `0` disables/rejects 0-RTT).
+pub fn server_config_with_cert(
+    cert_der: CertificateDer<'static>,
+    key_der: PrivateKeyDer<'static>,
     transport: Arc<TransportConfig>,
-) -> (Endpoint, CertificateDer<'static>) {
+    max_early_data_size: u32,
+) -> ServerConfig {
     install_crypto_provider();
-
-    let cert = generate_self_signed(&["localhost"]);
-    let cert_der = cert.cert_der.clone();
-
     let mut server_tls_config = rustls::ServerConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(vec![cert.cert_der], cert.key_der)
+        .with_single_cert(vec![cert_der], key_der)
         .unwrap();
     server_tls_config.alpn_protocols = vec![b"h3".to_vec()];
-    server_tls_config.max_early_data_size = 0;
+    server_tls_config.max_early_data_size = max_early_data_size;
 
     let mut server_config = ServerConfig::with_crypto(Arc::new(
         QuicServerConfig::try_from(server_tls_config).unwrap(),
     ));
     server_config.transport_config(transport);
+    server_config
+}
+
+/// Bind a QUIC peer whose test controls 0-RTT acceptance, server `SETTINGS`, and
+/// dynamic `ServerConfig` rotation via [`Endpoint::set_server_config`].
+pub fn server_endpoint_with_zero_rtt(
+    socket: UdpSocket,
+    transport: Arc<TransportConfig>,
+    max_early_data_size: u32,
+) -> (Endpoint, CertificateDer<'static>, PrivateKeyDer<'static>) {
+    install_crypto_provider();
+    let cert = generate_self_signed(&["localhost"]);
+    let cert_der = cert.cert_der.clone();
+    let key_der = cert.key_der.clone_key();
+    let server_config =
+        server_config_with_cert(cert.cert_der, cert.key_der, transport, max_early_data_size);
     let endpoint = Endpoint::new(
         EndpointConfig::default(),
         Some(server_config),
@@ -111,6 +129,15 @@ pub fn server_endpoint(
         Arc::new(TokioServerRuntime),
     )
     .unwrap();
+    (endpoint, cert_der, key_der)
+}
+
+/// Bind a QUIC peer whose test controls when to accept or refuse each handshake.
+pub fn server_endpoint(
+    socket: UdpSocket,
+    transport: Arc<TransportConfig>,
+) -> (Endpoint, CertificateDer<'static>) {
+    let (endpoint, cert_der, _key_der) = server_endpoint_with_zero_rtt(socket, transport, 0);
     (endpoint, cert_der)
 }
 

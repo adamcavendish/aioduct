@@ -7,7 +7,9 @@ mod runtime;
 mod stream;
 mod udp;
 
-pub use connection::{AcceptBi, AcceptUni, Closed, Connecting, Connection, OpenBi, OpenUni};
+pub use connection::{
+    AcceptBi, AcceptUni, Closed, Connecting, Connection, OpenBi, OpenUni, ZeroRttAccepted,
+};
 pub use endpoint::{Accept, Endpoint, EndpointStats, Incoming, IncomingFuture};
 pub use quinn_proto::crypto::rustls::{HandshakeData, QuicServerConfig};
 pub use quinn_proto::{

@@ -1554,14 +1554,14 @@ impl<B: 'static> ConnectionPool<B> {
         inner.physical.take_spare(key, &mut inner.san_index, demand)
     }
 
-    /// Install a single notifier on the establishing runtime. Send-body and
-    /// tunnel destructors may run elsewhere, including for Local dispatch.
-    pub(crate) fn track_exchanges(
+    /// Attach exchange accounting and reserve the initial stream permit on
+    /// `base` without spawning the pool reconciliation watcher yet.
+    pub(crate) fn attach_exchange_budget(
         &self,
         key: &PoolKey,
         base: &mut PooledConnection<B>,
         reusable: bool,
-    ) -> impl Future<Output = ()> + use<B> {
+    ) {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let version = base.version();
         let group = base
@@ -1580,7 +1580,7 @@ impl<B: 'static> ConnectionPool<B> {
         let (budget, first) = ExchangeBudget::new(
             version,
             inner.clock.resolve(),
-            group.clone(),
+            group,
             h2_transport,
             self.exchange_limit(version),
             base.lifetime_deadline(inner.max_lifetime),
@@ -1594,8 +1594,28 @@ impl<B: 'static> ConnectionPool<B> {
             inner.physical.track_budget(id, key, budget.clone());
         }
         drop(inner);
-        base.exchange_budget = Some(budget.clone());
+        base.exchange_budget = Some(budget);
         base.active_stream_permit = Some(first);
+    }
+
+    /// Build the pool reconciliation watcher for a multiplexed connection that
+    /// already has an attached [`ExchangeBudget`] via [`Self::attach_exchange_budget`].
+    pub(crate) fn watch_exchanges(
+        &self,
+        key: &PoolKey,
+        base: &PooledConnection<B>,
+    ) -> impl Future<Output = ()> + use<B> {
+        let group = base
+            .task_group
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("registered multiplexed driver"))
+            .clone();
+        let budget = base
+            .exchange_budget
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("attached exchange budget"))
+            .clone();
+        let id = base.physical_id;
         let pool = Arc::downgrade(&self.inner);
         let key = key.clone();
         #[cfg(all(feature = "http3", feature = "rustls"))]
@@ -1661,6 +1681,18 @@ impl<B: 'static> ConnectionPool<B> {
                 }
             }
         }
+    }
+
+    /// Install a single notifier on the establishing runtime. Send-body and
+    /// tunnel destructors may run elsewhere, including for Local dispatch.
+    pub(crate) fn track_exchanges(
+        &self,
+        key: &PoolKey,
+        base: &mut PooledConnection<B>,
+        reusable: bool,
+    ) -> impl Future<Output = ()> + use<B> {
+        self.attach_exchange_budget(key, base, reusable);
+        self.watch_exchanges(key, base)
     }
 
     /// Record a checkout hit (pool reuse) at the request level.

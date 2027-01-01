@@ -26,6 +26,9 @@ pub(crate) enum WriteRejection {
     ConnectionLost(ConnectionError),
     /// The stream was already closed locally.
     ClosedStream,
+    /// This stream was opened in 0-RTT early data and the server rejected 0-RTT;
+    /// the connection remains open at 1-RTT and the stream ID has been recycled.
+    ZeroRttRejected,
 }
 
 /// Internal stream finish rejection carrier.
@@ -35,6 +38,8 @@ pub(crate) enum FinishRejection {
     Stopped(VarInt),
     /// The stream was already finished or reset.
     ClosedStream,
+    /// This stream was opened in 0-RTT early data and the server rejected 0-RTT.
+    ZeroRttRejected,
 }
 
 /// Internal stream read rejection carrier.
@@ -46,20 +51,33 @@ pub(crate) enum ReadRejection {
     ConnectionLost(ConnectionError),
     /// The stream was already closed or stopped.
     ClosedStream,
+    /// This stream was opened in 0-RTT early data and the server rejected 0-RTT.
+    ZeroRttRejected,
+}
+
+/// Internal stream `stopped()` rejection carrier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StoppedRejection {
+    /// The underlying QUIC connection was lost before the stream finished.
+    ConnectionLost(ConnectionError),
+    /// This stream was opened in 0-RTT early data and the server rejected 0-RTT.
+    ZeroRttRejected,
 }
 
 /// Outgoing half of a QUIC stream.
 #[derive(Debug)]
 pub(crate) struct QuicSendStream {
     id: StreamId,
+    is_0rtt: bool,
     locally_reset: Arc<AtomicBool>,
     handles: Arc<ConnectionHandles>,
 }
 
 impl QuicSendStream {
-    pub(super) fn new(id: StreamId, handles: Arc<ConnectionHandles>) -> Self {
+    pub(super) fn new(id: StreamId, is_0rtt: bool, handles: Arc<ConnectionHandles>) -> Self {
         Self {
             id,
+            is_0rtt,
             locally_reset: Arc::new(AtomicBool::new(false)),
             handles,
         }
@@ -70,22 +88,28 @@ impl QuicSendStream {
         self.id
     }
 
+    /// Return `true` if this stream was opened during QUIC 0-RTT early data.
+    #[cfg_attr(not(all(feature = "http3", feature = "rustls")), allow(dead_code))]
+    pub(crate) fn is_0rtt(&self) -> bool {
+        self.is_0rtt
+    }
+
     /// Poll to write bytes from `buf` into the QUIC stream send buffer.
     ///
-    /// Always checks the connection close state before buffering into
-    /// `quinn-proto` so a connection terminated by a fatal UDP I/O error never
-    /// accepts new bytes and preserves zero-byte `Unsent` retry proof.
+    /// Always checks the connection close state and 0-RTT rejection before
+    /// buffering into `quinn-proto` so a closed connection or recycled 1-RTT
+    /// `StreamId` never accepts bytes from a stale stream handle.
     pub(crate) fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, WriteRejection>> {
-        self.handles.poll_send_write(self.id, cx, buf)
+        self.handles.poll_send_write(self.id, self.is_0rtt, cx, buf)
     }
 
     /// Signal clean end-of-stream (`FIN`).
     pub(crate) fn finish(&mut self) -> Result<(), FinishRejection> {
-        self.handles.finish_send_stream(self.id)
+        self.handles.finish_send_stream(self.id, self.is_0rtt)
     }
 
     /// Immediately reset the outgoing stream with `RESET_STREAM(error_code)`.
@@ -94,17 +118,18 @@ impl QuicSendStream {
     /// never parks `stopped()` until connection close.
     pub(crate) fn reset(&mut self, error_code: VarInt) -> bool {
         self.handles
-            .reset_send_stream(self.id, &self.locally_reset, error_code)
+            .reset_send_stream(self.id, self.is_0rtt, &self.locally_reset, error_code)
     }
 
     /// Monitor for peer `STOP_SENDING`, full delivery acknowledgment of a
-    /// finished stream (`Ok(None)`), or connection loss.
+    /// finished stream (`Ok(None)`), 0-RTT rejection, or connection loss.
     ///
     /// Creating the returned [`QuicStopped`] allocates no waiter state; dropping
     /// a polled [`QuicStopped`] removes its waiter registration immediately.
     pub(crate) fn stopped(&self) -> QuicStopped {
         QuicStopped {
             id: self.id,
+            is_0rtt: self.is_0rtt,
             locally_reset: Arc::clone(&self.locally_reset),
             handles: Arc::clone(&self.handles),
             waiter_id: None,
@@ -124,7 +149,7 @@ impl QuicSendStream {
 
 impl Drop for QuicSendStream {
     fn drop(&mut self) {
-        self.handles.drop_send_stream(self.id);
+        self.handles.drop_send_stream(self.id, self.is_0rtt);
     }
 }
 
@@ -133,25 +158,31 @@ impl Drop for QuicSendStream {
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub(crate) struct QuicStopped {
     id: StreamId,
+    is_0rtt: bool,
     locally_reset: Arc<AtomicBool>,
     handles: Arc<ConnectionHandles>,
     waiter_id: Option<u64>,
 }
 
 impl Future for QuicStopped {
-    type Output = Result<Option<VarInt>, ConnectionError>;
+    type Output = Result<Option<VarInt>, StoppedRejection>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        this.handles
-            .poll_send_stopped(this.id, &this.locally_reset, &mut this.waiter_id, cx)
+        this.handles.poll_send_stopped(
+            this.id,
+            this.is_0rtt,
+            &this.locally_reset,
+            &mut this.waiter_id,
+            cx,
+        )
     }
 }
 
 impl Drop for QuicStopped {
     fn drop(&mut self) {
         if let Some(wid) = self.waiter_id.take() {
-            self.handles.cancel_send_stopped(self.id, wid);
+            self.handles.cancel_send_stopped(self.id, self.is_0rtt, wid);
         }
     }
 }
@@ -163,23 +194,32 @@ pub(super) enum RecvState {
     Reset(VarInt),
     ConnectionLost(ConnectionError),
     Stopped,
+    ZeroRttRejected,
 }
 
 /// Incoming half of a QUIC stream.
 #[derive(Debug)]
 pub(crate) struct QuicRecvStream {
     id: StreamId,
+    is_0rtt: bool,
     state: RecvState,
     handles: Arc<ConnectionHandles>,
 }
 
 impl QuicRecvStream {
-    pub(super) fn new(id: StreamId, handles: Arc<ConnectionHandles>) -> Self {
+    pub(super) fn new(id: StreamId, is_0rtt: bool, handles: Arc<ConnectionHandles>) -> Self {
         Self {
             id,
+            is_0rtt,
             state: RecvState::Open,
             handles,
         }
+    }
+
+    /// Return `true` if this stream was opened during QUIC 0-RTT early data.
+    #[cfg(test)]
+    pub(crate) fn is_0rtt(&self) -> bool {
+        self.is_0rtt
     }
 
     /// Poll for the next contiguous ordered received chunk (cancellation-safe).
@@ -201,16 +241,17 @@ impl QuicRecvStream {
                 return Poll::Ready(Err(ReadRejection::ConnectionLost(cause.clone())));
             }
             RecvState::Stopped => return Poll::Ready(Err(ReadRejection::ClosedStream)),
+            RecvState::ZeroRttRejected => return Poll::Ready(Err(ReadRejection::ZeroRttRejected)),
         }
 
         self.handles
-            .poll_recv_chunk(self.id, &mut self.state, cx, max_length)
+            .poll_recv_chunk(self.id, self.is_0rtt, &mut self.state, cx, max_length)
     }
 
     /// Tell the peer to stop sending on this stream (`STOP_SENDING(error_code)`).
     pub(crate) fn stop(&mut self, error_code: VarInt) -> bool {
         self.handles
-            .stop_recv_stream(self.id, &mut self.state, error_code)
+            .stop_recv_stream(self.id, self.is_0rtt, &mut self.state, error_code)
     }
 
     /// Read exact bytes into `buf` (test helper).
@@ -256,6 +297,7 @@ impl QuicRecvStream {
 
 impl Drop for QuicRecvStream {
     fn drop(&mut self) {
-        self.handles.drop_recv_stream(self.id, &self.state);
+        self.handles
+            .drop_recv_stream(self.id, self.is_0rtt, &self.state);
     }
 }

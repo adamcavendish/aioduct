@@ -14,7 +14,7 @@ use super::proto::frame::{
 use super::proto::qpack::{
     decode_request_headers, decode_trailers, encode_response_headers, encode_trailers,
 };
-use super::proto::varint::VarIntDecoder;
+use super::proto::varint::{VarIntDecoder, encode_to_array};
 use super::quic::{
     Connection, ConnectionError, ReadError, RecvStream, SendStream, VarInt, WriteError,
 };
@@ -144,14 +144,39 @@ pub struct ServerConnection {
     last_goaway_id: Option<u64>,
 }
 
+/// Encode `(id, value)` pairs into an HTTP/3 `SETTINGS` frame payload.
+pub fn encode_settings_pairs(pairs: &[(u64, u64)]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for &(id, value) in pairs {
+        let (id_buf, id_len) = encode_to_array(id).expect("setting id fits in QUIC varint");
+        let (val_buf, val_len) = encode_to_array(value).expect("setting value fits in QUIC varint");
+        payload.extend_from_slice(&id_buf[..id_len]);
+        payload.extend_from_slice(&val_buf[..val_len]);
+    }
+    payload
+}
+
 impl ServerConnection {
     /// Initialize HTTP/3 on an established QUIC connection: opens the server
     /// control stream with empty `SETTINGS` and starts accepting peer
     /// unidirectional streams in the background.
     pub async fn new(conn: Connection) -> Result<Self, StreamError> {
+        Self::new_with_settings(conn, &[]).await
+    }
+
+    /// Initialize HTTP/3 with a custom encoded `SETTINGS` frame payload.
+    pub async fn new_with_settings(
+        conn: Connection,
+        settings_payload: &[u8],
+    ) -> Result<Self, StreamError> {
         let mut control_send = conn.open_uni().await.map_err(StreamError::Connection)?;
-        // Stream type 0x00 (control) + SETTINGS frame (type 0x04, length 0x00).
-        let preface = [CONTROL_STREAM_TYPE as u8, FRAME_SETTINGS as u8, 0x00];
+        let (len_buf, len_bytes) = encode_to_array(settings_payload.len() as u64)
+            .ok_or_else(|| StreamError::Protocol("SETTINGS payload exceeds QUIC varint".into()))?;
+        let mut preface = Vec::with_capacity(2 + len_bytes + settings_payload.len());
+        preface.push(CONTROL_STREAM_TYPE as u8);
+        preface.push(FRAME_SETTINGS as u8);
+        preface.extend_from_slice(&len_buf[..len_bytes]);
+        preface.extend_from_slice(settings_payload);
         control_send.write_all(&preface).await?;
 
         let uni_conn = conn.clone();
@@ -165,6 +190,12 @@ impl ServerConnection {
             last_accepted_stream_id: None,
             last_goaway_id: None,
         })
+    }
+
+    /// Borrow the underlying QUIC server connection.
+    #[must_use]
+    pub fn connection(&self) -> &Connection {
+        &self.conn
     }
 
     /// Accept the next client-initiated bidirectional stream as a

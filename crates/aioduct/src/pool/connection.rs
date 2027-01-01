@@ -526,6 +526,25 @@ impl<B> PooledConnection<B> {
         self.active_stream_permit.take()
     }
 
+    /// Reserve a replacement 1-RTT stream permit on a private 0-RTT HTTP/3
+    /// connection after QUIC rejects early data and recycles stream IDs.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) fn reserve_zero_rtt_retry_permit(&self) -> Option<ActiveStreamPermit> {
+        self.exchange_budget
+            .as_ref()
+            .and_then(|budget| budget.reserve_zero_rtt_retry().ok())
+    }
+
+    /// Mark an unpublished private 0-RTT multiplexed connection as non-reusable
+    /// and retire its `TaskGroup` immediately if no live exchange remains.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) fn withdraw_unshared_multiplex(&self) {
+        if let Some(budget) = &self.exchange_budget {
+            budget.withdraw();
+            budget.close_if_unused();
+        }
+    }
+
     /// Return cumulative requests served on this transport.
     #[cfg(test)]
     #[allow(dead_code)]

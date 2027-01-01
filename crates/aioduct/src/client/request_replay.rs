@@ -10,6 +10,8 @@ struct ReplayableRequestMetadata {
     retry_dispatch: Option<super::RetryDispatch>,
     rejected_alias: Option<std::sync::Arc<crate::pool::RejectedAlias>>,
     recovery_421: Option<super::replay::Recovery421>,
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    forbid_zero_rtt: Option<super::replay::ForbidZeroRtt>,
     observation_attempt_counter: Option<crate::observer::RequestAttemptCounter>,
     attempt_observer: Option<crate::observer::AttemptObserver>,
     protocol_hint: Option<ProtocolHint>,
@@ -32,6 +34,8 @@ impl ReplayableRequestMetadata {
                 .get::<std::sync::Arc<crate::pool::RejectedAlias>>()
                 .cloned(),
             recovery_421: extensions.get::<super::replay::Recovery421>().copied(),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            forbid_zero_rtt: extensions.get::<super::replay::ForbidZeroRtt>().copied(),
             observation_attempt_counter: extensions
                 .get::<crate::observer::RequestAttemptCounter>()
                 .cloned(),
@@ -67,6 +71,10 @@ impl ReplayableRequestMetadata {
         }
         if let Some(recovery) = self.recovery_421 {
             extensions.insert(recovery);
+        }
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        if let Some(forbid) = self.forbid_zero_rtt {
+            extensions.insert(forbid);
         }
         if let Some(counter) = self.observation_attempt_counter {
             extensions.insert(counter);

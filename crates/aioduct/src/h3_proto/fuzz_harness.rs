@@ -28,7 +28,9 @@ use super::qpack::{
     static_table::{STATIC_TABLE, STATIC_TABLE_LEN, StaticMatch, lookup as static_lookup},
 };
 use super::settings::{
-    LocalSettings, MAX_SETTINGS_FRAME_LEN, PeerSettings, SETTINGS_ENABLE_CONNECT_PROTOCOL,
+    LocalSettings, MAX_SETTINGS_FRAME_LEN, PRESENT_ENABLE_CONNECT_PROTOCOL, PRESENT_H3_DATAGRAM,
+    PRESENT_MAX_FIELD_SECTION_SIZE, PRESENT_QPACK_BLOCKED_STREAMS,
+    PRESENT_QPACK_MAX_TABLE_CAPACITY, PeerSettings, SETTINGS_ENABLE_CONNECT_PROTOCOL,
     SETTINGS_H3_DATAGRAM, SETTINGS_MAX_FIELD_SECTION_SIZE, SETTINGS_QPACK_BLOCKED_STREAMS,
     SETTINGS_QPACK_MAX_TABLE_CAPACITY, is_reserved_h2_setting,
 };
@@ -437,22 +439,37 @@ pub fn fuzz_settings_invariants(
             }
             match id {
                 SETTINGS_QPACK_MAX_TABLE_CAPACITY => {
+                    expect_settings.present_mask |= PRESENT_QPACK_MAX_TABLE_CAPACITY;
                     expect_settings.qpack_max_table_capacity = value;
                 }
                 SETTINGS_MAX_FIELD_SECTION_SIZE => {
+                    expect_settings.present_mask |= PRESENT_MAX_FIELD_SECTION_SIZE;
                     expect_settings.max_field_section_size = Some(value);
                 }
                 SETTINGS_QPACK_BLOCKED_STREAMS => {
+                    expect_settings.present_mask |= PRESENT_QPACK_BLOCKED_STREAMS;
                     expect_settings.qpack_blocked_streams = value;
                 }
                 SETTINGS_ENABLE_CONNECT_PROTOCOL => match value {
-                    0 => expect_settings.enable_connect_protocol = false,
-                    1 => expect_settings.enable_connect_protocol = true,
+                    0 => {
+                        expect_settings.present_mask |= PRESENT_ENABLE_CONNECT_PROTOCOL;
+                        expect_settings.enable_connect_protocol = false;
+                    }
+                    1 => {
+                        expect_settings.present_mask |= PRESENT_ENABLE_CONNECT_PROTOCOL;
+                        expect_settings.enable_connect_protocol = true;
+                    }
                     _ => expect_err = Some(H3ErrorCode::H3_SETTINGS_ERROR),
                 },
                 SETTINGS_H3_DATAGRAM => match value {
-                    0 => expect_settings.enable_h3_datagram = false,
-                    1 => expect_settings.enable_h3_datagram = true,
+                    0 => {
+                        expect_settings.present_mask |= PRESENT_H3_DATAGRAM;
+                        expect_settings.enable_h3_datagram = false;
+                    }
+                    1 => {
+                        expect_settings.present_mask |= PRESENT_H3_DATAGRAM;
+                        expect_settings.enable_h3_datagram = true;
+                    }
                     _ => expect_err = Some(H3ErrorCode::H3_SETTINGS_ERROR),
                 },
                 _ => {}
@@ -488,9 +505,17 @@ pub fn fuzz_settings_invariants(
         events[0],
         ControlEvent::Settings(PeerSettings {
             max_field_section_size: Some(local_max_hdr.min(MAX_VARINT)),
+            present_mask: PRESENT_MAX_FIELD_SECTION_SIZE,
             ..PeerSettings::default()
         })
     );
+
+    // 4. Exercise 0-RTT settings compatibility validation against decoded settings.
+    if let Ok(actual) = PeerSettings::decode(&payload) {
+        assert!(PeerSettings::validate_zero_rtt_compatibility(actual, actual).is_ok());
+        let _ = PeerSettings::validate_zero_rtt_compatibility(actual, PeerSettings::default());
+        let _ = PeerSettings::validate_zero_rtt_compatibility(PeerSettings::default(), actual);
+    }
 }
 
 /// Fuzz RFC 9114 control stream, peer uni-stream classification, and RFC 9204

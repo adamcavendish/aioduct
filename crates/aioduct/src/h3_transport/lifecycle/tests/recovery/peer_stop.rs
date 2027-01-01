@@ -115,7 +115,8 @@ async fn stop_after_handoff<R: RuntimePoll>(code: u32, blocked_write: bool, repl
                 Some(response) => response.bytes().await.unwrap_err(),
                 None => match sending.await.err().unwrap() {
                     crate::h3_transport::H3SendOutcome::Failed(error) => error,
-                    crate::h3_transport::H3SendOutcome::Recovered { .. } => {
+                    crate::h3_transport::H3SendOutcome::Recovered { .. }
+                    | crate::h3_transport::H3SendOutcome::ZeroRttRejected => {
                         panic!("stop after handoff must not recover the one-shot body")
                     }
                 },
@@ -134,7 +135,8 @@ async fn stop_after_handoff<R: RuntimePoll>(code: u32, blocked_write: bool, repl
             // A peer can signal the error while its response direction is open.
             let error = match sending.await.err().unwrap() {
                 crate::h3_transport::H3SendOutcome::Failed(error) => error,
-                crate::h3_transport::H3SendOutcome::Recovered { .. } => {
+                crate::h3_transport::H3SendOutcome::Recovered { .. }
+                | crate::h3_transport::H3SendOutcome::ZeroRttRejected => {
                     panic!("stop after handoff must not recover the one-shot body")
                 }
             };
@@ -283,7 +285,10 @@ async fn check_interim_1xx_rejection<R: RuntimePoll>() {
         .await;
         let error = match result {
             Err(crate::h3_transport::H3SendOutcome::Failed(error)) => error,
-            Err(crate::h3_transport::H3SendOutcome::Recovered { .. }) => {
+            Err(
+                crate::h3_transport::H3SendOutcome::Recovered { .. }
+                | crate::h3_transport::H3SendOutcome::ZeroRttRejected,
+            ) => {
                 panic!("1xx + H3_REQUEST_REJECTED must not recover the request")
             }
             Ok(_) => panic!("1xx + H3_REQUEST_REJECTED must fail"),
@@ -388,7 +393,10 @@ async fn contradictory_stop_sending_rejected_and_response_cancelled_is_not_prove
 
     let error = match sending.await {
         Err(crate::h3_transport::H3SendOutcome::Failed(error)) => error,
-        Err(crate::h3_transport::H3SendOutcome::Recovered { .. }) => {
+        Err(
+            crate::h3_transport::H3SendOutcome::Recovered { .. }
+            | crate::h3_transport::H3SendOutcome::ZeroRttRejected,
+        ) => {
             panic!("contradictory reset after handoff must not recover")
         }
         Ok(_) => panic!("contradictory stream reset must fail"),

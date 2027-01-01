@@ -22,7 +22,9 @@ use super::qpack::{
     encode_empty_prefix, encode_field_line, encode_prefixed_int,
 };
 use super::settings::{
-    LocalSettings, MAX_SETTINGS_FRAME_LEN, PeerSettings, SETTINGS_ENABLE_CONNECT_PROTOCOL,
+    LocalSettings, MAX_SETTINGS_FRAME_LEN, PRESENT_ENABLE_CONNECT_PROTOCOL, PRESENT_H3_DATAGRAM,
+    PRESENT_MAX_FIELD_SECTION_SIZE, PRESENT_QPACK_BLOCKED_STREAMS,
+    PRESENT_QPACK_MAX_TABLE_CAPACITY, PeerSettings, SETTINGS_ENABLE_CONNECT_PROTOCOL,
     SETTINGS_H3_DATAGRAM, SETTINGS_MAX_FIELD_SECTION_SIZE, SETTINGS_QPACK_BLOCKED_STREAMS,
     SETTINGS_QPACK_MAX_TABLE_CAPACITY,
 };
@@ -326,6 +328,7 @@ fn settings_decode_enforces_reserved_duplicate_and_boolean_rules() {
             qpack_blocked_streams: 0,
             enable_connect_protocol: false,
             enable_h3_datagram: false,
+            present_mask: PRESENT_MAX_FIELD_SECTION_SIZE,
         })]
     );
 
@@ -373,6 +376,162 @@ fn settings_decode_enforces_reserved_duplicate_and_boolean_rules() {
     let parsed = PeerSettings::decode(&ok).unwrap();
     assert_eq!(parsed.qpack_max_table_capacity, 4096);
     assert_eq!(parsed.qpack_blocked_streams, 100);
+    assert!(parsed.is_present(PRESENT_QPACK_MAX_TABLE_CAPACITY));
+    assert!(parsed.is_present(PRESENT_QPACK_BLOCKED_STREAMS));
+    assert!(!parsed.is_present(PRESENT_MAX_FIELD_SECTION_SIZE));
+    assert!(!parsed.is_present(PRESENT_ENABLE_CONNECT_PROTOCOL));
+    assert!(!parsed.is_present(PRESENT_H3_DATAGRAM));
+}
+
+#[test]
+fn zero_rtt_peer_settings_compatibility_enforces_rfc9114_and_rfc9204() {
+    //= references/rfc/rfc9114.txt#section-7.2.4.2
+    //= type=test
+    //# If a server accepts 0-RTT but then sends settings that are not compatible
+    //# with the previously specified settings, this MUST be treated as a
+    //# connection error of type H3_SETTINGS_ERROR.  If a server accepts
+    //# 0-RTT but then sends a SETTINGS frame that omits a setting value that
+    //# the client understands (apart from reserved setting identifiers) that
+    //# was previously specified to have a non-default value, this MUST be
+    //# treated as a connection error of type H3_SETTINGS_ERROR.
+    //
+    //= references/rfc/rfc9204.txt#section-3.2.3
+    //= type=test
+    //# If the remembered value is non-zero, the server MUST send the same
+    //# non-zero value in its SETTINGS frame.  If it specifies any other value,
+    //# or omits SETTINGS_QPACK_MAX_TABLE_CAPACITY from SETTINGS, the encoder
+    //# must treat this as a connection error of type QPACK_DECODER_STREAM_ERROR.
+    let decode = |pairs: &[(u64, u64)]| -> PeerSettings {
+        let mut p = Vec::new();
+        for &(id, val) in pairs {
+            varint::encode_vec(id, &mut p);
+            varint::encode_vec(val, &mut p);
+        }
+        PeerSettings::decode(&p).unwrap()
+    };
+
+    // Default -> anything compatible (except introducing a finite max_field_section_size).
+    let empty = decode(&[]);
+    assert!(PeerSettings::validate_zero_rtt_compatibility(empty, empty).is_ok());
+    assert!(
+        PeerSettings::validate_zero_rtt_compatibility(
+            empty,
+            decode(&[
+                (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 4096),
+                (SETTINGS_QPACK_BLOCKED_STREAMS, 16),
+                (SETTINGS_ENABLE_CONNECT_PROTOCOL, 1),
+                (SETTINGS_H3_DATAGRAM, 1),
+            ])
+        )
+        .is_ok()
+    );
+    // Unlimited -> finite max_field_section_size reduces limit -> H3_SETTINGS_ERROR.
+    assert_eq!(
+        PeerSettings::validate_zero_rtt_compatibility(
+            empty,
+            decode(&[(SETTINGS_MAX_FIELD_SECTION_SIZE, 65536)])
+        )
+        .unwrap_err()
+        .code,
+        H3ErrorCode::H3_SETTINGS_ERROR
+    );
+
+    // Finite max_field_section_size: equal or higher OK; lower or omitted -> H3_SETTINGS_ERROR.
+    let rem_max = decode(&[(SETTINGS_MAX_FIELD_SECTION_SIZE, 16384)]);
+    assert!(
+        PeerSettings::validate_zero_rtt_compatibility(
+            rem_max,
+            decode(&[(SETTINGS_MAX_FIELD_SECTION_SIZE, 16384)])
+        )
+        .is_ok()
+    );
+    assert!(
+        PeerSettings::validate_zero_rtt_compatibility(
+            rem_max,
+            decode(&[(SETTINGS_MAX_FIELD_SECTION_SIZE, 32768)])
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        PeerSettings::validate_zero_rtt_compatibility(
+            rem_max,
+            decode(&[(SETTINGS_MAX_FIELD_SECTION_SIZE, 8192)])
+        )
+        .unwrap_err()
+        .code,
+        H3ErrorCode::H3_SETTINGS_ERROR
+    );
+    assert_eq!(
+        PeerSettings::validate_zero_rtt_compatibility(rem_max, empty)
+            .unwrap_err()
+            .code,
+        H3ErrorCode::H3_SETTINGS_ERROR
+    );
+
+    // QPACK max table capacity > 0: exact match required; larger, smaller, zero, or omitted
+    // MUST fail with QPACK_DECODER_STREAM_ERROR (RFC 9204 §3.2.3).
+    let rem_qpack = decode(&[(SETTINGS_QPACK_MAX_TABLE_CAPACITY, 4096)]);
+    assert!(
+        PeerSettings::validate_zero_rtt_compatibility(
+            rem_qpack,
+            decode(&[(SETTINGS_QPACK_MAX_TABLE_CAPACITY, 4096)])
+        )
+        .is_ok()
+    );
+    for bad in [
+        empty,
+        decode(&[(SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0)]),
+        decode(&[(SETTINGS_QPACK_MAX_TABLE_CAPACITY, 2048)]),
+        decode(&[(SETTINGS_QPACK_MAX_TABLE_CAPACITY, 8192)]),
+    ] {
+        assert_eq!(
+            PeerSettings::validate_zero_rtt_compatibility(rem_qpack, bad)
+                .unwrap_err()
+                .code,
+            H3ErrorCode::QPACK_DECODER_STREAM_ERROR
+        );
+    }
+
+    // QPACK blocked streams > 0: equal or higher OK; lower or omitted -> H3_SETTINGS_ERROR.
+    let rem_blocked = decode(&[(SETTINGS_QPACK_BLOCKED_STREAMS, 16)]);
+    assert!(
+        PeerSettings::validate_zero_rtt_compatibility(
+            rem_blocked,
+            decode(&[(SETTINGS_QPACK_BLOCKED_STREAMS, 16)])
+        )
+        .is_ok()
+    );
+    assert!(
+        PeerSettings::validate_zero_rtt_compatibility(
+            rem_blocked,
+            decode(&[(SETTINGS_QPACK_BLOCKED_STREAMS, 32)])
+        )
+        .is_ok()
+    );
+    for bad in [empty, decode(&[(SETTINGS_QPACK_BLOCKED_STREAMS, 8)])] {
+        assert_eq!(
+            PeerSettings::validate_zero_rtt_compatibility(rem_blocked, bad)
+                .unwrap_err()
+                .code,
+            H3ErrorCode::H3_SETTINGS_ERROR
+        );
+    }
+
+    // Boolean capabilities: once enabled (1), disabling (0) or omitting -> H3_SETTINGS_ERROR.
+    for setting_id in [SETTINGS_ENABLE_CONNECT_PROTOCOL, SETTINGS_H3_DATAGRAM] {
+        let rem = decode(&[(setting_id, 1)]);
+        assert!(
+            PeerSettings::validate_zero_rtt_compatibility(rem, decode(&[(setting_id, 1)])).is_ok()
+        );
+        for bad in [empty, decode(&[(setting_id, 0)])] {
+            assert_eq!(
+                PeerSettings::validate_zero_rtt_compatibility(rem, bad)
+                    .unwrap_err()
+                    .code,
+                H3ErrorCode::H3_SETTINGS_ERROR
+            );
+        }
+    }
 }
 
 #[test]

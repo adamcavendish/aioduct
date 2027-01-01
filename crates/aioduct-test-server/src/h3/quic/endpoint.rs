@@ -298,6 +298,15 @@ impl Endpoint {
         self.shared.inner.lock().stats
     }
 
+    /// Replace the server configuration used for subsequent incoming QUIC handshakes.
+    pub fn set_server_config(&self, server_config: Option<Arc<ServerConfig>>) {
+        self.shared
+            .inner
+            .lock()
+            .endpoint
+            .set_server_config(server_config);
+    }
+
     pub fn accept(&self) -> Accept<'_> {
         Accept {
             endpoint: self,

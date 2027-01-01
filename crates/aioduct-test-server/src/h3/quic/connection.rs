@@ -638,6 +638,24 @@ impl Connecting {
         )
     }
 
+    /// Enter 0-RTT early-data mode immediately if the server accepted early data
+    /// on this handshake, returning `(Connection, ZeroRttAccepted)` or `Err(self)`
+    /// when 0-RTT was not enabled/accepted.
+    pub fn into_0rtt(mut self) -> Result<(Connection, ZeroRttAccepted), Self> {
+        let has_0rtt = self.shared.state.lock().conn.has_0rtt();
+        if !has_0rtt {
+            return Err(self);
+        }
+        let Some(handles) = self.handles.take() else {
+            return Err(self);
+        };
+        let conn = Connection {
+            handles: Arc::clone(&handles),
+        };
+        let accepted = ZeroRttAccepted { handles };
+        Ok((conn, accepted))
+    }
+
     /// Wait until TLS handshake data (including SNI and ALPN) becomes available.
     pub async fn handshake_data(&mut self) -> Result<Box<dyn Any>, ConnectionError> {
         std::future::poll_fn(|cx| {
@@ -682,6 +700,39 @@ impl Future for Connecting {
                     return Poll::Ready(Err(ConnectionError::LocallyClosed));
                 };
                 return Poll::Ready(Ok(Connection { handles }));
+            }
+            old_waker = state.handshake_waiter.replace(cx.waker().clone());
+        }
+        drop(old_waker);
+        Poll::Pending
+    }
+}
+
+/// Future returned by [`Connecting::into_0rtt`] that resolves once the 1-RTT
+/// handshake completes (or fails).
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct ZeroRttAccepted {
+    handles: Arc<ConnectionHandles>,
+}
+
+impl Future for ZeroRttAccepted {
+    type Output = Result<(), ConnectionError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let old_waker;
+        {
+            let mut state = self.handles.state.lock();
+            if state.connected {
+                old_waker = state.handshake_waiter.take();
+                drop(state);
+                drop(old_waker);
+                return Poll::Ready(Ok(()));
+            }
+            if let Some(err) = state.close_reason.clone() {
+                old_waker = state.handshake_waiter.take();
+                drop(state);
+                drop(old_waker);
+                return Poll::Ready(Err(err));
             }
             old_waker = state.handshake_waiter.replace(cx.waker().clone());
         }
@@ -783,6 +834,16 @@ impl Connection {
 
     pub fn stable_id(&self) -> usize {
         self.handles.stable_id
+    }
+
+    /// Return `true` if 0-RTT early data was enabled/accepted on this server connection.
+    pub fn has_0rtt(&self) -> bool {
+        self.handles.state.lock().conn.has_0rtt()
+    }
+
+    /// Return `true` while the TLS/QUIC handshake is still in progress.
+    pub fn is_handshaking(&self) -> bool {
+        self.handles.state.lock().conn.is_handshaking()
     }
 }
 

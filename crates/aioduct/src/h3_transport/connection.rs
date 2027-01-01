@@ -32,6 +32,8 @@ struct RequestWrites {
     headers_write_started: AtomicBool,
     #[cfg(all(feature = "http3", feature = "rustls"))]
     saw_interim: AtomicBool,
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    zero_rtt_rejected: AtomicBool,
 }
 
 impl WriteProgress {
@@ -46,6 +48,8 @@ impl WriteProgress {
             headers_write_started: AtomicBool::new(false),
             #[cfg(all(feature = "http3", feature = "rustls"))]
             saw_interim: AtomicBool::new(false),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            zero_rtt_rejected: AtomicBool::new(false),
         }))
     }
 
@@ -96,6 +100,16 @@ impl WriteProgress {
     #[cfg(all(feature = "http3", feature = "rustls"))]
     pub(super) fn saw_interim(&self) -> bool {
         self.0.saw_interim.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) fn mark_zero_rtt_rejected(&self) {
+        self.0.zero_rtt_rejected.store(true, Ordering::Release);
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) fn was_zero_rtt_rejected(&self) -> bool {
+        self.0.zero_rtt_rejected.load(Ordering::Acquire)
     }
 }
 
@@ -171,6 +185,10 @@ pub(in crate::h3_transport) enum OpenRejection {
     Failed(crate::HttpProtocolError),
     /// Writing the outgoing `HEADERS` frame stalled beyond `write_timeout`.
     WriteTimeout,
+    /// The server rejected QUIC 0-RTT early data on this request stream; the
+    /// connection remains open at 1-RTT and the request may be retried once.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    ZeroRttRejected,
 }
 
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
@@ -179,6 +197,13 @@ impl OpenRejection {
         match self {
             Self::Unsent(error) | Self::Failed(error) => crate::AioductError::HttpProtocol(error),
             Self::WriteTimeout => crate::AioductError::WriteTimeout,
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            Self::ZeroRttRejected => {
+                crate::AioductError::HttpProtocol(crate::HttpProtocolError::Http3Stream {
+                    code: None,
+                    message: "HTTP/3 0-RTT early data rejected by peer".to_owned(),
+                })
+            }
         }
     }
 }
@@ -186,12 +211,13 @@ impl OpenRejection {
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) use native::{
     H3ClientDriver, H3ClientSender, H3RequestRecvStream, H3RequestSendStream, OpenedRequest,
-    StoppedWatcher, StreamWriteRejection,
+    StoppedWatcher, StreamWriteRejection, ZeroRttDriverConfig,
 };
 
 #[cfg(all(feature = "http3", feature = "rustls"))]
 mod native {
     use std::future::Future;
+    use std::net::SocketAddr;
     use std::pin::Pin;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock};
@@ -201,6 +227,7 @@ mod native {
     use futures_util::ready;
     use http::Method;
     use quinn_proto::{ConnectionError, VarInt};
+    use rustls::pki_types::CertificateDer;
 
     use crate::clock::MonoClock;
     use crate::core::time::MonoTime;
@@ -217,12 +244,15 @@ mod native {
     use crate::h3_transport::admission::Admission;
     use crate::h3_transport::control_sync::{ControlSync, ControlSyncPollGuard, SignalEvent};
     use crate::h3_transport::error::{from_quic_connection_error, map_h3_stream_reset};
+    use crate::h3_transport::handshake::{check_h3_alpn, verify_h3_alpn};
     use crate::h3_transport::lifecycle::established_driver_cause;
     use crate::h3_transport::request::resolve_goaway_promotion;
+    use crate::h3_transport::zero_rtt::{ZeroRttKey, ZeroRttStore};
     use crate::quic::driver_state::DriverTermination;
     use crate::quic::{
         FinishRejection, QuicAcceptBi, QuicAcceptUni, QuicClosed, QuicConnection, QuicRecvStream,
-        QuicSendStream, QuicStopped, ReadRejection, WriteRejection,
+        QuicSendStream, QuicStopped, QuicZeroRttAccepted, ReadRejection, StoppedRejection,
+        WriteRejection,
     };
     use crate::{HttpProtocolError, PeerOrigin};
 
@@ -289,6 +319,32 @@ mod native {
         }
     }
 
+    /// Configuration passed to [`H3ClientDriver::new_with_zero_rtt`] for
+    /// persisting learned `PeerSettings` and supervising 0-RTT confirmation,
+    /// control-stream recovery, and RFC 9114 §7.2.4.2 / RFC 9204 §3.2.3
+    /// compatibility checks.
+    pub(in crate::h3_transport) struct ZeroRttDriverConfig {
+        pub(in crate::h3_transport) store: Arc<ZeroRttStore>,
+        pub(in crate::h3_transport) key: ZeroRttKey,
+        pub(in crate::h3_transport) conn_gen: u64,
+        pub(in crate::h3_transport) remote_addr: SocketAddr,
+        /// `Some((remembered, accepted))` when the QUIC connection entered 0-RTT;
+        /// `None` on a 1-RTT connection that still populates `store` on `SETTINGS`.
+        pub(in crate::h3_transport) active: Option<(PeerSettings, QuicZeroRttAccepted)>,
+    }
+
+    fn should_invalidate_zero_rtt_on_error(
+        err: &ConnectionError,
+        proto: &HttpProtocolError,
+    ) -> bool {
+        proto.is_tls()
+            || matches!(
+                err,
+                ConnectionError::TransportError(t)
+                    if t.code == quinn_proto::TransportErrorCode::PROTOCOL_VIOLATION
+            )
+    }
+
     struct SharedState {
         connection: QuicConnection,
         admission: Admission,
@@ -299,7 +355,10 @@ mod native {
         local_max_field_section_size: u64,
         goaway_id: AtomicU64,
         opened_request_streams: AtomicU64,
+        opened_0rtt_request_streams: AtomicU64,
         local_close: OnceLock<HttpProtocolError>,
+        handshake_ready: OnceLock<Result<bool, HttpProtocolError>>,
+        handshake_ready_event: SignalEvent,
         clock: MonoClock,
         #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
         active_streams: Arc<AtomicUsize>,
@@ -308,6 +367,17 @@ mod native {
     }
 
     impl SharedState {
+        fn opened_request_streams_total(&self) -> u64 {
+            self.opened_request_streams
+                .load(Ordering::Acquire)
+                .max(self.opened_0rtt_request_streams.load(Ordering::Acquire))
+        }
+
+        fn resolve_handshake_ready(&self, result: Result<bool, HttpProtocolError>) {
+            let _ = self.handshake_ready.set(result);
+            self.handshake_ready_event.signal();
+        }
+
         fn peer_max_field_section_size(&self) -> Option<u64> {
             self.peer_settings.lock().max_field_section_size
         }
@@ -359,6 +429,10 @@ mod native {
                     code: None,
                     message: "closed stream".to_owned(),
                 },
+                ReadRejection::ZeroRttRejected => HttpProtocolError::Http3Stream {
+                    code: None,
+                    message: "HTTP/3 0-RTT early data rejected by peer".to_owned(),
+                },
             }
         }
 
@@ -369,6 +443,10 @@ mod native {
                 WriteRejection::ClosedStream => HttpProtocolError::Http3Stream {
                     code: None,
                     message: "closed stream".to_owned(),
+                },
+                WriteRejection::ZeroRttRejected => HttpProtocolError::Http3Stream {
+                    code: None,
+                    message: "HTTP/3 0-RTT early data rejected by peer".to_owned(),
                 },
             }
         }
@@ -418,6 +496,7 @@ mod native {
         pub(in crate::h3_transport) recv: H3RequestRecvStream,
         pub(in crate::h3_transport) stream_id: u64,
         pub(in crate::h3_transport) first_headers: Option<MonoTime>,
+        pub(in crate::h3_transport) sent_in_early_data: bool,
     }
 
     /// Cloneable HTTP/3 client sender handle backed directly by
@@ -466,6 +545,54 @@ mod native {
 
         pub(in crate::h3_transport) fn peer_max_field_section_size(&self) -> Option<u64> {
             self.shared().peer_max_field_section_size()
+        }
+
+        pub(in crate::h3_transport) fn is_quic_connected(&self) -> bool {
+            self.shared.connection.is_connected()
+        }
+
+        pub(in crate::h3_transport) fn wait_quic_connected(&self) -> QuicZeroRttAccepted {
+            self.shared.connection.zero_rtt_accepted()
+        }
+
+        pub(in crate::h3_transport) fn peer_certificates(
+            &self,
+        ) -> Option<Vec<CertificateDer<'static>>> {
+            self.shared.connection.peer_certificates()
+        }
+
+        /// Wait until 1-RTT QUIC confirmation, `h3` ALPN verification, any
+        /// rejected-0-RTT control-stream recovery, and one control-stream drain
+        /// pass have completed.
+        ///
+        /// Returns `Ok(true)` if 0-RTT was accepted, `Ok(false)` if 0-RTT was
+        /// rejected (or not used) and the 1-RTT control stream is ready, or
+        /// `Err(cause)` if handshake/ALPN/0-RTT-SETTINGS validation failed.
+        pub(in crate::h3_transport) async fn wait_1rtt_ready(
+            &self,
+        ) -> Result<bool, HttpProtocolError> {
+            self.shared.handshake_ready_event.wait().await;
+            let ready = self
+                .shared
+                .handshake_ready
+                .get()
+                .cloned()
+                .unwrap_or_else(|| {
+                    Err(self
+                        .shared
+                        .local_close
+                        .get()
+                        .cloned()
+                        .unwrap_or_else(crate::h3_transport::lifecycle::driver_lost))
+                })?;
+            // Drain any already-buffered peer `SETTINGS` frame so post-0-RTT
+            // compatibility errors (RFC 9114 §7.2.4.2, RFC 9204 §3.2.3) surface
+            // immediately before publishing the connection or returning headers.
+            self.shared.control_sync.sync().await;
+            if let Some(local) = self.shared.local_close.get() {
+                return Err(local.clone());
+            }
+            Ok(ready)
         }
 
         pub(in crate::h3_transport) fn resolve_driver_termination(
@@ -537,8 +664,18 @@ mod native {
                 }
             };
 
-            shared.opened_request_streams.fetch_add(1, Ordering::AcqRel);
             let stream_id: u64 = send.id().into();
+            let sent_in_early_data = send.is_0rtt();
+            let opened_count = (stream_id / 4).saturating_add(1);
+            if sent_in_early_data {
+                shared
+                    .opened_0rtt_request_streams
+                    .fetch_max(opened_count, Ordering::AcqRel);
+            } else {
+                shared
+                    .opened_request_streams
+                    .fetch_max(opened_count, Ordering::AcqRel);
+            }
             if let Some(lease) = lease {
                 lease.opened();
             }
@@ -560,15 +697,24 @@ mod native {
             // ahead of `GOAWAY` without racing `H3ClientDriver::poll_drive`.
             let write_progress =
                 write_progress.unwrap_or_else(|| WriteProgress::with_clock(shared.clock));
-            if let Some(parts) = guard.parts.as_mut() {
-                self.write_request_headers_frame(
-                    &mut parts.send,
-                    &wire_frame,
-                    stream_id,
-                    &write_progress,
-                    retry,
-                )
-                .await?;
+            if let Some(parts) = guard.parts.as_mut()
+                && let Err(rejection) = self
+                    .write_request_headers_frame(
+                        &mut parts.send,
+                        &wire_frame,
+                        stream_id,
+                        &write_progress,
+                        retry,
+                    )
+                    .await
+            {
+                if matches!(rejection, OpenRejection::ZeroRttRejected) {
+                    write_progress.mark_zero_rtt_rejected();
+                    if let Some(lease) = lease {
+                        lease.zero_rtt_rejected();
+                    }
+                }
+                return Err(rejection);
             }
 
             let Some(OpenStreamParts {
@@ -605,10 +751,12 @@ mod native {
                     pending: Bytes::new(),
                     eof: false,
                     closed: false,
+                    zero_rtt_rejected: false,
                     shared: Arc::clone(&self.shared),
                 },
                 stream_id,
                 first_headers,
+                sent_in_early_data,
             })
         }
 
@@ -645,6 +793,11 @@ mod native {
                             .map_err(OpenWriteOutcome::UnsentAdmission)?
                         {
                             Poll::Ready(Ok(n)) => Poll::Ready(n),
+                            Poll::Ready(Err(WriteRejection::ZeroRttRejected)) => {
+                                return Poll::Ready(Err(OpenWriteOutcome::Immediate(
+                                    OpenRejection::ZeroRttRejected,
+                                )));
+                            }
                             Poll::Ready(Err(WriteRejection::ConnectionLost(cause))) => {
                                 return Poll::Ready(Err(OpenWriteOutcome::UnsentConnectionLost(
                                     cause,
@@ -660,6 +813,11 @@ mod native {
                     } else {
                         match write(cx) {
                             Poll::Ready(Ok(n)) => Poll::Ready(n),
+                            Poll::Ready(Err(WriteRejection::ZeroRttRejected)) => {
+                                return Poll::Ready(Err(OpenWriteOutcome::Immediate(
+                                    OpenRejection::ZeroRttRejected,
+                                )));
+                            }
                             Poll::Ready(Err(error)) => {
                                 return Poll::Ready(Err(OpenWriteOutcome::NeedsGoawayCheck(error)));
                             }
@@ -803,6 +961,9 @@ mod native {
                         Err(WriteRejection::Stopped(code)) => Poll::Ready(Err(
                             StreamWriteRejection::PeerStopped(H3ErrorCode(code.into_inner())),
                         )),
+                        Err(WriteRejection::ZeroRttRejected) => {
+                            Poll::Ready(Err(StreamWriteRejection::ZeroRttRejected))
+                        }
                         Err(error) => Poll::Ready(Err(StreamWriteRejection::Transport(
                             self.shared.map_write_rejection(error),
                         ))),
@@ -828,6 +989,10 @@ mod native {
                 Err(FinishRejection::Stopped(code)) => Err(StreamWriteRejection::PeerStopped(
                     H3ErrorCode(code.into_inner()),
                 )),
+                Err(FinishRejection::ZeroRttRejected) => {
+                    self.closed = true;
+                    Err(StreamWriteRejection::ZeroRttRejected)
+                }
                 Err(FinishRejection::ClosedStream) => {
                     self.closed = true;
                     Err(StreamWriteRejection::Transport(
@@ -880,7 +1045,7 @@ mod native {
     }
 
     impl Future for StoppedWatcher {
-        type Output = Result<Option<VarInt>, ConnectionError>;
+        type Output = Result<Option<VarInt>, StoppedRejection>;
 
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
             Pin::new(&mut self.stopped).poll(cx)
@@ -891,6 +1056,7 @@ mod native {
     pub(in crate::h3_transport) enum StreamWriteRejection {
         PeerStopped(H3ErrorCode),
         Transport(HttpProtocolError),
+        ZeroRttRejected,
     }
 
     /// Incoming half of an HTTP/3 request stream backed directly by
@@ -901,10 +1067,15 @@ mod native {
         pending: Bytes,
         eof: bool,
         closed: bool,
+        zero_rtt_rejected: bool,
         shared: Arc<SharedState>,
     }
 
     impl H3RequestRecvStream {
+        pub(in crate::h3_transport) fn was_zero_rtt_rejected(&self) -> bool {
+            self.zero_rtt_rejected
+        }
+
         pub(in crate::h3_transport) fn stop_sending(&mut self, code: H3ErrorCode) {
             if self.closed {
                 return;
@@ -992,6 +1163,15 @@ mod native {
                             Err(rejection) => Poll::Ready(Err(self.handle_rejection(rejection))),
                         };
                     }
+                    Err(ReadRejection::ZeroRttRejected) => {
+                        self.eof = true;
+                        self.closed = true;
+                        self.zero_rtt_rejected = true;
+                        return Poll::Ready(Err(AioductError::HttpProtocol(
+                            self.shared
+                                .map_read_rejection(ReadRejection::ZeroRttRejected),
+                        )));
+                    }
                     Err(error) => {
                         self.eof = true;
                         self.closed = true;
@@ -1023,6 +1203,15 @@ mod native {
         connection: QuicConnection,
     }
 
+    impl ControlSendGuard {
+        /// Swap in a replacement 1-RTT control stream after 0-RTT rejection
+        /// without firing `ControlSendGuard::drop` on the healthy 1-RTT
+        /// connection.
+        fn replace_stream(&mut self, stream: QuicSendStream) {
+            self.stream = stream;
+        }
+    }
+
     impl Drop for ControlSendGuard {
         fn drop(&mut self) {
             if self.connection.close_reason().is_none() {
@@ -1030,6 +1219,101 @@ mod native {
                     quic_varint(H3ErrorCode::H3_NO_ERROR.value()),
                     b"HTTP/3 control stream closed",
                 );
+            }
+        }
+    }
+
+    enum ControlReopenStage {
+        Opening(crate::quic::QuicOpenUni),
+        Writing {
+            stream: QuicSendStream,
+            preface: Bytes,
+            offset: usize,
+        },
+    }
+
+    enum ZeroRttPhase {
+        /// 1-RTT connection (or already recovered to 1-RTT): record peer `SETTINGS`.
+        OneRtt,
+        /// 0-RTT handshake in progress; awaiting `QuicZeroRttAccepted`.
+        Pending {
+            remembered: PeerSettings,
+            accepted: QuicZeroRttAccepted,
+            received_settings: Option<PeerSettings>,
+            /// Whether `H3DriverIo::_ctrl_send` was opened during 0-RTT.
+            /// If QUIC rejected 0-RTT before `open_uni()` ran during setup,
+            /// `_ctrl_send` is already a valid 1-RTT control stream and MUST
+            /// NOT be replaced or closed (RFC 9114 §6.2.1).
+            ctrl_is_0rtt: bool,
+        },
+        /// 0-RTT accepted and ALPN verified; awaiting peer `SETTINGS` to verify
+        /// RFC 9114 §7.2.4.2 and RFC 9204 §3.2.3 compatibility.
+        AcceptedAwaitingSettings { remembered: PeerSettings },
+        /// 0-RTT rejected and ALPN verified; reopening the 1-RTT client control
+        /// stream (`StreamId(2)`) and re-sending `LocalSettings`.
+        ReopeningControl(ControlReopenStage),
+        /// 0-RTT validation or 1-RTT control recovery has completed.
+        Resolved,
+    }
+
+    struct ZeroRttTracker {
+        store: Arc<ZeroRttStore>,
+        key: ZeroRttKey,
+        conn_gen: u64,
+        remote_addr: SocketAddr,
+        phase: ZeroRttPhase,
+    }
+
+    impl ZeroRttTracker {
+        fn is_reopening_control(&self) -> bool {
+            matches!(self.phase, ZeroRttPhase::ReopeningControl(_))
+        }
+
+        fn on_peer_settings(
+            &mut self,
+            shared: &SharedState,
+            received: PeerSettings,
+        ) -> Result<(), HttpProtocolError> {
+            match &mut self.phase {
+                ZeroRttPhase::OneRtt
+                | ZeroRttPhase::ReopeningControl(_)
+                | ZeroRttPhase::Resolved => {
+                    *shared.peer_settings.lock() = received;
+                    self.store.record_peer_settings(
+                        &self.key,
+                        self.conn_gen,
+                        received,
+                        self.remote_addr,
+                    );
+                    Ok(())
+                }
+                ZeroRttPhase::Pending {
+                    received_settings, ..
+                } => {
+                    *shared.peer_settings.lock() = received;
+                    *received_settings = Some(received);
+                    Ok(())
+                }
+                ZeroRttPhase::AcceptedAwaitingSettings { remembered } => {
+                    if let Err(close) =
+                        PeerSettings::validate_zero_rtt_compatibility(*remembered, received)
+                    {
+                        self.store.invalidate(&self.key);
+                        let proto = shared.close_with(close);
+                        shared.resolve_handshake_ready(Err(proto.clone()));
+                        return Err(proto);
+                    }
+                    *shared.peer_settings.lock() = received;
+                    self.store.record_peer_settings(
+                        &self.key,
+                        self.conn_gen,
+                        received,
+                        self.remote_addr,
+                    );
+                    self.phase = ZeroRttPhase::Resolved;
+                    shared.resolve_handshake_ready(Ok(true));
+                    Ok(())
+                }
             }
         }
     }
@@ -1050,6 +1334,7 @@ mod native {
         peer_uni_streams: PeerUniStreams,
         connection_closed: QuicClosed,
         all_senders_dropped: NotifyFuture,
+        zero_rtt: Option<ZeroRttTracker>,
     }
 
     /// Connection-level HTTP/3 supervisor monitoring incoming bidirectional
@@ -1067,70 +1352,186 @@ mod native {
         /// Open and send the client HTTP/3 control stream preface (`0x00` +
         /// `SETTINGS`), returning `(H3ClientDriver, H3ClientSender)` without
         /// waiting for the server's `SETTINGS` frame (RFC 9114 §§6.2.1, 7.2.4).
+        #[cfg(test)]
         pub(in crate::h3_transport) async fn new(
             connection: &QuicConnection,
             max_field_section_size: u64,
             clock: MonoClock,
         ) -> Result<(Self, H3ClientSender), HttpProtocolError> {
-            let connection = connection.clone();
+            Self::new_with_zero_rtt(connection, max_field_section_size, clock, None).await
+        }
 
-            let mut ctrl_send = ControlSendGuard {
-                stream: connection
-                    .open_uni()
-                    .await
-                    .map_err(from_quic_connection_error)?,
-                connection: connection.clone(),
-            };
+        /// Open and send the client HTTP/3 control stream preface with optional
+        /// 0-RTT supervision and peer `SETTINGS` persistence.
+        pub(in crate::h3_transport) async fn new_with_zero_rtt(
+            connection: &QuicConnection,
+            max_field_section_size: u64,
+            clock: MonoClock,
+            zero_rtt_config: Option<ZeroRttDriverConfig>,
+        ) -> Result<(Self, H3ClientSender), HttpProtocolError> {
+            let connection = connection.clone();
             let preface = LocalSettings {
                 max_field_section_size,
             }
             .encode_control_stream_preface();
 
-            let mut offset = 0usize;
-            while offset < preface.len() {
-                let chunk = &preface[offset..];
-                let written = std::future::poll_fn(|cx| {
-                    Pin::new(&mut ctrl_send.stream).poll_write(cx, chunk)
-                })
-                .await
-                .map_err(|err| match err {
-                    WriteRejection::ConnectionLost(cause) => from_quic_connection_error(cause),
-                    WriteRejection::Stopped(_) => {
-                        let close = H3ConnectionClose::closed_critical_stream(
-                            "peer sent STOP_SENDING on client control stream during setup",
-                        );
-                        connection.close(quic_varint(close.code.value()), close.reason.as_bytes());
-                        close.into_protocol_error()
-                    }
-                    WriteRejection::ClosedStream => HttpProtocolError::Http3Connection {
-                        origin: PeerOrigin::Local,
-                        code: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
-                        message: "HTTP/3 control stream closed during setup".to_owned(),
-                    },
-                })?;
-                if written == 0 {
-                    return Err(HttpProtocolError::Http3Connection {
-                        origin: PeerOrigin::Local,
-                        code: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
-                        message: "HTTP/3 control stream accepted zero bytes during setup"
-                            .to_owned(),
-                    });
+            let mut zero_rtt_config = zero_rtt_config;
+            let map_setup_conn_err = |err: ConnectionError, cfg: Option<&ZeroRttDriverConfig>| {
+                let proto = from_quic_connection_error(err.clone());
+                if let Some(cfg) = cfg
+                    && should_invalidate_zero_rtt_on_error(&err, &proto)
+                {
+                    cfg.store.invalidate(&cfg.key);
                 }
-                offset += written;
+                proto
+            };
+
+            let mut ctrl_send = ControlSendGuard {
+                stream: connection
+                    .open_uni()
+                    .await
+                    .map_err(|err| map_setup_conn_err(err, zero_rtt_config.as_ref()))?,
+                connection: connection.clone(),
+            };
+
+            let mut rejected_during_setup = false;
+            loop {
+                let mut offset = 0usize;
+                let mut rejected = false;
+                while offset < preface.len() {
+                    let chunk = &preface[offset..];
+                    match std::future::poll_fn(|cx| {
+                        Pin::new(&mut ctrl_send.stream).poll_write(cx, chunk)
+                    })
+                    .await
+                    {
+                        Ok(0) => {
+                            return Err(HttpProtocolError::Http3Connection {
+                                origin: PeerOrigin::Local,
+                                code: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
+                                message: "HTTP/3 control stream accepted zero bytes during setup"
+                                    .to_owned(),
+                            });
+                        }
+                        Ok(written) => offset += written,
+                        Err(WriteRejection::ZeroRttRejected) if !rejected_during_setup => {
+                            rejected = true;
+                            break;
+                        }
+                        Err(WriteRejection::ConnectionLost(cause)) => {
+                            return Err(map_setup_conn_err(cause, zero_rtt_config.as_ref()));
+                        }
+                        Err(WriteRejection::Stopped(_)) => {
+                            let close = H3ConnectionClose::closed_critical_stream(
+                                "peer sent STOP_SENDING on client control stream during setup",
+                            );
+                            connection
+                                .close(quic_varint(close.code.value()), close.reason.as_bytes());
+                            return Err(close.into_protocol_error());
+                        }
+                        Err(WriteRejection::ClosedStream | WriteRejection::ZeroRttRejected) => {
+                            return Err(HttpProtocolError::Http3Connection {
+                                origin: PeerOrigin::Local,
+                                code: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
+                                message: "HTTP/3 control stream closed during setup".to_owned(),
+                            });
+                        }
+                    }
+                }
+                if !rejected {
+                    break;
+                }
+                rejected_during_setup = true;
+                if let Some(cfg) = zero_rtt_config.as_mut() {
+                    if let Some((_, accepted)) = cfg.active.take() {
+                        match accepted.await {
+                            Ok(_) => {}
+                            Err(err) => return Err(map_setup_conn_err(err, Some(cfg))),
+                        }
+                    }
+                    if let Err(proto) = verify_h3_alpn(&connection) {
+                        cfg.store.invalidate(&cfg.key);
+                        return Err(proto);
+                    }
+                    cfg.store
+                        .clear_stale_sessions_before(&cfg.key, cfg.conn_gen);
+                } else {
+                    verify_h3_alpn(&connection)?;
+                }
+                let replacement = connection
+                    .open_uni()
+                    .await
+                    .map_err(|err| map_setup_conn_err(err, zero_rtt_config.as_ref()))?;
+                ctrl_send.replace_stream(replacement);
             }
 
+            let ctrl_is_0rtt = ctrl_send.stream.is_0rtt();
             let ctrl_send_stopped = ctrl_send.stream.stopped();
+
+            let (initial_peer_settings, is_active_0rtt, zero_rtt) = match zero_rtt_config {
+                Some(ZeroRttDriverConfig {
+                    store,
+                    key,
+                    conn_gen,
+                    remote_addr,
+                    active: Some((remembered, accepted)),
+                }) => (
+                    remembered,
+                    true,
+                    Some(ZeroRttTracker {
+                        store,
+                        key,
+                        conn_gen,
+                        remote_addr,
+                        phase: ZeroRttPhase::Pending {
+                            remembered,
+                            accepted,
+                            received_settings: None,
+                            ctrl_is_0rtt,
+                        },
+                    }),
+                ),
+                Some(ZeroRttDriverConfig {
+                    store,
+                    key,
+                    conn_gen,
+                    remote_addr,
+                    active: None,
+                }) => (
+                    PeerSettings::default(),
+                    false,
+                    Some(ZeroRttTracker {
+                        store,
+                        key,
+                        conn_gen,
+                        remote_addr,
+                        phase: ZeroRttPhase::OneRtt,
+                    }),
+                ),
+                None => (PeerSettings::default(), false, None),
+            };
+
+            let handshake_ready = OnceLock::new();
+            let handshake_ready_event = SignalEvent::new();
+            if !is_active_0rtt {
+                let _ = handshake_ready.set(Ok(false));
+                handshake_ready_event.signal();
+            }
+
             let shared = Arc::new(SharedState {
                 connection: connection.clone(),
                 admission: Admission::default(),
                 control_sync: ControlSync::default(),
                 sender_count: AtomicUsize::new(1),
                 sender_drop: SignalEvent::new(),
-                peer_settings: parking_lot::Mutex::new(PeerSettings::default()),
+                peer_settings: parking_lot::Mutex::new(initial_peer_settings),
                 local_max_field_section_size: max_field_section_size,
                 goaway_id: AtomicU64::new(NO_GOAWAY_ID),
                 opened_request_streams: AtomicU64::new(0),
+                opened_0rtt_request_streams: AtomicU64::new(0),
                 local_close: OnceLock::new(),
+                handshake_ready,
+                handshake_ready_event,
                 clock,
                 #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
                 active_streams: Arc::new(AtomicUsize::new(0)),
@@ -1156,6 +1557,7 @@ mod native {
                     all_senders_dropped: Box::pin(
                         async move { wait_shared.sender_drop.wait().await },
                     ),
+                    zero_rtt,
                 },
                 shared,
             };
@@ -1216,7 +1618,7 @@ mod native {
             let shared = &self.shared;
             let io = &mut self.io;
             let mut cx = Context::from_waker(Waker::noop());
-            match shared.admission.drive(|| {
+            let cause = match shared.admission.drive(|| {
                 let cause = match io.drain_terminal_peer_uni(shared, &mut cx) {
                     Err(proto_err) => proto_err,
                     Ok(()) => shared.prefer_local_close(fallback),
@@ -1229,7 +1631,9 @@ mod native {
                     code: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
                     message: "HTTP/3 terminal driver finalization returned pending".to_owned(),
                 }),
-            }
+            };
+            shared.resolve_handshake_ready(Err(cause.clone()));
+            cause
         }
 
         /// Close `Admission` with `fallback` (preferring any persisted
@@ -1241,17 +1645,212 @@ mod native {
         ) -> HttpProtocolError {
             let shared = &self.shared;
             let cause = shared.prefer_local_close(fallback);
-            match shared
+            let resolved = match shared
                 .admission
                 .drive(|| (Poll::Ready(cause.clone()), shared.goaway_id()))
             {
                 Poll::Ready(resolved) => resolved,
                 Poll::Pending => cause,
-            }
+            };
+            shared.resolve_handshake_ready(Err(resolved.clone()));
+            resolved
         }
     }
 
     impl H3DriverIo {
+        fn poll_zero_rtt(
+            &mut self,
+            shared: &SharedState,
+            cx: &mut Context<'_>,
+        ) -> Result<(), HttpProtocolError> {
+            loop {
+                let Some(tracker) = self.zero_rtt.as_mut() else {
+                    return Ok(());
+                };
+                match &mut tracker.phase {
+                    ZeroRttPhase::OneRtt
+                    | ZeroRttPhase::AcceptedAwaitingSettings { .. }
+                    | ZeroRttPhase::Resolved => return Ok(()),
+                    ZeroRttPhase::Pending {
+                        remembered,
+                        accepted,
+                        received_settings,
+                        ctrl_is_0rtt,
+                    } => {
+                        let accepted_result = match Pin::new(accepted).poll(cx) {
+                            Poll::Pending => return Ok(()),
+                            Poll::Ready(res) => res,
+                        };
+                        let remembered = *remembered;
+                        let received_settings = *received_settings;
+                        let ctrl_is_0rtt = *ctrl_is_0rtt;
+                        let accepted = match accepted_result {
+                            Ok(accepted) => accepted,
+                            Err(err) => {
+                                let proto = shared.resolve_connection_error(err.clone());
+                                if should_invalidate_zero_rtt_on_error(&err, &proto) {
+                                    tracker.store.invalidate(&tracker.key);
+                                }
+                                shared.resolve_handshake_ready(Err(proto.clone()));
+                                return Err(proto);
+                            }
+                        };
+                        if let Err(close) = check_h3_alpn(&shared.connection) {
+                            tracker.store.invalidate(&tracker.key);
+                            let proto = shared.close_with(close);
+                            shared.resolve_handshake_ready(Err(proto.clone()));
+                            return Err(proto);
+                        }
+                        if accepted {
+                            let early_opened =
+                                shared.opened_0rtt_request_streams.load(Ordering::Acquire);
+                            shared
+                                .opened_request_streams
+                                .fetch_max(early_opened, Ordering::AcqRel);
+                            if let Some(received) = received_settings {
+                                if let Err(close) = PeerSettings::validate_zero_rtt_compatibility(
+                                    remembered, received,
+                                ) {
+                                    tracker.store.invalidate(&tracker.key);
+                                    let proto = shared.close_with(close);
+                                    shared.resolve_handshake_ready(Err(proto.clone()));
+                                    return Err(proto);
+                                }
+                                tracker.store.record_peer_settings(
+                                    &tracker.key,
+                                    tracker.conn_gen,
+                                    received,
+                                    tracker.remote_addr,
+                                );
+                                tracker.phase = ZeroRttPhase::Resolved;
+                                shared.resolve_handshake_ready(Ok(true));
+                            } else {
+                                tracker.phase =
+                                    ZeroRttPhase::AcceptedAwaitingSettings { remembered };
+                            }
+                            return Ok(());
+                        }
+                        // 0-RTT rejected: discard 0-RTT stream count without
+                        // clobbering any 1-RTT request stream opened after
+                        // `Event::Connected`.
+                        shared
+                            .opened_0rtt_request_streams
+                            .store(0, Ordering::Release);
+                        if let Some(received) = received_settings {
+                            *shared.peer_settings.lock() = received;
+                            tracker.store.record_peer_settings(
+                                &tracker.key,
+                                tracker.conn_gen,
+                                received,
+                                tracker.remote_addr,
+                            );
+                        } else {
+                            *shared.peer_settings.lock() = PeerSettings::default();
+                            tracker
+                                .store
+                                .clear_stale_sessions_before(&tracker.key, tracker.conn_gen);
+                        }
+                        if !ctrl_is_0rtt {
+                            // QUIC rejected 0-RTT before `open_uni()` ran in
+                            // `new_with_zero_rtt`, so `_ctrl_send` is already a
+                            // valid 1-RTT control stream; do not open a second
+                            // one or close the existing stream (RFC 9114 §6.2.1).
+                            tracker.phase = ZeroRttPhase::Resolved;
+                            shared.resolve_handshake_ready(Ok(false));
+                            return Ok(());
+                        }
+                        // RFC 8470 §4 / RFC 9114 §6.2.1: 0-RTT streams were
+                        // discarded by QUIC; reopen the client control stream
+                        // on 1-RTT before allowing 1-RTT request retries.
+                        tracker.phase = ZeroRttPhase::ReopeningControl(
+                            ControlReopenStage::Opening(shared.connection.open_uni()),
+                        );
+                        // Immediately poll `open_uni` in this turn.
+                    }
+                    ZeroRttPhase::ReopeningControl(stage) => match stage {
+                        ControlReopenStage::Opening(open_uni) => {
+                            match Pin::new(open_uni).poll(cx) {
+                                Poll::Pending => return Ok(()),
+                                Poll::Ready(Ok(stream)) => {
+                                    let preface = LocalSettings {
+                                        max_field_section_size: shared.local_max_field_section_size,
+                                    }
+                                    .encode_control_stream_preface();
+                                    *stage = ControlReopenStage::Writing {
+                                        stream,
+                                        preface,
+                                        offset: 0,
+                                    };
+                                }
+                                Poll::Ready(Err(err)) => {
+                                    let proto = shared.resolve_connection_error(err);
+                                    shared.resolve_handshake_ready(Err(proto.clone()));
+                                    return Err(proto);
+                                }
+                            }
+                        }
+                        ControlReopenStage::Writing {
+                            stream,
+                            preface,
+                            offset,
+                        } => {
+                            while *offset < preface.len() {
+                                let chunk = &preface[*offset..];
+                                match Pin::new(&mut *stream).poll_write(cx, chunk) {
+                                    Poll::Pending => return Ok(()),
+                                    Poll::Ready(Ok(0)) => {
+                                        let proto = shared.close_with(H3ConnectionClose::new(
+                                            H3ErrorCode::H3_INTERNAL_ERROR,
+                                            "HTTP/3 1-RTT control stream accepted zero bytes after 0-RTT rejection",
+                                        ));
+                                        shared.resolve_handshake_ready(Err(proto.clone()));
+                                        return Err(proto);
+                                    }
+                                    Poll::Ready(Ok(n)) => *offset += n,
+                                    Poll::Ready(Err(WriteRejection::ConnectionLost(cause))) => {
+                                        let proto = shared.resolve_connection_error(cause);
+                                        shared.resolve_handshake_ready(Err(proto.clone()));
+                                        return Err(proto);
+                                    }
+                                    Poll::Ready(Err(WriteRejection::Stopped(_))) => {
+                                        let proto = shared.close_with(
+                                            H3ConnectionClose::closed_critical_stream(
+                                                "peer stopped 1-RTT HTTP/3 control stream during 0-RTT recovery",
+                                            ),
+                                        );
+                                        shared.resolve_handshake_ready(Err(proto.clone()));
+                                        return Err(proto);
+                                    }
+                                    Poll::Ready(Err(
+                                        WriteRejection::ClosedStream
+                                        | WriteRejection::ZeroRttRejected,
+                                    )) => {
+                                        let proto = shared.close_with(H3ConnectionClose::new(
+                                            H3ErrorCode::H3_INTERNAL_ERROR,
+                                            "HTTP/3 1-RTT control stream closed during 0-RTT recovery",
+                                        ));
+                                        shared.resolve_handshake_ready(Err(proto.clone()));
+                                        return Err(proto);
+                                    }
+                                }
+                            }
+                            let ZeroRttPhase::ReopeningControl(ControlReopenStage::Writing {
+                                stream,
+                                ..
+                            }) = std::mem::replace(&mut tracker.phase, ZeroRttPhase::Resolved)
+                            else {
+                                unreachable!("just matched ReopeningControl::Writing")
+                            };
+                            self._ctrl_send.replace_stream(stream);
+                            self.ctrl_send_stopped = self._ctrl_send.stream.stopped();
+                            shared.resolve_handshake_ready(Ok(false));
+                            return Ok(());
+                        }
+                    },
+                }
+            }
+        }
+
         fn drain_peer_uni(
             &mut self,
             shared: &SharedState,
@@ -1272,6 +1871,7 @@ mod native {
             status.combine(poll_critical_uni_stream(
                 cx,
                 shared,
+                &mut self.zero_rtt,
                 &mut self.peer_control,
                 connection_lost,
                 &mut ctrl_budget,
@@ -1331,6 +1931,7 @@ mod native {
             status.combine(poll_critical_uni_stream(
                 cx,
                 shared,
+                &mut self.zero_rtt,
                 &mut self.peer_control,
                 connection_lost,
                 &mut budget,
@@ -1338,6 +1939,7 @@ mod native {
             status.combine(poll_critical_uni_stream(
                 cx,
                 shared,
+                &mut self.zero_rtt,
                 &mut self.peer_qpack_encoder,
                 connection_lost,
                 &mut budget,
@@ -1345,6 +1947,7 @@ mod native {
             status.combine(poll_critical_uni_stream(
                 cx,
                 shared,
+                &mut self.zero_rtt,
                 &mut self.peer_qpack_decoder,
                 connection_lost,
                 &mut budget,
@@ -1364,6 +1967,15 @@ mod native {
         fn poll_inner(&mut self, shared: &SharedState, cx: &mut Context<'_>) -> DriverPoll {
             let mut connection_lost: Option<ConnectionError> = None;
 
+            // 0. Advance 0-RTT confirmation, ALPN check, and 1-RTT control
+            //    stream recovery BEFORE polling `drain_peer_uni` and
+            //    `ctrl_send_stopped` so a rejected 0-RTT control stream is
+            //    reopened instead of misclassified as `H3_CLOSED_CRITICAL_STREAM`
+            //    and incoming peer `SETTINGS` see the resolved 0-RTT outcome.
+            if let Err(err) = self.poll_zero_rtt(shared, cx) {
+                return DriverPoll::Closed(err);
+            }
+
             // 1. Accept and drain peer unidirectional streams (control + QPACK)
             //    BEFORE returning on ConnectionLost so a GOAWAY frame coalesced
             //    with or sent right before CONNECTION_CLOSE is always observed
@@ -1375,7 +1987,10 @@ mod native {
                 MAX_DRIVER_STEPS_PER_POLL,
             ) {
                 Ok(status) => status,
-                Err(err) => return DriverPoll::Closed(err),
+                Err(err) => {
+                    shared.resolve_handshake_ready(Err(err.clone()));
+                    return DriverPoll::Closed(err);
+                }
             };
 
             if let Some(err) = connection_lost {
@@ -1384,9 +1999,12 @@ mod native {
                 // coalesced GOAWAY + CONNECTION_CLOSE arrived between Step 4's
                 // control-stream poll and QPACK-stream poll.
                 if let Err(proto_err) = self.drain_terminal_peer_uni(shared, cx) {
+                    shared.resolve_handshake_ready(Err(proto_err.clone()));
                     return DriverPoll::Closed(proto_err);
                 }
-                return DriverPoll::Closed(shared.resolve_connection_error(err));
+                let cause = shared.resolve_connection_error(err);
+                shared.resolve_handshake_ready(Err(cause.clone()));
+                return DriverPoll::Closed(cause);
             }
 
             // 2. Outgoing client control stream must never be stopped by peer (RFC 9114 §6.2.1).
@@ -1394,28 +2012,49 @@ mod native {
             //# The
             //# sender MUST NOT close the control stream, and the receiver MUST NOT
             //# request that the sender close the control stream.
-            if let Poll::Ready(stopped) = Pin::new(&mut self.ctrl_send_stopped).poll(cx) {
-                // Re-drain peer uni streams (bounded) to close any TOCTOU window
-                // where a coalesced GOAWAY + CONNECTION_CLOSE arrived after step 1.
-                if let Err(err) = self.drain_terminal_peer_uni(shared, cx) {
-                    return DriverPoll::Closed(err);
-                }
-                return DriverPoll::Closed(match stopped {
-                    Ok(Some(_)) | Ok(None) => {
-                        shared.close_with(H3ConnectionClose::closed_critical_stream(
-                            "peer stopped client HTTP/3 control stream",
-                        ))
+            if !self
+                .zero_rtt
+                .as_ref()
+                .is_some_and(ZeroRttTracker::is_reopening_control)
+                && let Poll::Ready(stopped) = Pin::new(&mut self.ctrl_send_stopped).poll(cx)
+            {
+                match stopped {
+                    Err(StoppedRejection::ZeroRttRejected) => {
+                        // The 0-RTT control stream was rejected by QUIC; `poll_zero_rtt`
+                        // replaces it on 1-RTT without closing the connection.
                     }
-                    Err(err) => shared.resolve_connection_error(err),
-                });
+                    Ok(Some(_)) | Ok(None) => {
+                        // Re-drain peer uni streams (bounded) to close any TOCTOU window
+                        // where a coalesced GOAWAY + CONNECTION_CLOSE arrived after step 1.
+                        if let Err(err) = self.drain_terminal_peer_uni(shared, cx) {
+                            shared.resolve_handshake_ready(Err(err.clone()));
+                            return DriverPoll::Closed(err);
+                        }
+                        let cause = shared.close_with(H3ConnectionClose::closed_critical_stream(
+                            "peer stopped client HTTP/3 control stream",
+                        ));
+                        shared.resolve_handshake_ready(Err(cause.clone()));
+                        return DriverPoll::Closed(cause);
+                    }
+                    Err(StoppedRejection::ConnectionLost(err)) => {
+                        if let Err(proto_err) = self.drain_terminal_peer_uni(shared, cx) {
+                            shared.resolve_handshake_ready(Err(proto_err.clone()));
+                            return DriverPoll::Closed(proto_err);
+                        }
+                        let cause = shared.resolve_connection_error(err);
+                        shared.resolve_handshake_ready(Err(cause.clone()));
+                        return DriverPoll::Closed(cause);
+                    }
+                }
             }
 
             // 3. Server-initiated bidirectional streams are forbidden for clients (RFC 9114 §6.1).
             if let Poll::Ready(incoming) = self.incoming_bidi.poll_accept(cx) {
                 if let Err(err) = self.drain_terminal_peer_uni(shared, cx) {
+                    shared.resolve_handshake_ready(Err(err.clone()));
                     return DriverPoll::Closed(err);
                 }
-                return DriverPoll::Closed(match incoming {
+                let cause = match incoming {
                     Ok(_) => {
                         //= references/rfc/rfc9114.txt#section-6.1
                         //# Clients MUST treat
@@ -1427,15 +2066,20 @@ mod native {
                         ))
                     }
                     Err(err) => shared.resolve_connection_error(err),
-                });
+                };
+                shared.resolve_handshake_ready(Err(cause.clone()));
+                return DriverPoll::Closed(cause);
             }
 
             // 4. Observe QUIC connection closure (idle timeout, peer close, reset).
             if let Poll::Ready(err) = Pin::new(&mut self.connection_closed).poll(cx) {
                 if let Err(proto_err) = self.drain_terminal_peer_uni(shared, cx) {
+                    shared.resolve_handshake_ready(Err(proto_err.clone()));
                     return DriverPoll::Closed(proto_err);
                 }
-                return DriverPoll::Closed(shared.resolve_connection_error(err));
+                let cause = shared.resolve_connection_error(err);
+                shared.resolve_handshake_ready(Err(cause.clone()));
+                return DriverPoll::Closed(cause);
             }
 
             // 5. When the pool and every active upload/response drop their
@@ -1448,18 +2092,21 @@ mod native {
                 && self.all_senders_dropped.as_mut().poll(cx).is_ready()
             {
                 if let Err(proto_err) = self.drain_terminal_peer_uni(shared, cx) {
+                    shared.resolve_handshake_ready(Err(proto_err.clone()));
                     return DriverPoll::Closed(proto_err);
                 }
-                if let Some(local) = shared.local_close.get() {
-                    return DriverPoll::Closed(local.clone());
-                }
-                if let Some(reason) = shared.connection.close_reason() {
-                    return DriverPoll::Closed(shared.resolve_connection_error(reason));
-                }
-                return DriverPoll::Closed(shared.close_with(H3ConnectionClose::new(
-                    H3ErrorCode::H3_NO_ERROR,
-                    "HTTP/3 connection closed cleanly",
-                )));
+                let cause = if let Some(local) = shared.local_close.get() {
+                    local.clone()
+                } else if let Some(reason) = shared.connection.close_reason() {
+                    shared.resolve_connection_error(reason)
+                } else {
+                    shared.close_with(H3ConnectionClose::new(
+                        H3ErrorCode::H3_NO_ERROR,
+                        "HTTP/3 connection closed cleanly",
+                    ))
+                };
+                shared.resolve_handshake_ready(Err(cause.clone()));
+                return DriverPoll::Closed(cause);
             }
 
             DriverPoll::Pending(uni_status)
@@ -1519,6 +2166,7 @@ mod native {
                             Ok(UniStreamDecision::Control) => {
                                 attach_critical_uni_stream(
                                     shared,
+                                    &mut self.zero_rtt,
                                     &mut self.peer_control,
                                     recv,
                                     ControlStreamState::new(),
@@ -1528,6 +2176,7 @@ mod native {
                             Ok(UniStreamDecision::QpackEncoder) => {
                                 attach_critical_uni_stream(
                                     shared,
+                                    &mut self.zero_rtt,
                                     &mut self.peer_qpack_encoder,
                                     recv,
                                     EncoderStreamValidator::default(),
@@ -1537,6 +2186,7 @@ mod native {
                             Ok(UniStreamDecision::QpackDecoder) => {
                                 attach_critical_uni_stream(
                                     shared,
+                                    &mut self.zero_rtt,
                                     &mut self.peer_qpack_decoder,
                                     recv,
                                     DecoderStreamValidator::default(),
@@ -1553,13 +2203,23 @@ mod native {
 
     impl Drop for H3ClientDriver {
         fn drop(&mut self) {
+            self.shared.resolve_handshake_ready(Err(self
+                .shared
+                .local_close
+                .get()
+                .cloned()
+                .unwrap_or_else(crate::h3_transport::lifecycle::driver_lost)));
             self.shared.control_sync.finish();
         }
     }
 
     trait CriticalUniStream {
-        fn on_chunk(&mut self, shared: &SharedState, bytes: Bytes)
-        -> Result<(), HttpProtocolError>;
+        fn on_chunk(
+            &mut self,
+            shared: &SharedState,
+            zero_rtt: &mut Option<ZeroRttTracker>,
+            bytes: Bytes,
+        ) -> Result<(), HttpProtocolError>;
         fn on_eof(&self) -> H3ConnectionClose;
     }
 
@@ -1567,9 +2227,10 @@ mod native {
         fn on_chunk(
             &mut self,
             shared: &SharedState,
+            zero_rtt: &mut Option<ZeroRttTracker>,
             bytes: Bytes,
         ) -> Result<(), HttpProtocolError> {
-            apply_control_bytes(shared, self, bytes)
+            apply_control_bytes(shared, zero_rtt, self, bytes)
         }
 
         fn on_eof(&self) -> H3ConnectionClose {
@@ -1581,6 +2242,7 @@ mod native {
         fn on_chunk(
             &mut self,
             shared: &SharedState,
+            _zero_rtt: &mut Option<ZeroRttTracker>,
             bytes: Bytes,
         ) -> Result<(), HttpProtocolError> {
             self.feed(&bytes).map_err(|close| shared.close_with(close))
@@ -1595,9 +2257,10 @@ mod native {
         fn on_chunk(
             &mut self,
             shared: &SharedState,
+            _zero_rtt: &mut Option<ZeroRttTracker>,
             bytes: Bytes,
         ) -> Result<(), HttpProtocolError> {
-            let opened = shared.opened_request_streams.load(Ordering::Acquire);
+            let opened = shared.opened_request_streams_total();
             self.feed_with_opened_streams(&bytes, opened)
                 .map_err(|close| shared.close_with(close))
         }
@@ -1616,13 +2279,14 @@ mod native {
 
     fn attach_critical_uni_stream<S: CriticalUniStream>(
         shared: &SharedState,
+        zero_rtt: &mut Option<ZeroRttTracker>,
         slot: &mut Option<(QuicRecvStream, S)>,
         recv: QuicRecvStream,
         mut state: S,
         initial_bytes: Bytes,
     ) -> Result<(), HttpProtocolError> {
         if !initial_bytes.is_empty() {
-            state.on_chunk(shared, initial_bytes)?;
+            state.on_chunk(shared, zero_rtt, initial_bytes)?;
         }
         *slot = Some((recv, state));
         Ok(())
@@ -1631,6 +2295,7 @@ mod native {
     fn poll_critical_uni_stream<S: CriticalUniStream>(
         cx: &mut Context<'_>,
         shared: &SharedState,
+        zero_rtt: &mut Option<ZeroRttTracker>,
         slot: &mut Option<(QuicRecvStream, S)>,
         connection_lost: &mut Option<ConnectionError>,
         budget: &mut usize,
@@ -1650,7 +2315,7 @@ mod native {
                 Poll::Pending => return Ok(DrainStatus::Quiescent),
                 Poll::Ready(Ok(Some(chunk))) => {
                     *budget = budget.saturating_sub(1);
-                    state.on_chunk(shared, chunk.bytes)?;
+                    state.on_chunk(shared, zero_rtt, chunk.bytes)?;
                 }
                 Poll::Ready(Ok(None)) | Poll::Ready(Err(ReadRejection::Reset(_))) => {
                     return Err(shared.close_with(state.on_eof()));
@@ -1666,6 +2331,7 @@ mod native {
 
     fn apply_control_bytes(
         shared: &SharedState,
+        zero_rtt: &mut Option<ZeroRttTracker>,
         state: &mut ControlStreamState,
         bytes: Bytes,
     ) -> Result<(), HttpProtocolError> {
@@ -1676,7 +2342,11 @@ mod native {
         for event in events {
             match event {
                 ControlEvent::Settings(settings) => {
-                    *shared.peer_settings.lock() = settings;
+                    if let Some(tracker) = zero_rtt.as_mut() {
+                        tracker.on_peer_settings(shared, settings)?;
+                    } else {
+                        *shared.peer_settings.lock() = settings;
+                    }
                     #[cfg(all(
                         test,
                         any(feature = "tokio", feature = "smol", feature = "compio")
@@ -1701,12 +2371,14 @@ mod native {
                     "HTTP/3 critical unidirectional stream read failed: reset ({code})"
                 ),
             },
-            ReadRejection::ClosedStream => HttpProtocolError::Http3Connection {
-                origin: PeerOrigin::Local,
-                code: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
-                message: "HTTP/3 critical unidirectional stream read failed: closed stream"
-                    .to_owned(),
-            },
+            ReadRejection::ClosedStream | ReadRejection::ZeroRttRejected => {
+                HttpProtocolError::Http3Connection {
+                    origin: PeerOrigin::Local,
+                    code: Some(H3ErrorCode::H3_INTERNAL_ERROR.value()),
+                    message: "HTTP/3 critical unidirectional stream read failed: closed stream"
+                        .to_owned(),
+                }
+            }
         }
     }
 

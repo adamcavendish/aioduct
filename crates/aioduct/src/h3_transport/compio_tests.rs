@@ -208,6 +208,7 @@ fn compio_shared_endpoints_bind_eagerly_and_attach_lazily_without_ambient_runtim
             false,
             None,
             None,
+            false,
         );
         assert!(matches!(
             invalid_if,
@@ -353,6 +354,8 @@ fn compio_h3_multiplexed_get_and_non_send_streaming_post_with_trailers() {
                 server_name: "localhost",
                 is_current: || true,
                 deadline: DispatchDeadline::none(),
+                zero_rtt_key: None,
+                allow_zero_rtt: false,
             },
             false,
             None,
@@ -613,6 +616,9 @@ fn compio_h3_non_send_body_goaway_recovery_parked_revocation_and_version_fallbac
                     "expected ProvenUnprocessed, got {error:?}"
                 );
             }
+            H3SendOutcome::ZeroRttRejected => {
+                panic!("unexpected 0-RTT rejection on 1-RTT connection");
+            }
         }
         drop(pooled1);
 
@@ -794,6 +800,8 @@ fn compio_exclusive_endpoint_deterministic_port_release_and_exclusive_dial() {
                 server_name: "localhost",
                 is_current: || true,
                 deadline: DispatchDeadline::none(),
+                zero_rtt_key: None,
+                allow_zero_rtt: false,
             },
             false,
             None,
@@ -868,6 +876,7 @@ fn compio_custom_udp_socket_factory_supports_shared_and_exclusive_endpoints() {
             false,
             None,
             Some(Arc::clone(&factory) as Arc<dyn H3UdpSocketFactory>),
+            false,
         );
         assert!(matches!(rejected, Err(AioductError::Unsupported(_))));
     }
@@ -913,6 +922,7 @@ fn compio_custom_udp_socket_factory_supports_shared_and_exclusive_endpoints() {
         false,
         None,
         Some(Arc::clone(&factory) as Arc<dyn H3UdpSocketFactory>),
+        false,
     )
     .unwrap();
     assert_eq!(factory.shared_binds.load(Ordering::SeqCst), 1);
@@ -924,6 +934,7 @@ fn compio_custom_udp_socket_factory_supports_shared_and_exclusive_endpoints() {
         true,
         None,
         Some(Arc::clone(&factory) as Arc<dyn H3UdpSocketFactory>),
+        false,
     )
     .unwrap();
     assert_eq!(factory.exclusive_binds.load(Ordering::SeqCst), 0);
@@ -954,6 +965,8 @@ fn compio_custom_udp_socket_factory_supports_shared_and_exclusive_endpoints() {
                     server_name: "localhost",
                     is_current: || true,
                     deadline: DispatchDeadline::none(),
+                    zero_rtt_key: None,
+                    allow_zero_rtt: false,
                 },
                 false,
                 None,
@@ -1171,6 +1184,8 @@ fn compio_managed_member_dial_uses_race_quic_local_and_serves_request() {
                 server_name: "localhost",
                 is_current: || true,
                 deadline: DispatchDeadline::none(),
+                zero_rtt_key: None,
+                allow_zero_rtt: false,
             },
             false,
             None,

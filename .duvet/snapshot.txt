@@ -2226,6 +2226,19 @@ SPECIFICATION: references/rfc/rfc8467.txt
     TEXT[!SHOULD,implementation,test]:    (1)  Clients SHOULD pad queries to the closest multiple of 128
     TEXT[!SHOULD,implementation,test]:         octets.
 
+SPECIFICATION: references/rfc/rfc8470.txt
+  SECTION: [The Early-Data Header Field](#section-5.1)
+    TEXT[!MUST,implementation,test]:    An intermediary MUST NOT remove this header field if it is present in
+    TEXT[!MUST,implementation,test]:    a request.  Early-Data MUST NOT appear in a Connection header field.
+
+  SECTION: [The 425 (Too Early) Status Code](#section-5.2)
+    TEXT[!MUST,implementation,test]:    A 425 (Too Early) status code indicates that the server is unwilling
+    TEXT[!MUST,implementation,test]:    to risk processing a request that might be replayed.
+    TEXT[!MUST,implementation,test]:    User agents that send a request in early data are expected to retry
+    TEXT[!MUST,implementation,test]:    the request when receiving a 425 (Too Early) response status code.  A
+    TEXT[!MUST,implementation,test]:    user agent SHOULD retry automatically, but any retries MUST NOT be
+    TEXT[!MUST,implementation,test]:    sent in early data.
+
 SPECIFICATION: references/rfc/rfc8484.txt
   SECTION: [Selection of DoH Server](#section-3)
     TEXT[!MUST,implementation,test]:    A DoH client MUST NOT use a different URI simply because it was
@@ -2375,6 +2388,12 @@ SPECIFICATION: references/rfc/rfc9000.txt
     TEXT[implementation,test]:       to the cryptographic handshake that is used.
 
 SPECIFICATION: references/rfc/rfc9001.txt
+  SECTION: [0-RTT](#section-4.6)
+    TEXT[!MUST,implementation,test]:    To ensure that the same information is available to both endpoints,
+    TEXT[!MUST,implementation,test]:    all information used to establish 0-RTT comes from the same
+    TEXT[!MUST,implementation,test]:    connection.  Endpoints cannot selectively disregard information that
+    TEXT[!MUST,implementation,test]:    might alter the sending or processing of 0-RTT.
+
   SECTION: [TLS Errors](#section-4.8)
     TEXT[implementation,test]:    A TLS alert is converted into a QUIC connection error.  The
     TEXT[implementation,test]:    AlertDescription value is added to 0x0100 to produce a QUIC error
@@ -3818,6 +3837,21 @@ SPECIFICATION: references/rfc/rfc9114.txt
     TEXT[!MUST,implementation,test]:    their receipt MUST be treated as a connection error of type
     TEXT[!MUST,implementation,test]:    H3_SETTINGS_ERROR.
 
+  SECTION: [Initialization](#section-7.2.4.2)
+    TEXT[implementation]:    A server MAY accept 0-RTT and subsequently provide different settings
+    TEXT[implementation]:    in its SETTINGS frame.  If 0-RTT data is accepted by the server, its
+    TEXT[implementation]:    SETTINGS frame MUST NOT reduce any limits or alter any values that
+    TEXT[implementation]:    might be violated by the client with its 0-RTT data.  The server MUST
+    TEXT[implementation]:    include all settings that differ from their default values.
+    TEXT[!MUST,implementation,test]: If a
+    TEXT[!MUST,implementation,test]:    server accepts 0-RTT but then sends settings that are not compatible
+    TEXT[!MUST,implementation,test]:    with the previously specified settings, this MUST be treated as a
+    TEXT[!MUST,implementation,test]:    connection error of type H3_SETTINGS_ERROR.  If a server accepts
+    TEXT[!MUST,implementation,test]:    0-RTT but then sends a SETTINGS frame that omits a setting value that
+    TEXT[!MUST,implementation,test]:    the client understands (apart from reserved setting identifiers) that
+    TEXT[!MUST,implementation,test]:    was previously specified to have a non-default value, this MUST be
+    TEXT[!MUST,implementation,test]:    treated as a connection error of type H3_SETTINGS_ERROR.
+
   SECTION: [PUSH_PROMISE](#section-7.2.5)
     TEXT[!MUST,implementation,test]:    If a PUSH_PROMISE frame is received on the control stream, the client
     TEXT[!MUST,implementation,test]:    MUST respond with a connection error of type H3_FRAME_UNEXPECTED.
@@ -3834,6 +3868,18 @@ SPECIFICATION: references/rfc/rfc9114.txt
     TEXT[!MUST,implementation,test]:    regardless of the error code; for example, see Section 4.1.
 
 SPECIFICATION: references/rfc/rfc9204.txt
+  SECTION: [Maximum Dynamic Table Capacity](#section-3.2.3)
+    TEXT[implementation]:    For clients using 0-RTT data in HTTP/3, the server's maximum table
+    TEXT[implementation]:    capacity is the remembered value of the setting or zero if the value
+    TEXT[implementation]:    was not previously sent.  When the client's 0-RTT value of the
+    TEXT[implementation]:    SETTING is zero, the server MAY set it to a non-zero value in its
+    TEXT[implementation]:    SETTINGS frame.
+    TEXT[!MUST,implementation,test]: If the remembered value is non-zero, the server MUST
+    TEXT[!MUST,implementation,test]:    send the same non-zero value in its SETTINGS frame.  If it specifies
+    TEXT[!MUST,implementation,test]:    any other value, or omits SETTINGS_QPACK_MAX_TABLE_CAPACITY from
+    TEXT[!MUST,implementation,test]:    SETTINGS, the encoder must treat this as a connection error of type
+    TEXT[!MUST,implementation,test]:    QPACK_DECODER_STREAM_ERROR.
+
   SECTION: [Set Dynamic Table Capacity](#section-4.3.1)
     TEXT[!MUST,implementation,test]: The decoder MUST treat a new dynamic table capacity
     TEXT[!MUST,implementation,test]:    value that exceeds this limit as a connection error of type

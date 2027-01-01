@@ -177,6 +177,27 @@ impl ExchangeBudget {
         Ok(self.lease())
     }
 
+    /// Reserve a replacement stream permit on an unpublished private 0-RTT
+    /// connection after QUIC rejects early data and recycles stream IDs.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) fn reserve_zero_rtt_retry(
+        self: &Arc<Self>,
+    ) -> Result<ActiveStreamPermit, ExchangeUnavailable> {
+        let mut state = self.state.lock();
+        if !state.accepting {
+            return Err(ExchangeUnavailable::Ineligible);
+        }
+        if state.charged >= self.limit.get() {
+            return Err(ExchangeUnavailable::Full);
+        }
+        if let Some(load) = &state.member_load {
+            load.add(1);
+        }
+        state.charged += 1;
+        state.live += 1;
+        Ok(self.lease())
+    }
+
     fn lease(self: &Arc<Self>) -> ActiveStreamPermit {
         #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
         if self.protocol == http::Version::HTTP_3 {
@@ -462,6 +483,7 @@ impl H3Lease {
     const OPENED: u8 = 1;
     const UPLOAD_FINISHED: u8 = 2;
     const RESPONSE_FINISHED: u8 = 4;
+    const ZERO_RTT_REFUNDED: u8 = 8;
 
     /// The FIFO owns the only reference until claim. Return the unopened
     /// credit under the scheduler lock and defer notifications until drop.
@@ -489,6 +511,22 @@ impl H3Lease {
         self.state
             .fetch_or(Self::RESPONSE_FINISHED, Ordering::Release);
     }
+
+    /// Synchronously refund this lease's exchange slot as [`Release::Reusable`]
+    /// once QUIC rejects 0-RTT early data and recycles stream IDs.
+    ///
+    /// Performing the refund immediately (idempotently via [`Self::ZERO_RTT_REFUNDED`])
+    /// guarantees that a same-connection 1-RTT retry under `max_in_flight == 1`
+    /// never races against a still-cancelling upload task dropping its `Arc<H3Lease>`.
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) fn zero_rtt_rejected(&self) {
+        let prev = self
+            .state
+            .fetch_or(Self::ZERO_RTT_REFUNDED, Ordering::AcqRel);
+        if prev & Self::ZERO_RTT_REFUNDED == 0 {
+            self.budget.finish(Release::Reusable);
+        }
+    }
 }
 
 #[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz"))]
@@ -499,8 +537,13 @@ impl Drop for H3Lease {
             return;
         }
         // The pinned transport supplies no per-stream protocol retirement
-        // receipt. Preserve the scalar charge on this connection generation.
+        // receipt. Preserve the scalar charge on this connection generation,
+        // unless the stream never opened or QUIC rejected 0-RTT and already
+        // refunded the slot synchronously.
         let state = self.state.load(Ordering::Acquire);
+        if state & Self::ZERO_RTT_REFUNDED != 0 {
+            return;
+        }
         let release = if state & Self::OPENED == 0 {
             Release::Reusable
         } else if state == (Self::OPENED | Self::UPLOAD_FINISHED | Self::RESPONSE_FINISHED) {
