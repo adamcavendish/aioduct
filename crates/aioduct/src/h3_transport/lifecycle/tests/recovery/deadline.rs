@@ -1,5 +1,5 @@
 use super::*;
-use crate::{SseEvent, TokioClient};
+use crate::SseEvent;
 use futures_util::future::join;
 
 #[derive(Clone, Copy)]
@@ -69,18 +69,18 @@ impl Budget {
 
 #[tokio::test]
 async fn expired_request_does_not_open_another_h3_stream_after_refusal() {
-    within::<TokioRuntime, _>(Box::pin(expired_refusal(false, Budget::Total, true))).await;
+    within::<DevPollRuntime, _>(Box::pin(expired_refusal(false, Budget::Total, true))).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_waiting_for_peer_credit_does_not_open_a_stream_after_deadline() {
-    within::<TokioRuntime, _>(Box::pin(expired_refusal(true, Budget::Total, false))).await;
+    within::<DevPollRuntime, _>(Box::pin(expired_refusal(true, Budget::Total, false))).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_first_byte_budget_stops_refusal_recovery_before_and_during_open() {
     for during_open in [false, true] {
-        within::<TokioRuntime, _>(Box::pin(expired_refusal(
+        within::<DevPollRuntime, _>(Box::pin(expired_refusal(
             during_open,
             Budget::FirstByte,
             false,
@@ -90,9 +90,9 @@ async fn expired_first_byte_budget_stops_refusal_recovery_before_and_during_open
 }
 
 async fn expired_refusal(during_open: bool, phase: Budget, can_pause: bool) {
-    let server = endpoint::<TokioRuntime>(16, if during_open { 2 } else { 4 });
+    let server = endpoint::<DevPollRuntime>(16, if during_open { 2 } else { 4 });
     let origin = format!("https://{}", server.local_addr().unwrap());
-    let client = TokioClient::builder()
+    let client = TestClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
@@ -208,13 +208,13 @@ async fn expired_refusal(during_open: bool, phase: Budget, can_pause: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn expired_request_does_not_redial_after_h3_goaway() {
-    within::<TokioRuntime, _>(Box::pin(goaway_deadline::<
-        TokioRuntime,
-        crate::runtime::tokio_rt::TcpConnector,
-    >(false, Budget::Total, false)))
+    within::<DevPollRuntime, _>(Box::pin(
+        goaway_deadline::<DevPollRuntime, DevTcpConnector>(false, Budget::Total, false),
+    ))
     .await;
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn recovery_dns_ready_after_deadline_does_not_start_quic() {
     within::<TokioRuntime, _>(Box::pin(goaway_deadline::<
@@ -227,7 +227,7 @@ async fn recovery_dns_ready_after_deadline_does_not_start_quic() {
 #[cfg(feature = "smol")]
 #[tokio::test]
 async fn smol_recovery_dns_ready_after_deadline_does_not_start_quic() {
-    within::<TokioRuntime, _>(Box::pin(goaway_deadline::<
+    within::<DevPollRuntime, _>(Box::pin(goaway_deadline::<
         crate::runtime::SmolRuntime,
         crate::runtime::smol_rt::TcpConnector,
     >(true, Budget::Total, false)))
@@ -237,20 +237,22 @@ async fn smol_recovery_dns_ready_after_deadline_does_not_start_quic() {
 #[tokio::test]
 async fn expired_first_byte_budget_stops_goaway_recovery_before_and_during_dns() {
     for during_dns in [false, true] {
-        within::<TokioRuntime, _>(Box::pin(goaway_deadline::<
-            TokioRuntime,
-            crate::runtime::tokio_rt::TcpConnector,
-        >(during_dns, Budget::FirstByte, true)))
+        within::<DevPollRuntime, _>(Box::pin(
+            goaway_deadline::<DevPollRuntime, DevTcpConnector>(during_dns, Budget::FirstByte, true),
+        ))
         .await;
     }
 }
 
 #[tokio::test]
 async fn parked_recovery_dns_reports_the_earlier_connect_timeout() {
-    within::<TokioRuntime, _>(Box::pin(goaway_deadline::<
-        TokioRuntime,
-        crate::runtime::tokio_rt::TcpConnector,
-    >(true, Budget::ConnectBeforeFirstByte, true)))
+    within::<DevPollRuntime, _>(Box::pin(
+        goaway_deadline::<DevPollRuntime, DevTcpConnector>(
+            true,
+            Budget::ConnectBeforeFirstByte,
+            true,
+        ),
+    ))
     .await;
 }
 
@@ -269,7 +271,7 @@ async fn goaway_deadline<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
     phase: Budget,
     can_pause: bool,
 ) {
-    let server = endpoint::<TokioRuntime>(16, 1);
+    let server = endpoint::<DevPollRuntime>(16, 1);
     let addr = server.local_addr().unwrap();
     let lookups = Arc::new(AtomicUsize::new(0));
     let calls = lookups.clone();
@@ -355,16 +357,16 @@ async fn goaway_deadline<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
 #[tokio::test]
 async fn replacement_dial_does_not_start_a_second_address_after_deadline() {
     for connect_first in [false, true] {
-        within::<TokioRuntime, _>(Box::pin(parked_replacement_dial(connect_first))).await;
+        within::<DevPollRuntime, _>(Box::pin(parked_replacement_dial(connect_first))).await;
     }
 }
 
 async fn parked_replacement_dial(connect_first: bool) {
-    let server = endpoint::<TokioRuntime>(16, 1);
+    let server = endpoint::<DevPollRuntime>(16, 1);
     let addr = server.local_addr().unwrap();
     let second = UdpSocket::bind("127.0.0.1:0").unwrap();
     let origin = format!("https://localhost:{}", addr.port());
-    let client = TokioClient::builder()
+    let client = TestClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
@@ -430,13 +432,13 @@ async fn parked_replacement_dial(connect_first: bool) {
 #[tokio::test]
 async fn deadline_covers_reconstructed_requests_and_their_async_signer() {
     for (pooled, during_signing) in [(false, false), (true, false), (false, true), (true, true)] {
-        within::<TokioRuntime, _>(Box::pin(refused_buffered_post(pooled, during_signing))).await;
+        within::<DevPollRuntime, _>(Box::pin(refused_buffered_post(pooled, during_signing))).await;
     }
 }
 
 async fn refused_buffered_post(pooled: bool, during_signing: bool) {
     use crate::{MessageSignatureBase, MessageSignatureComponent, MessageSignatureConfig};
-    let server = endpoint::<TokioRuntime>(16, 4);
+    let server = endpoint::<DevPollRuntime>(16, 4);
     let addr = server.local_addr().unwrap();
     let origin = format!("https://{addr}");
     let calls = Arc::new(AtomicUsize::new(0));
@@ -447,7 +449,7 @@ async fn refused_buffered_post(pooled: bool, during_signing: bool) {
     let config = MessageSignatureConfig::new("sig")
         .unwrap()
         .component(MessageSignatureComponent::path());
-    let client = TokioClient::builder()
+    let client = TestClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
@@ -578,8 +580,8 @@ async fn refused_buffered_post(pooled: bool, during_signing: bool) {
 #[tokio::test]
 async fn expired_request_still_receives_an_already_complete_h3_response() {
     let work = async {
-        let server = endpoint::<TokioRuntime>(16, 2);
-        let client = TokioClient::builder()
+        let server = endpoint::<DevPollRuntime>(16, 2);
+        let client = TestClient::builder()
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
             .http3(crate::Http3Mode::Strict)
             .build()
@@ -636,5 +638,5 @@ async fn expired_request_still_receives_an_already_complete_h3_response() {
         assert_eq!(response.bytes().await.unwrap(), "ok");
         assert_eq!(client.pool_stats().checkout_hits, 1);
     };
-    within::<TokioRuntime, _>(Box::pin(work)).await;
+    within::<DevPollRuntime, _>(Box::pin(work)).await;
 }

@@ -1,15 +1,19 @@
 use std::sync::atomic::AtomicUsize;
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use futures_util::StreamExt as _;
 
 use super::*;
 use crate::h3_transport::test_peer::accept_sse;
-use crate::h3_transport::{
-    H3ReplayEvidence, H3SendOutcome, connection_is_unusable, is_endpoint_failure, replay_evidence,
-};
+use crate::h3_transport::{H3ReplayEvidence, is_endpoint_failure, replay_evidence};
+#[cfg(any(feature = "tokio", feature = "smol"))]
+use crate::h3_transport::{H3SendOutcome, connection_is_unusable};
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::quic::driver_state::DriverTermination;
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::{HttpProtocolError, HttpProtocolVersion, QuicCloseKind};
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 mod cancel;
 mod deadline;
 mod first_byte;
@@ -18,7 +22,9 @@ mod peer_close;
 mod peer_stop;
 
 #[derive(Debug)]
-struct Extension(Arc<()>);
+struct Extension(
+    #[cfg_attr(not(any(feature = "tokio", feature = "smol")), allow(dead_code))] Arc<()>,
+);
 impl Clone for Extension {
     fn clone(&self) -> Self {
         panic!("application extension was cloned into the H3 wire head")
@@ -45,6 +51,7 @@ fn request(
         .unwrap()
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn assert_original(
     request: http::Request<BoxBodySend>,
     uri: &http::Uri,
@@ -67,6 +74,7 @@ async fn assert_original(
     assert_eq!(polls.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn peer_settings<R: RuntimePoll>(
     peer: &ServerConnection,
     sender: &crate::h3_transport::H3Connection,
@@ -79,6 +87,7 @@ async fn peer_settings<R: RuntimePoll>(
     (control, client_control)
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn oversized_request<R: RuntimePoll>() {
     let (_endpoint, client, peer) = pair::<R>(16).await;
     let mut pooled = connect_h3::<R>(client, None).await.unwrap();
@@ -148,6 +157,7 @@ async fn oversized_request<R: RuntimePoll>() {
     assert_eq!(response.unwrap().status(), http::StatusCode::OK);
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn goaway<R: RuntimePoll>(open_credit: u32) {
     let endpoint = endpoint::<R>(16, open_credit);
     let (client, peer) = connect_pair(&endpoint).await;
@@ -213,6 +223,7 @@ async fn goaway<R: RuntimePoll>(open_credit: u32) {
     assert_original(*request, &uri, &identity, &polls).await;
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 #[derive(Clone, Copy, PartialEq)]
 enum OpeningEnd {
     Stream(H3Code),
@@ -220,6 +231,7 @@ enum OpeningEnd {
     IdleTimeout,
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn partial_headers<R: RuntimePoll>(end: OpeningEnd) {
     // A can send a prefix of HEADERS. B has no bidirectional stream credit.
     let endpoint = crate::h3_transport::test_peer::endpoint_with_timeout::<R>(
@@ -385,6 +397,7 @@ async fn partial_headers<R: RuntimePoll>(end: OpeningEnd) {
     }
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn boundaries<R: RuntimePoll>() {
     oversized_request::<R>().await;
     for credit in [0, 1] {
@@ -408,10 +421,12 @@ async fn boundaries<R: RuntimePoll>() {
 //# If a connection terminates without a GOAWAY frame, clients MUST
 //# assume that any request that was sent, whether in whole or in part,
 //# might have been processed.
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_opening_recovery_boundaries() {
     boundaries::<TokioRuntime>().await;
 }
+#[cfg(feature = "tokio")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tokio_multiworker_opening_recovery_boundaries() {
     boundaries::<TokioRuntime>().await;
@@ -493,10 +508,10 @@ enum AfterGoaway {
 
 // Drive the public client against an h3 peer whose control stream we own.
 async fn pooled_goaway(action: AfterGoaway) {
-    use crate::{SseEvent, TokioClient};
-    let server = endpoint::<TokioRuntime>(16, 1);
+    use crate::SseEvent;
+    let server = endpoint::<DevPollRuntime>(16, 1);
     let address = server.local_addr().unwrap();
-    let client = TokioClient::builder()
+    let client = TestClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
@@ -670,19 +685,19 @@ async fn public_goaway_recovery_keeps_fifo_deadline_and_live_sse() {
         AfterGoaway::FirstByteTimeout,
     ] {
         // The deadline wrapper drives both the client and the peer on the test thread.
-        within::<TokioRuntime, _>(Box::pin(pooled_goaway(action))).await;
+        within::<DevPollRuntime, _>(Box::pin(pooled_goaway(action))).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refused_opening_retries_one_shot_once_beside_live_sse() {
-    use crate::{SseEvent, TokioClient};
+    use crate::SseEvent;
     use bytes::Buf as _;
 
     for refuse_again in [false, true] {
-        let server = endpoint::<TokioRuntime>(16, 2);
+        let server = endpoint::<DevPollRuntime>(16, 2);
         let origin = format!("https://{}", server.local_addr().unwrap());
-        let client = TokioClient::builder()
+        let client = TestClient::builder()
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
             .http3(crate::Http3Mode::Strict)
             .retry(crate::RetryConfig::default().max_retries(0))
@@ -749,7 +764,8 @@ async fn refused_opening_retries_one_shot_once_beside_live_sse() {
                 stream.finish().await.unwrap();
             }
         };
-        let (result, ()) = within::<TokioRuntime, _>(futures_util::future::join(post, serve)).await;
+        let (result, ()) =
+            within::<DevPollRuntime, _>(futures_util::future::join(post, serve)).await;
         if refuse_again {
             let error = result.unwrap_err();
             assert_eq!(

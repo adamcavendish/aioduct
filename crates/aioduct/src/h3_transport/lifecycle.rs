@@ -221,7 +221,7 @@ impl<B> LifecycleHandle<B> {
         }
     }
 
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     pub(super) fn active_requests(&self) -> usize {
         self.core.requests.active() + self.core.upgrades.active() + self.openings.active()
     }
@@ -428,5 +428,10 @@ impl<C: AsQuicConnection> Drop for HandshakeGuard<C> {
     }
 }
 
-#[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    test,
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 mod tests;

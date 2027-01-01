@@ -1652,7 +1652,6 @@ fn h3_stopped_error(err: quinn_proto::ConnectionError) -> AioductError {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn peer_stop_during_data_or_finish_interrupts_the_write_with_its_code() {
         let progress = WriteProgress::default();
@@ -1667,7 +1666,7 @@ mod tests {
                 H3ErrorCode::H3_REQUEST_REJECTED,
             ] {
                 let write = std::future::ready(Err(StreamWriteRejection::PeerStopped(code)));
-                let result = transport_write::<crate::runtime::TokioRuntime, _>(
+                let result = transport_write::<crate::runtime::test_runtime::DevPollRuntime, _>(
                     operation, &progress, None, write,
                 )
                 .await;
@@ -2239,7 +2238,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn idle_timeout_allows_an_intact_return_only_while_opening() {
         let error = h3_protocol_error(
@@ -2300,7 +2298,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn partial_headers_opening_recovers_only_on_promoted_goaway_or_rejected() {
         let control_sync = ControlSync::default();

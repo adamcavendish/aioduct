@@ -222,7 +222,7 @@ pub(in crate::h3_transport) enum H3ConnectProtocolState {
 
 #[cfg(all(
     test,
-    any(feature = "tokio", feature = "compio"),
+    any(feature = "tokio", feature = "smol", feature = "compio"),
     feature = "http3",
     feature = "rustls"
 ))]
@@ -321,10 +321,10 @@ mod native {
         Closed(HttpProtocolError),
     }
 
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     pub(in crate::h3_transport) struct ActiveStreamGuard(Arc<AtomicUsize>);
 
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     impl ActiveStreamGuard {
         fn acquire(counter: &Arc<AtomicUsize>) -> Self {
             counter.fetch_add(1, Ordering::SeqCst);
@@ -332,7 +332,7 @@ mod native {
         }
     }
 
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     impl Drop for ActiveStreamGuard {
         fn drop(&mut self) {
             self.0.fetch_sub(1, Ordering::SeqCst);
@@ -382,7 +382,7 @@ mod native {
         connect_protocol: OnceLock<H3ConnectProtocolState>,
         peer_settings_event: SignalEvent,
         clock: MonoClock,
-        #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+        #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
         active_streams: Arc<AtomicUsize>,
     }
 
@@ -647,7 +647,7 @@ mod native {
                 .unwrap_or(H3ConnectProtocolState::Closed)
         }
 
-        #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+        #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
         pub(in crate::h3_transport) fn active_streams_counter(&self) -> Arc<AtomicUsize> {
             Arc::clone(&self.shared().active_streams)
         }
@@ -657,7 +657,7 @@ mod native {
             self.shared.peer_settings_event.wait().await;
         }
 
-        #[cfg(all(test, feature = "tokio"))]
+        #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
         pub(in crate::h3_transport) fn record_local_protocol_close_for_test(
             &self,
             close: H3ConnectionClose,
@@ -728,7 +728,10 @@ mod native {
                 parts: Some(OpenStreamParts {
                     send,
                     recv,
-                    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+                    #[cfg(all(
+                        test,
+                        any(feature = "tokio", feature = "smol", feature = "compio")
+                    ))]
                     active: ActiveStreamGuard::acquire(&shared.active_streams),
                 }),
             };
@@ -762,7 +765,7 @@ mod native {
             let Some(OpenStreamParts {
                 send,
                 recv,
-                #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+                #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
                 active,
             }) = guard.parts.take()
             else {
@@ -783,7 +786,10 @@ mod native {
                 },
                 stopped: StoppedWatcher {
                     stopped,
-                    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+                    #[cfg(all(
+                        test,
+                        any(feature = "tokio", feature = "smol", feature = "compio")
+                    ))]
                     _active: active,
                     shared: Arc::clone(&self.shared),
                 },
@@ -922,7 +928,7 @@ mod native {
     struct OpenStreamParts {
         send: QuicSendStream,
         recv: QuicRecvStream,
-        #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+        #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
         active: ActiveStreamGuard,
     }
 
@@ -936,7 +942,7 @@ mod native {
             if let Some(mut parts) = self.parts.take() {
                 let _ = parts.send.reset(code);
                 let _ = parts.recv.stop(code);
-                #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+                #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
                 drop(parts.active);
             }
         }
@@ -1088,7 +1094,7 @@ mod native {
     /// final QUIC delivery ACK after `QuicSendStream` finishes.
     pub(in crate::h3_transport) struct StoppedWatcher {
         stopped: QuicStopped,
-        #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+        #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
         _active: ActiveStreamGuard,
         shared: Arc<SharedState>,
     }
@@ -1101,7 +1107,7 @@ mod native {
             self.shared.resolve_connection_error(cause)
         }
 
-        #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+        #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
         pub(in crate::h3_transport) fn into_active_guard(self) -> ActiveStreamGuard {
             self._active
         }
@@ -1423,7 +1429,7 @@ mod native {
         /// Open and send the client HTTP/3 control stream preface (`0x00` +
         /// `SETTINGS`), returning `(H3ClientDriver, H3ClientSender)` without
         /// waiting for the server's `SETTINGS` frame (RFC 9114 §§6.2.1, 7.2.4).
-        #[cfg(all(test, feature = "tokio"))]
+        #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
         pub(in crate::h3_transport) async fn new(
             connection: &QuicConnection,
             max_field_section_size: u64,
@@ -1606,7 +1612,7 @@ mod native {
                 connect_protocol: OnceLock::new(),
                 peer_settings_event: SignalEvent::new(),
                 clock,
-                #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+                #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
                 active_streams: Arc::new(AtomicUsize::new(0)),
             });
             let wait_shared = Arc::clone(&shared);

@@ -5,9 +5,13 @@ use std::sync::Mutex;
 use futures_util::task::AtomicWaker;
 
 use super::*;
+#[cfg(any(feature = "tokio", feature = "smol"))]
+use crate::PeerOrigin;
+#[cfg(any(feature = "tokio", feature = "smol"))]
+use crate::quic::QuicEndpoint;
 use crate::quic::driver_state::DriverTermination;
-use crate::quic::{H3UdpSender, H3UdpSocket, QuicEndpoint, UdpRecvMeta, UdpTransmit};
-use crate::{HttpProtocolError, PeerOrigin, QuicDriverErrorKind};
+use crate::quic::{H3UdpSender, H3UdpSocket, UdpRecvMeta, UdpTransmit};
+use crate::{HttpProtocolError, QuicDriverErrorKind};
 
 mod candidates;
 use candidates::{SocketEvent, SocketRelease};
@@ -26,6 +30,7 @@ enum WriteGate {
     Open,
     Paused,
     Parked,
+    #[cfg(any(feature = "tokio", feature = "smol"))]
     PassOne,
 }
 
@@ -81,6 +86,7 @@ impl H3UdpSender for FaultSender {
                     *gate = WriteGate::Parked;
                     return Poll::Pending;
                 }
+                #[cfg(any(feature = "tokio", feature = "smol"))]
                 WriteGate::PassOne => *gate = WriteGate::Paused,
             }
         }
@@ -206,6 +212,7 @@ enum Failure {
     ReadIo,
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 const FAILURES: [Failure; 4] = [
     Failure::ConnectionDrop,
     Failure::WriteIo,
@@ -295,6 +302,7 @@ impl Failure {
         }
     }
 
+    #[cfg(any(feature = "tokio", feature = "smol"))]
     fn check_termination(self, outcome: &DriverTermination) {
         match (self, outcome) {
             (Self::ConnectionDrop, DriverTermination::Stopped) => {}
@@ -313,6 +321,7 @@ impl Failure {
     }
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 fn assert_socket_fault(error: &io::Error) {
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert!(
@@ -324,6 +333,7 @@ fn assert_socket_fault(error: &io::Error) {
     );
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 #[derive(Clone, Copy, Debug)]
 enum ResponseMode {
     PendingSse,
@@ -331,6 +341,7 @@ enum ResponseMode {
     CompleteHeaders,
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn exchange_failure<R: RuntimePoll>(failure: Failure, mode: ResponseMode) {
     let runtime = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
     let (endpoint, connection, peer) = pair_with_client_runtime::<R>(runtime.clone(), 16).await;
@@ -437,6 +448,7 @@ async fn exchange_failure<R: RuntimePoll>(failure: Failure, mode: ResponseMode) 
     within::<R, _>(server_done).await.unwrap();
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 #[derive(Clone, Copy, Debug)]
 enum OpeningMode {
     Unpolled,
@@ -444,6 +456,7 @@ enum OpeningMode {
     HeaderWrite,
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn parked_opening<R: RuntimePoll>(failure: Failure, mode: OpeningMode) {
     let runtime = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
     let endpoint = endpoint_with_client_runtime::<R>(
@@ -551,6 +564,7 @@ async fn parked_opening<R: RuntimePoll>(failure: Failure, mode: OpeningMode) {
     drop(accepted);
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn scenarios<R: RuntimePoll>() {
     for failure in FAILURES {
         for mode in [
@@ -714,6 +728,7 @@ async fn scenarios<R: RuntimePoll>() {
     Failure::ConnectionDrop.check(&within::<R, _>(setup).await.unwrap_err());
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn quic_connect(
     endpoint: &QuicEndpoint,
     addr: SocketAddr,
@@ -731,21 +746,21 @@ struct PausedH3Runtime;
 
 impl RuntimeCompletion for PausedH3Runtime {
     type Mode = crate::mode::SendMode;
-    type Sleep = <TokioRuntime as RuntimeCompletion>::Sleep;
+    type Sleep = <DevPollRuntime as RuntimeCompletion>::Sleep;
     fn now() -> std::time::Instant {
-        TokioRuntime::now()
+        DevPollRuntime::now()
     }
     fn system_time() -> std::time::SystemTime {
-        TokioRuntime::system_time()
+        DevPollRuntime::system_time()
     }
     fn sleep(duration: Duration) -> Self::Sleep {
-        TokioRuntime::sleep(duration)
+        DevPollRuntime::sleep(duration)
     }
     fn sleep_until(deadline: std::time::Instant) -> Self::Sleep {
-        TokioRuntime::sleep_until(deadline)
+        DevPollRuntime::sleep_until(deadline)
     }
     fn block_on<F: Future>(future: F) -> Result<F::Output, crate::AioductError> {
-        TokioRuntime::block_on(future)
+        DevPollRuntime::block_on(future)
     }
 }
 
@@ -754,7 +769,7 @@ impl RuntimePoll for PausedH3Runtime {
         if PARKED_DRIVER.with(|slot| slot.borrow().is_none()) {
             PARKED_DRIVER.with(|slot| *slot.borrow_mut() = Some(Box::pin(future)));
         } else {
-            TokioRuntime::spawn_send(future);
+            DevPollRuntime::spawn_send(future);
         }
     }
 }
@@ -766,8 +781,10 @@ async fn cancelled_shared_dial_waits_for_the_unpolled_quic_driver() {
     let config = quic_client_config(tls.config().clone()).unwrap();
     let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
     let remote = sink.local_addr().unwrap();
-    let runtime =
-        ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
+    let runtime = ControlledRuntime::new(
+        Arc::new(RuntimePollQuic::<DevPollRuntime>::new()),
+        usize::MAX,
+    );
     let shared = SharedEndpoints::bind(runtime.clone(), &config, Some(remote.ip())).unwrap();
     let (ticket, receipt) = crate::runtime::transport::DialTicket::new();
     let mut candidate =
@@ -781,16 +798,18 @@ async fn cancelled_shared_dial_waits_for_the_unpolled_quic_driver() {
     let mut disposed = std::pin::pin!(receipt.disposed());
     assert!(futures_util::poll!(&mut disposed).is_pending());
     runtime.cancel(1); // Destroy only the connection driver before its first poll.
-    within::<TokioRuntime, _>(observer).await;
+    within::<DevPollRuntime, _>(observer).await;
     disposed.await.unwrap();
 }
 
 #[tokio::test]
 async fn active_read_keeps_io_cause_before_h3_driver_observes_failure() {
-    let runtime =
-        ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
+    let runtime = ControlledRuntime::new(
+        Arc::new(RuntimePollQuic::<DevPollRuntime>::new()),
+        usize::MAX,
+    );
     let (_endpoint, connection, peer) =
-        pair_with_client_runtime::<TokioRuntime>(runtime.clone(), 16).await;
+        pair_with_client_runtime::<DevPollRuntime>(runtime.clone(), 16).await;
     let retained = connection.clone();
     let (release, released) = oneshot::channel();
     let server = tokio::spawn(async move {
@@ -800,7 +819,9 @@ async fn active_read_keeps_io_cause_before_h3_driver_observes_failure() {
         let _ = released.await;
         drop((send, recv, peer));
     });
-    let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
+    let mut pooled = connect_h3::<DevPollRuntime>(connection, None)
+        .await
+        .unwrap();
     let group = pooled.task_group.clone().unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
@@ -811,15 +832,16 @@ async fn active_read_keeps_io_cause_before_h3_driver_observes_failure() {
     let request = http::Request::post(uri.clone())
         .body(crate::body::box_send_body(PendingBody(dropped.clone())))
         .unwrap();
-    let response =
-        within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(sender, request, uri, None, None))
-            .await
-            .unwrap();
+    let response = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
+        sender, request, uri, None, None,
+    ))
+    .await
+    .unwrap();
     let mut sse = response.into_sse_stream();
     Failure::WriteIo.trigger(&runtime, &retained);
-    within::<TokioRuntime, _>(lifecycle.core.driver.disposed()).await;
+    within::<DevPollRuntime, _>(lifecycle.core.driver.disposed()).await;
     // Unified QUIC+H3 driver finishes H3 supervision synchronously before marking disposed.
-    within::<TokioRuntime, _>(group.drained()).await;
+    within::<DevPollRuntime, _>(group.drained()).await;
     Failure::WriteIo.check_protocol(&lifecycle.cause().unwrap());
     let item = tokio::time::timeout(Duration::from_secs(5), sse.next())
         .await
@@ -828,9 +850,10 @@ async fn active_read_keeps_io_cause_before_h3_driver_observes_failure() {
     Failure::WriteIo.check(&item.unwrap_err());
     assert!(dropped.load(Ordering::SeqCst));
     release.send(()).unwrap();
-    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(server).await.unwrap();
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_transport_failure_cleans_h3_and_preserves_results() {
     scenarios::<TokioRuntime>().await;
@@ -839,29 +862,33 @@ async fn tokio_transport_failure_cleans_h3_and_preserves_results() {
 #[tokio::test]
 async fn endpoint_loss_wins_even_after_connection_driver_observes_closed_endpoint() {
     for failure in [Failure::EndpointDrop, Failure::ReadIo] {
-        let runtime =
-            ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
+        let runtime = ControlledRuntime::new(
+            Arc::new(RuntimePollQuic::<DevPollRuntime>::new()),
+            usize::MAX,
+        );
         let (_endpoint, connection, _peer) =
-            pair_with_client_runtime::<TokioRuntime>(runtime.clone(), 16).await;
+            pair_with_client_runtime::<DevPollRuntime>(runtime.clone(), 16).await;
         let conn_handle = connection.clone();
         let driver = connection.driver().clone();
         failure.trigger(&runtime, &conn_handle);
-        let closed = within::<TokioRuntime, _>(conn_handle.closed()).await;
+        let closed = within::<DevPollRuntime, _>(conn_handle.closed()).await;
         assert_eq!(closed, quinn_proto::ConnectionError::LocallyClosed);
-        let outcome = within::<TokioRuntime, _>(driver.terminated()).await;
+        let outcome = within::<DevPollRuntime, _>(driver.terminated()).await;
         let setup_cause = super::super::setup_driver_cause(&outcome, conn_handle.close_reason());
         failure.check_protocol(&setup_cause);
         let preferred =
             super::super::prefer_driver_cause(super::super::transport_cause(closed), &driver);
         failure.check_protocol(&preferred);
-        let connect_err = within::<TokioRuntime, _>(connect_h3::<TokioRuntime>(connection, None))
-            .await
-            .err()
-            .expect("H3 setup must fail after endpoint loss");
+        let connect_err =
+            within::<DevPollRuntime, _>(connect_h3::<DevPollRuntime>(connection, None))
+                .await
+                .err()
+                .expect("H3 setup must fail after endpoint loss");
         failure.check(&connect_err);
     }
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn dropping_pool_senders_closes_normally<R: RuntimePoll>() {
     let runtime = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
     let (_endpoint, connection, peer) = pair_with_client_runtime::<R>(runtime.clone(), 16).await;
@@ -891,6 +918,7 @@ async fn dropping_pool_senders_closes_normally<R: RuntimePoll>() {
     assert!(poller.poller_owner.lock().unwrap().upgrade().is_none());
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_pool_sender_registry_does_not_keep_a_connection_alive() {
     dropping_pool_senders_closes_normally::<TokioRuntime>().await;
@@ -901,9 +929,11 @@ async fn single_slot_admits_waiter_after_quic_driver_loss() {
     let (server, _, count) = aioduct_test_server::h3::h3_server().await;
     let url = format!("https://{server}/");
     for (index, failure) in [(1, Failure::ConnectionDrop), (0, Failure::EndpointDrop)] {
-        let runtime =
-            ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
-        let mut client = crate::TokioClient::builder()
+        let runtime = ControlledRuntime::new(
+            Arc::new(RuntimePollQuic::<DevPollRuntime>::new()),
+            usize::MAX,
+        );
+        let mut client = TestClient::builder()
             .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
             .http3(crate::Http3Mode::Strict)
             .pool_max_connections_per_key(1)
@@ -923,8 +953,8 @@ async fn single_slot_admits_waiter_after_quic_driver_loss() {
         // Only the first candidate has spawned an endpoint and a connection driver.
         assert_eq!(runtime.tasks.lock().unwrap().len(), 2);
         runtime.cancel(index);
-        failure.check(&within::<TokioRuntime, _>(first).await.unwrap_err());
-        let response = within::<TokioRuntime, _>(waiter).await.unwrap();
+        failure.check(&within::<DevPollRuntime, _>(first).await.unwrap_err());
+        let response = within::<DevPollRuntime, _>(waiter).await.unwrap();
         assert_eq!(response.status(), http::StatusCode::OK);
         assert_eq!(response.version(), http::Version::HTTP_3);
     }
@@ -941,15 +971,17 @@ async fn exclusive_socket_disposal_preserves_abnormal_driver_outcome() {
     let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
     let remote = sink.local_addr().unwrap();
     for index in [0, 1] {
-        let runtime =
-            ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
+        let runtime = ControlledRuntime::new(
+            Arc::new(RuntimePollQuic::<DevPollRuntime>::new()),
+            usize::MAX,
+        );
         let endpoint =
             ExclusiveEndpoint::bind(runtime.clone(), &config, Some(remote.ip()), remote).unwrap();
         let local = endpoint.endpoint.local_addr().unwrap();
         let connecting = endpoint.endpoint.connect(remote, "localhost").unwrap();
         let driver = connecting.driver().clone();
         runtime.cancel(index);
-        let outcome = within::<TokioRuntime, _>(driver.terminated()).await;
+        let outcome = within::<DevPollRuntime, _>(driver.terminated()).await;
         if index == 0 {
             assert!(
                 matches!(&*outcome, DriverTermination::EndpointLost(cause) if matches!(**cause, DriverTermination::Stopped))
@@ -964,7 +996,7 @@ async fn exclusive_socket_disposal_preserves_abnormal_driver_outcome() {
             io::ErrorKind::AddrInUse
         );
         drop(connecting);
-        within::<TokioRuntime, _>(disposal).await.unwrap();
+        within::<DevPollRuntime, _>(disposal).await.unwrap();
         assert!(Arc::ptr_eq(&outcome, &driver.outcome().unwrap()));
         assert_eq!(
             *runtime.sockets.lock().unwrap(),
@@ -973,6 +1005,7 @@ async fn exclusive_socket_disposal_preserves_abnormal_driver_outcome() {
     }
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn candidate_handle_disposal<R: RuntimePoll>(exclusive: bool) {
     use crate::h3_proto::headers::encode_request_headers;
     use crate::h3_transport::{
@@ -1072,6 +1105,7 @@ async fn candidate_handle_disposal<R: RuntimePoll>(exclusive: bool) {
     }
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn candidate_joins_its_stream_handles_on_tokio() {
     for exclusive in [false, true] {
@@ -1104,6 +1138,7 @@ fn smol_transport_failure_cleans_h3_and_preserves_results() {
     smol::block_on(scenarios::<crate::runtime::SmolRuntime>());
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn retirement_with_buffered_upload<R: RuntimePoll>() {
     use crate::pool::{ActiveStreamPermit, ConnectionPool, PoolKey};
     use bytes::Buf as _;
@@ -1191,6 +1226,7 @@ async fn retirement_with_buffered_upload<R: RuntimePoll>() {
     }
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_h3_retirement_protects_buffered_upload_and_allows_cancellation() {
     within::<TokioRuntime, _>(retirement_with_buffered_upload::<TokioRuntime>()).await;
@@ -1207,6 +1243,7 @@ fn smol_h3_retirement_protects_buffered_upload_and_allows_cancellation() {
 
 // One bidirectional QUIC stream, with no HTTP/3 control streams. Every
 // MAX_STREAM_DATA sent by the client therefore belongs to this exchange.
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn finished_stream_has_buffered_credit<R: RuntimePoll>() {
     let peer_endpoint = endpoint::<R>(0, 1);
     let controlled = ControlledRuntime::new(Arc::new(RuntimePollQuic::<R>::new()), usize::MAX);
@@ -1287,6 +1324,7 @@ async fn finished_stream_has_buffered_credit<R: RuntimePoll>() {
     assert_eq!(reply.stopped().await.unwrap(), None);
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_finished_quic_stream_can_still_have_buffered_credit() {
     within::<TokioRuntime, _>(finished_stream_has_buffered_credit::<TokioRuntime>()).await;

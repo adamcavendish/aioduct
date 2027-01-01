@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::pool::{ActiveStreamPermit, ConnectionPool, PoolKey};
 
 // QPACK static table index 63 = `:status: 100` (RFC 9204 Appendix A): 6-bit
@@ -7,12 +8,14 @@ use crate::pool::{ActiveStreamPermit, ConnectionPool, PoolKey};
 // Frame: HEADERS(0x01), len=4.
 const INTERIM_100_HEADERS: &[u8] = &[0x01, 0x04, 0x00, 0x00, 0xff, 0x00];
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 enum PeerResponse {
     Complete,
     Reset { after_headers: bool },
     Pending(H3ReplayEvidence),
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn stop_after_handoff<R: RuntimePoll>(code: u32, blocked_write: bool, reply: PeerResponse) {
     let (_endpoint, connection, peer) = pair::<R>(16).await;
     let mut pooled = connect_h3::<R>(connection, None).await.unwrap();
@@ -157,6 +160,7 @@ async fn stop_after_handoff<R: RuntimePoll>(code: u32, blocked_write: bool, repl
     assert!(group.retired_by_pool());
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn cases<R: RuntimePoll>() {
     for blocked_write in [false, true] {
         for (code, reply) in [
@@ -198,11 +202,13 @@ async fn cases<R: RuntimePoll>() {
     }
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_peer_stop_after_upload_handoff() {
     cases::<TokioRuntime>().await;
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multiworker_peer_stop_after_upload_handoff() {
     cases::<TokioRuntime>().await;
@@ -214,6 +220,7 @@ fn smol_peer_stop_after_upload_handoff() {
     smol::block_on(cases::<crate::runtime::SmolRuntime>());
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn check_interim_1xx_rejection<R: RuntimePoll>() {
     // Both response-side RESET_STREAM(H3_REQUEST_REJECTED) and request-side
     // STOP_SENDING(H3_REQUEST_REJECTED) after a 100 Continue interim response
@@ -314,6 +321,7 @@ async fn check_interim_1xx_rejection<R: RuntimePoll>() {
     }
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn interim_1xx_followed_by_h3_request_rejected_is_never_proven_unprocessed() {
     within::<TokioRuntime, _>(check_interim_1xx_rejection::<TokioRuntime>()).await;
@@ -329,8 +337,10 @@ fn smol_interim_1xx_followed_by_h3_request_rejected_is_never_proven_unprocessed(
 
 #[tokio::test]
 async fn contradictory_stop_sending_rejected_and_response_cancelled_is_not_proven_unprocessed() {
-    let (_endpoint, connection, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
+    let (_endpoint, connection, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(connection, None)
+        .await
+        .unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
@@ -355,14 +365,16 @@ async fn contradictory_stop_sending_rejected_and_response_cancelled_is_not_prove
     // AND deliver `RESET_STREAM(H3_REQUEST_CANCELLED)` to Quinn's receive buffer
     // before resuming `sending`, guaranteeing `RequestProgress::Upload(Err)` ->
     // `now_or_never(&mut receive_response)` -> `Some(Err(H3_REQUEST_CANCELLED))`.
-    let mut sending = Box::pin(crate::h3_transport::send_request_pooled::<TokioRuntime, _>(
-        sender,
-        request,
-        uri,
-        None,
-        None,
-        || {},
-    ));
+    let mut sending = Box::pin(
+        crate::h3_transport::send_request_pooled::<DevPollRuntime, _>(
+            sender,
+            request,
+            uri,
+            None,
+            None,
+            || {},
+        ),
+    );
     let mut accepted = std::pin::pin!(async {
         let pair = peer.accept_bi().await.unwrap();
         polling.await.unwrap();
@@ -419,7 +431,7 @@ async fn contradictory_stop_sending_rejected_and_response_cancelled_is_not_prove
 
 #[tokio::test]
 async fn client_does_not_auto_replay_post_after_interim_1xx_and_h3_request_rejected() {
-    let server = endpoint::<TokioRuntime>(16, 16);
+    let server = endpoint::<DevPollRuntime>(16, 16);
     let addr = server.local_addr().unwrap();
     let streams_accepted = Arc::new(AtomicUsize::new(0));
     let server_count = Arc::clone(&streams_accepted);
@@ -449,7 +461,7 @@ async fn client_does_not_auto_replay_post_after_interim_1xx_and_h3_request_rejec
         }
     });
 
-    let client = crate::TokioClient::builder()
+    let client = TestClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
@@ -495,8 +507,10 @@ async fn stop_sending_before_finish_classifies_as_peer_stopped_and_delivers_resp
     // must classify `FinishRejection::Stopped(code)` as
     // `StreamWriteRejection::PeerStopped` so the complete HTTP response is
     // delivered cleanly rather than failing with an unstructured stream error.
-    let (_endpoint, connection, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
+    let (_endpoint, connection, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(connection, None)
+        .await
+        .unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
@@ -531,7 +545,7 @@ async fn stop_sending_before_finish_classifies_as_peer_stopped_and_delivers_resp
     };
 
     let (resp, _keep_peer) = futures_util::future::join(
-        send_on_h3::<TokioRuntime>(sender, request, uri, None, None),
+        send_on_h3::<DevPollRuntime>(sender, request, uri, None, None),
         server_task,
     )
     .await;
@@ -547,8 +561,10 @@ async fn stop_sending_with_recognized_h3_failure_code_preserves_delayed_complete
     //# Clients MUST NOT discard complete responses as a
     //# result of having their request terminated abruptly, though clients
     //# can always discard responses at their discretion for other reasons.
-    let (_endpoint, connection, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
+    let (_endpoint, connection, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(connection, None)
+        .await
+        .unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
@@ -592,7 +608,7 @@ async fn stop_sending_with_recognized_h3_failure_code_preserves_delayed_complete
     };
 
     let (resp, _keep_peer) = futures_util::future::join(
-        send_on_h3::<TokioRuntime>(sender, request, uri, None, None),
+        send_on_h3::<DevPollRuntime>(sender, request, uri, None, None),
         server_task,
     )
     .await;

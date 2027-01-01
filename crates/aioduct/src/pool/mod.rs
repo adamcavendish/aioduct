@@ -1264,7 +1264,12 @@ impl<B: 'static> ConnectionPool<B> {
         )
     }
 
-    #[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
+    #[cfg(all(
+        test,
+        any(feature = "tokio", feature = "smol", feature = "compio"),
+        feature = "http3",
+        feature = "rustls"
+    ))]
     pub(crate) fn retire_physical_for_test(&self, id: PhysicalId) {
         self.inner
             .lock()

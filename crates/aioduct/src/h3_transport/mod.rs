@@ -110,7 +110,12 @@ pub(crate) use transport_impl::connect_h3;
 #[cfg(all(test, feature = "compio", feature = "http3", feature = "rustls"))]
 #[allow(unused_imports)] // Consumed by compio HTTP/3 transport tests.
 pub(crate) use transport_impl::connect_h3_local;
-#[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    test,
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 use transport_impl::prepare_h3_with_group;
 #[cfg(all(
     test,
@@ -142,7 +147,7 @@ mod transport_impl {
         pub(super) control_sync: control_sync::ControlSync,
         pub(super) lifecycle: lifecycle::LifecycleHandle<B>,
         pub(super) clock: MonoClock,
-        #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+        #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
         pub(super) active_streams: Arc<std::sync::atomic::AtomicUsize>,
     }
 
@@ -152,7 +157,7 @@ mod transport_impl {
             admission: admission::Admission,
             lifecycle: lifecycle::LifecycleHandle<B>,
         ) -> Self {
-            #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+            #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
             let active_streams = send_request.active_streams_counter();
             let control_sync = send_request.control_sync();
             let clock = send_request.clock();
@@ -162,7 +167,7 @@ mod transport_impl {
                 control_sync,
                 lifecycle,
                 clock,
-                #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+                #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
                 active_streams,
             }
         }
@@ -245,7 +250,7 @@ mod transport_impl {
                 control_sync: self.control_sync.clone(),
                 lifecycle: self.lifecycle.clone(),
                 clock: self.clock,
-                #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+                #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
                 active_streams: Arc::clone(&self.active_streams),
             }
         }
@@ -1991,15 +1996,13 @@ mod transport_impl {
 
     #[cfg(test)]
     mod tests {
-        use std::sync::Arc;
-        #[cfg(feature = "tokio")]
-        use std::sync::Mutex;
+        use std::sync::{Arc, Mutex};
 
-        #[cfg(feature = "tokio")]
         use crate::observer::{
             ConnectionObservation, ConnectionObservationEvent, Interest, NoopRequestObservation,
             Observer, RequestInfo,
         };
+        use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
 
         use super::*;
 
@@ -2073,10 +2076,9 @@ mod transport_impl {
             assert!(filter_h3_addrs(&[], true, true).is_empty());
         }
 
-        #[cfg(feature = "tokio")]
         #[tokio::test]
         async fn shared_endpoints_bind_at_build_and_clones_share_both_sockets() {
-            let client = crate::TokioClient::builder()
+            let client = crate::HttpEngine::<DevPollRuntime, DevTcpConnector>::builder()
                 .http3(crate::Http3Mode::Strict)
                 .build()
                 .unwrap();
@@ -2303,7 +2305,6 @@ mod transport_impl {
             });
         }
 
-        #[cfg(feature = "tokio")]
         #[tokio::test]
         async fn prepared_h3_connection_retired_or_cancelled_before_activate_closes_with_h3_no_error()
          {
@@ -2348,8 +2349,7 @@ mod transport_impl {
             }
 
             for retired_by_pool in [true, false] {
-                let endpoint =
-                    super::super::test_peer::endpoint::<crate::runtime::TokioRuntime>(16, 16);
+                let endpoint = super::super::test_peer::endpoint::<DevPollRuntime>(16, 16);
                 let addr = endpoint.local_addr().unwrap();
                 let connecting = endpoint.connect(addr, "localhost").unwrap();
                 let (client_conn, peer_conn) =
@@ -2364,7 +2364,7 @@ mod transport_impl {
                 });
                 let observation = ConnectionObservationOwner::new(&observer);
                 let tasks = TaskGroup::default();
-                let clock = MonoClock::for_runtime::<crate::runtime::TokioRuntime>();
+                let clock = MonoClock::for_runtime::<DevPollRuntime>();
                 let prepared = prepare_h3_with_group::<SendMode>(
                     lifecycle::HandshakeGuard::new(client_conn),
                     observation,
@@ -2421,18 +2421,14 @@ mod transport_impl {
             }
         }
 
-        #[cfg(feature = "tokio")]
         #[tokio::test]
         async fn scheduler_retirement_of_non_member_candidate_marks_pool_retired_and_rejects_attach()
          {
-            let pool = crate::pool::ConnectionPool::<BoxBodySend>::for_runtime::<
-                crate::runtime::TokioRuntime,
-            >();
+            let pool = crate::pool::ConnectionPool::<BoxBodySend>::for_runtime::<DevPollRuntime>();
             let key =
                 crate::pool::PoolKey::new(http::uri::Scheme::HTTPS, "localhost".parse().unwrap());
             let (dials, _active) = pool.shared_h3_dials(&key);
-            let (candidate, _ticket, observe) =
-                dials.start::<crate::runtime::TokioRuntime>().await.unwrap();
+            let (candidate, _ticket, observe) = dials.start::<DevPollRuntime>().await.unwrap();
             tokio::spawn(observe.run());
             let group = candidate.group();
 
@@ -2448,8 +2444,7 @@ mod transport_impl {
                 "scheduler teardown must retire TaskGroup with CloseReason::PoolRetirement"
             );
 
-            let endpoint =
-                super::super::test_peer::endpoint::<crate::runtime::TokioRuntime>(16, 16);
+            let endpoint = super::super::test_peer::endpoint::<DevPollRuntime>(16, 16);
             let addr = endpoint.local_addr().unwrap();
             let connecting = endpoint.connect(addr, "localhost").unwrap();
             let (client_conn, peer_conn) =
@@ -2490,11 +2485,9 @@ mod transport_impl {
             );
         }
 
-        #[cfg(feature = "tokio")]
         #[tokio::test]
         async fn pool_retirement_before_driver_poll_drains_buffered_goaway() {
-            let endpoint =
-                super::super::test_peer::endpoint::<crate::runtime::TokioRuntime>(16, 16);
+            let endpoint = super::super::test_peer::endpoint::<DevPollRuntime>(16, 16);
             let addr = endpoint.local_addr().unwrap();
             let connecting = endpoint.connect(addr, "localhost").unwrap();
             let (client_conn, peer_conn) =
@@ -2505,7 +2498,7 @@ mod transport_impl {
             let client_probe = client_conn.clone();
 
             let group = TaskGroup::default();
-            let clock = MonoClock::for_runtime::<crate::runtime::TokioRuntime>();
+            let clock = MonoClock::for_runtime::<DevPollRuntime>();
             let prepared = prepare_h3_with_group::<SendMode>(
                 lifecycle::HandshakeGuard::new(client_conn),
                 None,
@@ -2580,11 +2573,9 @@ mod transport_impl {
             drop(ctrl);
         }
 
-        #[cfg(feature = "tokio")]
         #[tokio::test]
         async fn local_close_preserved_and_admission_closed_on_driver_finalization() {
-            let endpoint =
-                super::super::test_peer::endpoint::<crate::runtime::TokioRuntime>(16, 16);
+            let endpoint = super::super::test_peer::endpoint::<DevPollRuntime>(16, 16);
             let addr = endpoint.local_addr().unwrap();
             let connecting = endpoint.connect(addr, "localhost").unwrap();
             let (client_conn, _peer_conn) =
@@ -2592,7 +2583,7 @@ mod transport_impl {
                     endpoint.accept().await.unwrap().await.unwrap()
                 });
             let group = TaskGroup::default();
-            let clock = MonoClock::for_runtime::<crate::runtime::TokioRuntime>();
+            let clock = MonoClock::for_runtime::<DevPollRuntime>();
             let prepared = prepare_h3_with_group::<SendMode>(
                 lifecycle::HandshakeGuard::new(client_conn.unwrap()),
                 None,
@@ -2636,11 +2627,9 @@ mod transport_impl {
             drop(pooled);
         }
 
-        #[cfg(feature = "tokio")]
         #[tokio::test]
         async fn activate_after_normal_quic_drain_preserves_peer_h3_version_fallback() {
-            let endpoint =
-                super::super::test_peer::endpoint::<crate::runtime::TokioRuntime>(16, 16);
+            let endpoint = super::super::test_peer::endpoint::<DevPollRuntime>(16, 16);
             let addr = endpoint.local_addr().unwrap();
             let connecting = endpoint.connect(addr, "localhost").unwrap();
             let (client_conn, peer_conn) =
@@ -2651,7 +2640,7 @@ mod transport_impl {
             let quic_driver = client_conn.driver().clone();
 
             let group = TaskGroup::default();
-            let clock = MonoClock::for_runtime::<crate::runtime::TokioRuntime>();
+            let clock = MonoClock::for_runtime::<DevPollRuntime>();
             let prepared = prepare_h3_with_group::<SendMode>(
                 lifecycle::HandshakeGuard::new(client_conn),
                 None,

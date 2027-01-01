@@ -543,7 +543,6 @@ mod tests {
         )));
     }
 
-    #[cfg(feature = "tokio")]
     async fn run_alpn_handshake(
         server_alpn: Vec<Vec<u8>>,
         client_alpn: Option<Vec<Vec<u8>>>,
@@ -592,8 +591,9 @@ mod tests {
             }
         };
 
-        let runtime: Arc<dyn crate::quic::QuicRuntime> =
-            Arc::new(crate::quic::RuntimePollQuic::<crate::runtime::TokioRuntime>::new());
+        let runtime: Arc<dyn crate::quic::QuicRuntime> = Arc::new(crate::quic::RuntimePollQuic::<
+            crate::runtime::test_runtime::DevPollRuntime,
+        >::new());
         let client_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let mut client = crate::quic::QuicEndpoint::new(
             quinn_proto::EndpointConfig::default(),
@@ -619,7 +619,6 @@ mod tests {
         (err, peer_close)
     }
 
-    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn finish_connect_rejects_missing_or_non_h3_alpn_as_fatal_protocol_error() {
         //= references/rfc/rfc9114.txt#section-3.2
@@ -664,7 +663,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn quic_client_config_never_negotiates_h2_or_missing_alpn_over_quic() {
         for server_alpn in [vec![b"h2".to_vec()], vec![]] {
@@ -687,16 +685,18 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn tokio_h3_ready_crypto_error_survives_concurrent_udp_refusal() {
         aioduct_test_server::tls::install_crypto_provider();
         let tls = crate::tls::RustlsConnector::with_webpki_roots();
         let config = super::super::quic_client_config(tls.config().clone()).unwrap();
-        let server = super::super::test_peer::endpoint::<crate::runtime::TokioRuntime>(16, 16);
+        let server = super::super::test_peer::endpoint::<
+            crate::runtime::test_runtime::DevPollRuntime,
+        >(16, 16);
         let remote = server.local_addr().unwrap();
-        let runtime: Arc<dyn crate::quic::QuicRuntime> =
-            Arc::new(crate::quic::RuntimePollQuic::<crate::runtime::TokioRuntime>::new());
+        let runtime: Arc<dyn crate::quic::QuicRuntime> = Arc::new(crate::quic::RuntimePollQuic::<
+            crate::runtime::test_runtime::DevPollRuntime,
+        >::new());
         let sock: Arc<dyn crate::quic::H3UdpSocket> = Arc::from(
             runtime
                 .wrap_udp_socket(std::net::UdpSocket::bind((remote.ip(), 0)).unwrap())
