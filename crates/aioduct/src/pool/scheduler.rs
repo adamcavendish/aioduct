@@ -2601,7 +2601,7 @@ pub(crate) mod fuzz_harness {
 
     fn finish_completion<T>(completion: &Completion<T>) {
         completion.io_disposed();
-        let mut fut = Box::pin(completion.tasks_disposed());
+        let mut fut = std::pin::pin!(completion.tasks_disposed());
         let _ = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()));
     }
 
@@ -2826,7 +2826,7 @@ pub(crate) mod fuzz_harness {
                 FuzzSchedulerOp::TasksDisposed { idx } => {
                     if !completions.is_empty() {
                         let i = usize::from(idx) % completions.len();
-                        let mut fut = Box::pin(completions[i].tasks_disposed());
+                        let mut fut = std::pin::pin!(completions[i].tasks_disposed());
                         let _ = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()));
                     }
                 }
@@ -3434,7 +3434,7 @@ pub(crate) mod fuzz_harness {
                 FuzzNativeOp::TasksDisposed { idx } => {
                     if !completions.is_empty() {
                         let i = usize::from(idx) % completions.len();
-                        let mut fut = Box::pin(completions[i].tasks_disposed());
+                        let mut fut = std::pin::pin!(completions[i].tasks_disposed());
                         let _ = fut.as_mut().poll(&mut Context::from_waker(Waker::noop()));
                     }
                 }

@@ -6,6 +6,7 @@ all_features_ring := "json,charset,rustls,rustls-ring,rustls-native-roots,dns,dn
 all_features_aws_lc_rs := "json,charset,rustls,rustls-aws-lc-rs,rustls-native-roots,dns,dnssec,dot,doh,doh3,doq,blocking,tokio,smol,compio,http3,gzip,brotli,zstd,deflate,tower,tracing,wasi-p2,wasmtime"
 wasmtime_features_smol_ring := "wasmtime,smol,rustls,rustls-ring"
 wasmtime_features_compio_ring := "wasmtime,compio,rustls,rustls-ring"
+fuzz_features := "__internal-no-runtime,__fuzz,dns,json,charset,gzip,deflate,brotli,zstd"
 
 # ---------- Build ----------
 
@@ -61,6 +62,7 @@ clippy-all:
     cargo clippy -p aioduct --features {{ all_features_aws_lc_rs }} --all-targets -- -D warnings
     cargo clippy -p aioduct --features {{ wasmtime_features_smol_ring }} --all-targets -- -D warnings
     cargo clippy -p aioduct --features {{ wasmtime_features_compio_ring }} --all-targets -- -D warnings
+    cargo clippy -p aioduct --lib --no-default-features --features {{ fuzz_features }} -- -D warnings
     cargo clippy -p aioduct-cli --all-targets -- -D warnings
     cargo clippy -p aioduct-cli --no-default-features --features __fuzz --all-targets -- -D warnings
     cargo clippy -p xtask --all-targets -- -D warnings

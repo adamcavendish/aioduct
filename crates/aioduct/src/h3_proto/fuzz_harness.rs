@@ -975,8 +975,13 @@ pub fn fuzz_headers_invariants(
         let Ok(Some(FrameItem::Buffered { payload, .. })) = item else {
             unreachable!("encoded request trailers must decode as one HEADERS frame");
         };
-        let roundtrip = decode_response_trailers(&payload, &Method::POST, StatusCode::OK, cap)
-            .expect("valid encoded request trailers must decode as valid response trailers");
+        let roundtrip = match decode_response_trailers(&payload, &Method::POST, StatusCode::OK, cap)
+        {
+            Ok(roundtrip) => roundtrip,
+            Err(err) => unreachable!(
+                "valid encoded request trailers must decode as valid response trailers: {err:?}"
+            ),
+        };
         assert_eq!(roundtrip.len(), header_map.len());
         for (name, expected_value) in &header_map {
             let matching = roundtrip

@@ -4012,7 +4012,9 @@ fn verify_outbound_query(
         if !pad_opts[0].data.iter().all(|&b| b == 0) {
             return Err("outbound DoQ query Padding option contained non-zero octets".to_owned());
         }
-        if packet.len() <= MAX_DNS_MESSAGE_LEN && packet.len() % DOQ_QUERY_PADDING_BLOCK_SIZE != 0 {
+        if packet.len() <= MAX_DNS_MESSAGE_LEN
+            && !packet.len().is_multiple_of(DOQ_QUERY_PADDING_BLOCK_SIZE)
+        {
             return Err(format!(
                 "outbound DoQ query length {} is not a {}-octet multiple (RFC 8467 §4.1)",
                 packet.len(),

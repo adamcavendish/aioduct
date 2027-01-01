@@ -1118,7 +1118,7 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
                 }
                 let i = usize::from(dial_idx) % dials.len();
                 let pending = dials.swap_remove(i);
-                let mut start_fut = Box::pin(pending.dials.start::<FuzzRuntime>());
+                let mut start_fut = std::pin::pin!(pending.dials.start::<FuzzRuntime>());
                 let Poll::Ready(Ok((cand, ticket, observe))) = poll_noop(start_fut.as_mut()) else {
                     continue;
                 };
@@ -1304,7 +1304,7 @@ pub fn run_tcp_wait_and_race_sequence(limits: FuzzTcpWaitLimits, ops: &[FuzzTcpW
     exchange_trackers.clear();
     for comp in &completions {
         comp.io_disposed();
-        let mut fut = Box::pin(comp.tasks_disposed());
+        let mut fut = std::pin::pin!(comp.tasks_disposed());
         let _ = poll_noop(fut.as_mut());
     }
 

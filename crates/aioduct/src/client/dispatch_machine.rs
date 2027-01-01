@@ -1290,7 +1290,7 @@ pub(crate) mod fuzz_harness {
     }
 
     fn make_sync_h1_conn() -> Option<PooledConnection<BoxBodySend>> {
-        let mut fut = Box::pin(hyper::client::conn::http1::handshake::<_, BoxBodySend>(
+        let mut fut = std::pin::pin!(hyper::client::conn::http1::handshake::<_, BoxBodySend>(
             NullIo,
         ));
         let mut cx = Context::from_waker(Waker::noop());

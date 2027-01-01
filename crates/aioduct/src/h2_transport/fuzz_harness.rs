@@ -2598,7 +2598,7 @@ where
                     Arc::clone(&body_drops),
                 ),
             );
-            let mut f = Box::pin(conn.send_request(req));
+            let mut f = std::pin::pin!(conn.send_request(req));
             let _ = f.as_mut().poll(&mut cx);
             let _ = Pin::new(&mut driver).poll(&mut cx);
 
