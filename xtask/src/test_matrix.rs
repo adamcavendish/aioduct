@@ -53,7 +53,7 @@ const TOKIO_EXCLUSIVE_TEST_BUDGET: &[(&str, usize)] = &[
     ("aioduct (lib)::chunk_download", 5),
     ("aioduct (lib)::client", 28),
     ("aioduct (lib)::dns", 7),
-    ("aioduct (lib)::h3_transport", 133),
+    ("aioduct (lib)::h3_transport", 25),
     ("aioduct (lib)::happy_eyeballs", 10),
     ("aioduct (lib)::hsts", 1),
     ("aioduct (lib)::mode", 1),

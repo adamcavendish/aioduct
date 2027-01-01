@@ -20,12 +20,10 @@ use bytes::Bytes;
 
 use super::error::from_driver_termination;
 use crate::AioductError;
-#[cfg(any(feature = "tokio", feature = "smol"))]
-use crate::quic::QuicConnecting;
 use crate::quic::driver_state::DriverTermination;
 use crate::quic::{
-    EcnCodepoint, H3UdpSender, H3UdpSocket, QuicEndpoint, QuicRuntime, RuntimePollQuic,
-    UdpRecvMeta, UdpTransmit,
+    EcnCodepoint, H3UdpSender, H3UdpSocket, QuicConnecting, QuicEndpoint, QuicRuntime,
+    RuntimePollQuic, UdpRecvMeta, UdpTransmit,
 };
 use crate::runtime::RuntimePoll;
 
@@ -148,9 +146,6 @@ impl<R: RuntimePoll> ServerRuntime for QuicServerRuntimeAdapter<R> {
 /// loopback UDP on the same [`RuntimePoll`].
 pub(crate) struct TestPeer {
     server: ServerEndpoint,
-    // Kept alive alongside the paired server endpoint; client-side helpers are
-    // currently exercised only when `tokio` or `smol` `h3_transport` tests run.
-    #[cfg_attr(not(any(feature = "tokio", feature = "smol")), allow(dead_code))]
     client: QuicEndpoint,
 }
 
@@ -159,7 +154,6 @@ impl TestPeer {
         self.server.local_addr()
     }
 
-    #[cfg(any(feature = "tokio", feature = "smol"))]
     pub(crate) fn connect(
         &self,
         addr: SocketAddr,
@@ -177,7 +171,6 @@ impl TestPeer {
         self.client.driver()
     }
 
-    #[cfg(feature = "tokio")]
     pub(crate) fn client(&self) -> &QuicEndpoint {
         &self.client
     }

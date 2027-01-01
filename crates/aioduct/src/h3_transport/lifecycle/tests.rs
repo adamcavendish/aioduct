@@ -11,6 +11,9 @@ use std::time::Duration;
 use aioduct_test_server::h3::quic::{
     Connection as ServerConnection, ConnectionError as ServerConnectionError,
     HandshakeData as ServerHandshakeData, ReadError as ServerReadError,
+};
+#[cfg(any(feature = "tokio", feature = "smol"))]
+use aioduct_test_server::h3::quic::{
     RecvStream as ServerRecvStream, SendStream as ServerSendStream,
 };
 use aioduct_test_server::h3::{
@@ -29,8 +32,13 @@ use crate::quic::driver_state::DriverTermination;
 use crate::quic::{
     BoxUnitFuture, QuicConnection as ObservedConnection, QuicRuntime, RuntimePollQuic,
 };
-use crate::runtime::{RuntimeCompletion, RuntimePoll, TokioRuntime};
+#[cfg(feature = "tokio")]
+use crate::runtime::TokioRuntime;
+use crate::runtime::test_runtime::{DevPollRuntime, DevTcpConnector};
+use crate::runtime::{RuntimeCompletion, RuntimePoll};
 use crate::{HttpProtocolError, HttpProtocolVersion, PeerOrigin, QuicDriverErrorKind};
+
+type TestClient = crate::HttpEngine<DevPollRuntime, DevTcpConnector>;
 
 struct PendingBody(Arc<AtomicBool>);
 
@@ -94,6 +102,7 @@ async fn within<R: RuntimePoll, F: Future>(future: F) -> F::Output {
         .expect("H3 lifecycle operation did not complete")
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn completed_response_survives_driver_close<R: RuntimePoll>(wait_for_headers: bool) {
     let (_endpoint, connection, peer) = pair::<R>(16).await;
     let (acked, response_acked) = oneshot::channel();
@@ -158,6 +167,7 @@ async fn completed_response_survives_driver_close<R: RuntimePoll>(wait_for_heade
     assert_eq!(within::<R, _>(response.text()).await.unwrap(), "complete");
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_close_disposes_upload_and_preserves_unread_complete_response() {
     completed_response_survives_driver_close::<TokioRuntime>(true).await;
@@ -171,6 +181,7 @@ fn smol_close_disposes_upload_and_preserves_unread_complete_response() {
     >(true));
 }
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn tokio_close_detaches_unpolled_header_wait_and_preserves_complete_response() {
     completed_response_survives_driver_close::<TokioRuntime>(false).await;
@@ -186,9 +197,9 @@ fn smol_close_detaches_unpolled_header_wait_and_preserves_complete_response() {
 
 #[tokio::test]
 async fn cancelled_handshake_closes_quic_with_a_retained_handle() {
-    let (_endpoint, connection, peer) = pair::<TokioRuntime>(0).await;
+    let (_endpoint, connection, peer) = pair::<DevPollRuntime>(0).await;
     let retained = connection.clone();
-    let mut handshake = Box::pin(connect_h3::<TokioRuntime>(connection, None));
+    let mut handshake = Box::pin(connect_h3::<DevPollRuntime>(connection, None));
     assert!(
         handshake
             .as_mut()
@@ -201,33 +212,33 @@ async fn cancelled_handshake_closes_quic_with_a_retained_handle() {
         Some(ServerConnectionError::LocallyClosed)
     ));
     assert!(matches!(
-        within::<TokioRuntime, _>(peer.closed()).await,
+        within::<DevPollRuntime, _>(peer.closed()).await,
         ServerConnectionError::ApplicationClosed(_)
     ));
 }
 
 #[tokio::test]
 async fn never_polled_handshake_explicitly_closes_quic() {
-    let (_endpoint, connection, peer) = pair::<TokioRuntime>(16).await;
+    let (_endpoint, connection, peer) = pair::<DevPollRuntime>(16).await;
     let retained = connection.clone();
-    drop(connect_h3::<TokioRuntime>(connection, None));
+    drop(connect_h3::<DevPollRuntime>(connection, None));
     assert!(matches!(
         retained.close_reason(),
         Some(ServerConnectionError::LocallyClosed)
     ));
     assert!(matches!(
-        within::<TokioRuntime, _>(peer.closed()).await,
+        within::<DevPollRuntime, _>(peer.closed()).await,
         ServerConnectionError::ApplicationClosed(_)
     ));
 }
 
 #[tokio::test]
 async fn abandoned_handshake_preserves_existing_remote_close_cause() {
-    let (_endpoint, connection, peer) = pair::<TokioRuntime>(0).await;
+    let (_endpoint, connection, peer) = pair::<DevPollRuntime>(0).await;
     let retained = connection.clone();
     peer.close(quinn_proto::VarInt::from_u32(0x102), b"peer failure");
-    within::<TokioRuntime, _>(connection.closed()).await;
-    drop(connect_h3::<TokioRuntime>(connection, None));
+    within::<DevPollRuntime, _>(connection.closed()).await;
+    drop(connect_h3::<DevPollRuntime>(connection, None));
     assert!(
         matches!(retained.close_reason(), Some(ServerConnectionError::ApplicationClosed(close))
         if close.error_code.into_inner() == 0x102)
@@ -291,7 +302,7 @@ impl QuicRuntime for AbortableQuicRuntime {
 
 #[tokio::test]
 async fn lost_upload_waits_for_driver_outcome_instead_of_inventing_internal_error() {
-    let (_endpoint, connection, _peer) = pair::<TokioRuntime>(16).await;
+    let (_endpoint, connection, _peer) = pair::<DevPollRuntime>(16).await;
     let mut pooled = connect_h3::<DiscardTasks>(connection, None).await.unwrap();
     let group = pooled.task_group.clone().unwrap();
     let dropped = Arc::new(AtomicBool::new(false));
@@ -305,7 +316,7 @@ async fn lost_upload_waits_for_driver_outcome_instead_of_inventing_internal_erro
     // `DiscardTasks` drops the spawned per-request upload task immediately.
     // The unified QUIC+H3 driver must wake on `group.close()` and commit the
     // driver-stopped outcome rather than synthesizing an internal upload error.
-    let error = within::<TokioRuntime, _>(send_on_h3::<DiscardTasks>(
+    let error = within::<DevPollRuntime, _>(send_on_h3::<DiscardTasks>(
         sender,
         request,
         "https://localhost/pending".parse().unwrap(),
@@ -314,7 +325,7 @@ async fn lost_upload_waits_for_driver_outcome_instead_of_inventing_internal_erro
     ))
     .await
     .unwrap_err();
-    within::<TokioRuntime, _>(group.drained()).await;
+    within::<DevPollRuntime, _>(group.drained()).await;
     assert!(dropped.load(Ordering::SeqCst));
     assert!(error.to_string().contains("driver stopped"), "{error}");
     assert_eq!(lifecycle.core.responses.active(), 0);
@@ -324,8 +335,10 @@ async fn lost_upload_waits_for_driver_outcome_instead_of_inventing_internal_erro
 #[tokio::test]
 #[should_panic(expected = "MonoClock must match the driving RuntimeCompletion")]
 async fn send_on_h3_panics_in_debug_on_runtime_mismatch() {
-    let (_endpoint, connection, _peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
+    let (_endpoint, connection, _peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(connection, None)
+        .await
+        .unwrap();
     let request = http::Request::get("https://localhost/mismatch")
         .body(crate::body::box_send_body(
             http_body_util::Empty::<Bytes>::new().map_err(|never| match never {}),
@@ -346,10 +359,11 @@ async fn send_on_h3_panics_in_debug_on_runtime_mismatch() {
 
 #[tokio::test]
 async fn lost_h3_driver_detaches_retained_sse_and_pending_upload() {
-    let runtime = AbortableQuicRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()));
+    let runtime = AbortableQuicRuntime::new(Arc::new(RuntimePollQuic::<DevPollRuntime>::new()));
     let (_endpoint, connection, peer) =
-        pair_with_client_runtime::<TokioRuntime>(runtime.clone(), 16).await;
+        pair_with_client_runtime::<DevPollRuntime>(runtime.clone(), 16).await;
     let retained = connection.clone();
+    let (done_tx, done_rx) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         let mut control = peer.open_uni().await.unwrap();
         control.write_all(&[0, 4, 0]).await.unwrap();
@@ -357,11 +371,17 @@ async fn lost_h3_driver_detaches_retained_sse_and_pending_upload() {
         assert!(recv.read_chunk(4096, true).await.unwrap().is_some());
         send.write_all(&[1, 3, 0, 0, 0xd9, 0, 11]).await.unwrap();
         send.write_all(b"data: one\n\n").await.unwrap();
-        // Retain the stream without FIN: the second SSE read must remain live.
-        peer.closed().await;
+        // Retain the stream without FIN until the client aborts its unified
+        // connection driver and completes its assertions; an aborted driver
+        // cannot emit `CONNECTION_CLOSE` on the wire, so waiting on
+        // `peer.closed()` would depend on an incidental PTO/stateless-reset
+        // race when the client ACKed the first event before abort.
+        let _ = done_rx.await;
         drop((send, recv, control));
     });
-    let mut pooled = connect_h3::<TokioRuntime>(connection, None).await.unwrap();
+    let mut pooled = connect_h3::<DevPollRuntime>(connection, None)
+        .await
+        .unwrap();
     let group = pooled.task_group.clone().unwrap();
     let dropped = Arc::new(AtomicBool::new(false));
     let request = http::Request::post("https://localhost/events")
@@ -371,7 +391,7 @@ async fn lost_h3_driver_detaches_retained_sse_and_pending_upload() {
         unreachable!()
     };
     let lifecycle = sender.lifecycle.clone();
-    let response = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let response = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         request,
         "https://localhost/events".parse().unwrap(),
@@ -381,7 +401,7 @@ async fn lost_h3_driver_detaches_retained_sse_and_pending_upload() {
     .await
     .unwrap();
     let mut sse = response.into_sse_stream();
-    let crate::sse::SseEvent::Message(first) = within::<TokioRuntime, _>(sse.next())
+    let crate::sse::SseEvent::Message(first) = within::<DevPollRuntime, _>(sse.next())
         .await
         .unwrap()
         .unwrap()
@@ -397,39 +417,43 @@ async fn lost_h3_driver_detaches_retained_sse_and_pending_upload() {
     );
     // Abort task 1 (the unified QUIC+H3 connection driver).
     runtime.abort(1);
-    within::<TokioRuntime, _>(group.drained()).await;
+    within::<DevPollRuntime, _>(group.drained()).await;
     assert!(dropped.load(Ordering::SeqCst));
     assert_eq!(lifecycle.core.responses.active(), 0);
     assert!(matches!(
         retained.close_reason(),
         Some(quinn_proto::ConnectionError::LocallyClosed)
     ));
-    let error = within::<TokioRuntime, _>(next).await.unwrap().unwrap_err();
+    let error = within::<DevPollRuntime, _>(next)
+        .await
+        .unwrap()
+        .unwrap_err();
     assert!(error.to_string().contains("driver stopped"), "{error}");
     assert!(sse.next().await.is_none());
     drop(retained);
     drop(pooled);
-    within::<TokioRuntime, _>(server).await.unwrap();
+    let _ = done_tx.send(());
+    within::<DevPollRuntime, _>(server).await.unwrap();
 }
 
 impl RuntimeCompletion for DiscardTasks {
     type Mode = crate::mode::SendMode;
-    type Sleep = <TokioRuntime as RuntimeCompletion>::Sleep;
+    type Sleep = <DevPollRuntime as RuntimeCompletion>::Sleep;
 
     fn now() -> std::time::Instant {
-        TokioRuntime::now()
+        DevPollRuntime::now()
     }
     fn system_time() -> std::time::SystemTime {
-        TokioRuntime::system_time()
+        DevPollRuntime::system_time()
     }
     fn sleep(duration: Duration) -> Self::Sleep {
-        TokioRuntime::sleep(duration)
+        DevPollRuntime::sleep(duration)
     }
     fn sleep_until(deadline: std::time::Instant) -> Self::Sleep {
-        TokioRuntime::sleep_until(deadline)
+        DevPollRuntime::sleep_until(deadline)
     }
     fn block_on<F: Future>(future: F) -> Result<F::Output, crate::AioductError> {
-        TokioRuntime::block_on(future)
+        DevPollRuntime::block_on(future)
     }
 }
 
@@ -441,12 +465,12 @@ impl RuntimePoll for DiscardTasks {
 
 #[tokio::test]
 async fn unpolled_driver_loss_is_persistent_and_explicitly_closes_quic() {
-    let runtime = AbortableQuicRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()));
+    let runtime = AbortableQuicRuntime::new(Arc::new(RuntimePollQuic::<DevPollRuntime>::new()));
     let (_endpoint, connection, _peer) =
-        pair_with_client_runtime::<TokioRuntime>(runtime.clone(), 16).await;
+        pair_with_client_runtime::<DevPollRuntime>(runtime.clone(), 16).await;
     let retained = connection.clone();
     let driver_receipt = connection.driver().clone();
-    let clock = crate::clock::MonoClock::for_runtime::<TokioRuntime>();
+    let clock = crate::clock::MonoClock::for_runtime::<DevPollRuntime>();
     let prepared = crate::h3_transport::prepare_h3_with_group::<crate::mode::SendMode>(
         crate::h3_transport::lifecycle::HandshakeGuard::new(connection),
         None,
@@ -461,10 +485,10 @@ async fn unpolled_driver_loss_is_persistent_and_explicitly_closes_quic() {
     // driver task; attach_driver_task must synchronously finalize the unpolled
     // H3 supervisor and mark the connection unusable.
     runtime.abort(1);
-    within::<TokioRuntime, _>(driver_receipt.disposed()).await;
+    within::<DevPollRuntime, _>(driver_receipt.disposed()).await;
     let pooled = prepared.activate().unwrap().unwrap();
     let group = pooled.task_group.as_ref().unwrap();
-    within::<TokioRuntime, _>(group.drained()).await;
+    within::<DevPollRuntime, _>(group.drained()).await;
     assert!(!pooled.is_ready());
     assert!(matches!(
         retained.close_reason(),
@@ -528,10 +552,10 @@ fn established_driver_cause_preserves_peer_protocol_close_over_concurrent_driver
 
 #[tokio::test]
 async fn established_peer_version_fallback_survives_concurrent_endpoint_loss() {
-    let runtime = AbortableQuicRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()));
+    let runtime = AbortableQuicRuntime::new(Arc::new(RuntimePollQuic::<DevPollRuntime>::new()));
     let (endpoint, connection, peer) =
-        pair_with_client_runtime::<TokioRuntime>(runtime.clone(), 16).await;
-    let clock = crate::clock::MonoClock::for_runtime::<TokioRuntime>();
+        pair_with_client_runtime::<DevPollRuntime>(runtime.clone(), 16).await;
+    let clock = crate::clock::MonoClock::for_runtime::<DevPollRuntime>();
     let prepared = crate::h3_transport::prepare_h3_with_group::<crate::mode::SendMode>(
         crate::h3_transport::lifecycle::HandshakeGuard::new(connection.clone()),
         None,
@@ -549,14 +573,14 @@ async fn established_peer_version_fallback_survives_concurrent_endpoint_loss() {
         quinn_proto::VarInt::from_u32(crate::HttpProtocolError::H3_VERSION_FALLBACK as u32),
         b"fallback",
     );
-    within::<TokioRuntime, _>(connection.closed()).await;
+    within::<DevPollRuntime, _>(connection.closed()).await;
     endpoint
         .client()
         .driver()
         .record_io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
     let pooled = prepared.activate().unwrap().unwrap();
     let group = pooled.task_group.as_ref().unwrap();
-    within::<TokioRuntime, _>(group.drained()).await;
+    within::<DevPollRuntime, _>(group.drained()).await;
     let HttpConnection::H3(sender) = &pooled.conn else {
         unreachable!()
     };
@@ -573,8 +597,8 @@ async fn established_peer_version_fallback_survives_concurrent_endpoint_loss() {
     // established connection preserves decoded `H3_VERSION_FALLBACK` over
     // concurrent `EndpointLost(Io)`.
     let (endpoint2, connection2, peer2) =
-        pair_with_client_runtime::<TokioRuntime>(runtime, 16).await;
-    let pooled2 = connect_h3::<TokioRuntime>(connection2.clone(), None)
+        pair_with_client_runtime::<DevPollRuntime>(runtime, 16).await;
+    let pooled2 = connect_h3::<DevPollRuntime>(connection2.clone(), None)
         .await
         .unwrap();
     let raw_sender = match &pooled2.conn {
@@ -585,7 +609,7 @@ async fn established_peer_version_fallback_survives_concurrent_endpoint_loss() {
         quinn_proto::VarInt::from_u32(HttpProtocolError::H3_VERSION_FALLBACK as u32),
         b"fallback",
     );
-    within::<TokioRuntime, _>(connection2.closed()).await;
+    within::<DevPollRuntime, _>(connection2.closed()).await;
     endpoint2
         .client()
         .driver()

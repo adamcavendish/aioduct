@@ -19,7 +19,7 @@ fn buffered_body(bytes: &'static [u8]) -> BoxBodySend {
 }
 
 async fn assert_peer_application_close(peer: &ServerConnection, expected_code: u64) {
-    let closed = within::<TokioRuntime, _>(peer.closed()).await;
+    let closed = within::<DevPollRuntime, _>(peer.closed()).await;
     assert!(
         matches!(
             closed,
@@ -39,10 +39,10 @@ async fn assert_peer_application_close(peer: &ServerConnection, expected_code: u
 //# alternative mechanism to indicate the target host is used.
 #[tokio::test]
 async fn quic_tls_handshake_sends_sni_for_domain_name() {
-    let ep = endpoint::<TokioRuntime>(16, 16);
+    let ep = endpoint::<DevPollRuntime>(16, 16);
     let addr = ep.local_addr().unwrap();
     let (client, server_sni) =
-        within::<TokioRuntime, _>(join(ep.connect(addr, "localhost").unwrap(), async {
+        within::<DevPollRuntime, _>(join(ep.connect(addr, "localhost").unwrap(), async {
             let incoming = ep.accept().await.unwrap();
             let mut connecting = incoming.accept().unwrap();
             let handshake = connecting.handshake_data().await.unwrap();
@@ -64,8 +64,8 @@ async fn quic_tls_handshake_sends_sni_for_domain_name() {
 //# content or trailer sections.
 #[tokio::test]
 async fn multiple_1xx_interim_responses_precede_final_and_malformed_1xx_fails() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
@@ -117,7 +117,7 @@ async fn multiple_1xx_interim_responses_precede_final_and_malformed_1xx_fails() 
 
     let uri: Uri = "https://localhost/interim".parse().unwrap();
     let req1 = Request::get(&uri).body(empty_body()).unwrap();
-    let resp1 = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let resp1 = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         req1,
         uri.clone(),
@@ -127,22 +127,26 @@ async fn multiple_1xx_interim_responses_precede_final_and_malformed_1xx_fails() 
     .await
     .unwrap();
     assert_eq!(resp1.status(), StatusCode::OK);
-    assert_eq!(within::<TokioRuntime, _>(resp1.text()).await.unwrap(), "ok");
+    assert_eq!(
+        within::<DevPollRuntime, _>(resp1.text()).await.unwrap(),
+        "ok"
+    );
 
     let req2 = Request::get(&uri).body(empty_body()).unwrap();
-    let err2 = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(sender, req2, uri, None, None))
-        .await
-        .unwrap_err();
+    let err2 =
+        within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(sender, req2, uri, None, None))
+            .await
+            .unwrap_err();
     assert!(
         err2.to_string().contains("H3_MESSAGE_ERROR"),
         "expected H3_MESSAGE_ERROR for 1xx Content-Length, got {err2:?}"
     );
     let _ = done_tx.send(());
-    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(server).await.unwrap();
 
     // Separate connection: 103 interim head followed by DATA frame instead of final HEADERS -> H3_FRAME_UNEXPECTED.
-    let (_ep2, client2, peer2) = pair::<TokioRuntime>(16).await;
-    let mut pooled2 = connect_h3::<TokioRuntime>(client2, None).await.unwrap();
+    let (_ep2, client2, peer2) = pair::<DevPollRuntime>(16).await;
+    let mut pooled2 = connect_h3::<DevPollRuntime>(client2, None).await.unwrap();
     let HttpConnection::H3(sender2) = &mut pooled2.conn else {
         unreachable!()
     };
@@ -160,7 +164,7 @@ async fn multiple_1xx_interim_responses_precede_final_and_malformed_1xx_fails() 
         drop(control);
     });
     let uri2: Uri = "https://localhost/interim-data".parse().unwrap();
-    let err = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let err = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender2,
         Request::get(&uri2).body(empty_body()).unwrap(),
         uri2,
@@ -173,7 +177,7 @@ async fn multiple_1xx_interim_responses_precede_final_and_malformed_1xx_fails() 
         err.to_string().contains("H3_FRAME_UNEXPECTED"),
         "expected H3_FRAME_UNEXPECTED, got {err:?}"
     );
-    within::<TokioRuntime, _>(peer_task).await.unwrap();
+    within::<DevPollRuntime, _>(peer_task).await.unwrap();
 }
 
 //= references/rfc/rfc9114.txt#section-4.1
@@ -184,8 +188,8 @@ async fn multiple_1xx_interim_responses_precede_final_and_malformed_1xx_fails() 
 //# receiving a response to their request.
 #[tokio::test]
 async fn client_closes_request_send_stream_without_waiting_for_response() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
@@ -220,12 +224,13 @@ async fn client_closes_request_send_stream_without_waiting_for_response() {
     let req = Request::post(&uri)
         .body(buffered_body(b"request payload"))
         .unwrap();
-    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(sender, req, uri, None, None))
-        .await
-        .unwrap();
+    let resp =
+        within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(sender, req, uri, None, None))
+            .await
+            .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let _ = done_tx.send(());
-    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(server).await.unwrap();
 }
 
 //= references/rfc/rfc9114.txt#section-4.1
@@ -238,8 +243,8 @@ async fn client_closes_request_send_stream_without_waiting_for_response() {
 //# the request and close the stream normally.
 #[tokio::test]
 async fn early_complete_response_without_stop_allows_upload_to_finish() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
@@ -286,12 +291,13 @@ async fn early_complete_response_without_stop_allows_upload_to_finish() {
     ));
     let uri: Uri = "https://localhost/early-continue".parse().unwrap();
     let req = Request::post(&uri).body(body).unwrap();
-    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(sender, req, uri, None, None))
-        .await
-        .unwrap();
+    let resp =
+        within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(sender, req, uri, None, None))
+            .await
+            .unwrap();
     assert_eq!(resp.status(), StatusCode::ACCEPTED);
     assert_eq!(
-        within::<TokioRuntime, _>(resp.text()).await.unwrap(),
+        within::<DevPollRuntime, _>(resp.text()).await.unwrap(),
         "early"
     );
 
@@ -300,10 +306,10 @@ async fn early_complete_response_without_stop_allows_upload_to_finish() {
         .send(Bytes::from_static(b"tail upload"))
         .unwrap();
     assert_eq!(
-        within::<TokioRuntime, _>(done_rx).await.unwrap(),
+        within::<DevPollRuntime, _>(done_rx).await.unwrap(),
         b"tail upload"
     );
-    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(server).await.unwrap();
 }
 
 //= references/rfc/rfc9114.txt#section-4.1.1
@@ -324,8 +330,8 @@ async fn early_complete_response_without_stop_allows_upload_to_finish() {
 //# closure of the request stream with this error code.
 #[tokio::test]
 async fn local_cancellation_terminates_both_stream_directions_with_h3_request_cancelled() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
@@ -366,9 +372,9 @@ async fn local_cancellation_terminates_both_stream_directions_with_h3_request_ca
     let req = Request::post(&uri)
         .body(crate::body::box_send_body(PendingBody(dropped.clone())))
         .unwrap();
-    let mut sending = Box::pin(send_on_h3::<TokioRuntime>(sender, req, uri, None, None));
+    let mut sending = Box::pin(send_on_h3::<DevPollRuntime>(sender, req, uri, None, None));
     let mut seen_rx = Box::pin(seen_rx);
-    within::<TokioRuntime, _>(futures_util::future::poll_fn(|cx| {
+    within::<DevPollRuntime, _>(futures_util::future::poll_fn(|cx| {
         assert!(sending.as_mut().poll(cx).is_pending());
         seen_rx.as_mut().poll(cx)
     }))
@@ -376,16 +382,16 @@ async fn local_cancellation_terminates_both_stream_directions_with_h3_request_ca
     .unwrap();
     send_headers_tx.send(()).unwrap();
     // Wait for response headers, then drop the incomplete response before EOF.
-    let resp = within::<TokioRuntime, _>(sending).await.unwrap();
+    let resp = within::<DevPollRuntime, _>(sending).await.unwrap();
     drop(resp);
 
-    let (recv_reset, send_stopped) = within::<TokioRuntime, _>(codes_rx).await.unwrap();
+    let (recv_reset, send_stopped) = within::<DevPollRuntime, _>(codes_rx).await.unwrap();
     let cancelled = H3Code::H3_REQUEST_CANCELLED.value();
     assert_eq!(recv_reset, cancelled);
     assert_eq!(send_stopped, cancelled);
     assert_ne!(recv_reset, H3Code::H3_REQUEST_REJECTED.value());
     assert!(dropped.load(Ordering::SeqCst));
-    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(server).await.unwrap();
 }
 
 //= references/rfc/rfc9114.txt#section-4.1.2
@@ -405,8 +411,8 @@ async fn local_cancellation_terminates_both_stream_directions_with_h3_request_ca
 //# (Section 15.2.2 of [HTTP]).
 #[tokio::test]
 async fn malformed_response_headers_and_101_abort_stream_with_h3_message_error() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
@@ -530,7 +536,7 @@ async fn malformed_response_headers_and_101_abort_stream_with_h3_message_error()
     for &case in cases {
         let path = case.path;
         let uri: Uri = format!("https://localhost{path}").parse().unwrap();
-        let err = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+        let err = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
             sender,
             Request::get(&uri).body(empty_body()).unwrap(),
             uri,
@@ -546,7 +552,7 @@ async fn malformed_response_headers_and_101_abort_stream_with_h3_message_error()
     }
 
     for _ in 0..expected_count {
-        let (path, code) = within::<TokioRuntime, _>(stop_rx.recv()).await.unwrap();
+        let (path, code) = within::<DevPollRuntime, _>(stop_rx.recv()).await.unwrap();
         assert_eq!(
             code,
             H3Code::H3_MESSAGE_ERROR,
@@ -555,7 +561,7 @@ async fn malformed_response_headers_and_101_abort_stream_with_h3_message_error()
     }
 
     let ok_uri: Uri = "https://localhost/healthy".parse().unwrap();
-    let ok = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let ok = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&ok_uri).body(empty_body()).unwrap(),
         ok_uri,
@@ -564,9 +570,12 @@ async fn malformed_response_headers_and_101_abort_stream_with_h3_message_error()
     ))
     .await
     .unwrap();
-    assert_eq!(within::<TokioRuntime, _>(ok.text()).await.unwrap(), "alive");
+    assert_eq!(
+        within::<DevPollRuntime, _>(ok.text()).await.unwrap(),
+        "alive"
+    );
     let _ = done_tx.send(());
-    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(server).await.unwrap();
 }
 
 //= references/rfc/rfc9114.txt#section-4.1.2
@@ -580,8 +589,8 @@ async fn malformed_response_headers_and_101_abort_stream_with_h3_message_error()
 //# no content is included in DATA frames.
 #[tokio::test]
 async fn content_length_mismatch_and_bodyless_responses_enforced() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
@@ -761,7 +770,7 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
 
     // 1. Exact
     let uri: Uri = "https://localhost/exact".parse().unwrap();
-    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let resp = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&uri).body(empty_body()).unwrap(),
         uri,
@@ -771,13 +780,13 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
     .await
     .unwrap();
     assert_eq!(
-        within::<TokioRuntime, _>(resp.text()).await.unwrap(),
+        within::<DevPollRuntime, _>(resp.text()).await.unwrap(),
         "hello"
     );
 
     // 2. Short
     let uri: Uri = "https://localhost/short".parse().unwrap();
-    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let resp = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&uri).body(empty_body()).unwrap(),
         uri,
@@ -786,7 +795,7 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
     ))
     .await
     .unwrap();
-    let err = within::<TokioRuntime, _>(resp.bytes()).await.unwrap_err();
+    let err = within::<DevPollRuntime, _>(resp.bytes()).await.unwrap_err();
     assert!(
         matches!(err, AioductError::InvalidHeader(ref m) if m.contains("Content-Length is 10")),
         "{err:?}"
@@ -794,7 +803,7 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
 
     // 3. Oversized
     let uri: Uri = "https://localhost/oversized".parse().unwrap();
-    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let resp = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&uri).body(empty_body()).unwrap(),
         uri,
@@ -803,7 +812,7 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
     ))
     .await
     .unwrap();
-    let err = within::<TokioRuntime, _>(resp.bytes()).await.unwrap_err();
+    let err = within::<DevPollRuntime, _>(resp.bytes()).await.unwrap_err();
     assert!(
         matches!(err, AioductError::InvalidHeader(ref m) if m.contains("exceeds Content-Length 3")),
         "{err:?}"
@@ -811,7 +820,7 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
 
     // 4. HEAD valid
     let uri: Uri = "https://localhost/head".parse().unwrap();
-    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let resp = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::head(&uri).body(empty_body()).unwrap(),
         uri,
@@ -822,7 +831,7 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
     .unwrap();
     assert_eq!(resp.headers()[http::header::CONTENT_LENGTH], "1024");
     assert!(
-        within::<TokioRuntime, _>(resp.bytes())
+        within::<DevPollRuntime, _>(resp.bytes())
             .await
             .unwrap()
             .is_empty()
@@ -830,7 +839,7 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
 
     // 5. 304 valid
     let uri: Uri = "https://localhost/304".parse().unwrap();
-    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let resp = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&uri).body(empty_body()).unwrap(),
         uri,
@@ -842,7 +851,7 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
     assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
     assert_eq!(resp.headers()[http::header::CONTENT_LENGTH], "512");
     assert!(
-        within::<TokioRuntime, _>(resp.bytes())
+        within::<DevPollRuntime, _>(resp.bytes())
             .await
             .unwrap()
             .is_empty()
@@ -861,10 +870,10 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
             .body(empty_body())
             .unwrap();
         let resp =
-            within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(sender, req, uri, None, None))
+            within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(sender, req, uri, None, None))
                 .await
                 .unwrap();
-        let err = within::<TokioRuntime, _>(resp.bytes()).await.unwrap_err();
+        let err = within::<DevPollRuntime, _>(resp.bytes()).await.unwrap_err();
         assert!(
             matches!(err, AioductError::InvalidHeader(ref m) if m.contains("exceeds Content-Length 0")),
             "{path}: {err:?}"
@@ -872,7 +881,7 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
     }
 
     for _ in 0..4 {
-        let (label, code) = within::<TokioRuntime, _>(stop_rx.recv()).await.unwrap();
+        let (label, code) = within::<DevPollRuntime, _>(stop_rx.recv()).await.unwrap();
         assert_eq!(code, H3Code::H3_MESSAGE_ERROR, "{label}");
     }
 
@@ -886,15 +895,16 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
         .header(http::header::CONTENT_LENGTH, "10")
         .body(short_stream)
         .unwrap();
-    let err = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(sender, req, uri, None, None))
-        .await
-        .unwrap_err();
+    let err =
+        within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(sender, req, uri, None, None))
+            .await
+            .unwrap_err();
     assert!(
         matches!(err, AioductError::InvalidHeader(ref m) if m.contains("Content-Length is 10")),
         "{err:?}"
     );
     let _ = done_tx.send(());
-    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(server).await.unwrap();
 }
 
 //= references/rfc/rfc9114.txt#section-4.3.1
@@ -907,8 +917,8 @@ async fn content_length_mismatch_and_bodyless_responses_enforced() {
 //# [HTTP].
 #[tokio::test]
 async fn empty_path_uri_sends_slash_on_the_wire() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
@@ -932,7 +942,7 @@ async fn empty_path_uri_sends_slash_on_the_wire() {
     });
 
     let uri: Uri = "https://localhost".parse().unwrap();
-    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let resp = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&uri).body(empty_body()).unwrap(),
         uri,
@@ -943,7 +953,7 @@ async fn empty_path_uri_sends_slash_on_the_wire() {
     .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let _ = done_tx.send(());
-    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(server).await.unwrap();
 }
 
 //= references/rfc/rfc9114.txt#section-4.6
@@ -959,8 +969,8 @@ async fn unexpected_push_stream_closes_connection_with_h3_id_error() {
         // 2-byte non-minimal QUIC varint encoding of 0x01 split across two chunks.
         vec![&[0x40u8][..], &[0x01u8, 0x00][..]],
     ] {
-        let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+        let pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
 
         let mut control = peer.open_uni().await.unwrap();
@@ -972,7 +982,7 @@ async fn unexpected_push_stream_closes_connection_with_h3_id_error() {
             tokio::task::yield_now().await;
         }
         assert_peer_application_close(&peer, H3Code::H3_ID_ERROR.value()).await;
-        within::<TokioRuntime, _>(group.drained()).await;
+        within::<DevPollRuntime, _>(group.drained()).await;
         drop((push, control));
     }
 }
@@ -983,8 +993,8 @@ async fn unexpected_push_stream_closes_connection_with_h3_id_error() {
 //# received MUST be treated as a connection error of type H3_ID_ERROR.
 #[tokio::test]
 async fn increasing_goaway_id_closes_connection_with_h3_id_error() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let group = pooled.task_group.clone().unwrap();
 
     let mut control = peer.open_uni().await.unwrap();
@@ -994,7 +1004,7 @@ async fn increasing_goaway_id_closes_connection_with_h3_id_error() {
         .await
         .unwrap();
     assert_peer_application_close(&peer, H3Code::H3_ID_ERROR.value()).await;
-    within::<TokioRuntime, _>(group.drained()).await;
+    within::<DevPollRuntime, _>(group.drained()).await;
     drop(control);
 }
 
@@ -1004,15 +1014,15 @@ async fn increasing_goaway_id_closes_connection_with_h3_id_error() {
 //# of any other type as a connection error of type H3_ID_ERROR.
 #[tokio::test]
 async fn goaway_with_non_request_stream_id_closes_connection_with_h3_id_error() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let group = pooled.task_group.clone().unwrap();
 
     let mut control = peer.open_uni().await.unwrap();
     // Stream ID 1 is server-initiated bidirectional, not client-initiated bidirectional.
     control.write_all(&[0, 4, 0, 7, 1, 1]).await.unwrap();
     assert_peer_application_close(&peer, H3Code::H3_ID_ERROR.value()).await;
-    within::<TokioRuntime, _>(group.drained()).await;
+    within::<DevPollRuntime, _>(group.drained()).await;
     drop(control);
 }
 
@@ -1025,10 +1035,10 @@ async fn goaway_with_non_request_stream_id_closes_connection_with_h3_id_error() 
 async fn graceful_shutdown_after_goaway_closes_with_h3_no_error() {
     use crate::pool::{ConnectionPool, PoolKey};
 
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let group = pooled.task_group.clone().unwrap();
-    let pool = ConnectionPool::for_runtime::<TokioRuntime>();
+    let pool = ConnectionPool::for_runtime::<DevPollRuntime>();
     let key = PoolKey::new(http::uri::Scheme::HTTPS, "localhost".parse().unwrap());
     let watch = pool.track_exchanges(&key, &mut pooled, true);
     let Some(ActiveStreamPermit::H3(lease)) = pooled.take_active_stream_permit() else {
@@ -1039,7 +1049,7 @@ async fn graceful_shutdown_after_goaway_closes_with_h3_no_error() {
     };
     let admission_closed = sender.admission_closed();
     let uri: Uri = "https://localhost/graceful".parse().unwrap();
-    let req_fut = send_on_h3::<TokioRuntime>(
+    let req_fut = send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&uri).body(empty_body()).unwrap(),
         uri,
@@ -1049,7 +1059,7 @@ async fn graceful_shutdown_after_goaway_closes_with_h3_no_error() {
     pool.checkin(key, pooled);
 
     let mut h3 = H3ServerConnection::new(peer.clone()).await.unwrap();
-    let (resp, mut stream) = within::<TokioRuntime, _>(join(req_fut, async {
+    let (resp, mut stream) = within::<DevPollRuntime, _>(join(req_fut, async {
         let (_, mut stream) = h3
             .accept()
             .await
@@ -1065,15 +1075,15 @@ async fn graceful_shutdown_after_goaway_closes_with_h3_no_error() {
     let resp = resp.unwrap();
 
     h3.shutdown(1).await.unwrap(); // GOAWAY(4) lets stream 0 finish.
-    within::<TokioRuntime, _>(admission_closed).await;
-    within::<TokioRuntime, _>(watch).await;
+    within::<DevPollRuntime, _>(admission_closed).await;
+    within::<DevPollRuntime, _>(watch).await;
     stream.send_data(Bytes::from_static(b"done")).await.unwrap();
     stream.finish().await.unwrap();
     assert_eq!(
-        within::<TokioRuntime, _>(resp.text()).await.unwrap(),
+        within::<DevPollRuntime, _>(resp.text()).await.unwrap(),
         "done"
     );
-    within::<TokioRuntime, _>(group.drained()).await;
+    within::<DevPollRuntime, _>(group.drained()).await;
     assert_peer_application_close(&peer, H3Code::H3_NO_ERROR.value()).await;
 }
 
@@ -1085,8 +1095,8 @@ async fn graceful_shutdown_after_goaway_closes_with_h3_no_error() {
 //# been negotiated.
 #[tokio::test]
 async fn server_initiated_bidi_stream_closes_connection_with_h3_stream_creation_error() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let group = pooled.task_group.clone().unwrap();
 
     let mut control = peer.open_uni().await.unwrap();
@@ -1095,7 +1105,7 @@ async fn server_initiated_bidi_stream_closes_connection_with_h3_stream_creation_
     let (mut bidi_send, _bidi_recv) = peer.open_bi().await.unwrap();
     bidi_send.write_all(&[0x00]).await.unwrap();
     assert_peer_application_close(&peer, H3Code::H3_STREAM_CREATION_ERROR.value()).await;
-    within::<TokioRuntime, _>(group.drained()).await;
+    within::<DevPollRuntime, _>(group.drained()).await;
     drop((bidi_send, control));
 }
 
@@ -1115,8 +1125,8 @@ async fn server_initiated_bidi_stream_closes_connection_with_h3_stream_creation_
 //# to be a connection error of any kind.
 #[tokio::test]
 async fn empty_uni_stream_and_unknown_uni_stream_type_do_not_fail_connection() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
@@ -1160,7 +1170,7 @@ async fn empty_uni_stream_and_unknown_uni_stream_type_do_not_fail_connection() {
     });
 
     let uri: Uri = "https://localhost/uni-tolerant".parse().unwrap();
-    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let resp = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&uri).body(empty_body()).unwrap(),
         uri,
@@ -1169,9 +1179,12 @@ async fn empty_uni_stream_and_unknown_uni_stream_type_do_not_fail_connection() {
     ))
     .await
     .unwrap();
-    assert_eq!(within::<TokioRuntime, _>(resp.text()).await.unwrap(), "ok");
+    assert_eq!(
+        within::<DevPollRuntime, _>(resp.text()).await.unwrap(),
+        "ok"
+    );
     let _ = done_tx.send(());
-    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(server).await.unwrap();
 }
 
 //= references/rfc/rfc9114.txt#section-6.2.1
@@ -1189,40 +1202,40 @@ async fn empty_uni_stream_and_unknown_uni_stream_type_do_not_fail_connection() {
 async fn control_stream_violations_trigger_mandated_connection_errors() {
     // 1. Non-SETTINGS first frame (GOAWAY) -> H3_MISSING_SETTINGS.
     {
-        let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+        let pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
         let mut control = peer.open_uni().await.unwrap();
         control.write_all(&[0, 7, 1, 0]).await.unwrap();
         assert_peer_application_close(&peer, H3Code::H3_MISSING_SETTINGS.value()).await;
-        within::<TokioRuntime, _>(group.drained()).await;
+        within::<DevPollRuntime, _>(group.drained()).await;
         drop(control);
     }
 
     // 2. Duplicate control stream -> H3_STREAM_CREATION_ERROR.
     {
-        let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+        let pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
         let mut c1 = peer.open_uni().await.unwrap();
         c1.write_all(&[0, 4, 0]).await.unwrap();
         let mut c2 = peer.open_uni().await.unwrap();
         c2.write_all(&[0, 4, 0]).await.unwrap();
         assert_peer_application_close(&peer, H3Code::H3_STREAM_CREATION_ERROR.value()).await;
-        within::<TokioRuntime, _>(group.drained()).await;
+        within::<DevPollRuntime, _>(group.drained()).await;
         drop((c1, c2));
     }
 
     // 3. Peer closes its control stream -> H3_CLOSED_CRITICAL_STREAM.
     {
-        let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+        let pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
         let mut control = peer.open_uni().await.unwrap();
         control.write_all(&[0, 4, 0]).await.unwrap();
         control.finish().unwrap();
         assert_peer_application_close(&peer, H3Code::H3_CLOSED_CRITICAL_STREAM.value()).await;
-        within::<TokioRuntime, _>(group.drained()).await;
+        within::<DevPollRuntime, _>(group.drained()).await;
     }
 }
 
@@ -1257,13 +1270,13 @@ async fn settings_and_control_stream_frame_violations_trigger_mandated_errors() 
             H3Code::H3_FRAME_UNEXPECTED.value(),
         ),
     ] {
-        let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+        let pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
         let mut control = peer.open_uni().await.unwrap();
         control.write_all(bytes).await.unwrap();
         assert_peer_application_close(&peer, expected).await;
-        within::<TokioRuntime, _>(group.drained()).await;
+        within::<DevPollRuntime, _>(group.drained()).await;
         drop(control);
     }
 }
@@ -1307,15 +1320,15 @@ async fn peer_close_with_reserved_or_unknown_error_code_is_observed_as_clean_clo
     }
 
     for (code, expect_error) in [(0x21u32, false), (0xdead, false), (0x102, true)] {
-        let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
+        let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
         let recorder = CloseRecorder::default();
         let observation = ConnectionObservationOwner::new(&Provider(recorder.clone()));
-        let pooled = connect_h3::<TokioRuntime>(client, observation)
+        let pooled = connect_h3::<DevPollRuntime>(client, observation)
             .await
             .unwrap();
         let group = pooled.task_group.clone().unwrap();
         peer.close(quinn_proto::VarInt::from_u32(code), b"peer close");
-        within::<TokioRuntime, _>(group.drained()).await;
+        within::<DevPollRuntime, _>(group.drained()).await;
         let errors = recorder.errors.lock().unwrap();
         assert_eq!(errors.len(), 1, "code {code:#x}");
         assert_eq!(
@@ -1329,8 +1342,8 @@ async fn peer_close_with_reserved_or_unknown_error_code_is_observed_as_clean_clo
 
 #[tokio::test]
 async fn oversized_streaming_request_resets_upload_instead_of_sending_excess_data() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
@@ -1397,15 +1410,16 @@ async fn oversized_streaming_request_resets_upload_instead_of_sending_excess_dat
             frames,
         )))
         .unwrap();
-    let err = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(sender, req, uri, None, None))
-        .await
-        .unwrap_err();
+    let err =
+        within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(sender, req, uri, None, None))
+            .await
+            .unwrap_err();
     assert!(
         matches!(err, AioductError::InvalidHeader(ref m) if m.contains("exceeds Content-Length 4")),
         "{err:?}"
     );
     let _ = done_tx.send(());
-    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(server).await.unwrap();
 }
 
 fn h3_raw_frame(frame_type: u64, payload: &[u8]) -> Vec<u8> {
@@ -1438,8 +1452,8 @@ async fn truncated_data_frame_at_clean_fin_closes_with_h3_frame_error_without_pa
     //# after the identified fields or a frame payload that terminates before
     //# the end of the identified fields MUST be treated as a connection
     //# error of type H3_FRAME_ERROR.
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let group = pooled.task_group.clone().unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
@@ -1462,7 +1476,7 @@ async fn truncated_data_frame_at_clean_fin_closes_with_h3_frame_error_without_pa
     });
 
     let uri: Uri = "https://localhost/truncated-data".parse().unwrap();
-    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let resp = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&uri).body(empty_body()).unwrap(),
         uri,
@@ -1471,7 +1485,7 @@ async fn truncated_data_frame_at_clean_fin_closes_with_h3_frame_error_without_pa
     ))
     .await
     .unwrap();
-    let err = within::<TokioRuntime, _>(resp.bytes()).await.unwrap_err();
+    let err = within::<DevPollRuntime, _>(resp.bytes()).await.unwrap_err();
     assert!(
         matches!(
             err.http_protocol(),
@@ -1483,8 +1497,8 @@ async fn truncated_data_frame_at_clean_fin_closes_with_h3_frame_error_without_pa
         ),
         "expected H3_FRAME_ERROR on truncated DATA at FIN, got {err:?}"
     );
-    within::<TokioRuntime, _>(server).await.unwrap();
-    within::<TokioRuntime, _>(group.drained()).await;
+    within::<DevPollRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(group.drained()).await;
     // Driver lifecycle cause MUST also preserve H3_FRAME_ERROR rather than
     // degrading to QuicClosed::LocallyClosed.
     assert!(matches!(
@@ -1499,8 +1513,8 @@ async fn truncated_data_frame_at_clean_fin_closes_with_h3_frame_error_without_pa
 
 #[tokio::test]
 async fn huge_response_headers_frame_rejected_pre_buffer_without_closing_connection() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
@@ -1535,7 +1549,7 @@ async fn huge_response_headers_frame_rejected_pre_buffer_without_closing_connect
     });
 
     let uri1: Uri = "https://localhost/huge-hdr".parse().unwrap();
-    let err = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let err = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&uri1).body(empty_body()).unwrap(),
         uri1,
@@ -1556,7 +1570,7 @@ async fn huge_response_headers_frame_rejected_pre_buffer_without_closing_connect
     );
 
     let uri2: Uri = "https://localhost/healthy".parse().unwrap();
-    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let resp = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&uri2).body(empty_body()).unwrap(),
         uri2,
@@ -1566,17 +1580,17 @@ async fn huge_response_headers_frame_rejected_pre_buffer_without_closing_connect
     .await
     .unwrap();
     assert_eq!(
-        within::<TokioRuntime, _>(resp.text()).await.unwrap(),
+        within::<DevPollRuntime, _>(resp.text()).await.unwrap(),
         "alive"
     );
     let _ = done_tx.send(());
-    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(server).await.unwrap();
 }
 
 #[tokio::test]
 async fn zero_length_data_and_unknown_grease_frames_including_0x41_and_0x54_are_tolerated() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
@@ -1611,7 +1625,7 @@ async fn zero_length_data_and_unknown_grease_frames_including_0x41_and_0x54_are_
     });
 
     let uri: Uri = "https://localhost/zero-data-and-grease".parse().unwrap();
-    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let resp = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&uri).body(empty_body()).unwrap(),
         uri,
@@ -1621,11 +1635,11 @@ async fn zero_length_data_and_unknown_grease_frames_including_0x41_and_0x54_are_
     .await
     .unwrap();
     assert_eq!(
-        within::<TokioRuntime, _>(resp.text()).await.unwrap(),
+        within::<DevPollRuntime, _>(resp.text()).await.unwrap(),
         "hello world"
     );
     let _ = done_tx.send(());
-    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(server).await.unwrap();
 }
 
 #[tokio::test]
@@ -1633,8 +1647,8 @@ async fn control_frame_trailing_bytes_boolean_settings_and_push_without_max_push
  {
     // 1. GOAWAY with trailing byte -> H3_FRAME_ERROR (0x106).
     {
-        let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+        let pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
         let mut control = peer.open_uni().await.unwrap();
         control
@@ -1642,14 +1656,14 @@ async fn control_frame_trailing_bytes_boolean_settings_and_push_without_max_push
             .await
             .unwrap();
         assert_peer_application_close(&peer, 0x106).await;
-        within::<TokioRuntime, _>(group.drained()).await;
+        within::<DevPollRuntime, _>(group.drained()).await;
         drop(control);
     }
 
     // 2. Boolean SETTINGS_ENABLE_CONNECT_PROTOCOL (0x08) = 2 -> H3_SETTINGS_ERROR (0x109).
     {
-        let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+        let pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
         let mut control = peer.open_uni().await.unwrap();
         control
@@ -1657,14 +1671,14 @@ async fn control_frame_trailing_bytes_boolean_settings_and_push_without_max_push
             .await
             .unwrap();
         assert_peer_application_close(&peer, 0x109).await;
-        within::<TokioRuntime, _>(group.drained()).await;
+        within::<DevPollRuntime, _>(group.drained()).await;
         drop(control);
     }
 
     // 3. CANCEL_PUSH on control stream without client MAX_PUSH_ID -> H3_ID_ERROR (0x108).
     {
-        let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+        let pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
         let mut control = peer.open_uni().await.unwrap();
         control
@@ -1672,14 +1686,14 @@ async fn control_frame_trailing_bytes_boolean_settings_and_push_without_max_push
             .await
             .unwrap();
         assert_peer_application_close(&peer, 0x108).await;
-        within::<TokioRuntime, _>(group.drained()).await;
+        within::<DevPollRuntime, _>(group.drained()).await;
         drop(control);
     }
 
     // 4. PUSH_PROMISE on request stream without client MAX_PUSH_ID -> H3_ID_ERROR (0x108).
     {
-        let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-        let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+        let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
         let HttpConnection::H3(sender) = &mut pooled.conn else {
             unreachable!()
@@ -1700,7 +1714,7 @@ async fn control_frame_trailing_bytes_boolean_settings_and_push_without_max_push
             drop(control);
         });
         let uri: Uri = "https://localhost/push-promise".parse().unwrap();
-        let err = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+        let err = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
             sender,
             Request::get(&uri).body(empty_body()).unwrap(),
             uri,
@@ -1717,8 +1731,8 @@ async fn control_frame_trailing_bytes_boolean_settings_and_push_without_max_push
                 ..
             })
         ));
-        within::<TokioRuntime, _>(server).await.unwrap();
-        within::<TokioRuntime, _>(group.drained()).await;
+        within::<DevPollRuntime, _>(server).await.unwrap();
+        within::<DevPollRuntime, _>(group.drained()).await;
     }
 }
 
@@ -1726,56 +1740,56 @@ async fn control_frame_trailing_bytes_boolean_settings_and_push_without_max_push
 async fn peer_qpack_critical_stream_closure_and_invalid_instructions_trigger_rfc9204_errors() {
     // 1. Closing QPACK encoder stream (0x02) -> H3_CLOSED_CRITICAL_STREAM (0x104).
     {
-        let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+        let pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
         let mut enc = peer.open_uni().await.unwrap();
         enc.write_all(&[0x02]).await.unwrap();
         enc.finish().unwrap();
         assert_peer_application_close(&peer, 0x104).await;
-        within::<TokioRuntime, _>(group.drained()).await;
+        within::<DevPollRuntime, _>(group.drained()).await;
     }
 
     // 2. Closing QPACK decoder stream (0x03) -> H3_CLOSED_CRITICAL_STREAM (0x104).
     {
-        let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+        let pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
         let mut dec = peer.open_uni().await.unwrap();
         dec.write_all(&[0x03]).await.unwrap();
         dec.finish().unwrap();
         assert_peer_application_close(&peer, 0x104).await;
-        within::<TokioRuntime, _>(group.drained()).await;
+        within::<DevPollRuntime, _>(group.drained()).await;
     }
 
     // 3. Non-zero capacity instruction on peer QPACK encoder stream -> QPACK_ENCODER_STREAM_ERROR (0x201).
     {
-        let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+        let pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
         let mut enc = peer.open_uni().await.unwrap();
         enc.write_all(&[0x02, 0x21]).await.unwrap();
         assert_peer_application_close(&peer, 0x201).await;
-        within::<TokioRuntime, _>(group.drained()).await;
+        within::<DevPollRuntime, _>(group.drained()).await;
         drop(enc);
     }
 
     // 4. Section Acknowledgment on peer QPACK decoder stream -> QPACK_DECODER_STREAM_ERROR (0x202).
     {
-        let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-        let pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+        let pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
         let mut dec = peer.open_uni().await.unwrap();
         dec.write_all(&[0x03, 0x80]).await.unwrap();
         assert_peer_application_close(&peer, 0x202).await;
-        within::<TokioRuntime, _>(group.drained()).await;
+        within::<DevPollRuntime, _>(group.drained()).await;
         drop(dec);
     }
 
     // 5. Response HEADERS with non-zero Required Insert Count -> QPACK_DECOMPRESSION_FAILED (0x200).
     {
-        let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-        let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+        let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+        let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
         let group = pooled.task_group.clone().unwrap();
         let HttpConnection::H3(sender) = &mut pooled.conn else {
             unreachable!()
@@ -1794,7 +1808,7 @@ async fn peer_qpack_critical_stream_closure_and_invalid_instructions_trigger_rfc
             drop(control);
         });
         let uri: Uri = "https://localhost/qpack-ric".parse().unwrap();
-        let err = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+        let err = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
             sender,
             Request::get(&uri).body(empty_body()).unwrap(),
             uri,
@@ -1811,15 +1825,15 @@ async fn peer_qpack_critical_stream_closure_and_invalid_instructions_trigger_rfc
                 ..
             })
         ));
-        within::<TokioRuntime, _>(server).await.unwrap();
-        within::<TokioRuntime, _>(group.drained()).await;
+        within::<DevPollRuntime, _>(server).await.unwrap();
+        within::<DevPollRuntime, _>(group.drained()).await;
     }
 }
 
 #[tokio::test]
 async fn malformed_response_pseudo_headers_illegal_trailers_and_excess_1xx_emit_h3_message_error() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
     };
@@ -1883,7 +1897,7 @@ async fn malformed_response_pseudo_headers_illegal_trailers_and_excess_1xx_emit_
 
     // 1. Duplicate :status
     let uri1: Uri = "https://localhost/dup-status".parse().unwrap();
-    let err1 = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let err1 = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&uri1).body(empty_body()).unwrap(),
         uri1,
@@ -1901,7 +1915,7 @@ async fn malformed_response_pseudo_headers_illegal_trailers_and_excess_1xx_emit_
 
     // 2. 204 with trailers
     let uri2: Uri = "https://localhost/204-trailers".parse().unwrap();
-    let resp2 = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let resp2 = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&uri2).body(empty_body()).unwrap(),
         uri2,
@@ -1910,7 +1924,9 @@ async fn malformed_response_pseudo_headers_illegal_trailers_and_excess_1xx_emit_
     ))
     .await
     .unwrap();
-    let err2 = within::<TokioRuntime, _>(resp2.bytes()).await.unwrap_err();
+    let err2 = within::<DevPollRuntime, _>(resp2.bytes())
+        .await
+        .unwrap_err();
     assert_eq!(
         err2.http_protocol()
             .and_then(HttpProtocolError::h3_error_code),
@@ -1920,7 +1936,7 @@ async fn malformed_response_pseudo_headers_illegal_trailers_and_excess_1xx_emit_
 
     // 3. Excess 1xx
     let uri3: Uri = "https://localhost/excess-1xx".parse().unwrap();
-    let err3 = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let err3 = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&uri3).body(empty_body()).unwrap(),
         uri3,
@@ -1938,7 +1954,7 @@ async fn malformed_response_pseudo_headers_illegal_trailers_and_excess_1xx_emit_
 
     // 4. Healthy follow-up on same connection
     let uri4: Uri = "https://localhost/after-errors".parse().unwrap();
-    let resp4 = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let resp4 = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::get(&uri4).body(empty_body()).unwrap(),
         uri4,
@@ -1947,9 +1963,12 @@ async fn malformed_response_pseudo_headers_illegal_trailers_and_excess_1xx_emit_
     ))
     .await
     .unwrap();
-    assert_eq!(within::<TokioRuntime, _>(resp4.text()).await.unwrap(), "ok");
+    assert_eq!(
+        within::<DevPollRuntime, _>(resp4.text()).await.unwrap(),
+        "ok"
+    );
     let _ = done_tx.send(());
-    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(server).await.unwrap();
 }
 
 #[tokio::test]
@@ -1961,8 +1980,8 @@ async fn goaway_stream_id_boundary_proves_unprocessed_for_excluded_streams_only(
     //# contained in the GOAWAY frame, those requests will not be
     //# processed.  Clients can safely retry unprocessed requests on a
     //# different HTTP connection.
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let group = pooled.task_group.clone().unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
@@ -1995,14 +2014,14 @@ async fn goaway_stream_id_boundary_proves_unprocessed_for_excluded_streams_only(
     let uri4: Uri = "https://localhost/stream4".parse().unwrap();
     let mut sender_clone = sender.clone();
     let admission_closed = sender.admission_closed();
-    let f0 = send_on_h3::<TokioRuntime>(
+    let f0 = send_on_h3::<DevPollRuntime>(
         sender,
         Request::post(&uri0).body(empty_body()).unwrap(),
         uri0,
         None,
         None,
     );
-    let f4 = send_on_h3::<TokioRuntime>(
+    let f4 = send_on_h3::<DevPollRuntime>(
         &mut sender_clone,
         Request::post(&uri4).body(empty_body()).unwrap(),
         uri4,
@@ -2010,11 +2029,12 @@ async fn goaway_stream_id_boundary_proves_unprocessed_for_excluded_streams_only(
         None,
     );
 
-    let (res0, res4, ()) = within::<TokioRuntime, _>(futures_util::future::join3(f0, f4, async {
-        admission_closed.await;
-        let _ = goaway_seen_tx.send(());
-    }))
-    .await;
+    let (res0, res4, ()) =
+        within::<DevPollRuntime, _>(futures_util::future::join3(f0, f4, async {
+            admission_closed.await;
+            let _ = goaway_seen_tx.send(());
+        }))
+        .await;
 
     let err0 = res0.unwrap_err();
     let err4 = res4.unwrap_err();
@@ -2037,13 +2057,13 @@ async fn goaway_stream_id_boundary_proves_unprocessed_for_excluded_streams_only(
         Some(4)
     );
 
-    within::<TokioRuntime, _>(server).await.unwrap();
-    within::<TokioRuntime, _>(group.drained()).await;
+    within::<DevPollRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(group.drained()).await;
 }
 
 #[tokio::test]
 async fn engine_replays_non_idempotent_post_excluded_by_h3_goaway_on_replacement_connection() {
-    let server_ep = endpoint::<TokioRuntime>(16, 16);
+    let server_ep = endpoint::<DevPollRuntime>(16, 16);
     let addr = server_ep.local_addr().unwrap();
 
     let server = tokio::spawn(async move {
@@ -2096,7 +2116,7 @@ async fn engine_replays_non_idempotent_post_excluded_by_h3_goaway_on_replacement
         drop(ctrl2);
     });
 
-    let client = crate::TokioClient::builder()
+    let client = TestClient::builder()
         .resolve("localhost", addr)
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(crate::Http3Mode::Strict)
@@ -2105,7 +2125,7 @@ async fn engine_replays_non_idempotent_post_excluded_by_h3_goaway_on_replacement
         .unwrap();
 
     // Warm the pooled H3 connection with stream 0.
-    let warm = within::<TokioRuntime, _>(
+    let warm = within::<DevPollRuntime, _>(
         client
             .get(&format!("https://localhost:{}/warm", addr.port()))
             .unwrap()
@@ -2114,13 +2134,13 @@ async fn engine_replays_non_idempotent_post_excluded_by_h3_goaway_on_replacement
     .await
     .unwrap();
     assert_eq!(
-        within::<TokioRuntime, _>(warm.text()).await.unwrap(),
+        within::<DevPollRuntime, _>(warm.text()).await.unwrap(),
         "warm"
     );
 
     // Non-idempotent POST on stream 4 is excluded by GOAWAY(4) and MUST replay
     // automatically onto connection 2!
-    let post = within::<TokioRuntime, _>(
+    let post = within::<DevPollRuntime, _>(
         client
             .post(&format!("https://localhost:{}/submit", addr.port()))
             .unwrap()
@@ -2131,11 +2151,11 @@ async fn engine_replays_non_idempotent_post_excluded_by_h3_goaway_on_replacement
     .unwrap();
     assert_eq!(post.status(), StatusCode::OK);
     assert_eq!(
-        within::<TokioRuntime, _>(post.text()).await.unwrap(),
+        within::<DevPollRuntime, _>(post.text()).await.unwrap(),
         "replayed-ok"
     );
     drop(client);
-    within::<TokioRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(server).await.unwrap();
 }
 
 #[tokio::test]
@@ -2143,8 +2163,8 @@ async fn peer_stopping_client_control_stream_and_uni_stream_floods_close_with_rf
     // 1. Peer sending STOP_SENDING on the client's outgoing control stream
     //    must close the connection with H3_CLOSED_CRITICAL_STREAM (0x104, RFC 9114 §6.2.1).
     {
-        let (_ep, conn, peer) = pair::<TokioRuntime>(16).await;
-        let pooled = connect_h3::<TokioRuntime>(conn, None).await.unwrap();
+        let (_ep, conn, peer) = pair::<DevPollRuntime>(16).await;
+        let pooled = connect_h3::<DevPollRuntime>(conn, None).await.unwrap();
         let mut client_ctrl = peer.accept_uni().await.unwrap();
         let mut first = [0u8; 1];
         client_ctrl.read_exact(&mut first).await.unwrap();
@@ -2154,7 +2174,7 @@ async fn peer_stopping_client_control_stream_and_uni_stream_floods_close_with_rf
                 crate::HttpProtocolError::H3_NO_ERROR as u32,
             ))
             .unwrap();
-        let close = within::<TokioRuntime, _>(peer.closed()).await;
+        let close = within::<DevPollRuntime, _>(peer.closed()).await;
         assert!(
             matches!(
                 close,
@@ -2171,14 +2191,14 @@ async fn peer_stopping_client_control_stream_and_uni_stream_floods_close_with_rf
     // 2. Peer flooding > MAX_PENDING_UNI_STREAMS (67) silent 0-byte uni streams
     //    must close with H3_EXCESSIVE_LOAD (0x107, RFC 9114 §10.5).
     {
-        let endpoint = super::super::super::test_peer::endpoint::<TokioRuntime>(128, 16);
+        let endpoint = super::super::super::test_peer::endpoint::<DevPollRuntime>(128, 16);
         let addr = endpoint.local_addr().unwrap();
         let connecting = endpoint.connect(addr, "localhost").unwrap();
         let (client_conn, peer) =
             tokio::join!(super::super::super::finish_connect(connecting), async {
                 endpoint.accept().await.unwrap().await.unwrap()
             });
-        let pooled = connect_h3::<TokioRuntime>(client_conn.unwrap(), None)
+        let pooled = connect_h3::<DevPollRuntime>(client_conn.unwrap(), None)
             .await
             .unwrap();
         let mut silent = Vec::with_capacity(72);
@@ -2194,7 +2214,7 @@ async fn peer_stopping_client_control_stream_and_uni_stream_floods_close_with_rf
                 Err(_) => break,
             }
         }
-        let close = within::<TokioRuntime, _>(peer.closed()).await;
+        let close = within::<DevPollRuntime, _>(peer.closed()).await;
         assert!(
             matches!(
                 close,
@@ -2212,14 +2232,14 @@ async fn peer_stopping_client_control_stream_and_uni_stream_floods_close_with_rf
     // 3. Burst of > MAX_DRIVER_STEPS_PER_POLL (40) unknown/GREASE uni streams
     //    alongside a peer control stream must NOT starve GOAWAY observation.
     {
-        let endpoint = super::super::super::test_peer::endpoint::<TokioRuntime>(128, 16);
+        let endpoint = super::super::super::test_peer::endpoint::<DevPollRuntime>(128, 16);
         let addr = endpoint.local_addr().unwrap();
         let connecting = endpoint.connect(addr, "localhost").unwrap();
         let (client_conn, peer) =
             tokio::join!(super::super::super::finish_connect(connecting), async {
                 endpoint.accept().await.unwrap().await.unwrap()
             });
-        let mut pooled = connect_h3::<TokioRuntime>(client_conn.unwrap(), None)
+        let mut pooled = connect_h3::<DevPollRuntime>(client_conn.unwrap(), None)
             .await
             .unwrap();
         let HttpConnection::H3(h3) = &mut pooled.conn else {
@@ -2227,7 +2247,7 @@ async fn peer_stopping_client_control_stream_and_uni_stream_floods_close_with_rf
         };
         let mut ctrl = peer.open_uni().await.unwrap();
         ctrl.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
-        within::<TokioRuntime, _>(h3.wait_peer_settings()).await;
+        within::<DevPollRuntime, _>(h3.wait_peer_settings()).await;
 
         for i in 0..40u64 {
             let mut u = peer.open_uni().await.unwrap();
@@ -2240,7 +2260,7 @@ async fn peer_stopping_client_control_stream_and_uni_stream_floods_close_with_rf
             let _ = u.finish();
         }
         ctrl.write_all(&[0x07, 0x01, 0x04]).await.unwrap();
-        within::<TokioRuntime, _>(h3.admission_closed()).await;
+        within::<DevPollRuntime, _>(h3.admission_closed()).await;
         assert_eq!(h3.admission.goaway_id(), Some(4));
         drop(ctrl);
         drop(pooled);
@@ -2249,8 +2269,8 @@ async fn peer_stopping_client_control_stream_and_uni_stream_floods_close_with_rf
 
 #[tokio::test]
 async fn open_request_promotes_coalesced_goaway_and_h3_no_error_close_for_replay() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let group = pooled.task_group.clone().unwrap();
     let HttpConnection::H3(h3) = &mut pooled.conn else {
         unreachable!()
@@ -2273,7 +2293,7 @@ async fn open_request_promotes_coalesced_goaway_and_h3_no_error_close_for_replay
 
     // Wait for H3ClientDriver to terminate so the connection is fully closed
     // with `lifecycle.cause() = Some(Remote H3_NO_ERROR)` and `goaway_id = Some(0)`.
-    within::<TokioRuntime, _>(group.drained()).await;
+    within::<DevPollRuntime, _>(group.drained()).await;
     assert_eq!(h3.admission.goaway_id(), Some(0));
 
     let uri: Uri = "https://localhost/submit".parse().unwrap();
@@ -2285,8 +2305,8 @@ async fn open_request_promotes_coalesced_goaway_and_h3_no_error_close_for_replay
             ),
         ))
         .unwrap();
-    let outcome = within::<TokioRuntime, _>(crate::h3_transport::send_request_pooled::<
-        TokioRuntime,
+    let outcome = within::<DevPollRuntime, _>(crate::h3_transport::send_request_pooled::<
+        DevPollRuntime,
         _,
     >(h3, req, uri, None, None, || {}))
     .await
@@ -2311,23 +2331,23 @@ async fn open_request_promotes_coalesced_goaway_and_h3_no_error_close_for_replay
 
 #[tokio::test]
 async fn partial_headers_open_request_recovers_streaming_post_on_goaway_and_h3_no_error() {
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let HttpConnection::H3(h3) = &mut pooled.conn else {
         unreachable!()
     };
 
     let mut ctrl = peer.open_uni().await.unwrap();
     ctrl.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
-    within::<TokioRuntime, _>(h3.wait_peer_settings()).await;
+    within::<DevPollRuntime, _>(h3.wait_peer_settings()).await;
 
     // Warm stream 0 so the streaming POST opens stream 4.
     let warm_uri: Uri = "https://localhost/warm".parse().unwrap();
     let warm_req = Request::get(&warm_uri)
         .body(crate::body::RequestBody::<crate::mode::SendMode>::from(Bytes::new()).into_box_body())
         .unwrap();
-    let (warm_res, ()) = within::<TokioRuntime, _>(futures_util::future::join(
-        send_on_h3::<TokioRuntime>(h3, warm_req, warm_uri, None, None),
+    let (warm_res, ()) = within::<DevPollRuntime, _>(futures_util::future::join(
+        send_on_h3::<DevPollRuntime>(h3, warm_req, warm_uri, None, None),
         async {
             let (mut send, mut recv) = peer.accept_bi().await.unwrap();
             assert_eq!(u64::from(recv.id()), 0);
@@ -2357,19 +2377,21 @@ async fn partial_headers_open_request_recovers_streaming_post_on_goaway_and_h3_n
             stream_body,
         )))
         .unwrap();
-    let mut sending = Box::pin(crate::h3_transport::send_request_pooled::<TokioRuntime, _>(
-        h3,
-        req,
-        uri,
-        None,
-        None,
-        || panic!("partial HEADERS must not complete"),
-    ));
+    let mut sending = Box::pin(
+        crate::h3_transport::send_request_pooled::<DevPollRuntime, _>(
+            h3,
+            req,
+            uri,
+            None,
+            None,
+            || panic!("partial HEADERS must not complete"),
+        ),
+    );
     assert!(futures_util::poll!(&mut sending).is_pending());
 
-    let (_send, mut recv) = within::<TokioRuntime, _>(peer.accept_bi()).await.unwrap();
+    let (_send, mut recv) = within::<DevPollRuntime, _>(peer.accept_bi()).await.unwrap();
     assert_eq!(u64::from(recv.id()), 4);
-    let first = within::<TokioRuntime, _>(recv.read_chunk(1, true))
+    let first = within::<DevPollRuntime, _>(recv.read_chunk(1, true))
         .await
         .unwrap()
         .unwrap();
@@ -2385,7 +2407,7 @@ async fn partial_headers_open_request_recovers_streaming_post_on_goaway_and_h3_n
     peer.close(quinn_proto::VarInt::from_u32(0x100), b"draining");
     drop(ctrl);
 
-    let outcome = within::<TokioRuntime, _>(sending).await.unwrap_err();
+    let outcome = within::<DevPollRuntime, _>(sending).await.unwrap_err();
     match outcome {
         crate::h3_transport::H3SendOutcome::Recovered { error, request } => {
             assert_eq!(
@@ -2416,7 +2438,7 @@ async fn partial_headers_open_request_recovers_streaming_post_on_goaway_and_h3_n
 async fn dropping_unpolled_bodyless_h3_responses_preserves_pooled_connection() {
     use http_body::Body as _;
 
-    let server = endpoint::<TokioRuntime>(16, 16);
+    let server = endpoint::<DevPollRuntime>(16, 16);
     let addr = server.local_addr().unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
     let accepted_server = Arc::clone(&accepted);
@@ -2505,7 +2527,7 @@ async fn dropping_unpolled_bodyless_h3_responses_preserves_pooled_connection() {
         }
     });
 
-    let client = crate::TokioClient::builder()
+    let client = TestClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
@@ -2602,7 +2624,7 @@ async fn panicking_h3_request_body_isolates_stream_without_killing_pooled_connec
         }
     }
 
-    let server = endpoint::<TokioRuntime>(16, 16);
+    let server = endpoint::<DevPollRuntime>(16, 16);
     let addr = server.local_addr().unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
     let accepted_server = Arc::clone(&accepted);
@@ -2682,7 +2704,7 @@ async fn panicking_h3_request_body_isolates_stream_without_killing_pooled_connec
         }
     });
 
-    let client = crate::TokioClient::builder()
+    let client = TestClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
@@ -2707,7 +2729,7 @@ async fn panicking_h3_request_body_isolates_stream_without_killing_pooled_connec
     let sibling_url = format!("{origin}/sibling");
     let sibling_task =
         tokio::spawn(async move { sibling_client.get(&sibling_url).unwrap().send().await });
-    within::<TokioRuntime, _>(sibling_ready_rx).await.unwrap();
+    within::<DevPollRuntime, _>(sibling_ready_rx).await.unwrap();
 
     // Panicking request body must return RequestBody and reset only its own stream.
     let panic_err = client
@@ -2725,14 +2747,14 @@ async fn panicking_h3_request_body_isolates_stream_without_killing_pooled_connec
         "expected isolated RequestBody panic error, got {panic_err:?}"
     );
     assert_eq!(
-        within::<TokioRuntime, _>(reset_rx).await.unwrap(),
+        within::<DevPollRuntime, _>(reset_rx).await.unwrap(),
         H3Code::H3_REQUEST_CANCELLED
     );
 
     // Release the concurrent sibling: it must finish cleanly on the SAME QUIC
     // connection (zero `QuicDriver::Stopped`, zero connection teardown).
     let _ = release_sibling_tx.send(());
-    let sibling_resp = within::<TokioRuntime, _>(sibling_task)
+    let sibling_resp = within::<DevPollRuntime, _>(sibling_task)
         .await
         .unwrap()
         .expect(
@@ -2750,8 +2772,10 @@ async fn panicking_h3_request_body_isolates_stream_without_killing_pooled_connec
 
 #[tokio::test]
 async fn h3_write_timeout_fires_during_stalled_headers_write() {
-    let (_ep, client_conn, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client_conn, None).await.unwrap();
+    let (_ep, client_conn, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client_conn, None)
+        .await
+        .unwrap();
     let HttpConnection::H3(h3) = &mut pooled.conn else {
         unreachable!()
     };
@@ -2764,7 +2788,7 @@ async fn h3_write_timeout_fires_during_stalled_headers_write() {
         .body(empty_body())
         .unwrap();
 
-    let send_fut = crate::h3_transport::send_request_pooled::<TokioRuntime, _>(
+    let send_fut = crate::h3_transport::send_request_pooled::<DevPollRuntime, _>(
         h3,
         req,
         uri,
@@ -2790,7 +2814,7 @@ async fn h3_write_timeout_fires_during_stalled_headers_write() {
         recv.read_to_end(64 * 1024).await.unwrap_err()
     };
 
-    let (outcome, peer_err) = within::<TokioRuntime, _>(join(client_fut, accept_fut)).await;
+    let (outcome, peer_err) = within::<DevPollRuntime, _>(join(client_fut, accept_fut)).await;
     match outcome {
         Err(crate::h3_transport::H3SendOutcome::Failed(AioductError::WriteTimeout)) => {}
         other => panic!("expected Failed(WriteTimeout) during stalled HEADERS, got {other:?}"),
@@ -2849,7 +2873,7 @@ async fn fresh_h3_connection_recovers_zero_byte_post_on_pre_submit_close_and_obs
     // First connection advertises 0 initial bidi streams and closes cleanly with
     // H3_NO_ERROR (Ambiguous close, NOT GOAWAY) before byte 0 is written,
     // yielding `PooledSendOutcome::Recovered` on a fresh H3 connection.
-    let server = endpoint::<TokioRuntime>(16, 0);
+    let server = endpoint::<DevPollRuntime>(16, 0);
     let addr = server.local_addr().unwrap();
     let conn_count = Arc::new(AtomicUsize::new(0));
     let conn_count_server = Arc::clone(&conn_count);
@@ -2896,7 +2920,7 @@ async fn fresh_h3_connection_recovers_zero_byte_post_on_pre_submit_close_and_obs
     });
 
     let retries = Arc::new(AtomicUsize::new(0));
-    let client = crate::TokioClient::builder()
+    let client = TestClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
@@ -2936,8 +2960,8 @@ async fn fresh_h3_connection_recovers_zero_byte_post_on_pre_submit_close_and_obs
 async fn request_trailers_enforce_peer_max_field_section_size_and_keep_connection_usable() {
     use http_body_util::BodyExt as _;
 
-    let (_ep, client, peer) = pair::<TokioRuntime>(16).await;
-    let mut pooled = connect_h3::<TokioRuntime>(client, None).await.unwrap();
+    let (_ep, client, peer) = pair::<DevPollRuntime>(16).await;
+    let mut pooled = connect_h3::<DevPollRuntime>(client, None).await.unwrap();
     let group = pooled.task_group.clone().unwrap();
     let HttpConnection::H3(sender) = &mut pooled.conn else {
         unreachable!()
@@ -3037,7 +3061,7 @@ async fn request_trailers_enforce_peer_max_field_section_size_and_keep_connectio
         drop(control);
     });
 
-    within::<TokioRuntime, _>(sender.wait_peer_settings()).await;
+    within::<DevPollRuntime, _>(sender.wait_peer_settings()).await;
 
     // 1. Oversized trailer (> 200 bytes) fails with HeaderTooLarge before wire write.
     let mut big_trailers = http::HeaderMap::new();
@@ -3051,7 +3075,7 @@ async fn request_trailers_enforce_peer_max_field_section_size_and_keep_connectio
     ]);
     let big_body = crate::body::box_send_body(http_body_util::StreamBody::new(big_frames));
     let uri1: Uri = "https://localhost/oversized-trailer".parse().unwrap();
-    let err = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let err = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::post(&uri1).body(big_body).unwrap(),
         uri1,
@@ -3080,7 +3104,7 @@ async fn request_trailers_enforce_peer_max_field_section_size_and_keep_connectio
     ]);
     let small_body = crate::body::box_send_body(http_body_util::StreamBody::new(small_frames));
     let uri2: Uri = "https://localhost/small-trailer".parse().unwrap();
-    let resp = within::<TokioRuntime, _>(send_on_h3::<TokioRuntime>(
+    let resp = within::<DevPollRuntime, _>(send_on_h3::<DevPollRuntime>(
         sender,
         Request::post(&uri2).body(small_body).unwrap(),
         uri2,
@@ -3090,15 +3114,15 @@ async fn request_trailers_enforce_peer_max_field_section_size_and_keep_connectio
     .await
     .unwrap();
     assert_eq!(resp.status(), http::StatusCode::OK);
-    let collected = within::<TokioRuntime, _>(resp.into_body().collect())
+    let collected = within::<DevPollRuntime, _>(resp.into_body().collect())
         .await
         .unwrap();
     assert_eq!(collected.to_bytes(), Bytes::from_static(b"accepted"));
 
     let _ = done_tx.send(());
     drop(pooled);
-    within::<TokioRuntime, _>(server).await.unwrap();
-    within::<TokioRuntime, _>(group.drained()).await;
+    within::<DevPollRuntime, _>(server).await.unwrap();
+    within::<DevPollRuntime, _>(group.drained()).await;
 }
 
 #[tokio::test]
@@ -3130,7 +3154,7 @@ async fn request_trailers_enforce_write_timeout_on_quic_flow_control_stall() {
         drop(control);
     });
 
-    let client = crate::TokioClient::builder()
+    let client = TestClient::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
         .http3(crate::Http3Mode::Strict)
         .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))

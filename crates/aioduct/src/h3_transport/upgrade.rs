@@ -25,7 +25,7 @@ use crate::mode::ExecutionMode;
 use crate::quic::{QuicConnectionStats, StoppedRejection};
 use crate::response::{Response, ResponseBody};
 
-#[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+#[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
 use super::connection::ActiveStreamGuard;
 use super::connection::{
     H3RequestRecvStream, H3RequestSendStream, StoppedWatcher, StreamWriteRejection, WriteProgress,
@@ -126,7 +126,7 @@ impl UpgradeOwners {
         }
     }
 
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     pub(super) fn active(&self) -> usize {
         self.0
             .lock()
@@ -156,7 +156,7 @@ struct UpgradeOwnerParts {
     send: H3RequestSendStream,
     recv: H3RequestRecvStream,
     stopped: Option<StoppedWatcher>,
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     _active: Option<ActiveStreamGuard>,
     connection_owner: super::ownership::Sender,
     lease: Option<Arc<crate::pool::H3Lease>>,
@@ -263,14 +263,14 @@ fn should_replace_error(error: &AioductError, cause: &Cause) -> bool {
 
 fn retire_stopped_watcher(parts: &mut UpgradeOwnerParts) -> Option<StoppedWatcher> {
     let stopped = parts.stopped.take();
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     {
         if let Some(stopped) = stopped {
             parts._active = Some(stopped.into_active_guard());
         }
         None
     }
-    #[cfg(not(all(test, any(feature = "tokio", feature = "compio"))))]
+    #[cfg(not(all(test, any(feature = "tokio", feature = "smol", feature = "compio"))))]
     {
         stopped
     }
@@ -589,7 +589,7 @@ impl ConnectPending {
                 send,
                 recv,
                 stopped: Some(stopped),
-                #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+                #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
                 _active: None,
                 connection_owner,
                 lease,
@@ -978,7 +978,7 @@ impl ConnectPending {
                 mut send,
                 recv,
                 stopped,
-                #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+                #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
                 _active,
                 connection_owner,
                 lease,
@@ -1015,7 +1015,7 @@ impl ConnectPending {
             }
             drop(send);
             drop(stopped);
-            #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+            #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
             drop(_active);
 
             let response = register_post_headers_response::<M>(

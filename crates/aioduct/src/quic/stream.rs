@@ -274,7 +274,7 @@ impl QuicRecvStream {
     }
 
     /// Read all remaining stream bytes up to `size_limit` until clean FIN (test helper).
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
     pub(crate) async fn read_to_end(
         &mut self,
         size_limit: usize,

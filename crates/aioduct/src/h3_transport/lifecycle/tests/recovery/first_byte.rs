@@ -1,7 +1,10 @@
 use super::*;
 use crate::h3_transport::test_peer::accept_request;
-use tokio::time::{Instant, pause, resume, sleep, timeout, timeout_at};
+#[cfg(any(feature = "tokio", feature = "smol"))]
+use tokio::time::resume;
+use tokio::time::{Instant, pause, sleep, timeout, timeout_at};
 
+#[cfg(feature = "tokio")]
 #[tokio::test]
 async fn parked_forwarder_times_out_from_upload_eof() {
     within::<TokioRuntime, _>(Box::pin(parked_after_upload::<
@@ -13,9 +16,9 @@ async fn parked_forwarder_times_out_from_upload_eof() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parked_forwarder_receives_an_already_complete_response() {
-    within::<TokioRuntime, _>(Box::pin(parked_after_upload::<
-        TokioRuntime,
-        crate::runtime::tokio_rt::TcpConnector,
+    within::<DevPollRuntime, _>(Box::pin(parked_after_upload::<
+        DevPollRuntime,
+        DevTcpConnector,
     >(true)))
     .await;
 }
@@ -23,7 +26,7 @@ async fn parked_forwarder_receives_an_already_complete_response() {
 #[cfg(feature = "smol")]
 #[tokio::test]
 async fn smol_parked_forwarder_times_out_from_upload_eof() {
-    within::<TokioRuntime, _>(Box::pin(parked_after_upload::<
+    within::<DevPollRuntime, _>(Box::pin(parked_after_upload::<
         crate::runtime::SmolRuntime,
         crate::runtime::smol_rt::TcpConnector,
     >(false)))
@@ -33,7 +36,7 @@ async fn smol_parked_forwarder_times_out_from_upload_eof() {
 async fn parked_after_upload<R: RuntimePoll, C: crate::runtime::ConnectorSend + Default>(
     respond: bool,
 ) {
-    let server = endpoint::<TokioRuntime>(16, 1);
+    let server = endpoint::<DevPollRuntime>(16, 1);
     let origin = format!("https://{}", server.local_addr().unwrap());
     let client = crate::HttpEngine::<R, C>::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())
@@ -134,11 +137,9 @@ fn empty_upload() -> http::Request<http_body_util::Empty<Bytes>> {
 }
 
 async fn check_deadline() {
-    let server = endpoint::<TokioRuntime>(16, 1);
+    let server = endpoint::<DevPollRuntime>(16, 1);
     let origin = format!("https://{}", server.local_addr().unwrap());
-    let client = capped_client::<TokioRuntime, crate::runtime::tokio_rt::TcpConnector>(
-        Duration::from_secs(20),
-    );
+    let client = capped_client::<DevPollRuntime, DevTcpConnector>(Duration::from_secs(20));
     let (response, (old, mut h3, mut sse)) = futures_util::future::join(
         client.get(&format!("{origin}/events")).unwrap().send(),
         accept_sse(&server),
@@ -207,6 +208,7 @@ async fn check_deadline() {
     assert!(Instant::now() >= before_send + budget);
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FirstExpiry {
     FirstByte,
@@ -215,6 +217,7 @@ enum FirstExpiry {
     Pool,
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 impl FirstExpiry {
     fn budget(self, phase: Self, early: Duration, late: Duration) -> Duration {
         if phase == self { early } else { late }
@@ -235,13 +238,14 @@ impl FirstExpiry {
     }
 }
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 macro_rules! parked_deadline_cases {
     ($module:ident, $runtime:ty, $connector:ty, $assigned:expr, $can_pause:expr, #[$test:meta]) => {
         mod $module {
             use super::*;
 
             async fn check(first: FirstExpiry) {
-                within::<TokioRuntime, _>(Box::pin(parked_recovery::<$runtime, $connector>(
+                within::<DevPollRuntime, _>(Box::pin(parked_recovery::<$runtime, $connector>(
                     $assigned, $can_pause, first,
                 )))
                 .await;
@@ -270,6 +274,7 @@ macro_rules! parked_deadline_cases {
     };
 }
 
+#[cfg(feature = "tokio")]
 parked_deadline_cases!(
     tokio_queued_recovery,
     TokioRuntime,
@@ -278,6 +283,7 @@ parked_deadline_cases!(
     true,
     #[tokio::test]
 );
+#[cfg(feature = "tokio")]
 parked_deadline_cases!(
     tokio_assigned_recovery,
     TokioRuntime,
@@ -305,6 +311,7 @@ parked_deadline_cases!(
     #[tokio::test]
 );
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 async fn parked_recovery<R: RuntimePoll, C: crate::runtime::ConnectorSend + Default>(
     assigned: bool,
     can_pause: bool,
@@ -323,7 +330,7 @@ async fn parked_recovery<R: RuntimePoll, C: crate::runtime::ConnectorSend + Defa
         (Duration::from_millis(250), Duration::from_millis(550))
     };
 
-    let server = endpoint::<TokioRuntime>(16, 1);
+    let server = endpoint::<DevPollRuntime>(16, 1);
     let origin = format!("https://{}", server.local_addr().unwrap());
     let client = capped_client::<R, C>(first.budget(FirstExpiry::Pool, early, late));
     let (response, (old, mut h3, mut sse)) = join(

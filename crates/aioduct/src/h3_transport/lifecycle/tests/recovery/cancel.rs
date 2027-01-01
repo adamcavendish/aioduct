@@ -1,6 +1,7 @@
 use super::*;
 use futures_util::future::join;
 
+#[cfg(feature = "tokio")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancel_after_driver_returns_the_unread_post() {
     within::<TokioRuntime, _>(Box::pin(cancel_returned::<
@@ -13,7 +14,7 @@ async fn cancel_after_driver_returns_the_unread_post() {
 #[cfg(feature = "smol")]
 #[tokio::test]
 async fn smol_cancel_after_driver_returns_the_unread_post() {
-    within::<TokioRuntime, _>(Box::pin(cancel_returned::<
+    within::<DevPollRuntime, _>(Box::pin(cancel_returned::<
         crate::runtime::SmolRuntime,
         crate::runtime::smol_rt::TcpConnector,
     >()))
@@ -21,7 +22,7 @@ async fn smol_cancel_after_driver_returns_the_unread_post() {
 }
 
 async fn cancel_returned<R: RuntimePoll, C: crate::runtime::ConnectorSend + Default>() {
-    let server = endpoint::<TokioRuntime>(16, 1);
+    let server = endpoint::<DevPollRuntime>(16, 1);
     let origin = format!("https://{}", server.local_addr().unwrap());
     let client = crate::HttpEngine::<R, C>::builder()
         .tls(crate::tls::RustlsConnector::danger_accept_invalid_certs())

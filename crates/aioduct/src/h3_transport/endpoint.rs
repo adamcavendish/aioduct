@@ -273,7 +273,7 @@ pub struct SharedEndpoints {
 }
 
 impl SharedEndpoints {
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     pub(super) fn bind(
         runtime: Arc<dyn QuicRuntime>,
         config: &quinn_proto::ClientConfig,
@@ -605,7 +605,7 @@ pub(super) struct ExclusiveEndpoint {
 impl ExclusiveEndpoint {
     /// The caller has reserved capacity. Bind the family of this destination
     /// directly so IPv4 also works on hosts with IPv6-only wildcard sockets.
-    #[cfg(all(test, any(feature = "tokio", feature = "smol")))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     pub(super) fn bind(
         runtime: Arc<dyn QuicRuntime>,
         config: &quinn_proto::ClientConfig,
@@ -1080,21 +1080,17 @@ impl LocalExclusiveEndpoint {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(any(feature = "tokio", feature = "smol"))]
     use std::time::Duration;
 
     use super::*;
-    #[cfg(any(feature = "tokio", feature = "smol"))]
     use crate::quic::RuntimePollQuic;
+    use crate::runtime::test_runtime::DevPollRuntime;
 
-    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn cancelled_factory_bind_keeps_capacity_until_the_worker_drops_its_socket() {
         use std::sync::mpsc;
 
         use parking_lot::Mutex;
-
-        use crate::runtime::tokio_rt::TokioRuntime;
 
         struct SlowBind {
             started: Mutex<Option<oneshot::Sender<SocketAddr>>>,
@@ -1127,7 +1123,7 @@ mod tests {
                     .lock()
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap();
-                crate::quic::wrap_h3_udp_socket::<TokioRuntime>(socket)
+                crate::quic::wrap_h3_udp_socket::<DevPollRuntime>(socket)
             }
         }
 
@@ -1136,7 +1132,7 @@ mod tests {
         let (started, ready) = oneshot::channel();
         let (resume, wait) = mpsc::channel();
         let config = super::super::ExclusiveConfig {
-            runtime: Arc::new(RuntimePollQuic::<TokioRuntime>::new()),
+            runtime: Arc::new(RuntimePollQuic::<DevPollRuntime>::new()),
             client: super::super::quic_client_config(tls.config().clone()).unwrap(),
             zero_rtt: None,
             local: Some(Ipv4Addr::LOCALHOST.into()),
@@ -1150,7 +1146,7 @@ mod tests {
             sni_enabled: true,
         };
         let (ticket, receipt) = DialTicket::new();
-        let mut connect = Box::pin(config.connect::<TokioRuntime>(
+        let mut connect = Box::pin(config.connect::<DevPollRuntime>(
             ticket,
             (Ipv4Addr::LOCALHOST, 443).into(),
             "localhost",
@@ -1258,7 +1254,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn finished_unpolled_handshake_preserves_quic_timeout() {
         aioduct_test_server::tls::install_crypto_provider();
@@ -1271,7 +1266,7 @@ mod tests {
         let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
         let remote = sink.local_addr().unwrap();
         let shared = SharedEndpoints::bind(
-            Arc::new(RuntimePollQuic::<crate::runtime::TokioRuntime>::new()),
+            Arc::new(RuntimePollQuic::<DevPollRuntime>::new()),
             &config,
             Some(remote.ip()),
         )
@@ -1343,7 +1338,6 @@ mod tests {
         retained_handshake::<crate::runtime::TokioRuntime>().await;
     }
 
-    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn retained_runtime_socket_prevents_disposal_confirmation() {
         aioduct_test_server::tls::install_crypto_provider();
@@ -1351,7 +1345,7 @@ mod tests {
         let config = super::super::quic_client_config(tls.config().clone()).unwrap();
         let remote: SocketAddr = "127.0.0.1:443".parse().unwrap();
         let endpoint = ExclusiveEndpoint::bind(
-            Arc::new(RuntimePollQuic::<crate::runtime::TokioRuntime>::new()),
+            Arc::new(RuntimePollQuic::<DevPollRuntime>::new()),
             &config,
             Some(remote.ip()),
             remote,

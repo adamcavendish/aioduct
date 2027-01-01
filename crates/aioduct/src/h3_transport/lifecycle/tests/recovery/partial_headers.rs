@@ -114,7 +114,7 @@ enum Shutdown {
 }
 
 async fn shutdown_during_partial_headers(shutdown: Shutdown) {
-    let endpoint = crate::h3_transport::test_peer::endpoint_with_timeout::<TokioRuntime>(
+    let endpoint = crate::h3_transport::test_peer::endpoint_with_timeout::<DevPollRuntime>(
         16,
         1,
         (shutdown == Shutdown::IdleTimeout).then_some(Duration::from_millis(200)),
@@ -127,7 +127,7 @@ async fn shutdown_during_partial_headers(shutdown: Shutdown) {
         .unwrap()
         .component(MessageSignatureComponent::method())
         .component(MessageSignatureComponent::path());
-    let client = crate::TokioClient::builder()
+    let client = TestClient::builder()
         .observer(events.clone())
         .message_signature(config, move |base: &[u8]| {
             let base = std::str::from_utf8(base).unwrap();
@@ -321,7 +321,7 @@ async fn shutdown_cases() {
         Shutdown::ImmediateClose,
         Shutdown::IdleTimeout,
     ] {
-        within::<TokioRuntime, _>(Box::pin(shutdown_during_partial_headers(shutdown))).await;
+        within::<DevPollRuntime, _>(Box::pin(shutdown_during_partial_headers(shutdown))).await;
     }
 }
 

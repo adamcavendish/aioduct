@@ -91,7 +91,12 @@ pub(crate) use connection::{
 ))]
 #[allow(unused_imports)] // Local types exposed for thread-local HTTP/3 transport and tests.
 pub(crate) use endpoint::{LocalQuicEndpoint, LocalUdpSocket, QuicEndpoint};
-#[cfg(all(test, feature = "tokio", feature = "http3", feature = "rustls"))]
+#[cfg(all(
+    test,
+    any(feature = "tokio", feature = "smol", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
 pub(crate) use runtime::BoxUnitFuture;
 #[cfg(all(
     not(target_arch = "wasm32"),

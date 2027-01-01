@@ -41,9 +41,11 @@ impl Drop for SocketRelease {
     }
 }
 
-fn observe_sockets(client: &mut crate::TokioClient) -> Arc<ControlledRuntime> {
-    let runtime =
-        ControlledRuntime::new(Arc::new(RuntimePollQuic::<TokioRuntime>::new()), usize::MAX);
+fn observe_sockets(client: &mut TestClient) -> Arc<ControlledRuntime> {
+    let runtime = ControlledRuntime::new(
+        Arc::new(RuntimePollQuic::<DevPollRuntime>::new()),
+        usize::MAX,
+    );
     let Some(crate::h3_transport::Endpoints::Exclusive(config)) =
         &mut client.inner_mut().h3_endpoint
     else {
@@ -122,7 +124,7 @@ async fn third_dial_waits_for_loser_socket_while_winner_keeps_streaming() {
             .await;
         let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut client = crate::TokioClient::builder()
+        let mut client = TestClient::builder()
             .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(10)))
             .resolver(DialAddresses {
                 first: Mutex::new(Some(vec![a.local_addr().unwrap(), b.local_addr().unwrap()])),
@@ -192,7 +194,7 @@ async fn cancel_dial_at_cap_one(already_waiting: bool) {
     tokio::time::timeout(Duration::from_secs(12), async {
         let (server, _, count) = aioduct_test_server::h3::h3_server().await;
         let stalled = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let mut client = crate::TokioClient::builder()
+        let mut client = TestClient::builder()
             .local_address(server.ip())
             .http3_config(crate::Http3Config::new().initial_rtt(Duration::from_millis(25)))
             .resolver(DialAddresses {

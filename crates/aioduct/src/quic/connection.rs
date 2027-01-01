@@ -24,7 +24,7 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 #[cfg(any(
     all(feature = "http3", feature = "rustls"),
-    all(test, any(feature = "tokio", feature = "compio"))
+    all(test, any(feature = "tokio", feature = "smol", feature = "compio"))
 ))]
 use quinn_proto::ConnectionStats;
 use quinn_proto::{
@@ -1530,14 +1530,14 @@ impl QuicConnection {
     /// Return current QUIC connection statistics.
     #[cfg(any(
         all(feature = "http3", feature = "rustls"),
-        all(test, any(feature = "tokio", feature = "compio"))
+        all(test, any(feature = "tokio", feature = "smol", feature = "compio"))
     ))]
     pub(crate) fn stats(&self) -> ConnectionStats {
         self.shared().state.lock().conn.stats()
     }
 
     /// Override the connection's maximum unacknowledged send window (test helper).
-    #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+    #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
     pub(crate) fn set_send_window(&self, send_window: u64) {
         self.shared().state.lock().conn.set_send_window(send_window);
         self.shared().wake_driver();

@@ -1,9 +1,13 @@
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use std::future::poll_fn;
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::h3_proto::headers::encode_request_headers;
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use crate::h3_transport::connection::{H3ClientDriver, OpenRejection};
 use crate::{HttpProtocolError, PeerOrigin};
 
+#[cfg(any(feature = "tokio", feature = "smol"))]
 use super::*;
 
 pub(super) fn assert_application_close(cause: &HttpProtocolError, code: quinn_proto::VarInt) {
@@ -22,6 +26,7 @@ pub(super) fn assert_application_close(cause: &HttpProtocolError, code: quinn_pr
 
 // Drive our native H3ClientDriver directly so B can fail before either A or
 // the driver observes the same peer close.
+#[cfg(any(feature = "tokio", feature = "smol"))]
 pub(super) async fn unsent_before_driver<R: RuntimePoll>(bidi_credit: u32) {
     let endpoint = endpoint::<R>(16, bidi_credit);
     let (client, peer) = connect_pair(&endpoint).await;
