@@ -31,11 +31,11 @@ const ED25519_SIGNATURE_LEN: usize = 64;
 /// Production cryptographic provider for DNSSEC validation, delegating to
 /// either `ring` (`rustls-ring`) or `aws-lc-rs` (`rustls-aws-lc-rs`).
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct DefaultDnssecCrypto;
+pub struct DefaultDnssecCrypto;
 
 impl DefaultDnssecCrypto {
     /// Construct a stateless [`DefaultDnssecCrypto`] handle.
-    pub(crate) const fn new() -> Self {
+    pub const fn new() -> Self {
         Self
     }
 }

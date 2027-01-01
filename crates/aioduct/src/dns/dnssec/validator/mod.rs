@@ -30,27 +30,27 @@ use crate::dns::wire::{DnsClass, DsRecord, Message, Name, Rcode, Rdata, Record, 
 
 /// Default maximum signed delegation depth walked from a trust anchor to a
 /// target zone.
-pub(crate) const DEFAULT_MAX_CHAIN_DEPTH: usize = 16;
+pub const DEFAULT_MAX_CHAIN_DEPTH: usize = 16;
 
 /// Default maximum `DS` / `DNSKEY` sub-queries issued during one validation.
-pub(crate) const DEFAULT_MAX_SUBQUERIES: usize = 32;
+pub const DEFAULT_MAX_SUBQUERIES: usize = 32;
 
 /// Default maximum `CNAME` / `DNAME` hops chased inside a single DNS response.
-pub(crate) const DEFAULT_MAX_CNAME_HOPS: usize = 8;
+pub const DEFAULT_MAX_CNAME_HOPS: usize = 8;
 
 /// Resource and DoS bounds enforced by [`DnssecValidatorMachine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ValidationLimits {
+pub struct ValidationLimits {
     /// Cryptographic RRSIG/DNSKEY work budget (KeyTrap / CVE-2023-50387 guard).
-    pub(crate) rrsig: RrsigBudget,
+    pub rrsig: RrsigBudget,
     /// NSEC3 iteration ceiling and SHA-1 work budget (RFC 9276 guard).
-    pub(crate) nsec3: Nsec3HashBudget,
+    pub nsec3: Nsec3HashBudget,
     /// Maximum signed zone-cut delegations below the closest trust anchor.
-    pub(crate) max_chain_depth: usize,
+    pub max_chain_depth: usize,
     /// Maximum `DS` / `DNSKEY` sub-queries issued for one validation session.
-    pub(crate) max_subqueries: usize,
+    pub max_subqueries: usize,
     /// Maximum `CNAME` / `DNAME` hops followed within a single answer section.
-    pub(crate) max_cname_hops: usize,
+    pub max_cname_hops: usize,
 }
 
 impl Default for ValidationLimits {
@@ -152,7 +152,7 @@ impl TimedBounds {
 
 /// Pre-verified or newly learned trust state for a single DNS zone apex.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ZoneTrust {
+pub enum ZoneTrust {
     /// Authenticated signed zone apex with its verified zone-signing `DNSKEY`s.
     Secure(ValidatedZoneKeys),
     /// Proven unsigned (insecure) delegation at this zone apex.
@@ -168,32 +168,32 @@ pub(crate) enum ZoneTrust {
 /// (keyed by `(class, canonical_zone)`) to avoid re-querying `"."` and
 /// upper-level `DS`/`DNSKEY` records.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ZoneTrustSnapshot {
+pub struct ZoneTrustSnapshot {
     zones: BTreeMap<(u16, CanonicalName), ZoneTrust>,
 }
 
 impl ZoneTrustSnapshot {
     /// Construct an empty snapshot.
-    pub(crate) fn empty() -> Self {
+    pub fn empty() -> Self {
         Self::default()
     }
 
     /// Insert a cached verified zone trust entry scoped to `(zone, class)`.
-    pub(crate) fn insert(&mut self, zone: Name, class: DnsClass, trust: ZoneTrust) {
+    pub fn insert(&mut self, zone: Name, class: DnsClass, trust: ZoneTrust) {
         self.zones
             .insert((class.to_u16(), CanonicalName::new(&zone)), trust);
     }
 
     /// Insert a cached verified zone trust entry whose `zone` is already
     /// canonical lowercase, avoiding a redundant lowercasing allocation.
-    pub(crate) fn insert_lowercase(&mut self, zone: Name, class: DnsClass, trust: ZoneTrust) {
+    pub fn insert_lowercase(&mut self, zone: Name, class: DnsClass, trust: ZoneTrust) {
         self.zones
             .insert((class.to_u16(), CanonicalName::from_lowercase(zone)), trust);
     }
 
     /// Look up a cached verified zone trust entry scoped to `(zone, class)`.
     #[cfg(test)]
-    pub(crate) fn get(&self, zone: &Name, class: DnsClass) -> Option<&ZoneTrust> {
+    pub fn get(&self, zone: &Name, class: DnsClass) -> Option<&ZoneTrust> {
         self.zones.get(&(class.to_u16(), CanonicalName::new(zone)))
     }
 }
@@ -202,14 +202,14 @@ impl ZoneTrustSnapshot {
 /// (such as `DnsCache`) can cache authenticated `DNSKEY` sets and proven
 /// insecure delegations scoped by DNS class.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct VerifiedZoneUpdate {
+pub struct VerifiedZoneUpdate {
     /// Canonical lowercase zone apex name.
-    pub(crate) zone: Name,
+    pub zone: Name,
     /// DNS class this verified zone trust entry belongs to.
-    pub(crate) class: DnsClass,
+    pub class: DnsClass,
     /// Learned verified zone trust state (remaining lifetimes adjusted to the
     /// completion timestamp `now`).
-    pub(crate) trust: ZoneTrust,
+    pub trust: ZoneTrust,
 }
 
 /// Timestamped internal record of a zone learned during this validation
@@ -263,7 +263,7 @@ impl RecordedZoneUpdate {
 
 /// Classification of a cryptographically validated DNS response.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ValidatedAnswerKind {
+pub enum ValidatedAnswerKind {
     /// Positive answer containing the requested `QTYPE` RRset (possibly after
     /// authenticated `CNAME` / `DNAME` hops) at `canonical_name`.
     Positive {
@@ -296,39 +296,39 @@ pub(crate) enum ValidatedAnswerKind {
 
 /// Details of a `Secure` DNSSEC validation outcome.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ValidatedResponse {
+pub struct ValidatedResponse {
     /// Logical answer classification validated in the response.
-    pub(crate) kind: ValidatedAnswerKind,
+    pub kind: ValidatedAnswerKind,
     /// Minimum effective clamped TTL across every cryptographically verified
     /// RRset in this response (answer RRsets and any authority denial,
     /// referral, or wildcard proofs; RFC 4035 §5.3.3).
-    pub(crate) effective_ttl: u32,
+    pub effective_ttl: u32,
     /// Minimum remaining signature lifetime in seconds across every verifying
     /// RRSIG in this response (answer RRsets and any authority denial,
     /// referral, or wildcard proofs).
-    pub(crate) min_sig_remaining_secs: u32,
+    pub min_sig_remaining_secs: u32,
     /// `true` if any verified answer RRset was synthesized by wildcard expansion.
-    pub(crate) wildcard_expanded: bool,
+    pub wildcard_expanded: bool,
 }
 
 /// Complete terminal report returned when [`DnssecValidatorMachine`] finishes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ValidationReport {
+pub struct ValidationReport {
     /// Final RFC 4033 §5 DNSSEC security status (`Secure`, `Insecure`, or `Bogus`).
-    pub(crate) status: SecurityStatus,
+    pub status: SecurityStatus,
     /// RFC 4035 §5.3.3 upper bound in seconds from all cryptographically
     /// verified steps in this response (`Secure` answers, signed `CNAME`/`DNAME`
     /// hops leading into an `Insecure` zone, or signed `NSEC3` Opt-Out proofs).
-    pub(crate) signed_ttl_cap: Option<u32>,
+    pub signed_ttl_cap: Option<u32>,
     /// Newly authenticated zones learned during this validation session whose
     /// lifetimes remain valid at completion time (safe to cache even if a
     /// deeper zone later failed).
-    pub(crate) learned_zones: Vec<VerifiedZoneUpdate>,
+    pub learned_zones: Vec<VerifiedZoneUpdate>,
 }
 
 /// Next action emitted by [`DnssecValidatorMachine::step`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum DnssecAction {
+pub enum DnssecAction {
     /// Caller must send a DNS query for `(name, rtype)` with `DO=1` and `CD=1`
     /// and feed the reply into [`DnssecValidatorMachine::on_response`] (or
     /// signal transport/server failure via [`DnssecValidatorMachine::on_subquery_failed`]).
@@ -477,7 +477,7 @@ pub(super) struct ActiveStepWalk {
 /// message or only an in-scope `CNAME`/`DNAME` redirection prefix truncated at
 /// a special-use (`.onion.`, `.localhost.`) or split-DNS / mDNS route boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ValidationScope {
+pub enum ValidationScope {
     /// Validate the complete response including any terminal negative/referral
     /// Authority section proofs.
     FullMessage,
@@ -489,15 +489,15 @@ pub(crate) enum ValidationScope {
 
 /// Bundled inputs for starting a [`DnssecValidatorMachine`] session.
 #[derive(Debug)]
-pub(crate) struct ValidationInput {
-    pub(crate) qname: Name,
-    pub(crate) qtype: RecordType,
-    pub(crate) qclass: DnsClass,
-    pub(crate) initial_message: Message,
-    pub(crate) scope: ValidationScope,
-    pub(crate) trust_anchors: Arc<TrustAnchorStore>,
-    pub(crate) cached_zones: ZoneTrustSnapshot,
-    pub(crate) limits: ValidationLimits,
+pub struct ValidationInput {
+    pub qname: Name,
+    pub qtype: RecordType,
+    pub qclass: DnsClass,
+    pub initial_message: Message,
+    pub scope: ValidationScope,
+    pub trust_anchors: Arc<TrustAnchorStore>,
+    pub cached_zones: ZoneTrustSnapshot,
+    pub limits: ValidationLimits,
 }
 
 /// Pure Sans-IO DNSSEC response and chain-of-trust validator state machine.
@@ -509,7 +509,7 @@ pub(crate) struct ValidationInput {
 /// that ancestor before probing per-label `DS` records. Once a deeper signed
 /// or unsigned zone cut is cached, the walk descends through that cut.
 #[derive(Clone, Debug)]
-pub(crate) struct DnssecValidatorMachine {
+pub struct DnssecValidatorMachine {
     pub(super) qname: Name,
     pub(super) qtype: RecordType,
     pub(super) qclass: DnsClass,
@@ -539,7 +539,7 @@ impl DnssecValidatorMachine {
     /// `(qname, qtype, qclass)` with configured `trust_anchors`, cached
     /// `cached_zones`, and DoS `limits`.
     #[cfg(any(test, feature = "__fuzz"))]
-    pub(crate) fn start(
+    pub fn start(
         qname: Name,
         qtype: RecordType,
         qclass: DnsClass,
@@ -562,7 +562,7 @@ impl DnssecValidatorMachine {
 
     /// Start a DNSSEC validation session from owned [`ValidationInput`],
     /// consuming `cached_zones` directly without cloning cached zone keys.
-    pub(crate) fn start_session(input: ValidationInput) -> Self {
+    pub fn start_session(input: ValidationInput) -> Self {
         let ValidationInput {
             qname,
             qtype,
@@ -632,14 +632,14 @@ impl DnssecValidatorMachine {
 
     /// Consume this validator and return the original validated [`Message`]
     /// without cloning.
-    pub(crate) fn into_message(self) -> Message {
+    pub fn into_message(self) -> Message {
         self.initial_message
     }
 
     /// Advance the state machine until it either needs a `DS`/`DNSKEY`
     /// sub-query ([`DnssecAction::Query`]) or completes
     /// ([`DnssecAction::Finished`]).
-    pub(crate) fn step(&mut self, now: UnixTime, crypto: &dyn DnssecCrypto) -> DnssecAction {
+    pub fn step(&mut self, now: UnixTime, crypto: &dyn DnssecCrypto) -> DnssecAction {
         if let Some(report) = &self.finished_report {
             return DnssecAction::Finished(report.clone());
         }
@@ -694,7 +694,7 @@ impl DnssecValidatorMachine {
 
     /// Deliver the upstream DNS `message` replying to the most recent
     /// [`DnssecAction::Query`] emitted by [`Self::step`].
-    pub(crate) fn on_response(
+    pub fn on_response(
         &mut self,
         query_name: &Name,
         query_type: RecordType,
@@ -753,7 +753,7 @@ impl DnssecValidatorMachine {
 
     /// Notify the validator that the pending `DS` / `DNSKEY` sub-query failed
     /// at the transport or server layer (for example timeout or `SERVFAIL`).
-    pub(crate) fn on_subquery_failed(&mut self) {
+    pub fn on_subquery_failed(&mut self) {
         if self.terminal.is_some() {
             return;
         }

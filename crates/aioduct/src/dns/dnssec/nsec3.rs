@@ -15,11 +15,11 @@ use crate::dns::wire::{NSEC3_HASH_SHA1, Name, Nsec3Record, RecordType};
 ///
 /// Enforcing a single ceiling for fail-closed rejection eliminates the MITM
 /// downgrade gap warned against in RFC 9276 §4 while capping SHA-1 work.
-pub(crate) const DEFAULT_MAX_NSEC3_ITERATIONS: u16 = 100;
+pub const DEFAULT_MAX_NSEC3_ITERATIONS: u16 = 100;
 
 /// Default maximum total SHA-1 hash invocations permitted across a single
 /// DNSSEC validation session.
-pub(crate) const DEFAULT_MAX_NSEC3_HASH_OPS: usize = 2048;
+pub const DEFAULT_MAX_NSEC3_HASH_OPS: usize = 2048;
 
 /// Exact byte length of an NSEC3 SHA-1 hash digest (`20` bytes = `32` base32hex chars).
 const SHA1_HASH_LEN: usize = 20;
@@ -32,13 +32,13 @@ const BASE32HEX_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHIJKLMNOPQRSTUV";
 
 /// Mutable NSEC3 work and iteration budget carried across a validation session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Nsec3HashBudget {
+pub struct Nsec3HashBudget {
     /// Maximum permitted NSEC3 `Iterations` field value (default `100`).
-    pub(crate) max_iterations: u16,
+    pub max_iterations: u16,
     /// Maximum cumulative SHA-1 compression invocations across the session.
-    pub(crate) max_hash_ops: usize,
+    pub max_hash_ops: usize,
     /// Cumulative SHA-1 invocations performed so far.
-    pub(crate) used_hash_ops: usize,
+    pub used_hash_ops: usize,
 }
 
 impl Default for Nsec3HashBudget {
@@ -52,16 +52,16 @@ impl Default for Nsec3HashBudget {
 }
 
 /// Bundled NSEC3 hash context carried through proof evaluation helpers.
-pub(crate) struct Nsec3VerifyCtx<'a> {
+pub struct Nsec3VerifyCtx<'a> {
     /// Cryptographic SHA-1 provider.
-    pub(crate) crypto: &'a dyn DnssecCrypto,
+    pub crypto: &'a dyn DnssecCrypto,
     /// Mutable NSEC3 iteration and cumulative hash work budget.
-    pub(crate) budget: &'a mut Nsec3HashBudget,
+    pub budget: &'a mut Nsec3HashBudget,
 }
 
 impl<'a> Nsec3VerifyCtx<'a> {
     /// Construct an [`Nsec3VerifyCtx`] borrowing `crypto` and `budget`.
-    pub(crate) fn new(crypto: &'a dyn DnssecCrypto, budget: &'a mut Nsec3HashBudget) -> Self {
+    pub fn new(crypto: &'a dyn DnssecCrypto, budget: &'a mut Nsec3HashBudget) -> Self {
         Self { crypto, budget }
     }
 }
@@ -69,18 +69,18 @@ impl<'a> Nsec3VerifyCtx<'a> {
 /// A cryptographically authenticated `NSEC3` record belonging to a verified
 /// signed zone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct VerifiedNsec3<'a> {
+pub struct VerifiedNsec3<'a> {
     /// Authenticated `NSEC3` owner name (`<base32hex>.<zone>`).
-    pub(crate) owner: &'a Name,
+    pub owner: &'a Name,
     /// Authenticated `NSEC3` payload.
-    pub(crate) record: &'a Nsec3Record,
+    pub record: &'a Nsec3Record,
     /// Effective clamped TTL in seconds from the verifying `RRSIG(NSEC3)`.
-    pub(crate) ttl: u32,
+    pub ttl: u32,
 }
 
 /// Outcome of an NSEC3 denial-of-existence or wildcard expansion check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Nsec3ProofOutcome {
+pub enum Nsec3ProofOutcome {
     /// Authenticated NSEC3 records proved the assertion without Opt-Out.
     ProvenSecure,
     /// Authenticated NSEC3 records proved the assertion, but the NSEC3 covering
@@ -104,7 +104,7 @@ pub(crate) enum Nsec3ProofOutcome {
 /// Outcome of evaluating authenticated parent `NSEC3` records for a `DS` query
 /// at `child_name` under signed `zone`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Nsec3DelegationOutcome {
+pub enum Nsec3DelegationOutcome {
     /// Proven unsigned delegation at `child_name` (direct `NS && !SOA && !DS`
     /// match or Opt-Out closest-encloser proof per RFC 5155 §§8.6, 8.9).
     UnsignedDelegation,
@@ -126,7 +126,7 @@ pub(crate) enum Nsec3DelegationOutcome {
 /// Encode raw bytes using RFC 4648 §7 Extended Hex Base32 (`0-9`, `A-V`)
 /// without padding, as required for NSEC3 hashed owner labels (RFC 5155 §1.3).
 #[cfg(any(test, feature = "__fuzz"))]
-pub(super) fn encode_base32hex(bytes: &[u8]) -> String {
+pub fn encode_base32hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().saturating_mul(8).div_ceil(5));
     let mut buffer: u16 = 0;
     let mut bits: u8 = 0;
@@ -195,7 +195,7 @@ fn decode_base32hex_into(label: &[u8], out: &mut [u8]) -> Option<usize> {
 
 /// Decode an unpadded 32-character RFC 4648 §7 Extended Hex Base32 label
 /// directly into a stack-allocated 20-byte SHA-1 NSEC3 digest.
-pub(super) fn decode_base32hex_sha1(label: &[u8]) -> Option<[u8; SHA1_HASH_LEN]> {
+pub fn decode_base32hex_sha1(label: &[u8]) -> Option<[u8; SHA1_HASH_LEN]> {
     if label.len() != SHA1_BASE32HEX_LEN {
         return None;
     }
@@ -210,7 +210,7 @@ pub(super) fn decode_base32hex_sha1(label: &[u8]) -> Option<[u8; SHA1_HASH_LEN]>
 /// Rejects empty input, invalid alphabet characters, non-zero trailing pad
 /// bits, and lengths that cannot represent whole octets.
 #[cfg(any(test, feature = "__fuzz"))]
-pub(super) fn decode_base32hex(label: &[u8]) -> Option<Vec<u8>> {
+pub fn decode_base32hex(label: &[u8]) -> Option<Vec<u8>> {
     let mut out = vec![0u8; label.len().saturating_mul(5) / 8];
     let written = decode_base32hex_into(label, &mut out)?;
     out.truncate(written);
@@ -219,7 +219,7 @@ pub(super) fn decode_base32hex(label: &[u8]) -> Option<Vec<u8>> {
 
 /// Compute the RFC 5155 §5 iterated SHA-1 hash `IH(salt, x, iterations)` of
 /// canonical lowercase uncompressed `name`, accounting against `budget`.
-pub(crate) fn nsec3_hash(
+pub fn nsec3_hash(
     crypto: &dyn DnssecCrypto,
     name: &Name,
     salt: &[u8],
@@ -607,7 +607,7 @@ fn find_closest_encloser<'a>(
 
 /// Verify an RFC 5155 §8.4 + §9.2 authenticated `NSEC3` `NXDOMAIN` proof for
 /// `qname` in `zone`.
-pub(crate) fn verify_nsec3_nxdomain(
+pub fn verify_nsec3_nxdomain(
     zone: &Name,
     qname: &Name,
     nsec3s: &[VerifiedNsec3<'_>],
@@ -650,7 +650,7 @@ pub(crate) fn verify_nsec3_nxdomain(
 
 /// Verify an RFC 5155 §§8.5, 8.6, 8.7 + RFC 6840 §§4.1–4.3 authenticated
 /// `NSEC3` `NOERROR` / `NODATA` proof for `(qname, qtype)` in `zone`.
-pub(crate) fn verify_nsec3_nodata(
+pub fn verify_nsec3_nodata(
     zone: &Name,
     qname: &Name,
     qtype: RecordType,
@@ -717,7 +717,7 @@ pub(crate) fn verify_nsec3_nodata(
 /// returning the proof outcome and the owner names of the proving `NSEC3`
 /// records (the covering `next_closer` record and any matching closest-encloser
 /// record in the same `(iterations, salt)` group).
-pub(crate) fn verify_nsec3_wildcard_expansion<'a>(
+pub fn verify_nsec3_wildcard_expansion<'a>(
     zone: &Name,
     qname: &Name,
     wildcard_source: &Name,
@@ -797,7 +797,7 @@ enum DelegationGroupOutcome {
 
 /// Evaluate authenticated parent-zone `NSEC3` records for a `DS` query at
 /// `child_name` under signed `zone` (RFC 5155 §§8.6, 8.9, RFC 6840 §4.4).
-pub(crate) fn verify_nsec3_insecure_delegation(
+pub fn verify_nsec3_insecure_delegation(
     zone: &Name,
     child_name: &Name,
     nsec3s: &[VerifiedNsec3<'_>],

@@ -482,7 +482,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_dnssec_validator"
-path = "fuzz_targets/fuzz_dnssec_validator.rs"
+path = "fuzz_targets/fuzz_dnssec_validator/main.rs"
 test = false
 doc = false
 bench = false
@@ -496,7 +496,7 @@ bench = false
 
 [[bin]]
 name = "fuzz_dnssec_lookup"
-path = "fuzz_targets/fuzz_dnssec_lookup.rs"
+path = "fuzz_targets/fuzz_dnssec_lookup/main.rs"
 test = false
 doc = false
 bench = false
