@@ -242,6 +242,7 @@ pub(crate) fn encode_doh3_request(
         &Method::POST,
         &endpoint.http2_uri,
         &headers,
+        None,
         Some(exact_len),
     )
     .map_err(|err| DnsError::Http {
@@ -253,6 +254,7 @@ pub(crate) fn encode_doh3_request(
         &Method::POST,
         &endpoint.http2_uri,
         &headers,
+        None,
         peer_max_field_section_size,
     )
     .map_err(|err| DnsError::Http {

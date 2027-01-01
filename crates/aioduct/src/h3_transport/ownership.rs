@@ -464,6 +464,7 @@ impl<B> OpeningEntry<B> {
                             &head.method,
                             &head.uri,
                             &head.headers,
+                            head.extensions.get::<crate::Protocol>(),
                             sender.peer_max_field_section_size(),
                         ) {
                             Ok(wire_frame) => (wire_frame, head.method.clone()),

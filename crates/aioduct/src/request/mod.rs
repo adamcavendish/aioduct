@@ -48,6 +48,7 @@ pub(super) struct RequestParts<'a, R, C, M: ExecutionMode = SendMode> {
     pub(super) force_addr: Option<std::net::SocketAddr>,
     // None inherits the client preference; Some(Auto) explicitly opts out.
     pub(super) protocol_hint: Option<ProtocolHint>,
+    pub(super) extended_connect_protocol: Option<crate::Protocol>,
     pub(super) automatic_content_digest: Option<bool>,
     pub(super) builder_error: Option<AioductError>,
     /// Original URL fragment from the user-provided URL string.
@@ -80,6 +81,7 @@ impl<'a, R, C, M: ExecutionMode> RequestParts<'a, R, C, M> {
             retry: None,
             force_addr: None,
             protocol_hint: None,
+            extended_connect_protocol: None,
             automatic_content_digest: None,
             builder_error: None,
             fragment,
@@ -105,6 +107,9 @@ impl<'a, R, C, M: ExecutionMode> RequestParts<'a, R, C, M> {
             && hint != ProtocolHint::Auto
         {
             req.extensions_mut().insert(hint);
+        }
+        if let Some(protocol) = self.extended_connect_protocol {
+            req.extensions_mut().insert(protocol);
         }
         Ok(req)
     }
@@ -132,6 +137,7 @@ impl<'a, R, C, M: ExecutionMode> RequestParts<'a, R, C, M> {
             retry: self.retry.clone(),
             force_addr: self.force_addr,
             protocol_hint: self.protocol_hint,
+            extended_connect_protocol: self.extended_connect_protocol.clone(),
             automatic_content_digest: self.automatic_content_digest,
             builder_error: self.builder_error.clone(),
             fragment: self.fragment.clone(),
@@ -657,6 +663,65 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
         self
     }
 
+    /// Set the `:protocol` pseudo-header for HTTP/2 (RFC 8441) or HTTP/3
+    /// (RFC 9220) Extended `CONNECT`.
+    ///
+    /// Requires the `CONNECT` method and a non-empty HTTP token (for example,
+    /// `"websocket"`). Calling this on a non-`CONNECT` request or combining it
+    /// with [`Self::upgrade`] records [`AioductError::Unsupported`]; supplying
+    /// an invalid HTTP token records [`AioductError::InvalidHeader`]. Recorded
+    /// errors are returned by [`Self::build`] or [`Self::send`].
+    ///
+    /// After sending the request, check `response.status().is_success()` and
+    /// call [`Response::upgrade`](crate::Response::upgrade) to obtain the
+    /// bidirectional tunnel stream.
+    //= references/rfc/rfc8441.txt#section-4
+    //# o  A new pseudo-header field :protocol MAY be included on request
+    //#    HEADERS indicating the desired protocol to be spoken on the tunnel
+    //#    created by CONNECT.  The pseudo-header field is single valued and
+    //#    contains a value from the "Hypertext Transfer Protocol (HTTP)
+    //#    Upgrade Token Registry" located at
+    //#    <https://www.iana.org/assignments/http-upgrade-tokens/>
+    //
+    //= references/rfc/rfc9220.txt#section-3
+    //# The semantics of the pseudo-header fields and setting are identical
+    //# to those in HTTP/2 as defined in [RFC8441].
+    pub fn protocol(mut self, protocol: impl Into<crate::Protocol>) -> Self {
+        let protocol = protocol.into();
+        if self.inner.method != Method::CONNECT {
+            AioductError::set_once(
+                &mut self.inner.builder_error,
+                AioductError::Unsupported(
+                    "extended CONNECT :protocol requires the CONNECT method".to_owned(),
+                ),
+            );
+            return self;
+        }
+        if self.inner.headers.contains_key(http::header::UPGRADE)
+            && self.inner.version == Some(Version::HTTP_11)
+        {
+            AioductError::set_once(
+                &mut self.inner.builder_error,
+                AioductError::Unsupported(
+                    "HTTP/1.1 .upgrade() cannot be combined with extended CONNECT .protocol()"
+                        .to_owned(),
+                ),
+            );
+            return self;
+        }
+        if !crate::http_field::is_token(protocol.as_str()) {
+            AioductError::set_once(
+                &mut self.inner.builder_error,
+                AioductError::InvalidHeader(
+                    "extended CONNECT :protocol must be a non-empty HTTP token".to_owned(),
+                ),
+            );
+            return self;
+        }
+        self.inner.extended_connect_protocol = Some(protocol);
+        self
+    }
+
     /// Set upgrade headers for a WebSocket handshake.
     ///
     /// This sets `Connection: Upgrade`, `Upgrade: websocket`,
@@ -700,6 +765,16 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
     //#      |Sec-WebSocket-Version|.  The value of this header field MUST be
     //#      13.
     pub fn upgrade(mut self) -> Self {
+        if self.inner.extended_connect_protocol.is_some() {
+            AioductError::set_once(
+                &mut self.inner.builder_error,
+                AioductError::Unsupported(
+                    "HTTP/1.1 .upgrade() cannot be combined with extended CONNECT .protocol()"
+                        .to_owned(),
+                ),
+            );
+            return self;
+        }
         self.inner.headers.insert(
             http::header::CONNECTION,
             HeaderValue::from_static("Upgrade"),
@@ -884,5 +959,86 @@ mod builder_error_tests {
                 ..
             }
         ));
+    }
+    #[test]
+    fn request_builder_protocol_validates_method_token_and_preserves_on_clone() {
+        let client = TestClient::new();
+
+        let builder = client
+            .request(Method::CONNECT, "https://example.test/ws")
+            .unwrap()
+            .protocol("websocket");
+        let cloned = builder.try_clone().expect("buffered CONNECT clones");
+        let built = builder.build().unwrap();
+        assert_eq!(
+            built
+                .extensions()
+                .get::<crate::Protocol>()
+                .map(crate::Protocol::as_str),
+            Some("websocket")
+        );
+        let built_clone = cloned.build().unwrap();
+        assert_eq!(
+            built_clone
+                .extensions()
+                .get::<crate::Protocol>()
+                .map(crate::Protocol::as_str),
+            Some("websocket")
+        );
+
+        let wrong_method = client
+            .get("https://example.test/ws")
+            .unwrap()
+            .protocol("websocket")
+            .build()
+            .unwrap_err();
+        assert!(matches!(wrong_method, AioductError::Unsupported(_)));
+
+        for bad_token in ["", "two words", "proto/1"] {
+            let err = client
+                .request(Method::CONNECT, "https://example.test/ws")
+                .unwrap()
+                .protocol(bad_token)
+                .build()
+                .unwrap_err();
+            assert!(
+                matches!(err, AioductError::InvalidHeader(_)),
+                "invalid token `{bad_token}` produced {err:?}"
+            );
+        }
+
+        // `.upgrade()` is HTTP/1.1-only and cannot be combined with `.protocol()` in either order.
+        let proto_then_upgrade = client
+            .request(Method::CONNECT, "https://example.test/ws")
+            .unwrap()
+            .protocol("websocket")
+            .upgrade()
+            .build()
+            .unwrap_err();
+        assert!(matches!(proto_then_upgrade, AioductError::Unsupported(_)));
+
+        let upgrade_then_proto = client
+            .request(Method::CONNECT, "https://example.test/ws")
+            .unwrap()
+            .upgrade()
+            .protocol("websocket")
+            .build()
+            .unwrap_err();
+        assert!(matches!(upgrade_then_proto, AioductError::Unsupported(_)));
+
+        // `OwnedRequestBuilder::protocol` mirrors `RequestBuilder::protocol`.
+        let owned_built =
+            crate::traits::HttpClient::request(&client, Method::CONNECT, "https://example.test/ws")
+                .unwrap()
+                .protocol("websocket")
+                .build()
+                .unwrap();
+        assert_eq!(
+            owned_built
+                .extensions()
+                .get::<crate::Protocol>()
+                .map(crate::Protocol::as_str),
+            Some("websocket")
+        );
     }
 }

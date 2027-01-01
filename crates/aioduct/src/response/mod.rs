@@ -335,6 +335,11 @@ impl<M: ExecutionMode> Response<ResponseBody<M>> {
         self.pending_upgrade = Some(Box::new(crate::upgrade::PendingUpgrade::H2(io)));
     }
 
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(crate) fn attach_h3_upgrade(&mut self, io: crate::h3_transport::H3UpgradeIo) {
+        self.pending_upgrade = Some(Box::new(crate::upgrade::PendingUpgrade::H3(io)));
+    }
+
     pub(crate) fn attach_h2_upgrade_permit(
         &mut self,
         permit: Option<crate::pool::ActiveStreamPermit>,

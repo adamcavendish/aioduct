@@ -465,10 +465,12 @@ fn should_skip_checkin_successful_connect() {
 }
 
 #[test]
-fn should_checkin_successful_h2_connect() {
-    let mut resp = empty_response(200, &[]);
-    resp.set_version(http::Version::HTTP_2);
-    assert!(!Core::should_skip_checkin(&resp, &http::Method::CONNECT));
+fn should_checkin_successful_h2_and_h3_connect() {
+    for version in [http::Version::HTTP_2, http::Version::HTTP_3] {
+        let mut resp = empty_response(200, &[]);
+        resp.set_version(version);
+        assert!(!Core::should_skip_checkin(&resp, &http::Method::CONNECT));
+    }
 }
 
 #[test]
@@ -786,19 +788,17 @@ fn h2_extended_connect_retains_scheme_and_path_and_validates_protocol() {
         ));
     }
 
-    // HTTP/3 extended CONNECT is rejected.
+    // HTTP/3 extended CONNECT reconstructs full `:scheme`, `:authority`, `:path` target.
     let mut h3_req = http::Request::builder()
         .method(http::Method::CONNECT)
-        .uri(full_uri.clone())
+        .uri("/ws")
         .body(())
         .unwrap();
     h3_req
         .extensions_mut()
         .insert(crate::http2::Protocol::from_static("websocket"));
-    assert!(matches!(
-        prepare_h2_or_h3_request_target(&mut h3_req, &full_uri, http::Version::HTTP_3),
-        Err(AioductError::Unsupported(_))
-    ));
+    prepare_h2_or_h3_request_target(&mut h3_req, &full_uri, http::Version::HTTP_3).unwrap();
+    assert_eq!(h3_req.uri(), "https://example.com/ws");
 }
 
 mod observer_helpers {

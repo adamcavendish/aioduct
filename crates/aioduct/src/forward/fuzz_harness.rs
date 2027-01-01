@@ -62,7 +62,7 @@ use super::{
     ForwardBuilder, ForwardH3Policy, ForwardResponseFinalizer, TrailerSanitizedBody,
     apply_forward_response_content_digest, ensure_downstream_target_matches_request,
     forward_content_digest_limit, is_forward_awaiting_handoff, is_full_uri, is_h1_upgrade_request,
-    is_valid_token, path_and_query_or_root, prepare_forward_response_related_request,
+    path_and_query_or_root, prepare_forward_response_related_request,
     project_deferred_headers_for_signature, reject_response_finalization_for_tunnel_or_upgrade,
     response_has_no_content, restore_h1_te_trailers, sanitize_forward_response_body,
     semantic_inbound_request_target, semantic_inbound_target_uri, sign_final_forward_request,
@@ -549,6 +549,7 @@ pub fn check_forward_dispatch_pipeline(
     )?;
 
     let version_before_hook = parts.version;
+    let has_hook = hook.is_some();
     if let Some(hook) = hook {
         if let Some(new_uri) = hook.override_uri {
             parts.uri = new_uri;
@@ -573,6 +574,13 @@ pub fn check_forward_dispatch_pipeline(
     }
     let version_changed_by_hook = parts.version != version_before_hook;
 
+    let h3_policy = if !allow_h3 {
+        super::ForwardH3Policy::Disabled
+    } else if has_hook {
+        super::ForwardH3Policy::Preferred
+    } else {
+        super::ForwardH3Policy::Enabled
+    };
     let plan = ForwardDispatchPlan::finalize(
         &mut parts,
         &rewritten.uri,
@@ -582,7 +590,7 @@ pub fn check_forward_dispatch_pipeline(
         force_h1_upgrade,
         downstream_h1_upgrade_offer,
         version_changed_by_hook,
-        allow_h3,
+        h3_policy,
         allow_extended_connect,
         captured_connect_protocol.as_deref(),
         downstream_version,
@@ -618,10 +626,12 @@ pub fn check_forward_dispatch_pipeline(
         "final full_uri must carry an authority: {}",
         plan.full_uri()
     );
-    assert!(
-        !(parts.method == Method::CONNECT && hint == ProtocolHint::Http3),
-        "ordinary/extended CONNECT must not select Http3"
-    );
+    if parts.method == Method::CONNECT && hint == ProtocolHint::Http3 {
+        assert!(
+            allow_h3 && plan.full_uri().scheme_str() == Some("https"),
+            "HTTP/3 CONNECT requires allow_h3 and HTTPS upstream"
+        );
+    }
 
     let _ = plan.response_header_policy();
     let _ = plan.request_trailer_policy();
@@ -1615,7 +1625,7 @@ pub fn check_forward_mod_internals(spec: FuzzModSpec) {
 
     // 1. Small pure helper checks in forward/mod.rs.
     let _ = is_h1_upgrade_request(&spec.headers);
-    let _ = is_valid_token(spec.upstream_raw.as_bytes());
+    let _ = crate::http_field::is_token(&spec.upstream_raw);
     let mut te_headers = spec.headers.clone();
     restore_h1_te_trailers(&mut te_headers);
     let _ = validate_final_forward_request_headers(spec.version, &mut te_headers);
@@ -1803,7 +1813,7 @@ pub fn check_forward_mod_internals(spec: FuzzModSpec) {
                     false,
                     None,
                     false,
-                    false,
+                    super::ForwardH3Policy::Disabled,
                     true,
                     None,
                     Version::HTTP_11,

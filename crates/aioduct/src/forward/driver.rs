@@ -314,7 +314,9 @@ where
     /// Execute the forwarded request.
     pub async fn send(self) -> Result<Response, AioductError> {
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let h3_policy = if self.client.inner.core.h3_enabled {
+        let h3_policy = if self.client.inner.core.prefer_h3 {
+            ForwardH3Policy::Preferred
+        } else if self.client.inner.core.h3_enabled {
             ForwardH3Policy::Enabled
         } else {
             ForwardH3Policy::Disabled
@@ -378,7 +380,9 @@ where
     /// Execute the forwarded request.
     pub async fn send(self) -> Result<Response<ResponseBody<LocalMode>>, AioductError> {
         #[cfg(all(feature = "http3", feature = "rustls"))]
-        let h3_policy = if self.client.inner.core.h3_enabled {
+        let h3_policy = if self.client.inner.core.prefer_h3 {
+            ForwardH3Policy::Preferred
+        } else if self.client.inner.core.h3_enabled {
             ForwardH3Policy::Enabled
         } else {
             ForwardH3Policy::Disabled

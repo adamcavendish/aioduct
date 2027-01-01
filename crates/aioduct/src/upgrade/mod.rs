@@ -18,6 +18,8 @@ pub(crate) enum PendingUpgrade {
     H1Send(PendingUpgradeSend),
     H1Local(LocalUpgrade, crate::runtime::task_group::CloseOnDrop),
     H2(crate::h2_transport::H2UpgradeIo),
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    H3(crate::h3_transport::H3UpgradeIo),
 }
 
 /// Bidirectional I/O returned by [`Upgraded::into_inner`], parameterized by

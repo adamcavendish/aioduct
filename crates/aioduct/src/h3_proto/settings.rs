@@ -159,6 +159,12 @@ impl PeerSettings {
                     settings.present_mask |= PRESENT_QPACK_BLOCKED_STREAMS;
                     settings.qpack_blocked_streams = value;
                 }
+                //= references/rfc/rfc9220.txt#section-3
+                //# The semantics of the pseudo-header fields and setting are identical
+                //# to those in HTTP/2 as defined in [RFC8441].  Appendix A.3 of [HTTP/3]
+                //# requires that HTTP/3 settings be registered separately for HTTP/3.
+                //# The SETTINGS_ENABLE_CONNECT_PROTOCOL value is 0x08 (decimal 8), as in
+                //# HTTP/2.
                 SETTINGS_ENABLE_CONNECT_PROTOCOL => match value {
                     0 => {
                         settings.present_mask |= PRESENT_ENABLE_CONNECT_PROTOCOL;

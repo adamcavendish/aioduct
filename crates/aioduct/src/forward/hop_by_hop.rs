@@ -440,7 +440,7 @@ fn sanitize_bodyless_framing(
         return;
     }
     headers.remove(CONTENT_LENGTH);
-    if status == http::StatusCode::RESET_CONTENT {
+    if status == http::StatusCode::RESET_CONTENT && *method != http::Method::CONNECT {
         headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
     }
 }

@@ -108,6 +108,17 @@ impl HandoffMetadata {
                     None => (ChannelHandoffMode::Http2Connect, None),
                 }
             }
+            http::Version::HTTP_3
+                if request.method == http::Method::CONNECT && status.is_success() =>
+            {
+                match request.protocol.as_ref() {
+                    Some(protocol) => (
+                        ChannelHandoffMode::Http3ExtendedConnect,
+                        Some(Protocol::Extended(protocol.clone())),
+                    ),
+                    None => (ChannelHandoffMode::Http3Connect, None),
+                }
+            }
             _ => return None,
         };
         Some(Self {

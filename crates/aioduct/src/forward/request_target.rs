@@ -393,9 +393,9 @@ fn h1_connect_authorities_match(
 //# A CONNECT request that does not conform to these restrictions is
 //# malformed (Section 8.1.1).
 pub(crate) fn validate_connect_authority(authority: &Authority) -> Result<(), AioductError> {
-    if validate_authority(authority)?.is_none() {
+    if matches!(validate_authority(authority)?, None | Some(0)) {
         return Err(AioductError::InvalidUrl(
-            "ordinary CONNECT authority-form targets require an explicit port".to_owned(),
+            "ordinary CONNECT authority-form targets require an explicit non-zero port".to_owned(),
         ));
     }
     Ok(())

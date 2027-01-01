@@ -70,7 +70,7 @@ fn finalize_with_inbound_target(
         false,
         downstream_h1_upgrade_offer,
         version_changed,
-        true,
+        super::super::ForwardH3Policy::Enabled,
         true,
         downstream_connect_protocol,
         downstream_version,
@@ -183,7 +183,7 @@ fn finalization_canonicalizes_mixed_case_hook_schemes() {
             false,
             None,
             false,
-            true,
+            super::super::ForwardH3Policy::Enabled,
             true,
             None,
             downstream_version,
@@ -467,7 +467,7 @@ fn extended_connect_requires_h2_downstream_and_scheme_authority_path() {
         .insert(crate::Protocol::from_static("websocket"));
     let error = finalize(&mut h1, ProtocolHint::Http2, false).err().unwrap();
     assert!(
-        matches!(error, AioductError::Unsupported(ref message) if message.contains("HTTP/2 downstream")),
+        matches!(error, AioductError::Unsupported(ref message) if message.contains("HTTP/2 or HTTP/3 downstream")),
         "{error:?}"
     );
 
@@ -580,21 +580,74 @@ fn hooks_cannot_create_remove_or_change_extended_connect_protocol() {
 }
 
 #[test]
-fn h3_extended_connect_protocol_is_rejected() {
-    let mut request = parts(
+fn h3_extended_connect_and_cross_version_forwarding_work() {
+    // H3 -> H2 Extended CONNECT (Negotiated without prefer_h3 picks HTTP/2).
+    let mut h3_to_h2 = parts(
         http::Method::CONNECT,
         "https://example.test/tunnel",
         http::Version::HTTP_3,
     );
-    request
+    h3_to_h2
         .extensions
-        .insert(crate::Protocol::from_static("connect-udp"));
+        .insert(crate::Protocol::from_static("websocket"));
+    let plan = finalize(&mut h3_to_h2, ProtocolHint::Auto, false).unwrap();
+    assert_eq!(plan.protocol_hint(), ProtocolHint::Http2);
+    assert_eq!(h3_to_h2.version, http::Version::HTTP_2);
 
-    let error = capture_downstream_connect_protocol(&mut request).unwrap_err();
-    assert!(
-        matches!(error, AioductError::Unsupported(ref message) if message.contains("HTTP/3 extended CONNECT")),
-        "{error}"
+    // H2 -> H3 Extended CONNECT (explicit HTTP/3).
+    let mut h2_to_h3 = parts(
+        http::Method::CONNECT,
+        "https://example.test/tunnel",
+        http::Version::HTTP_2,
     );
+    h2_to_h3
+        .extensions
+        .insert(crate::Protocol::from_static("websocket"));
+    let plan = finalize(&mut h2_to_h3, ProtocolHint::Http3, false).unwrap();
+    assert_eq!(plan.protocol_hint(), ProtocolHint::Http3);
+    assert_eq!(h2_to_h3.version, http::Version::HTTP_3);
+
+    // H3 -> H3 Extended CONNECT (Preferred H3 policy on Negotiated).
+    let mut h3_preferred = parts(
+        http::Method::CONNECT,
+        "https://example.test/tunnel",
+        http::Version::HTTP_3,
+    );
+    h3_preferred
+        .extensions
+        .insert(crate::Protocol::from_static("websocket"));
+    let inbound_target = InboundRequestTarget::capture(&h3_preferred).unwrap();
+    let rewritten: Uri = "https://example.test/base".parse().unwrap();
+    let plan = ForwardDispatchPlan::finalize(
+        &mut h3_preferred,
+        &rewritten,
+        &inbound_target,
+        &TrailerPolicy::default(),
+        ProtocolHint::Auto,
+        false,
+        None,
+        false,
+        super::super::ForwardH3Policy::Preferred,
+        true,
+        Some("websocket"),
+        http::Version::HTTP_3,
+        &http::Method::CONNECT,
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(plan.protocol_hint(), ProtocolHint::Http3);
+
+    // Ordinary CONNECT over HTTP/3 is allowed when H3 is enabled on HTTPS upstream.
+    let mut plain_h3 = parts(
+        http::Method::CONNECT,
+        "target.example:443",
+        http::Version::HTTP_2,
+    );
+    let plan = finalize(&mut plain_h3, ProtocolHint::Http3, false).unwrap();
+    assert_eq!(plan.protocol_hint(), ProtocolHint::Http3);
+    assert_eq!(plain_h3.version, http::Version::HTTP_3);
+    assert_eq!(plain_h3.uri, "target.example:443");
 }
 
 #[test]
@@ -715,7 +768,7 @@ fn pathless_absolute_options_retains_authority_on_h2_and_h3() {
             false,
             None,
             false,
-            true,
+            super::super::ForwardH3Policy::Enabled,
             true,
             None,
             http::Version::HTTP_11,
@@ -994,7 +1047,7 @@ fn pathless_absolute_options_forwards_as_asterisk_on_http11() {
         false,
         None,
         false,
-        true,
+        super::super::ForwardH3Policy::Enabled,
         true,
         None,
         http::Version::HTTP_2,
@@ -1116,7 +1169,7 @@ fn ordinary_connect_hook_rejects_non_authority_and_invalid_inbound_targets() {
         false,
         None,
         false,
-        true,
+        super::super::ForwardH3Policy::Enabled,
         true,
         None,
         http::Version::HTTP_11,
@@ -1156,7 +1209,7 @@ fn ordinary_connect_hook_rejects_non_authority_and_invalid_inbound_targets() {
             false,
             None,
             false,
-            true,
+            super::super::ForwardH3Policy::Enabled,
             true,
             None,
             http::Version::HTTP_11,

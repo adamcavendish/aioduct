@@ -1,5 +1,5 @@
-//! RFC 9114 §§4.1.2, 4.2, 4.3, and 4.5 HTTP/3 request header encoding and
-//! strict response header / trailer decoding.
+//! RFC 9114 §§4.1.2, 4.2, 4.3, 4.4, and 4.5 and RFC 9220 §3 HTTP/3 request
+//! header encoding and strict response header / trailer decoding.
 
 use std::borrow::Cow;
 
@@ -14,6 +14,8 @@ use crate::h2_h3_field_policy::{
     is_valid_h2_h3_field_name, is_valid_h2_h3_field_value, normalize_h2_h3_outgoing_path,
     parse_strict_content_length_value,
 };
+use crate::http_field::is_token;
+use crate::http2::Protocol;
 
 use super::error::H3StreamRejection;
 use super::frame::encode_headers_frame;
@@ -30,18 +32,23 @@ pub(crate) struct DecodedResponseHead {
     pub(crate) expected_body_len: Option<u64>,
 }
 
-/// Validates an HTTP/3 request head (method, URI, headers, and optional exact
-/// body length) against RFC 9114 §§3.1.2, 4.2, and 4.3.1 before opening a QUIC
-/// request stream.
+/// Validates an HTTP/3 request head (method, URI, optional RFC 9220 `:protocol`,
+/// headers, and optional exact body length) against RFC 9114 §§3.1.2, 4.2,
+/// 4.3.1, 4.4 and RFC 9220 §3 before opening a QUIC request stream.
 pub(crate) fn validate_h3_request_head(
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
+    protocol: Option<&Protocol>,
     exact_body_len: Option<u64>,
 ) -> Result<Option<u64>, AioductError> {
     if method == Method::CONNECT {
+        return validate_h3_connect_request_head(uri, headers, protocol, exact_body_len);
+    }
+
+    if protocol.is_some() {
         return Err(AioductError::Unsupported(
-            "HTTP/3 CONNECT is not supported".to_owned(),
+            "HTTP/3 :protocol pseudo-header requires the CONNECT method".to_owned(),
         ));
     }
 
@@ -136,6 +143,108 @@ pub(crate) fn validate_h3_request_head(
     Ok(expected_length)
 }
 
+fn validate_h3_connect_request_head(
+    uri: &Uri,
+    headers: &HeaderMap,
+    protocol: Option<&Protocol>,
+    exact_body_len: Option<u64>,
+) -> Result<Option<u64>, AioductError> {
+    let authority = if let Some(protocol) = protocol {
+        //= references/rfc/rfc9220.txt#section-3
+        //# The semantics of the pseudo-header fields and setting are identical
+        //# to those in HTTP/2 as defined in [RFC8441].
+        if !is_token(protocol.as_str()) {
+            return Err(AioductError::InvalidHeader(
+                "HTTP/3 extended CONNECT :protocol must be a non-empty HTTP token".to_owned(),
+            ));
+        }
+        let Some(scheme) = uri.scheme() else {
+            return Err(AioductError::InvalidUrl(
+                "HTTP/3 extended CONNECT request requires :scheme".to_owned(),
+            ));
+        };
+        if !scheme.as_str().eq_ignore_ascii_case("https") {
+            return Err(AioductError::Unsupported(
+                "HTTP/3 requires an HTTPS origin".to_owned(),
+            ));
+        }
+        let Some(authority) = uri.authority() else {
+            return Err(AioductError::InvalidUrl(
+                "HTTP/3 extended CONNECT request requires :authority".to_owned(),
+            ));
+        };
+        validate_authority_syntax(authority.as_str())?;
+        if uri
+            .path_and_query()
+            .is_none_or(|pq| !pq.as_str().starts_with('/'))
+        {
+            return Err(AioductError::InvalidUrl(
+                "HTTP/3 extended CONNECT request requires :path".to_owned(),
+            ));
+        }
+        let _ = normalize_outgoing_path(
+            uri.path_and_query().map(http::uri::PathAndQuery::as_str),
+            AsteriskPath::Forbid,
+        )?;
+        authority
+    } else {
+        //= references/rfc/rfc9114.txt#section-4.4
+        //# A CONNECT request MUST be constructed as follows:
+        //#
+        //# *  The :method pseudo-header field is set to "CONNECT"
+        //#
+        //# *  The :scheme and :path pseudo-header fields are omitted
+        //#
+        //# *  The :authority pseudo-header field contains the host and port to
+        //#    connect to (equivalent to the authority-form of the request-target
+        //#    of CONNECT requests; see Section 7.1 of [HTTP]).
+        if uri.scheme().is_some() || uri.path_and_query().is_some() {
+            return Err(AioductError::InvalidUrl(
+                "HTTP/3 CONNECT request must omit :scheme and :path".to_owned(),
+            ));
+        }
+        let Some(authority) = uri.authority() else {
+            return Err(AioductError::InvalidUrl(
+                "HTTP/3 CONNECT request requires :authority".to_owned(),
+            ));
+        };
+        if matches!(
+            validate_authority_syntax(authority.as_str())?,
+            None | Some(0)
+        ) {
+            return Err(AioductError::InvalidUrl(
+                "HTTP/3 CONNECT :authority requires an explicit non-zero port".to_owned(),
+            ));
+        }
+        authority
+    };
+
+    if let Some(host) = parse_optional_single_nonempty_host(headers)?
+        && authority.as_str().as_bytes() != host.as_bytes()
+    {
+        return Err(AioductError::InvalidHeader(
+            "HTTP/3 authority and Host field disagree".to_owned(),
+        ));
+    }
+
+    H2H3FieldPolicy::new(FieldProtocol::Http3, FieldDirection::Request)
+        .validate_headers(headers)?;
+
+    if exact_body_len.is_some_and(|len| len > 0) {
+        return Err(AioductError::InvalidHeader(
+            "HTTP/3 CONNECT request must not have a non-empty request body".to_owned(),
+        ));
+    }
+    if let Some(explicit_cl) = parse_strict_outgoing_content_length(headers)?
+        && explicit_cl != 0
+    {
+        return Err(AioductError::InvalidHeader(
+            "HTTP/3 CONNECT request with non-zero Content-Length is not supported".to_owned(),
+        ));
+    }
+    Ok(None)
+}
+
 /// Validate and encode an outgoing HTTP/3 request head into a complete wire
 /// `HEADERS` frame (`0x01` + length + QPACK payload), checking
 /// `peer_max_field_section_size` BEFORE a QUIC request stream is opened
@@ -145,11 +254,12 @@ pub(crate) fn encode_request_headers(
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
+    protocol: Option<&Protocol>,
     exact_body_len: Option<u64>,
     peer_max_field_section_size: Option<u64>,
 ) -> Result<Bytes, AioductError> {
-    let _ = validate_h3_request_head(method, uri, headers, exact_body_len)?;
-    encode_validated_request_headers(method, uri, headers, peer_max_field_section_size)
+    let _ = validate_h3_request_head(method, uri, headers, protocol, exact_body_len)?;
+    encode_validated_request_headers(method, uri, headers, protocol, peer_max_field_section_size)
 }
 
 /// Encode an already-validated outgoing HTTP/3 request head into a complete
@@ -159,29 +269,117 @@ pub(crate) fn encode_validated_request_headers(
     method: &Method,
     uri: &Uri,
     headers: &HeaderMap,
+    protocol: Option<&Protocol>,
     peer_max_field_section_size: Option<u64>,
 ) -> Result<Bytes, AioductError> {
-    let scheme: Cow<'_, str> = match uri.scheme_str() {
-        Some(raw) if raw.bytes().all(|b| !b.is_ascii_uppercase()) => Cow::Borrowed(raw),
-        Some(raw) => Cow::Owned(raw.to_ascii_lowercase()),
-        None => Cow::Borrowed("https"),
+    enum PseudoHeaders<'a> {
+        ExtendedConnect {
+            protocol: &'a str,
+            scheme: Cow<'a, str>,
+            authority: &'a str,
+            path: Cow<'a, str>,
+        },
+        Connect {
+            authority: &'a str,
+        },
+        Standard {
+            scheme: Cow<'a, str>,
+            authority: Option<&'a str>,
+            path: Cow<'a, str>,
+        },
+    }
+
+    impl PseudoHeaders<'_> {
+        fn for_each(&self, method: &Method, mut visit: impl FnMut(&[u8], &[u8])) {
+            visit(b":method", method.as_str().as_bytes());
+            match self {
+                Self::ExtendedConnect {
+                    protocol,
+                    scheme,
+                    authority,
+                    path,
+                } => {
+                    visit(b":protocol", protocol.as_bytes());
+                    visit(b":scheme", scheme.as_bytes());
+                    visit(b":authority", authority.as_bytes());
+                    visit(b":path", path.as_bytes());
+                }
+                Self::Connect { authority } => {
+                    visit(b":authority", authority.as_bytes());
+                }
+                Self::Standard {
+                    scheme,
+                    authority,
+                    path,
+                } => {
+                    visit(b":scheme", scheme.as_bytes());
+                    if let Some(authority) = authority {
+                        visit(b":authority", authority.as_bytes());
+                    }
+                    visit(b":path", path.as_bytes());
+                }
+            }
+        }
+    }
+
+    let normalized_scheme = || -> Cow<'_, str> {
+        match uri.scheme_str() {
+            Some(raw) if raw.bytes().all(|b| !b.is_ascii_uppercase()) => Cow::Borrowed(raw),
+            Some(raw) => Cow::Owned(raw.to_ascii_lowercase()),
+            None => Cow::Borrowed("https"),
+        }
     };
-    let authority = uri.authority().map(http::uri::Authority::as_str);
-    let asterisk = if method == Method::OPTIONS {
-        AsteriskPath::Allow
+
+    let is_connect = method == Method::CONNECT;
+    let pseudo = if is_connect {
+        let authority = uri
+            .authority()
+            .map(http::uri::Authority::as_str)
+            .ok_or_else(|| {
+                AioductError::InvalidUrl("HTTP/3 CONNECT request requires :authority".to_owned())
+            })?;
+        if let Some(proto) = protocol {
+            let path = normalize_outgoing_path(
+                uri.path_and_query().map(http::uri::PathAndQuery::as_str),
+                AsteriskPath::Forbid,
+            )?;
+            PseudoHeaders::ExtendedConnect {
+                protocol: proto.as_str(),
+                scheme: normalized_scheme(),
+                authority,
+                path,
+            }
+        } else {
+            PseudoHeaders::Connect { authority }
+        }
     } else {
-        AsteriskPath::Forbid
+        let authority = uri.authority().map(http::uri::Authority::as_str);
+        let asterisk = if method == Method::OPTIONS {
+            AsteriskPath::Allow
+        } else {
+            AsteriskPath::Forbid
+        };
+        let path = normalize_outgoing_path(
+            uri.path_and_query().map(http::uri::PathAndQuery::as_str),
+            asterisk,
+        )?;
+        PseudoHeaders::Standard {
+            scheme: normalized_scheme(),
+            authority,
+            path,
+        }
     };
-    let path = normalize_outgoing_path(
-        uri.path_and_query().map(http::uri::PathAndQuery::as_str),
-        asterisk,
-    )?;
 
     // Enforce RFC 9114 §4.2.2 peer `SETTINGS_MAX_FIELD_SECTION_SIZE` BEFORE
     // allocating or opening a QUIC stream slot.
     if let Some(max_size) = peer_max_field_section_size {
-        let actual_size =
-            compute_request_field_section_size(method.as_str(), &scheme, authority, &path, headers);
+        let mut actual_size = 0u64;
+        pseudo.for_each(method, |name, value| {
+            actual_size = actual_size.saturating_add(field_line_size(name.len(), value.len()));
+        });
+        actual_size = actual_size.saturating_add(compute_regular_request_field_section_size(
+            headers, is_connect,
+        ));
         if actual_size > max_size {
             return Err(AioductError::HttpProtocol(
                 HttpProtocolError::HeaderTooLarge {
@@ -194,24 +392,11 @@ pub(crate) fn encode_validated_request_headers(
 
     let mut qpack = Vec::with_capacity(128 + headers.len() * 32);
     encode_empty_prefix(&mut qpack);
-    encode_field_line(
-        &mut qpack,
-        b":method",
-        method.as_str().as_bytes(),
-        Indexing::Default,
-    );
-    encode_field_line(&mut qpack, b":scheme", scheme.as_bytes(), Indexing::Default);
-    if let Some(authority) = authority {
-        encode_field_line(
-            &mut qpack,
-            b":authority",
-            authority.as_bytes(),
-            Indexing::Default,
-        );
-    }
-    encode_field_line(&mut qpack, b":path", path.as_bytes(), Indexing::Default);
+    pseudo.for_each(method, |name, value| {
+        encode_field_line(&mut qpack, name, value, Indexing::Default);
+    });
 
-    encode_regular_fields(&mut qpack, headers);
+    encode_regular_request_fields(&mut qpack, headers, is_connect);
 
     let wire_frame = encode_headers_frame(&qpack).ok_or_else(|| {
         AioductError::HttpProtocol(HttpProtocolError::HeaderTooLarge {
@@ -275,8 +460,13 @@ pub(crate) fn encode_request_trailers(
     })
 }
 
-fn encode_regular_fields(qpack: &mut Vec<u8>, fields: &HeaderMap) {
+fn encode_regular_request_fields(qpack: &mut Vec<u8>, fields: &HeaderMap, is_connect: bool) {
     for (name, value) in fields {
+        // RFC 9110 §9.3.6: a CONNECT request message does not have content, so
+        // omit any validated `Content-Length: 0` field on the wire (matching H2).
+        if is_connect && *name == CONTENT_LENGTH {
+            continue;
+        }
         let name_bytes = name.as_str().as_bytes();
         let value_bytes = value.as_bytes();
         //= references/rfc/rfc9204.txt#section-7.1.3
@@ -292,6 +482,11 @@ fn encode_regular_fields(qpack: &mut Vec<u8>, fields: &HeaderMap) {
     }
 }
 
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
+fn encode_regular_fields(qpack: &mut Vec<u8>, fields: &HeaderMap) {
+    encode_regular_request_fields(qpack, fields, false);
+}
+
 #[inline]
 fn field_line_size(name_len: usize, value_len: usize) -> u64 {
     (name_len as u64)
@@ -299,28 +494,20 @@ fn field_line_size(name_len: usize, value_len: usize) -> u64 {
         .saturating_add(FIELD_LINE_OVERHEAD)
 }
 
+#[cfg(any(all(feature = "http3", feature = "rustls"), feature = "__fuzz", test))]
 fn compute_field_map_section_size(fields: &HeaderMap) -> u64 {
+    compute_regular_request_field_section_size(fields, false)
+}
+
+fn compute_regular_request_field_section_size(fields: &HeaderMap, is_connect: bool) -> u64 {
     let mut total = 0u64;
     for (name, value) in fields {
+        if is_connect && *name == CONTENT_LENGTH {
+            continue;
+        }
         total = total.saturating_add(field_line_size(name.as_str().len(), value.len()));
     }
     total
-}
-
-fn compute_request_field_section_size(
-    method: &str,
-    scheme: &str,
-    authority: Option<&str>,
-    path: &str,
-    headers: &HeaderMap,
-) -> u64 {
-    let mut total = field_line_size(b":method".len(), method.len())
-        .saturating_add(field_line_size(b":scheme".len(), scheme.len()))
-        .saturating_add(field_line_size(b":path".len(), path.len()));
-    if let Some(auth) = authority {
-        total = total.saturating_add(field_line_size(b":authority".len(), auth.len()));
-    }
-    total.saturating_add(compute_field_map_section_size(headers))
 }
 
 fn parse_optional_single_nonempty_host(
@@ -584,7 +771,7 @@ fn validate_and_append_regular_field(
     Ok(())
 }
 
-fn validate_authority_syntax(raw: &str) -> Result<(), AioductError> {
+fn validate_authority_syntax(raw: &str) -> Result<Option<u16>, AioductError> {
     if raw.contains('@') {
         return Err(AioductError::InvalidUrl(
             "HTTP/3 :authority must not contain userinfo".to_owned(),
@@ -626,19 +813,20 @@ fn validate_authority_syntax(raw: &str) -> Result<(), AioductError> {
             None => None,
         }
     };
-    if let Some(port) = raw_port {
+    let port = if let Some(port) = raw_port {
         if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
             return Err(AioductError::InvalidUrl(
                 "HTTP/3 :authority port must be non-empty ASCII digits".to_owned(),
             ));
         }
-        if port.parse::<u16>().is_err() {
-            return Err(AioductError::InvalidUrl(
-                "HTTP/3 :authority port out of u16 range".to_owned(),
-            ));
-        }
-    }
-    Ok(())
+        let parsed = port.parse::<u16>().map_err(|_| {
+            AioductError::InvalidUrl("HTTP/3 :authority port out of u16 range".to_owned())
+        })?;
+        Some(parsed)
+    } else {
+        None
+    };
+    Ok(port)
 }
 
 /// Strictly parse an optional outgoing HTTP/3 request `Content-Length` per
@@ -668,6 +856,16 @@ fn parse_and_normalize_response_content_length(
     status: StatusCode,
     headers: &mut HeaderMap,
 ) -> Result<Option<u64>, H3StreamRejection> {
+    //= references/rfc/rfc9110.txt#section-9.3.6
+    //# A server MUST NOT send any Transfer-Encoding or Content-Length header
+    //# fields in a 2xx (Successful) response to CONNECT.  A client MUST
+    //# ignore any Content-Length or Transfer-Encoding header fields received
+    //# in a successful response to CONNECT.
+    if *request_method == Method::CONNECT && status.is_success() {
+        headers.remove(CONTENT_LENGTH);
+        return Ok(None);
+    }
+
     let mut parsed: Option<u64> = None;
     let mut count = 0usize;
     for value in headers.get_all(CONTENT_LENGTH) {

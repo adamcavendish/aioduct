@@ -1,0 +1,25 @@
+# Curated RFC 9220 Bootstrapping WebSockets with HTTP/3 (Extended CONNECT)
+# requirements tracked by Duvet.
+# References point directly to the vendored canonical RFC text in references/rfc/.
+
+[[spec]]
+target = "references/rfc/rfc9220.txt#section-3"
+level = "MUST"
+quote = '''
+The semantics of the pseudo-header fields and setting are identical
+to those in HTTP/2 as defined in [RFC8441].  Appendix A.3 of [HTTP/3]
+requires that HTTP/3 settings be registered separately for HTTP/3.
+The SETTINGS_ENABLE_CONNECT_PROTOCOL value is 0x08 (decimal 8), as in
+HTTP/2.
+'''
+
+[[spec]]
+target = "references/rfc/rfc9220.txt#section-3"
+level = "MUST"
+quote = '''
+The HTTP/3 stream closure is also analogous to the TCP connection
+closure of [RFC6455].  Orderly TCP-level closures are represented as
+a FIN bit on the stream (Section 4.4 of [HTTP/3]).  RST exceptions
+are represented with a stream error (Section 8 of [HTTP/3]) of type
+H3_REQUEST_CANCELLED (Section 8.1 of [HTTP/3]).
+'''

@@ -149,12 +149,17 @@ let mut upstream_io = resp.upgrade().await?;
 # }
 ```
 
-### HTTP/2 Extended CONNECT (RFC 8441)
+### HTTP/2 and HTTP/3 Extended CONNECT (RFC 8441 / RFC 9220)
 
-When the request method is `CONNECT` and a `Protocol` extension is present,
-`ForwardBuilder` (across both execution modes):
-- Forces HTTP/2 on the upstream connection
-- Uses the full URI (not path-only) so the HTTP/2 client encodes complete RFC 8441 pseudo-headers
+When the request method is `CONNECT` and a `Protocol` extension is present on an
+HTTP/2 or HTTP/3 downstream request, `ForwardBuilder` (across both execution
+modes):
+- Selects HTTP/3 when the client prefers HTTP/3 (`http3(true)`) on an HTTPS
+  upstream (or when `on_request` changes `parts.version` to `Version::HTTP_3`
+  on an HTTP/3-enabled client), and otherwise selects HTTP/2 — supporting
+  same-version and cross-version `H2 ↔ H3` forwarding
+- Uses the full URI (not path-only) so the upstream encodes complete RFC 8441 /
+  RFC 9220 pseudo-headers (`:method`, `:protocol`, `:scheme`, `:authority`, `:path`)
 - Validates and sanitizes response headers and trailers before tunnel handoff
 
 ```rust,no_run
@@ -168,6 +173,7 @@ let client = TokioClient::builder()
 
 let mut req = http::Request::builder()
     .method(http::Method::CONNECT)
+    .version(http::Version::HTTP_2)
     .uri("http://h2-backend:8080/ws/chat")
     .body(Full::new(Bytes::new()))
     .unwrap();
@@ -188,8 +194,9 @@ let mut upstream_io = resp.upgrade().await?;
 # }
 ```
 
-Both HTTP/1.1 and HTTP/2 `CONNECT` / Extended `CONNECT` tunnel handoffs accept
-the full successful `2xx` status range per RFC 9110 §9.3.6 and RFC 9113 §8.5.
+HTTP/1.1, HTTP/2, and HTTP/3 `CONNECT` / Extended `CONNECT` tunnel handoffs
+accept the full successful `2xx` status range per RFC 9110 §9.3.6, RFC 9113 §8.5,
+RFC 9114 §4.4, and RFC 9220 §3.
 
 ## Hooks
 

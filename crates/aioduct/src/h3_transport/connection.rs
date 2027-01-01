@@ -208,6 +208,25 @@ impl OpenRejection {
     }
 }
 
+/// Negotiated peer RFC 9220 `SETTINGS_ENABLE_CONNECT_PROTOCOL` capability.
+#[cfg(all(feature = "http3", feature = "rustls"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::h3_transport) enum H3ConnectProtocolState {
+    /// Peer explicitly advertised `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1`.
+    Enabled,
+    /// Peer sent `SETTINGS` with `SETTINGS_ENABLE_CONNECT_PROTOCOL = 0` or omitted it.
+    Disabled,
+    /// Connection closed or errored before valid peer `SETTINGS` arrived.
+    Closed,
+}
+
+#[cfg(all(
+    test,
+    any(feature = "tokio", feature = "compio"),
+    feature = "http3",
+    feature = "rustls"
+))]
+pub(super) use native::ActiveStreamGuard;
 #[cfg(all(feature = "http3", feature = "rustls"))]
 pub(super) use native::{
     H3ClientDriver, H3ClientSender, H3RequestRecvStream, H3RequestSendStream, OpenedRequest,
@@ -257,7 +276,8 @@ mod native {
     use crate::{HttpProtocolError, PeerOrigin};
 
     use super::{
-        NO_GOAWAY_ID, OpenRejection, WriteProgress, prefer_local_close_cause, record_goaway_min,
+        H3ConnectProtocolState, NO_GOAWAY_ID, OpenRejection, WriteProgress,
+        prefer_local_close_cause, record_goaway_min,
     };
 
     type NotifyFuture = Pin<Box<dyn Future<Output = ()> + Send + Sync + 'static>>;
@@ -302,7 +322,7 @@ mod native {
     }
 
     #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
-    struct ActiveStreamGuard(Arc<AtomicUsize>);
+    pub(in crate::h3_transport) struct ActiveStreamGuard(Arc<AtomicUsize>);
 
     #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     impl ActiveStreamGuard {
@@ -359,11 +379,11 @@ mod native {
         local_close: OnceLock<HttpProtocolError>,
         handshake_ready: OnceLock<Result<bool, HttpProtocolError>>,
         handshake_ready_event: SignalEvent,
+        connect_protocol: OnceLock<H3ConnectProtocolState>,
+        peer_settings_event: SignalEvent,
         clock: MonoClock,
         #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
         active_streams: Arc<AtomicUsize>,
-        #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
-        peer_settings_ready: Arc<SignalEvent>,
     }
 
     impl SharedState {
@@ -376,6 +396,11 @@ mod native {
         fn resolve_handshake_ready(&self, result: Result<bool, HttpProtocolError>) {
             let _ = self.handshake_ready.set(result);
             self.handshake_ready_event.signal();
+        }
+
+        fn resolve_peer_settings(&self, state: H3ConnectProtocolState) {
+            let _ = self.connect_protocol.set(state);
+            self.peer_settings_event.signal();
         }
 
         fn peer_max_field_section_size(&self) -> Option<u64> {
@@ -605,14 +630,31 @@ mod native {
             ))
         }
 
+        /// Wait until the peer's initial `SETTINGS` frame has been processed
+        /// (or the connection closes), returning whether the peer advertised
+        /// `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1` (RFC 9220 §3).
+        pub(in crate::h3_transport) async fn wait_connect_protocol(
+            &self,
+        ) -> H3ConnectProtocolState {
+            if let Some(state) = self.shared.connect_protocol.get().copied() {
+                return state;
+            }
+            self.shared.peer_settings_event.wait().await;
+            self.shared
+                .connect_protocol
+                .get()
+                .copied()
+                .unwrap_or(H3ConnectProtocolState::Closed)
+        }
+
         #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
         pub(in crate::h3_transport) fn active_streams_counter(&self) -> Arc<AtomicUsize> {
             Arc::clone(&self.shared().active_streams)
         }
 
         #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
-        pub(in crate::h3_transport) fn peer_settings_ready(&self) -> Arc<SignalEvent> {
-            Arc::clone(&self.shared().peer_settings_ready)
+        pub(in crate::h3_transport) async fn wait_peer_settings(&self) {
+            self.shared.peer_settings_event.wait().await;
         }
 
         #[cfg(all(test, feature = "tokio"))]
@@ -947,30 +989,46 @@ mod native {
             self.write_slice(&wire_frame).await
         }
 
+        /// Poll-write pre-framed wire bytes into the outgoing QUIC stream,
+        /// updating [`WriteProgress`] on accepted bytes.
+        pub(in crate::h3_transport) fn poll_write_raw(
+            &mut self,
+            cx: &mut Context<'_>,
+            slice: &[u8],
+        ) -> Poll<Result<usize, StreamWriteRejection>> {
+            if slice.is_empty() {
+                return Poll::Ready(Ok(0));
+            }
+            match ready!(Pin::new(&mut self.stream).poll_write(cx, slice)) {
+                Ok(0) => Poll::Ready(Err(StreamWriteRejection::Transport(
+                    HttpProtocolError::Http3Stream {
+                        code: None,
+                        message: "HTTP/3 transport accepted no request bytes".to_owned(),
+                    },
+                ))),
+                Ok(n) => {
+                    self.write_progress.record(n);
+                    Poll::Ready(Ok(n))
+                }
+                Err(WriteRejection::Stopped(code)) => Poll::Ready(Err(
+                    StreamWriteRejection::PeerStopped(H3ErrorCode(code.into_inner())),
+                )),
+                Err(WriteRejection::ZeroRttRejected) => {
+                    Poll::Ready(Err(StreamWriteRejection::ZeroRttRejected))
+                }
+                Err(error) => Poll::Ready(Err(StreamWriteRejection::Transport(
+                    self.shared.map_write_rejection(error),
+                ))),
+            }
+        }
+
+        pub(in crate::h3_transport) fn is_closed(&self) -> bool {
+            self.closed
+        }
+
         async fn write_slice(&mut self, mut slice: &[u8]) -> Result<(), StreamWriteRejection> {
             while !slice.is_empty() {
-                let written = std::future::poll_fn(|cx| {
-                    match ready!(Pin::new(&mut self.stream).poll_write(cx, slice)) {
-                        Ok(0) => Poll::Ready(Err(StreamWriteRejection::Transport(
-                            HttpProtocolError::Http3Stream {
-                                code: None,
-                                message: "HTTP/3 transport accepted no request bytes".to_owned(),
-                            },
-                        ))),
-                        Ok(n) => Poll::Ready(Ok(n)),
-                        Err(WriteRejection::Stopped(code)) => Poll::Ready(Err(
-                            StreamWriteRejection::PeerStopped(H3ErrorCode(code.into_inner())),
-                        )),
-                        Err(WriteRejection::ZeroRttRejected) => {
-                            Poll::Ready(Err(StreamWriteRejection::ZeroRttRejected))
-                        }
-                        Err(error) => Poll::Ready(Err(StreamWriteRejection::Transport(
-                            self.shared.map_write_rejection(error),
-                        ))),
-                    }
-                })
-                .await?;
-                self.write_progress.record(written);
+                let written = std::future::poll_fn(|cx| self.poll_write_raw(cx, slice)).await?;
                 slice = &slice[written..];
             }
             Ok(())
@@ -1042,6 +1100,11 @@ mod native {
         ) -> HttpProtocolError {
             self.shared.resolve_connection_error(cause)
         }
+
+        #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
+        pub(in crate::h3_transport) fn into_active_guard(self) -> ActiveStreamGuard {
+            self._active
+        }
     }
 
     impl Future for StoppedWatcher {
@@ -1098,6 +1161,10 @@ mod native {
 
         pub(in crate::h3_transport) fn forbids_body_and_trailers(&self) -> bool {
             self.proto.forbids_body_and_trailers()
+        }
+
+        pub(in crate::h3_transport) fn is_tunnel_active(&self) -> bool {
+            self.proto.is_tunnel_active()
         }
 
         /// Non-blocking opportunistic poll using a noop waker, used to detect
@@ -1532,11 +1599,11 @@ mod native {
                 local_close: OnceLock::new(),
                 handshake_ready,
                 handshake_ready_event,
+                connect_protocol: OnceLock::new(),
+                peer_settings_event: SignalEvent::new(),
                 clock,
                 #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
                 active_streams: Arc::new(AtomicUsize::new(0)),
-                #[cfg(all(test, any(feature = "tokio", feature = "smol", feature = "compio")))]
-                peer_settings_ready: Arc::new(SignalEvent::new()),
             });
             let wait_shared = Arc::clone(&shared);
             let sender = H3ClientSender {
@@ -1586,7 +1653,10 @@ mod native {
                         drain_status = status;
                         Poll::Pending
                     }
-                    DriverPoll::Closed(cause) => Poll::Ready(cause),
+                    DriverPoll::Closed(cause) => {
+                        shared.resolve_peer_settings(H3ConnectProtocolState::Closed);
+                        Poll::Ready(cause)
+                    }
                 };
                 (poll, shared.goaway_id())
             });
@@ -1633,6 +1703,7 @@ mod native {
                 }),
             };
             shared.resolve_handshake_ready(Err(cause.clone()));
+            shared.resolve_peer_settings(H3ConnectProtocolState::Closed);
             cause
         }
 
@@ -1653,6 +1724,7 @@ mod native {
                 Poll::Pending => cause,
             };
             shared.resolve_handshake_ready(Err(resolved.clone()));
+            shared.resolve_peer_settings(H3ConnectProtocolState::Closed);
             resolved
         }
     }
@@ -2209,6 +2281,8 @@ mod native {
                 .get()
                 .cloned()
                 .unwrap_or_else(crate::h3_transport::lifecycle::driver_lost)));
+            self.shared
+                .resolve_peer_settings(H3ConnectProtocolState::Closed);
             self.shared.control_sync.finish();
         }
     }
@@ -2347,11 +2421,11 @@ mod native {
                     } else {
                         *shared.peer_settings.lock() = settings;
                     }
-                    #[cfg(all(
-                        test,
-                        any(feature = "tokio", feature = "smol", feature = "compio")
-                    ))]
-                    shared.peer_settings_ready.signal();
+                    shared.resolve_peer_settings(if settings.enable_connect_protocol {
+                        H3ConnectProtocolState::Enabled
+                    } else {
+                        H3ConnectProtocolState::Disabled
+                    });
                 }
                 ControlEvent::GoAway { last_stream_id } => {
                     shared.record_goaway(last_stream_id);

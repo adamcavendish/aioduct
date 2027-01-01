@@ -290,9 +290,13 @@ let rb = client.get("http://example.com").unwrap()
     .retry(aioduct::RetryConfig::default())  // per-request retry policy (Send and Local)
     .version(http::Version::HTTP_11);    // force HTTP version
 
-// HTTP upgrade (WebSocket)
+// HTTP/1.1 upgrade (WebSocket)
 let rb = client.get("http://example.com/ws").unwrap()
     .upgrade();  // sets Connection: Upgrade, Upgrade: websocket, Sec-WebSocket-Version: 13, OS-entropy Sec-WebSocket-Key, HTTP/1.1 (AioductError::Entropy on OS entropy failure)
+
+// HTTP/2 (RFC 8441) or HTTP/3 (RFC 9220) Extended CONNECT
+let rb = client.request(http::Method::CONNECT, "https://example.com/ws").unwrap()
+    .protocol("websocket");  // sets :protocol token (requires CONNECT; incompatible with .upgrade())
 ```
 
 ### Inspecting a builder

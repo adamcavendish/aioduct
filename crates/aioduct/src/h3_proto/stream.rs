@@ -54,6 +54,7 @@ pub(crate) enum ResponseEvent {
 enum MessagePhase {
     AwaitingFinalHeaders { interim_count: usize },
     ReceivingBody { status: StatusCode },
+    TunnelActive,
     AwaitingEnd,
     Finished,
 }
@@ -103,13 +104,21 @@ impl ResponseStream {
         !matches!(self.phase, MessagePhase::AwaitingFinalHeaders { .. })
     }
 
+    /// Returns `true` once a `2xx` response to `CONNECT` transitioned this
+    /// stream into active tunnel mode (RFC 9114 §4.4 / RFC 9220 §3).
+    #[cfg(any(all(feature = "http3", feature = "rustls"), test, feature = "__fuzz"))]
+    #[inline]
+    pub(crate) const fn is_tunnel_active(&self) -> bool {
+        matches!(self.phase, MessagePhase::TunnelActive)
+    }
+
     /// Remaining declared response body bytes, if known from final headers
     /// (`Some(0)` once trailers or EOF have been reached).
     #[cfg(all(feature = "http3", feature = "rustls"))]
     #[inline]
     pub(crate) const fn remaining_body_len(&self) -> Option<u64> {
         match self.phase {
-            MessagePhase::AwaitingFinalHeaders { .. } => None,
+            MessagePhase::AwaitingFinalHeaders { .. } | MessagePhase::TunnelActive => None,
             MessagePhase::ReceivingBody { .. } => self.body_length.remaining(),
             MessagePhase::AwaitingEnd | MessagePhase::Finished => Some(0),
         }
@@ -121,7 +130,7 @@ impl ResponseStream {
     #[inline]
     pub(crate) const fn expects_no_body(&self) -> bool {
         match self.phase {
-            MessagePhase::AwaitingFinalHeaders { .. } => false,
+            MessagePhase::AwaitingFinalHeaders { .. } | MessagePhase::TunnelActive => false,
             MessagePhase::ReceivingBody { .. } => matches!(self.body_length.expected(), Some(0)),
             MessagePhase::AwaitingEnd | MessagePhase::Finished => true,
         }
@@ -196,20 +205,29 @@ impl ResponseStream {
                     }
                     continue;
                 }
-                FrameItem::Data(chunk) => {
-                    let MessagePhase::ReceivingBody { .. } = self.phase else {
+                FrameItem::Data(chunk) => match self.phase {
+                    MessagePhase::ReceivingBody { .. } => {
+                        self.non_productive_frames = 0;
+                        self.non_productive_bytes = 0;
+                        self.body_length
+                            .record(chunk.len(), "HTTP/3 response")
+                            .map_err(H3StreamRejection::body_framing)?;
+                        return Ok(Some(ResponseEvent::Data(chunk)));
+                    }
+                    MessagePhase::TunnelActive => {
+                        self.non_productive_frames = 0;
+                        self.non_productive_bytes = 0;
+                        return Ok(Some(ResponseEvent::Data(chunk)));
+                    }
+                    MessagePhase::AwaitingFinalHeaders { .. }
+                    | MessagePhase::AwaitingEnd
+                    | MessagePhase::Finished => {
                         return Err(H3ConnectionClose::frame_unexpected(
                             "DATA frame received outside HTTP/3 response body phase",
                         )
                         .into());
-                    };
-                    self.non_productive_frames = 0;
-                    self.non_productive_bytes = 0;
-                    self.body_length
-                        .record(chunk.len(), "HTTP/3 response")
-                        .map_err(H3StreamRejection::body_framing)?;
-                    return Ok(Some(ResponseEvent::Data(chunk)));
-                }
+                    }
+                },
                 FrameItem::Buffered {
                     frame_type: FRAME_HEADERS,
                     payload,
@@ -239,9 +257,14 @@ impl ResponseStream {
                             };
                             return Ok(Some(ResponseEvent::Interim(status)));
                         }
-                        self.body_length =
-                            BodyLengthValidator::from_expected(decoded.expected_body_len);
-                        self.phase = MessagePhase::ReceivingBody { status };
+                        if self.method == Method::CONNECT && status.is_success() {
+                            self.body_length = BodyLengthValidator::from_expected(None);
+                            self.phase = MessagePhase::TunnelActive;
+                        } else {
+                            self.body_length =
+                                BodyLengthValidator::from_expected(decoded.expected_body_len);
+                            self.phase = MessagePhase::ReceivingBody { status };
+                        }
                         return Ok(Some(ResponseEvent::Head(decoded.response)));
                     }
                     MessagePhase::ReceivingBody { status } => {
@@ -259,6 +282,12 @@ impl ResponseStream {
                         self.non_productive_bytes = 0;
                         self.phase = MessagePhase::AwaitingEnd;
                         return Ok(Some(ResponseEvent::Trailers(trailers)));
+                    }
+                    MessagePhase::TunnelActive => {
+                        return Err(H3ConnectionClose::frame_unexpected(
+                            "unexpected HEADERS frame on active HTTP/3 CONNECT tunnel",
+                        )
+                        .into());
                     }
                     MessagePhase::AwaitingEnd | MessagePhase::Finished => {
                         return Err(H3ConnectionClose::frame_unexpected(
@@ -303,7 +332,7 @@ impl ResponseStream {
                     .finish("HTTP/3 response")
                     .map_err(H3StreamRejection::body_framing)
             }
-            MessagePhase::AwaitingEnd | MessagePhase::Finished => {
+            MessagePhase::TunnelActive | MessagePhase::AwaitingEnd | MessagePhase::Finished => {
                 self.phase = MessagePhase::Finished;
                 Ok(())
             }
@@ -328,7 +357,9 @@ fn classify_request_stream_frame(
 
     match frame_type {
         FRAME_DATA => match phase {
-            MessagePhase::ReceivingBody { .. } => Ok(FrameAction::StreamData),
+            MessagePhase::ReceivingBody { .. } | MessagePhase::TunnelActive => {
+                Ok(FrameAction::StreamData)
+            }
             MessagePhase::AwaitingFinalHeaders { .. } => Err(H3ConnectionClose::frame_unexpected(
                 "DATA frame received before HTTP/3 response HEADERS",
             )
@@ -365,6 +396,18 @@ fn classify_request_stream_frame(
                 }
                 Ok(FrameAction::Buffer(length as usize))
             }
+            MessagePhase::TunnelActive => {
+                //= references/rfc/rfc9114.txt#section-4.4
+                //# Once the CONNECT method has completed, only DATA frames are permitted
+                //# to be sent on the stream.  Extension frames MAY be used if
+                //# specifically permitted by the definition of the extension.  Receipt
+                //# of any other known frame type MUST be treated as a connection error
+                //# of type H3_FRAME_UNEXPECTED.
+                Err(H3ConnectionClose::frame_unexpected(
+                    "HEADERS frame is not permitted on active HTTP/3 CONNECT tunnel",
+                )
+                .into())
+            }
             MessagePhase::AwaitingEnd | MessagePhase::Finished => {
                 Err(H3ConnectionClose::frame_unexpected(
                     "HEADERS frame received after HTTP/3 response trailers",
@@ -372,6 +415,16 @@ fn classify_request_stream_frame(
                 .into())
             }
         },
+        // RFC 9114 §4.4: once CONNECT has completed (2xx), only DATA (and
+        // permitted extension) frames are valid on the stream; any other known
+        // HTTP/3 frame type (including PUSH_PROMISE) MUST trigger
+        // H3_FRAME_UNEXPECTED.
+        FRAME_PUSH_PROMISE if phase == MessagePhase::TunnelActive => {
+            Err(H3ConnectionClose::frame_unexpected(
+                "PUSH_PROMISE frame is not permitted on active HTTP/3 CONNECT tunnel",
+            )
+            .into())
+        }
         // RFC 9114 §7.1 / §7.2.5: PUSH_PROMISE requires a leading Push ID
         // varint (so a 0-byte payload is H3_FRAME_ERROR); otherwise, since the
         // client never sent MAX_PUSH_ID, any PUSH_PROMISE is H3_ID_ERROR.

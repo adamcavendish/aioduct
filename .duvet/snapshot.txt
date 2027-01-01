@@ -3754,6 +3754,19 @@ SPECIFICATION: references/rfc/rfc9114.txt
     TEXT[!MUST,implementation,test]:    Host header field.  If these fields are present, they MUST NOT be
     TEXT[!MUST,implementation,test]:    empty.  If both fields are present, they MUST contain the same value.
 
+  SECTION: [The CONNECT Method](#section-4.4)
+    TEXT[!MUST,implementation,test]:    A CONNECT request MUST be constructed as follows:
+    TEXT[!MUST,implementation,test]:    *  The :method pseudo-header field is set to "CONNECT"
+    TEXT[!MUST,implementation,test]:    *  The :scheme and :path pseudo-header fields are omitted
+    TEXT[!MUST,implementation,test]:    *  The :authority pseudo-header field contains the host and port to
+    TEXT[!MUST,implementation,test]:       connect to (equivalent to the authority-form of the request-target
+    TEXT[!MUST,implementation,test]:       of CONNECT requests; see Section 7.1 of [HTTP]).
+    TEXT[!MUST,implementation,test]:    Once the CONNECT method has completed, only DATA frames are permitted
+    TEXT[!MUST,implementation,test]:    to be sent on the stream.  Extension frames MAY be used if
+    TEXT[!MUST,implementation,test]:    specifically permitted by the definition of the extension.  Receipt
+    TEXT[!MUST,implementation,test]:    of any other known frame type MUST be treated as a connection error
+    TEXT[!MUST,implementation,test]:    of type H3_FRAME_UNEXPECTED.
+
   SECTION: [HTTP Upgrade](#section-4.5)
     TEXT[!MUST,implementation,test]:    HTTP/3 does not support the HTTP Upgrade mechanism (Section 7.8 of
     TEXT[!MUST,implementation,test]:    [HTTP]) or the 101 (Switching Protocols) informational status code
@@ -3912,6 +3925,19 @@ SPECIFICATION: references/rfc/rfc9204.txt
     TEXT[implementation,test]:    An encoder might also choose not to index values for fields that are
     TEXT[implementation,test]:    considered to be highly valuable or sensitive to recovery, such as
     TEXT[implementation,test]:    the Cookie or Authorization header fields.
+
+SPECIFICATION: references/rfc/rfc9220.txt
+  SECTION: [WebSockets Upgrade over HTTP/3](#section-3)
+    TEXT[!MUST,implementation,test]:    The semantics of the pseudo-header fields and setting are identical
+    TEXT[!MUST,implementation,test]:    to those in HTTP/2 as defined in [RFC8441].  Appendix A.3 of [HTTP/3]
+    TEXT[!MUST,implementation,test]:    requires that HTTP/3 settings be registered separately for HTTP/3.
+    TEXT[!MUST,implementation,test]:    The SETTINGS_ENABLE_CONNECT_PROTOCOL value is 0x08 (decimal 8), as in
+    TEXT[!MUST,implementation,test]:    HTTP/2.
+    TEXT[!MUST,implementation,test]:    The HTTP/3 stream closure is also analogous to the TCP connection
+    TEXT[!MUST,implementation,test]:    closure of [RFC6455].  Orderly TCP-level closures are represented as
+    TEXT[!MUST,implementation,test]:    a FIN bit on the stream (Section 4.4 of [HTTP/3]).  RST exceptions
+    TEXT[!MUST,implementation,test]:    are represented with a stream error (Section 8 of [HTTP/3]) of type
+    TEXT[!MUST,implementation,test]:    H3_REQUEST_CANCELLED (Section 8.1 of [HTTP/3]).
 
 SPECIFICATION: references/rfc/rfc9250.txt
   SECTION: [Connection Establishment](#section-4.1)

@@ -130,7 +130,7 @@ fn qpack_encodes_never_indexed_on_sensitive_headers_and_decodes_strictly() {
 
     let uri: Uri = "https://example.test/api?v=1".parse().unwrap();
     let mut raw =
-        encode_request_headers(&Method::GET, &uri, &headers, None, Some(16 * 1024)).unwrap();
+        encode_request_headers(&Method::GET, &uri, &headers, None, None, Some(16 * 1024)).unwrap();
     let mut frame_dec = FrameDecoder::new();
     let FrameItem::Buffered {
         frame_type: FRAME_HEADERS,
@@ -933,7 +933,8 @@ fn request_encoder_enforces_peer_max_field_section_size_before_opening_stream() 
         HeaderValue::from_str(&"a".repeat(256)).unwrap(),
     );
     let uri: Uri = "https://example.test/".parse().unwrap();
-    let err = encode_request_headers(&Method::GET, &uri, &headers, None, Some(128)).unwrap_err();
+    let err =
+        encode_request_headers(&Method::GET, &uri, &headers, None, None, Some(128)).unwrap_err();
     assert!(matches!(
         err,
         AioductError::HttpProtocol(HttpProtocolError::HeaderTooLarge {
@@ -1125,7 +1126,7 @@ fn outgoing_request_path_normalization_enforces_rfc9114_options_and_relative_rul
     let opts_no_path: Uri = "example.test:443".parse().unwrap();
     assert!(opts_no_path.path_and_query().is_none());
     let mut raw =
-        encode_request_headers(&Method::OPTIONS, &opts_no_path, &empty, None, None).unwrap();
+        encode_request_headers(&Method::OPTIONS, &opts_no_path, &empty, None, None, None).unwrap();
     let mut dec = FrameDecoder::new();
     let Some(FrameItem::Buffered { payload, .. }) = dec
         .decode_next(&mut raw, |_, len| {
@@ -1147,7 +1148,7 @@ fn outgoing_request_path_normalization_enforces_rfc9114_options_and_relative_rul
 
     // GET without path component defaults `:path` to `/`.
     let mut raw_get =
-        encode_request_headers(&Method::GET, &opts_no_path, &empty, None, None).unwrap();
+        encode_request_headers(&Method::GET, &opts_no_path, &empty, None, None, None).unwrap();
     let Some(FrameItem::Buffered { payload, .. }) = dec
         .decode_next(&mut raw_get, |_, len| {
             Ok::<_, ()>(FrameAction::Buffer(len as usize))
@@ -1172,14 +1173,16 @@ fn outgoing_request_path_normalization_enforces_rfc9114_options_and_relative_rul
     let mut with_host = HeaderMap::new();
     with_host.insert(http::header::HOST, HeaderValue::from_static("example.test"));
     let star_only: Uri = "*".parse().unwrap();
-    assert!(encode_request_headers(&Method::OPTIONS, &star_only, &with_host, None, None).is_ok());
+    assert!(
+        encode_request_headers(&Method::OPTIONS, &star_only, &with_host, None, None, None).is_ok()
+    );
     assert!(matches!(
-        encode_request_headers(&Method::GET, &star_only, &with_host, None, None),
+        encode_request_headers(&Method::GET, &star_only, &with_host, None, None, None),
         Err(AioductError::InvalidUrl(_))
     ));
     let query_only: Uri = "https://example.test?a=1".parse().unwrap();
     let mut raw_query =
-        encode_request_headers(&Method::GET, &query_only, &empty, None, None).unwrap();
+        encode_request_headers(&Method::GET, &query_only, &empty, None, None, None).unwrap();
     let Some(FrameItem::Buffered { payload, .. }) = dec
         .decode_next(&mut raw_query, |_, len| {
             Ok::<_, ()>(FrameAction::Buffer(len as usize))
@@ -1217,9 +1220,11 @@ fn outgoing_request_path_normalization_enforces_rfc9114_options_and_relative_rul
 
     // Uppercase scheme normalizes to lowercase and Host-only request omits `:authority`.
     let upper: Uri = "HTTPS://example.test/ok".parse().unwrap();
-    assert!(encode_request_headers(&Method::GET, &upper, &empty, None, None).is_ok());
+    assert!(encode_request_headers(&Method::GET, &upper, &empty, None, None, None).is_ok());
     let host_only_uri: Uri = "/host-only".parse().unwrap();
-    assert!(encode_request_headers(&Method::GET, &host_only_uri, &with_host, None, None).is_ok());
+    assert!(
+        encode_request_headers(&Method::GET, &host_only_uri, &with_host, None, None, None).is_ok()
+    );
 }
 
 #[test]
@@ -1351,7 +1356,8 @@ fn qpack_response_headers_stream_and_error_edge_branches_cover_protocol_boundari
         HeaderValue::from_static("Basic dGVzdA=="),
     );
     let uri: Uri = "https://example.test/auth".parse().unwrap();
-    let mut wire = encode_request_headers(&Method::GET, &uri, &req_headers, None, None).unwrap();
+    let mut wire =
+        encode_request_headers(&Method::GET, &uri, &req_headers, None, None, None).unwrap();
     let mut fdec = FrameDecoder::new();
     let Some(FrameItem::Buffered { payload, .. }) = fdec
         .decode_next(&mut wire, |_, len| {
@@ -1580,7 +1586,7 @@ fn flood_caps_strict_request_cl_qpack_and_stream_edge_branches() {
             HeaderValue::from_str(bad).unwrap(),
         );
         assert!(matches!(
-            super::headers::validate_h3_request_head(&Method::POST, &uri, &h, None),
+            super::headers::validate_h3_request_head(&Method::POST, &uri, &h, None, None),
             Err(AioductError::InvalidHeader(_))
         ));
     }
@@ -1588,7 +1594,7 @@ fn flood_caps_strict_request_cl_qpack_and_stream_edge_branches() {
     dup_cl.append(http::header::CONTENT_LENGTH, HeaderValue::from_static("5"));
     dup_cl.append(http::header::CONTENT_LENGTH, HeaderValue::from_static("5"));
     assert!(matches!(
-        super::headers::validate_h3_request_head(&Method::POST, &uri, &dup_cl, Some(5)),
+        super::headers::validate_h3_request_head(&Method::POST, &uri, &dup_cl, None, Some(5)),
         Err(AioductError::InvalidHeader(_))
     ));
 
@@ -1916,7 +1922,7 @@ fn flood_caps_strict_request_cl_qpack_and_stream_edge_branches() {
         let mut h = HeaderMap::new();
         h.insert(http::header::HOST, HeaderValue::from_str(bad_host).unwrap());
         assert!(
-            super::headers::validate_h3_request_head(&Method::GET, &host_only_uri, &h, None)
+            super::headers::validate_h3_request_head(&Method::GET, &host_only_uri, &h, None, None)
                 .is_err(),
             "bad Host `{bad_host}` must be rejected"
         );
@@ -1924,8 +1930,14 @@ fn flood_caps_strict_request_cl_qpack_and_stream_edge_branches() {
     let mut ipv6_host = HeaderMap::new();
     ipv6_host.insert(http::header::HOST, HeaderValue::from_static("[::1]:8443"));
     assert!(
-        super::headers::validate_h3_request_head(&Method::GET, &host_only_uri, &ipv6_host, None)
-            .is_ok()
+        super::headers::validate_h3_request_head(
+            &Method::GET,
+            &host_only_uri,
+            &ipv6_host,
+            None,
+            None,
+        )
+        .is_ok()
     );
     let mut non_ascii_cl = HeaderMap::new();
     non_ascii_cl.insert(
@@ -1933,7 +1945,7 @@ fn flood_caps_strict_request_cl_qpack_and_stream_edge_branches() {
         HeaderValue::from_bytes(&[0xff]).unwrap(),
     );
     assert!(matches!(
-        super::headers::validate_h3_request_head(&Method::POST, &uri, &non_ascii_cl, None),
+        super::headers::validate_h3_request_head(&Method::POST, &uri, &non_ascii_cl, None, None),
         Err(AioductError::InvalidHeader(_))
     ));
 
@@ -2268,5 +2280,370 @@ fn request_and_response_trailers_enforce_rfc9114_encoding_size_and_framing() {
     assert!(matches!(
         stream.decode_next(&mut buf),
         Err(H3StreamRejection::Connection(c)) if c.code == H3ErrorCode::H3_FRAME_UNEXPECTED
+    ));
+}
+
+//= references/rfc/rfc9114.txt#section-4.4
+//= type=test
+//# A CONNECT request MUST be constructed as follows:
+//#
+//# *  The :method pseudo-header field is set to "CONNECT"
+//#
+//# *  The :scheme and :path pseudo-header fields are omitted
+//#
+//# *  The :authority pseudo-header field contains the host and port to
+//#    connect to (equivalent to the authority-form of the request-target
+//#    of CONNECT requests; see Section 7.1 of [HTTP]).
+//
+//= references/rfc/rfc9220.txt#section-3
+//= type=test
+//# The semantics of the pseudo-header fields and setting are identical
+//# to those in HTTP/2 as defined in [RFC8441].  Appendix A.3 of [HTTP/3]
+//# requires that HTTP/3 settings be registered separately for HTTP/3.
+//# The SETTINGS_ENABLE_CONNECT_PROTOCOL value is 0x08 (decimal 8), as in
+//# HTTP/2.
+#[test]
+fn connect_and_extended_connect_request_headers_follow_rfc9114_and_rfc9220() {
+    let decode_fields = |mut wire: Bytes| -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut dec = FrameDecoder::new();
+        let Some(FrameItem::Buffered {
+            frame_type: FRAME_HEADERS,
+            payload,
+        }) = dec
+            .decode_next(&mut wire, |_, len| {
+                Ok::<_, ()>(FrameAction::Buffer(len as usize))
+            })
+            .unwrap()
+        else {
+            panic!("expected HEADERS frame");
+        };
+        assert!(wire.is_empty());
+        let mut fields = Vec::new();
+        decode_field_section(&payload, 16 * 1024, |n, v, _| {
+            fields.push((n.to_vec(), v.to_vec()));
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+        fields
+    };
+
+    // 1. Plain HTTP/3 CONNECT omits :scheme and :path, includes :method + :authority,
+    //    strips Content-Length: 0, and enforces explicit port + matching Host.
+    let authority_uri: Uri = "tunnel.example:443".parse().unwrap();
+    let mut cl_zero = HeaderMap::new();
+    cl_zero.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("0"));
+    cl_zero.insert(
+        http::header::HOST,
+        HeaderValue::from_static("tunnel.example:443"),
+    );
+    let plain_wire = encode_request_headers(
+        &Method::CONNECT,
+        &authority_uri,
+        &cl_zero,
+        None,
+        Some(0),
+        Some(4096),
+    )
+    .unwrap();
+    let plain_fields = decode_fields(plain_wire);
+    assert_eq!(
+        plain_fields,
+        vec![
+            (b":method".to_vec(), b"CONNECT".to_vec()),
+            (b":authority".to_vec(), b"tunnel.example:443".to_vec()),
+            (b"host".to_vec(), b"tunnel.example:443".to_vec()),
+        ]
+    );
+
+    // Plain CONNECT rejects missing port, scheme/path, userinfo, non-zero Content-Length, body > 0.
+    let empty = HeaderMap::new();
+    for bad_uri in [
+        "tunnel.example",
+        "https://tunnel.example:443",
+        "https://tunnel.example:443/",
+        "user@tunnel.example:443",
+    ] {
+        let uri: Uri = bad_uri.parse().unwrap();
+        assert!(
+            encode_request_headers(&Method::CONNECT, &uri, &empty, None, None, None).is_err(),
+            "plain CONNECT accepted invalid URI `{bad_uri}`"
+        );
+    }
+    let mut cl_nonzero = HeaderMap::new();
+    cl_nonzero.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("5"));
+    assert!(matches!(
+        encode_request_headers(
+            &Method::CONNECT,
+            &authority_uri,
+            &cl_nonzero,
+            None,
+            None,
+            None
+        ),
+        Err(AioductError::InvalidHeader(_))
+    ));
+    assert!(matches!(
+        encode_request_headers(
+            &Method::CONNECT,
+            &authority_uri,
+            &empty,
+            None,
+            Some(1),
+            None
+        ),
+        Err(AioductError::InvalidHeader(_))
+    ));
+
+    // 2. Extended HTTP/3 CONNECT emits :method, :protocol, :scheme, :authority, :path.
+    let ext_uri: Uri = "https://ws.example:8443/chat?room=1".parse().unwrap();
+    let proto = crate::Protocol::from_static("websocket");
+    let ext_wire = encode_request_headers(
+        &Method::CONNECT,
+        &ext_uri,
+        &empty,
+        Some(&proto),
+        None,
+        Some(4096),
+    )
+    .unwrap();
+    let ext_fields = decode_fields(ext_wire);
+    assert_eq!(
+        ext_fields,
+        vec![
+            (b":method".to_vec(), b"CONNECT".to_vec()),
+            (b":protocol".to_vec(), b"websocket".to_vec()),
+            (b":scheme".to_vec(), b"https".to_vec()),
+            (b":authority".to_vec(), b"ws.example:8443".to_vec()),
+            (b":path".to_vec(), b"/chat?room=1".to_vec()),
+        ]
+    );
+
+    // Extended CONNECT rejects invalid :protocol, non-CONNECT :protocol, non-https scheme,
+    // missing :path, and peer SETTINGS_MAX_FIELD_SECTION_SIZE overflow.
+    for bad_proto in ["", "bad proto", "a/b"] {
+        let p = crate::Protocol::from(bad_proto);
+        assert!(matches!(
+            encode_request_headers(&Method::CONNECT, &ext_uri, &empty, Some(&p), None, None),
+            Err(AioductError::InvalidHeader(_))
+        ));
+    }
+    assert!(matches!(
+        encode_request_headers(&Method::GET, &ext_uri, &empty, Some(&proto), None, None),
+        Err(AioductError::Unsupported(_))
+    ));
+    let http_ext: Uri = "http://ws.example/chat".parse().unwrap();
+    assert!(matches!(
+        encode_request_headers(
+            &Method::CONNECT,
+            &http_ext,
+            &empty,
+            Some(&proto),
+            None,
+            None
+        ),
+        Err(AioductError::Unsupported(_))
+    ));
+    assert!(matches!(
+        encode_request_headers(
+            &Method::CONNECT,
+            &authority_uri,
+            &empty,
+            Some(&proto),
+            None,
+            None
+        ),
+        Err(AioductError::InvalidUrl(_))
+    ));
+    assert!(matches!(
+        encode_request_headers(
+            &Method::CONNECT,
+            &ext_uri,
+            &empty,
+            Some(&proto),
+            None,
+            Some(64)
+        ),
+        Err(AioductError::HttpProtocol(
+            HttpProtocolError::HeaderTooLarge {
+                version: Some(HttpProtocolVersion::Http3),
+                ..
+            }
+        ))
+    ));
+}
+
+//= references/rfc/rfc9114.txt#section-4.4
+//= type=test
+//# Once the CONNECT method has completed, only DATA frames are permitted
+//# to be sent on the stream.  Extension frames MAY be used if
+//# specifically permitted by the definition of the extension.  Receipt
+//# of any other known frame type MUST be treated as a connection error
+//# of type H3_FRAME_UNEXPECTED.
+//
+//= references/rfc/rfc9110.txt#section-9.3.6
+//= type=test
+//# A server MUST NOT send any Transfer-Encoding or Content-Length header
+//# fields in a 2xx (Successful) response to CONNECT.  A client MUST
+//# ignore any Content-Length or Transfer-Encoding header fields received
+//# in a successful response to CONNECT.
+#[test]
+fn connect_response_stream_tunnel_phase_ignores_content_length_and_forbids_trailers() {
+    // 1. 2xx CONNECT ignores/strips Content-Length, enters TunnelActive, streams
+    //    unbounded DATA frames, skips GREASE frames, and finishes cleanly on FIN.
+    let mut stream = ResponseStream::new(Method::CONNECT, 4096);
+    let mut wire = encode_headers_frame(&encode_response_qpack(&[
+        (b":status", b"200"),
+        (b"content-length", b"999"),
+    ]))
+    .unwrap()
+    .to_vec();
+    wire.extend_from_slice(&make_frame(FRAME_DATA, b"hello-"));
+    wire.extend_from_slice(&make_frame(0x21, b"grease"));
+    wire.extend_from_slice(&make_frame(FRAME_DATA, b"tunnel"));
+    let mut buf = Bytes::from(wire);
+
+    let Some(ResponseEvent::Head(resp)) = stream.decode_next(&mut buf).unwrap() else {
+        panic!("expected 200 CONNECT Head");
+    };
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().get(http::header::CONTENT_LENGTH).is_none());
+    assert!(stream.is_tunnel_active());
+
+    let Some(ResponseEvent::Data(d1)) = stream.decode_next(&mut buf).unwrap() else {
+        panic!("expected first tunnel DATA");
+    };
+    assert_eq!(&d1[..], b"hello-");
+    let Some(ResponseEvent::Data(d2)) = stream.decode_next(&mut buf).unwrap() else {
+        panic!("expected second tunnel DATA after GREASE skip");
+    };
+    assert_eq!(&d2[..], b"tunnel");
+    assert!(stream.decode_next(&mut buf).unwrap().is_none());
+    assert!(stream.finish().is_ok());
+
+    // 2. Receiving HEADERS (trailers) after 2xx CONNECT -> H3_FRAME_UNEXPECTED.
+    let mut bad_tunnel = ResponseStream::new(Method::CONNECT, 4096);
+    let mut bad_wire = encode_headers_frame(&encode_response_qpack(&[(b":status", b"200")]))
+        .unwrap()
+        .to_vec();
+    bad_wire.extend_from_slice(
+        &encode_headers_frame(&encode_response_qpack(&[(b"x-tr", b"nope")])).unwrap(),
+    );
+    let mut bad_buf = Bytes::from(bad_wire);
+    assert!(matches!(
+        bad_tunnel.decode_next(&mut bad_buf).unwrap(),
+        Some(ResponseEvent::Head(_))
+    ));
+    assert!(matches!(
+        bad_tunnel.decode_next(&mut bad_buf),
+        Err(H3StreamRejection::Connection(c)) if c.code == H3ErrorCode::H3_FRAME_UNEXPECTED
+    ));
+
+    // 3. Truncated DATA frame on active CONNECT tunnel at FIN -> H3_FRAME_ERROR.
+    let mut trunc_tunnel = ResponseStream::new(Method::CONNECT, 4096);
+    let mut trunc_wire = encode_headers_frame(&encode_response_qpack(&[(b":status", b"201")]))
+        .unwrap()
+        .to_vec();
+    trunc_wire.extend_from_slice(&[0x00, 0x05, b'a', b'b']);
+    let mut trunc_buf = Bytes::from(trunc_wire);
+    assert!(matches!(
+        trunc_tunnel.decode_next(&mut trunc_buf).unwrap(),
+        Some(ResponseEvent::Head(_))
+    ));
+    assert!(matches!(
+        trunc_tunnel.decode_next(&mut trunc_buf).unwrap(),
+        Some(ResponseEvent::Data(d)) if &d[..] == b"ab"
+    ));
+    assert!(matches!(
+        trunc_tunnel.finish(),
+        Err(H3StreamRejection::Connection(c)) if c.code == H3ErrorCode::H3_FRAME_ERROR
+    ));
+
+    // 4. Non-2xx CONNECT does NOT enter TunnelActive and still validates Content-Length.
+    let mut rejected = ResponseStream::new(Method::CONNECT, 4096);
+    let mut rej_wire = encode_headers_frame(&encode_response_qpack(&[
+        (b":status", b"403"),
+        (b"content-length", b"6"),
+    ]))
+    .unwrap()
+    .to_vec();
+    rej_wire.extend_from_slice(&make_frame(FRAME_DATA, b"denied"));
+    let mut rej_buf = Bytes::from(rej_wire);
+    let Some(ResponseEvent::Head(rej_head)) = rejected.decode_next(&mut rej_buf).unwrap() else {
+        panic!("expected 403 CONNECT Head");
+    };
+    assert_eq!(rej_head.status(), StatusCode::FORBIDDEN);
+    assert!(!rejected.is_tunnel_active());
+    assert!(matches!(
+        rejected.decode_next(&mut rej_buf).unwrap(),
+        Some(ResponseEvent::Data(d)) if &d[..] == b"denied"
+    ));
+    assert!(rejected.finish().is_ok());
+
+    // 5. PUSH_PROMISE (empty or non-empty) on an active CONNECT tunnel -> H3_FRAME_UNEXPECTED (RFC 9114 §4.4).
+    for payload in [&b""[..], &b"\x00"[..]] {
+        let mut push_tunnel = ResponseStream::new(Method::CONNECT, 4096);
+        let mut push_wire = encode_headers_frame(&encode_response_qpack(&[(b":status", b"200")]))
+            .unwrap()
+            .to_vec();
+        push_wire.extend_from_slice(&make_frame(FRAME_PUSH_PROMISE, payload));
+        let mut push_buf = Bytes::from(push_wire);
+        assert!(matches!(
+            push_tunnel.decode_next(&mut push_buf).unwrap(),
+            Some(ResponseEvent::Head(_))
+        ));
+        assert!(matches!(
+            push_tunnel.decode_next(&mut push_buf),
+            Err(H3StreamRejection::Connection(c)) if c.code == H3ErrorCode::H3_FRAME_UNEXPECTED
+        ));
+    }
+
+    // 6. 1xx interim responses (e.g. 103) precede 200 CONNECT cleanly; 101 is rejected with H3_MESSAGE_ERROR.
+    let mut interim_tunnel = ResponseStream::new(Method::CONNECT, 4096);
+    let mut interim_wire = encode_headers_frame(&encode_response_qpack(&[(b":status", b"103")]))
+        .unwrap()
+        .to_vec();
+    interim_wire.extend_from_slice(
+        &encode_headers_frame(&encode_response_qpack(&[(b":status", b"200")])).unwrap(),
+    );
+    interim_wire.extend_from_slice(&make_frame(FRAME_DATA, b"after-103"));
+    let mut interim_buf = Bytes::from(interim_wire);
+    assert!(matches!(
+        interim_tunnel.decode_next(&mut interim_buf).unwrap(),
+        Some(ResponseEvent::Interim(StatusCode::EARLY_HINTS))
+    ));
+    assert!(!interim_tunnel.is_tunnel_active());
+    assert!(matches!(
+        interim_tunnel.decode_next(&mut interim_buf).unwrap(),
+        Some(ResponseEvent::Head(resp)) if resp.status() == StatusCode::OK
+    ));
+    assert!(interim_tunnel.is_tunnel_active());
+    assert!(matches!(
+        interim_tunnel.decode_next(&mut interim_buf).unwrap(),
+        Some(ResponseEvent::Data(d)) if &d[..] == b"after-103"
+    ));
+    assert!(interim_tunnel.finish().is_ok());
+
+    let mut bad_101 = ResponseStream::new(Method::CONNECT, 4096);
+    let mut wire_101 =
+        encode_headers_frame(&encode_response_qpack(&[(b":status", b"101")])).unwrap();
+    assert!(matches!(
+        bad_101.decode_next(&mut wire_101),
+        Err(H3StreamRejection::Stream {
+            code: H3ErrorCode::H3_MESSAGE_ERROR,
+            ..
+        })
+    ));
+
+    // 7. Plain CONNECT with port 0 is rejected (RFC 9110 §9.3.6).
+    let zero_port: Uri = "example.com:0".parse().unwrap();
+    assert!(matches!(
+        super::headers::validate_h3_request_head(
+            &Method::CONNECT,
+            &zero_port,
+            &HeaderMap::new(),
+            None,
+            Some(0),
+        ),
+        Err(AioductError::InvalidUrl(_))
     ));
 }

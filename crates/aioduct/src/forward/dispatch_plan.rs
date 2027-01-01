@@ -160,19 +160,10 @@ pub(crate) fn capture_downstream_connect_protocol(
     parts: &mut http::request::Parts,
 ) -> Result<Option<String>, AioductError> {
     let protocol = normalize_connect_protocol(&mut parts.extensions)?;
-    if protocol.is_some() {
-        if parts.method != http::Method::CONNECT {
-            return Err(AioductError::Unsupported(
-                "extended CONNECT protocol metadata requires the CONNECT method".to_owned(),
-            ));
-        }
-        if parts.version == http::Version::HTTP_3 {
-            // TODO(http3-extended-connect): enable this only after aioduct
-            // supervises HTTP/3 RFC 9220 tunnel lifecycle end to end.
-            return Err(AioductError::Unsupported(
-                "HTTP/3 extended CONNECT forwarding is not supported by aioduct".to_owned(),
-            ));
-        }
+    if protocol.is_some() && parts.method != http::Method::CONNECT {
+        return Err(AioductError::Unsupported(
+            "extended CONNECT protocol metadata requires the CONNECT method".to_owned(),
+        ));
     }
     Ok(protocol)
 }
@@ -245,7 +236,7 @@ impl ForwardDispatchPlan {
         force_h1_upgrade: bool,
         downstream_h1_upgrade_offer: Option<hop_by_hop::H1UpgradeOffer>,
         version_changed_by_hook: bool,
-        allow_h3: bool,
+        h3_policy: super::ForwardH3Policy,
         allow_extended_connect: bool,
         downstream_connect_protocol: Option<&str>,
         downstream_version: http::Version,
@@ -324,9 +315,15 @@ impl ForwardDispatchPlan {
                 "HTTP/1.1 upgrades require an HTTP/1.1 downstream request".to_owned(),
             ));
         }
-        if mode == ForwardMode::ExtendedConnect && downstream_version != http::Version::HTTP_2 {
+        if mode == ForwardMode::ExtendedConnect
+            && !matches!(
+                downstream_version,
+                http::Version::HTTP_2 | http::Version::HTTP_3
+            )
+        {
             return Err(AioductError::Unsupported(
-                "extended CONNECT forwarding requires an HTTP/2 downstream request".to_owned(),
+                "extended CONNECT forwarding requires an HTTP/2 or HTTP/3 downstream request"
+                    .to_owned(),
             ));
         }
         //= references/rfc/rfc8441.txt#section-4
@@ -406,6 +403,9 @@ impl ForwardDispatchPlan {
             egress = version_egress;
         }
 
+        let allow_h3 = h3_policy.allows_h3();
+        let prefer_h3 = h3_policy.prefers_h3();
+
         egress = match mode {
             ForwardMode::H1Upgrade => match egress {
                 EgressProtocol::Negotiated | EgressProtocol::Http1 => EgressProtocol::Http1,
@@ -417,24 +417,36 @@ impl ForwardDispatchPlan {
                 }
             },
             ForwardMode::ExtendedConnect => match egress {
-                EgressProtocol::Negotiated | EgressProtocol::Http2 => EgressProtocol::Http2,
-                EgressProtocol::Http1 | EgressProtocol::Http3 => {
+                EgressProtocol::Negotiated => {
+                    if prefer_h3 && scheme == Scheme::HTTPS {
+                        EgressProtocol::Http3
+                    } else {
+                        EgressProtocol::Http2
+                    }
+                }
+                EgressProtocol::Http2 => EgressProtocol::Http2,
+                EgressProtocol::Http3 => EgressProtocol::Http3,
+                EgressProtocol::Http1 => {
                     return Err(AioductError::Unsupported(
-                        "extended CONNECT forwarding requires HTTP/2".to_owned(),
+                        "extended CONNECT forwarding requires HTTP/2 or HTTP/3".to_owned(),
                     ));
                 }
             },
             ForwardMode::Normal => egress,
         };
 
-        // Ordinary CONNECT has protocol-specific tunnel handoff semantics. Auto
-        // Auto dispatch must not negotiate H3, whose CONNECT tunnel handoff is
-        // unsupported, so retain the universally supported H1 form.
+        // Ordinary CONNECT has protocol-specific tunnel handoff semantics.
+        // Without an explicit HTTP/3 preference, retain the universally
+        // supported H1 form rather than negotiating opportunistic H3.
         if mode == ForwardMode::Normal
             && parts.method == http::Method::CONNECT
             && egress == EgressProtocol::Negotiated
         {
-            egress = EgressProtocol::Http1;
+            egress = if prefer_h3 && scheme == Scheme::HTTPS {
+                EgressProtocol::Http3
+            } else {
+                EgressProtocol::Http1
+            };
         }
 
         if server_wide_options.is_some_and(|options| !options.authority_in_target)
@@ -464,11 +476,6 @@ impl ForwardDispatchPlan {
             if scheme != Scheme::HTTPS {
                 return Err(AioductError::Unsupported(
                     "HTTP/3 forwarding requires an HTTPS upstream".to_owned(),
-                ));
-            }
-            if parts.method == http::Method::CONNECT {
-                return Err(AioductError::Unsupported(
-                    "ordinary CONNECT forwarding over HTTP/3 is not supported".to_owned(),
                 ));
             }
         }

@@ -1107,6 +1107,19 @@ fn make_handoff_meta(
                 })
             }),
         ),
+        ChannelHandoffMode::Http3Connect => (Method::CONNECT, Version::HTTP_3, false, None),
+        ChannelHandoffMode::Http3ExtendedConnect => (
+            Method::CONNECT,
+            Version::HTTP_3,
+            false,
+            protocol.map(|p| {
+                crate::http2::Protocol::from_static(if p == "websocket" {
+                    "websocket"
+                } else {
+                    "connect-ip"
+                })
+            }),
+        ),
     };
     let mut builder = Request::builder().method(method).uri("http://localhost/ws");
     if upgrade_offered {

@@ -22,6 +22,9 @@ use super::quic::{
 /// Maximum `HEADERS` frame size accepted by the test server (4 MiB).
 const MAX_HEADERS_BYTES: u64 = 4 * 1024 * 1024;
 
+/// RFC 9220 §3 `SETTINGS_ENABLE_CONNECT_PROTOCOL` (`0x08`).
+pub const SETTINGS_ENABLE_CONNECT_PROTOCOL: u64 = 0x08;
+
 /// RFC 9114 §8.1 HTTP/3 application error code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Code(u64);

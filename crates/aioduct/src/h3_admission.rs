@@ -590,12 +590,15 @@ pub(crate) mod fuzz_harness {
             return;
         };
 
-        let result = validate_h3_request_head(&method, &uri, headers, exact_body_len);
+        let result = validate_h3_request_head(&method, &uri, headers, None, exact_body_len);
         if method == Method::CONNECT {
-            assert!(
-                matches!(result, Err(AioductError::Unsupported(_))),
-                "CONNECT must be rejected as Unsupported, got {result:?}"
-            );
+            if uri.scheme().is_some() || uri.path_and_query().is_some() || uri.authority().is_none()
+            {
+                assert!(
+                    matches!(result, Err(AioductError::InvalidUrl(_))),
+                    "plain CONNECT with scheme/path or missing authority must fail with InvalidUrl, got {result:?}"
+                );
+            }
             return;
         }
         if let Some(scheme) = uri.scheme()
@@ -799,37 +802,58 @@ mod tests {
         let empty = HeaderMap::new();
 
         assert_eq!(
-            validate_h3_request_head(&Method::GET, &https_uri, &empty, Some(0)).unwrap(),
+            validate_h3_request_head(&Method::GET, &https_uri, &empty, None, Some(0)).unwrap(),
             None
         );
         assert!(matches!(
-            validate_h3_request_head(&Method::CONNECT, &https_uri, &empty, None),
+            validate_h3_request_head(&Method::CONNECT, &https_uri, &empty, None, None),
+            Err(AioductError::InvalidUrl(_))
+        ));
+        let connect_authority: Uri = "example.com:443".parse().unwrap();
+        assert_eq!(
+            validate_h3_request_head(&Method::CONNECT, &connect_authority, &empty, None, None)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            validate_h3_request_head(
+                &Method::CONNECT,
+                &https_uri,
+                &empty,
+                Some(&crate::Protocol::from_static("websocket")),
+                None
+            )
+            .unwrap(),
+            None
+        );
+        assert!(matches!(
+            validate_h3_request_head(&Method::GET, &http_uri, &empty, None, None),
             Err(AioductError::Unsupported(_))
         ));
         assert!(matches!(
-            validate_h3_request_head(&Method::GET, &http_uri, &empty, None),
-            Err(AioductError::Unsupported(_))
-        ));
-        assert!(matches!(
-            validate_h3_request_head(&Method::GET, &userinfo_uri, &empty, None),
+            validate_h3_request_head(&Method::GET, &userinfo_uri, &empty, None, None),
             Err(AioductError::InvalidUrl(_))
         ));
 
         let mut host_headers = HeaderMap::new();
         host_headers.insert(http::header::HOST, HeaderValue::from_static("example.com"));
         assert!(matches!(
-            validate_h3_request_head(&Method::GET, &star_uri, &host_headers, None),
+            validate_h3_request_head(&Method::GET, &star_uri, &host_headers, None, None),
             Err(AioductError::InvalidUrl(_))
         ));
-        assert!(validate_h3_request_head(&Method::OPTIONS, &star_uri, &host_headers, None).is_ok());
+        assert!(
+            validate_h3_request_head(&Method::OPTIONS, &star_uri, &host_headers, None, None)
+                .is_ok()
+        );
 
         host_headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from_static("10"));
         assert!(matches!(
-            validate_h3_request_head(&Method::POST, &https_uri, &host_headers, Some(5)),
+            validate_h3_request_head(&Method::POST, &https_uri, &host_headers, None, Some(5)),
             Err(AioductError::InvalidHeader(_))
         ));
         assert_eq!(
-            validate_h3_request_head(&Method::POST, &https_uri, &host_headers, Some(10)).unwrap(),
+            validate_h3_request_head(&Method::POST, &https_uri, &host_headers, None, Some(10))
+                .unwrap(),
             Some(10)
         );
     }

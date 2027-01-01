@@ -15,6 +15,8 @@ use http_body_util::Full;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
+#[cfg(all(feature = "rustls", feature = "http3"))]
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpListener;
 
 #[derive(Clone)]
@@ -573,9 +575,48 @@ async fn forward_h2c_upgrade_preserves_http2_settings_handshake() {
 
 #[cfg(all(feature = "rustls", feature = "http3"))]
 #[tokio::test]
-async fn forward_h3_extended_connect_protocol_is_rejected_before_upstream_io() {
+async fn forward_h3_to_h2_extended_connect_tunnels_data() {
     let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let upstream_addr = upstream.local_addr().unwrap();
+    tokio::spawn(async move {
+        let Ok((stream, _)) = upstream.accept().await else {
+            return;
+        };
+        let mut conn = h2::server::Builder::new()
+            .enable_connect_protocol()
+            .handshake::<_, Bytes>(stream)
+            .await
+            .unwrap();
+        while let Some(Ok((request, mut respond))) = conn.accept().await {
+            assert_eq!(request.method(), http::Method::CONNECT);
+            assert_eq!(
+                request
+                    .extensions()
+                    .get::<h2::ext::Protocol>()
+                    .map(h2::ext::Protocol::as_str),
+                Some("websocket")
+            );
+            tokio::spawn(async move {
+                let mut send = respond
+                    .send_response(
+                        Response::builder()
+                            .status(http::StatusCode::OK)
+                            .body(())
+                            .unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                let mut recv = request.into_body();
+                while let Some(Ok(chunk)) = recv.data().await {
+                    let _ = recv.flow_control().release_capacity(chunk.len());
+                    if send.send_data(chunk, false).is_err() {
+                        break;
+                    }
+                }
+                let _ = send.send_data(Bytes::new(), true);
+            });
+        }
+    });
 
     let mut request = Request::builder()
         .method(http::Method::CONNECT)
@@ -585,9 +626,9 @@ async fn forward_h3_extended_connect_protocol_is_rejected_before_upstream_io() {
         .unwrap();
     request
         .extensions_mut()
-        .insert(aioduct::Protocol::from_static("connect-udp"));
+        .insert(aioduct::Protocol::from_static("websocket"));
 
-    let error = HttpEngine::<TokioRuntime, TcpConnector>::new()
+    let response = HttpEngine::<TokioRuntime, TcpConnector>::new()
         .forward(request)
         .upstream(
             format!("http://{upstream_addr}")
@@ -597,17 +638,14 @@ async fn forward_h3_extended_connect_protocol_is_rejected_before_upstream_io() {
         .h2c()
         .send()
         .await
-        .unwrap_err();
-    assert!(
-        matches!(error, aioduct::AioductError::Unsupported(ref message) if message.contains("HTTP/3 extended CONNECT")),
-        "{error:?}"
-    );
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), upstream.accept())
-            .await
-            .is_err(),
-        "unsupported HTTP/3 extended CONNECT reached the upstream"
-    );
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    let mut tunnel = response.upgrade().await.unwrap();
+    tunnel.write_all(b"h3-to-h2-echo").await.unwrap();
+    tunnel.shutdown().await.unwrap();
+    let mut echoed = Vec::new();
+    tunnel.read_to_end(&mut echoed).await.unwrap();
+    assert_eq!(echoed, b"h3-to-h2-echo");
 }
 
 #[tokio::test]

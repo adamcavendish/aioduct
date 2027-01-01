@@ -60,6 +60,8 @@ pub(super) struct Lifecycle {
     pub(super) tasks: TaskGroup,
     pub(super) responses: super::response::ResponseOwners,
     pub(super) requests: super::ownership::RequestOwners,
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    pub(super) upgrades: super::upgrade::UpgradeOwners,
     // This receipt retains no transport owners. Keep it separate from the H3
     // trigger: QUIC can encounter a later I/O failure while closing.
     pub(super) driver: Driver,
@@ -72,6 +74,8 @@ impl Lifecycle {
             tasks,
             responses: super::response::ResponseOwners::default(),
             requests: super::ownership::RequestOwners::default(),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            upgrades: super::upgrade::UpgradeOwners::default(),
             driver,
             cause: Mutex::default(),
         }
@@ -127,6 +131,8 @@ impl Lifecycle {
         // The transport is terminal before collecting ready response data, so
         // the snapshot cannot consume an unbounded stream of new network input.
         self.responses.close(cause.clone());
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        self.upgrades.close(cause.clone());
         self.requests.close(cause.clone());
         cause
     }
@@ -217,7 +223,7 @@ impl<B> LifecycleHandle<B> {
 
     #[cfg(all(test, any(feature = "tokio", feature = "compio")))]
     pub(super) fn active_requests(&self) -> usize {
-        self.core.requests.active() + self.openings.active()
+        self.core.requests.active() + self.core.upgrades.active() + self.openings.active()
     }
 }
 

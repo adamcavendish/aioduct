@@ -79,6 +79,8 @@ enum SendIoInner {
     Managed(ManagedIo<hyper::upgrade::Upgraded>),
     Hyper(hyper::upgrade::Upgraded),
     H2(crate::h2_transport::H2UpgradeIo),
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    H3(crate::h3_transport::H3UpgradeIo),
 }
 
 impl hyper::rt::Read for SendIo {
@@ -92,6 +94,8 @@ impl hyper::rt::Read for SendIo {
             SendIoInner::Managed(io) => Pin::new(io).poll_read(cx, buf),
             SendIoInner::Hyper(io) => Pin::new(io).poll_read(cx, buf),
             SendIoInner::H2(io) => Pin::new(io).poll_read(cx, buf),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            SendIoInner::H3(io) => Pin::new(io).poll_read(cx, buf),
         }
     }
 }
@@ -107,6 +111,8 @@ impl hyper::rt::Write for SendIo {
             SendIoInner::Managed(io) => Pin::new(io).poll_write(cx, buf),
             SendIoInner::Hyper(io) => Pin::new(io).poll_write(cx, buf),
             SendIoInner::H2(io) => Pin::new(io).poll_write(cx, buf),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            SendIoInner::H3(io) => Pin::new(io).poll_write(cx, buf),
         }
     }
 
@@ -116,6 +122,8 @@ impl hyper::rt::Write for SendIo {
             SendIoInner::Managed(io) => Pin::new(io).poll_flush(cx),
             SendIoInner::Hyper(io) => Pin::new(io).poll_flush(cx),
             SendIoInner::H2(io) => Pin::new(io).poll_flush(cx),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            SendIoInner::H3(io) => Pin::new(io).poll_flush(cx),
         }
     }
 
@@ -125,6 +133,8 @@ impl hyper::rt::Write for SendIo {
             SendIoInner::Managed(io) => Pin::new(io).poll_shutdown(cx),
             SendIoInner::Hyper(io) => Pin::new(io).poll_shutdown(cx),
             SendIoInner::H2(io) => Pin::new(io).poll_shutdown(cx),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            SendIoInner::H3(io) => Pin::new(io).poll_shutdown(cx),
         }
     }
 }
@@ -140,6 +150,14 @@ impl RawUpgraded<SendMode> {
     fn from_h2(io: crate::h2_transport::H2UpgradeIo) -> Self {
         Self {
             io: SendUpgradeIo(SendIo(SendIoInner::H2(io))),
+            close: None,
+        }
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn from_h3(io: crate::h3_transport::H3UpgradeIo) -> Self {
+        Self {
+            io: SendUpgradeIo(SendIo(SendIoInner::H3(io))),
             close: None,
         }
     }
@@ -227,6 +245,8 @@ pub(crate) async fn on_upgrade(
             "HTTP/1 tunnel requires the Local runtime".into(),
         )),
         Some(PendingUpgrade::H2(io)) => Ok(RawUpgraded::<SendMode>::from_h2(io)),
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        Some(PendingUpgrade::H3(io)) => Ok(RawUpgraded::<SendMode>::from_h3(io)),
         None => hyper::upgrade::on(&mut *response)
             .await
             .map(RawUpgraded::<SendMode>::from_hyper)
@@ -308,6 +328,8 @@ enum LocalIoInner {
     Hyper(hyper::upgrade::Upgraded),
     Buffered(LocalBufferedIo),
     H2(crate::h2_transport::H2UpgradeIo),
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    H3(crate::h3_transport::H3UpgradeIo),
 }
 
 impl hyper::rt::Read for LocalIo {
@@ -322,6 +344,8 @@ impl hyper::rt::Read for LocalIo {
             LocalIoInner::Hyper(io) => Pin::new(io).poll_read(cx, buf),
             LocalIoInner::Buffered(io) => Pin::new(io).poll_read(cx, buf),
             LocalIoInner::H2(io) => Pin::new(io).poll_read(cx, buf),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            LocalIoInner::H3(io) => Pin::new(io).poll_read(cx, buf),
         }
     }
 }
@@ -338,6 +362,8 @@ impl hyper::rt::Write for LocalIo {
             LocalIoInner::Hyper(io) => Pin::new(io).poll_write(cx, buf),
             LocalIoInner::Buffered(io) => Pin::new(io).poll_write(cx, buf),
             LocalIoInner::H2(io) => Pin::new(io).poll_write(cx, buf),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            LocalIoInner::H3(io) => Pin::new(io).poll_write(cx, buf),
         }
     }
 
@@ -348,6 +374,8 @@ impl hyper::rt::Write for LocalIo {
             LocalIoInner::Hyper(io) => Pin::new(io).poll_flush(cx),
             LocalIoInner::Buffered(io) => Pin::new(io).poll_flush(cx),
             LocalIoInner::H2(io) => Pin::new(io).poll_flush(cx),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            LocalIoInner::H3(io) => Pin::new(io).poll_flush(cx),
         }
     }
 
@@ -358,6 +386,8 @@ impl hyper::rt::Write for LocalIo {
             LocalIoInner::Hyper(io) => Pin::new(io).poll_shutdown(cx),
             LocalIoInner::Buffered(io) => Pin::new(io).poll_shutdown(cx),
             LocalIoInner::H2(io) => Pin::new(io).poll_shutdown(cx),
+            #[cfg(all(feature = "http3", feature = "rustls"))]
+            LocalIoInner::H3(io) => Pin::new(io).poll_shutdown(cx),
         }
     }
 }
@@ -380,6 +410,14 @@ impl RawUpgraded<LocalMode> {
     fn from_h2(io: crate::h2_transport::H2UpgradeIo) -> Self {
         Self {
             io: LocalUpgradeIo(LocalIo(LocalIoInner::H2(io))),
+            close: None,
+        }
+    }
+
+    #[cfg(all(feature = "http3", feature = "rustls"))]
+    fn from_h3(io: crate::h3_transport::H3UpgradeIo) -> Self {
+        Self {
+            io: LocalUpgradeIo(LocalIo(LocalIoInner::H3(io))),
             close: None,
         }
     }
@@ -422,6 +460,8 @@ pub(crate) async fn on_upgrade_local(
             .await
             .map(|io| RawUpgraded::<LocalMode>::new(io, Bytes::new())),
         Some(PendingUpgrade::H2(io)) => Ok(RawUpgraded::<LocalMode>::from_h2(io)),
+        #[cfg(all(feature = "http3", feature = "rustls"))]
+        Some(PendingUpgrade::H3(io)) => Ok(RawUpgraded::<LocalMode>::from_h3(io)),
         None if response
             .extensions()
             .get::<hyper::upgrade::OnUpgrade>()
