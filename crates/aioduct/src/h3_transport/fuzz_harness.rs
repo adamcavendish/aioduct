@@ -32,8 +32,8 @@ use super::connection::{
     NO_GOAWAY_ID, OpenRejection, WriteProgress, prefer_local_close_cause, record_goaway_min,
 };
 use super::error::{
-    from_driver_termination, map_connection_error, map_h3_remote_closing, map_h3_stream_reset,
-    map_quic_connect_error,
+    from_driver_termination, from_quic_connection_error, map_connection_error,
+    map_h3_remote_closing, map_h3_stream_reset, map_quic_connect_error,
 };
 use super::handshake::{
     HandshakeFailure, classify, connect_error_mapped, driver_can_explain_mapped, identity_failure,
@@ -1576,15 +1576,15 @@ pub fn check_lifecycle_error_handshake_and_request(
         assert_eq!(normalized, pool_retired());
     }
 
-    let setup = setup_driver_cause(exit.clone(), to_driver_reason(&conn_err));
-    if let Some(reason) = to_driver_reason(&conn_err)
+    let driver_reason = to_driver_reason(&conn_err);
+    let setup = setup_driver_cause(exit.clone(), driver_reason.clone());
+    if let Some(reason) = driver_reason.clone()
         && !driver_can_explain_mapped(&conn_err)
     {
-        let _ = reason;
-        assert_eq!(setup, mapped_conn);
+        assert_eq!(setup, from_quic_connection_error(reason));
     }
-    let established = established_driver_cause(exit.clone(), to_driver_reason(&conn_err));
-    if to_driver_reason(&conn_err).is_some()
+    let established = established_driver_cause(exit.clone(), driver_reason.clone());
+    if let Some(reason) = driver_reason
         && matches!(
             conn_err,
             MappedConnectionClose::ApplicationClosed { .. }
@@ -1592,7 +1592,7 @@ pub fn check_lifecycle_error_handshake_and_request(
                 | MappedConnectionClose::VersionMismatch
         )
     {
-        assert_eq!(established, mapped_conn);
+        assert_eq!(established, from_quic_connection_error(reason));
     }
 
     // until_driver_ends must let Finished(None) wait for the inner future.
@@ -2392,4 +2392,25 @@ pub fn run_in_memory_h3_connection_sequence(ops: &[FuzzInMemConnOp]) {
     assert_eq!(admission.total_listeners(), 0);
     assert_eq!(lifecycle.requests.active(), 0);
     assert_eq!(lifecycle.responses.active(), 0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn application_closed_varint_clamped_driver_cause_matches_expected() {
+        let cause = FuzzProtocolCause::QuicClosed(0);
+        for exit in [FuzzDriverExit::Stopped, FuzzDriverExit::Finished(None)] {
+            for code in [u64::MAX, 1u64 << 62, (1u64 << 62) - 1, 0x100] {
+                let conn_err = FuzzConnError::ApplicationClosed {
+                    code,
+                    reason: b"endpoint driver future was dropped".to_vec(),
+                };
+                check_lifecycle_error_handshake_and_request(
+                    &cause, &conn_err, &exit, 0, false, 0, 0, "",
+                );
+            }
+        }
+    }
 }
