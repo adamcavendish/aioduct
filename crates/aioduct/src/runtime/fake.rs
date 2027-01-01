@@ -1008,6 +1008,12 @@ pub(crate) fn poll_external_io<F: Future>(future: F) -> F::Output {
     }
 }
 
+/// Drive an in-memory async future to completion inside a fresh deterministic
+/// [`FakeRuntime`] context without requiring a real OS executor.
+pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
+    enter_context(|rt| rt.block_on(future))
+}
+
 fn block_on_active_or_new<F: Future>(future: F) -> Result<F::Output, AioductError> {
     if let Some(ctx) = try_current_context() {
         if ctx.polling_task.get() {
@@ -1072,6 +1078,67 @@ impl RuntimeCompletion for FakeRuntime {
 impl RuntimePoll for FakeRuntime {
     fn spawn_send<F: Future<Output = ()> + Send + 'static>(future: F) {
         current_context("FakeRuntime::spawn_send").spawn(Box::pin(future));
+    }
+}
+
+/// Zero-size `hyper::rt::{Read, Write}` stream used by [`NoopSendConnector`].
+pub(crate) struct NoopSendStream;
+
+impl hyper::rt::Read for NoopSendStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: hyper::rt::ReadBufCursor<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl hyper::rt::Write for NoopSendStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl crate::runtime::SocketConfig for NoopSendStream {
+    fn set_keepalive(
+        &self,
+        _time: Duration,
+        _interval: Option<Duration>,
+        _retries: Option<u32>,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Runtime-agnostic [`ConnectorSend`] stub for unit tests that construct an
+/// `HttpEngine<FakeRuntime, NoopSendConnector>` without touching real sockets.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct NoopSendConnector;
+
+impl crate::runtime::ConnectorSend for NoopSendConnector {
+    type Stream = NoopSendStream;
+
+    async fn connect(
+        &self,
+        _addr: std::net::SocketAddr,
+        lifetime: crate::runtime::TransportLifetime,
+    ) -> std::io::Result<Self::Stream> {
+        let err = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "noop test connector");
+        lifetime.finish(Err(std::io::Error::new(err.kind(), err.to_string())));
+        Err(err)
     }
 }
 

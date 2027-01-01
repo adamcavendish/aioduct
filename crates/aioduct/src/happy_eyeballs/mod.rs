@@ -29,7 +29,7 @@ mod machine;
 #[cfg(test)]
 mod tests;
 
-#[cfg(any(all(test, feature = "tokio"), feature = "__fuzz"))]
+#[cfg(any(test, feature = "__fuzz"))]
 pub(crate) use driver::race_while;
 pub(crate) use driver::{
     Admission, Attempt, AttemptStart, PendingTcp, observed, race, race_candidates,

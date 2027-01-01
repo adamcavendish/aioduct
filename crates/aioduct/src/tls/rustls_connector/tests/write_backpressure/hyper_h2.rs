@@ -8,7 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 
-use crate::runtime::TokioRuntime;
+use crate::runtime::test_runtime::DevPollRuntime;
 
 fn has_io_error_kind(mut error: &(dyn std::error::Error + 'static), kind: io::ErrorKind) -> bool {
     loop {
@@ -37,7 +37,7 @@ async fn hyper_h2_multipart_upload_resumes_after_tls_backpressure() {
 
     let server_task = tokio::spawn(async move {
         hyper::server::conn::http2::Builder::new(crate::runtime::executor::poll_executor::<
-            TokioRuntime,
+            DevPollRuntime,
         >())
         .serve_connection(
             server_tls,
@@ -62,7 +62,7 @@ async fn hyper_h2_multipart_upload_resumes_after_tls_backpressure() {
     });
 
     let (sender, connection) =
-        crate::h2_transport::handshake::<TokioRuntime, _, Full<Bytes>>(client_tls, None);
+        crate::h2_transport::handshake::<DevPollRuntime, _, Full<Bytes>>(client_tls, None);
     let connection_task = tokio::spawn(connection);
 
     control.set_write_budget(Some(1));

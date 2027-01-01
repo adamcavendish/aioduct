@@ -485,7 +485,7 @@ fn discard_ready_frames<M: ExecutionMode>(
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_send;
 
 #[cfg(all(test, feature = "compio"))]

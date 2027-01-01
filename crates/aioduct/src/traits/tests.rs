@@ -2,24 +2,18 @@ use http::header::CONTENT_RANGE;
 use http_body_util::{BodyExt, Full};
 
 use super::*;
-#[cfg(feature = "tokio")]
 use crate::client::HttpEngineSend;
-#[cfg(any(feature = "tokio", feature = "compio"))]
 use crate::error::AioductError;
 use crate::response::{Response, ResponseBody};
-#[cfg(feature = "tokio")]
-use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
+use crate::runtime::fake::{FakeRuntime, NoopSendConnector};
 
-#[cfg(any(feature = "tokio", feature = "compio"))]
 fn assert_http_client<C: HttpClient>() {}
 
-#[cfg(feature = "tokio")]
 #[test]
 fn http_engine_implements_http_client() {
-    assert_http_client::<HttpEngineSend<TokioRuntime, TcpConnector>>();
+    assert_http_client::<HttpEngineSend<FakeRuntime, NoopSendConnector>>();
 }
 
-#[cfg(any(feature = "tokio", feature = "compio"))]
 fn generic_build<C: HttpClient>(client: &C) -> Result<C::RequestBuilder, AioductError> {
     client
         .get("http://example.com")?
@@ -32,10 +26,9 @@ fn generic_build<C: HttpClient>(client: &C) -> Result<C::RequestBuilder, Aioduct
     client.post("http://example.com")
 }
 
-#[cfg(feature = "tokio")]
 #[test]
 fn generic_request_building() {
-    let engine = HttpEngineSend::<TokioRuntime, TcpConnector>::new();
+    let engine = HttpEngineSend::<FakeRuntime, NoopSendConnector>::new();
     let builder = generic_build(&engine);
     assert!(builder.is_ok());
 }

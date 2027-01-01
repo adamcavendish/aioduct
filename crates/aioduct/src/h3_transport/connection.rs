@@ -1352,7 +1352,7 @@ mod native {
         /// Open and send the client HTTP/3 control stream preface (`0x00` +
         /// `SETTINGS`), returning `(H3ClientDriver, H3ClientSender)` without
         /// waiting for the server's `SETTINGS` frame (RFC 9114 §§6.2.1, 7.2.4).
-        #[cfg(test)]
+        #[cfg(all(test, feature = "tokio"))]
         pub(in crate::h3_transport) async fn new(
             connection: &QuicConnection,
             max_field_section_size: u64,

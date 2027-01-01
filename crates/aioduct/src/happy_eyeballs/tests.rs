@@ -294,7 +294,6 @@ impl ConnectorSend for ErrorThenSuccessConnector {
     }
 }
 
-#[cfg(feature = "compio")]
 impl ConnectorLocal for ErrorThenSuccessConnector {
     type Stream = DummyStream;
 
@@ -603,38 +602,46 @@ async fn connect_multi_addrs_second_succeeds() {
     drop(stream);
 }
 
-#[cfg(feature = "tokio")]
-#[tokio::test(start_paused = true)]
-async fn tokio_a_claimed_sender_wins_before_repolling_an_older_dial() {
+fn assert_claimed_sender_wins_before_repolling_older_dial<R: RuntimeCompletion>(
+    rt: &crate::runtime::fake::FakeHandle,
+) {
     let addrs = ["127.0.0.1:1", "127.0.0.1:2"].map(|s| s.parse::<SocketAddr>().unwrap());
     let first_ready = std::cell::Cell::new(false);
-    let winner = race_candidates::<crate::runtime::TokioRuntime, _, _, _, _, _>(
-        MonoClock::for_runtime::<crate::runtime::TokioRuntime>(),
-        &addrs,
-        &mut None,
-        ready(()),
-        |addr| {
-            // The first candidate becomes ready during the warm claim.
-            first_ready.set(addr == addrs[1]);
-            ready(Ok(Admission::Ready(())))
-        },
-        |(), addr, _, started| {
-            if addr == addrs[1] {
-                return ControlFlow::Break(());
-            }
-            ControlFlow::Continue(started.observe(poll_fn(|_| {
-                if first_ready.get() {
-                    Poll::Ready(Attempt::Connected(()))
-                } else {
-                    Poll::Pending
+    let winner = rt
+        .block_on(race_candidates::<R, _, _, _, _, _>(
+            MonoClock::for_runtime::<R>(),
+            &addrs,
+            &mut None,
+            ready(()),
+            |addr| {
+                // The first candidate becomes ready during the warm claim.
+                first_ready.set(addr == addrs[1]);
+                ready(Ok(Admission::Ready(())))
+            },
+            |(), addr, _, started| {
+                if addr == addrs[1] {
+                    return ControlFlow::Break(());
                 }
-            })))
-        },
-    )
-    .await
-    .unwrap()
-    .unwrap();
+                ControlFlow::Continue(started.observe(poll_fn(|_| {
+                    if first_ready.get() {
+                        Poll::Ready(Attempt::Connected(()))
+                    } else {
+                        Poll::Pending
+                    }
+                })))
+            },
+        ))
+        .unwrap()
+        .unwrap();
     assert_eq!(winner.1, addrs[1]);
+}
+
+#[test]
+fn claimed_sender_wins_before_repolling_an_older_dial() {
+    FakeRuntime::enter(assert_claimed_sender_wins_before_repolling_older_dial::<FakeRuntime>);
+    FakeLocalRuntime::enter(
+        assert_claimed_sender_wins_before_repolling_older_dial::<FakeLocalRuntime>,
+    );
 }
 
 fn assert_ready_older_attempt_wins_before_reserving_next<R: RuntimeCompletion>(
@@ -1326,34 +1333,91 @@ fn multi_race_terminal_aborts_and_mid_flight_cancellation_preserve_retryable_fai
     );
 }
 
-#[cfg(feature = "tokio")]
-#[tokio::test(start_paused = true)]
-async fn tokio_middleware_failure_cannot_overtake_the_first_poll_receipt() {
+fn assert_middleware_failure_cannot_overtake_first_poll_receipt<R: RuntimeCompletion>(
+    rt: &crate::runtime::fake::FakeHandle,
+) {
     let addrs = ["127.0.0.1:1", "127.0.0.1:2"].map(|s| s.parse::<SocketAddr>().unwrap());
     let held = Mutex::new(None);
-    let race = race::<crate::runtime::TokioRuntime, _, _, _, _>(
-        &addrs,
-        TransportKind::Tcp,
-        None,
-        || std::future::ready(Ok(())),
-        |(), addr, started| {
-            // The supervisor owns the first poll, but its middleware
-            // has already given up waiting on another thread.
-            if addr == addrs[0] {
-                *held.lock().unwrap() = Some(started);
-                std::future::ready(Err(io::Error::from(io::ErrorKind::TimedOut).into()))
-            } else {
-                std::future::ready(Ok(()))
-            }
-        },
+    let clock = MonoClock::for_runtime::<R>();
+    let start = clock.now();
+    let winner = rt.block_on(async {
+        let race = race::<R, _, _, _, _>(
+            &addrs,
+            TransportKind::Tcp,
+            None,
+            || std::future::ready(Ok(())),
+            |(), addr, started| {
+                // The supervisor owns the first poll, but its middleware
+                // has already given up waiting on another thread.
+                if addr == addrs[0] {
+                    *held.lock().unwrap() = Some(started);
+                    std::future::ready(Err(io::Error::from(io::ErrorKind::TimedOut).into()))
+                } else {
+                    std::future::ready(Ok(()))
+                }
+            },
+        );
+        let mut race = Box::pin(race);
+        assert!(futures_util::poll!(&mut race).is_pending());
+        let started = held.lock().unwrap().take().unwrap();
+        started.observe(std::future::ready(())).await;
+        race.await.unwrap().1
+    });
+    assert_eq!(winner, addrs[1]);
+    assert!(clock.now().saturating_duration_since(start) >= MIN_ATTEMPT_DELAY);
+}
+
+#[test]
+fn middleware_failure_cannot_overtake_the_first_poll_receipt() {
+    FakeRuntime::enter(assert_middleware_failure_cannot_overtake_first_poll_receipt::<FakeRuntime>);
+    FakeLocalRuntime::enter(
+        assert_middleware_failure_cannot_overtake_first_poll_receipt::<FakeLocalRuntime>,
     );
-    let mut race = Box::pin(race);
-    assert!(futures_util::poll!(&mut race).is_pending());
-    let started = held.lock().unwrap().take().unwrap();
-    let clock = MonoClock::for_runtime::<crate::runtime::TokioRuntime>();
-    started.observe(std::future::ready(())).await;
-    assert_eq!(race.await.unwrap().1, addrs[1]);
-    assert!(clock.now().saturating_duration_since(MonoTime::ZERO) >= MIN_ATTEMPT_DELAY);
+}
+
+fn assert_skipped_candidates_behavior<R: RuntimeCompletion>(rt: &crate::runtime::fake::FakeHandle) {
+    let addrs = ["127.0.0.1:1", "127.0.0.1:2", "[::1]:3"].map(|s| s.parse::<SocketAddr>().unwrap());
+    let held = Mutex::new(None);
+    let order = Mutex::new(Vec::new());
+    let mut last_error = None;
+    let error = rt.block_on(async {
+        let result = race_candidates::<R, _, _, (), _, _>(
+            MonoClock::for_runtime::<R>(),
+            &addrs,
+            &mut last_error,
+            ready(()),
+            |addr| {
+                order.lock().unwrap().push(addr);
+                ready(Ok(if addr == addrs[1] {
+                    Admission::SkipMember
+                } else {
+                    Admission::Ready(())
+                }))
+            },
+            |(), addr, _, started| {
+                let outcome = if addr == addrs[0] {
+                    let ticket = crate::runtime::transport::DialTicket::new()
+                        .0
+                        .with_start(started);
+                    ticket.control().close();
+                    *held.lock().unwrap() = Some(ticket);
+                    Attempt::SkipMember
+                } else {
+                    Attempt::RetryableFailure(
+                        io::Error::from(io::ErrorKind::ConnectionReset).into(),
+                    )
+                };
+                ControlFlow::Continue(std::future::ready(outcome))
+            },
+        );
+        race_deadline(result, R::sleep(Duration::from_secs(1)))
+            .await
+            .expect("skipped candidate race should not stall on revoked ticket")
+            .unwrap_err()
+    });
+    assert!(matches!(error, AioductError::Io(err) if err.kind() == io::ErrorKind::ConnectionReset));
+    assert!(last_error.is_none());
+    assert_eq!(*order.lock().unwrap(), [addrs[0], addrs[2], addrs[1]]);
 }
 
 //= references/rfc/rfc8305.txt#section-6
@@ -1361,72 +1425,41 @@ async fn tokio_middleware_failure_cannot_overtake_the_first_poll_receipt() {
 //# If the removed address had not yet
 //# had a connection attempt started, it SHOULD be removed from the list
 //# of addresses to try.
-#[cfg(feature = "tokio")]
-#[tokio::test]
-async fn tokio_skipped_candidates_neither_wait_for_revoked_tickets_nor_hide_the_last_failure() {
-    let addrs = ["127.0.0.1:1", "127.0.0.1:2", "[::1]:3"].map(|s| s.parse::<SocketAddr>().unwrap());
-    let held = Mutex::new(None);
-    let order = Mutex::new(Vec::new());
-    let mut last_error = None;
-    let result = race_candidates::<crate::runtime::TokioRuntime, _, _, (), _, _>(
-        MonoClock::for_runtime::<crate::runtime::TokioRuntime>(),
-        &addrs,
-        &mut last_error,
-        ready(()),
-        |addr| {
-            order.lock().unwrap().push(addr);
-            ready(Ok(if addr == addrs[1] {
-                Admission::SkipMember
-            } else {
-                Admission::Ready(())
-            }))
-        },
-        |(), addr, _, started| {
-            let outcome = if addr == addrs[0] {
-                let ticket = crate::runtime::transport::DialTicket::new()
-                    .0
-                    .with_start(started);
-                ticket.control().close();
-                *held.lock().unwrap() = Some(ticket);
-                Attempt::SkipMember
-            } else {
-                Attempt::RetryableFailure(io::Error::from(io::ErrorKind::ConnectionReset).into())
-            };
-            ControlFlow::Continue(std::future::ready(outcome))
-        },
-    );
-    let error = tokio::time::timeout(Duration::from_secs(1), result)
-        .await
-        .unwrap()
-        .unwrap_err();
-    assert!(matches!(error, AioductError::Io(err) if err.kind() == io::ErrorKind::ConnectionReset));
-    assert!(last_error.is_none());
-    assert_eq!(*order.lock().unwrap(), [addrs[0], addrs[2], addrs[1]]);
+#[test]
+fn skipped_candidates_neither_wait_for_revoked_tickets_nor_hide_the_last_failure() {
+    FakeRuntime::enter(assert_skipped_candidates_behavior::<FakeRuntime>);
+    FakeLocalRuntime::enter(assert_skipped_candidates_behavior::<FakeLocalRuntime>);
 }
 
-#[cfg(feature = "tokio")]
-#[tokio::test]
-async fn withdrawn_candidate_returns_without_dialing_or_reporting_an_attempt() {
+fn assert_withdrawn_candidate_returns_without_dialing<R: RuntimeCompletion>(
+    rt: &crate::runtime::fake::FakeHandle,
+) {
     let records = CandidateRecords::default();
     let admitted = std::cell::Cell::new(false);
-    let result = race_while::<crate::runtime::TokioRuntime, _, (), _, _>(
-        &["127.0.0.1:443".parse().unwrap()],
-        TransportKind::Quic,
-        Some(&records),
-        || async {
-            admitted.set(true);
-            Ok(())
-        },
-        || {
-            assert!(admitted.get());
-            false
-        },
-        |(), _, _| async { panic!("withdrawn candidate reached the connector") },
-    )
-    .await
-    .unwrap();
+    let result = rt
+        .block_on(race_while::<R, _, (), _, _>(
+            &["127.0.0.1:443".parse().unwrap()],
+            TransportKind::Quic,
+            Some(&records),
+            || async {
+                admitted.set(true);
+                Ok(())
+            },
+            || {
+                assert!(admitted.get());
+                false
+            },
+            |(), _, _| async { panic!("withdrawn candidate reached the connector") },
+        ))
+        .unwrap();
     assert!(result.is_none());
     assert!(records.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn withdrawn_candidate_returns_without_dialing_or_reporting_an_attempt() {
+    FakeRuntime::enter(assert_withdrawn_candidate_returns_without_dialing::<FakeRuntime>);
+    FakeLocalRuntime::enter(assert_withdrawn_candidate_returns_without_dialing::<FakeLocalRuntime>);
 }
 
 //= references/rfc/rfc8305.txt#section-5
@@ -1577,77 +1610,128 @@ fn local_supervised_tcp_dials_stay_spaced_after_executor_stall() {
     .unwrap();
 }
 
-#[cfg(feature = "tokio")]
-#[tokio::test]
-async fn observed_connect_reports_each_candidate() {
-    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
-
-    let connector = TcpConnector;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let good_addr = listener.local_addr().unwrap();
-    let bad_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
-    let records = CandidateRecords::default();
-
-    let (stream, connected_addr) = race::<TokioRuntime, _, _, _, _>(
-        &[bad_addr, good_addr],
-        TransportKind::Tcp,
-        Some(&records),
-        test_ticket,
-        |ticket, addr, started| async move {
-            let ticket = ticket.with_start(started);
-            crate::runtime::transport::connect_send::<TokioRuntime, TcpConnector>(
-                &connector, addr, None, ticket,
-            )
-            .await
-            .map_err(AioductError::from)
-        },
-    )
-    .await
-    .unwrap();
-    assert_eq!(connected_addr, good_addr);
-    drop(stream);
-
-    assert_eq!(
-        *records.0.lock().unwrap(),
-        [
-            (0, "started"),
-            (0, "failed"),
-            (1, "started"),
-            (1, "succeeded"),
-            (1, "selected"),
-        ]
-    );
-}
-
-#[cfg(feature = "tokio")]
-#[tokio::test]
-async fn observed_candidate_failure_keeps_the_original_error_source() {
-    use crate::runtime::tokio_rt::TokioRuntime;
-
-    let connector = ErrorThenSuccessConnector;
-    let records = ErrorSourceRecords(AtomicBool::new(false));
+#[test]
+fn observed_connect_reports_each_candidate() {
     let bad_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
     let good_addr: SocketAddr = "127.0.0.1:2".parse().unwrap();
 
-    let (_, connected_addr) = race::<TokioRuntime, _, _, _, _>(
-        &[bad_addr, good_addr],
-        TransportKind::Tcp,
-        Some(&records),
-        test_ticket,
-        |ticket, addr, started| async move {
-            let ticket = ticket.with_start(started);
-            crate::runtime::transport::connect_send::<TokioRuntime, ErrorThenSuccessConnector>(
-                &connector, addr, None, ticket,
-            )
-            .await
-            .map_err(AioductError::from)
-        },
-    )
-    .await
-    .unwrap();
+    FakeRuntime::enter(|rt| {
+        let connector = ErrorThenSuccessConnector;
+        let records = CandidateRecords::default();
+        let (_, connected_addr) = rt
+            .block_on(race::<FakeRuntime, _, _, _, _>(
+                &[bad_addr, good_addr],
+                TransportKind::Tcp,
+                Some(&records),
+                test_ticket,
+                |ticket, addr, started| async move {
+                    let ticket = ticket.with_start(started);
+                    crate::runtime::transport::connect_send::<FakeRuntime, ErrorThenSuccessConnector>(
+                        &connector, addr, None, ticket,
+                    )
+                    .await
+                    .map_err(AioductError::from)
+                },
+            ))
+            .unwrap();
+        assert_eq!(connected_addr, good_addr);
+        assert_eq!(
+            *records.0.lock().unwrap(),
+            [
+                (0, "started"),
+                (0, "failed"),
+                (1, "started"),
+                (1, "succeeded"),
+                (1, "selected"),
+            ]
+        );
+    });
 
-    assert_eq!(connected_addr, good_addr);
-    assert!(records.0.load(Ordering::SeqCst));
+    FakeLocalRuntime::enter(|rt| {
+        let connector = ErrorThenSuccessConnector;
+        let records = CandidateRecords::default();
+        let (_, connected_addr) = rt
+            .block_on(race::<FakeLocalRuntime, _, _, _, _>(
+                &[bad_addr, good_addr],
+                TransportKind::Tcp,
+                Some(&records),
+                test_ticket,
+                |ticket, addr, started| async move {
+                    let ticket = ticket.with_start(started);
+                    crate::runtime::transport::connect_local::<
+                        FakeLocalRuntime,
+                        ErrorThenSuccessConnector,
+                    >(&connector, addr, None, ticket)
+                    .await
+                    .map_err(AioductError::from)
+                },
+            ))
+            .unwrap();
+        assert_eq!(connected_addr, good_addr);
+        assert_eq!(
+            *records.0.lock().unwrap(),
+            [
+                (0, "started"),
+                (0, "failed"),
+                (1, "started"),
+                (1, "succeeded"),
+                (1, "selected"),
+            ]
+        );
+    });
+}
+
+#[test]
+fn observed_candidate_failure_keeps_the_original_error_source() {
+    let bad_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    let good_addr: SocketAddr = "127.0.0.1:2".parse().unwrap();
+
+    FakeRuntime::enter(|rt| {
+        let connector = ErrorThenSuccessConnector;
+        let records = ErrorSourceRecords(AtomicBool::new(false));
+        let (_, connected_addr) = rt
+            .block_on(race::<FakeRuntime, _, _, _, _>(
+                &[bad_addr, good_addr],
+                TransportKind::Tcp,
+                Some(&records),
+                test_ticket,
+                |ticket, addr, started| async move {
+                    let ticket = ticket.with_start(started);
+                    crate::runtime::transport::connect_send::<FakeRuntime, ErrorThenSuccessConnector>(
+                        &connector, addr, None, ticket,
+                    )
+                    .await
+                    .map_err(AioductError::from)
+                },
+            ))
+            .unwrap();
+        assert_eq!(connected_addr, good_addr);
+        assert!(records.0.load(Ordering::SeqCst));
+    });
+
+    FakeLocalRuntime::enter(|rt| {
+        let connector = ErrorThenSuccessConnector;
+        let records = ErrorSourceRecords(AtomicBool::new(false));
+        let (_, connected_addr) = rt
+            .block_on(race::<FakeLocalRuntime, _, _, _, _>(
+                &[bad_addr, good_addr],
+                TransportKind::Tcp,
+                Some(&records),
+                test_ticket,
+                |ticket, addr, started| async move {
+                    let ticket = ticket.with_start(started);
+                    crate::runtime::transport::connect_local::<
+                        FakeLocalRuntime,
+                        ErrorThenSuccessConnector,
+                    >(&connector, addr, None, ticket)
+                    .await
+                    .map_err(AioductError::from)
+                },
+            ))
+            .unwrap();
+        assert_eq!(connected_addr, good_addr);
+        assert!(records.0.load(Ordering::SeqCst));
+    });
 }
 
 #[cfg(feature = "compio")]

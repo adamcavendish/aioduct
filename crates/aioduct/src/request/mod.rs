@@ -771,20 +771,23 @@ impl<'a, R, C, O: crate::observer::Observer, M: ExecutionMode> RequestBuilder<'a
         M::send_request(self)
     }
 
-    #[cfg(all(test, feature = "tokio"))]
+    #[cfg(test)]
     fn effective_options(&self) -> EffectiveRequestOptions {
         self.inner.effective_options()
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(test)]
 mod builder_error_tests {
     use super::*;
-    use crate::{Multipart, Part, TokioClient};
+    use crate::runtime::fake::{FakeRuntime, NoopSendConnector};
+    use crate::{HttpEngine, Multipart, Part};
+
+    type TestClient = HttpEngine<FakeRuntime, NoopSendConnector>;
 
     #[test]
     fn adaptive_h2c_is_opt_in_and_never_relaxes_prior_knowledge() {
-        let client = TokioClient::builder()
+        let client = TestClient::builder()
             .h2c_probe_ttl(Duration::from_secs(10))
             .build()
             .unwrap();
@@ -808,7 +811,7 @@ mod builder_error_tests {
 
     #[test]
     fn request_builder_multipart_validation_preserves_invalid_header() {
-        let client = TokioClient::new();
+        let client = TestClient::new();
 
         let multipart_err = client
             .post("http://example.test/")
@@ -841,7 +844,7 @@ mod builder_error_tests {
             }
         }
 
-        let client = TokioClient::new();
+        let client = TestClient::new();
 
         let json_err = client
             .post("http://example.test/")

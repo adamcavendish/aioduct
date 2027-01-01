@@ -8,8 +8,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use crate::runtime::tokio_rt::TokioIo;
 use crate::tls::{TlsConnect, crypto_provider};
+use aioduct_test_server::TokioIo;
 use hyper::rt::{self, Read, Write};
 
 struct LocalIo<S> {

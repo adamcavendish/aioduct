@@ -260,11 +260,11 @@ where
     LayeredConnectorLocal::new(layered)
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_send {
     use std::net::SocketAddr;
 
-    use crate::runtime::tokio_rt::{TcpConnector, TokioRuntime};
+    use crate::runtime::fake::{FakeRuntime, NoopSendConnector};
 
     use super::*;
 
@@ -287,7 +287,7 @@ mod tests_send {
 
     #[test]
     fn connector_service_poll_ready() {
-        let mut conn = ConnectorService::<TokioRuntime, _>::new(TcpConnector);
+        let mut conn = ConnectorService::<FakeRuntime, _>::new(NoopSendConnector);
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         let result = Service::poll_ready(&mut conn, &mut cx);
@@ -296,7 +296,7 @@ mod tests_send {
 
     #[test]
     fn connector_service_default() {
-        let conn = ConnectorService::<TokioRuntime, TcpConnector>::default();
+        let conn = ConnectorService::<FakeRuntime, NoopSendConnector>::default();
         assert!(format!("{conn:?}").contains("ConnectorService"));
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
@@ -305,18 +305,18 @@ mod tests_send {
         assert!(matches!(result, Poll::Ready(Ok(()))));
     }
 
-    #[tokio::test]
-    async fn layered_connector_connect_failure() {
+    #[test]
+    fn layered_connector_connect_failure() {
         let layer = tower_layer::Identity::new();
-        let connector: LayeredConnectorSend<TcpConnector> =
-            apply_layer_send::<TokioRuntime, _, _>(TcpConnector, layer);
+        let connector: LayeredConnectorSend<NoopSendConnector> =
+            apply_layer_send::<FakeRuntime, _, _>(NoopSendConnector, layer);
         let info = ConnectInfo::new(
             "http://127.0.0.1:1".parse().unwrap(),
             "127.0.0.1:1".parse().unwrap(),
             None,
             crate::runtime::transport::DialTicket::new().0,
         );
-        let result = connector.connect(info).await;
+        let result = crate::runtime::fake::block_on(connector.connect(info));
         assert!(result.is_err());
     }
 }

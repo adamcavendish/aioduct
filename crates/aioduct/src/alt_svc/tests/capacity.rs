@@ -198,31 +198,59 @@ fn lookup_returns_expired_capacity_without_moving_the_remaining_services() {
     assert_eq!(cache.lookup_h3(&a), None);
 }
 
-#[cfg(feature = "tokio")]
-#[tokio::test]
-async fn tokio_managed_h3_watch_survives_renewal_and_wakes_on_partial_eviction() {
-    let cache =
-        AltSvcCache::new_with_clock(LazyMonoClock::for_runtime::<crate::runtime::TokioRuntime>());
-    let a = https_origin("a.example");
-    advertise(&cache, &a, r#"h3=":443""#);
-    let mut lost = std::pin::pin!(cache.origin_h3_withdrawn::<crate::runtime::TokioRuntime>(&a));
-    assert!(futures_util::poll!(&mut lost).is_pending());
-    // Place :8443 ahead of :443 so partial tail eviction drops :443 while keeping :8443.
-    advertise(&cache, &a, r#"h3=":8443", h3=":443""#);
-    assert!(futures_util::poll!(&mut lost).is_pending());
-    let evict = async {
-        tokio::task::yield_now().await;
-        advertise(
-            &cache,
-            &https_origin("b.example"),
-            &alternatives("h2", 4999),
-        );
-    };
-    tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(lost, evict) })
-        .await
-        .unwrap();
-    assert_eq!(cache.origin_h3_port(&a), None);
-    assert_eq!(cache.lookup_h3(&a), Some((None, 8443)));
+fn assert_managed_h3_watch_survives_renewal_and_wakes_on_partial_eviction<
+    R: crate::runtime::RuntimeCompletion,
+>(
+    rt: &crate::runtime::fake::FakeHandle,
+) {
+    rt.block_on(async {
+        let cache = AltSvcCache::new_with_clock(LazyMonoClock::for_runtime::<R>());
+        let a = https_origin("a.example");
+        advertise(&cache, &a, r#"h3=":443""#);
+        let mut lost = std::pin::pin!(cache.origin_h3_withdrawn::<R>(&a));
+        assert!(futures_util::poll!(&mut lost).is_pending());
+        // Place :8443 ahead of :443 so partial tail eviction drops :443 while keeping :8443.
+        advertise(&cache, &a, r#"h3=":8443", h3=":443""#);
+        assert!(futures_util::poll!(&mut lost).is_pending());
+        let evict = async {
+            let mut yielded = false;
+            std::future::poll_fn(|cx| {
+                if !yielded {
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
+            })
+            .await;
+            advertise(
+                &cache,
+                &https_origin("b.example"),
+                &alternatives("h2", 4999),
+            );
+        };
+        let joined = futures_util::future::join(lost, evict);
+        crate::timeout::race_deadline(joined, R::sleep(Duration::from_secs(3)))
+            .await
+            .expect("origin_h3_withdrawn should wake on partial eviction");
+        assert_eq!(cache.origin_h3_port(&a), None);
+        assert_eq!(cache.lookup_h3(&a), Some((None, 8443)));
+    });
+}
+
+#[test]
+fn managed_h3_watch_survives_renewal_and_wakes_on_partial_eviction() {
+    crate::runtime::fake::FakeRuntime::enter(
+        assert_managed_h3_watch_survives_renewal_and_wakes_on_partial_eviction::<
+            crate::runtime::fake::FakeRuntime,
+        >,
+    );
+    crate::runtime::fake::FakeLocalRuntime::enter(
+        assert_managed_h3_watch_survives_renewal_and_wakes_on_partial_eviction::<
+            crate::runtime::fake::FakeLocalRuntime,
+        >,
+    );
 }
 
 #[test]

@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use std::pin::Pin;
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use std::task::{Context, Poll};
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use bytes::{Buf, Bytes};
 use http::header::{CONTENT_LENGTH, HeaderMap, HeaderValue, TRANSFER_ENCODING};
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use http_body::Body;
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 use http_body::Frame;
 
 use crate::error::AioductError;
@@ -295,7 +295,7 @@ impl BodyLengthValidator {
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pin_project_lite::pin_project! {
     pub(crate) struct ContentLengthBody<B> {
         #[pin]
@@ -306,7 +306,7 @@ pin_project_lite::pin_project! {
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 impl<B> ContentLengthBody<B>
 where
     B: Body<Data = Bytes, Error = AioductError>,
@@ -332,7 +332,7 @@ where
     }
 }
 
-#[cfg(all(test, feature = "tokio"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 impl<B> Body for ContentLengthBody<B>
 where
     B: Body<Data = Bytes, Error = AioductError>,
@@ -504,7 +504,7 @@ pub(crate) mod fuzz_harness {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "tokio")]
+    #[cfg(not(target_arch = "wasm32"))]
     use http_body_util::BodyExt as _;
 
     fn headers(values: &[&str]) -> HeaderMap {
@@ -771,47 +771,49 @@ mod tests {
     //#     the recipient times out before the indicated number of octets are
     //#     received, the recipient MUST consider the message to be
     //#     incomplete and close the connection.
-    #[cfg(feature = "tokio")]
-    #[tokio::test]
-    async fn content_length_body_accepts_exact_and_rejects_short_or_long_streams() {
-        let exact =
-            http_body_util::Full::new(Bytes::from_static(b"body")).map_err(|never| match never {});
-        let exact = ContentLengthBody::new(exact, 4, "test request").unwrap();
-        assert_eq!(exact.collect().await.unwrap().to_bytes(), "body");
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn content_length_body_accepts_exact_and_rejects_short_or_long_streams() {
+        crate::runtime::fake::block_on(async {
+            let exact = http_body_util::Full::new(Bytes::from_static(b"body"))
+                .map_err(|never| match never {});
+            let exact = ContentLengthBody::new(exact, 4, "test request").unwrap();
+            assert_eq!(exact.collect().await.unwrap().to_bytes(), "body");
 
-        let short =
-            http_body_util::StreamBody::new(futures_util::stream::iter([Ok::<_, AioductError>(
-                Frame::data(Bytes::from_static(b"short")),
-            )]));
-        let mut short = Box::pin(ContentLengthBody::new(short, 6, "test request").unwrap());
-        assert!(!short.is_end_stream());
-        assert!(
-            std::future::poll_fn(|cx| short.as_mut().poll_frame(cx))
+            let short =
+                http_body_util::StreamBody::new(futures_util::stream::iter([
+                    Ok::<_, AioductError>(Frame::data(Bytes::from_static(b"short"))),
+                ]));
+            let mut short = Box::pin(ContentLengthBody::new(short, 6, "test request").unwrap());
+            assert!(!short.is_end_stream());
+            assert!(
+                std::future::poll_fn(|cx| short.as_mut().poll_frame(cx))
+                    .await
+                    .unwrap()
+                    .is_ok()
+            );
+            let error = std::future::poll_fn(|cx| short.as_mut().poll_frame(cx))
                 .await
                 .unwrap()
-                .is_ok()
-        );
-        let error = std::future::poll_fn(|cx| short.as_mut().poll_frame(cx))
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert!(error.to_string().contains("ended after 5 bytes"));
-        assert!(
-            std::future::poll_fn(|cx| short.as_mut().poll_frame(cx))
-                .await
-                .is_none()
-        );
+                .unwrap_err();
+            assert!(error.to_string().contains("ended after 5 bytes"));
+            assert!(
+                std::future::poll_fn(|cx| short.as_mut().poll_frame(cx))
+                    .await
+                    .is_none()
+            );
 
-        let chunks = futures_util::stream::iter([Ok::<_, AioductError>(Frame::data(
-            Bytes::from_static(b"too long"),
-        ))]);
-        let long = http_body_util::StreamBody::new(chunks);
-        let error = ContentLengthBody::new(long, 3, "test request")
-            .unwrap()
-            .collect()
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("exceeds Content-Length 3"));
+            let chunks = futures_util::stream::iter([Ok::<_, AioductError>(Frame::data(
+                Bytes::from_static(b"too long"),
+            ))]);
+            let long = http_body_util::StreamBody::new(chunks);
+            let error = ContentLengthBody::new(long, 3, "test request")
+                .unwrap()
+                .collect()
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("exceeds Content-Length 3"));
+        });
     }
 
     //= references/rfc/rfc9112.txt#section-6.3
